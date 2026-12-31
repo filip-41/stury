@@ -3,6 +3,30 @@ use crate::host::{NeverCancel, NoopClock};
 use crate::ir::ScanSourceId;
 use crate::lang::sql::TableSchema;
 
+fn col_i64(xs: Vec<i64>) -> ColumnVector<'static> {
+    ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(xs))
+}
+
+#[cfg(feature = "fmt-parquet")]
+fn col_utf8(vals: &[ScalarValue]) -> ColumnVector<'static> {
+    ColumnVector::try_from_scalars(LogicalType::Utf8, vals).unwrap()
+}
+
+fn mk_unnest(outer: bool, with_ordinality: bool, out_schema: Vec<LogicalType>) -> UnnestOp {
+    UnnestOp {
+        col: 0,
+        outer,
+        with_ordinality,
+        standalone: true,
+        out_schema,
+        cur_batch: None,
+        cur_items: None,
+        cur_row: 0,
+        cur_item: 0,
+        next_sub_seq: 0,
+    }
+}
+
 fn tbl(
     cols: &[(&str, LogicalType)],
     rows: &[Vec<ScalarValue>],
@@ -395,22 +419,8 @@ fn grace_join_mark_3vl_and_variant_cross_type_and_no_oom_duplicate() {
     let two_batch_l = Arc::new(super::super::BatchTableSource::new(
         TableSchema::from_pairs([("id", LogicalType::Int64)]),
         vec![
-            VectorBatch::dense(
-                vec![ColumnVector::new(
-                    LogicalType::Int64,
-                    ColumnData::FlatI64(vec![1]),
-                )],
-                1,
-                0,
-            ),
-            VectorBatch::dense(
-                vec![ColumnVector::new(
-                    LogicalType::Int64,
-                    ColumnData::FlatI64(vec![2]),
-                )],
-                1,
-                1,
-            ),
+            VectorBatch::dense(vec![col_i64(vec![1])], 1, 0),
+            VectorBatch::dense(vec![col_i64(vec![2])], 1, 1),
         ],
     ));
     let eng_oom = make_eng(64 << 20).with_table("tl", two_batch_l).with_table(
@@ -436,7 +446,7 @@ fn grace_join_mark_3vl_and_variant_cross_type_and_no_oom_duplicate() {
     ));
     assert_eq!(oom_sink.batches_seen, 2);
 
-    let mut vals_col = ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![0, 42]));
+    let mut vals_col = col_i64(vec![0, 42]);
     vals_col.set_absent(0);
     let list_col = ColumnVector::new(
         LogicalType::List(Box::new(LogicalType::Int64)),
@@ -445,26 +455,18 @@ fn grace_join_mark_3vl_and_variant_cross_type_and_no_oom_duplicate() {
             values: Box::new(vals_col),
         },
     );
-    let mut unnest = UnnestOp {
-        col: 0,
-        outer: true,
-        with_ordinality: false,
-        standalone: true,
-        out_schema: vec![LogicalType::Int64],
-        cur_batch: None,
-        cur_items: None,
-        cur_row: 0,
-        cur_item: 0,
-        next_sub_seq: 0,
-    };
+    let mut unnest = mk_unnest(true, false, vec![LogicalType::Int64]);
     let mut out_b = None;
     let _ = unnest
         .execute(Some(VectorBatch::dense(vec![list_col], 2, 0)), &mut out_b)
         .unwrap();
     let out_b = out_b.unwrap();
-    assert_eq!(out_b.len(), 3);
-    assert!(!out_b.columns[0].is_valid(0) && !out_b.columns[0].is_absent(0));
-    assert!(out_b.columns[0].is_absent(1));
+    assert!(
+        out_b.len() == 3
+            && !out_b.columns[0].is_valid(0)
+            && !out_b.columns[0].is_absent(0)
+            && out_b.columns[0].is_absent(1)
+    );
     assert_eq!(
         out_b.columns[0].slice_row_typed_scalar(2),
         ScalarValue::Int64(42)
@@ -690,10 +692,7 @@ fn parquet_dict_string_join_groupby_left_right_count_star_parity() {
             amts.push((i % 100) as i64);
         }
         fact_batches.push(VectorBatch::dense(
-            vec![
-                ColumnVector::try_from_scalars(LogicalType::Utf8, &depts).unwrap(),
-                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(amts)),
-            ],
+            vec![col_utf8(&depts), col_i64(amts)],
             len,
             (start / BATCH_SIZE) as u64,
         ));
@@ -713,12 +712,9 @@ fn parquet_dict_string_join_groupby_left_right_count_star_parity() {
         .collect();
     let dim_batch = VectorBatch::dense(
         vec![
-            ColumnVector::try_from_scalars(LogicalType::Utf8, &dim_depts).unwrap(),
-            ColumnVector::try_from_scalars(LogicalType::Utf8, &dim_leads).unwrap(),
-            ColumnVector::new(
-                LogicalType::Int64,
-                ColumnData::FlatI64((0..dim_n).map(|d| (d as i64 + 1) * 100).collect()),
-            ),
+            col_utf8(&dim_depts),
+            col_utf8(&dim_leads),
+            col_i64((0..dim_n).map(|d| (d as i64 + 1) * 100).collect()),
         ],
         dim_n,
         0,
@@ -919,14 +915,8 @@ fn inlj_swapped_fallback_swaps_output_live_bitmaps() {
                     ]),
                     vec![make_batch(
                         vec![
-                            ColumnVector::new(
-                                LogicalType::Int64,
-                                ColumnData::FlatI64((lo..=hi).collect()),
-                            ),
-                            ColumnVector::new(
-                                LogicalType::Int64,
-                                ColumnData::FlatI64((lo + off..=hi + off).collect()),
-                            ),
+                            col_i64((lo..=hi).collect()),
+                            col_i64((lo + off..=hi + off).collect()),
                         ],
                         len,
                     )],
@@ -1013,18 +1003,7 @@ fn unnest_generic_caches_variant_array_across_have_more_output_batches() {
     let n = BATCH_SIZE * 2 + 17;
     let arr = ScalarValue::List((0..n).map(|i| ScalarValue::Int64(i as i64)).collect());
     let var_col = ColumnVector::try_from_scalars(LogicalType::Variant, &[arr]).unwrap();
-    let mut unnest = UnnestOp {
-        col: 0,
-        outer: false,
-        with_ordinality: true,
-        standalone: true,
-        out_schema: vec![LogicalType::Variant, LogicalType::Int64],
-        cur_batch: None,
-        cur_items: None,
-        cur_row: 0,
-        cur_item: 0,
-        next_sub_seq: 0,
-    };
+    let mut unnest = mk_unnest(false, true, vec![LogicalType::Variant, LogicalType::Int64]);
     let (mut input, mut collected, mut batch_count) = (
         Some(VectorBatch::dense(vec![var_col], 1, 0)),
         Vec::new(),

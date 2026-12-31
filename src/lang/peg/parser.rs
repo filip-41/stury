@@ -10,7 +10,7 @@ use crate::ir::auto::{
     is_valid_capture_name, split_grok_body,
 };
 use crate::lang::lex_common::{
-    is_ident_cont as is_idc, is_ident_start as is_id0, scan_slash_regex,
+    is_ident_cont as is_idc, is_ident_start as is_id0, scan_slash_regex, scan_while,
 };
 use crate::lang::{
     CompileError, CompileErrorKind, looks_like_embed_start, scan_embed, scan_embed_compile_err,
@@ -67,6 +67,33 @@ pub(super) enum AstKind {
     Coerce(Box<AstNode>, CoerceKind),
 }
 
+macro_rules! walk_peg_children {
+    ($kind:expr, $iter:ident, $deref:ident, $f:expr) => {
+        match $kind {
+            AstKind::Seq(v) | AstKind::Choice(v) => v.$iter().for_each($f),
+            AstKind::Repeat(c, ..)
+            | AstKind::And(c)
+            | AstKind::Not(c)
+            | AstKind::Obj(c)
+            | AstKind::Arr(c)
+            | AstKind::Capture(c)
+            | AstKind::Field(_, c, ..)
+            | AstKind::Coerce(c, _) => $f(c.$deref()),
+            _ => {}
+        }
+    };
+}
+
+impl AstNode {
+    pub(super) fn for_each_child(&self, f: &mut impl FnMut(&AstNode)) {
+        walk_peg_children!(&self.kind, iter, as_ref, f);
+    }
+
+    pub(super) fn for_each_child_mut(&mut self, f: &mut impl FnMut(&mut AstNode)) {
+        walk_peg_children!(&mut self.kind, iter_mut, as_mut, f);
+    }
+}
+
 const fn syn(o: usize, m: &'static str) -> CompileError {
     CompileError::new(o, CompileErrorKind::Syntax, m)
 }
@@ -121,30 +148,18 @@ fn is_peg_embed_start(bytes: &[u8], pos: usize) -> bool {
         return true;
     }
     let mut j = pos + rel + 1;
-    while bytes.get(j).is_some_and(u8::is_ascii_whitespace) {
-        j += 1;
-    }
+    scan_while(bytes, &mut j, |c| c.is_ascii_whitespace());
     let d0 = j;
-    while bytes.get(j).is_some_and(u8::is_ascii_digit) {
-        j += 1;
-    }
+    scan_while(bytes, &mut j, |c| c.is_ascii_digit());
     if j == d0 {
         return true;
     }
-    while bytes.get(j).is_some_and(u8::is_ascii_whitespace) {
-        j += 1;
-    }
+    scan_while(bytes, &mut j, |c| c.is_ascii_whitespace());
     if bytes.get(j) == Some(&b',') {
         j += 1;
-        while bytes.get(j).is_some_and(u8::is_ascii_whitespace) {
-            j += 1;
-        }
-        while bytes.get(j).is_some_and(u8::is_ascii_digit) {
-            j += 1;
-        }
-        while bytes.get(j).is_some_and(u8::is_ascii_whitespace) {
-            j += 1;
-        }
+        scan_while(bytes, &mut j, |c| c.is_ascii_whitespace());
+        scan_while(bytes, &mut j, |c| c.is_ascii_digit());
+        scan_while(bytes, &mut j, |c| c.is_ascii_whitespace());
     }
     bytes.get(j) != Some(&b'}')
 }

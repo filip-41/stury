@@ -634,12 +634,8 @@ pub(crate) fn logical_type_row_width(ty: &LogicalType) -> usize {
     }
 }
 
-pub(crate) fn estimate_batch_untracked_bytes(batch: &VectorBatch<'_>) -> usize {
-    let col_bytes = batch
-        .columns
-        .iter()
-        .map(ColumnVector::estimated_bytes)
-        .fold(0usize, usize::saturating_add);
+#[inline]
+fn batch_overhead_bytes(batch: &VectorBatch<'_>) -> usize {
     let sel_bytes = batch.sel.as_ref().map_or(0, |s| s.len().saturating_mul(4));
     let out_bytes = batch.outlier_rows.as_ref().map_or(0, |o| {
         o.entries
@@ -647,9 +643,16 @@ pub(crate) fn estimate_batch_untracked_bytes(batch: &VectorBatch<'_>) -> usize {
             .saturating_mul(20)
             .saturating_add(o.buffers.untracked_bytes())
     });
-    col_bytes
-        .saturating_add(sel_bytes)
-        .saturating_add(out_bytes)
+    sel_bytes.saturating_add(out_bytes)
+}
+
+pub(crate) fn estimate_batch_untracked_bytes(batch: &VectorBatch<'_>) -> usize {
+    let col_bytes = batch
+        .columns
+        .iter()
+        .map(ColumnVector::estimated_bytes)
+        .fold(0usize, usize::saturating_add);
+    col_bytes.saturating_add(batch_overhead_bytes(batch))
 }
 
 /// Tracks `Arc::as_ptr` addresses of shared dictionary value tables already accounted by a
@@ -675,17 +678,8 @@ impl SeenDictPtrs {
             untracked = untracked.saturating_add(u);
             tracked = tracked.saturating_add(t);
         }
-        let sel_bytes = batch.sel.as_ref().map_or(0, |s| s.len().saturating_mul(4));
-        let out_bytes = batch.outlier_rows.as_ref().map_or(0, |o| {
-            o.entries
-                .len()
-                .saturating_mul(20)
-                .saturating_add(o.buffers.untracked_bytes())
-        });
         (
-            untracked
-                .saturating_add(sel_bytes)
-                .saturating_add(out_bytes),
+            untracked.saturating_add(batch_overhead_bytes(batch)),
             tracked,
         )
     }

@@ -403,6 +403,46 @@ impl<'a> AvroLowerer<'a> {
         }
     }
 
+    fn parse_named_header(
+        &mut self,
+        entries: &[(String, usize)],
+        enclosing_ns: Option<&str>,
+        ptr: &str,
+        kind: &str,
+    ) -> Result<(String, Option<String>, String), SchemaError> {
+        let raw_name = Self::obj_get(entries, "name")
+            .and_then(|i| self.decode_str(i))
+            .ok_or_else(|| {
+                SchemaError::invalid(ptr, format!("Avro {kind} schema missing `name`"))
+            })?;
+        let explicit_ns = Self::obj_get(entries, "namespace").and_then(|i| self.decode_str(i));
+        let (name, ns, fullname) =
+            qualify_avro_name(&raw_name, explicit_ns.as_deref(), enclosing_ns, ptr)?;
+        if self.named_nodes.contains_key(&fullname) {
+            return Err(SchemaError::invalid(
+                ptr,
+                format!("duplicate Avro named type `{fullname}`"),
+            ));
+        }
+        Ok((name, ns, fullname))
+    }
+
+    fn register_named(
+        &mut self,
+        id: SchemaNodeId,
+        kind: &str,
+        name: &str,
+        fullname: String,
+        doc_str: Option<&str>,
+        default_lit: Option<u32>,
+    ) -> (SchemaNodeId, String, bool) {
+        self.doc
+            .set_named_meta(id, name, Some(&fullname), doc_str, default_lit);
+        let ukey = format!("{kind}:{fullname}");
+        self.named_nodes.insert(fullname, (id, ukey.clone()));
+        (id, ukey, true)
+    }
+
     fn lower_record(
         &mut self,
         entries: &[(String, usize)],
@@ -411,18 +451,8 @@ impl<'a> AvroLowerer<'a> {
         ptr: &str,
         doc_str: Option<String>,
     ) -> Result<(SchemaNodeId, String, bool), SchemaError> {
-        let raw_name = Self::obj_get(entries, "name")
-            .and_then(|i| self.decode_str(i))
-            .ok_or_else(|| SchemaError::invalid(ptr, "Avro record schema missing `name`"))?;
-        let explicit_ns = Self::obj_get(entries, "namespace").and_then(|i| self.decode_str(i));
         let (name, namespace, fullname) =
-            qualify_avro_name(&raw_name, explicit_ns.as_deref(), enclosing_ns, ptr)?;
-        if self.named_nodes.contains_key(&fullname) {
-            return Err(SchemaError::invalid(
-                ptr,
-                format!("duplicate Avro named type `{fullname}`"),
-            ));
-        }
+            self.parse_named_header(entries, enclosing_ns, ptr, "record")?;
         self.doc.check_node_budget(self.opts.max_nodes)?;
         let slot = self.doc.push_true()?;
         let ukey = format!("record:{fullname}");
@@ -524,18 +554,7 @@ impl<'a> AvroLowerer<'a> {
         ptr: &str,
         doc_str: Option<String>,
     ) -> Result<(SchemaNodeId, String, bool), SchemaError> {
-        let raw_name = Self::obj_get(entries, "name")
-            .and_then(|i| self.decode_str(i))
-            .ok_or_else(|| SchemaError::invalid(ptr, "Avro enum schema missing `name`"))?;
-        let explicit_ns = Self::obj_get(entries, "namespace").and_then(|i| self.decode_str(i));
-        let (name, _ns, fullname) =
-            qualify_avro_name(&raw_name, explicit_ns.as_deref(), enclosing_ns, ptr)?;
-        if self.named_nodes.contains_key(&fullname) {
-            return Err(SchemaError::invalid(
-                ptr,
-                format!("duplicate Avro named type `{fullname}`"),
-            ));
-        }
+        let (name, _ns, fullname) = self.parse_named_header(entries, enclosing_ns, ptr, "enum")?;
         let syms_idx = Self::obj_get(entries, "symbols")
             .ok_or_else(|| SchemaError::invalid(ptr, "Avro enum schema missing `symbols`"))?;
         let sym_nodes = self
@@ -584,11 +603,7 @@ impl<'a> AvroLowerer<'a> {
         };
         self.doc.check_node_budget(self.opts.max_nodes)?;
         let id = self.doc.push_enum(SchemaType::STRING, lits)?;
-        self.doc
-            .set_named_meta(id, &name, Some(&fullname), doc_str.as_deref(), default_lit);
-        let ukey = format!("enum:{fullname}");
-        self.named_nodes.insert(fullname, (id, ukey.clone()));
-        Ok((id, ukey, true))
+        Ok(self.register_named(id, "enum", &name, fullname, doc_str.as_deref(), default_lit))
     }
 
     fn lower_fixed(
@@ -599,18 +614,7 @@ impl<'a> AvroLowerer<'a> {
         logical: Option<&str>,
         doc_str: Option<String>,
     ) -> Result<(SchemaNodeId, String, bool), SchemaError> {
-        let raw_name = Self::obj_get(entries, "name")
-            .and_then(|i| self.decode_str(i))
-            .ok_or_else(|| SchemaError::invalid(ptr, "Avro fixed schema missing `name`"))?;
-        let explicit_ns = Self::obj_get(entries, "namespace").and_then(|i| self.decode_str(i));
-        let (name, _ns, fullname) =
-            qualify_avro_name(&raw_name, explicit_ns.as_deref(), enclosing_ns, ptr)?;
-        if self.named_nodes.contains_key(&fullname) {
-            return Err(SchemaError::invalid(
-                ptr,
-                format!("duplicate Avro named type `{fullname}`"),
-            ));
-        }
+        let (name, _ns, fullname) = self.parse_named_header(entries, enclosing_ns, ptr, "fixed")?;
         let size_raw = Self::obj_get(entries, "size")
             .and_then(|i| self.decode_i64(i))
             .ok_or_else(|| SchemaError::invalid(ptr, "Avro fixed schema missing integer `size`"))?;
@@ -632,11 +636,7 @@ impl<'a> AvroLowerer<'a> {
                 },
             )?
         };
-        self.doc
-            .set_named_meta(id, &name, Some(&fullname), doc_str.as_deref(), None);
-        let ukey = format!("fixed:{fullname}");
-        self.named_nodes.insert(fullname, (id, ukey.clone()));
-        Ok((id, ukey, true))
+        Ok(self.register_named(id, "fixed", &name, fullname, doc_str.as_deref(), None))
     }
 }
 

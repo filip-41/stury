@@ -24,8 +24,8 @@ use super::block::{
     BLK_ALT_STYLE, BLK_CONTAINER, BLK_CONTIGUOUS, BLK_HAS_NUL, BLK_IS_TIGHT, BLK_ORDERED,
     BLK_TASK_CHECK, BLK_TASK_ITEM, BlockEntry, BlockKind, BlockMachine, BlockSink, CalloutKind,
     ContainerFrame, ContainerKind, FrontmatterKind, HtmlBlockType, LineMeta, LineSpan,
-    MAX_FRONTMATTER_BYTES, SlugDedupTable, TableAlign, derive_hash_seed, is_frontmatter_body_valid,
-    parse_table_delim, slug_base, split_fence_info, split_fence_info_fast, split_table_row,
+    SlugDedupTable, TableAlign, derive_hash_seed, parse_table_delim, slug_base, split_fence_info,
+    split_fence_info_fast, split_table_row,
 };
 use super::inline::{FootnoteDefSet, RefLinkMap, normalize_ref_label};
 use super::inline_fast::{InlineEmitSink, InlineScratch, extract_plain_text};
@@ -1594,58 +1594,17 @@ fn run_spine_pass1(
     };
 
     // Frontmatter check at offset 0 (after BOM), bounded to 64 KiB.
-    if opts.frontmatter && pos < src.len() {
-        let init_end = src.len().min(MAX_FRONTMATTER_BYTES);
-        if pos < init_end {
-            let first_scan = kern_md::scan_line_end(&src[pos..init_end]);
-            let first_truncated = first_scan.end == kern_md::LineEnd::Eof
-                || (first_scan.end == kern_md::LineEnd::Cr
-                    && pos + first_scan.total_len == init_end
-                    && init_end < src.len());
-            if !first_truncated {
-                let first_line = &src_str[pos..pos + first_scan.content_len];
-                if let Some(fk) = FrontmatterKind::open_match(first_line) {
-                    let body_start = pos + first_scan.total_len;
-                    let search_end = body_start
-                        .saturating_add(MAX_FRONTMATTER_BYTES)
-                        .min(src.len());
-                    let (close_a, close_b) = fk.close_delims();
-                    let mut scan = body_start;
-                    let mut body_lines: Vec<&str> = Vec::new();
-                    while scan < search_end {
-                        let ls = kern_md::scan_line_end(&src[scan..search_end]);
-                        if search_end < src.len() && ls.end == kern_md::LineEnd::Eof {
-                            break;
-                        }
-                        let s = &src_str[scan..scan + ls.content_len];
-                        let trimmed = s.trim_end_matches([' ', '\t']);
-                        let truncated_at_limit = search_end < src.len()
-                            && ls.end == kern_md::LineEnd::Cr
-                            && scan + ls.total_len == search_end;
-                        if !truncated_at_limit && (trimmed == close_a || trimmed == close_b) {
-                            if is_frontmatter_body_valid(fk.lang(), &body_lines) {
-                                let body_end = scan;
-                                let close_end = scan + ls.total_len;
-                                sink.data.frontmatter = Some((
-                                    fk,
-                                    body_start as u32,
-                                    body_end as u32,
-                                    close_end as u32,
-                                ));
-                                pos = close_end;
-                                line_num = (body_lines.len() as u32) + 3;
-                            }
-                            break;
-                        }
-                        body_lines.push(s);
-                        scan += ls.total_len;
-                        if ls.end == kern_md::LineEnd::Eof {
-                            break;
-                        }
-                    }
-                }
-            }
-        }
+    if opts.frontmatter
+        && let Some((fk, fm, next_b, next_line)) = super::scan::probe_frontmatter_slice(src)
+    {
+        sink.data.frontmatter = Some((
+            fk,
+            fm.body_start as u32,
+            fm.body_end as u32,
+            fm.byte_end as u32,
+        ));
+        pos = next_b as usize;
+        line_num = next_line;
     }
 
     let mut machine = BlockMachine::new(sink, opts.max_depth);
@@ -1671,40 +1630,27 @@ fn run_spine_pass1(
         if let Some((fc, flen, strip_cols)) = machine.sink.data.top_fence_open.take()
             && strip_cols == 0
         {
-            if let Some((body_end_rel, after_close_rel)) =
-                kern_md::find_closing_fence(&src[pos..], fc, flen)
-            {
-                let body_end = pos + body_end_rel;
-                let after_close = pos + after_close_rel;
-                let has_nul = kern_md::memchr_byte(0, &src[pos..body_end]).is_some();
-                if let Some(leaf_idx) = machine.sink.data.cur_leaf {
-                    if has_nul {
-                        machine.sink.data.blocks[leaf_idx as usize].flags |= BLK_HAS_NUL;
-                    }
-                    machine.sink.data.cur_leaf_contiguous = true;
-                    machine.sink.data.cur_leaf_src_start = pos as u32;
-                    machine.sink.data.cur_leaf_src_end = body_end as u32;
-                    machine.sink.data.cur_leaf_ls_count = 0;
-                    machine.sink.saw_first_line_in_leaf = body_end > pos;
+            let (body_end, close_after) = match kern_md::find_closing_fence(&src[pos..], fc, flen) {
+                Some((b_rel, a_rel)) => (pos + b_rel, Some(pos + a_rel)),
+                None => (src.len(), None),
+            };
+            let has_nul = kern_md::memchr_byte(0, &src[pos..body_end]).is_some();
+            if let Some(leaf_idx) = machine.sink.data.cur_leaf {
+                if has_nul {
+                    machine.sink.data.blocks[leaf_idx as usize].flags |= BLK_HAS_NUL;
                 }
+                machine.sink.data.cur_leaf_contiguous = true;
+                machine.sink.data.cur_leaf_src_start = pos as u32;
+                machine.sink.data.cur_leaf_src_end = body_end as u32;
+                machine.sink.data.cur_leaf_ls_count = 0;
+                machine.sink.saw_first_line_in_leaf = body_end > pos;
+            }
+            if let Some(after_close) = close_after {
                 machine.sink.data.finalize_leaf(after_close as u32);
                 machine.close_top_fence_direct(after_close as u64, line_num)?;
                 pos = after_close;
                 line_num = line_num.saturating_add(1);
             } else {
-                // Unclosed fence runs to EOF: record contiguous span directly!
-                let body_end = src.len();
-                let has_nul = kern_md::memchr_byte(0, &src[pos..body_end]).is_some();
-                if let Some(leaf_idx) = machine.sink.data.cur_leaf {
-                    if has_nul {
-                        machine.sink.data.blocks[leaf_idx as usize].flags |= BLK_HAS_NUL;
-                    }
-                    machine.sink.data.cur_leaf_contiguous = true;
-                    machine.sink.data.cur_leaf_src_start = pos as u32;
-                    machine.sink.data.cur_leaf_src_end = body_end as u32;
-                    machine.sink.data.cur_leaf_ls_count = 0;
-                    machine.sink.saw_first_line_in_leaf = body_end > pos;
-                }
                 pos = body_end;
             }
         }
@@ -1737,6 +1683,43 @@ impl<'a, 'src, S: MarkdownSink> TapeInlineSink<'a, 'src, S> {
         {
             self.err = Some(e);
         }
+    }
+
+    #[inline(always)]
+    fn open_delim(&mut self, tag: &[u8], capped_lit: &'static [u8], style: Option<FactStyle>) {
+        if self.err.is_some() {
+            return;
+        }
+        if self.out.semantic_depth >= self.out.max_depth {
+            self.capped_stack.push(capped_lit);
+            let r = self.out.emit_text_no_nul(capped_lit);
+            self.capture(r);
+            return;
+        }
+        self.out.semantic_depth += 1;
+        let r = self.out.open_elem(tag, &[]).map(|idx| {
+            if let Some(st) = style {
+                self.out.set_style(idx, st);
+            }
+        });
+        self.capture(r);
+    }
+
+    #[inline(always)]
+    fn close_delim(&mut self) {
+        if self.err.is_some() {
+            return;
+        }
+        if let Some(lit) = self.capped_stack.pop() {
+            if !lit.is_empty() {
+                let r = self.out.emit_text_no_nul(lit);
+                self.capture(r);
+            }
+            return;
+        }
+        self.out.pop_depth();
+        let r = self.out.close_elem(self.end_off);
+        self.capture(r);
     }
 }
 
@@ -1850,106 +1833,40 @@ impl<'b, 'src, S: MarkdownSink> InlineEmitSink<'b> for TapeInlineSink<'_, 'src, 
 
     #[inline]
     fn on_open_em(&mut self, underscore: bool) {
-        if self.err.is_some() {
-            return;
-        }
-        if self.out.semantic_depth >= self.out.max_depth {
-            let lit: &'static [u8] = if underscore { b"_" } else { b"*" };
-            self.capped_stack.push(lit);
-            let r = self.out.emit_text_no_nul(lit);
-            self.capture(r);
-            return;
-        }
-        self.out.semantic_depth += 1;
-        let r = self.out.open_elem(b"em", &[]).map(|idx| {
-            if underscore {
-                self.out.set_style(idx, FactStyle::Underscore);
-            }
-        });
-        self.capture(r);
+        self.open_delim(
+            b"em",
+            if underscore { b"_" } else { b"*" },
+            underscore.then_some(FactStyle::Underscore),
+        );
     }
 
     #[inline]
     fn on_close_em(&mut self) {
-        if self.err.is_some() {
-            return;
-        }
-        if let Some(lit) = self.capped_stack.pop() {
-            let r = self.out.emit_text_no_nul(lit);
-            self.capture(r);
-            return;
-        }
-        self.out.pop_depth();
-        let r = self.out.close_elem(self.end_off);
-        self.capture(r);
+        self.close_delim();
     }
 
     #[inline]
     fn on_open_strong(&mut self, underscore: bool) {
-        if self.err.is_some() {
-            return;
-        }
-        if self.out.semantic_depth >= self.out.max_depth {
-            let lit: &'static [u8] = if underscore { b"__" } else { b"**" };
-            self.capped_stack.push(lit);
-            let r = self.out.emit_text_no_nul(lit);
-            self.capture(r);
-            return;
-        }
-        self.out.semantic_depth += 1;
-        let r = self.out.open_elem(b"strong", &[]).map(|idx| {
-            if underscore {
-                self.out.set_style(idx, FactStyle::Underscore);
-            }
-        });
-        self.capture(r);
+        self.open_delim(
+            b"strong",
+            if underscore { b"__" } else { b"**" },
+            underscore.then_some(FactStyle::Underscore),
+        );
     }
 
     #[inline]
     fn on_close_strong(&mut self) {
-        if self.err.is_some() {
-            return;
-        }
-        if let Some(lit) = self.capped_stack.pop() {
-            let r = self.out.emit_text_no_nul(lit);
-            self.capture(r);
-            return;
-        }
-        self.out.pop_depth();
-        let r = self.out.close_elem(self.end_off);
-        self.capture(r);
+        self.close_delim();
     }
 
     #[inline]
     fn on_open_del(&mut self, double: bool) {
-        if self.err.is_some() {
-            return;
-        }
-        if self.out.semantic_depth >= self.out.max_depth {
-            let lit: &'static [u8] = if double { b"~~" } else { b"~" };
-            self.capped_stack.push(lit);
-            let r = self.out.emit_text_no_nul(lit);
-            self.capture(r);
-            return;
-        }
-        self.out.semantic_depth += 1;
-        let r = self.out.open_elem(b"del", &[]).map(|_| ());
-        self.capture(r);
+        self.open_delim(b"del", if double { b"~~" } else { b"~" }, None);
     }
 
     #[inline]
     fn on_close_del(&mut self) {
-        if self.err.is_some() {
-            return;
-        }
-        if let Some(lit) = self.capped_stack.pop() {
-            let r = self.out.emit_text_no_nul(lit);
-            self.capture(r);
-            return;
-        }
-        self.out.pop_depth();
-        let r = self.out.close_elem(self.end_off);
-        self.capture(r);
+        self.close_delim();
     }
 
     #[inline]
@@ -1975,15 +1892,7 @@ impl<'b, 'src, S: MarkdownSink> InlineEmitSink<'b> for TapeInlineSink<'_, 'src, 
 
     #[inline]
     fn on_close_link(&mut self) {
-        if self.err.is_some() {
-            return;
-        }
-        if self.capped_stack.pop().is_some() {
-            return;
-        }
-        self.out.pop_depth();
-        let r = self.out.close_elem(self.end_off);
-        self.capture(r);
+        self.close_delim();
     }
 
     #[inline]
@@ -2081,13 +1990,7 @@ fn emit_spine<'src, S: MarkdownSink>(
     if let Some((fk, body_s, body_e, close_e)) = spine.frontmatter {
         out.last_src_end = 0;
         out.open_elem(b"frontmatter", &[(b"lang", fk.lang().as_bytes())])?;
-        let mut body = &src[body_s as usize..body_e as usize];
-        // Normalize trailing single newline so frontmatter payload matches existing contract.
-        if let Some(b) = body.strip_suffix(b"\n") {
-            body = b.strip_suffix(b"\r").unwrap_or(b);
-        } else if let Some(b) = body.strip_suffix(b"\r") {
-            body = b;
-        }
+        let body = &src[body_s as usize..body_e as usize];
         if !body.is_empty() {
             if kern_md::memchr_byte(b'\r', body).is_none() {
                 out.emit_text(body)?;
@@ -2569,90 +2472,51 @@ fn emit_spine<'src, S: MarkdownSink>(
                 )
                 .unwrap_or("");
                 let aligns: Vec<TableAlign> = parse_table_delim(delim_s).unwrap_or_default();
-                let col_count = aligns.len();
                 let first = entry.start_or_aux as usize;
                 let cnt = entry.end_or_count as usize;
+                let has_nul = (entry.flags & BLK_HAS_NUL) != 0;
 
                 out.last_src_end = bstart_u64;
                 out.open_elem(b"table", &[])?;
                 if cnt > 0 {
-                    // Header row (index 0).
-                    let hls = spine.line_spans[first];
-                    let hbytes = if hls.in_arena() {
-                        &spine.arena[hls.start as usize..hls.end() as usize]
-                    } else {
-                        src.get(hls.start as usize..hls.end() as usize)
-                            .unwrap_or(&[])
-                    };
-                    let hline = core::str::from_utf8(hbytes).unwrap_or("");
-                    let headers = split_table_row(hline);
                     out.open_elem(b"thead", &[])?;
-                    out.open_elem(b"tr", &[])?;
-                    for (ci, hcell) in headers.iter().enumerate().take(col_count) {
-                        let attr_arr;
-                        let attrs: &[(&[u8], &[u8])] = match aligns[ci].as_attr() {
-                            Some(a) => {
-                                attr_arr = [(b"align".as_slice(), a)];
-                                &attr_arr
-                            }
-                            None => &[],
-                        };
-                        out.open_elem(b"th", attrs)?;
-                        emit_inline_direct(
-                            &mut inline_scratch,
-                            hcell,
-                            (entry.flags & BLK_HAS_NUL) != 0,
-                            ref_opt,
-                            fn_opt,
-                            bend_u64,
-                            &mut tmp_buf,
-                            &mut tmp_str,
-                            out,
-                        )?;
-                        out.close_elem(bend_u64)?;
-                    }
-                    out.close_elem(bend_u64)?;
+                    emit_table_row(
+                        spine,
+                        src,
+                        first,
+                        b"th",
+                        true,
+                        &aligns,
+                        has_nul,
+                        bend_u64,
+                        &mut inline_scratch,
+                        ref_opt,
+                        fn_opt,
+                        &mut tmp_buf,
+                        &mut tmp_str,
+                        out,
+                    )?;
                     out.close_elem(bend_u64)?;
                 }
                 if cnt > 1 {
                     out.open_elem(b"tbody", &[])?;
                     for r in 1..cnt {
-                        let rls = spine.line_spans[first + r];
-                        let rbytes = if rls.in_arena() {
-                            &spine.arena[rls.start as usize..rls.end() as usize]
-                        } else {
-                            src.get(rls.start as usize..rls.end() as usize)
-                                .unwrap_or(&[])
-                        };
-                        let rline = core::str::from_utf8(rbytes).unwrap_or("");
-                        let row = split_table_row(rline);
-                        out.open_elem(b"tr", &[])?;
-                        for (ci, align) in aligns.iter().enumerate().take(col_count) {
-                            let attr_arr;
-                            let attrs: &[(&[u8], &[u8])] = match align.as_attr() {
-                                Some(a) => {
-                                    attr_arr = [(b"align".as_slice(), a)];
-                                    &attr_arr
-                                }
-                                None => &[],
-                            };
-                            out.open_elem(b"td", attrs)?;
-                            if let Some(cell) = row.get(ci) {
-                                emit_inline_direct(
-                                    &mut inline_scratch,
-                                    cell,
-                                    (entry.flags & BLK_HAS_NUL) != 0,
-                                    ref_opt,
-                                    fn_opt,
-                                    bend_u64,
-                                    &mut tmp_buf,
-                                    &mut tmp_str,
-                                    out,
-                                )?;
-                            }
-                            out.close_elem(bend_u64)?;
-                        }
-                        out.close_elem(bend_u64)?;
+                        emit_table_row(
+                            spine,
+                            src,
+                            first + r,
+                            b"td",
+                            false,
+                            &aligns,
+                            has_nul,
+                            bend_u64,
+                            &mut inline_scratch,
+                            ref_opt,
+                            fn_opt,
+                            &mut tmp_buf,
+                            &mut tmp_str,
+                            out,
+                        )?;
                     }
                     out.close_elem(bend_u64)?;
                 }
@@ -2670,6 +2534,66 @@ fn emit_spine<'src, S: MarkdownSink>(
         out.close_elem(eof_off)?;
     }
     out.close_doc(eof_off)
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn emit_table_row<'src, S: MarkdownSink>(
+    spine: &SpineData,
+    src: &'src [u8],
+    span_idx: usize,
+    cell_tag: &[u8],
+    is_header: bool,
+    aligns: &[TableAlign],
+    has_nul: bool,
+    bend_u64: u64,
+    inline_scratch: &mut InlineScratch,
+    ref_opt: Option<&RefLinkMap>,
+    fn_opt: Option<&FootnoteDefSet>,
+    tmp_buf: &mut Vec<u8>,
+    tmp_str: &mut String,
+    out: &mut TapeOut<'src, S>,
+) -> Result<(), EmitErr> {
+    let ls = spine.line_spans[span_idx];
+    let bytes = if ls.in_arena() {
+        &spine.arena[ls.start as usize..ls.end() as usize]
+    } else {
+        src.get(ls.start as usize..ls.end() as usize).unwrap_or(&[])
+    };
+    let line = core::str::from_utf8(bytes).unwrap_or("");
+    let cells = split_table_row(line);
+    let limit = if is_header {
+        cells.len().min(aligns.len())
+    } else {
+        aligns.len()
+    };
+    out.open_elem(b"tr", &[])?;
+    for (ci, align) in aligns.iter().enumerate().take(limit) {
+        let attr_arr;
+        let attrs: &[(&[u8], &[u8])] = match align.as_attr() {
+            Some(a) => {
+                attr_arr = [(b"align".as_slice(), a)];
+                &attr_arr
+            }
+            None => &[],
+        };
+        out.open_elem(cell_tag, attrs)?;
+        if let Some(cell) = cells.get(ci) {
+            emit_inline_direct(
+                inline_scratch,
+                cell,
+                has_nul,
+                ref_opt,
+                fn_opt,
+                bend_u64,
+                tmp_buf,
+                tmp_str,
+                out,
+            )?;
+        }
+        out.close_elem(bend_u64)?;
+    }
+    out.close_elem(bend_u64)
 }
 
 #[inline]

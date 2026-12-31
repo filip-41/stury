@@ -30,7 +30,9 @@ use stury::formats::csv::{CsvOptions, read_csv_batches};
 use stury::formats::parquet::{
     CompressionCodec, ParquetBatchWriter, ParquetWriteOptions, read_parquet_batches,
 };
-use stury::host::{InlineExecutor, NeverCancel, NoopClock, OwnedReadAt, ThreadPoolExecutor};
+use stury::host::{
+    Executor, InlineExecutor, NeverCancel, NoopClock, OwnedReadAt, ThreadPoolExecutor,
+};
 use stury::lang::sql::TableSchema;
 use stury::model::columnar::{
     ColumnData, ColumnVector, LogicalType, ScalarValue, TimeUnit, VectorBatch,
@@ -40,8 +42,23 @@ use stury::ops::query::{BatchTableSource, CsvTableSource, ParquetTableSource, Qu
 
 use super::{push_case, push_case_note, read_fixture, shared_read_at};
 use crate::r#gen::{NestedRows, Rng, make_utf8_col};
-use crate::model::CaseRecord;
+use crate::model::{CaseRecord, ToolMeasurement};
 use crate::timing::{BenchConfig, ProbeOutcome, measure_lib};
+
+fn measure_1t_mt(
+    stury_ver: &str,
+    len: u64,
+    cfg: BenchConfig,
+    pool: &ThreadPoolExecutor,
+    mut run: impl FnMut(&dyn Executor) -> ProbeOutcome,
+) -> Vec<ToolMeasurement> {
+    vec![
+        measure_lib("stury-1t", Some(stury_ver), len, cfg, || {
+            run(&InlineExecutor)
+        }),
+        measure_lib("stury", Some(stury_ver), len, cfg, || run(pool)),
+    ]
+}
 
 fn sum_i64_col(batches: &[VectorBatch<'_>], col: usize) -> (u64, i64) {
     let mut rows = 0u64;
@@ -83,52 +100,37 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
             delimiter: delim,
             ..CsvOptions::default()
         };
-        let entries = vec![
-            measure_lib("stury-1t", Some(stury_ver), len, cfg, || {
-                let (_, batches) = read_csv_batches(
-                    &bytes,
-                    opts.clone(),
-                    Some(&[3]),
-                    Vec::new(),
-                    &InlineExecutor,
-                    &NeverCancel,
-                )
-                .expect("stury delimited 1t");
-                let (rows, sum) = sum_i64_col(&batches, 0);
-                ProbeOutcome::checksum(rows ^ (sum as u64))
-            }),
-            measure_lib("stury", Some(stury_ver), len, cfg, || {
-                let (_, batches) = read_csv_batches(
-                    &bytes,
-                    opts.clone(),
-                    Some(&[3]),
-                    Vec::new(),
-                    &pool,
-                    &NeverCancel,
-                )
-                .expect("stury delimited mt");
-                let (rows, sum) = sum_i64_col(&batches, 0);
-                ProbeOutcome::checksum(rows ^ (sum as u64))
-            }),
-            measure_lib("csv", Some("1"), len, cfg, || {
-                let mut rb = csv::ReaderBuilder::new();
-                if let Some(d) = delim {
-                    rb.delimiter(d);
+        let mut entries = measure_1t_mt(stury_ver, len, cfg, &pool, |exec| {
+            let (_, batches) = read_csv_batches(
+                &bytes,
+                opts.clone(),
+                Some(&[3]),
+                Vec::new(),
+                exec,
+                &NeverCancel,
+            )
+            .expect("stury delimited");
+            let (rows, sum) = sum_i64_col(&batches, 0);
+            ProbeOutcome::checksum(rows ^ (sum as u64))
+        });
+        entries.push(measure_lib("csv", Some("1"), len, cfg, || {
+            let mut rb = csv::ReaderBuilder::new();
+            if let Some(d) = delim {
+                rb.delimiter(d);
+            }
+            let mut rdr = rb.from_reader(bytes.as_slice());
+            let mut rows = 0u64;
+            let mut sum = 0i64;
+            let mut rec = csv::ByteRecord::new();
+            while rdr.read_byte_record(&mut rec).expect("csv record") {
+                rows += 1;
+                if let Some(f) = rec.get(3) {
+                    let s = std::str::from_utf8(f).expect("utf8");
+                    sum = sum.wrapping_add(s.parse::<i64>().expect("i64"));
                 }
-                let mut rdr = rb.from_reader(bytes.as_slice());
-                let mut rows = 0u64;
-                let mut sum = 0i64;
-                let mut rec = csv::ByteRecord::new();
-                while rdr.read_byte_record(&mut rec).expect("csv record") {
-                    rows += 1;
-                    if let Some(f) = rec.get(3) {
-                        let s = std::str::from_utf8(f).expect("utf8");
-                        sum = sum.wrapping_add(s.parse::<i64>().expect("i64"));
-                    }
-                }
-                ProbeOutcome::checksum(rows ^ (sum as u64))
-            }),
-        ];
+            }
+            ProbeOutcome::checksum(rows ^ (sum as u64))
+        }));
         push_case(&mut cases, "tabular", case_id, desc, len, entries);
     }
 
@@ -138,49 +140,35 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
     {
         let pq_shared = Bytes::from(pq_bytes.clone());
         let pq_read_at = shared_read_at(&pq_bytes);
-        let entries = vec![
-            measure_lib("stury-1t", Some(stury_ver), pq_len, cfg, || {
-                let batches = read_parquet_batches(
-                    Arc::clone(&pq_read_at),
-                    None,
-                    Vec::new(),
-                    &InlineExecutor,
-                    &NeverCancel,
-                )
-                .expect("stury parquet 1t");
-                let (rows, sum) = sum_i64_col(&batches, 3);
-                ProbeOutcome::checksum(rows ^ (sum as u64))
-            }),
-            measure_lib("stury", Some(stury_ver), pq_len, cfg, || {
-                let batches = read_parquet_batches(
-                    Arc::clone(&pq_read_at),
-                    None,
-                    Vec::new(),
-                    &pool,
-                    &NeverCancel,
-                )
-                .expect("stury parquet mt");
-                let (rows, sum) = sum_i64_col(&batches, 3);
-                ProbeOutcome::checksum(rows ^ (sum as u64))
-            }),
-            measure_lib("parquet-rs", Some("60"), pq_len, cfg, || {
-                let reader = ParquetRecordBatchReaderBuilder::try_new(pq_shared.clone())
-                    .expect("pq builder")
-                    .build()
-                    .expect("pq build");
-                let mut rows = 0u64;
-                let mut sum = 0i64;
-                for batch in reader {
-                    let batch = batch.expect("pq batch");
-                    rows += batch.num_rows() as u64;
-                    let col = batch.column(3).as_primitive::<Int64Type>();
-                    for v in col.values() {
-                        sum = sum.wrapping_add(*v);
-                    }
+        let mut entries = measure_1t_mt(stury_ver, pq_len, cfg, &pool, |exec| {
+            let batches = read_parquet_batches(
+                Arc::clone(&pq_read_at),
+                None,
+                Vec::new(),
+                exec,
+                &NeverCancel,
+            )
+            .expect("stury parquet");
+            let (rows, sum) = sum_i64_col(&batches, 3);
+            ProbeOutcome::checksum(rows ^ (sum as u64))
+        });
+        entries.push(measure_lib("parquet-rs", Some("60"), pq_len, cfg, || {
+            let reader = ParquetRecordBatchReaderBuilder::try_new(pq_shared.clone())
+                .expect("pq builder")
+                .build()
+                .expect("pq build");
+            let mut rows = 0u64;
+            let mut sum = 0i64;
+            for batch in reader {
+                let batch = batch.expect("pq batch");
+                rows += batch.num_rows() as u64;
+                let col = batch.column(3).as_primitive::<Int64Type>();
+                for v in col.values() {
+                    sum = sum.wrapping_add(*v);
                 }
-                ProbeOutcome::checksum(rows ^ (sum as u64))
-            }),
-        ];
+            }
+            ProbeOutcome::checksum(rows ^ (sum as u64))
+        }));
         push_case(
             &mut cases,
             "tabular",
@@ -270,29 +258,14 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
         ];
 
         for (case_id, desc, sql) in queries {
-            let mut entries = Vec::new();
-            entries.push(measure_lib(
-                "stury-1t",
-                Some(stury_ver),
-                pq_len,
-                cfg,
-                || {
-                    let res = QueryEngine::new()
-                        .with_primary(Arc::clone(&pq_src))
-                        .with_table("dim", Arc::clone(&dim_src))
-                        .query_sql_serial(sql)
-                        .expect("sql 1t");
-                    ProbeOutcome::checksum(hash_sql_rows(&res.rows()))
-                },
-            ));
-            entries.push(measure_lib("stury", Some(stury_ver), pq_len, cfg, || {
+            let entries = measure_1t_mt(stury_ver, pq_len, cfg, &pool, |exec| {
                 let res = QueryEngine::new()
                     .with_primary(Arc::clone(&pq_src))
                     .with_table("dim", Arc::clone(&dim_src))
-                    .query_sql(sql, &pool, &NeverCancel, &NoopClock)
-                    .expect("sql mt");
+                    .query_sql(sql, exec, &NeverCancel, &NoopClock)
+                    .expect("sql");
                 ProbeOutcome::checksum(hash_sql_rows(&res.rows()))
-            }));
+            });
             push_case(&mut cases, "tabular", case_id, desc, pq_len, entries);
         }
     }
@@ -305,41 +278,12 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
         let nested_shared = Bytes::from(nested_pq.clone());
 
         // 6a. Read
-        let mut entries = Vec::new();
-        entries.push(measure_lib(
-            "stury-1t",
-            Some(stury_ver),
-            nested_len,
-            cfg,
-            || {
-                let batches = read_parquet_batches(
-                    Arc::clone(&nested_ra),
-                    None,
-                    Vec::new(),
-                    &InlineExecutor,
-                    &NeverCancel,
-                )
-                .expect("stury nested pq 1t");
-                ProbeOutcome::checksum(checksum_stury_nested(&batches))
-            },
-        ));
-        entries.push(measure_lib(
-            "stury",
-            Some(stury_ver),
-            nested_len,
-            cfg,
-            || {
-                let batches = read_parquet_batches(
-                    Arc::clone(&nested_ra),
-                    None,
-                    Vec::new(),
-                    &pool,
-                    &NeverCancel,
-                )
-                .expect("stury nested pq mt");
-                ProbeOutcome::checksum(checksum_stury_nested(&batches))
-            },
-        ));
+        let mut entries = measure_1t_mt(stury_ver, nested_len, cfg, &pool, |exec| {
+            let batches =
+                read_parquet_batches(Arc::clone(&nested_ra), None, Vec::new(), exec, &NeverCancel)
+                    .expect("stury nested pq");
+            ProbeOutcome::checksum(checksum_stury_nested(&batches))
+        });
         entries.push(measure_lib(
             "parquet-rs",
             Some("60"),
@@ -598,57 +542,43 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
         let orc_len = orc_bytes.len() as u64;
         let orc_shared = Bytes::from(orc_bytes.clone());
         let orc_reader: Arc<dyn stury::host::ReadAt> = Arc::new(OwnedReadAt::from_vec(orc_bytes));
-        let entries = vec![
-            measure_lib("stury-1t", Some(stury_ver), orc_len, cfg, || {
-                let batches = stury::formats::orc::read_orc_batches(
-                    Arc::clone(&orc_reader),
-                    Some(vec![3]),
-                    Vec::new(),
-                    &InlineExecutor,
-                    &NeverCancel,
-                )
-                .expect("stury orc 1t");
-                let (rows, sum) = sum_i64_col(&batches, 0);
-                ProbeOutcome::checksum(rows ^ (sum as u64))
-            }),
-            measure_lib("stury", Some(stury_ver), orc_len, cfg, || {
-                let batches = stury::formats::orc::read_orc_batches(
-                    Arc::clone(&orc_reader),
-                    Some(vec![3]),
-                    Vec::new(),
-                    &pool,
-                    &NeverCancel,
-                )
-                .expect("stury orc mt");
-                let (rows, sum) = sum_i64_col(&batches, 0);
-                ProbeOutcome::checksum(rows ^ (sum as u64))
-            }),
-            measure_lib("orc-rust", Some("0.9"), orc_len, cfg, || {
-                let builder = orc_rust::ArrowReaderBuilder::try_new(orc_shared.clone())
-                    .expect("orc-rust builder");
-                let mask = orc_rust::projection::ProjectionMask::named_roots(
-                    builder.file_metadata().root_data_type(),
-                    &["score"],
-                );
-                let reader = builder.with_projection(mask).build();
-                let mut rows = 0u64;
-                let mut sum = 0i64;
-                for batch in reader {
-                    let batch = batch.expect("orc-rust batch");
-                    rows += batch.num_rows() as u64;
-                    let col = batch
-                        .column(0)
-                        .as_any()
-                        .downcast_ref::<arrow_array_59::Int64Array>()
-                        .expect("orc-rust Int64Array");
-                    debug_assert_eq!(arrow_array_59::Array::null_count(col), 0);
-                    for &v in col.values() {
-                        sum = sum.wrapping_add(v);
-                    }
+        let mut entries = measure_1t_mt(stury_ver, orc_len, cfg, &pool, |exec| {
+            let batches = stury::formats::orc::read_orc_batches(
+                Arc::clone(&orc_reader),
+                Some(vec![3]),
+                Vec::new(),
+                exec,
+                &NeverCancel,
+            )
+            .expect("stury orc");
+            let (rows, sum) = sum_i64_col(&batches, 0);
+            ProbeOutcome::checksum(rows ^ (sum as u64))
+        });
+        entries.push(measure_lib("orc-rust", Some("0.9"), orc_len, cfg, || {
+            let builder = orc_rust::ArrowReaderBuilder::try_new(orc_shared.clone())
+                .expect("orc-rust builder");
+            let mask = orc_rust::projection::ProjectionMask::named_roots(
+                builder.file_metadata().root_data_type(),
+                &["score"],
+            );
+            let reader = builder.with_projection(mask).build();
+            let mut rows = 0u64;
+            let mut sum = 0i64;
+            for batch in reader {
+                let batch = batch.expect("orc-rust batch");
+                rows += batch.num_rows() as u64;
+                let col = batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<arrow_array_59::Int64Array>()
+                    .expect("orc-rust Int64Array");
+                debug_assert_eq!(arrow_array_59::Array::null_count(col), 0);
+                for &v in col.values() {
+                    sum = sum.wrapping_add(v);
                 }
-                ProbeOutcome::checksum(rows ^ (sum as u64))
-            }),
-        ];
+            }
+            ProbeOutcome::checksum(rows ^ (sum as u64))
+        }));
         push_case(
             &mut cases,
             "tabular",
@@ -676,38 +606,24 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
         )
         .map_err(|e| format!("open table.sqlite: {e}"))?;
-        let entries = vec![
-            measure_lib("stury-1t", Some(stury_ver), sq_len, cfg, || {
-                let (_names, _schema, batches) = sq_db
-                    .read_table_batches_projected(
-                        &sq_tbl,
-                        Some(&[3]),
-                        &InlineExecutor,
-                        &NeverCancel,
-                    )
-                    .expect("stury sqlite 1t read");
-                let (rows, sum) = sum_i64_col(&batches, 0);
-                ProbeOutcome::checksum(rows ^ (sum as u64))
-            }),
-            measure_lib("stury", Some(stury_ver), sq_len, cfg, || {
-                let (_names, _schema, batches) = sq_db
-                    .read_table_batches_projected(&sq_tbl, Some(&[3]), &pool, &NeverCancel)
-                    .expect("stury sqlite mt read");
-                let (rows, sum) = sum_i64_col(&batches, 0);
-                ProbeOutcome::checksum(rows ^ (sum as u64))
-            }),
-            measure_lib("rusqlite", Some("0.44"), sq_len, cfg, || {
-                let mut stmt = conn.prepare_cached("SELECT score FROM t").expect("prepare");
-                let mut q = stmt.query([]).expect("query");
-                let mut rows = 0u64;
-                let mut sum = 0i64;
-                while let Some(r) = q.next().expect("row") {
-                    rows += 1;
-                    sum = sum.wrapping_add(r.get::<_, i64>(0).expect("score"));
-                }
-                ProbeOutcome::checksum(rows ^ (sum as u64))
-            }),
-        ];
+        let mut entries = measure_1t_mt(stury_ver, sq_len, cfg, &pool, |exec| {
+            let (_names, _schema, batches) = sq_db
+                .read_table_batches_projected(&sq_tbl, Some(&[3]), exec, &NeverCancel)
+                .expect("stury sqlite read");
+            let (rows, sum) = sum_i64_col(&batches, 0);
+            ProbeOutcome::checksum(rows ^ (sum as u64))
+        });
+        entries.push(measure_lib("rusqlite", Some("0.44"), sq_len, cfg, || {
+            let mut stmt = conn.prepare_cached("SELECT score FROM t").expect("prepare");
+            let mut q = stmt.query([]).expect("query");
+            let mut rows = 0u64;
+            let mut sum = 0i64;
+            while let Some(r) = q.next().expect("row") {
+                rows += 1;
+                sum = sum.wrapping_add(r.get::<_, i64>(0).expect("score"));
+            }
+            ProbeOutcome::checksum(rows ^ (sum as u64))
+        }));
         push_case(
             &mut cases,
             "tabular",

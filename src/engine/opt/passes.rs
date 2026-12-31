@@ -3126,6 +3126,8 @@ fn can_transfer_join_pred(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ir::{SortKey, WindowFrame, WindowSpec};
+    use crate::model::columnar::{ColumnStats, IndexStats, ScanPredicate, TableStats};
     use alloc::vec;
 
     fn mk_scan(plan: &mut PlanArena, name: &str, cols: &[(&str, LogicalType)]) -> PlanId {
@@ -3142,12 +3144,73 @@ mod tests {
         )
     }
 
-    fn mk_filter(plan: &mut PlanArena, input: PlanId, predicate: ExprId) -> PlanId {
+    fn mk_same_schema(plan: &mut PlanArena, input: PlanId, op: PlanOp) -> PlanId {
         let n = plan.node(input).unwrap();
         let (schema, names) = (n.output_schema.clone(), n.output_names.clone());
+        plan.add_named_node(EvalDialect::Sql3vl, op, schema, names)
+    }
+
+    fn mk_filter(plan: &mut PlanArena, input: PlanId, predicate: ExprId) -> PlanId {
+        mk_same_schema(plan, input, PlanOp::Filter { input, predicate })
+    }
+
+    fn mk_limit(
+        plan: &mut PlanArena,
+        input: PlanId,
+        limit: Option<usize>,
+        offset: usize,
+    ) -> PlanId {
+        mk_same_schema(
+            plan,
+            input,
+            PlanOp::Limit {
+                input,
+                limit,
+                offset,
+            },
+        )
+    }
+
+    fn mk_sort(plan: &mut PlanArena, input: PlanId, keys: Vec<SortKey>) -> PlanId {
+        mk_same_schema(plan, input, PlanOp::Sort { input, keys })
+    }
+
+    fn mk_project(
+        plan: &mut PlanArena,
+        input: PlanId,
+        exprs: Vec<ExprId>,
+        cols: &[(&str, LogicalType)],
+    ) -> PlanId {
         plan.add_named_node(
             EvalDialect::Sql3vl,
-            PlanOp::Filter { input, predicate },
+            PlanOp::Project { input, exprs },
+            cols.iter().map(|(_, t)| t.clone()).collect(),
+            cols.iter().map(|(n, _)| String::from(*n)).collect(),
+        )
+    }
+
+    fn mk_agg(
+        plan: &mut PlanArena,
+        input: PlanId,
+        spec: AggregateSpec,
+        cols: &[(&str, LogicalType)],
+    ) -> PlanId {
+        plan.add_named_node(
+            EvalDialect::Sql3vl,
+            PlanOp::HashAggregate { input, spec },
+            cols.iter().map(|(_, t)| t.clone()).collect(),
+            cols.iter().map(|(n, _)| String::from(*n)).collect(),
+        )
+    }
+
+    fn mk_window(plan: &mut PlanArena, input: PlanId, spec: WindowSpec, out_name: &str) -> PlanId {
+        let n = plan.node(input).unwrap();
+        let (mut schema, mut names) = (n.output_schema.clone(), n.output_names.clone());
+        schema.push(LogicalType::Int64);
+        names.push(String::from(out_name));
+        plan.add_named_node(
+            EvalDialect::Sql3vl,
+            PlanOp::Window { input, spec },
             schema,
             names,
         )
@@ -3159,7 +3222,7 @@ mod tests {
         e.binary(op, c, l)
     }
 
-    fn scan_preds(plan: &PlanArena, id: PlanId) -> &[crate::model::columnar::ScanPredicate] {
+    fn scan_preds(plan: &PlanArena, id: PlanId) -> &[ScanPredicate] {
         let PlanOp::Scan {
             pushed_predicates, ..
         } = &plan.node(id).unwrap().op
@@ -3250,14 +3313,11 @@ mod tests {
                 ("val", LogicalType::Float64),
             ],
         );
-        let agg = plan.add_named_node(
-            EvalDialect::Sql3vl,
-            PlanOp::HashAggregate {
-                input: scan,
-                spec: AggregateSpec::new(Vec::new(), vec![AggOp::CountStar]),
-            },
-            vec![LogicalType::Int64],
-            vec![String::from("cnt")],
+        let agg = mk_agg(
+            &mut plan,
+            scan,
+            AggregateSpec::new(Vec::new(), vec![AggOp::CountStar]),
+            &[("cnt", LogicalType::Int64)],
         );
         plan.set_root(agg);
         let stats = run_passes(&mut plan, &OptimizerConfig::default());
@@ -3268,31 +3328,12 @@ mod tests {
 
     #[test]
     fn scan_limit_pushdown_and_table_stats_join_reorder() {
-        use crate::model::columnar::{ColumnStats, IndexStats, TableStats};
-
         // 1. Limit(Project(Scan)) with offset=0 pushes limit into Scan and drops Limit.
         let mut p = PlanArena::new();
         let sc = mk_scan(&mut p, "t", &[("a", LogicalType::Int64)]);
         let add = col_cmp_i64(&mut p, 0, BinaryOp::Add, 1);
-        let pr = p.add_named_node(
-            EvalDialect::Sql3vl,
-            PlanOp::Project {
-                input: sc,
-                exprs: vec![add],
-            },
-            vec![LogicalType::Int64],
-            vec!["x".into()],
-        );
-        let lim = p.add_named_node(
-            EvalDialect::Sql3vl,
-            PlanOp::Limit {
-                input: pr,
-                limit: Some(5),
-                offset: 0,
-            },
-            vec![LogicalType::Int64],
-            vec!["x".into()],
-        );
+        let pr = mk_project(&mut p, sc, vec![add], &[("x", LogicalType::Int64)]);
+        let lim = mk_limit(&mut p, pr, Some(5), 0);
         p.set_root(lim);
         run_passes(&mut p, &OptimizerConfig::default());
         assert_eq!(p.root(), Some(pr));
@@ -3304,16 +3345,7 @@ mod tests {
         // 2. Limit(Scan) with offset > 0 pushes cap = offset + limit and preserves Limit.
         let mut p2 = PlanArena::new();
         let sc2 = mk_scan(&mut p2, "t", &[("a", LogicalType::Int64)]);
-        let lim2 = p2.add_named_node(
-            EvalDialect::Sql3vl,
-            PlanOp::Limit {
-                input: sc2,
-                limit: Some(5),
-                offset: 10,
-            },
-            vec![LogicalType::Int64],
-            vec!["a".into()],
-        );
+        let lim2 = mk_limit(&mut p2, sc2, Some(5), 10);
         p2.set_root(lim2);
         run_passes(&mut p2, &OptimizerConfig::default());
         assert_eq!(p2.root(), Some(lim2));
@@ -3444,7 +3476,6 @@ mod tests {
 
     #[test]
     fn pushdown_through_window_union_distinct_and_sort() {
-        use crate::ir::{SortKey, WindowFrame, WindowSpec};
         let def = OptimizerConfig::default();
 
         // 1. Window: partition_by predicate pushes into Scan; non-partition stays above.
@@ -3454,19 +3485,16 @@ mod tests {
             "emp",
             &[("dept", LogicalType::Int64), ("sal", LogicalType::Int64)],
         );
-        let win = pw.add_named_node(
-            EvalDialect::Sql3vl,
-            PlanOp::Window {
-                input: sc,
-                spec: WindowSpec::new(
-                    vec![0],
-                    vec![SortKey::desc(1)],
-                    WindowFrame::default(),
-                    vec![WindowOp::RowNumber],
-                ),
-            },
-            vec![LogicalType::Int64; 3],
-            vec!["dept".into(), "sal".into(), "rn".into()],
+        let win = mk_window(
+            &mut pw,
+            sc,
+            WindowSpec::new(
+                vec![0],
+                vec![SortKey::desc(1)],
+                WindowFrame::default(),
+                vec![WindowOp::RowNumber],
+            ),
+            "rn",
         );
         let (p_dept, p_sal) = (
             col_cmp_i64(&mut pw, 0, BinaryOp::Eq, 5),
@@ -3491,16 +3519,15 @@ mod tests {
             mk_scan(&mut pu, "u1", &[("x", LogicalType::Int64)]),
             mk_scan(&mut pu, "u2", &[("x", LogicalType::Int64)]),
         );
-        let un = pu.add_named_node(
-            EvalDialect::Sql3vl,
+        let un = mk_same_schema(
+            &mut pu,
+            s1,
             PlanOp::SetOp {
                 kind: SetOpKind::Union,
                 left: s1,
                 right: s2,
                 all: true,
             },
-            vec![LogicalType::Int64],
-            vec!["x".into()],
         );
         let px = col_cmp_i64(&mut pu, 0, BinaryOp::Gt, 10);
         let fu = mk_filter(&mut pu, un, px);
@@ -3522,24 +3549,15 @@ mod tests {
             "ds",
             &[("k", LogicalType::Int64), ("v", LogicalType::Utf8)],
         );
-        let dist = pds.add_named_node(
-            EvalDialect::Sql3vl,
+        let dist = mk_same_schema(
+            &mut pds,
+            sds,
             PlanOp::Distinct {
                 input: sds,
                 on_cols: Vec::new(),
             },
-            vec![LogicalType::Int64, LogicalType::Utf8],
-            vec!["k".into(), "v".into()],
         );
-        let srt = pds.add_named_node(
-            EvalDialect::Sql3vl,
-            PlanOp::Sort {
-                input: dist,
-                keys: vec![SortKey::asc(0)],
-            },
-            vec![LogicalType::Int64, LogicalType::Utf8],
-            vec!["k".into(), "v".into()],
-        );
+        let srt = mk_sort(&mut pds, dist, vec![SortKey::asc(0)]);
         let pk = col_cmp_i64(&mut pds, 0, BinaryOp::Ge, 7);
         let fds = mk_filter(&mut pds, srt, pk);
         pds.set_root(fds);
@@ -3553,48 +3571,31 @@ mod tests {
 
     #[test]
     fn top_n_window_elim_handles_payloads_distinct_on_and_refuses_rank() {
-        use crate::ir::{SortKey, WindowFrame, WindowSpec};
         let def = OptimizerConfig::default();
 
         // 1. Unpartitioned ROW_NUMBER() <= 5 with dead `rn` -> TopK.
         let mut p1 = PlanArena::new();
-        let sc1 = mk_scan(
+        let cols1 = [
+            ("k", LogicalType::Int64),
+            ("name", LogicalType::Utf8),
+            ("score", LogicalType::Float64),
+        ];
+        let sc1 = mk_scan(&mut p1, "t", &cols1);
+        let w1 = mk_window(
             &mut p1,
-            "t",
-            &[
-                ("k", LogicalType::Int64),
-                ("name", LogicalType::Utf8),
-                ("score", LogicalType::Float64),
-            ],
-        );
-        let w1 = p1.add_named_node(
-            EvalDialect::Sql3vl,
-            PlanOp::Window {
-                input: sc1,
-                spec: WindowSpec::new(
-                    Vec::new(),
-                    vec![SortKey::desc(2)],
-                    WindowFrame::default(),
-                    vec![WindowOp::RowNumber],
-                ),
-            },
-            vec![
-                LogicalType::Int64,
-                LogicalType::Utf8,
-                LogicalType::Float64,
-                LogicalType::Int64,
-            ],
-            vec!["k".into(), "name".into(), "score".into(), "rn".into()],
+            sc1,
+            WindowSpec::new(
+                Vec::new(),
+                vec![SortKey::desc(2)],
+                WindowFrame::default(),
+                vec![WindowOp::RowNumber],
+            ),
+            "rn",
         );
         let pred = col_cmp_i64(&mut p1, 3, BinaryOp::Le, 5);
         let f1 = mk_filter(&mut p1, w1, pred);
         let exprs = [0u32, 1, 2].map(|c| p1.exprs_mut().col(ColId(c))).to_vec();
-        let pr1 = p1.add_named_node(
-            EvalDialect::Sql3vl,
-            PlanOp::Project { input: f1, exprs },
-            vec![LogicalType::Int64, LogicalType::Utf8, LogicalType::Float64],
-            vec!["k".into(), "name".into(), "score".into()],
-        );
+        let pr1 = mk_project(&mut p1, f1, exprs, &cols1);
         p1.set_root(pr1);
         assert_eq!(run_passes(&mut p1, &def).top_n_windows_eliminated, 1);
         assert!(matches!(
@@ -3613,31 +3614,25 @@ mod tests {
                 ("o2", LogicalType::Int64),
             ],
         );
-        let w2 = p2.add_named_node(
-            EvalDialect::Sql3vl,
-            PlanOp::Window {
-                input: sc2,
-                spec: WindowSpec::new(
-                    vec![0],
-                    vec![SortKey::asc(0), SortKey::desc(1), SortKey::asc(2)],
-                    WindowFrame::default(),
-                    vec![WindowOp::RowNumber],
-                ),
-            },
-            vec![LogicalType::Int64; 4],
-            vec!["k".into(), "o1".into(), "o2".into(), "rn".into()],
+        let w2 = mk_window(
+            &mut p2,
+            sc2,
+            WindowSpec::new(
+                vec![0],
+                vec![SortKey::asc(0), SortKey::desc(1), SortKey::asc(2)],
+                WindowFrame::default(),
+                vec![WindowOp::RowNumber],
+            ),
+            "rn",
         );
         let eq2 = col_cmp_i64(&mut p2, 3, BinaryOp::Eq, 1);
         let f2 = mk_filter(&mut p2, w2, eq2);
         let exprs2 = [0u32, 1].map(|c| p2.exprs_mut().col(ColId(c))).to_vec();
-        let pr2 = p2.add_named_node(
-            EvalDialect::Sql3vl,
-            PlanOp::Project {
-                input: f2,
-                exprs: exprs2,
-            },
-            vec![LogicalType::Int64; 2],
-            vec!["k".into(), "o1".into()],
+        let pr2 = mk_project(
+            &mut p2,
+            f2,
+            exprs2,
+            &[("k", LogicalType::Int64), ("o1", LogicalType::Int64)],
         );
         p2.set_root(pr2);
         assert_eq!(run_passes(&mut p2, &def).top_n_windows_eliminated, 1);
@@ -3650,19 +3645,16 @@ mod tests {
         for op in [WindowOp::Rank, WindowOp::DenseRank] {
             let mut pr = PlanArena::new();
             let scr = mk_scan(&mut pr, "tr", &[("x", LogicalType::Int64)]);
-            let wr = pr.add_named_node(
-                EvalDialect::Sql3vl,
-                PlanOp::Window {
-                    input: scr,
-                    spec: WindowSpec::new(
-                        Vec::new(),
-                        vec![SortKey::desc(0)],
-                        WindowFrame::default(),
-                        vec![op],
-                    ),
-                },
-                vec![LogicalType::Int64; 2],
-                vec!["x".into(), "rk".into()],
+            let wr = mk_window(
+                &mut pr,
+                scr,
+                WindowSpec::new(
+                    Vec::new(),
+                    vec![SortKey::desc(0)],
+                    WindowFrame::default(),
+                    vec![op],
+                ),
+                "rk",
             );
             let pred_r = col_cmp_i64(&mut pr, 1, BinaryOp::Le, 5);
             let fr = mk_filter(&mut pr, wr, pred_r);
@@ -3761,57 +3753,43 @@ mod tests {
             pivot_static_limit: 1,
             ..def
         };
-        let mut p3 = PlanArena::new();
-        let sc3 = mk_scan(
-            &mut p3,
-            "events",
-            &[("cat", LogicalType::Int64), ("part", LogicalType::Int64)],
-        );
-        let piv3 = p3.add_node(
-            EvalDialect::Sql3vl,
-            PlanOp::Pivot {
-                input: sc3,
+        let expected_names: Vec<String> =
+            ["cat", "0", "1", "2"].into_iter().map(Into::into).collect();
+        for named in [false, true] {
+            let mut pk = PlanArena::new();
+            let sc = mk_scan(
+                &mut pk,
+                "events",
+                &[("cat", LogicalType::Int64), ("part", LogicalType::Int64)],
+            );
+            let op = PlanOp::Pivot {
+                input: sc,
                 on_col: 1,
                 in_values: in_vals.clone(),
                 group_by: vec![0],
                 aggs: vec![(AggOp::CountStar, "cnt".into())],
                 dynamic: true,
-            },
-            vec![LogicalType::Int64; 4],
-        );
-        p3.set_root(piv3);
-        run_passes(&mut p3, &cfg1);
-        assert!(matches!(
-            p3.node(p3.root().unwrap()).unwrap().op,
-            PlanOp::Pivot { .. }
-        ));
-
-        let mut p4 = PlanArena::new();
-        let sc4 = mk_scan(
-            &mut p4,
-            "events",
-            &[("cat", LogicalType::Int64), ("part", LogicalType::Int64)],
-        );
-        let expected_names: Vec<String> =
-            ["cat", "0", "1", "2"].into_iter().map(Into::into).collect();
-        let piv4 = p4.add_named_node(
-            EvalDialect::Sql3vl,
-            PlanOp::Pivot {
-                input: sc4,
-                on_col: 1,
-                in_values: in_vals,
-                group_by: vec![0],
-                aggs: vec![(AggOp::CountStar, "cnt".into())],
-                dynamic: true,
-            },
-            vec![LogicalType::Int64; 4],
-            expected_names.clone(),
-        );
-        p4.set_root(piv4);
-        run_passes(&mut p4, &cfg1);
-        let r4 = p4.node(p4.root().unwrap()).unwrap();
-        assert!(matches!(r4.op, PlanOp::Project { .. }));
-        assert_eq!(r4.output_names, expected_names);
+            };
+            let piv = if named {
+                pk.add_named_node(
+                    EvalDialect::Sql3vl,
+                    op,
+                    vec![LogicalType::Int64; 4],
+                    expected_names.clone(),
+                )
+            } else {
+                pk.add_node(EvalDialect::Sql3vl, op, vec![LogicalType::Int64; 4])
+            };
+            pk.set_root(piv);
+            run_passes(&mut pk, &cfg1);
+            let root = pk.node(pk.root().unwrap()).unwrap();
+            if named {
+                assert!(matches!(root.op, PlanOp::Project { .. }));
+                assert_eq!(root.output_names, expected_names);
+            } else {
+                assert!(matches!(root.op, PlanOp::Pivot { .. }));
+            }
+        }
     }
 
     #[test]
@@ -3849,15 +3827,7 @@ mod tests {
         for _ in 0..depth {
             expr = p.exprs_mut().binary(BinaryOp::Add, expr, one);
         }
-        let proj = p.add_named_node(
-            EvalDialect::Sql3vl,
-            PlanOp::Project {
-                input: sc,
-                exprs: vec![expr],
-            },
-            vec![LogicalType::Int64],
-            vec!["a".into()],
-        );
+        let proj = mk_project(&mut p, sc, vec![expr], &[("a", LogicalType::Int64)]);
         p.set_root(proj);
         super::super::typecheck_plan(&mut p);
         assert_eq!(
@@ -3894,35 +3864,15 @@ mod tests {
         );
         let div_zero = e.binary(BinaryOp::Div, one, zero);
         let guard = e.case_expr(&[(is_null, div_zero)], Some(one));
-        let inner_proj = p.add_named_node(
-            EvalDialect::Sql3vl,
-            PlanOp::Project {
-                input: join,
-                exprs: vec![x_col, guard],
-            },
-            vec![LogicalType::Int64; 2],
-            vec!["x".into(), "guard".into()],
+        let inner_proj = mk_project(
+            &mut p,
+            join,
+            vec![x_col, guard],
+            &[("x", LogicalType::Int64), ("guard", LogicalType::Int64)],
         );
-        let lim = p.add_named_node(
-            EvalDialect::Sql3vl,
-            PlanOp::Limit {
-                input: inner_proj,
-                offset: 0,
-                limit: Some(10),
-            },
-            vec![LogicalType::Int64; 2],
-            vec!["x".into(), "guard".into()],
-        );
+        let lim = mk_limit(&mut p, inner_proj, Some(10), 0);
         let out_x = p.exprs_mut().col(ColId(0));
-        let outer_proj = p.add_named_node(
-            EvalDialect::Sql3vl,
-            PlanOp::Project {
-                input: lim,
-                exprs: vec![out_x],
-            },
-            vec![LogicalType::Int64],
-            vec!["x".into()],
-        );
+        let outer_proj = mk_project(&mut p, lim, vec![out_x], &[("x", LogicalType::Int64)]);
         p.set_root(outer_proj);
 
         prune_unused_scan_columns(&mut p, outer_proj, &mut OptStats::default());
@@ -3937,9 +3887,10 @@ mod tests {
             ),
             (&LogicalType::Null, &LogicalType::Null)
         );
-        assert!(
-            matches!(p.exprs().node(exprs[1]), Some(ExprNode::Lit(lid)) if p.exprs().lit(lid) == Some(&ScalarValue::Null))
-        );
+        assert!(matches!(
+            p.exprs().node(exprs[1]),
+            Some(ExprNode::Lit(lid)) if p.exprs().lit(lid) == Some(&ScalarValue::Null)
+        ));
         let PlanOp::HashJoin { spec, .. } = &p.node(join).unwrap().op else {
             panic!("expected HashJoin");
         };
@@ -3954,9 +3905,6 @@ mod tests {
 
     #[test]
     fn eliminate_redundant_sorts_guards() {
-        use crate::ir::SortKey;
-        use crate::model::columnar::{ColumnStats, IndexStats, ScanPredicate, TableStats};
-
         let make_cfg = |null_count: Option<u64>, with_sec_idx: bool| {
             let mut cfg = OptimizerConfig::default();
             cfg.table_stats.insert(
@@ -4010,12 +3958,7 @@ mod tests {
                         keys: vec![sort_key],
                     }
                 };
-                let root = p.add_named_node(
-                    EvalDialect::Sql3vl,
-                    op,
-                    vec![LogicalType::Int64; 2],
-                    vec!["a".into(), "b".into()],
-                );
+                let root = mk_same_schema(&mut p, sc, op);
                 p.set_root(root);
                 let mut changed = false;
                 let nr = eliminate_redundant_sorts(&mut p, root, cfg, &mut changed);
@@ -4038,7 +3981,7 @@ mod tests {
                     ScanPredicate {
                         col: 1,
                         op: PredicateOp::Cmp(CmpOp::Eq, ScalarValue::Int64(2))
-                    }
+                    },
                 ],
                 SortKey::asc(0),
                 false,

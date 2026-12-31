@@ -802,24 +802,14 @@ mod tests {
     use super::*;
     use crate::cli::args::{Subcommand, parse_args_from};
     use crate::cli::diag::{EXIT_NO_OUTPUT, EXIT_OK};
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    fn tmp_dir(tag: &str) -> PathBuf {
-        static NEXT: AtomicU64 = AtomicU64::new(1);
-        let d = std::env::temp_dir().join(format!(
-            "stury_cli_db_{tag}_{}_{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        let _ = fs::remove_dir_all(&d);
-        d
-    }
+    use crate::cli::test_util::TempDir;
 
     #[test]
     fn db_search_get_delete_drop_lifecycle() {
-        let dir = tmp_dir("lifecycle");
+        let root = TempDir::new("db_lifecycle");
+        let dir = root.join("db");
         let db = dir.to_string_lossy().into_owned();
-        let csv = dir.with_extension("csv");
+        let csv = root.join("docs.csv");
         fs::write(
             &csv,
             "id,title,body\n1,Rust Engine,fast columnar arrow\n2,Python API,pycapsule bindings arrow\n",
@@ -858,7 +848,7 @@ mod tests {
             Ok(crate::cli::RunExit::Code(EXIT_OK))
         ));
 
-        let out_search = dir.with_extension("search.json");
+        let out_search = root.join("search.json");
         let out_search_s = out_search.to_string_lossy().into_owned();
         assert!(matches!(
             run(&[
@@ -883,7 +873,7 @@ mod tests {
         );
         assert!(!txt.contains("Python API"), "{txt}");
 
-        let out_get = dir.with_extension("get.json");
+        let out_get = root.join("get.json");
         let out_get_s = out_get.to_string_lossy().into_owned();
         assert!(matches!(
             run(&["db", "get", &db, "docs", "1", "-o", &out_get_s]),
@@ -915,7 +905,7 @@ mod tests {
         assert!(run(&["db", "get", &db, "docs", "2"]).is_err());
 
         // Verify indexes on dropped table are removed
-        let out_idx = dir.with_extension("indexes.json");
+        let out_idx = root.join("indexes.json");
         let out_idx_s = out_idx.to_string_lossy().into_owned();
         assert!(matches!(
             run(&["db", "index", "list", &db, "-o", &out_idx_s]),
@@ -925,14 +915,14 @@ mod tests {
         assert!(!idx_txt.contains("idx_fts"), "{idx_txt}");
 
         // Composite PK get/delete, missing delete preserves commit_seq, empty table, invalid JSON
-        let comp_csv = dir.with_extension("comp.csv");
+        let comp_csv = root.join("comp.csv");
         fs::write(&comp_csv, "a,b,val\n1,x,first\n1,y,second\n").unwrap();
         let comp_s = comp_csv.to_string_lossy().into_owned();
         assert!(matches!(
             run(&["db", "import", &db, "comp", &comp_s, "--key", "a,b"]),
             Ok(crate::cli::RunExit::Code(EXIT_OK))
         ));
-        let out_comp = dir.with_extension("comp.json");
+        let out_comp = root.join("comp.json");
         let out_comp_s = out_comp.to_string_lossy().into_owned();
         assert!(matches!(
             run(&["db", "get", &db, "comp", r#"[1,"y"]"#, "-o", &out_comp_s]),
@@ -944,7 +934,7 @@ mod tests {
             .unwrap()
             .status()
             .published_commit_seq;
-        let out_del_miss = dir.with_extension("del_miss.json");
+        let out_del_miss = root.join("del_miss.json");
         let out_del_miss_s = out_del_miss.to_string_lossy().into_owned();
         assert!(matches!(
             run(&[
@@ -1035,14 +1025,5 @@ mod tests {
             ]),
             Ok(crate::cli::RunExit::Code(EXIT_NO_OUTPUT))
         ));
-
-        let _ = fs::remove_dir_all(&dir);
-        let _ = fs::remove_file(&csv);
-        let _ = fs::remove_file(&comp_csv);
-        let _ = fs::remove_file(&out_search);
-        let _ = fs::remove_file(&out_get);
-        let _ = fs::remove_file(&out_idx);
-        let _ = fs::remove_file(&out_comp);
-        let _ = fs::remove_file(&out_del_miss);
     }
 }

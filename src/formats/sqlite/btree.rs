@@ -249,15 +249,7 @@ struct PageHeader {
     right_child: Option<u32>,
 }
 
-#[inline]
-fn be_u16(b: &[u8], off: usize) -> u16 {
-    u16::from_be_bytes([b[off], b[off + 1]])
-}
-
-#[inline]
-fn be_u32(b: &[u8], off: usize) -> u32 {
-    u32::from_be_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
-}
+use super::{be_u16, be_u32};
 
 fn parse_page_header(
     page_no: u32,

@@ -1822,41 +1822,43 @@ fn workbook_to_tree_tape_with_header_row(
 mod tests {
     use super::*;
 
+    fn set_str(sh: &mut SheetData, r: u32, c: u32, s: &str) {
+        sh.set(r, c, CellData::value(CellValue::Str(s.into())));
+    }
+
+    fn set_int(sh: &mut SheetData, r: u32, c: u32, n: i64) {
+        sh.set(r, c, CellData::value(CellValue::Int(n)));
+    }
+
+    fn cell_sc(b: &OwnedBatch, col: usize, row: usize) -> ScalarValue {
+        b.columns[col].slice_row_typed_scalar(row)
+    }
+
     fn build_banner_and_formula_workbook(fmt: SheetFormat) -> Vec<u8> {
         let mut wb = WorkbookData::new(fmt);
 
         // Sheet 1 ("Sales"): 2 banner rows (rows 0..2), header on row 2, data on rows 3..5.
-        // Includes a stale cached formula cell (=B4*2 with cached value 999) and an uncached
-        // formula cell (=B4+1 with Empty cached value).
         let mut s1 = SheetData::new("Sales");
-        s1.set(
-            0,
-            0,
-            CellData::value(CellValue::Str("Quarterly Report".into())),
-        );
-        s1.set(0, 3, CellData::value(CellValue::Str("Banner Note".into())));
-        s1.set(2, 0, CellData::value(CellValue::Str("item".into())));
-        s1.set(2, 1, CellData::value(CellValue::Str("qty".into())));
-        s1.set(2, 2, CellData::value(CellValue::Str("total".into())));
-        s1.set(3, 0, CellData::value(CellValue::Str("apple".into())));
-        s1.set(3, 1, CellData::value(CellValue::Int(10)));
+        set_str(&mut s1, 0, 0, "Quarterly Report");
+        set_str(&mut s1, 0, 3, "Banner Note");
+        set_str(&mut s1, 2, 0, "item");
+        set_str(&mut s1, 2, 1, "qty");
+        set_str(&mut s1, 2, 2, "total");
+        set_str(&mut s1, 3, 0, "apple");
+        set_int(&mut s1, 3, 1, 10);
         s1.set(3, 2, CellData::formula("B4*2", CellValue::Int(999)));
-        s1.set(4, 0, CellData::value(CellValue::Str("pear".into())));
-        s1.set(4, 1, CellData::value(CellValue::Int(5)));
+        set_str(&mut s1, 4, 0, "pear");
+        set_int(&mut s1, 4, 1, 5);
         s1.set(4, 2, CellData::formula("B5*2", CellValue::Empty));
         wb.sheets.push(s1);
 
         // Sheet 2 ("Summary"): 2 banner rows, header on row 2, 1 data row on row 3.
         let mut s2 = SheetData::new("Summary");
-        s2.set(
-            0,
-            0,
-            CellData::value(CellValue::Str("Summary Banner".into())),
-        );
-        s2.set(2, 0, CellData::value(CellValue::Str("metric".into())));
-        s2.set(2, 1, CellData::value(CellValue::Str("val".into())));
-        s2.set(3, 0, CellData::value(CellValue::Str("count".into())));
-        s2.set(3, 1, CellData::value(CellValue::Int(2)));
+        set_str(&mut s2, 0, 0, "Summary Banner");
+        set_str(&mut s2, 2, 0, "metric");
+        set_str(&mut s2, 2, 1, "val");
+        set_str(&mut s2, 3, 0, "count");
+        set_int(&mut s2, 3, 1, 2);
         wb.sheets.push(s2);
 
         match fmt {
@@ -1871,8 +1873,6 @@ mod tests {
             let bytes = build_banner_and_formula_workbook(fmt);
             let reader = SheetReader::open(&bytes).unwrap();
 
-            // `header_row = Some(2)` skips rows 0..2, uses row 2 as column headers, and ignores
-            // banner-only column D (`col 3`) when determining table width.
             let opts = SheetReadOptions {
                 header_row: Some(2),
                 ..Default::default()
@@ -1883,23 +1883,13 @@ mod tests {
             assert_eq!(batches.len(), 1, "fmt={fmt:?}");
             assert_eq!(batches[0].len(), 2, "fmt={fmt:?}");
             assert_eq!(
-                batches[0].columns[0].slice_row_typed_scalar(0),
+                cell_sc(&batches[0], 0, 0),
                 ScalarValue::Utf8("apple".into())
             );
-            assert_eq!(
-                batches[0].columns[1].slice_row_typed_scalar(0),
-                ScalarValue::Int64(10)
-            );
-            assert_eq!(
-                batches[0].columns[0].slice_row_typed_scalar(1),
-                ScalarValue::Utf8("pear".into())
-            );
-            assert_eq!(
-                batches[0].columns[1].slice_row_typed_scalar(1),
-                ScalarValue::Int64(5)
-            );
+            assert_eq!(cell_sc(&batches[0], 1, 0), ScalarValue::Int64(10));
+            assert_eq!(cell_sc(&batches[0], 0, 1), ScalarValue::Utf8("pear".into()));
+            assert_eq!(cell_sc(&batches[0], 1, 1), ScalarValue::Int64(5));
 
-            // `has_header = false, header_row = Some(2)` drops rows 0..2 and emits row 2 as data.
             let opts_nohdr = SheetReadOptions {
                 has_header: false,
                 header_row: Some(2),
@@ -1914,11 +1904,10 @@ mod tests {
             assert_eq!(nohdr_names, vec!["A", "B", "C"], "fmt={fmt:?}");
             assert_eq!(nohdr_batches[0].len(), 3, "fmt={fmt:?}");
             assert_eq!(
-                nohdr_batches[0].columns[0].slice_row_typed_scalar(0),
+                cell_sc(&nohdr_batches[0], 0, 0),
                 ScalarValue::Utf8("item".into())
             );
 
-            // `header_row` past EOF (and `u32::MAX`) produces empty batches cleanly without overflow.
             for past in [10u32, u32::MAX] {
                 let (s_empty, b_empty) = reader
                     .read_batches(&SheetReadOptions {
@@ -1938,8 +1927,6 @@ mod tests {
             let bytes = build_banner_and_formula_workbook(fmt);
             let reader = SheetReader::open(&bytes).unwrap();
 
-            // Control: default (`values_only = false`) preserves formula metadata and
-            // `evaluate_formulas = true` recomputes B4*2 = 20 and B5*2 = 10.
             let evaluated = reader
                 .read_sheet(&SheetReadOptions {
                     evaluate_formulas: true,
@@ -1953,8 +1940,6 @@ mod tests {
             assert_eq!(evaluated.value_at(3, 2), &CellValue::Int(20), "fmt={fmt:?}");
             assert_eq!(evaluated.value_at(4, 2), &CellValue::Int(10), "fmt={fmt:?}");
 
-            // `values_only = true` strips formula strings AND skips formula evaluation even when
-            // `evaluate_formulas = true`, preserving purely cached/literal values.
             let val_only_opts = SheetReadOptions {
                 evaluate_formulas: true,
                 values_only: true,
@@ -1962,27 +1947,20 @@ mod tests {
                 ..Default::default()
             };
             let sh = reader.read_sheet(&val_only_opts).unwrap();
-            for cd in sh.cells.values() {
-                assert!(
-                    cd.formula.is_none(),
-                    "formula should be stripped under values_only (fmt={fmt:?})"
-                );
-            }
+            assert!(
+                sh.cells.values().all(|cd| cd.formula.is_none()),
+                "formula should be stripped under values_only (fmt={fmt:?})"
+            );
             assert_eq!(sh.value_at(3, 2), &CellValue::Int(999), "fmt={fmt:?}");
             assert_eq!(sh.value_at(4, 2), &CellValue::Empty, "fmt={fmt:?}");
 
-            // Batches under `values_only = true` also reflect purely cached values (999, Null).
             let (_, batches) = reader.read_batches(&val_only_opts).unwrap();
             assert_eq!(
-                batches[0].columns[2].slice_row_typed_scalar(0),
+                cell_sc(&batches[0], 2, 0),
                 ScalarValue::Int64(999),
                 "fmt={fmt:?}"
             );
-            assert_eq!(
-                batches[0].columns[2].slice_row_typed_scalar(1),
-                ScalarValue::Null,
-                "fmt={fmt:?}"
-            );
+            assert_eq!(cell_sc(&batches[0], 2, 1), ScalarValue::Null, "fmt={fmt:?}");
         }
     }
 
@@ -2014,47 +1992,51 @@ mod tests {
                 let ScalarValue::List(sales_rows) = &sheets[0].1 else {
                     panic!("expected Sales row list");
                 };
-                assert_eq!(sales_rows.len(), 2, "fmt={fmt:?}");
                 assert_eq!(
-                    sales_rows[0],
-                    ScalarValue::Struct(vec![
-                        ("item".into(), ScalarValue::Utf8("apple".into())),
-                        ("qty".into(), ScalarValue::Int64(10)),
-                        ("total".into(), ScalarValue::Int64(999)),
-                    ]),
-                    "fmt={fmt:?}"
-                );
-                assert_eq!(
-                    sales_rows[1],
-                    ScalarValue::Struct(vec![
-                        ("item".into(), ScalarValue::Utf8("pear".into())),
-                        ("qty".into(), ScalarValue::Int64(5)),
-                        ("total".into(), ScalarValue::Null),
-                    ]),
+                    sales_rows,
+                    &vec![
+                        ScalarValue::Struct(vec![
+                            ("item".into(), ScalarValue::Utf8("apple".into())),
+                            ("qty".into(), ScalarValue::Int64(10)),
+                            ("total".into(), ScalarValue::Int64(999)),
+                        ]),
+                        ScalarValue::Struct(vec![
+                            ("item".into(), ScalarValue::Utf8("pear".into())),
+                            ("qty".into(), ScalarValue::Int64(5)),
+                            ("total".into(), ScalarValue::Null),
+                        ]),
+                    ],
                     "fmt={fmt:?}"
                 );
 
                 let ScalarValue::List(summary_rows) = &sheets[1].1 else {
                     panic!("expected Summary row list");
                 };
-                assert_eq!(summary_rows.len(), 1, "fmt={fmt:?}");
                 assert_eq!(
-                    summary_rows[0],
-                    ScalarValue::Struct(vec![
+                    summary_rows,
+                    &vec![ScalarValue::Struct(vec![
                         ("metric".into(), ScalarValue::Utf8("count".into())),
                         ("val".into(), ScalarValue::Int64(2)),
-                    ]),
+                    ])],
                     "fmt={fmt:?}"
                 );
             }
         }
     }
 
-    fn build_raw_xlsx(wb_xml: &[u8], rels_xml: &[u8], sheets: &[(&str, &[u8])]) -> Vec<u8> {
+    pub(super) fn build_raw_xlsx(
+        wb_xml: &[u8],
+        rels_xml: &[u8],
+        styles_xml: Option<&[u8]>,
+        sheets: &[(&str, &[u8])],
+    ) -> Vec<u8> {
         let mut zw = zip::ZipWriter::new();
         let mut ct = String::from(
             r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>"#,
         );
+        if styles_xml.is_some() {
+            ct.push_str(r#"<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>"#);
+        }
         for (p, _) in sheets {
             ct.push_str(&format!(
                 r#"<Override PartName="/{p}" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>"#
@@ -2070,6 +2052,9 @@ mod tests {
         zw.add_deflated("xl/workbook.xml", wb_xml).unwrap();
         zw.add_deflated("xl/_rels/workbook.xml.rels", rels_xml)
             .unwrap();
+        if let Some(s) = styles_xml {
+            zw.add_deflated("xl/styles.xml", s).unwrap();
+        }
         for (p, b) in sheets {
             zw.add_deflated(p, b).unwrap();
         }
@@ -2096,6 +2081,7 @@ mod tests {
         let xlsx = build_raw_xlsx(
             br#"<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="M" sheetId="1" r:id="rId1"/></sheets></workbook>"#,
             br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#,
+            None,
             &[(
                 "xl/worksheets/sheet1.xml",
                 br#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>region</t></is></c><c r="B1" t="inlineStr"><is><t>q1</t></is></c><c r="C1" t="inlineStr"><is><t>q2</t></is></c></row><row r="2"><c r="A2" t="inlineStr"><is><t>North</t></is></c><c r="B2"><v>10</v></c></row><row r="3"><c r="B3"><v>20</v></c><c r="C3"><v>30</v></c></row></sheetData><mergeCells count="2"><mergeCell ref="A2:A3"/><mergeCell ref="B2:C2"/></mergeCells></worksheet>"#,
@@ -2125,12 +2111,12 @@ mod tests {
 
             let (_, batches) = reader.read_batches(&opts).unwrap();
             assert_eq!(
-                batches[0].columns[0].slice_row_typed_scalar(1),
+                cell_sc(&batches[0], 0, 1),
                 ScalarValue::Utf8("North".into()),
                 "{label}"
             );
             assert_eq!(
-                batches[0].columns[2].slice_row_typed_scalar(0),
+                cell_sc(&batches[0], 2, 0),
                 ScalarValue::Int64(10),
                 "{label}"
             );
@@ -2142,6 +2128,7 @@ mod tests {
         let xlsx = build_raw_xlsx(
             br#"<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Secret" sheetId="1" state="hidden" r:id="rId1"/><sheet name="VerySecret" sheetId="2" state="veryHidden" r:id="rId2"/><sheet name="Data" sheetId="3" r:id="rId3"/></sheets></workbook>"#,
             br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/><Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet3.xml"/></Relationships>"#,
+            None,
             &[
                 (
                     "xl/worksheets/sheet1.xml",
@@ -2175,7 +2162,6 @@ mod tests {
             assert_eq!(wb.sheets.len(), 1, "{label}");
             assert_eq!(wb.sheets[0].name, "Data", "{label}");
 
-            // Hidden sheet rejected by Name when skip_hidden_sheets=true.
             let miss = reader.read_sheet(&SheetReadOptions {
                 sheet: SheetSelector::Name("Secret".into()),
                 skip_hidden_sheets: true,
@@ -2183,25 +2169,19 @@ mod tests {
             });
             assert!(matches!(miss, Err(SheetError::SheetNotFound(_))), "{label}");
 
-            // First visible sheet + compacted rows & columns in read_batches.
             let (schema, batches) = reader.read_batches(&opts).unwrap();
             assert_eq!(schema.sheet_name, "Data", "{label}");
             let names: Vec<&str> = schema.columns.iter().map(|c| c.name.as_str()).collect();
             assert_eq!(names, vec!["id", "val"], "{label}");
             assert_eq!(batches.len(), 1, "{label}");
             assert_eq!(batches[0].len(), 1, "{label}");
+            assert_eq!(cell_sc(&batches[0], 0, 0), ScalarValue::Int64(7), "{label}");
             assert_eq!(
-                batches[0].columns[0].slice_row_typed_scalar(0),
-                ScalarValue::Int64(7),
-                "{label}"
-            );
-            assert_eq!(
-                batches[0].columns[1].slice_row_typed_scalar(0),
+                cell_sc(&batches[0], 1, 0),
                 ScalarValue::Int64(42),
                 "{label}"
             );
 
-            // Multi-sheet tape skips hidden sheets as well.
             let tape = reader
                 .to_tree_tape(&SheetReadOptions {
                     sheet: SheetSelector::All,

@@ -13,18 +13,14 @@ mod oracle;
 mod sim_vfs;
 
 use sim_vfs::{
-    CrashPolicy, CrashTrigger, FaultConfig, FaultRule, FaultSchedule, InjectedFault, OpKind,
-    SectorSize, SimClock, SimRng, SimVfs,
+    CrashPolicy, CrashTrigger, FaultConfig, FaultRule, InjectedFault, OpKind, SimRng, SimVfs,
 };
-use stury::host::{Clock, IoError, StoreVfs, WriteAt};
+use stury::host::{IoError, StoreVfs, WriteAt};
 
 #[test]
 fn sim_vfs_core_contract_smoke() {
     // 1. Durable vs volatile writes, dir sync reversion, handle detachment, and lock isolation.
-    let vfs = SimVfs::with_config(
-        0x1111_2222,
-        FaultConfig::default().with_sector_size(SectorSize::Bytes512),
-    );
+    let vfs = SimVfs::with_config(0x1111_2222, FaultConfig::default().with_sector_size(512));
     let f = vfs.create_file("A.wal").unwrap();
     f.write_all_at(0, b"durable_v1").unwrap();
     f.sync_data().unwrap();
@@ -69,11 +65,11 @@ fn sim_vfs_core_contract_smoke() {
         FaultConfig::default()
             .with_crash_trigger(CrashTrigger::OnWriteOp(vfs.write_op_count() + 1))
             .with_crash_policy(CrashPolicy::TearAllUnsynced)
-            .with_fault_schedule(FaultSchedule::new().with_rule(FaultRule::probabilistic(
+            .with_rule(FaultRule::probabilistic(
                 OpKind::Read,
                 1_000_000,
                 InjectedFault::ShortIo { max_bytes: 3 },
-            ))),
+            )),
     );
     let ro = vfs.open_read_only("A.wal").unwrap();
     let mut got = vec![0u8; 10];
@@ -87,10 +83,6 @@ fn sim_vfs_core_contract_smoke() {
 
     let (mut r1, mut r2) = (SimRng::new(7), SimRng::new(7));
     assert_eq!(r1.next_u64(), r2.next_u64());
-    let clk = SimClock::new(10);
-    assert_eq!(clk.now_ns(), 10);
-    clk.set_now_ns(99);
-    assert_eq!(clk.now_ns(), 99);
 }
 
 #[cfg(feature = "dbsty")]

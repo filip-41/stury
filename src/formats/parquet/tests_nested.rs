@@ -7,10 +7,10 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::host::{InlineExecutor, IoError, NeverCancel, OwnedReadAt, ReadAt};
+use crate::host::{CountingReadAt, InlineExecutor, NeverCancel, OwnedReadAt, ReadAt};
 use crate::model::columnar::{
-    BufferBacking, BufferBackingList, CmpOp, ColumnData, ColumnVector, LogicalType, PredicateOp,
-    ScalarValue, ScanPredicate, StringView, TimeUnit, ValidityBitmap, VectorBatch,
+    CmpOp, ColumnData, ColumnVector, LogicalType, PredicateOp, ScalarValue, ScanPredicate,
+    TimeUnit, ValidityBitmap, VectorBatch, make_utf8_col,
 };
 use crate::model::write::{FormatBatchWriter, WriteError};
 
@@ -18,58 +18,6 @@ use super::thrift::{CompactReader, Encoding, PageType, ParquetLogicalType, Repet
 use super::{
     CompressionCodec, ParquetBatchWriter, ParquetSource, ParquetWriteOptions, read_parquet_batches,
 };
-
-/// Non-slice `ReadAt` wrapper to exercise coalesced byte-range fetching on nested columns.
-struct NonSliceReadAt(Vec<u8>);
-
-impl ReadAt for NonSliceReadAt {
-    fn len(&self) -> u64 {
-        self.0.len() as u64
-    }
-    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), IoError> {
-        let start = usize::try_from(offset).map_err(|_| IoError::UnexpectedEof)?;
-        let end = start.checked_add(buf.len()).ok_or(IoError::UnexpectedEof)?;
-        let src = self.0.get(start..end).ok_or(IoError::UnexpectedEof)?;
-        buf.copy_from_slice(src);
-        Ok(())
-    }
-}
-
-fn make_utf8_col(vals: &[Option<&str>]) -> ColumnVector<'static> {
-    let mut raw = Vec::new();
-    let mut views = Vec::with_capacity(vals.len());
-    let mut bm = ValidityBitmap::all_valid(vals.len());
-    let mut has_null = false;
-    for (i, opt) in vals.iter().enumerate() {
-        match opt {
-            Some(s) => {
-                let b = s.as_bytes();
-                if let Some(inl) = StringView::try_new_inline(b) {
-                    views.push(inl);
-                } else {
-                    let off = raw.len() as u32;
-                    raw.extend_from_slice(b);
-                    views.push(StringView::new_outline(b, 0, off));
-                }
-            }
-            None => {
-                views.push(StringView::EMPTY);
-                bm.set_null(i);
-                has_null = true;
-            }
-        }
-    }
-    let buffers = if raw.is_empty() {
-        BufferBackingList::Empty
-    } else {
-        BufferBackingList::One(BufferBacking::from_vec(raw))
-    };
-    let mut col = ColumnVector::new(LogicalType::Utf8, ColumnData::StringView { views, buffers });
-    if has_null {
-        col.set_arrow_validity(Some(bm));
-    }
-    col
-}
 
 fn make_flat_col<T: Copy, U: Copy>(
     lt: LogicalType,
@@ -110,7 +58,7 @@ fn make_bool_col(vals: &[Option<bool>]) -> ColumnVector<'static> {
     make_flat_col(LogicalType::Bool, vals, 0, u8::from, ColumnData::FlatBool)
 }
 
-fn make_struct_col(
+pub(super) fn make_struct_col(
     fields: Vec<(&str, ColumnVector<'static>)>,
     null_rows: &[usize],
 ) -> ColumnVector<'static> {
@@ -138,7 +86,7 @@ fn make_struct_col(
     col
 }
 
-fn make_list_col(
+pub(super) fn make_list_col(
     offsets: Vec<u32>,
     values: ColumnVector<'static>,
     null_rows: &[usize],
@@ -162,7 +110,7 @@ fn make_list_col(
     col
 }
 
-fn write_batches(
+pub(super) fn write_batches(
     names: &[&str],
     batches: &[VectorBatch<'static>],
     opts: ParquetWriteOptions,
@@ -182,9 +130,12 @@ fn write_batches(
     out
 }
 
-fn read_all_rows(bytes: Vec<u8>, non_slice: bool) -> (Vec<LogicalType>, Vec<Vec<ScalarValue>>) {
+pub(super) fn read_all_rows(
+    bytes: Vec<u8>,
+    non_slice: bool,
+) -> (Vec<LogicalType>, Vec<Vec<ScalarValue>>) {
     let reader: Arc<dyn ReadAt> = if non_slice {
-        Arc::new(NonSliceReadAt(bytes))
+        Arc::new(CountingReadAt::new(bytes))
     } else {
         Arc::new(OwnedReadAt::from_vec(bytes))
     };
@@ -561,7 +512,7 @@ fn mixed_flat_and_nested_multibatch_projection_predicates_and_parallel_chunks() 
     assert_eq!(got, expected);
 
     // 2. Reordered mixed projection `[2, 0]` (nums, id) with predicate on projected col 1 (`id >= 80`).
-    let reader: Arc<dyn ReadAt> = Arc::new(NonSliceReadAt(out.clone()));
+    let reader: Arc<dyn ReadAt> = Arc::new(CountingReadAt::new(out.clone()));
     let preds = vec![ScanPredicate {
         col: 1,
         op: PredicateOp::Cmp(CmpOp::Ge, ScalarValue::Int64(80)),

@@ -1285,25 +1285,31 @@ fn encode_orc_nanos(orig: u64) -> u64 {
 }
 
 #[inline]
-fn merge_min<T: Copy>(acc: &mut Option<T>, cur: Option<T>, f: impl FnOnce(T, T) -> T) {
-    *acc = match (*acc, cur) {
-        (Some(a), Some(b)) => Some(f(a, b)),
-        (a, b) => a.or(b),
+fn merge_opt_ord<T: Clone>(acc: &mut Option<T>, cur: &Option<T>, pick: impl FnOnce(&T, &T) -> T) {
+    *acc = match (&*acc, cur) {
+        (Some(a), Some(b)) => Some(pick(a, b)),
+        (None, Some(b)) => Some(b.clone()),
+        _ => return,
     };
 }
 
+#[inline]
+fn add_opt<T: Default + Copy>(acc: &mut Option<T>, cur: Option<T>, add: fn(T, T) -> T) {
+    *acc = Some(add(acc.unwrap_or_default(), cur.unwrap_or_default()));
+}
+
 fn merge_col_stats(acc: &mut OrcColumnStats, cur: &OrcColumnStats) {
-    acc.number_of_values = Some(
-        acc.number_of_values
-            .unwrap_or(0)
-            .saturating_add(cur.number_of_values.unwrap_or(0)),
+    add_opt(
+        &mut acc.number_of_values,
+        cur.number_of_values,
+        u64::saturating_add,
     );
     acc.has_null = Some(acc.has_null.unwrap_or(false) || cur.has_null.unwrap_or(false));
     if let Some(ci) = cur.int_stats {
         let had = acc.int_stats.is_some();
         let ai = acc.int_stats.get_or_insert_default();
-        merge_min(&mut ai.minimum, ci.minimum, i64::min);
-        merge_min(&mut ai.maximum, ci.maximum, i64::max);
+        merge_opt_ord(&mut ai.minimum, &ci.minimum, |a, b| (*a).min(*b));
+        merge_opt_ord(&mut ai.maximum, &ci.maximum, |a, b| (*a).max(*b));
         ai.sum = if !had {
             ci.sum
         } else {
@@ -1313,8 +1319,8 @@ fn merge_col_stats(acc: &mut OrcColumnStats, cur: &OrcColumnStats) {
     if let Some(cd) = cur.double_stats {
         let had = acc.double_stats.is_some();
         let ad = acc.double_stats.get_or_insert_default();
-        merge_min(&mut ad.minimum, cd.minimum, f64::min);
-        merge_min(&mut ad.maximum, cd.maximum, f64::max);
+        merge_opt_ord(&mut ad.minimum, &cd.minimum, |a, b| a.min(*b));
+        merge_opt_ord(&mut ad.maximum, &cd.maximum, |a, b| a.max(*b));
         ad.sum = if !had {
             cd.sum
         } else {
@@ -1326,55 +1332,45 @@ fn merge_col_stats(acc: &mut OrcColumnStats, cur: &OrcColumnStats) {
     }
     if let Some(ref cs) = cur.string_stats {
         let as_ = acc.string_stats.get_or_insert_default();
-        as_.minimum = match (&as_.minimum, &cs.minimum) {
-            (Some(a), Some(b)) => Some(a.min(b).clone()),
-            (a, b) => a.clone().or_else(|| b.clone()),
-        };
-        as_.maximum = match (&as_.maximum, &cs.maximum) {
-            (Some(a), Some(b)) => Some(a.max(b).clone()),
-            (a, b) => a.clone().or_else(|| b.clone()),
-        };
-        as_.sum = Some(as_.sum.unwrap_or(0).saturating_add(cs.sum.unwrap_or(0)));
+        merge_opt_ord(&mut as_.minimum, &cs.minimum, |a, b| a.min(b).clone());
+        merge_opt_ord(&mut as_.maximum, &cs.maximum, |a, b| a.max(b).clone());
+        add_opt(&mut as_.sum, cs.sum, i64::saturating_add);
     }
     if let Some(cdt) = cur.date_stats {
         let adt = acc.date_stats.get_or_insert_default();
-        merge_min(&mut adt.minimum, cdt.minimum, i32::min);
-        merge_min(&mut adt.maximum, cdt.maximum, i32::max);
+        merge_opt_ord(&mut adt.minimum, &cdt.minimum, |a, b| (*a).min(*b));
+        merge_opt_ord(&mut adt.maximum, &cdt.maximum, |a, b| (*a).max(*b));
     }
     if let Some(cb) = cur.bucket_stats {
         let ab = acc.bucket_stats.get_or_insert_default();
-        ab.true_count = Some(
-            ab.true_count
-                .unwrap_or(0)
-                .saturating_add(cb.true_count.unwrap_or(0)),
-        );
+        add_opt(&mut ab.true_count, cb.true_count, u64::saturating_add);
     }
     if let Some(cts) = cur.timestamp_stats {
         let ats = acc.timestamp_stats.get_or_insert_default();
-        merge_min(&mut ats.minimum, cts.minimum, i64::min);
-        merge_min(&mut ats.maximum, cts.maximum, i64::max);
-        merge_min(&mut ats.minimum_utc, cts.minimum_utc, i64::min);
-        merge_min(&mut ats.maximum_utc, cts.maximum_utc, i64::max);
+        merge_opt_ord(&mut ats.minimum, &cts.minimum, |a, b| (*a).min(*b));
+        merge_opt_ord(&mut ats.maximum, &cts.maximum, |a, b| (*a).max(*b));
+        merge_opt_ord(&mut ats.minimum_utc, &cts.minimum_utc, |a, b| (*a).min(*b));
+        merge_opt_ord(&mut ats.maximum_utc, &cts.maximum_utc, |a, b| (*a).max(*b));
     }
-    if let Some(cb) = cur.binary_sum {
-        acc.binary_sum = Some(acc.binary_sum.unwrap_or(0).saturating_add(cb));
+    if cur.binary_sum.is_some() {
+        add_opt(&mut acc.binary_sum, cur.binary_sum, i64::saturating_add);
     }
     if let Some(ref cdec) = cur.decimal_stats {
         let adec = acc.decimal_stats.get_or_insert_default();
-        adec.minimum = match (&adec.minimum, &cdec.minimum) {
-            (Some(a), Some(b)) => Some(match super::container::cmp_decimal_strings(a, b) {
-                Some(core::cmp::Ordering::Greater) => b.clone(),
-                _ => a.clone(),
-            }),
-            (a, b) => a.clone().or_else(|| b.clone()),
-        };
-        adec.maximum = match (&adec.maximum, &cdec.maximum) {
-            (Some(a), Some(b)) => Some(match super::container::cmp_decimal_strings(a, b) {
-                Some(core::cmp::Ordering::Less) => b.clone(),
-                _ => a.clone(),
-            }),
-            (a, b) => a.clone().or_else(|| b.clone()),
-        };
+        merge_opt_ord(&mut adec.minimum, &cdec.minimum, |a, b| {
+            if super::container::cmp_decimal_strings(a, b) == Some(core::cmp::Ordering::Greater) {
+                b.clone()
+            } else {
+                a.clone()
+            }
+        });
+        merge_opt_ord(&mut adec.maximum, &cdec.maximum, |a, b| {
+            if super::container::cmp_decimal_strings(a, b) == Some(core::cmp::Ordering::Less) {
+                b.clone()
+            } else {
+                a.clone()
+            }
+        });
     }
 }
 

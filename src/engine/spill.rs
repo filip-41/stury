@@ -1266,48 +1266,69 @@ pub(crate) fn reserve_merge_block_size(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::BudgetPool;
+    use crate::engine::test_util::{col_i32, col_i64, col_u64, i64_batch, make_outline_utf8_col};
     use crate::host::{MemSpillIo, SpillIo};
     use crate::model::columnar::{VariantMetadataBuilder, variant_enc};
     use alloc::vec;
+    use core::sync::atomic::AtomicUsize;
+
+    fn assert_corrupt_batch(spill: &MemSpillIo, write_body: impl FnOnce(&mut BufferedSpillWriter)) {
+        let mut bw = BufferedSpillWriter::new(spill.create_file().unwrap());
+        write_body(&mut bw);
+        let f = bw.finish(None).unwrap();
+        assert_eq!(
+            SpillBatchReader::new(f.as_ref()).next_batch().unwrap_err(),
+            EngineError::Io(IoError::InvalidInput)
+        );
+    }
+
+    fn write_1col_hdr(bw: &mut BufferedSpillWriter) {
+        bw.write_u32(1).unwrap(); // raw_len
+        bw.write_u64(0).unwrap(); // seq
+        bw.write_u32(0).unwrap(); // sub_seq
+        bw.write_u32(1).unwrap(); // num_cols
+        bw.write_u32(0).unwrap(); // num_bufs
+        bw.write_u8(0).unwrap(); // sel = None
+    }
+
+    fn mk_sealed_utf8_dict(
+        vals: &[ScalarValue],
+        keys: Vec<u16>,
+        bm: Option<ValidityBitmap>,
+    ) -> ColumnVector<'static> {
+        ColumnVector::with_validity(
+            LogicalType::Utf8,
+            ColumnData::Dictionary {
+                keys: DictKeys::U16(keys),
+                values: ColumnVector::seal_dict_arc(
+                    ColumnVector::try_from_scalars(LogicalType::Utf8, vals).unwrap(),
+                ),
+            },
+            bm,
+        )
+    }
 
     #[test]
     fn block_buffered_spill_batch_roundtrip_all_column_kinds() {
         let spill = MemSpillIo::new(16 << 20);
         let file = spill.create_file().unwrap();
 
-        let mut arena = Vec::new();
-        let long_str = b"spill_roundtrip_long_outline_string_payload";
-        let s_off = arena.len() as u32;
-        arena.extend_from_slice(long_str);
-
         let mut mb = VariantMetadataBuilder::with_seed(7);
         let k_a = mb.intern(b"alpha");
         let (meta, remap) = mb.finish();
-        let mut v_int = Vec::new();
+        let (mut v_int, mut v_obj) = (Vec::new(), Vec::new());
         variant_enc::encode_i64(&mut v_int, 42);
-        let mut v_obj = Vec::new();
         variant_enc::encode_object(&mut v_obj, &[(remap[k_a as usize], &v_int)]);
-        let v_off = arena.len() as u32;
-        arena.extend_from_slice(&v_obj);
 
-        let mut c_int = ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![10, 20, 0]));
-        let mut bm = ValidityBitmap::all_valid(3);
+        let mut c_int = col_i64(vec![10, 20, 0]);
+        let (mut bm, mut ab) = (ValidityBitmap::all_valid(3), ValidityBitmap::all_null(3));
         bm.set_null(2);
-        let mut ab = ValidityBitmap::all_null(3);
         ab.set_valid(2);
         c_int.set_validity_and_absent(Some(bm), Some(Box::new(ab)));
 
-        let c_str = ColumnVector::new(
-            LogicalType::Utf8,
-            ColumnData::StringView {
-                views: vec![
-                    StringView::new_inline(b"hi"),
-                    StringView::new_outline(long_str, 0, s_off),
-                    StringView::EMPTY,
-                ],
-                buffers: BufferBackingList::One(BufferBacking::from_vec(arena.clone())),
-            },
-        );
+        let c_str =
+            make_outline_utf8_col(["hi", "spill_roundtrip_long_outline_string_payload", ""]);
         let c_const = ColumnVector::new(
             LogicalType::Bool,
             ColumnData::Constant {
@@ -1315,10 +1336,6 @@ mod tests {
                 len: 3,
             },
         );
-        let dict_vals = Arc::new(ColumnVector::new(
-            LogicalType::Int32,
-            ColumnData::FlatI32(vec![100, 200]),
-        ));
         let c_dict = ColumnVector::new(
             LogicalType::Dict {
                 key_bits: 16,
@@ -1326,7 +1343,7 @@ mod tests {
             },
             ColumnData::Dictionary {
                 keys: DictKeys::U16(vec![0, 1, 0]),
-                values: dict_vals,
+                values: Arc::new(col_i32(vec![100, 200])),
             },
         );
         let c_var = ColumnVector::new(
@@ -1335,16 +1352,13 @@ mod tests {
                 meta,
                 vec![
                     StringView::new_inline(&v_int),
-                    StringView::try_from_slice(&v_obj, 0, v_off).unwrap(),
+                    StringView::try_from_slice(&v_obj, 0, 0).unwrap(),
                     VariantColumn::null_view(),
                 ],
-                BufferBackingList::One(BufferBacking::from_vec(arena)),
+                BufferBackingList::One(BufferBacking::from_vec(v_obj)),
             ))),
         );
-        let c_u64 = ColumnVector::new(
-            LogicalType::UInt64,
-            ColumnData::FlatU64(vec![1, u64::MAX, 42]),
-        );
+        let c_u64 = col_u64(vec![1, u64::MAX, 42]);
         let c_struct = ColumnVector::new(
             LogicalType::Struct(Arc::from([
                 (Box::from("x"), LogicalType::Int32),
@@ -1352,17 +1366,8 @@ mod tests {
             ])),
             ColumnData::Struct {
                 fields: vec![
-                    (
-                        Box::from("x"),
-                        ColumnVector::new(LogicalType::Int32, ColumnData::FlatI32(vec![1, 2, 3])),
-                    ),
-                    (
-                        Box::from("u"),
-                        ColumnVector::new(
-                            LogicalType::UInt64,
-                            ColumnData::FlatU64(vec![10, 20, u64::MAX]),
-                        ),
-                    ),
+                    (Box::from("x"), col_i32(vec![1, 2, 3])),
+                    (Box::from("u"), col_u64(vec![10, 20, u64::MAX])),
                 ],
                 len: 3,
             },
@@ -1371,24 +1376,18 @@ mod tests {
             LogicalType::List(Box::new(LogicalType::Int64)),
             ColumnData::List {
                 offsets: vec![0, 2, 2, 3],
-                values: Box::new(ColumnVector::new(
-                    LogicalType::Int64,
-                    ColumnData::FlatI64(vec![7, 8, 9]),
-                )),
+                values: Box::new(col_i64(vec![7, 8, 9])),
             },
         );
 
-        let batch = VectorBatch {
-            columns: vec![
+        let mut batch = VectorBatch::dense(
+            vec![
                 c_int, c_str, c_const, c_dict, c_var, c_u64, c_struct, c_list,
             ],
-            sel: Some(vec![0, 1, 2]),
-            raw_len: 3,
-            batch_seq: 99,
-            batch_sub_seq: 0,
-            outlier_mask: None,
-            outlier_rows: None,
-        };
+            3,
+            99,
+        );
+        batch.sel = Some(vec![0, 1, 2]);
 
         let spilled_counter = AtomicU64::new(0);
         let mut writer = SpillBatchWriter::new(file);
@@ -1440,7 +1439,6 @@ mod tests {
             count += 1;
         }
         assert_eq!(count, 2);
-
         drop(reader);
         drop(written_file);
         assert_eq!(spill.spill_bytes(), 0);
@@ -1448,8 +1446,6 @@ mod tests {
 
     #[test]
     fn buffered_spill_writer_batches_large_writes_into_256k_blocks() {
-        use core::sync::atomic::AtomicUsize;
-
         struct CountingFile {
             inner: Box<dyn SpillFile>,
             writes: Arc<AtomicUsize>,
@@ -1470,8 +1466,7 @@ mod tests {
         }
 
         let spill = MemSpillIo::new(4 << 20);
-        let writes = Arc::new(AtomicUsize::new(0));
-        let reads = Arc::new(AtomicUsize::new(0));
+        let (writes, reads) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
         let cf = Box::new(CountingFile {
             inner: spill.create_file().unwrap(),
             writes: Arc::clone(&writes),
@@ -1485,10 +1480,9 @@ mod tests {
             w.write_u64(u64::from(i) * 7).unwrap();
         }
         let file = w.finish(None).unwrap();
-        // 10,000 * 12 = 120 KiB -> fits in ONE 256 KiB flush syscall!
         assert!(
             writes.load(Ordering::Relaxed) <= 2,
-            "expected <= 2 writes, got {}",
+            "got {}",
             writes.load(Ordering::Relaxed)
         );
 
@@ -1500,7 +1494,7 @@ mod tests {
         assert!(r.is_eof());
         assert!(
             reads.load(Ordering::Relaxed) <= 2,
-            "expected <= 2 reads, got {}",
+            "got {}",
             reads.load(Ordering::Relaxed)
         );
     }
@@ -1508,28 +1502,17 @@ mod tests {
     #[test]
     fn spill_batch_roundtrips_outlier_mask_and_rows_and_rejects_corrupt_streams() {
         let spill = MemSpillIo::new(4 << 20);
-        let file = spill.create_file().unwrap();
-
         let raw_outlier = b"{\"unparsed_long_outlier_payload\":true}";
         let mut mask = ValidityBitmap::all_null(3);
         mask.set_valid(1);
-        let batch = VectorBatch {
-            columns: vec![ColumnVector::new(
-                LogicalType::Int64,
-                ColumnData::FlatI64(vec![1, 0, 3]),
-            )],
-            sel: None,
-            raw_len: 3,
-            batch_seq: 7,
-            batch_sub_seq: 0,
-            outlier_mask: Some(mask),
-            outlier_rows: Some(OutlierRows {
-                entries: vec![(1, StringView::new_outline(raw_outlier, 0, 0))],
-                buffers: BufferBackingList::One(BufferBacking::from_vec(raw_outlier.to_vec())),
-            }),
-        };
+        let mut batch = VectorBatch::dense(vec![col_i64(vec![1, 0, 3])], 3, 7);
+        batch.outlier_mask = Some(mask);
+        batch.outlier_rows = Some(OutlierRows {
+            entries: vec![(1, StringView::new_outline(raw_outlier, 0, 0))],
+            buffers: BufferBackingList::One(BufferBacking::from_vec(raw_outlier.to_vec())),
+        });
 
-        let mut writer = SpillBatchWriter::new(file);
+        let mut writer = SpillBatchWriter::new(spill.create_file().unwrap());
         writer.write_batch(&batch).unwrap();
         let written = writer.finish(None).unwrap();
 
@@ -1537,93 +1520,54 @@ mod tests {
         let got = reader.next_batch().unwrap().unwrap();
         assert!(reader.next_batch().unwrap().is_none());
         let got_mask = got.outlier_mask.as_ref().unwrap();
-        assert!(!got_mask.is_valid(0));
-        assert!(got_mask.is_valid(1));
-        assert!(!got_mask.is_valid(2));
+        assert!(!got_mask.is_valid(0) && got_mask.is_valid(1) && !got_mask.is_valid(2));
         let got_rows = got.outlier_rows.as_ref().unwrap();
-        assert_eq!(got_rows.len(), 1);
-        assert_eq!(got_rows.entries[0].0, 1);
+        assert_eq!((got_rows.len(), got_rows.entries[0].0), (1, 1));
         assert_eq!(
             got_rows.entries[0].1.as_bytes(&got_rows.buffers),
             raw_outlier
         );
 
-        // Corrupt header with giant buffer/column counts must fail cleanly with InvalidInput (no OOM).
-        let bad_file = spill.create_file().unwrap();
-        let mut bad = Vec::new();
-        bad.extend_from_slice(&4u32.to_le_bytes()); // raw_len = 4
-        bad.extend_from_slice(&0u64.to_le_bytes()); // batch_seq
-        bad.extend_from_slice(&0u32.to_le_bytes()); // batch_sub_seq
-        bad.extend_from_slice(&1u32.to_le_bytes()); // num_cols = 1
-        bad.extend_from_slice(&1u32.to_le_bytes()); // num_bufs = 1
-        bad.push(0); // sel = None
-        bad.extend_from_slice(&0x7FFF_FFFFu32.to_le_bytes()); // absurd buffer len
-        bad_file.write_at(0, &bad).unwrap();
-        let mut bad_reader = SpillBatchReader::new(bad_file.as_ref());
-        assert_eq!(
-            bad_reader.next_batch().unwrap_err(),
-            EngineError::Io(IoError::InvalidInput)
-        );
-
-        // Corrupt UTF-8 payload in a Utf8 column must be rejected.
-        let bad_utf8_file = spill.create_file().unwrap();
-        let mut bw = BufferedSpillWriter::new(bad_utf8_file);
-        bw.write_u32(1).unwrap(); // raw_len
-        bw.write_u64(0).unwrap(); // seq
-        bw.write_u32(0).unwrap(); // sub_seq
-        bw.write_u32(1).unwrap(); // num_cols
-        bw.write_u32(0).unwrap(); // num_bufs
-        bw.write_u8(0).unwrap(); // sel = None
-        bw.write_u8(8).unwrap(); // LogicalType::Utf8
-        bw.write_u8(0).unwrap(); // validity = None
-        bw.write_u8(0).unwrap(); // absent = None
-        bw.write_u8(5).unwrap(); // ColumnData::StringView
-        bw.write_u32(1).unwrap(); // 1 view
-        let invalid_sv = StringView::new_inline(&[0xFF, 0xFE, 0xFD]);
-        let (lo, hi) = invalid_sv.words_u64();
-        bw.write_u64(lo).unwrap();
-        bw.write_u64(hi).unwrap();
-        bw.write_u8(0).unwrap(); // outlier_mask = None
-        bw.write_u8(0).unwrap(); // outlier_rows = None
-        let bad_utf8 = bw.finish(None).unwrap();
-        let mut ur = SpillBatchReader::new(bad_utf8.as_ref());
-        assert_eq!(
-            ur.next_batch().unwrap_err(),
-            EngineError::Io(IoError::InvalidInput)
-        );
-
-        // Excessive dictionary nesting depth (> MAX_DICT_DEPTH) must be rejected.
-        let deep_file = spill.create_file().unwrap();
-        let mut dw = BufferedSpillWriter::new(deep_file);
-        dw.write_u32(1).unwrap(); // raw_len
-        dw.write_u64(0).unwrap(); // seq
-        dw.write_u32(0).unwrap(); // sub_seq
-        dw.write_u32(1).unwrap(); // num_cols
-        dw.write_u32(0).unwrap(); // num_bufs
-        dw.write_u8(0).unwrap(); // sel = None
-        for _ in 0..8 {
-            dw.write_u8(10).unwrap(); // LogicalType::Dict
-            dw.write_u8(32).unwrap(); // key_bits
-        }
-        dw.write_u8(3).unwrap(); // Int64
-        let deep = dw.finish(None).unwrap();
-        let mut dr = SpillBatchReader::new(deep.as_ref());
-        assert_eq!(
-            dr.next_batch().unwrap_err(),
-            EngineError::Io(IoError::InvalidInput)
-        );
+        // Corrupt giant buffer len, corrupt UTF-8, and excessive dict nesting depth.
+        assert_corrupt_batch(&spill, |bw| {
+            bw.write_u32(4).unwrap();
+            bw.write_u64(0).unwrap();
+            bw.write_u32(0).unwrap();
+            bw.write_u32(1).unwrap();
+            bw.write_u32(1).unwrap();
+            bw.write_u8(0).unwrap();
+            bw.write_u32(0x7FFF_FFFF).unwrap();
+        });
+        assert_corrupt_batch(&spill, |bw| {
+            write_1col_hdr(bw);
+            for b in [8u8, 0, 0, 5] {
+                bw.write_u8(b).unwrap();
+            }
+            bw.write_u32(0).unwrap(); // 0 buffers
+            bw.write_u32(1).unwrap(); // 1 view
+            let (lo, hi) = StringView::new_inline(&[0xFF, 0xFE, 0xFD]).words_u64();
+            bw.write_u64(lo).unwrap();
+            bw.write_u64(hi).unwrap();
+            bw.write_u8(0).unwrap();
+            bw.write_u8(0).unwrap();
+        });
+        assert_corrupt_batch(&spill, |bw| {
+            write_1col_hdr(bw);
+            for _ in 0..8 {
+                bw.write_u8(10).unwrap();
+                bw.write_u8(32).unwrap();
+            }
+            bw.write_u8(3).unwrap();
+        });
     }
 
     #[test]
     fn spill_reader_rejects_eof_segment_bad_bool_and_type_mismatch_and_tracks_reservation() {
-        use crate::engine::BudgetPool;
-
         let spill = MemSpillIo::new(4 << 20);
         let f = spill.create_file().unwrap();
         f.write_at(0, &[1, 2, 3, 4]).unwrap();
         let shared: Arc<dyn SpillFile> = Arc::from(f);
 
-        // Out-of-bounds SpillSegment must fail with UnexpectedEof instead of silently clamping.
         let bad_seg = SpillSegment {
             file: Arc::clone(&shared),
             offset: 2,
@@ -1640,152 +1584,91 @@ mod tests {
             Some(EngineError::Io(IoError::UnexpectedEof))
         );
 
-        // Invalid FlatBool byte (> 1) must be rejected.
-        let bad_bool_file = spill.create_file().unwrap();
-        let mut bw = BufferedSpillWriter::new(bad_bool_file);
-        bw.write_u32(1).unwrap();
-        bw.write_u64(0).unwrap();
-        bw.write_u32(1).unwrap();
-        bw.write_u32(0).unwrap();
-        bw.write_u8(0).unwrap();
-        bw.write_u8(1).unwrap(); // LogicalType::Bool
-        bw.write_u8(0).unwrap();
-        bw.write_u8(0).unwrap();
-        bw.write_u8(4).unwrap(); // FlatBool
-        bw.write_u32(1).unwrap();
-        bw.write_u8(2).unwrap(); // invalid bool byte
-        bw.write_u8(0).unwrap();
-        bw.write_u8(0).unwrap();
-        let bad_bool = bw.finish(None).unwrap();
-        assert_eq!(
-            SpillBatchReader::new(bad_bool.as_ref())
-                .next_batch()
-                .unwrap_err(),
-            EngineError::Io(IoError::InvalidInput)
-        );
+        // Invalid FlatBool byte (> 1) and LogicalType/ColumnData mismatch.
+        assert_corrupt_batch(&spill, |bw| {
+            write_1col_hdr(bw);
+            for b in [1u8, 0, 0, 4] {
+                bw.write_u8(b).unwrap();
+            }
+            bw.write_u32(1).unwrap();
+            for b in [2u8, 0, 0] {
+                bw.write_u8(b).unwrap();
+            }
+        });
+        assert_corrupt_batch(&spill, |bw| {
+            write_1col_hdr(bw);
+            for b in [3u8, 0, 0, 0] {
+                bw.write_u8(b).unwrap();
+            }
+            bw.write_u32(1).unwrap();
+            bw.write_all(&42i32.to_le_bytes()).unwrap();
+            bw.write_u8(0).unwrap();
+            bw.write_u8(0).unwrap();
+        });
 
-        // LogicalType vs ColumnData tag mismatch (Int64 declared, FlatI32 stored) must be rejected.
-        let bad_ty_file = spill.create_file().unwrap();
-        let mut tw = BufferedSpillWriter::new(bad_ty_file);
-        tw.write_u32(1).unwrap();
-        tw.write_u64(0).unwrap();
-        tw.write_u32(1).unwrap();
-        tw.write_u32(0).unwrap();
-        tw.write_u8(0).unwrap();
-        tw.write_u8(3).unwrap(); // LogicalType::Int64
-        tw.write_u8(0).unwrap();
-        tw.write_u8(0).unwrap();
-        tw.write_u8(0).unwrap(); // FlatI32 tag (mismatch!)
-        tw.write_u32(1).unwrap();
-        tw.write_all(&42i32.to_le_bytes()).unwrap();
-        tw.write_u8(0).unwrap();
-        tw.write_u8(0).unwrap();
-        let bad_ty = tw.finish(None).unwrap();
-        assert_eq!(
-            SpillBatchReader::new(bad_ty.as_ref())
-                .next_batch()
-                .unwrap_err(),
-            EngineError::Io(IoError::InvalidInput)
-        );
-
-        // next_batch_reserved must charge untracked column-vector bytes to MemoryReservation.
-        let ok_file = spill.create_file().unwrap();
-        let mut sw = SpillBatchWriter::new(ok_file);
-        let batch = VectorBatch {
-            columns: vec![ColumnVector::new(
-                LogicalType::Int64,
-                ColumnData::FlatI64((0..128i64).collect()),
-            )],
-            sel: None,
-            raw_len: 128,
-            batch_seq: 0,
-            batch_sub_seq: 0,
-            outlier_mask: None,
-            outlier_rows: None,
-        };
-        sw.write_batch(&batch).unwrap();
+        let mut sw = SpillBatchWriter::new(spill.create_file().unwrap());
+        sw.write_batch(&i64_batch((0..128i64).collect())).unwrap();
         let written = sw.finish(None).unwrap();
         let pool = BudgetPool::new(1 << 20, None);
         let mut res = pool.register_reservation(0);
-        let mut rdr = SpillBatchReader::new(written.as_ref());
-        let got = rdr.next_batch_reserved(&mut res).unwrap().unwrap();
+        let got = SpillBatchReader::new(written.as_ref())
+            .next_batch_reserved(&mut res)
+            .unwrap()
+            .unwrap();
         assert_eq!(got.len(), 128);
         assert!(res.used() >= 128 * 8);
         drop(res);
         assert_eq!(pool.used(), 0);
 
-        // Corrupt huge ScalarValue::List / Struct headers must fail with InvalidInput (never OOM).
-        let huge_list = [15u8, 0x00, 0x00, 0x00, 0x04]; // tag=List, n=67_108_864
-        assert_eq!(
-            decode_scalar_slice(&huge_list).unwrap_err(),
-            EngineError::Io(IoError::InvalidInput)
-        );
-        let huge_struct = [14u8, 0x00, 0x00, 0x01, 0x00]; // tag=Struct, n=65_536
-        assert_eq!(
-            decode_scalar_slice(&huge_struct).unwrap_err(),
-            EngineError::Io(IoError::InvalidInput)
-        );
+        for bad in [&[15u8, 0, 0, 0, 4][..], &[14u8, 0, 0, 1, 0][..]] {
+            assert_eq!(
+                decode_scalar_slice(bad).unwrap_err(),
+                EngineError::Io(IoError::InvalidInput)
+            );
+        }
     }
 
     #[test]
     fn spill_roundtrip_utf8_dictionary_preserves_small_and_flattens_oversized() {
         let spill = MemSpillIo::new(16 << 20);
-        let file = spill.create_file().unwrap();
-
-        let small_vals = ColumnVector::seal_dict_arc(
-            ColumnVector::try_from_scalars(
-                LogicalType::Utf8,
-                &[
-                    ScalarValue::Utf8("alpha".into()),
-                    ScalarValue::Utf8("beta_long_outline_string_val".into()),
-                ],
-            )
-            .unwrap(),
-        );
         let mut small_bm = ValidityBitmap::all_valid(4);
         small_bm.set_null(2);
-        let small_col = ColumnVector::with_validity(
-            LogicalType::Utf8,
-            ColumnData::Dictionary {
-                keys: DictKeys::U16(vec![0, 1, 0, 1]),
-                values: small_vals,
-            },
+        let small_col = mk_sealed_utf8_dict(
+            &[
+                ScalarValue::Utf8("alpha".into()),
+                ScalarValue::Utf8("beta_long_outline_string_val".into()),
+            ],
+            vec![0, 1, 0, 1],
             Some(small_bm),
         );
-
         let large_scalars: Vec<ScalarValue> = (0..128)
             .map(|i| ScalarValue::Utf8(alloc::format!("oversized_dict_entry_{i:04}")))
             .collect();
-        let large_vals = ColumnVector::seal_dict_arc(
-            ColumnVector::try_from_scalars(LogicalType::Utf8, &large_scalars).unwrap(),
-        );
         let mut large_bm = ValidityBitmap::all_valid(4);
         large_bm.set_null(1);
-        let large_col = ColumnVector::with_validity(
-            LogicalType::Utf8,
-            ColumnData::Dictionary {
-                keys: DictKeys::U16(vec![5, 0, 120, 42]),
-                values: large_vals,
-            },
-            Some(large_bm),
-        );
+        let large_col = mk_sealed_utf8_dict(&large_scalars, vec![5, 0, 120, 42], Some(large_bm));
 
         let batch = VectorBatch::dense(vec![small_col, large_col], 4, 7);
-        let mut sw = SpillBatchWriter::new(file);
+        let mut sw = SpillBatchWriter::new(spill.create_file().unwrap());
         sw.write_batch(&batch).unwrap();
         let written = sw.finish(None).unwrap();
 
-        let mut rdr = SpillBatchReader::new(written.as_ref());
-        let got = rdr.next_batch().unwrap().unwrap();
-        assert_eq!(got.len(), 4);
-        assert_eq!(got.columns[0].logical_type, LogicalType::Utf8);
-        assert_eq!(got.columns[1].logical_type, LogicalType::Utf8);
-        // Small dict (values.len() <= keys.len()) stays dictionary-encoded with sealed identity.
+        let got = SpillBatchReader::new(written.as_ref())
+            .next_batch()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (
+                got.len(),
+                &got.columns[0].logical_type,
+                &got.columns[1].logical_type
+            ),
+            (4, &LogicalType::Utf8, &LogicalType::Utf8)
+        );
         match &got.columns[0].data {
             ColumnData::Dictionary { values, .. } => assert!(values.dict_identity().is_some()),
             other => panic!("expected Dictionary for compact Utf8 dict, got {other:?}"),
         }
-        // Oversized dict (values.len() > keys.len()) is flattened on spill to avoid per-batch dict bloat.
         assert!(matches!(got.columns[1].data, ColumnData::StringView { .. }));
         for r in 0..4 {
             assert_eq!(
@@ -1798,31 +1681,19 @@ mod tests {
             );
         }
 
-        // Skewed dictionary where one huge string is repeated (flattening would bloat bytes)
-        // must stay dictionary-encoded on spill instead of exploding memory/spill size.
         let huge_s = "X".repeat(4096);
-        let skewed_vals = ColumnVector::seal_dict_arc(
-            ColumnVector::try_from_scalars(
-                LogicalType::Utf8,
-                &[
-                    ScalarValue::Utf8(huge_s.clone()),
-                    ScalarValue::Utf8("a".into()),
-                    ScalarValue::Utf8("b".into()),
-                    ScalarValue::Utf8("c".into()),
-                    ScalarValue::Utf8("d".into()),
-                ],
-            )
-            .unwrap(),
+        let skewed_col = mk_sealed_utf8_dict(
+            &[
+                ScalarValue::Utf8(huge_s.clone()),
+                ScalarValue::Utf8("a".into()),
+                ScalarValue::Utf8("b".into()),
+                ScalarValue::Utf8("c".into()),
+                ScalarValue::Utf8("d".into()),
+            ],
+            vec![0, 0, 0, 0],
+            None,
         );
-        let skewed_col = ColumnVector::new(
-            LogicalType::Utf8,
-            ColumnData::Dictionary {
-                keys: DictKeys::U16(vec![0, 0, 0, 0]),
-                values: skewed_vals,
-            },
-        );
-        let f2 = spill.create_file().unwrap();
-        let mut sw2 = SpillBatchWriter::new(f2);
+        let mut sw2 = SpillBatchWriter::new(spill.create_file().unwrap());
         sw2.write_batch(&VectorBatch::dense(vec![skewed_col], 4, 8))
             .unwrap();
         let w2 = sw2.finish(None).unwrap();

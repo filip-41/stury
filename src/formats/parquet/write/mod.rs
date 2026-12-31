@@ -18,7 +18,7 @@ use core::cmp::Ordering;
 use crate::host::ByteWrite;
 use crate::model::columnar::encoding::{
     MAX_BOUND_PREFIX, bit_width_u32, encode_delta_binary_packed, encode_rle_hybrid,
-    encode_rle_hybrid_u8, truncate_max_stack, truncate_min, write_uleb128,
+    encode_rle_hybrid_u8, truncate_max_stack, truncate_min,
 };
 use crate::model::columnar::hash::hash_bytes;
 use crate::model::columnar::{
@@ -27,6 +27,7 @@ use crate::model::columnar::{
 };
 use crate::model::facts::FactMask;
 use crate::model::format::FormatId;
+use crate::model::wire::write_uleb128;
 use crate::model::write::{
     BatchChunkBuilder, DEFAULT_MAX_ROW_GROUP_BYTES, EncodedChunk, FormatBatchWriter, WriteError,
     WriteOptions, WriteReport,
@@ -3353,7 +3354,7 @@ fn encode_levels_rle_append(levels: Option<&[u8]>, count: usize, max_level: u8, 
     if let Some(vals) = levels {
         encode_rle_hybrid_u8(vals, bw, out);
     } else {
-        write_uleb128((count as u64) << 1, out);
+        write_uleb128(out, (count as u64) << 1);
         out.push(max_level);
     }
 }

@@ -186,21 +186,12 @@ pub(crate) fn run_synth(o: &CliOptions) -> Res {
     let mut out = OutWriter::for_options(o)?;
     let mut emitted_bytes = 0u64;
     let mut total_fallbacks = 0u64;
+    let max_out = limits.max_output_bytes;
 
-    if out_fmt == FormatId::Json {
-        emitted_bytes = emitted_bytes.saturating_add(1);
-        if emitted_bytes > limits.max_output_bytes {
-            return Err(CliError::with_code(
-                EXIT_RUNTIME,
-                format!(
-                    "stury: synth output exceeded --max-output-bytes ({})",
-                    limits.max_output_bytes
-                ),
-            ));
-        }
-        if let Err(e) = out.write_all(b"[") {
-            return map_write_err(WriteError::Io(e));
-        }
+    if out_fmt == FormatId::Json
+        && let Some(ex) = write_checked(&mut out, &mut emitted_bytes, max_out, &[b"["])?
+    {
+        return Ok(ex);
     }
 
     let delim = if out_fmt == FormatId::Tsv {
@@ -214,32 +205,16 @@ pub(crate) fn run_synth(o: &CliOptions) -> Res {
     let mut csv_state = CsvRowScratch::new(initial_headers);
     if csv_state.headers.is_some() {
         csv_state.write_header(delim);
-        emitted_bytes = emitted_bytes.saturating_add(csv_state.line_buf.len() as u64);
-        if emitted_bytes > limits.max_output_bytes {
-            return Err(CliError::with_code(
-                EXIT_RUNTIME,
-                format!(
-                    "stury: synth output exceeded --max-output-bytes ({})",
-                    limits.max_output_bytes
-                ),
-            ));
-        }
-        if let Err(e) = out.write_all(&csv_state.line_buf) {
-            return map_write_err(WriteError::Io(e));
+        if let Some(ex) = write_checked(
+            &mut out,
+            &mut emitted_bytes,
+            max_out,
+            &[&csv_state.line_buf],
+        )? {
+            return Ok(ex);
         }
         csv_state.header_emitted = true;
     }
-
-    let check_cap = |emitted: u64, limit: u64| -> Result<(), CliError> {
-        if emitted > limit {
-            Err(CliError::with_code(
-                EXIT_RUNTIME,
-                format!("stury: synth output exceeded --max-output-bytes ({limit})"),
-            ))
-        } else {
-            Ok(())
-        }
-    };
 
     let mut row_start = 0u64;
     while row_start < rows {
@@ -251,58 +226,33 @@ pub(crate) fn run_synth(o: &CliOptions) -> Res {
 
         for (i, row_bytes) in morsel_rows.into_iter().enumerate() {
             let global_idx = row_start + i as u64;
-            match out_fmt {
+            let ex = match out_fmt {
                 FormatId::Json => {
-                    let prefix_len = u64::from(global_idx > 0);
-                    emitted_bytes =
-                        emitted_bytes.saturating_add(prefix_len + row_bytes.len() as u64);
-                    check_cap(emitted_bytes, limits.max_output_bytes)?;
-                    if global_idx > 0
-                        && let Err(e) = out.write_all(b",")
-                    {
-                        return map_write_err(WriteError::Io(e));
-                    }
-                    if let Err(e) = out.write_all(&row_bytes) {
-                        return map_write_err(WriteError::Io(e));
-                    }
+                    let prefix: &[u8] = if global_idx > 0 { b"," } else { b"" };
+                    write_checked(&mut out, &mut emitted_bytes, max_out, &[prefix, &row_bytes])?
                 }
                 FormatId::Csv | FormatId::Tsv => {
                     csv_state.format_row(&row_bytes, delim)?;
-                    emitted_bytes = emitted_bytes.saturating_add(csv_state.line_buf.len() as u64);
-                    check_cap(emitted_bytes, limits.max_output_bytes)?;
-                    if let Err(e) = out.write_all(&csv_state.line_buf) {
-                        return map_write_err(WriteError::Io(e));
-                    }
+                    write_checked(
+                        &mut out,
+                        &mut emitted_bytes,
+                        max_out,
+                        &[&csv_state.line_buf],
+                    )?
                 }
-                _ => {
-                    emitted_bytes = emitted_bytes.saturating_add(row_bytes.len() as u64 + 1);
-                    check_cap(emitted_bytes, limits.max_output_bytes)?;
-                    if let Err(e) = out
-                        .write_all(&row_bytes)
-                        .and_then(|()| out.write_all(b"\n"))
-                    {
-                        return map_write_err(WriteError::Io(e));
-                    }
-                }
+                _ => write_checked(&mut out, &mut emitted_bytes, max_out, &[&row_bytes, b"\n"])?,
+            };
+            if let Some(ex) = ex {
+                return Ok(ex);
             }
         }
         row_start += count as u64;
     }
 
-    if out_fmt == FormatId::Json {
-        emitted_bytes = emitted_bytes.saturating_add(2);
-        if emitted_bytes > limits.max_output_bytes {
-            return Err(CliError::with_code(
-                EXIT_RUNTIME,
-                format!(
-                    "stury: synth output exceeded --max-output-bytes ({})",
-                    limits.max_output_bytes
-                ),
-            ));
-        }
-        if let Err(e) = out.write_all(b"]\n") {
-            return map_write_err(WriteError::Io(e));
-        }
+    if out_fmt == FormatId::Json
+        && let Some(ex) = write_checked(&mut out, &mut emitted_bytes, max_out, &[b"]\n"])?
+    {
+        return Ok(ex);
     }
     if let Err(e) = out.flush_final() {
         return map_write_err(WriteError::Io(e));
@@ -576,6 +526,30 @@ fn decode_tape_key_str<'a>(
     std::str::from_utf8(raw).unwrap_or("")
 }
 
+fn write_checked(
+    out: &mut OutWriter,
+    emitted: &mut u64,
+    limit: u64,
+    chunks: &[&[u8]],
+) -> Result<Option<RunExit>, CliError> {
+    let add: u64 = chunks.iter().map(|c| c.len() as u64).sum();
+    *emitted = emitted.saturating_add(add);
+    if *emitted > limit {
+        return Err(CliError::with_code(
+            EXIT_RUNTIME,
+            format!("stury: synth output exceeded --max-output-bytes ({limit})"),
+        ));
+    }
+    for c in chunks {
+        if !c.is_empty()
+            && let Err(e) = out.write_all(c)
+        {
+            return map_write_err(WriteError::Io(e)).map(Some);
+        }
+    }
+    Ok(None)
+}
+
 fn map_write_err_to_cli(e: WriteError) -> CliError {
     CliError::runtime(format!("stury: synth CSV serialization error: {e}"))
 }
@@ -585,11 +559,6 @@ fn map_synth_err(e: SynthError) -> CliError {
         SynthError::MaxRowsExceeded { .. }
         | SynthError::InvalidProfile(_)
         | SynthError::InvalidSchema(_) => CliError::usage(format!("stury: {e}")),
-        SynthError::MaxOutputBytesExceeded { .. }
-        | SynthError::MaxRefExpansionsExceeded
-        | SynthError::UnsupportedPattern(_) => {
-            CliError::with_code(EXIT_RUNTIME, format!("stury: {e}"))
-        }
         _ => CliError::with_code(EXIT_RUNTIME, format!("stury: {e}")),
     }
 }

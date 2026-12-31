@@ -528,19 +528,9 @@ pub(crate) fn write_f32_json<S: AsciiSink>(f: f32, out: &mut S) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::host::SplitMix64;
     use alloc::format;
     use alloc::string::String;
-
-    struct SplitMix64(u64);
-    impl SplitMix64 {
-        fn next(&mut self) -> u64 {
-            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-            let mut z = self.0;
-            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-            z ^ (z >> 31)
-        }
-    }
 
     fn is_exact_halfway_tie_diff(ours: &str, rust_std: &str) -> bool {
         let (a, b) = (ours.as_bytes(), rust_std.as_bytes());
@@ -739,7 +729,7 @@ mod tests {
 
     #[test]
     fn random_120k_f64_and_50k_f32_roundtrip_and_display_parity() {
-        let mut rng = SplitMix64(0xDEAD_BEEF_CAFE_BABE);
+        let mut rng = SplitMix64::new(0xDEAD_BEEF_CAFE_BABE);
         let mut s = String::new();
         let (n_f64, n_sub, n_uni, n_f32, n_f32_sub) = if cfg!(miri) {
             (32, 8, 8, 16, 4)
@@ -748,14 +738,14 @@ mod tests {
         };
 
         for _ in 0..n_f64 {
-            verify_f64(f64::from_bits(rng.next()));
+            verify_f64(f64::from_bits(rng.next_word()));
         }
         for _ in 0..n_sub {
-            let bits = (rng.next() & ((1u64 << 63) | ((1u64 << 52) - 1))) | 1;
+            let bits = (rng.next_word() & ((1u64 << 63) | ((1u64 << 52) - 1))) | 1;
             verify_f64(f64::from_bits(bits));
         }
         for _ in 0..n_uni {
-            let u = (rng.next() >> 11) as f64 / ((1u64 << 53) as f64);
+            let u = (rng.next_word() >> 11) as f64 / ((1u64 << 53) as f64);
             let f = (u - 0.5) * 2000.0;
             verify_f64(f);
             s.clear();
@@ -781,10 +771,10 @@ mod tests {
             verify_f32(f);
         }
         for _ in 0..n_f32 {
-            verify_f32(f32::from_bits(rng.next() as u32));
+            verify_f32(f32::from_bits(rng.next_word() as u32));
         }
         for _ in 0..n_f32_sub {
-            let bits = ((rng.next() as u32) & ((1u32 << 31) | ((1u32 << 23) - 1))) | 1;
+            let bits = ((rng.next_word() as u32) & ((1u32 << 31) | ((1u32 << 23) - 1))) | 1;
             verify_f32(f32::from_bits(bits));
         }
     }

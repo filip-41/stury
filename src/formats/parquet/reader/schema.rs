@@ -373,12 +373,16 @@ pub(super) fn build_schema_tree(schema: &[SchemaElement]) -> Result<SchemaTree, 
             return Err(ParquetError::Corrupt("Parquet MAP key must be REQUIRED"));
         }
 
-        let cur_def = parent_def
-            .checked_add(u8::from(rep != RepetitionType::Required))
-            .ok_or(ParquetError::Corrupt("definition level overflow"))?;
-        let cur_rep = parent_rep
-            .checked_add(u8::from(rep == RepetitionType::Repeated))
-            .ok_or(ParquetError::Corrupt("repetition level overflow"))?;
+        let cur_def = checked_level(
+            parent_def,
+            u8::from(rep != RepetitionType::Required),
+            "definition level overflow",
+        )?;
+        let cur_rep = checked_level(
+            parent_rep,
+            u8::from(rep == RepetitionType::Repeated),
+            "repetition level overflow",
+        )?;
 
         // Primitive leaf node.
         if let Some(phys) = el.physical_type {
@@ -444,18 +448,25 @@ pub(super) fn build_schema_tree(schema: &[SchemaElement]) -> Result<SchemaTree, 
             ));
         }
 
+        let ctx = GroupCtx {
+            elem_idx,
+            parent_node_idx,
+            slot,
+            leaf_lo,
+            cur_def,
+            cur_rep,
+            depth,
+            suppress_self,
+        };
+
         // Standard Parquet LIST (3-level or 2-level backwards-compatibility rules).
         if list_annot && (rep != RepetitionType::Repeated || suppress_self) && n_ch == 1 {
             let rep_el = schema
                 .get(cursor)
                 .ok_or(ParquetError::Corrupt("truncated LIST schema"))?;
             if rep_el.repetition_type == Some(RepetitionType::Repeated) {
-                let rep_def = cur_def
-                    .checked_add(1)
-                    .ok_or(ParquetError::Corrupt("definition level overflow"))?;
-                let rep_rep = cur_rep
-                    .checked_add(1)
-                    .ok_or(ParquetError::Corrupt("repetition level overflow"))?;
+                let rep_def = checked_level(cur_def, 1, "definition level overflow")?;
+                let rep_rep = checked_level(cur_rep, 1, "repetition level overflow")?;
                 let is_tuple_name = rep_el.name.len() == el.name.len() + 6
                     && rep_el.name.starts_with(el.name.as_str())
                     && rep_el.name.ends_with("_tuple");
@@ -469,38 +480,22 @@ pub(super) fn build_schema_tree(schema: &[SchemaElement]) -> Result<SchemaTree, 
                 if is_three_level {
                     cursor += 1;
                 }
-                let (c_def, c_rep) = if is_three_level {
+                let child = if is_three_level {
                     (rep_def, rep_rep)
                 } else {
                     (cur_def, cur_rep)
                 };
-                let node_idx = nodes.len();
-                nodes.push(SchemaNode {
-                    kind: SchemaNodeKind::List,
-                    name: el.name.clone(),
-                    def_level: cur_def,
-                    inner_def: rep_def,
-                    inner_rep: rep_rep,
-                    leaf_lo,
-                    leaf_hi: leaf_lo,
-                    children: vec![0],
-                    logical_type: LogicalType::Null,
-                });
-                stack.push(ParseFrame {
-                    node_idx,
-                    elem_idx,
-                    parent_node_idx: Some(parent_node_idx),
-                    parent_slot: slot,
-                    next_child: 0,
-                    n_children: 1,
-                    child_def: c_def,
-                    child_rep: c_rep,
-                    cur_def,
-                    cur_rep,
-                    depth,
-                    suppress_self_repeat: suppress_self,
-                    child_suppress_repeat: !is_three_level,
-                });
+                push_group_frame(
+                    &mut nodes,
+                    &mut stack,
+                    &ctx,
+                    SchemaNodeKind::List,
+                    el.name.clone(),
+                    1,
+                    (rep_def, rep_rep),
+                    child,
+                    !is_three_level,
+                );
                 continue;
             }
         }
@@ -516,70 +511,36 @@ pub(super) fn build_schema_tree(schema: &[SchemaElement]) -> Result<SchemaTree, 
         {
             cursor += 1;
             let kv_children = kv_el.num_children.unwrap() as usize;
-            let kv_def = cur_def
-                .checked_add(1)
-                .ok_or(ParquetError::Corrupt("definition level overflow"))?;
-            let kv_rep = cur_rep
-                .checked_add(1)
-                .ok_or(ParquetError::Corrupt("repetition level overflow"))?;
-            let node_idx = nodes.len();
-            nodes.push(SchemaNode {
-                kind: SchemaNodeKind::Map,
-                name: el.name.clone(),
-                def_level: cur_def,
-                inner_def: kv_def,
-                inner_rep: kv_rep,
-                leaf_lo,
-                leaf_hi: leaf_lo,
-                children: vec![0; kv_children],
-                logical_type: LogicalType::Null,
-            });
-            stack.push(ParseFrame {
-                node_idx,
-                elem_idx,
-                parent_node_idx: Some(parent_node_idx),
-                parent_slot: slot,
-                next_child: 0,
-                n_children: kv_children,
-                child_def: kv_def,
-                child_rep: kv_rep,
-                cur_def,
-                cur_rep,
-                depth,
-                suppress_self_repeat: suppress_self,
-                child_suppress_repeat: false,
-            });
+            let kv = (
+                checked_level(cur_def, 1, "definition level overflow")?,
+                checked_level(cur_rep, 1, "repetition level overflow")?,
+            );
+            push_group_frame(
+                &mut nodes,
+                &mut stack,
+                &ctx,
+                SchemaNodeKind::Map,
+                el.name.clone(),
+                kv_children,
+                kv,
+                kv,
+                false,
+            );
             continue;
         }
 
         // Struct group (optionally wrapped in `Repeated` when frame closes if `rep == Repeated`).
-        let node_idx = nodes.len();
-        nodes.push(SchemaNode {
-            kind: SchemaNodeKind::Struct,
-            name: el.name.clone(),
-            def_level: cur_def,
-            inner_def: 0,
-            inner_rep: 0,
-            leaf_lo,
-            leaf_hi: leaf_lo,
-            children: vec![0; n_ch],
-            logical_type: LogicalType::Null,
-        });
-        stack.push(ParseFrame {
-            node_idx,
-            elem_idx,
-            parent_node_idx: Some(parent_node_idx),
-            parent_slot: slot,
-            next_child: 0,
-            n_children: n_ch,
-            child_def: cur_def,
-            child_rep: cur_rep,
-            cur_def,
-            cur_rep,
-            depth,
-            suppress_self_repeat: suppress_self,
-            child_suppress_repeat: false,
-        });
+        push_group_frame(
+            &mut nodes,
+            &mut stack,
+            &ctx,
+            SchemaNodeKind::Struct,
+            el.name.clone(),
+            n_ch,
+            (0, 0),
+            (cur_def, cur_rep),
+            false,
+        );
     }
 
     if cursor != schema.len() {
@@ -615,6 +576,63 @@ pub(super) fn build_schema_tree(schema: &[SchemaElement]) -> Result<SchemaTree, 
         top_schema,
         root: 0,
     })
+}
+
+struct GroupCtx {
+    elem_idx: usize,
+    parent_node_idx: usize,
+    slot: usize,
+    leaf_lo: usize,
+    cur_def: u8,
+    cur_rep: u8,
+    depth: usize,
+    suppress_self: bool,
+}
+
+#[inline]
+fn checked_level(base: u8, delta: u8, msg: &'static str) -> Result<u8, ParquetError> {
+    base.checked_add(delta).ok_or(ParquetError::Corrupt(msg))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_group_frame(
+    nodes: &mut Vec<SchemaNode>,
+    stack: &mut Vec<ParseFrame>,
+    ctx: &GroupCtx,
+    kind: SchemaNodeKind,
+    name: String,
+    n_children: usize,
+    inner: (u8, u8),
+    child: (u8, u8),
+    child_suppress_repeat: bool,
+) {
+    let node_idx = nodes.len();
+    nodes.push(SchemaNode {
+        kind,
+        name,
+        def_level: ctx.cur_def,
+        inner_def: inner.0,
+        inner_rep: inner.1,
+        leaf_lo: ctx.leaf_lo,
+        leaf_hi: ctx.leaf_lo,
+        children: vec![0; n_children],
+        logical_type: LogicalType::Null,
+    });
+    stack.push(ParseFrame {
+        node_idx,
+        elem_idx: ctx.elem_idx,
+        parent_node_idx: Some(ctx.parent_node_idx),
+        parent_slot: ctx.slot,
+        next_child: 0,
+        n_children,
+        child_def: child.0,
+        child_rep: child.1,
+        cur_def: ctx.cur_def,
+        cur_rep: ctx.cur_rep,
+        depth: ctx.depth,
+        suppress_self_repeat: ctx.suppress_self,
+        child_suppress_repeat,
+    });
 }
 
 fn collect_struct_fields(nodes: &[SchemaNode], node_idx: usize) -> Arc<[(Box<str>, LogicalType)]> {

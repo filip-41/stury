@@ -9,10 +9,10 @@ use stury::engine::{BudgetPool, EngineError, JoinBuildArtifact, JoinTableKind, h
 use stury::host::{InlineExecutor, MemSpillIo, NeverCancel, SpillIo};
 use stury::ir::{DynamicFilterPushdown, JoinKind, JoinSpec};
 use stury::model::columnar::{
-    ColumnData, ColumnVector, LogicalType, OwnedBatch, ScalarValue, StringView, TimeUnit,
-    VARIANT_EMPTY_METADATA, ValidityBitmap, VariantColumn, VariantRef, VectorBatch,
+    ColumnData, ColumnVector, LogicalType, OwnedBatch, ScalarValue, TimeUnit, VariantRef,
+    VectorBatch,
 };
-use stury_fuzz::{backing_from_vec, encode_variant_scalar, flatten_rows, push_string_view};
+use stury_fuzz::{encode_variant_scalar, flatten_rows};
 
 fn decode_variant_framed(framed: &[u8]) -> Option<(&[u8], &[u8])> {
     if framed.len() < 4 {
@@ -102,100 +102,14 @@ fn decode_key(b: u8, domain: i64, kt: FuzzKeyType) -> ScalarValue {
     }
 }
 
-fn build_col_from_scalars(ty: &LogicalType, vals: &[ScalarValue]) -> ColumnVector<'static> {
-    let n = vals.len();
-    let mut bm = ValidityBitmap::all_valid(n);
-    let mut any_null = false;
-    for (i, v) in vals.iter().enumerate() {
-        if v.is_null_or_absent() {
-            bm.set_null(i);
-            any_null = true;
-        }
-    }
-    let validity = any_null.then_some(bm);
-    let data = match ty {
-        LogicalType::Int64 => ColumnData::FlatI64(
-            vals.iter()
-                .map(|v| if let ScalarValue::Int64(x) = v { *x } else { 0 })
-                .collect(),
-        ),
-        LogicalType::Float64 => ColumnData::FlatF64(
-            vals.iter()
-                .map(|v| {
-                    if let ScalarValue::Float64(x) = v {
-                        *x
-                    } else {
-                        0.0
-                    }
-                })
-                .collect(),
-        ),
-        LogicalType::Decimal { .. } => ColumnData::FlatI128(
-            vals.iter()
-                .map(|v| {
-                    if let ScalarValue::Decimal128 { value, .. } = v {
-                        *value
-                    } else {
-                        0
-                    }
-                })
-                .collect(),
-        ),
-        LogicalType::Timestamp64 { .. } => ColumnData::FlatI64(
-            vals.iter()
-                .map(|v| {
-                    if let ScalarValue::Timestamp64 { ticks, .. } = v {
-                        *ticks
-                    } else {
-                        0
-                    }
-                })
-                .collect(),
-        ),
-        LogicalType::Utf8 => {
-            let (mut views, mut arena) = (Vec::with_capacity(n), Vec::new());
-            for v in vals {
-                if let ScalarValue::Utf8(s) = v {
-                    push_string_view(&mut views, &mut arena, s.as_bytes());
-                } else {
-                    views.push(StringView::EMPTY);
-                }
-            }
-            ColumnData::StringView {
-                views,
-                buffers: backing_from_vec(arena),
-            }
-        }
-        LogicalType::Variant => {
-            let (mut views, mut arena) = (Vec::with_capacity(n), Vec::new());
-            for v in vals {
-                if let ScalarValue::Variant(framed) = v
-                    && let Some((_, raw)) = decode_variant_framed(framed)
-                {
-                    push_string_view(&mut views, &mut arena, raw);
-                } else {
-                    views.push(VariantColumn::null_view());
-                }
-            }
-            ColumnData::Variant(Box::new(VariantColumn::from_parts(
-                VARIANT_EMPTY_METADATA.to_vec(),
-                views,
-                backing_from_vec(arena),
-            )))
-        }
-        _ => unreachable!(),
-    };
-    ColumnVector::with_validity(ty.clone(), data, validity)
-}
-
 fn build_batch(schema: &[LogicalType; 3], rows: &[(ScalarValue, ScalarValue, i64)]) -> OwnedBatch {
     let k0: Vec<ScalarValue> = rows.iter().map(|r| r.0.clone()).collect();
     let k1: Vec<ScalarValue> = rows.iter().map(|r| r.1.clone()).collect();
     let payload: Vec<i64> = rows.iter().map(|r| r.2).collect();
     VectorBatch {
         columns: vec![
-            build_col_from_scalars(&schema[0], &k0),
-            build_col_from_scalars(&schema[1], &k1),
+            ColumnVector::try_from_scalars(schema[0].clone(), &k0).unwrap(),
+            ColumnVector::try_from_scalars(schema[1].clone(), &k1).unwrap(),
             ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(payload)),
         ],
         sel: None,

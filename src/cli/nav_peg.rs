@@ -952,12 +952,7 @@ mod tests {
 
     #[test]
     fn parallel_peg_matches_sequential_and_reports_exact_error_line() {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let dir =
-            std::env::temp_dir().join(format!("stury_peg_par_{}_{}", std::process::id(), nanos));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::cli::test_util::TempDir::new("peg_par");
         let inp = dir.join("access.log");
         let out_seq = dir.join("seq.ndjson");
         let out_par = dir.join("par.ndjson");
@@ -1014,7 +1009,5 @@ mod tests {
             "expected line {expected_ln} in error, got: {}",
             err.message
         );
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

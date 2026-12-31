@@ -205,98 +205,21 @@ impl XmlAttrList {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::cst::FormatId;
     use crate::model::cst::TriviaKind;
-    use crate::model::cst::source::{SourceBuf, SpanRef};
-    use crate::model::cst::tree::CstBuilder;
+    use crate::model::cst::source::SourceBuf;
+
+    fn parse(raw: &[u8]) -> CstTree {
+        let tree = super::super::parse::parse_xml_cst(SourceBuf::from_utf8(raw.to_vec()).unwrap())
+            .unwrap();
+        assert_eq!(tree.render(), raw);
+        tree
+    }
 
     #[test]
     fn xml_attr_list_and_self_closing_expansion() {
-        let raw = b"<item id='1' name='a'/>".to_vec();
-        let src = SourceBuf::from_utf8(raw.clone()).unwrap();
-        let mut b = CstBuilder::new(FormatId::Xml, src);
-        let elem = b.start_node(SyntaxKind::XML_ELEMENT, 0, 0).unwrap();
-        let tag = b.start_node(SyntaxKind::XML_EMPTY_TAG, 0, 0).unwrap();
-        b.push_token(
-            TokenKind::PUNCT,
-            0,
-            SpanRef::source(0, 1).unwrap(),
-            &[],
-            &[],
-        )
-        .unwrap();
-        b.push_token(
-            TokenKind::IDENT,
-            0,
-            SpanRef::source(1, 4).unwrap(),
-            &[],
-            &[],
-        )
-        .unwrap();
-        b.start_node(SyntaxKind::XML_ATTR, 0, 0).unwrap();
-        b.push_token(
-            TokenKind::IDENT,
-            0,
-            SpanRef::source(6, 2).unwrap(),
-            &[TriviaPiece::new(TriviaKind::Space, false, 5, 1).unwrap()],
-            &[],
-        )
-        .unwrap();
-        b.push_token(
-            TokenKind::PUNCT,
-            0,
-            SpanRef::source(8, 1).unwrap(),
-            &[],
-            &[],
-        )
-        .unwrap();
-        b.push_token(
-            TokenKind::STRING,
-            token_flags::SINGLE_QUOTED,
-            SpanRef::source(9, 3).unwrap(),
-            &[],
-            &[],
-        )
-        .unwrap();
-        b.finish_node().unwrap();
-        b.start_node(SyntaxKind::XML_ATTR, 0, 0).unwrap();
-        b.push_token(
-            TokenKind::IDENT,
-            0,
-            SpanRef::source(13, 4).unwrap(),
-            &[TriviaPiece::new(TriviaKind::Space, false, 12, 1).unwrap()],
-            &[],
-        )
-        .unwrap();
-        b.push_token(
-            TokenKind::PUNCT,
-            0,
-            SpanRef::source(17, 1).unwrap(),
-            &[],
-            &[],
-        )
-        .unwrap();
-        b.push_token(
-            TokenKind::STRING,
-            token_flags::SINGLE_QUOTED,
-            SpanRef::source(18, 3).unwrap(),
-            &[],
-            &[],
-        )
-        .unwrap();
-        b.finish_node().unwrap();
-        b.push_token(
-            TokenKind::PUNCT,
-            0,
-            SpanRef::source(21, 2).unwrap(),
-            &[],
-            &[],
-        )
-        .unwrap();
-        b.finish_node().unwrap();
-        b.finish_node().unwrap();
-        let mut tree = b.finish().unwrap();
-        assert_eq!(tree.render(), raw);
+        let mut tree = parse(b"<item id='1' name='a'/>");
+        let elem = super::super::root_element(&tree).unwrap();
+        let tag = XmlElement::tag_node(&tree, elem).unwrap();
 
         assert_eq!(
             XmlAttrList::detect_quote_style(&tree, tag),
@@ -318,74 +241,16 @@ mod tests {
 
     #[test]
     fn xml_space_preserve_and_expand_self_closing_inherits_crlf_tab() {
-        let xsrc = SourceBuf::from_utf8(b"<a><b/></a>".to_vec()).unwrap();
-        let mut xb = CstBuilder::new(FormatId::Xml, xsrc);
-        let parent = xb
-            .start_node(SyntaxKind::XML_ELEMENT, node_flags::XML_SPACE_PRESERVE, 0)
-            .unwrap();
-        let child = xb.start_node(SyntaxKind::XML_ELEMENT, 0, 0).unwrap();
-        xb.finish_node().unwrap();
-        xb.finish_node().unwrap();
-        let xtree = xb.finish().unwrap();
+        let xtree = parse(b"<a xml:space=\"preserve\"><b/></a>");
+        let parent = super::super::root_element(&xtree).unwrap();
+        let child = XmlElement::child_elements(&xtree, parent).next().unwrap().1;
         assert!(XmlElement::has_xml_space_preserve(&xtree, parent));
         assert!(XmlElement::has_xml_space_preserve(&xtree, child));
         assert_eq!(XmlElement::child_elements(&xtree, parent).count(), 1);
 
-        let raw = b"<root>\r\n\t<item/>\r\n</root>".to_vec();
-        let src = SourceBuf::from_utf8(raw.clone()).unwrap();
-        let mut b = CstBuilder::new(FormatId::Xml, src);
-        b.start_node(SyntaxKind::XML_ELEMENT, 0, 0).unwrap();
-        b.start_node(SyntaxKind::XML_OPEN_TAG, 0, 0).unwrap();
-        b.push_token(
-            TokenKind::PUNCT,
-            0,
-            SpanRef::source(0, 6).unwrap(),
-            &[],
-            &[TriviaPiece::new(TriviaKind::Newline, false, 6, 2).unwrap()],
-        )
-        .unwrap();
-        b.finish_node().unwrap();
-        let item = b.start_node(SyntaxKind::XML_ELEMENT, 0, 0).unwrap();
-        b.start_node(SyntaxKind::XML_EMPTY_TAG, 0, 0).unwrap();
-        b.push_token(
-            TokenKind::PUNCT,
-            0,
-            SpanRef::source(9, 1).unwrap(),
-            &[TriviaPiece::new(TriviaKind::Tab, false, 8, 1).unwrap()],
-            &[],
-        )
-        .unwrap();
-        b.push_token(
-            TokenKind::IDENT,
-            0,
-            SpanRef::source(10, 4).unwrap(),
-            &[],
-            &[],
-        )
-        .unwrap();
-        b.push_token(
-            TokenKind::PUNCT,
-            0,
-            SpanRef::source(14, 2).unwrap(),
-            &[],
-            &[TriviaPiece::new(TriviaKind::Newline, false, 16, 2).unwrap()],
-        )
-        .unwrap();
-        b.finish_node().unwrap();
-        b.finish_node().unwrap();
-        b.start_node(SyntaxKind::XML_CLOSE_TAG, 0, 0).unwrap();
-        b.push_token(
-            TokenKind::PUNCT,
-            0,
-            SpanRef::source(18, 7).unwrap(),
-            &[],
-            &[],
-        )
-        .unwrap();
-        b.finish_node().unwrap();
-        b.finish_node().unwrap();
-        let mut tree = b.finish().unwrap();
-        assert_eq!(tree.render(), raw);
+        let mut tree = parse(b"<root>\r\n\t<item/>\r\n</root>");
+        let root = super::super::root_element(&tree).unwrap();
+        let item = XmlElement::child_elements(&tree, root).next().unwrap().1;
 
         let mut ed = BatchEditor::new(&mut tree);
         let close = XmlElement::expand_self_closing(&mut ed, item, b"item", true).unwrap();

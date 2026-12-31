@@ -34,87 +34,27 @@ use stury::model::columnar::{
     SelectivityGate, StringView, TimeUnit, ValidityBitmap, VectorBatch,
 };
 
+use crate::common::columnar::{
+    col_f64, col_i64, col_i64_opt, col_utf8, collect_rows_typed as collect_rows,
+    collect_rows_typed_sorted as collect_rows_sorted, variant_col_from_scalars,
+};
+
 fn make_i64_pair_batch(rows: &[(Option<i64>, i64)]) -> OwnedBatch {
-    let n = rows.len();
-    let mut keys = Vec::with_capacity(n);
-    let mut vals = Vec::with_capacity(n);
-    let mut bm = ValidityBitmap::all_valid(n);
-    let mut any_null = false;
-    for (i, &(k, v)) in rows.iter().enumerate() {
-        match k {
-            Some(x) => keys.push(x),
-            None => {
-                keys.push(0);
-                bm.set_null(i);
-                any_null = true;
-            }
-        }
-        vals.push(v);
-    }
-    VectorBatch::dense(
-        vec![
-            ColumnVector::with_validity(
-                LogicalType::Int64,
-                ColumnData::FlatI64(keys),
-                any_null.then_some(bm),
-            ),
-            ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vals)),
-        ],
-        n,
-        0,
-    )
+    let ks: Vec<Option<i64>> = rows.iter().map(|&(k, _)| k).collect();
+    let vs: Vec<i64> = rows.iter().map(|&(_, v)| v).collect();
+    VectorBatch::dense(vec![col_i64_opt(&ks), col_i64(vs)], rows.len(), 0)
 }
 
 fn make_two_key_batch(rows: &[(Option<i64>, Option<i64>, i64)]) -> OwnedBatch {
-    let n = rows.len();
-    let (mut k0, mut k1, mut vals) = (
-        Vec::with_capacity(n),
-        Vec::with_capacity(n),
-        Vec::with_capacity(n),
-    );
-    let (mut bm0, mut bm1) = (ValidityBitmap::all_valid(n), ValidityBitmap::all_valid(n));
-    let (mut any0, mut any1) = (false, false);
-    for (i, &(a, b, v)) in rows.iter().enumerate() {
-        match a {
-            Some(x) => k0.push(x),
-            None => {
-                k0.push(0);
-                bm0.set_null(i);
-                any0 = true;
-            }
-        }
-        match b {
-            Some(x) => k1.push(x),
-            None => {
-                k1.push(0);
-                bm1.set_null(i);
-                any1 = true;
-            }
-        }
-        vals.push(v);
-    }
+    let k0: Vec<Option<i64>> = rows.iter().map(|&(a, _, _)| a).collect();
+    let k1: Vec<Option<i64>> = rows.iter().map(|&(_, b, _)| b).collect();
+    let vs: Vec<i64> = rows.iter().map(|&(_, _, v)| v).collect();
     VectorBatch::dense(
-        vec![
-            ColumnVector::with_validity(
-                LogicalType::Int64,
-                ColumnData::FlatI64(k0),
-                any0.then_some(bm0),
-            ),
-            ColumnVector::with_validity(
-                LogicalType::Int64,
-                ColumnData::FlatI64(k1),
-                any1.then_some(bm1),
-            ),
-            ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vals)),
-        ],
-        n,
+        vec![col_i64_opt(&k0), col_i64_opt(&k1), col_i64(vs)],
+        rows.len(),
         0,
     )
 }
-
-use crate::common::columnar::{
-    collect_rows_typed as collect_rows, collect_rows_typed_sorted as collect_rows_sorted,
-};
 
 fn hj_inline(
     left: &[OwnedBatch],
@@ -2176,49 +2116,6 @@ fn decimal_zero_extreme_scale_and_repeated_nan_dedup_edge_cases() {
 
 #[test]
 fn variant_join_typed_perfect_array_exact_in_list_and_utf8() {
-    use stury::model::columnar::{
-        BufferBacking, BufferBackingList, VARIANT_EMPTY_METADATA, VariantColumn, VariantMeta,
-        variant_enc,
-    };
-
-    let make_variant_col = |vals: &[ScalarValue]| -> ColumnVector<'static> {
-        let mut arena = Vec::new();
-        let mut views = Vec::with_capacity(vals.len());
-        let mut bm = ValidityBitmap::all_valid(vals.len());
-        let mut any_null = false;
-        let mut tmp = Vec::new();
-        for (i, sc) in vals.iter().enumerate() {
-            if sc.is_null() {
-                bm.set_null(i);
-                any_null = true;
-                views.push(VariantColumn::null_view());
-                continue;
-            }
-            tmp.clear();
-            variant_enc::encode_scalar(&mut tmp, sc);
-            if let Some(inline) = StringView::try_new_inline(&tmp) {
-                views.push(inline);
-            } else {
-                let off = arena.len() as u32;
-                arena.extend_from_slice(&tmp);
-                views.push(StringView::new_outline(&tmp, 0, off));
-            }
-        }
-        let mut bufs = BufferBackingList::new();
-        if !arena.is_empty() {
-            let _ = bufs.push(BufferBacking::from_vec(arena));
-        }
-        let vc = VariantColumn::from_meta_parts(
-            VariantMeta::Shared(Arc::from(VARIANT_EMPTY_METADATA.as_slice())),
-            views,
-            bufs,
-        );
-        ColumnVector::with_validity(
-            LogicalType::Variant,
-            ColumnData::Variant(Box::new(vc)),
-            any_null.then_some(bm),
-        )
-    };
     let one_col = |col: ColumnVector<'static>| -> OwnedBatch {
         let raw_len = col.len();
         VectorBatch::dense(vec![col], raw_len, 0)
@@ -2244,7 +2141,7 @@ fn variant_join_typed_perfect_array_exact_in_list_and_utf8() {
         v
     };
 
-    let v_probe_dense = one_col(make_variant_col(&[
+    let v_probe_dense = one_col(variant_col_from_scalars(&[
         ScalarValue::Int64(1),
         ScalarValue::Float64(2.0),
         ScalarValue::Decimal128 {
@@ -2256,10 +2153,7 @@ fn variant_join_typed_perfect_array_exact_in_list_and_utf8() {
         ScalarValue::Utf8("1".into()),
         ScalarValue::Null,
     ]));
-    let i64_build_dense = one_col(ColumnVector::new(
-        LogicalType::Int64,
-        ColumnData::FlatI64(vec![1, 2, 3, 4, 5]),
-    ));
+    let i64_build_dense = one_col(col_i64(vec![1, 2, 3, 4, 5]));
     let art_dense = JoinBuildArtifact::build_from_batches(
         std::slice::from_ref(&i64_build_dense),
         &[LogicalType::Int64],
@@ -2282,7 +2176,7 @@ fn variant_join_typed_perfect_array_exact_in_list_and_utf8() {
     assert_eq!(extract_i64(&out_dense, 1), vec![1, 2, 3]);
 
     // 2. Variant probe JOIN sparse Int64 build (Unchained + <= 150 ExactInList DF).
-    let v_probe_sparse = one_col(make_variant_col(&[
+    let v_probe_sparse = one_col(variant_col_from_scalars(&[
         ScalarValue::Int64(10_000),
         ScalarValue::Float64(50_000.0),
         ScalarValue::Decimal128 {
@@ -2292,10 +2186,7 @@ fn variant_join_typed_perfect_array_exact_in_list_and_utf8() {
         },
         ScalarValue::Float64(10_000.5),
     ]));
-    let i64_build_sparse = one_col(ColumnVector::new(
-        LogicalType::Int64,
-        ColumnData::FlatI64(vec![10_000, 50_000, 90_000]),
-    ));
+    let i64_build_sparse = one_col(col_i64(vec![10_000, 50_000, 90_000]));
     let (out_sparse, _) = hj_inline(
         &[v_probe_sparse],
         &[LogicalType::Variant],
@@ -2308,11 +2199,8 @@ fn variant_join_typed_perfect_array_exact_in_list_and_utf8() {
     assert_eq!(extract_i64(&out_sparse, 1), vec![10_000, 50_000, 90_000]);
 
     // 3. Int64 probe JOIN Variant build (<= 150 ExactInList DF with Variant scalars).
-    let i64_probe = one_col(ColumnVector::new(
-        LogicalType::Int64,
-        ColumnData::FlatI64(vec![10, 20, 30, 40]),
-    ));
-    let v_build_num = one_col(make_variant_col(&[
+    let i64_probe = one_col(col_i64(vec![10, 20, 30, 40]));
+    let v_build_num = one_col(variant_col_from_scalars(&[
         ScalarValue::Int64(10),
         ScalarValue::Float64(20.0),
         ScalarValue::Decimal128 {
@@ -2334,38 +2222,18 @@ fn variant_join_typed_perfect_array_exact_in_list_and_utf8() {
     assert_eq!(extract_i64(&out_i64_v, 0), vec![10, 20, 30]);
 
     // 4. Utf8 probe JOIN Variant build (<= 150 ExactInList DF `may_match_bytes`).
-    let mut s_views = Vec::new();
-    let mut s_arena = Vec::new();
-    for s in [
+    let utf8_probe = one_col(col_utf8(&[
         "alpha",
         "gamma",
         "beta_long_string_value",
         "missing_long_string",
-    ] {
-        let b = s.as_bytes();
-        if let Some(sv) = StringView::try_new_inline(b) {
-            s_views.push(sv);
-        } else {
-            let off = s_arena.len() as u32;
-            s_arena.extend_from_slice(b);
-            s_views.push(StringView::new_outline(b, 0, off));
-        }
-    }
-    let mut s_bufs = BufferBackingList::new();
-    let _ = s_bufs.push(BufferBacking::from_vec(s_arena));
-    let utf8_probe = one_col(ColumnVector::new(
-        LogicalType::Utf8,
-        ColumnData::StringView {
-            views: s_views,
-            buffers: s_bufs,
-        },
-    ));
-    let v_build_str = one_col(make_variant_col(&[
+    ]));
+    let v_build_str = one_col(variant_col_from_scalars(&[
         ScalarValue::Utf8("alpha".into()),
         ScalarValue::Utf8("beta_long_string_value".into()),
         ScalarValue::Int64(42),
     ]));
-    let (out_str_v, _) = hash_join_batches(
+    let (out_str_v, _) = hj_inline(
         &[utf8_probe],
         &[LogicalType::Utf8],
         &[v_build_str],
@@ -2373,10 +2241,7 @@ fn variant_join_typed_perfect_array_exact_in_list_and_utf8() {
         &df_spec,
         &pool,
         19,
-        &InlineExecutor,
-        &NeverCancel,
-    )
-    .unwrap();
+    );
     let mut matched_str: Vec<String> = collect_rows(&out_str_v)
         .into_iter()
         .map(|r| match &r[0] {
@@ -2403,20 +2268,9 @@ fn inline_unchained_sparse_i64_f64_joins_and_pipeline_df_pushdown() {
     // Sparse keys spanning > PERFECT_ARRAY_MAX_SPAN so `UnchainedTable` inline `(i64, f64)` path
     // is chosen (skipping `RowBlockStore`), including duplicate build keys.
     let make_i64_f64 = |rows: &[(i64, f64)]| -> OwnedBatch {
-        let mut ks = Vec::with_capacity(rows.len());
-        let mut vs = Vec::with_capacity(rows.len());
-        for &(k, v) in rows {
-            ks.push(k);
-            vs.push(v);
-        }
-        VectorBatch::dense(
-            vec![
-                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(ks)),
-                ColumnVector::new(LogicalType::Float64, ColumnData::FlatF64(vs)),
-            ],
-            rows.len(),
-            0,
-        )
+        let ks: Vec<i64> = rows.iter().map(|&(k, _)| k).collect();
+        let vs: Vec<f64> = rows.iter().map(|&(_, v)| v).collect();
+        VectorBatch::dense(vec![col_i64(ks), col_f64(vs)], rows.len(), 0)
     };
 
     let build_rows: Vec<(i64, f64)> = (0..20_000i64)

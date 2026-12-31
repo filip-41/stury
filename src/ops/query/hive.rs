@@ -871,63 +871,73 @@ pub fn encode_hive_segment(key: &str, value: &ScalarValue) -> Result<String, Str
 mod tests {
     use super::*;
 
+    fn keep(sql: &str, cols: &BTreeSet<String>, row: &BTreeMap<String, ScalarValue>) -> bool {
+        let t = extract_glob_targets(sql).unwrap();
+        should_keep_partition(&t[0].where_conjuncts, t[0].alias.as_deref(), cols, row)
+    }
+
+    fn mk_variant(f: impl FnOnce(&mut Vec<u8>)) -> ScalarValue {
+        let mut vb = Vec::new();
+        f(&mut vb);
+        ScalarValue::variant(&crate::model::columnar::VARIANT_EMPTY_METADATA, &vb)
+    }
+
     #[test]
     fn glob_matcher_basics_and_character_classes() {
-        assert!(match_glob("logs/*.parquet", "logs/a.parquet"));
-        assert!(!match_glob("logs/*.parquet", "logs/sub/a.parquet"));
-        assert!(match_glob("logs/**/*.parquet", "logs/a.parquet"));
-        assert!(match_glob(
-            "logs/**/*.parquet",
-            "logs/y=2024/m=01/a.parquet"
-        ));
-        assert!(match_glob("**/*.parquet", "a.parquet"));
-        assert!(match_glob("**/*.parquet", "d/e/f.parquet"));
-        assert!(match_glob(
-            "logs/year=202?/*.parquet",
-            "logs/year=2024/a.parquet"
-        ));
-        assert!(!match_glob(
-            "logs/year=202?/*.parquet",
-            "logs/year=20245/a.parquet"
-        ));
-        assert!(match_glob(
-            "logs/year=202[3-5]/*.parquet",
-            "logs/year=2024/a.parquet"
-        ));
-        assert!(!match_glob(
-            "logs/year=202[3-5]/*.parquet",
-            "logs/year=2022/a.parquet"
-        ));
-        assert!(match_glob(
-            "logs/year=202[!4]/*.parquet",
-            "logs/year=2023/a.parquet"
-        ));
-        assert!(!match_glob(
-            "logs/year=202[!4]/*.parquet",
-            "logs/year=2024/a.parquet"
-        ));
-        assert!(match_glob("./logs/*.parquet", "logs/a.parquet"));
-        assert!(match_glob("logs/./*.parquet", "logs/a.parquet"));
-        assert!(match_glob("/./logs/./*.parquet", "/logs/a.parquet"));
-        assert!(!match_glob("/logs/*.parquet", "logs/a.parquet"));
-        assert!(match_glob("/logs/*.parquet", "/logs/a.parquet"));
-        assert_eq!(
-            glob_base_dir("logs/year=*/part.parquet"),
-            (String::from("logs"), String::from("year=*/part.parquet"))
-        );
-        assert_eq!(
-            glob_base_dir("*.parquet"),
-            (String::from("."), String::from("*.parquet"))
-        );
-        assert_eq!(
-            glob_base_dir("/**/*.parquet"),
-            (String::from("/"), String::from("**/*.parquet"))
-        );
-        // Pathological backtracking stays instant.
-        assert!(!match_glob(
-            "a*a*a*a*a*a*a*a*a*a*b",
-            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-        ));
+        for (pat, path, want) in [
+            ("logs/*.parquet", "logs/a.parquet", true),
+            ("logs/*.parquet", "logs/sub/a.parquet", false),
+            ("logs/**/*.parquet", "logs/a.parquet", true),
+            ("logs/**/*.parquet", "logs/y=2024/m=01/a.parquet", true),
+            ("**/*.parquet", "a.parquet", true),
+            ("**/*.parquet", "d/e/f.parquet", true),
+            ("logs/year=202?/*.parquet", "logs/year=2024/a.parquet", true),
+            (
+                "logs/year=202?/*.parquet",
+                "logs/year=20245/a.parquet",
+                false,
+            ),
+            (
+                "logs/year=202[3-5]/*.parquet",
+                "logs/year=2024/a.parquet",
+                true,
+            ),
+            (
+                "logs/year=202[3-5]/*.parquet",
+                "logs/year=2022/a.parquet",
+                false,
+            ),
+            (
+                "logs/year=202[!4]/*.parquet",
+                "logs/year=2023/a.parquet",
+                true,
+            ),
+            (
+                "logs/year=202[!4]/*.parquet",
+                "logs/year=2024/a.parquet",
+                false,
+            ),
+            ("./logs/*.parquet", "logs/a.parquet", true),
+            ("logs/./*.parquet", "logs/a.parquet", true),
+            ("/./logs/./*.parquet", "/logs/a.parquet", true),
+            ("/logs/*.parquet", "logs/a.parquet", false),
+            ("/logs/*.parquet", "/logs/a.parquet", true),
+            // Pathological backtracking stays instant.
+            (
+                "a*a*a*a*a*a*a*a*a*a*b",
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                false,
+            ),
+        ] {
+            assert_eq!(match_glob(pat, path), want, "pat={pat} path={path}");
+        }
+        for (pat, base, rem) in [
+            ("logs/year=*/part.parquet", "logs", "year=*/part.parquet"),
+            ("*.parquet", ".", "*.parquet"),
+            ("/**/*.parquet", "/", "**/*.parquet"),
+        ] {
+            assert_eq!(glob_base_dir(pat), (String::from(base), String::from(rem)));
+        }
     }
 
     #[test]
@@ -953,20 +963,21 @@ mod tests {
 
     #[test]
     fn hive_cross_file_type_widening() {
+        let p = |k: &str, v: Option<&str>| (String::from(k), v.map(String::from));
         let files = vec![
             vec![
-                (String::from("year"), Some(String::from("2024"))),
-                (String::from("dt"), Some(String::from("2024-01-15"))),
-                (String::from("active"), Some(String::from("true"))),
-                (String::from("mixed"), Some(String::from("42"))),
-                (String::from("allnull"), None),
+                p("year", Some("2024")),
+                p("dt", Some("2024-01-15")),
+                p("active", Some("true")),
+                p("mixed", Some("42")),
+                p("allnull", None),
             ],
             vec![
-                (String::from("year"), None),
-                (String::from("dt"), Some(String::from("2024-02-01"))),
-                (String::from("active"), Some(String::from("false"))),
-                (String::from("mixed"), Some(String::from("abc"))),
-                (String::from("allnull"), None),
+                p("year", None),
+                p("dt", Some("2024-02-01")),
+                p("active", Some("false")),
+                p("mixed", Some("abc")),
+                p("allnull", None),
             ],
         ];
         let hs = infer_hive_schema(&files);
@@ -1010,13 +1021,11 @@ mod tests {
             ),
         ]);
 
-        // Pure partition AND + OR
         let t1 = extract_glob_targets(
             "SELECT * FROM 'logs/*.parquet' WHERE year = 2024 AND (region = 'eu' OR region = 'ap')",
         )
         .unwrap();
-        assert_eq!(t1.len(), 1);
-        assert!(t1[0].single_table_prunable);
+        assert!(t1.len() == 1 && t1[0].single_table_prunable);
         assert!(!should_keep_partition(
             &t1[0].where_conjuncts,
             None,
@@ -1024,80 +1033,52 @@ mod tests {
             &row
         ));
 
-        // OR containing a non-partition branch MUST NOT prune.
-        let t2 = extract_glob_targets(
-            "SELECT * FROM 'logs/*.parquet' WHERE region = 'eu' OR amount > 100",
-        )
-        .unwrap();
-        assert!(should_keep_partition(
-            &t2[0].where_conjuncts,
-            None,
-            &cols,
-            &row
-        ));
-
-        // AND splits: pure-partition conjunct still prunes alongside mixed OR.
-        let t3 = extract_glob_targets(
-            "SELECT * FROM 'logs/*.parquet' WHERE year = 2025 AND (region = 'us' OR amount > 100)",
-        )
-        .unwrap();
-        assert!(!should_keep_partition(
-            &t3[0].where_conjuncts,
-            None,
-            &cols,
-            &row
-        ));
-
-        // IS NULL and IS NOT DISTINCT FROM keep NULL partition, prune non-null.
-        let t4 = extract_glob_targets("SELECT * FROM 'logs/*.parquet' WHERE year IS NULL").unwrap();
-        assert!(!should_keep_partition(
-            &t4[0].where_conjuncts,
-            None,
-            &cols,
-            &row
-        ));
-        assert!(should_keep_partition(
-            &t4[0].where_conjuncts,
-            None,
-            &cols,
-            &null_row
-        ));
-
-        let t5 = extract_glob_targets(
-            "SELECT * FROM 'logs/*.parquet' WHERE year IS NOT DISTINCT FROM NULL",
-        )
-        .unwrap();
-        assert!(!should_keep_partition(
-            &t5[0].where_conjuncts,
-            None,
-            &cols,
-            &row
-        ));
-        assert!(should_keep_partition(
-            &t5[0].where_conjuncts,
-            None,
-            &cols,
-            &null_row
-        ));
+        for (sql, r, want) in [
+            (
+                "SELECT * FROM 'logs/*.parquet' WHERE region = 'eu' OR amount > 100",
+                &row,
+                true,
+            ),
+            (
+                "SELECT * FROM 'logs/*.parquet' WHERE year = 2025 AND (region = 'us' OR amount > 100)",
+                &row,
+                false,
+            ),
+            (
+                "SELECT * FROM 'logs/*.parquet' WHERE year IS NULL",
+                &row,
+                false,
+            ),
+            (
+                "SELECT * FROM 'logs/*.parquet' WHERE year IS NULL",
+                &null_row,
+                true,
+            ),
+            (
+                "SELECT * FROM 'logs/*.parquet' WHERE year IS NOT DISTINCT FROM NULL",
+                &row,
+                false,
+            ),
+            (
+                "SELECT * FROM 'logs/*.parquet' WHERE year IS NOT DISTINCT FROM NULL",
+                &null_row,
+                true,
+            ),
+            (
+                "SELECT * FROM 'logs/*.parquet' AS l WHERE l.year = 2023",
+                &row,
+                false,
+            ),
+        ] {
+            assert_eq!(keep(sql, &cols, r), want, "sql={sql}");
+        }
 
         // Self-join disables single-table pruning.
         let t6 = extract_glob_targets(
             "SELECT * FROM 'logs/*.parquet' a JOIN 'logs/*.parquet' b ON a.year = b.year",
         )
         .unwrap();
-        assert_eq!(t6.len(), 1);
-        assert!(!t6[0].single_table_prunable);
-        assert!(t6[0].where_conjuncts.is_empty());
-
-        // Qualified alias matching.
-        let t7 = extract_glob_targets("SELECT * FROM 'logs/*.parquet' AS l WHERE l.year = 2023")
-            .unwrap();
-        assert!(!should_keep_partition(
-            &t7[0].where_conjuncts,
-            t7[0].alias.as_deref(),
-            &cols,
-            &row
-        ));
+        assert!(t6.len() == 1 && !t6[0].single_table_prunable && t6[0].where_conjuncts.is_empty());
     }
 
     #[test]
@@ -1112,85 +1093,59 @@ mod tests {
             (String::from("part"), ScalarValue::Utf8(String::from("NaN"))),
         ]);
 
-        // IEEE-754 / Sql3vl: NaN != NaN is TRUE, finite != NaN is TRUE.
-        let t_ne = extract_glob_targets(
-            "SELECT * FROM 'logs/*.parquet' WHERE CAST(part AS DOUBLE) != CAST('NaN' AS DOUBLE)",
-        )
-        .unwrap();
-        assert!(should_keep_partition(
-            &t_ne[0].where_conjuncts,
-            None,
-            &cols,
-            &row_num
-        ));
-        assert!(should_keep_partition(
-            &t_ne[0].where_conjuncts,
-            None,
-            &cols,
-            &row_nan_str
-        ));
-
-        // IEEE-754 / Sql3vl: year > NaN is FALSE, so NOT (year > NaN) is TRUE (must NOT prune).
-        let t_not_gt = extract_glob_targets(
-            "SELECT * FROM 'logs/*.parquet' WHERE NOT (year > CAST('NaN' AS DOUBLE))",
-        )
-        .unwrap();
-        assert!(should_keep_partition(
-            &t_not_gt[0].where_conjuncts,
-            None,
-            &cols,
-            &row_num
-        ));
-
-        // IS NOT DISTINCT FROM still treats NaN == NaN.
-        let t_ndf = extract_glob_targets(
-            "SELECT * FROM 'logs/*.parquet' WHERE CAST(part AS DOUBLE) IS NOT DISTINCT FROM CAST('NaN' AS DOUBLE)",
-        )
-        .unwrap();
-        assert!(!should_keep_partition(
-            &t_ndf[0].where_conjuncts,
-            None,
-            &cols,
-            &row_num
-        ));
-        assert!(should_keep_partition(
-            &t_ndf[0].where_conjuncts,
-            None,
-            &cols,
-            &row_nan_str
-        ));
-
-        // Float -> VARCHAR cast must stay Indeterminate (SQL formats 0.0 as '0', not '0.0').
-        let t_cast0 =
-            extract_glob_targets("SELECT * FROM 'logs/*.parquet' WHERE CAST(0.0 AS VARCHAR) = '0'")
-                .unwrap();
-        assert!(should_keep_partition(
-            &t_cast0[0].where_conjuncts,
-            None,
-            &cols,
-            &row_num
-        ));
-        let t_cast_col = extract_glob_targets(
-            "SELECT * FROM 'logs/*.parquet' WHERE CAST(CAST(part AS DOUBLE) AS VARCHAR) = '0'",
-        )
-        .unwrap();
-        assert!(should_keep_partition(
-            &t_cast_col[0].where_conjuncts,
-            None,
-            &cols,
-            &row_num
-        ));
+        for (sql, r, want) in [
+            (
+                "SELECT * FROM 'logs/*.parquet' WHERE CAST(part AS DOUBLE) != CAST('NaN' AS DOUBLE)",
+                &row_num,
+                true,
+            ),
+            (
+                "SELECT * FROM 'logs/*.parquet' WHERE CAST(part AS DOUBLE) != CAST('NaN' AS DOUBLE)",
+                &row_nan_str,
+                true,
+            ),
+            (
+                "SELECT * FROM 'logs/*.parquet' WHERE NOT (year > CAST('NaN' AS DOUBLE))",
+                &row_num,
+                true,
+            ),
+            (
+                "SELECT * FROM 'logs/*.parquet' WHERE CAST(part AS DOUBLE) IS NOT DISTINCT FROM CAST('NaN' AS DOUBLE)",
+                &row_num,
+                false,
+            ),
+            (
+                "SELECT * FROM 'logs/*.parquet' WHERE CAST(part AS DOUBLE) IS NOT DISTINCT FROM CAST('NaN' AS DOUBLE)",
+                &row_nan_str,
+                true,
+            ),
+            (
+                "SELECT * FROM 'logs/*.parquet' WHERE CAST(0.0 AS VARCHAR) = '0'",
+                &row_num,
+                true,
+            ),
+            (
+                "SELECT * FROM 'logs/*.parquet' WHERE CAST(CAST(part AS DOUBLE) AS VARCHAR) = '0'",
+                &row_num,
+                true,
+            ),
+        ] {
+            assert_eq!(keep(sql, &cols, r), want, "sql={sql}");
+        }
     }
 
     #[test]
     fn date32_vs_utf8_never_implicitly_prunes_while_explicit_date_prunes() {
         let cols: BTreeSet<String> = ["dt"].into_iter().map(String::from).collect();
-        let jan = parse_iso_date32("2024-01-15").unwrap();
-        let feb = parse_iso_date32("2024-02-01").unwrap();
-        let row_jan = BTreeMap::from([(String::from("dt"), ScalarValue::Date32(jan))]);
-        let row_feb = BTreeMap::from([(String::from("dt"), ScalarValue::Date32(feb))]);
+        let row_jan = BTreeMap::from([(
+            String::from("dt"),
+            ScalarValue::Date32(parse_iso_date32("2024-01-15").unwrap()),
+        )]);
+        let row_feb = BTreeMap::from([(
+            String::from("dt"),
+            ScalarValue::Date32(parse_iso_date32("2024-02-01").unwrap()),
+        )]);
 
-        // Mixed (Date32, Utf8) stays Indeterminate under strict Sql3vl: IS DISTINCT FROM must NOT prune.
         let t_dist = extract_glob_targets(
             "SELECT * FROM 'logs/*.parquet' WHERE dt IS DISTINCT FROM '2024-01-15'",
         )
@@ -1199,142 +1154,104 @@ mod tests {
             eval_part_expr(&t_dist[0].where_conjuncts[0], None, &row_jan),
             TriBool::Indeterminate
         );
-        assert!(should_keep_partition(
-            &t_dist[0].where_conjuncts,
-            None,
-            &cols,
-            &row_jan
-        ));
 
-        let t_eq_str =
-            extract_glob_targets("SELECT * FROM 'logs/*.parquet' WHERE dt = '2024-01-15'").unwrap();
-        assert!(should_keep_partition(
-            &t_eq_str[0].where_conjuncts,
-            None,
-            &cols,
-            &row_feb
-        ));
-
-        // Typed DATE literal and explicit CAST(... AS DATE) still prune accurately via eval_cast.
-        let t_date_lit =
-            extract_glob_targets("SELECT * FROM 'logs/*.parquet' WHERE dt = DATE '2024-01-15'")
-                .unwrap();
-        assert!(should_keep_partition(
-            &t_date_lit[0].where_conjuncts,
-            None,
-            &cols,
-            &row_jan
-        ));
-        assert!(!should_keep_partition(
-            &t_date_lit[0].where_conjuncts,
-            None,
-            &cols,
-            &row_feb
-        ));
-
-        let t_cast = extract_glob_targets(
-            "SELECT * FROM 'logs/*.parquet' WHERE dt = CAST('2024-01-15' AS DATE)",
-        )
-        .unwrap();
-        assert!(should_keep_partition(
-            &t_cast[0].where_conjuncts,
-            None,
-            &cols,
-            &row_jan
-        ));
-        assert!(!should_keep_partition(
-            &t_cast[0].where_conjuncts,
-            None,
-            &cols,
-            &row_feb
-        ));
+        for (sql, r, want) in [
+            (
+                "SELECT * FROM 'logs/*.parquet' WHERE dt IS DISTINCT FROM '2024-01-15'",
+                &row_jan,
+                true,
+            ),
+            (
+                "SELECT * FROM 'logs/*.parquet' WHERE dt = '2024-01-15'",
+                &row_feb,
+                true,
+            ),
+            (
+                "SELECT * FROM 'logs/*.parquet' WHERE dt = DATE '2024-01-15'",
+                &row_jan,
+                true,
+            ),
+            (
+                "SELECT * FROM 'logs/*.parquet' WHERE dt = DATE '2024-01-15'",
+                &row_feb,
+                false,
+            ),
+            (
+                "SELECT * FROM 'logs/*.parquet' WHERE dt = CAST('2024-01-15' AS DATE)",
+                &row_jan,
+                true,
+            ),
+            (
+                "SELECT * FROM 'logs/*.parquet' WHERE dt = CAST('2024-01-15' AS DATE)",
+                &row_feb,
+                false,
+            ),
+        ] {
+            assert_eq!(keep(sql, &cols, r), want, "sql={sql}");
+        }
     }
 
     #[test]
     fn encode_hive_key_and_value_safety() {
-        assert_eq!(
-            encode_hive_value(&ScalarValue::Null).unwrap(),
-            HIVE_DEFAULT_PARTITION
-        );
-        assert_eq!(
-            encode_hive_value(&ScalarValue::Utf8(String::new())).unwrap(),
-            HIVE_DEFAULT_PARTITION
-        );
-        assert_eq!(
-            encode_hive_value(&ScalarValue::Float64(-0.0)).unwrap(),
-            "0.0"
-        );
-        assert_eq!(
-            encode_hive_value(&ScalarValue::Float64(0.0)).unwrap(),
-            "0.0"
-        );
-        let qnan = f64::from_bits(0x7FF8_0000_0000_0001);
-        let snan = f64::from_bits(0x7FF8_0000_0000_0042);
-        assert_eq!(
-            encode_hive_value(&ScalarValue::Float64(qnan)).unwrap(),
-            "NaN"
-        );
-        assert_eq!(
-            encode_hive_value(&ScalarValue::Float64(snan)).unwrap(),
-            "NaN"
-        );
-        assert_eq!(
-            encode_hive_value(&ScalarValue::Utf8(String::from("us/east=1%"))).unwrap(),
-            "us%2Feast%3D1%25"
-        );
-        assert_eq!(
-            encode_hive_value(&ScalarValue::Date32(0)).unwrap(),
-            "1970-01-01"
-        );
-        assert_eq!(
-            encode_hive_value(&ScalarValue::Decimal128 {
-                value: 0,
-                precision: 10,
-                scale: -2,
-            })
-            .unwrap(),
-            "0"
-        );
-        // Negative year -1 pads to 4 digits for both Date32 and Timestamp64.
-        let ts_neg1 = ScalarValue::Timestamp64 {
-            ticks: -62_167_219_200 - 86_400, // 0000-01-01 minus 1 day = -0001-12-31T00:00:00
-            tz_id: 0,
-            unit: crate::model::columnar::TimeUnit::Second,
-        };
-        assert_eq!(
-            encode_hive_value(&ts_neg1).unwrap(),
-            "-0001-12-31T00%3A00%3A00"
-        );
+        use crate::model::columnar::variant_enc as ve;
+        for (val, want) in [
+            (ScalarValue::Null, HIVE_DEFAULT_PARTITION),
+            (ScalarValue::Utf8(String::new()), HIVE_DEFAULT_PARTITION),
+            (ScalarValue::Float64(-0.0), "0.0"),
+            (ScalarValue::Float64(0.0), "0.0"),
+            (
+                ScalarValue::Float64(f64::from_bits(0x7FF8_0000_0000_0001)),
+                "NaN",
+            ),
+            (
+                ScalarValue::Float64(f64::from_bits(0x7FF8_0000_0000_0042)),
+                "NaN",
+            ),
+            (
+                ScalarValue::Utf8(String::from("us/east=1%")),
+                "us%2Feast%3D1%25",
+            ),
+            (ScalarValue::Date32(0), "1970-01-01"),
+            (
+                ScalarValue::Decimal128 {
+                    value: 0,
+                    precision: 10,
+                    scale: -2,
+                },
+                "0",
+            ),
+            (
+                ScalarValue::Timestamp64 {
+                    ticks: -62_167_219_200 - 86_400,
+                    tz_id: 0,
+                    unit: crate::model::columnar::TimeUnit::Second,
+                },
+                "-0001-12-31T00%3A00%3A00",
+            ),
+            (mk_variant(|b| ve::encode_str(b, b"us/east")), "us%2Feast"),
+        ] {
+            assert_eq!(encode_hive_value(&val).unwrap(), want);
+        }
+
         let con_seg = encode_hive_segment("CON", &ScalarValue::Int64(1)).unwrap();
         assert!(con_seg.starts_with("%43ON=1"), "got {con_seg}");
         assert_eq!(percent_decode(con_seg.split('=').next().unwrap()), "CON");
-        let dot_seg = encode_hive_segment("k", &ScalarValue::Utf8(String::from("a."))).unwrap();
-        assert_eq!(dot_seg, "k=a%2E");
+        assert_eq!(
+            encode_hive_segment("k", &ScalarValue::Utf8(String::from("a."))).unwrap(),
+            "k=a%2E"
+        );
 
-        // Variant scalar decoding + container/binary/length rejections.
-        let mut vb = Vec::new();
-        crate::model::columnar::variant_enc::encode_str(&mut vb, b"us/east");
-        let var_str = ScalarValue::variant(&crate::model::columnar::VARIANT_EMPTY_METADATA, &vb);
-        assert_eq!(encode_hive_value(&var_str).unwrap(), "us%2Feast");
+        for bad in [
+            mk_variant(|b| ve::encode_array(b, &[&[0x00u8]])),
+            mk_variant(|b| ve::encode_binary(b, &[1, 2])),
+            ScalarValue::Binary(vec![1, 2]),
+            ScalarValue::List(vec![ScalarValue::Int64(1)]),
+            ScalarValue::Struct(Vec::new()),
+        ] {
+            assert!(encode_hive_value(&bad).is_err());
+        }
 
-        let mut vb_arr = Vec::new();
-        crate::model::columnar::variant_enc::encode_array(&mut vb_arr, &[&[0x00u8]]);
-        let var_arr =
-            ScalarValue::variant(&crate::model::columnar::VARIANT_EMPTY_METADATA, &vb_arr);
-        assert!(encode_hive_value(&var_arr).is_err());
-
-        let mut vb_bin = Vec::new();
-        crate::model::columnar::variant_enc::encode_binary(&mut vb_bin, &[1, 2]);
-        let var_bin =
-            ScalarValue::variant(&crate::model::columnar::VARIANT_EMPTY_METADATA, &vb_bin);
-        assert!(encode_hive_value(&var_bin).is_err());
-
-        assert!(encode_hive_value(&ScalarValue::Binary(vec![1, 2])).is_err());
-        assert!(encode_hive_value(&ScalarValue::List(vec![ScalarValue::Int64(1)])).is_err());
-        assert!(encode_hive_value(&ScalarValue::Struct(Vec::new())).is_err());
-
-        let too_long = ScalarValue::Utf8("x".repeat(254));
-        let err = encode_hive_segment("k", &too_long).unwrap_err();
+        let err = encode_hive_segment("k", &ScalarValue::Utf8("x".repeat(254))).unwrap_err();
         assert!(err.contains("255"), "got: {err}");
     }
 }

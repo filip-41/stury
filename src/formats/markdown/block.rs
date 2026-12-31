@@ -1499,31 +1499,7 @@ impl SlugDedupTable {
     /// and returns `(arena_off, len)` (guaranteed valid UTF-8).
     pub(super) fn intern_title(&mut self, title: &str) -> (u32, u32) {
         let base_off = self.arena.len();
-        if title.is_ascii() {
-            self.arena.reserve(title.len());
-            for &b in title.as_bytes() {
-                match b {
-                    b'A'..=b'Z' => self.arena.push(b + 32),
-                    b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' => self.arena.push(b),
-                    b' ' => self.arena.push(b'-'),
-                    _ => {}
-                }
-            }
-        } else {
-            for ch in title.chars() {
-                if ch == ' ' {
-                    self.arena.push(b'-');
-                } else if ch == '-' || ch == '_' {
-                    self.arena.push(ch as u8);
-                } else if ch.is_alphanumeric() {
-                    let mut enc = [0u8; 4];
-                    for lc in ch.to_lowercase() {
-                        self.arena
-                            .extend_from_slice(lc.encode_utf8(&mut enc).as_bytes());
-                    }
-                }
-            }
-        }
+        write_slug_bytes(title, &mut self.arena);
         if self.arena.len() == base_off {
             self.arena.extend_from_slice(b"section");
         }
@@ -1557,6 +1533,34 @@ impl SlugDedupTable {
     }
 }
 
+#[inline(always)]
+fn write_slug_bytes(title: &str, out: &mut Vec<u8>) {
+    out.reserve(title.len());
+    if title.is_ascii() {
+        for &b in title.as_bytes() {
+            match b {
+                b'A'..=b'Z' => out.push(b + 32),
+                b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' => out.push(b),
+                b' ' => out.push(b'-'),
+                _ => {}
+            }
+        }
+    } else {
+        for ch in title.chars() {
+            if ch == ' ' {
+                out.push(b'-');
+            } else if ch == '-' || ch == '_' {
+                out.push(ch as u8);
+            } else if ch.is_alphanumeric() {
+                let mut enc = [0u8; 4];
+                for lc in ch.to_lowercase() {
+                    out.extend_from_slice(lc.encode_utf8(&mut enc).as_bytes());
+                }
+            }
+        }
+    }
+}
+
 #[inline]
 pub(super) fn fmt_u32_stack(mut v: u32, buf: &mut [u8; 10]) -> &[u8] {
     if v == 0 {
@@ -1575,31 +1579,9 @@ pub(super) fn fmt_u32_stack(mut v: u32, buf: &mut [u8; 10]) -> &[u8] {
 /// Computes the base GFM anchor slug for `title` (ASCII fast-path).
 #[must_use]
 pub(super) fn slug_base(title: &str) -> String {
-    if title.is_ascii() {
-        let mut buf = Vec::with_capacity(title.len());
-        for &b in title.as_bytes() {
-            match b {
-                b'A'..=b'Z' => buf.push(b + 32),
-                b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' => buf.push(b),
-                b' ' => buf.push(b'-'),
-                _ => {}
-            }
-        }
-        return String::from_utf8(buf).unwrap_or_default();
-    }
-    let mut out = String::with_capacity(title.len());
-    for ch in title.chars() {
-        if ch == ' ' {
-            out.push('-');
-        } else if ch == '-' || ch == '_' {
-            out.push(ch);
-        } else if ch.is_alphanumeric() {
-            for lc in ch.to_lowercase() {
-                out.push(lc);
-            }
-        }
-    }
-    out
+    let mut buf = Vec::with_capacity(title.len());
+    write_slug_bytes(title, &mut buf);
+    String::from_utf8(buf).unwrap_or_default()
 }
 
 // ---------------------------------------------------------------------------
@@ -3155,16 +3137,64 @@ fn run_block_machine_read_at_dyn(
         .map_err(|_| MarkdownError::OutOfMemory)?;
     win.resize(win_len, 0);
 
+    struct StreamLineState {
+        buf: Vec<u8>,
+        truncated: bool,
+        html_trunc_kind: Option<HtmlBlockType>,
+        html_trunc_end: bool,
+        html_tail: [u8; 16],
+        html_tail_len: usize,
+        has_nul: bool,
+        start: u64,
+        line_num: u32,
+    }
+    impl StreamLineState {
+        fn flush(
+            &mut self,
+            core: &mut BlockMachineCore,
+            sink: &mut dyn BlockSink,
+            byte_end: u64,
+            next_byte: u64,
+        ) -> Result<(), MarkdownError> {
+            let s = utf8_valid_prefix(&self.buf);
+            core.feed_line(
+                sink,
+                s,
+                LineMeta {
+                    byte_start: self.start,
+                    byte_end,
+                    next_byte,
+                    line_num: self.line_num,
+                    has_nul: self.has_nul,
+                },
+            )?;
+            if self.html_trunc_end {
+                core.close_html_block_if_open(sink, byte_end, self.line_num)?;
+            }
+            self.buf.clear();
+            self.truncated = false;
+            self.html_trunc_kind = None;
+            self.html_trunc_end = false;
+            self.html_tail_len = 0;
+            self.has_nul = false;
+            self.start = next_byte;
+            self.line_num = self.line_num.saturating_add(1);
+            Ok(())
+        }
+    }
+
     let mut utf8 = Utf8StreamChecker::new();
-    let mut line_buf: Vec<u8> = Vec::new();
-    let mut line_truncated = false;
-    let mut html_trunc_kind: Option<HtmlBlockType> = None;
-    let mut html_trunc_end = false;
-    let mut html_tail = [0u8; 16];
-    let mut html_tail_len = 0usize;
-    let mut line_has_nul = false;
-    let mut line_start = 0u64;
-    let mut line_num = 1u32;
+    let mut line = StreamLineState {
+        buf: Vec::new(),
+        truncated: false,
+        html_trunc_kind: None,
+        html_trunc_end: false,
+        html_tail: [0u8; 16],
+        html_tail_len: 0,
+        has_nul: false,
+        start: 0,
+        line_num: 1,
+    };
     let mut deferred_cr: Option<u64> = None;
     let mut bom_checked = false;
     let mut offset = 0u64;
@@ -3186,60 +3216,38 @@ fn run_block_machine_read_at_dyn(
             } else {
                 (cr_pos + 1, 0)
             };
-            let s = utf8_valid_prefix(&line_buf);
-            core.feed_line(
-                sink,
-                s,
-                LineMeta {
-                    byte_start: line_start,
-                    byte_end: cr_pos,
-                    next_byte: next_b,
-                    line_num,
-                    has_nul: line_has_nul,
-                },
-            )?;
-            if html_trunc_end {
-                core.close_html_block_if_open(sink, cr_pos, line_num)?;
-            }
-            line_buf.clear();
-            line_truncated = false;
-            html_trunc_kind = None;
-            html_trunc_end = false;
-            html_tail_len = 0;
-            line_has_nul = false;
-            line_start = next_b;
-            line_num = line_num.saturating_add(1);
+            line.flush(core, sink, cr_pos, next_b)?;
             i = consume_lf;
         }
         if !bom_checked {
             bom_checked = true;
             if strip_bom && offset == 0 && chunk.starts_with(b"\xEF\xBB\xBF") {
                 i = 3;
-                line_start = 3;
+                line.start = 3;
             }
         }
         while i < chunk.len() {
             let ls = kern_md::scan_line_end(&chunk[i..]);
             let seg = &chunk[i..i + ls.content_len];
-            line_has_nul |= ls.has_nul;
+            line.has_nul |= ls.has_nul;
             let mut overflow_seg: &[u8] = &[];
-            if !line_truncated {
-                let rem = MAX_LINE_BUF.saturating_sub(line_buf.len());
+            if !line.truncated {
+                let rem = MAX_LINE_BUF.saturating_sub(line.buf.len());
                 if seg.len() <= rem {
-                    line_buf.extend_from_slice(seg);
+                    line.buf.extend_from_slice(seg);
                 } else {
-                    line_buf.extend_from_slice(&seg[..rem]);
+                    line.buf.extend_from_slice(&seg[..rem]);
                     overflow_seg = &seg[rem..];
-                    let take = line_buf.len().min(16);
-                    html_tail[..take].copy_from_slice(&line_buf[line_buf.len() - take..]);
-                    html_tail_len = take;
-                    line_truncated = true;
+                    let take = line.buf.len().min(16);
+                    line.html_tail[..take].copy_from_slice(&line.buf[line.buf.len() - take..]);
+                    line.html_tail_len = take;
+                    line.truncated = true;
                     let (probed, probed_col, matched_all) = strip_container_prefixes_for_html_probe(
-                        utf8_valid_prefix(&line_buf),
+                        utf8_valid_prefix(&line.buf),
                         &core.containers,
                         core.max_depth,
                     );
-                    html_trunc_kind = match core.leaf {
+                    line.html_trunc_kind = match core.leaf {
                         ActiveLeaf::HtmlBlock { kind } if matched_all => {
                             (!matches!(kind, HtmlBlockType::Type6 | HtmlBlockType::Type7))
                                 .then_some(kind)
@@ -3261,15 +3269,15 @@ fn run_block_machine_read_at_dyn(
             } else {
                 overflow_seg = seg;
             }
-            if line_truncated
-                && !html_trunc_end
+            if line.truncated
+                && !line.html_trunc_end
                 && !overflow_seg.is_empty()
-                && let Some(kind) = html_trunc_kind
+                && let Some(kind) = line.html_trunc_kind
             {
-                if html_end_in_chunk(kind, &html_tail[..html_tail_len], overflow_seg) {
-                    html_trunc_end = true;
+                if html_end_in_chunk(kind, &line.html_tail[..line.html_tail_len], overflow_seg) {
+                    line.html_trunc_end = true;
                 } else {
-                    update_html_tail(&mut html_tail, &mut html_tail_len, overflow_seg);
+                    update_html_tail(&mut line.html_tail, &mut line.html_tail_len, overflow_seg);
                 }
             }
             match ls.end {
@@ -3286,30 +3294,8 @@ fn run_block_machine_read_at_dyn(
                 kern_md::LineEnd::Lf | kern_md::LineEnd::CrLf | kern_md::LineEnd::Cr => {
                     let abs_end = offset + (i + ls.content_len) as u64;
                     let abs_next = offset + (i + ls.total_len) as u64;
-                    let s = utf8_valid_prefix(&line_buf);
-                    core.feed_line(
-                        sink,
-                        s,
-                        LineMeta {
-                            byte_start: line_start,
-                            byte_end: abs_end,
-                            next_byte: abs_next,
-                            line_num,
-                            has_nul: line_has_nul,
-                        },
-                    )?;
-                    if html_trunc_end {
-                        core.close_html_block_if_open(sink, abs_end, line_num)?;
-                    }
-                    line_buf.clear();
-                    line_truncated = false;
-                    html_trunc_kind = None;
-                    html_trunc_end = false;
-                    html_tail_len = 0;
-                    line_has_nul = false;
-                    line_start = abs_next;
-                    line_num = line_num.saturating_add(1);
-                    if (line_num & 0x3FF) == 0 && cancel.is_cancelled() {
+                    line.flush(core, sink, abs_end, abs_next)?;
+                    if (line.line_num & 0x3FF) == 0 && cancel.is_cancelled() {
                         return Err(MarkdownError::Cancelled);
                     }
                     i += ls.total_len;
@@ -3321,41 +3307,15 @@ fn run_block_machine_read_at_dyn(
 
     utf8.finish()?;
     let total_lines = if let Some(cr_pos) = deferred_cr.take() {
-        let s = utf8_valid_prefix(&line_buf);
-        core.feed_line(
-            sink,
-            s,
-            LineMeta {
-                byte_start: line_start,
-                byte_end: cr_pos,
-                next_byte: cr_pos + 1,
-                line_num,
-                has_nul: line_has_nul,
-            },
-        )?;
-        if html_trunc_end {
-            core.close_html_block_if_open(sink, cr_pos, line_num)?;
-        }
-        line_num
-    } else if !line_buf.is_empty() || line_truncated {
-        let s = utf8_valid_prefix(&line_buf);
-        core.feed_line(
-            sink,
-            s,
-            LineMeta {
-                byte_start: line_start,
-                byte_end: total_len,
-                next_byte: total_len,
-                line_num,
-                has_nul: line_has_nul,
-            },
-        )?;
-        if html_trunc_end {
-            core.close_html_block_if_open(sink, total_len, line_num)?;
-        }
-        line_num
+        let n = line.line_num;
+        line.flush(core, sink, cr_pos, cr_pos + 1)?;
+        n
+    } else if !line.buf.is_empty() || line.truncated {
+        let n = line.line_num;
+        line.flush(core, sink, total_len, total_len)?;
+        n
     } else {
-        line_num.saturating_sub(1)
+        line.line_num.saturating_sub(1)
     };
     sink.on_line_count(total_lines);
     core.finish(sink, total_len)

@@ -2750,18 +2750,18 @@ pub(super) fn validate_yaml_refuse_dups_with_limits_and_seed_offset(
     seed: u64,
 ) -> Result<(), YamlErrorInfo> {
     check_yaml_input_bytes(src).map_err(|err| YamlErrorInfo::syntax(err, 0))?;
-    let sink = DirectTapeSink::new_validate(src, DuplicateKeyPolicy::Refuse, schema, limits, seed);
-    match parse_yaml_with_policy_offset::<DirectTapePolicy<'_, '_>>(sink, limits.max_depth) {
-        Ok((done, _, _)) if !done.fallback => return Ok(()),
-        Ok(_) => {}
-        Err((EE::InvalidTarget, _, _)) => {}
-        Err((err, offset, done)) => {
-            return Err(if done.dup_hit {
-                YamlErrorInfo::duplicate(offset)
-            } else {
-                YamlErrorInfo::syntax(err, offset)
-            });
-        }
+    let sink = DirectTapeSink::new_inner(
+        src,
+        DuplicateKeyPolicy::Refuse,
+        schema,
+        limits,
+        true,
+        false,
+        seed,
+        None,
+    );
+    if run_direct_yaml_pass(sink, limits.max_depth)?.is_some() {
+        return Ok(());
     }
     validate_yaml_docs_fast_with_limits_and_seed_offset(
         src,
@@ -2865,63 +2865,34 @@ struct DirectTapeSink<'a, 'f> {
 }
 
 impl<'a, 'f> DirectTapeSink<'a, 'f> {
-    fn new(
+    #[allow(clippy::too_many_arguments)]
+    fn new_inner(
         src: &'a [u8],
         dup_policy: DuplicateKeyPolicy,
         schema: YamlSchema,
         limits: YamlProjectionLimits,
+        validate_only: bool,
         first_only: bool,
         seed: u64,
         on_doc: Option<DirectDocCb<'a, 'f>>,
     ) -> Self {
-        let mut ts = TapeSink::with_capacity(src, (src.len() >> 3).clamp(16, 1 << 20));
+        let cap = if validate_only {
+            0
+        } else {
+            (src.len() >> 3).clamp(16, 1 << 20)
+        };
+        let mut ts = TapeSink::with_capacity(src, cap);
         let regs = ts.init_regs();
         Self {
             src,
-            tape: Some(ts),
+            tape: (!validate_only).then_some(ts),
             regs,
             regs_active: false,
-            validate_only: false,
-            emit_enabled: true,
+            validate_only,
+            emit_enabled: !validate_only,
             first_only,
             first_tape: None,
             on_doc,
-            doc_idx: 0,
-            dup_policy,
-            schema,
-            allow_aliases: limits.allow_aliases,
-            max_tag_handles: limits.max_tag_handles,
-            max_tag_prefix_bytes: limits.max_tag_prefix_bytes,
-            hash_seed: mix64(seed ^ (src.len() as u64)),
-            root_end: src.len() as u64,
-            frames: Vec::with_capacity(16),
-            keys: Vec::with_capacity(32),
-            hash_slots: Vec::new(),
-            fallback_sets: Vec::new(),
-            fallback: false,
-            dup_hit: false,
-        }
-    }
-
-    fn new_validate(
-        src: &'a [u8],
-        dup_policy: DuplicateKeyPolicy,
-        schema: YamlSchema,
-        limits: YamlProjectionLimits,
-        seed: u64,
-    ) -> Self {
-        let mut ts = TapeSink::with_capacity(src, 0);
-        let regs = ts.init_regs();
-        Self {
-            src,
-            tape: None,
-            regs,
-            regs_active: false,
-            validate_only: true,
-            emit_enabled: false,
-            first_only: false,
-            first_tape: None,
-            on_doc: None,
             doc_idx: 0,
             dup_policy,
             schema,
@@ -3670,6 +3641,21 @@ pub(crate) fn parse_yaml_to_tape_with_schema_and_seed_offset<'a>(
     parse_yaml_to_tape_offset(src, opts)
 }
 
+fn run_direct_yaml_pass<'a, 'f>(
+    sink: DirectTapeSink<'a, 'f>,
+    max_depth: usize,
+) -> Result<Option<DirectTapeSink<'a, 'f>>, YamlErrorInfo> {
+    match parse_yaml_with_policy_offset::<DirectTapePolicy<'a, 'f>>(sink, max_depth) {
+        Ok((done, _, _)) if !done.fallback => Ok(Some(done)),
+        Ok(_) | Err((EE::InvalidTarget, _, _)) => Ok(None),
+        Err((err, offset, done)) => Err(if done.dup_hit {
+            YamlErrorInfo::duplicate(offset)
+        } else {
+            YamlErrorInfo::syntax(err, offset)
+        }),
+    }
+}
+
 fn parse_yaml_to_tape_offset<'a>(
     src: &'a [u8],
     opts: YamlReadOptions,
@@ -3681,22 +3667,11 @@ fn parse_yaml_to_tape_offset<'a>(
         seed,
     } = opts;
     check_yaml_input_bytes(src).map_err(|err| YamlErrorInfo::syntax(err, 0))?;
-    let sink = DirectTapeSink::new(src, dup_policy, schema, limits, true, seed, None);
-    match parse_yaml_with_policy_offset::<DirectTapePolicy<'a, '_>>(sink, limits.max_depth) {
-        Ok((done, _, _)) if !done.fallback => {
-            return done
-                .first_tape
-                .ok_or_else(|| YamlErrorInfo::syntax(EE::InvalidTarget, 0));
-        }
-        Ok(_) => {}
-        Err((EE::InvalidTarget, _, _)) => {}
-        Err((err, offset, done)) => {
-            return Err(if done.dup_hit {
-                YamlErrorInfo::duplicate(offset)
-            } else {
-                YamlErrorInfo::syntax(err, offset)
-            });
-        }
+    let sink = DirectTapeSink::new_inner(src, dup_policy, schema, limits, false, true, seed, None);
+    if let Some(done) = run_direct_yaml_pass(sink, limits.max_depth)? {
+        return done
+            .first_tape
+            .ok_or_else(|| YamlErrorInfo::syntax(EE::InvalidTarget, 0));
     }
     let mut first_tape: Option<TreeTape<'a>> = None;
     parse_fast_yaml_docs_offset(src, limits, |doc, limits, budget| {
@@ -3776,10 +3751,8 @@ fn for_each_yaml_doc_tape_offset<'a, E: From<YamlErrorInfo>>(
     } = opts;
     check_yaml_input_bytes(src).map_err(|err| E::from(YamlErrorInfo::syntax(err, 0)))?;
     let mut user_err: Option<E> = None;
-    let mut direct_err: Option<YamlErrorInfo> = None;
     let mut emitted_docs = 0usize;
-    let mut need_fallback = false;
-    {
+    let direct_res = {
         let mut cb = |tape: &TreeTape<'a>| -> Result<bool, EE> {
             match on_doc(tape) {
                 Ok(()) => {
@@ -3792,32 +3765,22 @@ fn for_each_yaml_doc_tape_offset<'a, E: From<YamlErrorInfo>>(
                 }
             }
         };
-        let sink = DirectTapeSink::new(src, dup_policy, schema, limits, false, seed, Some(&mut cb));
-        match parse_yaml_with_policy_offset::<DirectTapePolicy<'a, '_>>(sink, limits.max_depth) {
-            Ok((done, _, _)) => {
-                if done.fallback {
-                    need_fallback = true;
-                }
-            }
-            Err((EE::InvalidTarget, _, _)) => {
-                need_fallback = true;
-            }
-            Err((err, offset, done)) => {
-                direct_err = Some(if done.dup_hit {
-                    YamlErrorInfo::duplicate(offset)
-                } else {
-                    YamlErrorInfo::syntax(err, offset)
-                });
-            }
-        }
-    }
+        let sink = DirectTapeSink::new_inner(
+            src,
+            dup_policy,
+            schema,
+            limits,
+            false,
+            false,
+            seed,
+            Some(&mut cb),
+        );
+        run_direct_yaml_pass(sink, limits.max_depth).map(|opt| opt.is_none())
+    };
     if let Some(e) = user_err {
         return Err(e);
     }
-    if let Some(info) = direct_err {
-        return Err(E::from(info));
-    }
-    if !need_fallback {
+    if !direct_res.map_err(E::from)? {
         return Ok(());
     }
     let mut reusable_sink = Some(TapeSink::with_capacity(src, (src.len() >> 4).min(256)));

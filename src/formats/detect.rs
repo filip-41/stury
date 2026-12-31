@@ -1926,114 +1926,82 @@ mod sty_detect_tests {
 10.0.0.1 - - [10/Oct/2000:13:55:37 -0700] "POST /login HTTP/1.1" 302 0 "https://example.com" "Mozilla/5.0"
 "#;
         let r_clf = sniff_bytes(clf);
-        assert_eq!(r_clf.format, Some(F::Logfmt));
-        assert_eq!(r_clf.confidence, Sc::High);
-
-        // Must NEVER steal .env, INI, TOML, Properties, CSV, TSV, YAML, HCL, or URL query strings.
-        assert_ne!(
-            sniff_bytes(b"DB_HOST=localhost\nDB_PORT=5432\n").format,
-            Some(F::Logfmt)
+        assert_eq!(
+            (r_clf.format, r_clf.confidence),
+            (Some(F::Logfmt), Sc::High)
         );
-        assert_ne!(
-            sniff_bytes(b"export FOO=bar\nexport BAZ=qux\n").format,
-            Some(F::Logfmt)
-        );
-        assert_ne!(
-            sniff_bytes(b"[server]\nhost = 127.0.0.1\nport = 8080\n").format,
-            Some(F::Logfmt)
-        );
-        assert_ne!(
-            sniff_bytes(b"title = \"TOML\"\nport = 8080\n").format,
-            Some(F::Logfmt)
-        );
-        assert_ne!(
-            sniff_bytes(b"app.name=my app\napp.port=8080\n").format,
-            Some(F::Logfmt)
-        );
-        assert_ne!(
-            sniff_bytes(b"a,b,c\n1,2,3\n4,5,6\n").format,
-            Some(F::Logfmt)
-        );
-        assert_ne!(sniff_bytes(b"a\tb\tc\n1\t2\t3\n").format, Some(F::Logfmt));
-        assert_ne!(
-            sniff_bytes(b"level: info\nmsg: ok\n").format,
-            Some(F::Logfmt)
-        );
-        assert_ne!(sniff_bytes(b"foo=1&bar=2&baz=3\n").format, Some(F::Logfmt));
-        assert_ne!(sniff_bytes(b"?foo=1&bar=2&baz=3").format, Some(F::Logfmt));
-        // Prose, math, shell, trailing '=', 2-col TSV with '=', and CLF trailing garbage.
-        assert_ne!(
-            sniff_bytes(b"Given x=1 and y=2 we conclude x+y=3\n").format,
-            Some(F::Logfmt)
-        );
-        assert_ne!(
-            sniff_bytes(b"if a=1 b=2; then echo ok; fi\n").format,
-            Some(F::Logfmt)
-        );
-        assert_ne!(sniff_bytes(b"foo= bar baz= qux\n").format, Some(F::Logfmt));
         assert_eq!(sniff_bytes(b"a=1\tb=2\na=3\tb=4\n").format, Some(F::Tsv));
-        assert_ne!(
-            sniff_bytes(
-                br#"127.0.0.1 - frank [10/Oct/2000:13:55:36 -0700] "GET /a HTTP/1.1" 200 100 garbage"#
-            )
-            .format,
-            Some(F::Logfmt)
-        );
+
+        // Must NEVER steal .env, INI, TOML, Properties, CSV, TSV, YAML, HCL, URLs, prose, or bad CLF.
+        for not_logfmt in [
+            b"DB_HOST=localhost\nDB_PORT=5432\n".as_slice(),
+            b"export FOO=bar\nexport BAZ=qux\n",
+            b"[server]\nhost = 127.0.0.1\nport = 8080\n",
+            b"title = \"TOML\"\nport = 8080\n",
+            b"app.name=my app\napp.port=8080\n",
+            b"a,b,c\n1,2,3\n4,5,6\n",
+            b"a\tb\tc\n1\t2\t3\n",
+            b"level: info\nmsg: ok\n",
+            b"foo=1&bar=2&baz=3\n",
+            b"?foo=1&bar=2&baz=3",
+            b"Given x=1 and y=2 we conclude x+y=3\n",
+            b"if a=1 b=2; then echo ok; fi\n",
+            b"foo= bar baz= qux\n",
+            br#"127.0.0.1 - frank [10/Oct/2000:13:55:36 -0700] "GET /a HTTP/1.1" 200 100 garbage"#,
+        ] {
+            assert_ne!(
+                sniff_bytes(not_logfmt).format,
+                Some(F::Logfmt),
+                "{not_logfmt:?}"
+            );
+        }
     }
 
     #[test]
     fn detect_textproto_without_stealing_other_formats() {
-        let tp = b"name: \"svc\"\nserver {\n  host: \"localhost\"\n  port: 8080\n}\n";
-        assert_eq!(sniff_bytes(tp).format, Some(F::Textproto));
-
-        let hcl = b"resource \"null_resource\" \"x\" {\n  name = \"a\"\n}\n";
-        assert_eq!(sniff_bytes(hcl).format, Some(F::Hcl));
-        let json = br#"{"server":{"host":"localhost","port":8080}}"#;
-        assert_eq!(sniff_bytes(json).format, Some(F::Json));
-        let yaml = b"server:\n  host: localhost\n  port: 8080\n";
-        assert_eq!(sniff_bytes(yaml).format, Some(F::Yaml));
-        let toml = b"[server]\nhost = \"localhost\"\nport = 8080\n";
-        assert_eq!(sniff_bytes(toml).format, Some(F::Toml));
-        let csv = b"host,port\nlocalhost,8080\nexample,443\n";
-        assert_eq!(sniff_bytes(csv).format, Some(F::Csv));
-        let xml = b"<server><host>localhost</host></server>";
-        assert_eq!(sniff_bytes(xml).format, Some(F::Xml));
-
-        // CSS declaration blocks must never be stolen as textproto.
-        let css = b"body {\n  color: red;\n  margin: 0;\n}\n";
-        assert_ne!(sniff_bytes(css).format, Some(F::Textproto));
-        let css_no_last_semi = b"body {\n  color: red;\n  margin: 0\n}\n";
-        assert_ne!(sniff_bytes(css_no_last_semi).format, Some(F::Textproto));
-        let css_comment = b"body {\n  color: red; /* inline */\n  margin: 0\n}\n";
-        assert_ne!(sniff_bytes(css_comment).format, Some(F::Textproto));
-
-        // Textproto with '=' or '/*' inside quoted string must still match textproto.
-        let tp_eq = b"msg {\n  query: \"a=b\"\n  note: \"keep # hash and /* literal */\"\n}\n";
-        assert_eq!(sniff_bytes(tp_eq).format, Some(F::Textproto));
-
-        // Mismatched delimiters must be rejected.
-        let bad_delim = b"msg {\n  a: 1\n>\n";
-        assert_ne!(sniff_bytes(bad_delim).format, Some(F::Textproto));
-
-        // Extension keys and multiline adjacent strings should match textproto.
-        let tp_ext = b"[pkg.ext] {\n  name: \"hello \"\n    \"world\"\n}\n";
-        assert_eq!(sniff_bytes(tp_ext).format, Some(F::Textproto));
-
-        // >64-line textproto with unclosed final block still matches when distinctive syntax present.
         let mut long_tp = String::from("root {\n");
         for i in 0..70 {
             long_tp.push_str(&alloc::format!("  field_{i}: {i}\n"));
         }
         long_tp.push_str("}\n");
-        assert_eq!(sniff_bytes(long_tp.as_bytes()).format, Some(F::Textproto));
 
-        // Flow map with `key: {` and trailing comma without distinctive textproto syntax rejected.
-        let flow_map = b"server: {\n  host: \"localhost\",\n  port: 8080,\n}\n";
-        assert_ne!(sniff_bytes(flow_map).format, Some(F::Textproto));
+        for (sample, want) in [
+            (
+                b"name: \"svc\"\nserver {\n  host: \"localhost\"\n  port: 8080\n}\n".as_slice(),
+                F::Textproto,
+            ),
+            (
+                b"resource \"null_resource\" \"x\" {\n  name = \"a\"\n}\n",
+                F::Hcl,
+            ),
+            (br#"{"server":{"host":"localhost","port":8080}}"#, F::Json),
+            (b"server:\n  host: localhost\n  port: 8080\n", F::Yaml),
+            (b"[server]\nhost = \"localhost\"\nport = 8080\n", F::Toml),
+            (b"host,port\nlocalhost,8080\nexample,443\n", F::Csv),
+            (b"<server><host>localhost</host></server>", F::Xml),
+            (
+                b"msg {\n  query: \"a=b\"\n  note: \"keep # hash and /* literal */\"\n}\n",
+                F::Textproto,
+            ),
+            (
+                b"[pkg.ext] {\n  name: \"hello \"\n    \"world\"\n}\n",
+                F::Textproto,
+            ),
+            (long_tp.as_bytes(), F::Textproto),
+        ] {
+            assert_eq!(sniff_bytes(sample).format, Some(want), "{sample:?}");
+        }
 
-        // Single-rule CSS without trailing semicolon rejected as textproto.
-        let single_css = b"body { color: red }\n";
-        assert_ne!(sniff_bytes(single_css).format, Some(F::Textproto));
+        for not_tp in [
+            b"body {\n  color: red;\n  margin: 0;\n}\n".as_slice(),
+            b"body {\n  color: red;\n  margin: 0\n}\n",
+            b"body {\n  color: red; /* inline */\n  margin: 0\n}\n",
+            b"msg {\n  a: 1\n>\n",
+            b"server: {\n  host: \"localhost\",\n  port: 8080,\n}\n",
+            b"body { color: red }\n",
+        ] {
+            assert_ne!(sniff_bytes(not_tp).format, Some(F::Textproto), "{not_tp:?}");
+        }
     }
 
     #[test]

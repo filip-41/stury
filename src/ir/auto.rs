@@ -502,14 +502,7 @@ pub(crate) fn builtin_grok_fragment(name: &str) -> Option<&'static str> {
 }
 
 /// Validates an ASCII identifier capture name (`[A-Za-z_][A-Za-z0-9_]*`).
-pub(crate) fn is_valid_capture_name(name: &str) -> bool {
-    let b = name.as_bytes();
-    !b.is_empty()
-        && (b[0].is_ascii_alphabetic() || b[0] == b'_')
-        && b[1..]
-            .iter()
-            .all(|&c| c.is_ascii_alphanumeric() || c == b'_')
-}
+pub(crate) use super::is_ascii_ident as is_valid_capture_name;
 
 /// Splits a Grok `FRAG[:name[:type]]` directive body into `(frag, name, type)`.
 pub(crate) fn split_grok_body(body: &str) -> Option<(&str, Option<&str>, Option<&str>)> {

@@ -11,9 +11,9 @@ use crate::io::checksum::{Crc32c, mask_crc32c};
 
 use super::wal::{BlockLogWriter, WAL_BLOCK_SIZE, scan_block_log};
 use super::wire::{
-    LeCursor, SUPERBLOCK_FILE_LEN, SUPERBLOCK_SLOT_LEN, SuperblockSlot, decode_index_def,
-    decode_table_def, encode_index_def, encode_table_def, push_le, push_len_bytes,
-    try_reserve_checked, try_reserve_exact_checked, vec_zeroed, wire_usize,
+    LeCursor, SUPERBLOCK_FILE_LEN, SUPERBLOCK_SLOT_LEN, StoreCursorExt, SuperblockSlot,
+    decode_index_def, decode_table_def, encode_index_def, encode_table_def, push_le,
+    push_len_bytes, try_reserve_checked, try_reserve_exact_checked, vec_zeroed, wire_usize,
 };
 use super::{
     CURRENT_FILE_NAME, CommitSeq, DbError, IndexDef, IndexId, SegmentId, SegmentKind, TableDef,
@@ -294,7 +294,7 @@ impl VersionEdit {
                 c.u16("tag")?,
                 wire_usize(u64::from(c.u32("blen")?), DbError::OutOfMemory)?,
             );
-            let mut bc = LeCursor::new(c.bytes(blen, "body")?, DbError::CorruptManifest);
+            let mut bc = LeCursor::new(c.slice(blen, "body")?, DbError::CorruptManifest);
             let edit = match tag {
                 EDIT_TAG_SNAPSHOT => Self::Snapshot(decode_catalog_state(&mut bc)?),
                 EDIT_TAG_CREATE_TABLE => Self::CreateTable(decode_table_def(&mut bc)?),
@@ -306,7 +306,7 @@ impl VersionEdit {
                 EDIT_TAG_ADD_SEGMENT => Self::AddSegment(decode_segment_meta(&mut bc)?),
                 EDIT_TAG_RETIRE_SEGMENT => Self::RetireSegment(bc.u64("sid")?, bc.u64("rseq")?),
                 EDIT_TAG_UPDATE_SEGMENT_DELETES => {
-                    Self::UpdateSegmentDeletes(bc.u64("sid")?, bc.vec_u32("bm")?)
+                    Self::UpdateSegmentDeletes(bc.u64("sid")?, bc.bytes_u32("bm")?)
                 }
                 EDIT_TAG_ADD_VLOG => Self::AddVLog(decode_vlog_meta(&mut bc)?),
                 EDIT_TAG_UPDATE_VLOG_STATS => Self::UpdateVLogStats(decode_vlog_meta(&mut bc)?),
@@ -421,12 +421,12 @@ fn decode_segment_meta(c: &mut LeCursor<'_>) -> Result<StySegmentMeta, DbError> 
         table_id,
         level,
         row_count,
-        min_user_key: c.vec_u16("min_uk")?,
-        max_user_key: c.vec_u16("max_uk")?,
+        min_user_key: c.bytes_u16("min_uk")?,
+        max_user_key: c.bytes_u16("max_uk")?,
         min_seq,
         max_seq,
         bound_sidx_id,
-        deleted_bitmap: c.vec_u32("del_bm")?,
+        deleted_bitmap: c.bytes_u32("del_bm")?,
     })
 }
 
@@ -810,13 +810,34 @@ impl ManifestLog {
 mod tests {
     use super::*;
     use crate::model::columnar::LogicalType;
-    use crate::ops::store::ColumnSpec;
     use crate::ops::store::test_vfs::MemStoreVfs;
     use crate::ops::store::wire::{
         DEFAULT_PAGE_SIZE_EXP, DEFAULT_WAL_BLOCK_EXP, SUPERBLOCK_FLAG_STRICT_DURABILITY,
         derive_db_uuid,
     };
+    use crate::ops::store::{ColumnSpec, IndexKind};
     use alloc::vec;
+
+    fn col(name: &str, logical_type: LogicalType, nullable: bool) -> ColumnSpec {
+        ColumnSpec {
+            name: String::from(name),
+            logical_type,
+            nullable,
+        }
+    }
+
+    fn decode_cat(raw: &[u8]) -> Result<CatalogState, DbError> {
+        let mut c = LeCursor::new(raw, DbError::CorruptManifest);
+        decode_catalog_state(&mut c)
+    }
+
+    fn roundtrip_cat(st: &CatalogState) -> (Vec<u8>, CatalogState) {
+        let mut raw = Vec::new();
+        encode_catalog_state(st, &mut raw).unwrap();
+        let dec = decode_cat(&raw).unwrap();
+        assert_eq!(dec, *st);
+        (raw, dec)
+    }
 
     fn sample_slot(
         generation: u64,
@@ -856,8 +877,7 @@ mod tests {
         assert_eq!(read_superblock_quorum(cur.as_ref()).unwrap(), s1);
 
         let mut s2 = s1;
-        s2.slot_index = s1.next_slot_index();
-        s2.generation = 2;
+        (s2.slot_index, s2.generation) = (s1.next_slot_index(), 2);
         write_superblock_slot(cur.as_ref(), &s2).unwrap();
         cur.sync_data().unwrap();
         assert_eq!(read_superblock_quorum(cur.as_ref()).unwrap(), s2);
@@ -898,44 +918,33 @@ mod tests {
         mlog.sync_data().unwrap();
         vfs.sync_dir().unwrap();
 
-        let tdef = TableDef {
-            table_id: 1,
-            name: String::from("events"),
-            columns: vec![
-                ColumnSpec {
-                    name: String::from("id"),
-                    logical_type: LogicalType::UInt64,
-                    nullable: false,
-                },
-                ColumnSpec {
-                    name: String::from("payload"),
-                    logical_type: LogicalType::Binary,
-                    nullable: true,
-                },
-            ],
-            pk_cols: vec![0],
-        };
-        let seg = StySegmentMeta {
-            seg_id: 5,
-            table_id: 1,
-            level: 0,
-            row_count: 100,
-            min_user_key: b"a".to_vec(),
-            max_user_key: b"z".to_vec(),
-            min_seq: 1,
-            max_seq: 10,
-            bound_sidx_id: 0,
-            deleted_bitmap: vec![0x01],
-        };
-        let vmeta = VLogFileMeta {
-            vlog_id: 6,
-            total_bytes: 8192,
-            dead_bytes: 512,
-        };
         let batch_edits = vec![
-            VersionEdit::CreateTable(tdef),
-            VersionEdit::AddSegment(seg),
-            VersionEdit::AddVLog(vmeta),
+            VersionEdit::CreateTable(TableDef {
+                table_id: 1,
+                name: String::from("events"),
+                columns: vec![
+                    col("id", LogicalType::UInt64, false),
+                    col("payload", LogicalType::Binary, true),
+                ],
+                pk_cols: vec![0],
+            }),
+            VersionEdit::AddSegment(StySegmentMeta {
+                seg_id: 5,
+                table_id: 1,
+                level: 0,
+                row_count: 100,
+                min_user_key: b"a".to_vec(),
+                max_user_key: b"z".to_vec(),
+                min_seq: 1,
+                max_seq: 10,
+                bound_sidx_id: 0,
+                deleted_bitmap: vec![0x01],
+            }),
+            VersionEdit::AddVLog(VLogFileMeta {
+                vlog_id: 6,
+                total_bytes: 8192,
+                dead_bytes: 512,
+            }),
             VersionEdit::UpdateSegmentDeletes(5, vec![0x03]),
             VersionEdit::SetMinLiveWal(4),
         ];
@@ -946,7 +955,6 @@ mod tests {
             expected_state.apply_edit(e).unwrap();
         }
 
-        // Append torn garbage at EOF of MANIFEST-1 and verify open_at_checkpoint truncates cleanly.
         let mname = SegmentKind::Manifest.file_name(1);
         let mut raw = vfs.raw_bytes(&mname).unwrap();
         assert_eq!(raw.len() as u64, len2);
@@ -954,17 +962,13 @@ mod tests {
         vfs.overwrite_raw(&mname, raw);
 
         let replay = ManifestLog::open_at_checkpoint(&vfs, 1, len2, crc2, false).unwrap();
-        assert!(replay.had_torn_tail);
-        assert_eq!(replay.state, expected_state);
+        assert!(replay.had_torn_tail && replay.state == expected_state);
         assert_eq!(vfs.raw_bytes(&mname).unwrap().len() as u64, len2);
-
-        // Corrupt prefix CRC rejected.
         assert!(matches!(
             ManifestLog::open_at_checkpoint(&vfs, 1, init_len, init_crc ^ 1, true),
             Err(DbError::ChecksumMismatch(_))
         ));
 
-        // Snapshot rollover + rollback test.
         let mut mlog = replay.log.unwrap();
         let ckpt = mlog.checkpoint();
         let (len3, _) = mlog
@@ -980,7 +984,6 @@ mod tests {
         );
         assert_eq!(vfs.raw_bytes(&mname).unwrap().len() as u64, len2);
 
-        // Retire + ClearRetiredBefore.
         let (len4, crc4) = mlog
             .append_edits(&[
                 VersionEdit::RetireSegment(5, 12),
@@ -994,25 +997,21 @@ mod tests {
             vec![(15, SegmentKind::VLog.file_name(6))]
         );
 
-        // Reject retired_files OOM bomb and non-segment retired filenames ("CURRENT").
         let mut bomb = Vec::new();
         push_le!(bomb, 1u32, 1u64, 0u64, 0u32, 0u32, 0u32, 1_000_000u32);
-        let mut bc = LeCursor::new(&bomb, DbError::CorruptManifest);
         assert!(matches!(
-            decode_catalog_state(&mut bc),
+            decode_cat(&bomb),
             Err(DbError::CorruptManifest(_))
         ));
 
         let mut bad_ret = Vec::new();
         push_le!(bad_ret, 1u32, 1u64, 0u64, 0u32, 0u32, 0u32, 1u32, 1u64);
         push_len_bytes(&mut bad_ret, b"CURRENT", false, DbError::OutOfMemory).unwrap();
-        let mut rc = LeCursor::new(&bad_ret, DbError::CorruptManifest);
         assert!(matches!(
-            decode_catalog_state(&mut rc),
+            decode_cat(&bad_ret),
             Err(DbError::CorruptManifest(_))
         ));
 
-        // Ignorable future tag skipped; unknown mandatory rejected.
         let mut batch_bytes = Vec::new();
         VersionEdit::encode_batch(&[VersionEdit::SetMinLiveWal(9)], &mut batch_bytes).unwrap();
         batch_bytes[8..12].copy_from_slice(&2u32.to_le_bytes());
@@ -1022,6 +1021,7 @@ mod tests {
             VersionEdit::decode_batch(&batch_bytes).unwrap(),
             vec![VersionEdit::SetMinLiveWal(9)]
         );
+
         let mut bad_batch = Vec::new();
         VersionEdit::encode_batch(&[], &mut bad_batch).unwrap();
         bad_batch[8..12].copy_from_slice(&1u32.to_le_bytes());
@@ -1034,86 +1034,63 @@ mod tests {
 
     #[test]
     fn manifest_indexes_sidx_cascades_and_v1_wire_compat() {
-        use crate::ops::store::IndexKind;
-        // 0 indexes + 0 sidx segments produces zeroed header fields (next_tid, min_wal, 0u32, 0u32, 4x0u32).
         let empty = CatalogState {
             next_table_id: 1,
             next_index_id: 1,
             min_live_wal_id: 3,
             ..CatalogState::default()
         };
-        let mut raw = Vec::new();
-        encode_catalog_state(&empty, &mut raw).unwrap();
-        assert_eq!(raw.len(), 36);
-        assert_eq!(&raw[12..20], &[0u8; 8]);
-        let mut c = LeCursor::new(&raw, DbError::CorruptManifest);
-        assert_eq!(decode_catalog_state(&mut c).unwrap(), empty);
+        let (raw, _) = roundtrip_cat(&empty);
+        assert_eq!((raw.len(), &raw[12..20]), (36, &[0u8; 8][..]));
 
-        let tbl = TableDef {
-            table_id: 1,
-            name: String::from("docs"),
-            columns: alloc::vec![
-                ColumnSpec {
-                    name: String::from("id"),
-                    logical_type: LogicalType::Int64,
-                    nullable: false
-                },
-                ColumnSpec {
-                    name: String::from("email"),
-                    logical_type: LogicalType::Utf8,
-                    nullable: true
-                },
-                ColumnSpec {
-                    name: String::from("body"),
-                    logical_type: LogicalType::Utf8,
-                    nullable: true
-                },
-            ],
-            pk_cols: alloc::vec![0],
-        };
-        let uidx = IndexDef {
-            index_id: 1,
-            table_id: 1,
-            name: String::from("idx_email"),
-            cols: alloc::vec![1],
-            kind: IndexKind::Unique,
-            col_weights: Vec::new(),
-        };
-        let sidx = IndexDef {
-            index_id: 2,
-            table_id: 1,
-            name: String::from("idx_body"),
-            cols: alloc::vec![2],
-            kind: IndexKind::Search,
-            col_weights: alloc::vec![16],
-        };
-        let sty = StySegmentMeta {
-            seg_id: 10,
-            table_id: 1,
-            level: 0,
-            row_count: 5,
-            min_user_key: alloc::vec![1],
-            max_user_key: alloc::vec![5],
-            min_seq: 1,
-            max_seq: 5,
-            bound_sidx_id: 20,
-            deleted_bitmap: Vec::new(),
-        };
-        let smeta = SidxSegmentMeta {
-            sidx_id: 20,
-            bound_sty_id: 10,
-            table_id: 1,
-            index_id: 2,
-            doc_count: 5,
-            min_seq: 1,
-            max_seq: 5,
-        };
-        let edits = alloc::vec![
-            VersionEdit::CreateTable(tbl),
-            VersionEdit::CreateIndex(uidx),
-            VersionEdit::CreateIndex(sidx),
-            VersionEdit::AddSegment(sty),
-            VersionEdit::AddSidx(smeta),
+        let edits = vec![
+            VersionEdit::CreateTable(TableDef {
+                table_id: 1,
+                name: String::from("docs"),
+                columns: vec![
+                    col("id", LogicalType::Int64, false),
+                    col("email", LogicalType::Utf8, true),
+                    col("body", LogicalType::Utf8, true),
+                ],
+                pk_cols: vec![0],
+            }),
+            VersionEdit::CreateIndex(IndexDef {
+                index_id: 1,
+                table_id: 1,
+                name: String::from("idx_email"),
+                cols: vec![1],
+                kind: IndexKind::Unique,
+                col_weights: Vec::new(),
+            }),
+            VersionEdit::CreateIndex(IndexDef {
+                index_id: 2,
+                table_id: 1,
+                name: String::from("idx_body"),
+                cols: vec![2],
+                kind: IndexKind::Search,
+                col_weights: vec![16],
+            }),
+            VersionEdit::AddSegment(StySegmentMeta {
+                seg_id: 10,
+                table_id: 1,
+                level: 0,
+                row_count: 5,
+                min_user_key: vec![1],
+                max_user_key: vec![5],
+                min_seq: 1,
+                max_seq: 5,
+                bound_sidx_id: 20,
+                deleted_bitmap: Vec::new(),
+            }),
+            VersionEdit::AddSidx(SidxSegmentMeta {
+                sidx_id: 20,
+                bound_sty_id: 10,
+                table_id: 1,
+                index_id: 2,
+                doc_count: 5,
+                min_seq: 1,
+                max_seq: 5,
+            }),
         ];
         let mut enc = Vec::new();
         VersionEdit::encode_batch(&edits, &mut enc).unwrap();
@@ -1123,18 +1100,17 @@ mod tests {
         for e in edits {
             st.apply_edit(e).unwrap();
         }
-        assert_eq!(st.indexes.len(), 2);
-        assert_eq!(st.sidx_segments.len(), 1);
-        assert_eq!(st.segments[&10].bound_sidx_id, 20);
+        assert_eq!(
+            (
+                st.indexes.len(),
+                st.sidx_segments.len(),
+                st.segments[&10].bound_sidx_id
+            ),
+            (2, 1, 20)
+        );
         assert!(is_retirable_segment(&SegmentKind::Search.file_name(20)));
+        roundtrip_cat(&st);
 
-        // Roundtrip CatalogState snapshot with indexes + sidx_segments.
-        let mut snap = Vec::new();
-        encode_catalog_state(&st, &mut snap).unwrap();
-        let mut sc = LeCursor::new(&snap, DbError::CorruptManifest);
-        assert_eq!(decode_catalog_state(&mut sc).unwrap(), st);
-
-        // RetireSegment cascades bound SidxSegmentMeta; DropTable cascades remaining indexes + sidx.
         let mut st_ret = st.clone();
         st_ret
             .apply_edit(VersionEdit::RetireSegment(10, 9))
@@ -1152,12 +1128,6 @@ mod tests {
             st.retired_files
                 .contains(&(12, SegmentKind::Search.file_name(20)))
         );
-        // Snapshot preserves next_index_id even after all indexes are dropped!
-        let mut snap2 = Vec::new();
-        encode_catalog_state(&st, &mut snap2).unwrap();
-        let mut sc2 = LeCursor::new(&snap2, DbError::CorruptManifest);
-        let decoded2 = decode_catalog_state(&mut sc2).unwrap();
-        assert_eq!(decoded2.next_index_id, 3);
-        assert_eq!(decoded2, st);
+        assert_eq!(roundtrip_cat(&st).1.next_index_id, 3);
     }
 }

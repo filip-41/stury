@@ -867,6 +867,33 @@ enum TapeOrderOut {
     Groups(Vec<Vec<VH>>),
 }
 
+#[inline(always)]
+fn for_each_tape_obj_field<K>(
+    tv: TapeView<'_>,
+    mut cur: usize,
+    end: usize,
+    kb: &[u8],
+    cancel: Option<&dyn CancelToken>,
+    key_at: impl Fn(crate::model::Node) -> Option<K>,
+    mut visit: impl FnMut(u32, K),
+) -> Option<Result<(), String>> {
+    let nodes = tv.nodes;
+    let mut step = 0usize;
+    while cur < end {
+        if (step & 4095) == 0 && cancel.is_some_and(CancelToken::is_cancelled) {
+            return Some(Err(String::from("cancelled")));
+        }
+        step += 1;
+        if nodes[cur].kind() != Some(NK::Object) {
+            return None;
+        }
+        let kv = key_at(nodes[tv.field_node(cur as u32, kb)? as usize])?;
+        visit(cur as u32, kv);
+        cur = tape_next_sibling(nodes, cur);
+    }
+    Some(Ok(()))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn tape_bucket_field<K: Copy + Eq + Ord>(
     tv: TapeView<'_>,
@@ -878,20 +905,10 @@ fn tape_bucket_field<K: Copy + Eq + Ord>(
     cancel: Option<&dyn CancelToken>,
     key_at: impl Fn(crate::model::Node) -> Option<(K, u64)>,
 ) -> Option<Result<TapeOrderOut, String>> {
-    let nodes = tv.nodes;
     let (mut tbl, mut mask) = (vec![0u32; 128], 127usize);
     let mut keys: Vec<(K, u64, u32)> = Vec::with_capacity(32);
     let (mut groups, mut firsts) = (Vec::<Vec<VH>>::new(), Vec::<VH>::new());
-    let (mut cur, mut step) = (first, 0usize);
-    while cur < end {
-        if (step & 4095) == 0 && cancel.is_some_and(CancelToken::is_cancelled) {
-            return Some(Err(String::from("cancelled")));
-        }
-        step += 1;
-        if nodes[cur].kind() != Some(NK::Object) {
-            return None;
-        }
-        let (kv, hv) = key_at(nodes[tv.field_node(cur as u32, kb)? as usize])?;
+    let res = for_each_tape_obj_field(tv, first, end, kb, cancel, key_at, |idx, (kv, hv)| {
         let (mut at, mut hit) = ((hv as usize) & mask, None);
         while tbl[at] != 0 {
             let gi = (tbl[at] - 1) as usize;
@@ -901,7 +918,7 @@ fn tape_bucket_field<K: Copy + Eq + Ord>(
             }
             at = (at + 1) & mask;
         }
-        let eh = VH::from_tree_node(tid, cur as u32);
+        let eh = VH::from_tree_node(tid, idx);
         if let Some(gi) = hit {
             if is_group {
                 groups[gi].push(eh);
@@ -919,21 +936,22 @@ fn tape_bucket_field<K: Copy + Eq + Ord>(
             }
             tbl[at] = gi + 1;
         }
-        cur = tape_next_sibling(nodes, cur);
-    }
-    keys.sort_unstable_by_key(|a| a.0);
-    Some(Ok(if is_group {
-        TapeOrderOut::Groups(
-            keys.into_iter()
-                .map(|(_, _, gi)| core::mem::take(&mut groups[gi as usize]))
-                .collect(),
-        )
-    } else {
-        TapeOrderOut::Flat(
-            keys.into_iter()
-                .map(|(_, _, gi)| firsts[gi as usize])
-                .collect(),
-        )
+    })?;
+    Some(res.map(|()| {
+        keys.sort_unstable_by_key(|a| a.0);
+        if is_group {
+            TapeOrderOut::Groups(
+                keys.into_iter()
+                    .map(|(_, _, gi)| core::mem::take(&mut groups[gi as usize]))
+                    .collect(),
+            )
+        } else {
+            TapeOrderOut::Flat(
+                keys.into_iter()
+                    .map(|(_, _, gi)| firsts[gi as usize])
+                    .collect(),
+            )
+        }
     }))
 }
 
@@ -950,47 +968,29 @@ fn tape_sort_or_minmax<K: Copy + Ord>(
     cancel: Option<&dyn CancelToken>,
     key_at: impl Fn(crate::model::Node) -> Option<K>,
 ) -> Option<Result<TapeOrderOut, String>> {
-    let nodes = tv.nodes;
     if let Some(is_max) = minmax_max {
-        let mut best_k = key_at(nodes[tv.field_node(first as u32, kb)? as usize])?;
-        let (mut best_i, mut cur, mut step) =
-            (first as u32, tape_next_sibling(nodes, first), 1usize);
-        while cur < end {
-            if (step & 4095) == 0 && cancel.is_some_and(CancelToken::is_cancelled) {
-                return Some(Err(String::from("cancelled")));
-            }
-            step += 1;
-            if nodes[cur].kind() != Some(NK::Object) {
-                return None;
-            }
-            let kv = key_at(nodes[tv.field_node(cur as u32, kb)? as usize])?;
+        let mut best_k = key_at(tv.nodes[tv.field_node(first as u32, kb)? as usize])?;
+        let mut best_i = first as u32;
+        let next = tape_next_sibling(tv.nodes, first);
+        let res = for_each_tape_obj_field(tv, next, end, kb, cancel, key_at, |idx, kv| {
             if (is_max && kv >= best_k) || (!is_max && kv < best_k) {
-                (best_k, best_i) = (kv, cur as u32);
+                (best_k, best_i) = (kv, idx);
             }
-            cur = tape_next_sibling(nodes, cur);
-        }
-        return Some(Ok(TapeOrderOut::Single(VH::from_tree_node(tid, best_i))));
+        })?;
+        return Some(res.map(|()| TapeOrderOut::Single(VH::from_tree_node(tid, best_i))));
     }
     let mut pairs: Vec<(K, u32)> = Vec::with_capacity(cap);
-    let (mut cur, mut step) = (first, 0usize);
-    while cur < end {
-        if (step & 4095) == 0 && cancel.is_some_and(CancelToken::is_cancelled) {
-            return Some(Err(String::from("cancelled")));
-        }
-        step += 1;
-        if nodes[cur].kind() != Some(NK::Object) {
-            return None;
-        }
-        let kv = key_at(nodes[tv.field_node(cur as u32, kb)? as usize])?;
-        pairs.push((kv, cur as u32));
-        cur = tape_next_sibling(nodes, cur);
-    }
-    let ord = finish_pair_sort(pairs, k_lim);
-    Some(Ok(TapeOrderOut::Flat(
-        ord.into_iter()
-            .map(|idx| VH::from_tree_node(tid, idx))
-            .collect(),
-    )))
+    let res = for_each_tape_obj_field(tv, first, end, kb, cancel, key_at, |idx, kv| {
+        pairs.push((kv, idx));
+    })?;
+    Some(res.map(|()| {
+        TapeOrderOut::Flat(
+            finish_pair_sort(pairs, k_lim)
+                .into_iter()
+                .map(|idx| VH::from_tree_node(tid, idx))
+                .collect(),
+        )
+    }))
 }
 
 /// Zero-copy single-pass `TapeView` fast path for `group_by(.k)`, `unique_by(.k)`,

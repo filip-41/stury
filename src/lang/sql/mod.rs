@@ -45,15 +45,12 @@ impl SqlError {
 
 impl fmt::Display for SqlError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let kind = match self.kind {
-            CompileErrorKind::Syntax => "syntax",
-            CompileErrorKind::Semantic => "semantic",
-            CompileErrorKind::Depth => "depth",
-        };
         write!(
             f,
-            "SQL {kind} error at byte {}: {}",
-            self.offset, self.message
+            "SQL {} error at byte {}: {}",
+            self.kind.as_str(),
+            self.offset,
+            self.message
         )
     }
 }
@@ -278,18 +275,17 @@ mod tests {
 
     #[test]
     fn sql_error_display_uses_lowercase_kind() {
-        let err = SqlError::new(7, CompileErrorKind::Semantic, "unknown column `x`");
-        assert_eq!(
-            format!("{err}"),
-            "SQL semantic error at byte 7: unknown column `x`"
-        );
-        let syn = SqlError::new(0, CompileErrorKind::Syntax, "expected SELECT");
-        assert_eq!(
-            format!("{syn}"),
-            "SQL syntax error at byte 0: expected SELECT"
-        );
-        let dep = SqlError::new(42, CompileErrorKind::Depth, "too deep");
-        assert_eq!(format!("{dep}"), "SQL depth error at byte 42: too deep");
+        use CompileErrorKind as K;
+        for (off, kind, lbl, msg) in [
+            (7, K::Semantic, "semantic", "unknown column `x`"),
+            (0, K::Syntax, "syntax", "expected SELECT"),
+            (42, K::Depth, "depth", "too deep"),
+        ] {
+            assert_eq!(
+                format!("{}", SqlError::new(off, kind, msg)),
+                format!("SQL {lbl} error at byte {off}: {msg}")
+            );
+        }
     }
 
     #[test]

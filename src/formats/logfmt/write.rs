@@ -26,8 +26,8 @@ use crate::model::write::{
 };
 use crate::model::write::{
     BinaryFormat, FormatWriter, WriteError, WriteOptions, WriteReport, decode_tape_str_bytes,
-    encode_base64_std_sink, finish_report, present_facts_fast, write_f64_display_bytes,
-    write_quoted_escaped_str, write_tape_num_bool, write_tape_temporal,
+    encode_base64_std_sink, encode_hex_lower_sink, finish_report, present_facts_fast,
+    write_f64_display_bytes, write_quoted_escaped_str, write_tape_num_bool, write_tape_temporal,
 };
 use crate::model::{DEFAULT_MAX_DEPTH, NodeKind, TreeTape};
 
@@ -94,14 +94,7 @@ fn write_logfmt_binary(raw: &[u8], fmt: BinaryFormat, ascii: bool, out: &mut Vec
     let mut enc = Vec::new();
     match fmt {
         BinaryFormat::Base64 => encode_base64_std_sink(raw, &mut enc),
-        BinaryFormat::Hex => {
-            const HEX: &[u8; 16] = b"0123456789abcdef";
-            enc.reserve(raw.len() * 2);
-            for &b in raw {
-                enc.push(HEX[(b >> 4) as usize]);
-                enc.push(HEX[(b & 0xF) as usize]);
-            }
-        }
+        BinaryFormat::Hex => encode_hex_lower_sink(raw, &mut enc),
     }
     write_logfmt_quoted(&enc, ascii, out);
 }

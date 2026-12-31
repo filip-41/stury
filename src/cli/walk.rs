@@ -728,10 +728,7 @@ mod tests {
 
     #[test]
     fn atomic_enforces_in_place_dir_and_compressed_extension_guards() {
-        use stury::host::os_seed;
-
-        let dir = std::env::temp_dir().join(format!("stury-walk-atomic-{:016x}", os_seed()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::cli::test_util::TempDir::new("walk-atomic");
         std::fs::write(dir.join("ok.json"), b"{}").unwrap();
         for ext in [
             "a.json.gz",
@@ -791,7 +788,5 @@ mod tests {
         let cerr = crate::cli::io::refuse_compressed_in_place(&gz_src, &o_atom)
             .expect_err("atomic on gzip input must fail");
         assert!(cerr.message.contains("--atomic"), "{}", cerr.message);
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

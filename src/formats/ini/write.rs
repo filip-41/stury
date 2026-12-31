@@ -7,7 +7,7 @@ use alloc::{string::String, vec, vec::Vec};
 use super::parse::is_ini_number;
 use crate::model::NodeKind;
 use crate::model::cst::helpers::{
-    LINEAR_NAME_LIMIT, NameIndex, decode_tape_str, define_config_writer, finish_buf_write,
+    AdaptiveNameIndex, decode_tape_str, define_config_writer, finish_buf_write,
     format_kv_tape_scalar, is_hws,
 };
 use crate::model::cst::tree::token_flags as TF;
@@ -114,38 +114,26 @@ define_config_writer!(
             }
             Ok(())
         })?;
-        let mut sec_idx: Option<NameIndex> = None;
-        let has_sec = |idx: &Option<NameIndex>, limit: usize, name: &str| match idx {
-            Some(ni) => ni
-                .find(name.as_bytes(), |j| secs[j as usize].0.as_bytes())
-                .is_some(),
-            None => secs[..limit].iter().any(|(p, _, _, _)| p == name),
-        };
+        let mut sec_idx = AdaptiveNameIndex::new();
         for (i, (sn, _, _, es)) in secs.iter().enumerate() {
             if !is_valid_ini_name(sn, true)
                 || es.iter().any(|(ek, _, _, _)| !is_valid_ini_name(ek, false))
-                || has_sec(&sec_idx, i, sn)
+                || sec_idx
+                    .find(i, sn.as_bytes(), |j| secs[j].0.as_bytes())
+                    .is_some()
             {
                 return Err(WriteError::UnsupportedValue(
                     "invalid or colliding INI key/section",
                 ));
             }
-            if let Some(ref mut ni) = sec_idx {
-                if (i + 1) * 2 > ni.len() {
-                    *ni = NameIndex::build(0, i + 1, |j| secs[j as usize].0.as_bytes());
-                } else {
-                    ni.insert_slot(i as u32, sn.as_bytes());
-                }
-            } else if i + 1 > LINEAR_NAME_LIMIT {
-                sec_idx = Some(NameIndex::build(0, i + 1, |j| {
-                    secs[j as usize].0.as_bytes()
-                }));
-            }
+            sec_idx.record(i + 1, |j| secs[j].0.as_bytes());
         }
-        if scalars
-            .iter()
-            .any(|(k, _, _, _)| !is_valid_ini_name(k, false) || has_sec(&sec_idx, secs.len(), k))
-        {
+        if scalars.iter().any(|(k, _, _, _)| {
+            !is_valid_ini_name(k, false)
+                || sec_idx
+                    .find(secs.len(), k.as_bytes(), |j| secs[j].0.as_bytes())
+                    .is_some()
+        }) {
             return Err(WriteError::UnsupportedValue(
                 "invalid or colliding INI key/section",
             ));

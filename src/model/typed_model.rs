@@ -1028,151 +1028,110 @@ mod tests {
         assert_eq!(map.get("k").map(String::as_str), Some("v"));
     }
 
-    #[test]
-    fn empty_document_is_null_and_default_node() {
+    fn build_tape(
+        f: impl FnOnce(&mut TapeSink<'static>, &mut <TapeSink<'static> as DemandSink>::Regs),
+    ) -> TreeTape<'static> {
         let mut sink = TapeSink::new(&[]);
         let mut regs = sink.init_regs();
-        (regs, _) = sink.on_open(regs, 0, NodeKind::Document, NodeRole::Value);
-        (regs, _) = sink.on_close(regs, 0, NodeKind::Document);
+        f(&mut sink, &mut regs);
         sink.finish_regs(regs);
-        let empty_doc = sink.finish(0).unwrap();
+        sink.finish(0).unwrap()
+    }
 
-        assert!(is_null_node(&empty_doc, 0));
-        assert!(is_default_tape_node(&empty_doc, 0));
+    #[test]
+    fn empty_document_is_null_and_default_node() {
+        let empty_doc = build_tape(|s, r| {
+            (*r, _) = s.on_open(*r, 0, NodeKind::Document, NodeRole::Value);
+            (*r, _) = s.on_close(*r, 0, NodeKind::Document);
+        });
+        assert!(is_null_node(&empty_doc, 0) && is_default_tape_node(&empty_doc, 0));
         assert_eq!(Option::<String>::from_tape(&empty_doc).unwrap(), None);
         assert_eq!(<()>::from_tape(&empty_doc).unwrap(), ());
 
-        // Embedded inside an object, `exclude_none` and `exclude_defaults` omit empty Documents.
-        let mut obj_sink = TapeSink::new(&[]);
-        let mut oregs = obj_sink.init_regs();
-        (oregs, _) = obj_sink.on_open(oregs, 0, NodeKind::Object, NodeRole::Value);
-        (oregs, _) = obj_sink.on_scalar_bytes(
-            oregs,
-            b"doc",
-            NodeKind::String,
-            NodeRole::Key,
-            node_flags::PURE_ASCII,
-        );
-        (oregs, _) = obj_sink.on_open(oregs, 0, NodeKind::Document, NodeRole::Value);
-        (oregs, _) = obj_sink.on_close(oregs, 0, NodeKind::Document);
-        (oregs, _) = obj_sink.on_scalar_bytes(
-            oregs,
-            b"keep",
-            NodeKind::String,
-            NodeRole::Key,
-            node_flags::PURE_ASCII,
-        );
-        (oregs, _) = obj_sink.on_scalar_bytes(
-            oregs,
-            b"ok",
-            NodeKind::String,
-            NodeRole::Value,
-            node_flags::PURE_ASCII,
-        );
-        (oregs, _) = obj_sink.on_close(oregs, 0, NodeKind::Object);
-        obj_sink.finish_regs(oregs);
-        let obj_tape = obj_sink.finish(0).unwrap();
-
-        let redact_json = |opts: &DumpOptions<'_>| {
-            tape_to_compact_json(&filter_and_redact_tape(&obj_tape, opts, &[], &[]).unwrap())
-        };
-        assert_eq!(
-            redact_json(&DumpOptions {
+        let obj_tape = build_tape(|s, r| {
+            let pa = node_flags::PURE_ASCII;
+            (*r, _) = s.on_open(*r, 0, NodeKind::Object, NodeRole::Value);
+            (*r, _) = s.on_scalar_bytes(*r, b"doc", NodeKind::String, NodeRole::Key, pa);
+            (*r, _) = s.on_open(*r, 0, NodeKind::Document, NodeRole::Value);
+            (*r, _) = s.on_close(*r, 0, NodeKind::Document);
+            (*r, _) = s.on_scalar_bytes(*r, b"keep", NodeKind::String, NodeRole::Key, pa);
+            (*r, _) = s.on_scalar_bytes(*r, b"ok", NodeKind::String, NodeRole::Value, pa);
+            (*r, _) = s.on_close(*r, 0, NodeKind::Object);
+        });
+        for opts in [
+            DumpOptions {
                 exclude_none: true,
                 ..DumpOptions::new()
-            }),
-            r#"{"keep":"ok"}"#
-        );
-        assert_eq!(
-            redact_json(&DumpOptions {
+            },
+            DumpOptions {
                 exclude_defaults: true,
                 ..DumpOptions::new()
-            }),
-            r#"{"keep":"ok"}"#
-        );
+            },
+        ] {
+            assert_eq!(
+                tape_to_compact_json(&filter_and_redact_tape(&obj_tape, &opts, &[], &[]).unwrap()),
+                r#"{"keep":"ok"}"#
+            );
+        }
     }
 
     #[test]
     fn walk_tape_handles_deep_nesting_xml_groups_and_typed_scalars() {
-        // 1. Deeply nested array (2000 levels) must not stack-overflow in walk_tape.
         let depth = 2000usize;
-        let mut sink = TapeSink::new(&[]);
-        let mut regs = sink.init_regs();
-        for _ in 0..depth {
-            (regs, _) = sink.on_open(regs, 0, NodeKind::Array, NodeRole::Value);
-        }
-        (regs, _) = sink.on_typed_scalar(regs, 7, 0, NodeKind::Int, NodeRole::Value, 0);
-        for _ in 0..depth {
-            (regs, _) = sink.on_close(regs, 0, NodeKind::Array);
-        }
-        sink.finish_regs(regs);
-        let deep_tape = sink.finish(0).unwrap();
+        let deep_tape = build_tape(|s, r| {
+            for _ in 0..depth {
+                (*r, _) = s.on_open(*r, 0, NodeKind::Array, NodeRole::Value);
+            }
+            (*r, _) = s.on_typed_scalar(*r, 7, 0, NodeKind::Int, NodeRole::Value, 0);
+            for _ in 0..depth {
+                (*r, _) = s.on_close(*r, 0, NodeKind::Array);
+            }
+        });
         let json = tape_to_compact_json(&deep_tape);
-        assert!(json.starts_with("[[[["));
-        assert!(json.ends_with("]]]]"));
-        assert!(json.contains("[7]"));
+        assert!(json.starts_with("[[[[") && json.ends_with("]]]]") && json.contains("[7]"));
         assert_eq!(json.len(), depth * 2 + 1);
 
-        // 2. XML Element with repeated sibling tags + `#text` + `@attr`.
-        let mut xsink = TapeSink::new(&[]);
-        let mut xregs = xsink.init_regs();
-        (xregs, _) = xsink.on_open(xregs, 0, NodeKind::Element, NodeRole::Value);
-        (xregs, _) = xsink.on_scalar_bytes(xregs, b"r", NodeKind::String, NodeRole::Value, 0);
-        (xregs, _) = xsink.on_scalar_bytes(xregs, b"a", NodeKind::String, NodeRole::Key, 0);
-        (xregs, _) = xsink.on_scalar_bytes(xregs, b"1", NodeKind::Attr, NodeRole::Value, 0);
-        (xregs, _) = xsink.on_scalar_bytes(xregs, b"hi", NodeKind::Text, NodeRole::Value, 0);
-        for txt in [&b"x"[..], &b"y"[..]] {
-            (xregs, _) = xsink.on_open(xregs, 0, NodeKind::Element, NodeRole::Value);
-            (xregs, _) = xsink.on_scalar_bytes(xregs, b"b", NodeKind::String, NodeRole::Value, 0);
-            (xregs, _) = xsink.on_scalar_bytes(xregs, txt, NodeKind::Text, NodeRole::Value, 0);
-            (xregs, _) = xsink.on_close(xregs, 0, NodeKind::Element);
-        }
-        (xregs, _) = xsink.on_close(xregs, 0, NodeKind::Element);
-        xsink.finish_regs(xregs);
-        let xml_tape = xsink.finish(0).unwrap();
+        let xml_tape = build_tape(|s, r| {
+            (*r, _) = s.on_open(*r, 0, NodeKind::Element, NodeRole::Value);
+            (*r, _) = s.on_scalar_bytes(*r, b"r", NodeKind::String, NodeRole::Value, 0);
+            (*r, _) = s.on_scalar_bytes(*r, b"a", NodeKind::String, NodeRole::Key, 0);
+            (*r, _) = s.on_scalar_bytes(*r, b"1", NodeKind::Attr, NodeRole::Value, 0);
+            (*r, _) = s.on_scalar_bytes(*r, b"hi", NodeKind::Text, NodeRole::Value, 0);
+            for txt in [&b"x"[..], &b"y"[..]] {
+                (*r, _) = s.on_open(*r, 0, NodeKind::Element, NodeRole::Value);
+                (*r, _) = s.on_scalar_bytes(*r, b"b", NodeKind::String, NodeRole::Value, 0);
+                (*r, _) = s.on_scalar_bytes(*r, txt, NodeKind::Text, NodeRole::Value, 0);
+                (*r, _) = s.on_close(*r, 0, NodeKind::Element);
+            }
+            (*r, _) = s.on_close(*r, 0, NodeKind::Element);
+        });
         assert_eq!(
             tape_to_compact_json(&xml_tape),
             r##"{"@a":"1","#text":"hi","b":["x","y"]}"##
         );
 
-        // 3. Typed scalars (Date32, Timestamp64, Decimal64) format to JSON and round-trip in copy_tape_into.
-        let mut tsink = TapeSink::new(&[]);
-        let mut tregs = tsink.init_regs();
-        (tregs, _) = tsink.on_open(tregs, 0, NodeKind::Array, NodeRole::Value);
-        (tregs, _) = tsink.on_typed_scalar(tregs, 0, 0, NodeKind::Date32, NodeRole::Value, 0);
-        (tregs, _) = tsink.on_typed_scalar(
-            tregs,
-            0,
-            1, // Second + UTC
-            NodeKind::Timestamp64,
-            NodeRole::Value,
-            0,
-        );
-        (tregs, _) = tsink.on_typed_scalar(
-            tregs,
-            12_345,
-            (2u32 << 8) | 9, // precision=9, scale=2
-            NodeKind::Decimal64,
-            NodeRole::Value,
-            0,
-        );
-        (tregs, _) = tsink.on_close(tregs, 0, NodeKind::Array);
-        tsink.finish_regs(tregs);
-        let typed_tape = tsink.finish(0).unwrap();
-        assert_eq!(
-            tape_to_compact_json(&typed_tape),
-            r#"["1970-01-01","1970-01-01T00:00:00Z",123.45]"#
-        );
+        let typed_tape = build_tape(|s, r| {
+            (*r, _) = s.on_open(*r, 0, NodeKind::Array, NodeRole::Value);
+            (*r, _) = s.on_typed_scalar(*r, 0, 0, NodeKind::Date32, NodeRole::Value, 0);
+            (*r, _) = s.on_typed_scalar(*r, 0, 1, NodeKind::Timestamp64, NodeRole::Value, 0);
+            (*r, _) = s.on_typed_scalar(
+                *r,
+                12_345,
+                (2u32 << 8) | 9,
+                NodeKind::Decimal64,
+                NodeRole::Value,
+                0,
+            );
+            (*r, _) = s.on_close(*r, 0, NodeKind::Array);
+        });
+        let want = r#"["1970-01-01","1970-01-01T00:00:00Z",123.45]"#;
+        assert_eq!(tape_to_compact_json(&typed_tape), want);
         let mut copied = TapeBuilder::new();
         copy_tape_into(&typed_tape, &mut copied);
         let copied_tape = copied.finish().unwrap();
-        assert_eq!(
-            tape_to_compact_json(&copied_tape),
-            r#"["1970-01-01","1970-01-01T00:00:00Z",123.45]"#
+        assert_eq!(tape_to_compact_json(&copied_tape), want);
+        assert!(
+            tape_eq(&typed_tape, 1, &copied_tape, 1) && !tape_eq(&typed_tape, 1, &copied_tape, 3)
         );
-
-        // 4. tape_eq compares subtrees at the given indices ai, bi.
-        assert!(tape_eq(&typed_tape, 1, &copied_tape, 1));
-        assert!(!tape_eq(&typed_tape, 1, &copied_tape, 3));
     }
 }

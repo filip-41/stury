@@ -574,6 +574,40 @@ impl StagingArena {
             .map_or(&[], |(_, bag)| bag.extra.as_slice())
     }
 
+    fn ensure_merged_bag(&mut self, elem_id: u32, base_len: usize) -> Result<usize, HtmlError> {
+        if let Some(p) = self.merged_attrs.iter().position(|(id, _)| *id == elem_id) {
+            return Ok(p);
+        }
+        reserve(&mut self.merged_attrs, 1)?;
+        self.merged_attrs.push((
+            elem_id,
+            MergedAttrBag {
+                extra: Vec::new(),
+                index: NameIndex::with_initial_count(base_len),
+            },
+        ));
+        Ok(self.merged_attrs.len() - 1)
+    }
+
+    #[inline]
+    fn attr_name_at<'a>(
+        attrs: &[StagingAttr],
+        extra: &[StagingAttr],
+        base_lo: usize,
+        base_len: usize,
+        i: u32,
+        src: &'a [u8],
+        utf8: &'a [u8],
+    ) -> &'a [u8] {
+        let i = i as usize;
+        let a = if i < base_len {
+            attrs[base_lo + i]
+        } else {
+            extra[i - base_len]
+        };
+        a.name.as_bytes(src, utf8)
+    }
+
     /// Checks whether `elem_id` already has an attribute matching `key` (ASCII case-insensitive),
     /// initializing its merge index if needed so callers can skip interning duplicate attributes.
     pub(crate) fn has_elem_attr_indexed(
@@ -589,32 +623,13 @@ impl StagingArena {
             return Ok(true);
         };
         let (base_lo, base_len) = (attr_lo as usize, attr_len as usize);
-        let bag_pos = match self.merged_attrs.iter().position(|(id, _)| *id == elem_id) {
-            Some(p) => p,
-            None => {
-                reserve(&mut self.merged_attrs, 1)?;
-                self.merged_attrs.push((
-                    elem_id,
-                    MergedAttrBag {
-                        extra: Vec::new(),
-                        index: NameIndex::with_initial_count(base_len),
-                    },
-                ));
-                self.merged_attrs.len() - 1
-            }
-        };
+        let bag_pos = self.ensure_merged_bag(elem_id, base_len)?;
         let (attrs, utf8) = (&self.attrs, &self.utf8);
         let bag = &self.merged_attrs[bag_pos].1;
         Ok(bag
             .index
             .find(key, |i| {
-                let i = i as usize;
-                let a = if i < base_len {
-                    attrs[base_lo + i]
-                } else {
-                    bag.extra[i - base_len]
-                };
-                a.name.as_bytes(src, utf8)
+                Self::attr_name_at(attrs, &bag.extra, base_lo, base_len, i, src, utf8)
             })
             .is_some())
     }
@@ -635,20 +650,7 @@ impl StagingArena {
             return Ok(());
         };
         let (base_lo, base_len) = (attr_lo as usize, attr_len as usize);
-        let bag_pos = match self.merged_attrs.iter().position(|(id, _)| *id == elem_id) {
-            Some(p) => p,
-            None => {
-                reserve(&mut self.merged_attrs, 1)?;
-                self.merged_attrs.push((
-                    elem_id,
-                    MergedAttrBag {
-                        extra: Vec::new(),
-                        index: NameIndex::with_initial_count(base_len),
-                    },
-                ));
-                self.merged_attrs.len() - 1
-            }
-        };
+        let bag_pos = self.ensure_merged_bag(elem_id, base_len)?;
         let mut added = 0usize;
         {
             let (attrs, utf8) = (&self.attrs, &self.utf8);
@@ -660,13 +662,7 @@ impl StagingArena {
                 }
                 let cn = cand.name.as_bytes(src, utf8);
                 let inserted = bag.index.insert_if_absent(total as u32, cn, |i| {
-                    let i = i as usize;
-                    let a = if i < base_len {
-                        attrs[base_lo + i]
-                    } else {
-                        bag.extra[i - base_len]
-                    };
-                    a.name.as_bytes(src, utf8)
+                    Self::attr_name_at(attrs, &bag.extra, base_lo, base_len, i, src, utf8)
                 })?;
                 if inserted {
                     reserve(&mut bag.extra, 1)?;

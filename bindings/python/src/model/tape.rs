@@ -125,6 +125,41 @@ fn finish_element(
     CapturedVal::Object(entries)
 }
 
+fn push_element_frame(
+    tape: &TreeTape<'_>,
+    idx: usize,
+    scratch: &mut Vec<u8>,
+    stack: &mut Vec<BuildFrame>,
+) -> usize {
+    let end_idx = tape.next_sibling(idx);
+    let tag = if idx + 1 < end_idx {
+        lossy_node_str(tape, idx + 1, scratch)
+    } else {
+        String::new()
+    };
+    stack.push(BuildFrame::Element {
+        tag,
+        entries: Vec::new(),
+        kids: Vec::new(),
+        raw_text: String::new(),
+        non_ws_text: String::new(),
+        end_idx,
+    });
+    (idx + 2).min(end_idx)
+}
+
+pub(crate) fn parse_json_number_to_captured(txt: &str, flags: u16) -> CapturedVal {
+    if (flags & node_flags::HAS_FRAC_OR_EXP) != 0 {
+        CapturedVal::NumText(txt.to_owned())
+    } else if let Ok(n) = txt.parse::<i64>() {
+        CapturedVal::Int(n)
+    } else if let Ok(u) = txt.parse::<u64>() {
+        CapturedVal::Uint(u)
+    } else {
+        CapturedVal::NumText(txt.to_owned())
+    }
+}
+
 /// Iteratively converts a [`TreeTape`] subtree starting at `root_idx` into [`CapturedVal`]
 /// using an explicit heap stack (safe at 100k+ container nesting depth).
 pub fn tape_to_captured(tape: &TreeTape<'_>, root_idx: usize) -> Result<CapturedVal, String> {
@@ -229,21 +264,7 @@ pub fn tape_to_captured(tape: &TreeTape<'_>, root_idx: usize) -> Result<Captured
                     continue;
                 }
                 NodeKind::Element => {
-                    let end_idx = tape.next_sibling(idx);
-                    let tag = if idx + 1 < end_idx {
-                        lossy_node_str(tape, idx + 1, &mut scratch)
-                    } else {
-                        String::new()
-                    };
-                    stack.push(BuildFrame::Element {
-                        tag,
-                        entries: Vec::new(),
-                        kids: Vec::new(),
-                        raw_text: String::new(),
-                        non_ws_text: String::new(),
-                        end_idx,
-                    });
-                    idx = (idx + 2).min(end_idx);
+                    idx = push_element_frame(tape, idx, &mut scratch, &mut stack);
                     continue;
                 }
                 NodeKind::Text => {
@@ -329,21 +350,7 @@ pub fn tape_to_captured(tape: &TreeTape<'_>, root_idx: usize) -> Result<Captured
                 continue;
             }
             NodeKind::Element => {
-                let end_idx = tape.next_sibling(idx);
-                let tag = if idx + 1 < end_idx {
-                    lossy_node_str(tape, idx + 1, &mut scratch)
-                } else {
-                    String::new()
-                };
-                stack.push(BuildFrame::Element {
-                    tag,
-                    entries: Vec::new(),
-                    kids: Vec::new(),
-                    raw_text: String::new(),
-                    non_ws_text: String::new(),
-                    end_idx,
-                });
-                idx = (idx + 2).min(end_idx);
+                idx = push_element_frame(tape, idx, &mut scratch, &mut stack);
                 continue;
             }
             NodeKind::Document => {
@@ -374,15 +381,7 @@ pub fn tape_to_captured(tape: &TreeTape<'_>, root_idx: usize) -> Result<Captured
                 let raw = tape.raw_bytes(node).unwrap_or(&[]);
                 let txt = std::str::from_utf8(raw)
                     .map_err(|_| String::from("invalid number bytes in tape"))?;
-                if (node.flags() & node_flags::HAS_FRAC_OR_EXP) != 0 {
-                    CapturedVal::NumText(txt.to_owned())
-                } else if let Ok(n) = txt.parse::<i64>() {
-                    CapturedVal::Int(n)
-                } else if let Ok(u) = txt.parse::<u64>() {
-                    CapturedVal::Uint(u)
-                } else {
-                    CapturedVal::NumText(txt.to_owned())
-                }
+                parse_json_number_to_captured(txt, node.flags())
             }
             NodeKind::String | NodeKind::Text | NodeKind::Attr => {
                 let s = decode_tape_str(tape, idx, &mut scratch)
@@ -460,6 +459,44 @@ fn tape_read_options(
     opts
 }
 
+fn validate_captured_items(
+    py: Python<'_>,
+    compiled: &Bound<'_, _CompiledModel>,
+    items: &[CapturedVal],
+    dup_override: Option<DuplicateMode>,
+) -> PyResult<Vec<Py<PyAny>>> {
+    let plan = compiled.get().plan();
+    let mut ctx = ValCtx::new(py, compiled, plan);
+    ctx.ro_dup_override = dup_override;
+    let mut out = Vec::with_capacity(items.len());
+    for (i, item) in items.iter().enumerate() {
+        if (i & 63) == 0 {
+            py.check_signals()?;
+        }
+        let mut ec = ErrorCollector::new();
+        let res = validate_captured(&mut ctx, plan.root, item, plan.config.strict, &mut ec)?;
+        if !ec.is_empty() {
+            return Err(ec.into_py_err(py, &plan.config.name));
+        }
+        out.push(res.map(Bound::unbind).unwrap_or_else(|| py.None()));
+    }
+    Ok(out)
+}
+
+fn capture_single_doc(
+    py: Python<'_>,
+    src: &[u8],
+    fmt: FormatId,
+    tape_opts: &ReadOptions,
+) -> PyResult<CapturedVal> {
+    with_doc_tape(src, fmt, tape_opts, |tape, _facts| {
+        tape_to_captured(tape, 0).map_err(|msg| {
+            stury::model::SourceError::new(fmt.name(), stury::model::SourceErrorKind::Corrupt, msg)
+        })
+    })
+    .map_err(|e| stury_err(py, stury::Error::from(e)))
+}
+
 /// Validates a single document in any tree/config format `fmt` via `with_doc_tape`.
 pub fn validate_via_tape(
     py: Python<'_>,
@@ -469,23 +506,13 @@ pub fn validate_via_tape(
     read_opts: &ReadOptions,
     dup_override: Option<DuplicateMode>,
 ) -> PyResult<Py<PyAny>> {
-    let plan = compiled.get().plan();
-    let tape_opts = tape_read_options(read_opts, plan, dup_override);
-    let cap: CapturedVal = with_doc_tape(src, fmt, &tape_opts, |tape, _facts| {
-        tape_to_captured(tape, 0).map_err(|msg| {
-            stury::model::SourceError::new(fmt.name(), stury::model::SourceErrorKind::Corrupt, msg)
-        })
-    })
-    .map_err(|e| stury_err(py, stury::Error::from(e)))?;
-
-    let mut ctx = ValCtx::new(py, compiled, plan);
-    ctx.ro_dup_override = dup_override;
-    let mut ec = ErrorCollector::new();
-    let res = validate_captured(&mut ctx, plan.root, &cap, plan.config.strict, &mut ec)?;
-    if !ec.is_empty() {
-        return Err(ec.into_py_err(py, &plan.config.name));
-    }
-    Ok(res.map(Bound::unbind).unwrap_or_else(|| py.None()))
+    let tape_opts = tape_read_options(read_opts, compiled.get().plan(), dup_override);
+    let cap = capture_single_doc(py, src, fmt, &tape_opts)?;
+    Ok(
+        validate_captured_items(py, compiled, std::slice::from_ref(&cap), dup_override)?
+            .pop()
+            .unwrap_or_else(|| py.None()),
+    )
 }
 
 /// Validates every element of a top-level JSON array against `compiled`.
@@ -496,37 +523,12 @@ pub fn validate_json_array_via_tape(
     read_opts: &ReadOptions,
     dup_override: Option<DuplicateMode>,
 ) -> PyResult<Vec<Py<PyAny>>> {
-    let plan = compiled.get().plan();
-    let tape_opts = tape_read_options(read_opts, plan, dup_override);
-    let cap: CapturedVal = with_doc_tape(src, FormatId::Json, &tape_opts, |tape, _facts| {
-        tape_to_captured(tape, 0).map_err(|msg| {
-            stury::model::SourceError::new(
-                FormatId::Json.name(),
-                stury::model::SourceErrorKind::Corrupt,
-                msg,
-            )
-        })
-    })
-    .map_err(|e| stury_err(py, stury::Error::from(e)))?;
-
+    let tape_opts = tape_read_options(read_opts, compiled.get().plan(), dup_override);
+    let cap = capture_single_doc(py, src, FormatId::Json, &tape_opts)?;
     let CapturedVal::Array(ref elems) = cap else {
         return Err(SturySyntaxError::new_err("expected top-level JSON array"));
     };
-    let mut ctx = ValCtx::new(py, compiled, plan);
-    ctx.ro_dup_override = dup_override;
-    let mut out = Vec::with_capacity(elems.len());
-    for (i, el) in elems.iter().enumerate() {
-        if (i & 63) == 0 {
-            py.check_signals()?;
-        }
-        let mut ec = ErrorCollector::new();
-        let res = validate_captured(&mut ctx, plan.root, el, plan.config.strict, &mut ec)?;
-        if !ec.is_empty() {
-            return Err(ec.into_py_err(py, &plan.config.name));
-        }
-        out.push(res.map(Bound::unbind).unwrap_or_else(|| py.None()));
-    }
-    Ok(out)
+    validate_captured_items(py, compiled, elems, dup_override)
 }
 
 /// Streams and validates all documents in a multi-doc format via `for_each_doc_tape`.
@@ -538,8 +540,7 @@ pub fn validate_many_via_tape(
     read_opts: &ReadOptions,
     dup_override: Option<DuplicateMode>,
 ) -> PyResult<Vec<Py<PyAny>>> {
-    let plan = compiled.get().plan();
-    let tape_opts = tape_read_options(read_opts, plan, dup_override);
+    let tape_opts = tape_read_options(read_opts, compiled.get().plan(), dup_override);
     let mut captured_docs: Vec<CapturedVal> = Vec::new();
     for_each_doc_tape(src, fmt, &tape_opts, |tape, _facts| {
         let cap = tape_to_captured(tape, 0).map_err(|msg| {
@@ -549,22 +550,7 @@ pub fn validate_many_via_tape(
         Ok::<(), stury::model::SourceError>(())
     })
     .map_err(|e| stury_err(py, stury::Error::from(e)))?;
-
-    let mut ctx = ValCtx::new(py, compiled, plan);
-    ctx.ro_dup_override = dup_override;
-    let mut out = Vec::with_capacity(captured_docs.len());
-    for (i, cap) in captured_docs.iter().enumerate() {
-        if (i & 63) == 0 {
-            py.check_signals()?;
-        }
-        let mut ec = ErrorCollector::new();
-        let res = validate_captured(&mut ctx, plan.root, cap, plan.config.strict, &mut ec)?;
-        if !ec.is_empty() {
-            return Err(ec.into_py_err(py, &plan.config.name));
-        }
-        out.push(res.map(Bound::unbind).unwrap_or_else(|| py.None()));
-    }
-    Ok(out)
+    validate_captured_items(py, compiled, &captured_docs, dup_override)
 }
 
 #[cfg(test)]

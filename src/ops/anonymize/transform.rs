@@ -19,11 +19,11 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::io::checksum::{HmacSha256, hmac_sha256};
+use crate::model::write::encode_hex_lower;
 
 const DOMAIN: &[u8] = b"stury-anon/v1";
 const KEY_FP_DOMAIN: &[u8] = b"stury-anon-kfp/v1";
 const DATE_SHIFT_DOMAIN: &[u8] = b"stury-anon/date-shift/v1";
-const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
 
 /// Computes a length-prefixed, domain-separated HMAC-SHA256 tag.
 #[must_use]
@@ -44,17 +44,8 @@ pub fn derive_tag(key: &[u8], class_tag: &str, scope: &str, canonical: &[u8]) ->
 #[must_use]
 pub fn key_fingerprint(key: &[u8]) -> String {
     let tag = hmac_sha256(key, KEY_FP_DOMAIN);
-    bytes_to_hex(&tag[..8])
-}
-
-/// Encodes `bytes` as lowercase hexadecimal.
-#[must_use]
-pub(crate) fn bytes_to_hex(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        out.push(HEX_LOWER[(b >> 4) as usize] as char);
-        out.push(HEX_LOWER[(b & 0x0f) as usize] as char);
-    }
+    let mut out = String::with_capacity(16);
+    encode_hex_lower(&tag[..8], &mut out);
     out
 }
 
@@ -153,20 +144,6 @@ pub fn anon_email(key: &[u8], scope: &str, value: &str) -> String {
     format!("{local}@{domain}.invalid")
 }
 
-/// Parses a dotted-quad IPv4 address strictly.
-fn parse_ipv4(s: &str) -> Option<[u8; 4]> {
-    let mut octets = [0u8; 4];
-    let mut it = s.trim().split('.');
-    for slot in &mut octets {
-        let part = it.next()?;
-        if part.is_empty() || part.len() > 3 || !part.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        *slot = part.parse::<u8>().ok()?;
-    }
-    it.next().is_none().then_some(octets)
-}
-
 /// Pseudonymizes an IPv4 address.
 ///
 /// Defaults to RFC 5737 documentation blocks (`192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24`)
@@ -181,9 +158,9 @@ pub fn anon_ipv4(
 ) -> String {
     let trimmed = value.trim();
     let tag = derive_tag(key, "ipv4", scope, trimmed.as_bytes());
-    if let (Some(orig), Some(pfx)) = (parse_ipv4(trimmed), preserve_prefix) {
+    if let (Ok(orig), Some(pfx)) = (trimmed.parse::<core::net::Ipv4Addr>(), preserve_prefix) {
         let bits = pfx.min(32);
-        let orig_u = u32::from_be_bytes(orig);
+        let orig_u = u32::from_be_bytes(orig.octets());
         let hash_u = tag_u32(&tag, 0);
         let mask = if bits == 0 {
             0u32
@@ -231,12 +208,11 @@ pub fn anon_uuid(key: &[u8], scope: &str, value: &str) -> String {
     b[6] = 0x40 | (b[6] & 0x0f); // version 4
     b[8] = 0x80 | (b[8] & 0x3f); // RFC 4122 variant
     let mut out = String::with_capacity(36);
-    for (i, &byte) in b.iter().enumerate() {
-        if matches!(i, 4 | 6 | 8 | 10) {
+    for (i, chunk) in [0..4, 4..6, 6..8, 8..10, 10..16].into_iter().enumerate() {
+        if i > 0 {
             out.push('-');
         }
-        out.push(HEX_LOWER[(byte >> 4) as usize] as char);
-        out.push(HEX_LOWER[(byte & 0x0f) as usize] as char);
+        encode_hex_lower(&b[chunk], &mut out);
     }
     out
 }
@@ -340,7 +316,7 @@ pub fn anon_token(key: &[u8], scope: &str, value: &str) -> String {
     let tag = derive_tag(key, "token", scope, value.as_bytes());
     let mut out = String::with_capacity(21);
     out.push_str("anon_");
-    out.push_str(&bytes_to_hex(&tag[..8]));
+    encode_hex_lower(&tag[..8], &mut out);
     out
 }
 

@@ -9,9 +9,11 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::common::VecByteWrite;
+use crate::common::columnar::{bval, fval, int, nil, txt};
 use stury::engine::vm::{
-    JqEvalErrorKind, JqRunConfig, JqRuntimeHooks, JqSession, ValueHandle, VectorVmOperator,
-    VmStore, eval_jq_program, handle_to_json, handle_to_scalar, jq_equal, type_name_of,
+    JqEvalError, JqEvalErrorKind, JqRunConfig, JqRuntimeHooks, JqSession, ValueHandle,
+    VectorVmOperator, VmStore, eval_jq_program, handle_to_json, handle_to_scalar, jq_equal,
+    type_name_of,
 };
 use stury::host::{AtomicCancelToken, Executor, InlineExecutor, NeverCancel, NoopClock};
 use stury::ir::{EvalDialect, Instr, JqBinOp, JqExitCode, JqProgram, Op};
@@ -86,6 +88,69 @@ fn jq_test_hooks<'a>() -> JqRuntimeHooks<'a> {
     JqRuntimeHooks {
         json_parse: Some(QueryEngine::json_parse_hook()),
         ..JqRuntimeHooks::default()
+    }
+}
+
+fn eval_jq_with_cfg(
+    input_json: &str,
+    expr: &str,
+    cfg: JqRunConfig,
+) -> (Vec<String>, Option<JqEvalError>) {
+    let prog = compile_jq(expr).unwrap().program;
+    let mut store = VmStore::new(input_json.as_bytes());
+    let h = parse_json_strict_to_handle(input_json.as_bytes(), &mut store).unwrap();
+    let res = JqSession::new(&prog).eval_row(h, &mut store, cfg, &mut jq_test_hooks());
+    let vals = res
+        .outputs
+        .into_iter()
+        .map(|o| handle_to_json(o, &store))
+        .collect();
+    (vals, res.error)
+}
+
+fn eval_jq_json_outputs(input_json: &str, expr: &str) -> Vec<String> {
+    let (vals, err) = eval_jq_with_cfg(input_json, expr, JqRunConfig::default());
+    assert!(
+        err.is_none(),
+        "unexpected jq error for {input_json} | {expr}: {err:?}"
+    );
+    vals
+}
+
+fn eval_jq_err(input_json: &str, expr: &str) -> JqEvalError {
+    let (_, err) = eval_jq_with_cfg(input_json, expr, JqRunConfig::default());
+    err.unwrap_or_else(|| panic!("expected jq error for {input_json} | {expr}"))
+}
+
+fn assert_jq_cases(cases: &[(&str, &str, &[&str])]) {
+    for &(inp, expr, want) in cases {
+        let got = eval_jq_json_outputs(inp, expr);
+        assert_eq!(got, want, "jq mismatch for {inp} | {expr}");
+    }
+}
+
+fn assert_jq_cancelled(exprs: &[&str]) {
+    for &expr in exprs {
+        let p = compile_jq(expr).unwrap();
+        let mut st = VmStore::new(b"");
+        let cancel = AtomicCancelToken::new();
+        cancel.cancel();
+        let mut hk = JqRuntimeHooks {
+            cancel: Some(&cancel),
+            ..jq_test_hooks()
+        };
+        let out = eval_jq_program(
+            &p.program,
+            ValueHandle::NULL,
+            &mut st,
+            JqRunConfig::default(),
+            &mut hk,
+        );
+        assert_eq!(
+            out.error.as_ref().map(|e| &e.kind),
+            Some(&JqEvalErrorKind::Cancelled),
+            "expected Cancelled for `{expr}`"
+        );
     }
 }
 
@@ -525,32 +590,26 @@ fn documented_divergences_behave_as_specified() {
     let r = eng
         .query_jq_json("(@base32 | ., @base32d)", br#""foobar""#)
         .unwrap();
-    assert_eq!(
-        r.values,
-        vec![
-            ScalarValue::Utf8("MZXW6YTBOI======".into()),
-            ScalarValue::Utf8("foobar".into()),
-        ]
-    );
+    assert_eq!(r.values, vec![txt("MZXW6YTBOI======"), txt("foobar"),]);
 
     // 3. Strict RFC 8259 fromjson refuses NaN (divergences.tsv: jq.test:2315).
     let r = eng
         .query_jq_json("try fromjson catch \"rejected\"", br#""NaN""#)
         .unwrap();
-    assert_eq!(r.values, vec![ScalarValue::Utf8("rejected".into())]);
+    assert_eq!(r.values, vec![txt("rejected")]);
 
     // 4. Linear-time regex handles catastrophic backtracking without timeout (divergences.tsv: ported.test:2112).
     let evil = format!("\"{}b\"", "a".repeat(35));
     let r = eng
         .query_jq_json(r#"test("(a|b)(a|aa)+c")"#, evil.as_bytes())
         .unwrap();
-    assert_eq!(r.values, vec![ScalarValue::Bool(false)]);
+    assert_eq!(r.values, vec![bval(false)]);
 
     // 5. -0 writes as 0 and Infinity writes as null (divergences.tsv: ported.test:29).
     let r = eng
         .query_jq_json("[-0.0, infinite] | tojson", b"null")
         .unwrap();
-    assert_eq!(r.values, vec![ScalarValue::Utf8("[0,null]".into())]);
+    assert_eq!(r.values, vec![txt("[0,null]")]);
 }
 
 #[test]
@@ -563,26 +622,10 @@ fn hybrid_prefix_split_matches_pure_vm_and_honors_drift_guards() {
         ],
     };
     let rows = vec![
-        vec![
-            ScalarValue::Int64(5),
-            ScalarValue::Utf8("ok".into()),
-            ScalarValue::Float64(1.5),
-        ],
-        vec![
-            ScalarValue::Int64(15),
-            ScalarValue::Utf8("ok".into()),
-            ScalarValue::Float64(2.5),
-        ],
-        vec![
-            ScalarValue::Int64(20),
-            ScalarValue::Utf8("no".into()),
-            ScalarValue::Float64(3.5),
-        ],
-        vec![
-            ScalarValue::Int64(30),
-            ScalarValue::Utf8("ok".into()),
-            ScalarValue::Float64(-0.0),
-        ],
+        vec![int(5), txt("ok"), fval(1.5)],
+        vec![int(15), txt("ok"), fval(2.5)],
+        vec![int(20), txt("no"), fval(3.5)],
+        vec![int(30), txt("ok"), fval(-0.0)],
     ];
     let src = Arc::new(BatchTableSource::from_rows(schema.clone(), &rows).unwrap());
     let eng = QueryEngine::new().with_primary(src);
@@ -632,10 +675,7 @@ fn hybrid_prefix_split_matches_pure_vm_and_honors_drift_guards() {
     );
     let res_pure = eng.eval_jq_scalar(&compiled_pure, &arr_in, JqRunConfig::default());
     assert_eq!(res_hybrid.values, res_pure.values);
-    assert_eq!(
-        res_hybrid.values,
-        vec![ScalarValue::Float64(18.5), ScalarValue::Float64(31.0)]
-    );
+    assert_eq!(res_hybrid.values, vec![fval(18.5), fval(31.0)]);
 
     // Drift guard: batch with `outlier_mask` MUST fall back to pure VM without corrupting rows.
     let mut outlier_batch = OwnedBatch {
@@ -644,7 +684,7 @@ fn hybrid_prefix_split_matches_pure_vm_and_honors_drift_guards() {
             ColumnVector::new(
                 LogicalType::Utf8,
                 ColumnData::Constant {
-                    value: ScalarValue::Utf8("ok".into()),
+                    value: txt("ok"),
                     len: 2,
                 },
             ),
@@ -673,10 +713,7 @@ fn hybrid_prefix_split_matches_pure_vm_and_honors_drift_guards() {
         !res_out.used_hybrid_prefix,
         "outlier_mask must force pure VM fallback"
     );
-    assert_eq!(
-        res_out.values,
-        vec![ScalarValue::Float64(18.5), ScalarValue::Float64(35.5)]
-    );
+    assert_eq!(res_out.values, vec![fval(18.5), fval(35.5)]);
 }
 
 #[test]
@@ -694,7 +731,7 @@ fn universal_zero_dom_stream_and_fused_fromstream() {
         vec![
             StreamEvent::Leaf {
                 path: vec![StreamPathStep::Key("a".into()), StreamPathStep::Index(0)],
-                value: ScalarValue::Int64(1),
+                value: int(1),
             },
             StreamEvent::Leaf {
                 path: vec![
@@ -702,7 +739,7 @@ fn universal_zero_dom_stream_and_fused_fromstream() {
                     StreamPathStep::Index(1),
                     StreamPathStep::Key("b".into()),
                 ],
-                value: ScalarValue::Utf8("hi".into()),
+                value: txt("hi"),
             },
             StreamEvent::Close {
                 path: vec![
@@ -755,10 +792,7 @@ fn universal_zero_dom_stream_and_fused_fromstream() {
     assert_eq!(items.len(), 3);
     assert_eq!(
         items[1],
-        ScalarValue::Struct(vec![
-            ("id".into(), ScalarValue::Int64(2)),
-            ("v".into(), ScalarValue::Utf8("y".into())),
-        ])
+        ScalarValue::Struct(vec![("id".into(), int(2)), ("v".into(), txt("y")),])
     );
 
     // Bounded-RAM node limit rejects oversized reconstruction cleanly.
@@ -788,26 +822,20 @@ fn three_mode_embeds_and_format_tag_guardrail() {
     assert_eq!(
         t_res.values,
         vec![ScalarValue::List(vec![
-            ScalarValue::Struct(vec![
-                ("k".into(), ScalarValue::Utf8("a".into())),
-                ("total".into(), ScalarValue::Int64(25)),
-            ]),
-            ScalarValue::Struct(vec![
-                ("k".into(), ScalarValue::Utf8("b".into())),
-                ("total".into(), ScalarValue::Int64(25)),
-            ]),
+            ScalarValue::Struct(vec![("k".into(), txt("a")), ("total".into(), int(25)),]),
+            ScalarValue::Struct(vec![("k".into(), txt("b")), ("total".into(), int(25)),]),
         ])]
     );
 
     let s_res = eng
         .query_jq_json(r#"~sql:scalar{SELECT SUM(v) FROM input}"#, data)
         .unwrap();
-    assert_eq!(s_res.values, vec![ScalarValue::Int64(50)]);
+    assert_eq!(s_res.values, vec![int(50)]);
 
     let txt_res = eng
         .query_jq_json(r#"~sql:text{SELECT k FROM input WHERE v > 20}"#, data)
         .unwrap();
-    assert_eq!(txt_res.values, vec![ScalarValue::Utf8("b".into())]);
+    assert_eq!(txt_res.values, vec![txt("b")]);
 
     // Raw `#`-delimited embed body containing `{` and `}` verbatim!
     let raw_jq = eng
@@ -815,10 +843,7 @@ fn three_mode_embeds_and_format_tag_guardrail() {
         .unwrap();
     assert_eq!(
         raw_jq.values,
-        vec![ScalarValue::Struct(vec![(
-            "doubled".into(),
-            ScalarValue::Int64(42)
-        )])]
+        vec![ScalarValue::Struct(vec![("doubled".into(), int(42))])]
     );
 
     // 2. jq -> ~jsonpath{...}, ~xpath{...}, ~css{...}, ~peg{...}
@@ -828,13 +853,7 @@ fn three_mode_embeds_and_format_tag_guardrail() {
             br#"{"items":[{"n":1},{"n":2}]}"#,
         )
         .unwrap();
-    assert_eq!(
-        jp.values,
-        vec![ScalarValue::List(vec![
-            ScalarValue::Int64(1),
-            ScalarValue::Int64(2),
-        ])]
-    );
+    assert_eq!(jp.values, vec![ScalarValue::List(vec![int(1), int(2),])]);
 
     let xp = eng
         .query_jq_json(
@@ -842,17 +861,17 @@ fn three_mode_embeds_and_format_tag_guardrail() {
             br#""<root><item>hello</item></root>""#,
         )
         .unwrap();
-    assert_eq!(xp.values, vec![ScalarValue::Utf8("hello".into())]);
+    assert_eq!(xp.values, vec![txt("hello")]);
 
     let css = eng
         .query_jq_json(r#"~css{item}"#, br#""<root><item>css-ok</item></root>""#)
         .unwrap();
-    assert_eq!(css.values, vec![ScalarValue::Utf8("css-ok".into())]);
+    assert_eq!(css.values, vec![txt("css-ok")]);
 
     let peg = eng
         .query_jq_json(r#"~peg{main <- [a-z]+}"#, br#""hello123""#)
         .unwrap();
-    assert_eq!(peg.values, vec![ScalarValue::Utf8("hello".into())]);
+    assert_eq!(peg.values, vec![txt("hello")]);
 
     // 3. Bidirectional: SQL -> ~jq{...} and ~jq#{...}#
     let sql_to_jq = eng
@@ -1085,64 +1104,42 @@ fn jq_frontend_split_stream_embed_invariants() {
 
     // 2-6, 8-9. Precedence, overflow float, SQL/embed scanning, prelude isolation, shadowing, |=, ?//.
     for (expr, input, want) in [
-        (
-            "1, def f: 2; f | . + 1",
-            &b"null"[..],
-            vec![ScalarValue::Int64(2), ScalarValue::Int64(3)],
-        ),
+        ("1, def f: 2; f | . + 1", &b"null"[..], vec![int(2), int(3)]),
         (
             "[1e400 == infinite, infinite > 1e400, -infinite < -1e400]",
             b"null",
             vec![ScalarValue::List(vec![
-                ScalarValue::Bool(true),
-                ScalarValue::Bool(false),
-                ScalarValue::Bool(false),
+                bval(true),
+                bval(false),
+                bval(false),
             ])],
         ),
-        (
-            r#"~sql:scalar{ SELECT '\' }"#,
-            b"null",
-            vec![ScalarValue::Utf8("\\".into())],
-        ),
+        (r#"~sql:scalar{ SELECT '\' }"#, b"null", vec![txt("\\")]),
         (
             r#"def map(f): "HIJACKED"; [3,1,2] | sort_by(.)"#,
             b"null",
-            vec![ScalarValue::List(vec![
-                ScalarValue::Int64(1),
-                ScalarValue::Int64(2),
-                ScalarValue::Int64(3),
-            ])],
+            vec![ScalarValue::List(vec![int(1), int(2), int(3)])],
         ),
         (
             r#"def first(g): "HIJACKED"; nth(1; 10, 20)"#,
             b"null",
-            vec![ScalarValue::Int64(20)],
+            vec![int(20)],
         ),
-        (
-            "def foo(x): def x: 42; x; foo(1)",
-            b"null",
-            vec![ScalarValue::Int64(42)],
-        ),
+        ("def foo(x): def x: 42; x; foo(1)", b"null", vec![int(42)]),
         (
             r#".a |= (10, error("boom"))"#,
             br#"{"a":1}"#,
-            vec![ScalarValue::Struct(vec![(
-                "a".into(),
-                ScalarValue::Int64(10),
-            )])],
+            vec![ScalarValue::Struct(vec![("a".into(), int(10))])],
         ),
         (
             ".a |= repeat(10)",
             br#"{"a":1}"#,
-            vec![ScalarValue::Struct(vec![(
-                "a".into(),
-                ScalarValue::Int64(10),
-            )])],
+            vec![ScalarValue::Struct(vec![("a".into(), int(10))])],
         ),
         (
             r#"reduce ([1] as [$a] ?// $a | $a) as $x (5; if $x == 1 then error("e") else . + 10 end)"#,
             b"null",
-            vec![ScalarValue::Int64(10)],
+            vec![int(10)],
         ),
     ] {
         assert_eq!(
@@ -1220,11 +1217,8 @@ fn jq_frontend_split_stream_embed_invariants() {
         // Null in Sub falls back to VM and throws jq TypeError instead of returning null.
         let null_schema = TableSchema::from_pairs([("x", LogicalType::Int64)]);
         let null_src = Arc::new(
-            BatchTableSource::from_rows(
-                null_schema,
-                &[vec![ScalarValue::Int64(5)], vec![ScalarValue::Null]],
-            )
-            .unwrap(),
+            BatchTableSource::from_rows(null_schema, &[vec![int(5)], vec![ScalarValue::Null]])
+                .unwrap(),
         );
         let null_eng = QueryEngine::new().with_primary(null_src);
         let c_sub = compile_jq(".[] | {a: (.x - 1)}").unwrap();
@@ -1242,9 +1236,8 @@ fn jq_frontend_split_stream_embed_invariants() {
 
         // i64::MAX + 1 overflows vectorized i64 and transparently falls back to VM BigInt!
         let ovf_schema = TableSchema::from_pairs([("x", LogicalType::Int64)]);
-        let ovf_src = Arc::new(
-            BatchTableSource::from_rows(ovf_schema, &[vec![ScalarValue::Int64(i64::MAX)]]).unwrap(),
-        );
+        let ovf_src =
+            Arc::new(BatchTableSource::from_rows(ovf_schema, &[vec![int(i64::MAX)]]).unwrap());
         let ovf_eng = QueryEngine::new().with_primary(ovf_src);
         let c_add = compile_jq(".[] | {a: (.x + 1)}").unwrap();
         let res = ovf_eng
@@ -1304,7 +1297,7 @@ fn jq_frontend_split_stream_embed_invariants() {
         let ord_src = Arc::new(BatchTableSource::new(s2, vec![b1, b0]));
         let ord_eng = QueryEngine::new()
             .with_primary(ord_src)
-            .with_param("k", ScalarValue::Int64(5));
+            .with_param("k", int(5));
         let filter_loc = ".[]\n| select(.x > 0)\n| (.x + $k, $__loc__.line)";
         let c_loc = compile_jq_with_options(
             filter_loc,
@@ -1328,15 +1321,7 @@ fn jq_frontend_split_stream_embed_invariants() {
             .unwrap();
         assert!(res.used_hybrid_prefix);
         assert_eq!(res.exit_code, 0);
-        assert_eq!(
-            res.values,
-            vec![
-                ScalarValue::Int64(15),
-                ScalarValue::Int64(3),
-                ScalarValue::Int64(25),
-                ScalarValue::Int64(3),
-            ]
-        );
+        assert_eq!(res.values, vec![int(15), int(3), int(25), int(3),]);
         // Exit code 4 on no output with exit_status=true.
         let c_none = compile_jq(".[] | select(.x > 999)").unwrap();
         let res_none = ord_eng
@@ -1359,7 +1344,7 @@ fn jq_frontend_split_stream_embed_invariants() {
         let mut recon = stury::ops::query::FusedFromStream::new(0, 64, 100);
         let sparse = StreamEvent::Leaf {
             path: vec![StreamPathStep::Index(500_000)],
-            value: ScalarValue::Int64(1),
+            value: int(1),
         };
         assert!(recon.push_event(&sparse).is_err());
 
@@ -1375,37 +1360,37 @@ fn jq_frontend_split_stream_embed_invariants() {
         let r = eng
             .query_jq_json(r#"~sql:scalar{SELECT $x}({"x":42})"#, b"null")
             .unwrap();
-        assert_eq!(r.values, vec![ScalarValue::Int64(42)]);
+        assert_eq!(r.values, vec![int(42)]);
 
         let r = eng.query_jq_json(r#"~jq{$x}({"x":42})"#, b"null").unwrap();
-        assert_eq!(r.values, vec![ScalarValue::Int64(42)]);
+        assert_eq!(r.values, vec![int(42)]);
 
         // `"123" | ~jq{ type }` must stay "string", NOT be JSON-injected into "number".
         let r = eng.query_jq_json(r#"~jq{ type }"#, br#""123""#).unwrap();
-        assert_eq!(r.values, vec![ScalarValue::Utf8("string".into())]);
+        assert_eq!(r.values, vec![txt("string")]);
 
         // Empty `[]` into `~sql{SELECT COUNT(*) FROM input}` must return 0!
         let r = eng
             .query_jq_json(r#"~sql:scalar{SELECT COUNT(*) FROM input}"#, b"[]")
             .unwrap();
-        assert_eq!(r.values, vec![ScalarValue::Int64(0)]);
+        assert_eq!(r.values, vec![int(0)]);
 
         // Nested `~jq{ ~sql{...} }` works with parent tables/params propagated!
         let aux = BatchTableSource::from_rows(
             TableSchema::from_pairs([("n", LogicalType::Int64)]),
-            &[vec![ScalarValue::Int64(100)]],
+            &[vec![int(100)]],
         )
         .unwrap();
         let eng_ctx = QueryEngine::new()
             .with_table("aux", Arc::new(aux))
-            .with_param("p", ScalarValue::Int64(7));
+            .with_param("p", int(7));
         let r = eng_ctx
             .query_jq_json(
                 r#"~jq{ ~sql:scalar{SELECT (SELECT n FROM aux) + $p} }"#,
                 b"null",
             )
             .unwrap();
-        assert_eq!(r.values, vec![ScalarValue::Int64(107)]);
+        assert_eq!(r.values, vec![int(107)]);
 
         // SQL `PlanOp::Embed` honors `:table`, `:scalar`, and `:text` modes.
         let t_sql = eng
@@ -1414,10 +1399,7 @@ fn jq_frontend_split_stream_embed_invariants() {
         assert_eq!(t_sql.column_names, vec!["a", "b"]);
         assert_eq!(
             t_sql.rows(),
-            vec![
-                vec![ScalarValue::Int64(1), ScalarValue::Utf8("x".into())],
-                vec![ScalarValue::Int64(2), ScalarValue::Utf8("y".into())],
-            ]
+            vec![vec![int(1), txt("x")], vec![int(2), txt("y")],]
         );
         let s_sql = eng
             .query_sql_serial("SELECT * FROM ~sql:scalar{ SELECT 1 AS a, 2 AS b }")
@@ -1428,10 +1410,7 @@ fn jq_frontend_split_stream_embed_invariants() {
         let txt_sql = eng
             .query_sql_serial(r#"SELECT * FROM ~jq:text{ "hi", 42 }"#)
             .unwrap();
-        assert_eq!(
-            txt_sql.rows(),
-            vec![vec![ScalarValue::Utf8("hi\n42".into())]]
-        );
+        assert_eq!(txt_sql.rows(), vec![vec![txt("hi\n42")]]);
     }
 }
 
@@ -1440,9 +1419,9 @@ fn unified_vm_sq_dialect_absent_multi_row_halt_and_full_opcodes() {
     // 1. Multi-row `query_jq_table` reuses `JqSession` (regex cache) and stops immediately on `halt`.
     let schema = TableSchema::from_pairs([("n", LogicalType::Int64), ("s", LogicalType::Utf8)]);
     let rows = vec![
-        vec![ScalarValue::Int64(1), ScalarValue::Utf8("alpha".into())],
-        vec![ScalarValue::Int64(2), ScalarValue::Utf8("beta".into())],
-        vec![ScalarValue::Int64(3), ScalarValue::Utf8("gamma".into())],
+        vec![int(1), txt("alpha")],
+        vec![int(2), txt("beta")],
+        vec![int(3), txt("gamma")],
     ];
     let src = Arc::new(BatchTableSource::from_rows(schema, &rows).unwrap());
     let eng = QueryEngine::new().with_primary(src);
@@ -1459,7 +1438,7 @@ fn unified_vm_sq_dialect_absent_multi_row_halt_and_full_opcodes() {
         .unwrap();
     assert!(r_halt.error.is_none());
     assert_eq!(r_halt.exit_code, 0);
-    assert_eq!(r_halt.values, vec![ScalarValue::Utf8("alpha".into())]);
+    assert_eq!(r_halt.values, vec![txt("alpha")]);
 
     // 2. `VectorVmOperator` now executes extended jq opcodes (`def`, closures, `try/catch`, regex).
     let c_ext = compile_jq(
@@ -1481,14 +1460,8 @@ fn unified_vm_sq_dialect_absent_multi_row_halt_and_full_opcodes() {
     vm_op.push_input(in_batch, vec![h_a, h_b]);
     let out_ext = vm_op.get_output().unwrap().unwrap();
     assert_eq!(out_ext.len(), 2);
-    assert_eq!(
-        out_ext.columns[1].slice_row_scalar(0),
-        ScalarValue::Int64(15)
-    );
-    assert_eq!(
-        out_ext.columns[1].slice_row_scalar(1),
-        ScalarValue::Int64(0)
-    );
+    assert_eq!(out_ext.columns[1].slice_row_scalar(0), int(15));
+    assert_eq!(out_ext.columns[1].slice_row_scalar(1), int(0));
 
     // 3. `EvalDialect::Sq` + `ValueHandle::ABSENT` semantics inside unified VM.
     let mut st = VmStore::new(b"");
@@ -1534,7 +1507,7 @@ fn unified_vm_sq_dialect_absent_multi_row_halt_and_full_opcodes() {
             Instr::with_flags(Op::BinOp, JqBinOp::Div as u8, 0, 0),
             Instr::new(Op::Ret, 0),
         ],
-        vec![ScalarValue::Int64(10), ScalarValue::Int64(0)],
+        vec![int(10), int(0)],
         vec![],
         ValueHandle::NULL,
         &mut st,
@@ -1594,7 +1567,7 @@ fn unified_vm_sq_dialect_absent_multi_row_halt_and_full_opcodes() {
                 Instr::with_flags(Op::BinOp, op as u8, 0, 0),
                 Instr::new(Op::Ret, 0),
             ],
-            vec![ScalarValue::Int64(1)],
+            vec![int(1)],
             vec![],
             ValueHandle::ABSENT,
             &mut st,
@@ -1609,7 +1582,7 @@ fn unified_vm_sq_dialect_absent_multi_row_halt_and_full_opcodes() {
             Instr::new(Op::Select, 0),
             Instr::new(Op::Ret, 0),
         ],
-        vec![ScalarValue::Int64(1)],
+        vec![int(1)],
         vec![],
         ValueHandle::NULL,
         &mut st,
@@ -1848,100 +1821,66 @@ fn tree_node_detach_cow_aliasing_hash_sub_and_dup_keys() {
     assert_eq!(handle_to_json(root, &store), want_obj);
     assert_eq!(handle_to_json(arr, &store), format!("[{want_obj}]"));
 
-    let eval_ok = |input_json: &str, expr: &str| -> Vec<String> {
-        let p = compile_jq(expr).unwrap();
-        let mut st = VmStore::new(input_json.as_bytes());
-        let inh = parse_json_strict_to_handle(input_json.as_bytes(), &mut st).unwrap();
-        let mut hk = jq_test_hooks();
-        let out = eval_jq_program(&p.program, inh, &mut st, JqRunConfig::default(), &mut hk);
-        assert!(
-            out.error.is_none(),
-            "unexpected error on `{expr}`: {:?}",
-            out.error
-        );
-        out.outputs
-            .iter()
-            .map(|&h| handle_to_json(h, &st))
-            .collect()
-    };
-
     // 2. COW shared propagation across all container-copying operators and builtins.
-    assert_eq!(
-        eval_ok(
+    assert_jq_cases(&[
+        (
             "null",
-            r#"{a: [1]} as $x | ({} + $x | .a[0] = 99) | [$x, .]"#
+            r#"{a: [1]} as $x | ({} + $x | .a[0] = 99) | [$x, .]"#,
+            &[r#"[{"a":[1]},{"a":[99]}]"#],
         ),
-        vec![r#"[{"a":[1]},{"a":[99]}]"#]
-    );
-    assert_eq!(
-        eval_ok(
+        (
             "null",
-            r#"{a: {x: 1}} | . as $orig | (({} + .).a + {y: 2}), $orig"#
+            r#"{a: {x: 1}} | . as $orig | (({} + .).a + {y: 2}), $orig"#,
+            &[r#"{"x":1,"y":2}"#, r#"{"a":{"x":1}}"#],
         ),
-        vec![r#"{"x":1,"y":2}"#, r#"{"a":{"x":1}}"#]
-    );
-    assert_eq!(
-        eval_ok(
+        (
             "null",
-            r#""[[1]]" | fromjson | . as $orig | (([] + .)[0] + [2]), $orig"#
+            r#""[[1]]" | fromjson | . as $orig | (([] + .)[0] + [2]), $orig"#,
+            &["[1,2]", "[[1]]"],
         ),
-        vec!["[1,2]", "[[1]]"]
-    );
-    assert_eq!(
-        eval_ok(
+        (
             "null",
-            r#""[[1]]" | fromjson | . as $orig | ((. - [])[0] + [2]), $orig"#
+            r#""[[1]]" | fromjson | . as $orig | ((. - [])[0] + [2]), $orig"#,
+            &["[1,2]", "[[1]]"],
         ),
-        vec!["[1,2]", "[[1]]"]
-    );
-    assert_eq!(
-        eval_ok(
+        (
             "null",
-            r#"{a: {x: 1}} | . as $orig | (({} * .).a + {y: 2}), $orig"#
+            r#"{a: {x: 1}} | . as $orig | (({} * .).a + {y: 2}), $orig"#,
+            &[r#"{"x":1,"y":2}"#, r#"{"a":{"x":1}}"#],
         ),
-        vec![r#"{"x":1,"y":2}"#, r#"{"a":{"x":1}}"#]
-    );
-    assert_eq!(
-        eval_ok(
+        (
             "null",
-            r#""[[1],[2]]" | fromjson | . as $orig | (setpath([{"start":0,"end":1}]; [[9]])[1] + [99]), $orig"#
+            r#""[[1],[2]]" | fromjson | . as $orig | (setpath([{"start":0,"end":1}]; [[9]])[1] + [99]), $orig"#,
+            &["[2,99]", "[[1],[2]]"],
         ),
-        vec!["[2,99]", "[[1],[2]]"]
-    );
-    assert_eq!(
-        eval_ok(
+        (
             "null",
-            r#""[[9]]" | fromjson | . as $rep | ("[[1],[2]]" | fromjson | setpath([{"start":0,"end":1}]; $rep)[0] + [88]), $rep"#
+            r#""[[9]]" | fromjson | . as $rep | ("[[1],[2]]" | fromjson | setpath([{"start":0,"end":1}]; $rep)[0] + [88]), $rep"#,
+            &["[9,88]", "[[9]]"],
         ),
-        vec!["[9,88]", "[[9]]"]
-    );
-    assert_eq!(
-        eval_ok(
+        (
             "null",
-            r#"{a: {x: 1}} | . as $orig | (add + {y: 2}), $orig"#
+            r#"{a: {x: 1}} | . as $orig | (add + {y: 2}), $orig"#,
+            &[r#"{"x":1,"y":2}"#, r#"{"a":{"x":1}}"#],
         ),
-        vec![r#"{"x":1,"y":2}"#, r#"{"a":{"x":1}}"#]
-    );
-    assert_eq!(
-        eval_ok(
+        (
             "null",
-            r#"{a: {x: 1}} | . as $orig | (reduce .[] as $v (null; . + $v) + {y: 2}), $orig"#
+            r#"{a: {x: 1}} | . as $orig | (reduce .[] as $v (null; . + $v) + {y: 2}), $orig"#,
+            &[r#"{"x":1,"y":2}"#, r#"{"a":{"x":1}}"#],
         ),
-        vec![r#"{"x":1,"y":2}"#, r#"{"a":{"x":1}}"#]
-    );
+    ]);
 
     // 3. Array subtraction hash consistency between zero-copy TreeNode, VariantRef, and Arena containers.
     let items: Vec<String> = (0..80).map(|i| format!(r#"{{"id":{i}}}"#)).collect();
     let big_objs = format!("[{}]", items.join(","));
-    assert_eq!(eval_ok(&big_objs, "(sort_by(.id) - .) | length"), vec!["0"]);
-    assert_eq!(eval_ok(&big_objs, "(. - sort_by(.id)) | length"), vec!["0"]);
-    assert_eq!(eval_ok(&big_objs, "(.[0:80] - .) | length"), vec!["0"]);
     let arr_items: Vec<String> = (0..80).map(|i| format!("[{i}]")).collect();
     let big_arrs = format!("[{}]", arr_items.join(","));
-    assert_eq!(
-        eval_ok(&big_arrs, "(sort_by(.[0]) - .) | length"),
-        vec!["0"]
-    );
+    assert_jq_cases(&[
+        (&big_objs, "(sort_by(.id) - .) | length", &["0"]),
+        (&big_objs, "(. - sort_by(.id)) | length", &["0"]),
+        (&big_objs, "(.[0:80] - .) | length", &["0"]),
+        (&big_arrs, "(sort_by(.[0]) - .) | length", &["0"]),
+    ]);
     {
         use stury::model::columnar::{encode_variant_metadata, variant_enc};
         let meta = encode_variant_metadata(&[b"id"]);
@@ -1950,10 +1889,10 @@ fn tree_node_detach_cow_aliasing_hash_sub_and_dup_keys() {
         let mut a_elems = Vec::with_capacity(80);
         let k_id = st.alloc_owned_str(b"id");
         for i in 0..80i64 {
-            let mut fval = Vec::new();
-            variant_enc::encode_i64(&mut fval, i);
+            let mut fv = Vec::new();
+            variant_enc::encode_i64(&mut fv, i);
             let mut obj = Vec::new();
-            variant_enc::encode_object(&mut obj, &[(0, fval.as_slice())]);
+            variant_enc::encode_object(&mut obj, &[(0, fv.as_slice())]);
             v_elems.push(st.alloc_variant_ref_framed(&meta, &obj));
             a_elems.push(st.alloc_object(vec![(k_id, ValueHandle::from_i64(i))]));
         }
@@ -1975,126 +1914,92 @@ fn tree_node_detach_cow_aliasing_hash_sub_and_dup_keys() {
 
     // 4. Zero-copy TreeTape object duplicate-key deduplication (first-key order, last-key wins).
     let dup = r#"{"a":1,"a":2}"#;
-    assert_eq!(eval_ok(dup, "."), vec![r#"{"a":2}"#]);
-    assert_eq!(eval_ok(dup, "length"), vec!["1"]);
-    assert_eq!(eval_ok(dup, "[.[]]"), vec!["[2]"]);
-    assert_eq!(eval_ok(dup, r#". == {"a":2}"#), vec!["true"]);
-    assert_eq!(eval_ok(dup, "[path(.[])]"), vec![r#"[["a"]]"#]);
-    assert_eq!(eval_ok(dup, "(.b = 3) | [.a, length]"), vec!["[2,2]"]);
     let dup_order = r#"{"a":1,"b":2,"a":3}"#;
-    assert_eq!(eval_ok(dup_order, "."), vec![r#"{"a":3,"b":2}"#]);
-    assert_eq!(eval_ok(dup_order, "[.[]]"), vec!["[3,2]"]);
-    assert_eq!(eval_ok(dup_order, "[path(.[])]"), vec![r#"[["a"],["b"]]"#]);
-    assert_eq!(eval_ok(dup_order, "length"), vec!["2"]);
-    assert_eq!(
-        eval_ok(r#"[{"a":1,"a":2},{"a":2}]"#, "unique"),
-        vec![r#"[{"a":2}]"#]
-    );
-    assert_eq!(
-        eval_ok(r#"{"\u0061":1,"a":2}"#, "[., length, [.[]]]"),
-        vec![r#"[{"a":2},1,[2]]"#]
-    );
-    // Wide object (> 16 keys) with duplicate keys.
     let mut wide_pairs: Vec<String> = (0..24).map(|i| format!(r#""k{i}":{i}"#)).collect();
     wide_pairs.push(r#""k3":999"#.into());
     wide_pairs.push(r#""k20":888"#.into());
     let wide_obj = format!("{{{}}}", wide_pairs.join(","));
-    assert_eq!(
-        eval_ok(&wide_obj, "[length, .k3, .k20, ([.[]] | length)]"),
-        vec!["[24,999,888,24]"]
-    );
+    assert_jq_cases(&[
+        (dup, ".", &[r#"{"a":2}"#]),
+        (dup, "length", &["1"]),
+        (dup, "[.[]]", &["[2]"]),
+        (dup, r#". == {"a":2}"#, &["true"]),
+        (dup, "[path(.[])]", &[r#"[["a"]]"#]),
+        (dup, "(.b = 3) | [.a, length]", &["[2,2]"]),
+        (dup_order, ".", &[r#"{"a":3,"b":2}"#]),
+        (dup_order, "[.[]]", &["[3,2]"]),
+        (dup_order, "[path(.[])]", &[r#"[["a"],["b"]]"#]),
+        (dup_order, "length", &["2"]),
+        (r#"[{"a":1,"a":2},{"a":2}]"#, "unique", &[r#"[{"a":2}]"#]),
+        (
+            r#"{"\u0061":1,"a":2}"#,
+            "[., length, [.[]]]",
+            &[r#"[{"a":2},1,[2]]"#],
+        ),
+        (
+            &wide_obj,
+            "[length, .k3, .k20, ([.[]] | length)]",
+            &["[24,999,888,24]"],
+        ),
+    ]);
 }
 
 #[test]
 fn jq_reduce_slice_nan_path_and_resource_limits() {
-    let eval_res = |input_json: &str,
-                    expr: &str,
-                    cfg: JqRunConfig|
-     -> (Vec<String>, Option<JqEvalErrorKind>) {
-        let p = compile_jq(expr).unwrap();
-        let mut st = VmStore::new(input_json.as_bytes());
-        let inh = parse_json_strict_to_handle(input_json.as_bytes(), &mut st).unwrap();
-        let mut hk = jq_test_hooks();
-        let out = eval_jq_program(&p.program, inh, &mut st, cfg, &mut hk);
-        let vals = out
-            .outputs
-            .iter()
-            .map(|&h| handle_to_json(h, &st))
-            .collect();
-        (vals, out.error.map(|e| e.kind))
-    };
-    let eval_ok = |i: &str, e: &str| {
-        let (v, err) = eval_res(i, e, JqRunConfig::default());
-        assert!(err.is_none(), "unexpected error on `{e}`: {err:?}");
-        v
-    };
-    let eval_err = |i: &str, e: &str| {
-        let (_, err) = eval_res(i, e, JqRunConfig::default());
-        assert!(err.is_some(), "expected error on `{e}`");
-    };
-
-    // Optional field chains in reduce vs non-optional fast path.
-    assert_eq!(
-        eval_ok(r#"[{"a":1}, 2]"#, "reduce .[] as $x (10; . + $x.a?)"),
-        vec!["null"]
-    );
-    assert_eq!(
-        eval_ok(
+    // Optional field chains in reduce, negative float slice bounds, NaN inequality,
+    // path taint restoration, and slice assignment auto-vivification.
+    assert_jq_cases(&[
+        (
+            r#"[{"a":1}, 2]"#,
+            "reduce .[] as $x (10; . + $x.a?)",
+            &["null"],
+        ),
+        (
             r#"[{"a":1}, 2, {"a":3}]"#,
-            "reduce .[] as $x (10; . + $x.a?)"
+            "reduce .[] as $x (10; . + $x.a?)",
+            &["3"],
         ),
-        vec!["3"]
-    );
-    eval_err(
-        r#"[{"a":1}, 2, {"a":3}]"#,
-        "reduce .[] as $x (10; . - $x.a?)",
-    );
-    eval_err("[1]", "reduce .[] as $x (0; . + $x.a.b?)");
-    assert_eq!(
-        eval_ok(
+        (
             r#"[{"a":1},{"a":2},{"a":3}]"#,
-            "reduce .[] as $x (10; . + $x.a)"
+            "reduce .[] as $x (10; . + $x.a)",
+            &["16"],
         ),
-        vec!["16"]
-    );
-
-    // Negative float slice bounds in (-1, 0).
-    assert_eq!(eval_ok("[1,2,3,4]", ".[-2.5:-0.5]"), vec!["[2,3,4]"]);
-    assert_eq!(eval_ok("[1,2,3,4]", ".[0:-0.5]"), vec!["[1,2,3,4]"]);
-    assert_eq!(eval_ok(r#""abcd""#, ".[0:-0.5]"), vec![r#""abcd""#]);
-    assert_eq!(eval_ok("[1,2,3,4]", "del(.[0:-0.5])"), vec!["[]"]);
-    assert_eq!(eval_ok("[1,2,3,4]", ".[-0.5:-0.2]"), vec!["[4]"]);
-
-    // NaN inequality in group_by, unique, unique_by, and bsearch.
-    assert_eq!(eval_ok("[1,2,3]", "group_by(nan)"), vec!["[[1],[2],[3]]"]);
-    assert_eq!(eval_ok("[1,2,3]", "unique_by(nan)"), vec!["[1,2,3]"]);
-    assert_eq!(
-        eval_ok("null", "[nan, nan, 1] | unique"),
-        vec!["[null,null,1]"]
-    );
-    assert_eq!(eval_ok("null", "[nan, 1, 2] | bsearch(nan)"), vec!["-1"]);
-    assert_eq!(
-        eval_ok("null", "[null, nan, 1, 2] | bsearch(nan)"),
-        vec!["-2"]
-    );
-
-    // Path taint on scalar variable loads and restoration on identical container loads.
-    eval_err(r#"{"a":1}"#, "1 as $x | path(.a | . + 0 | $x)");
-    eval_err("[1]", ".[0] | 1 as $x | path($x)");
-    eval_err("1", "1 as $x | path($x)");
-    assert_eq!(eval_ok("[[1,2]]", "[path(. as $d | 1 | $d)]"), vec!["[[]]"]);
-    assert_eq!(
-        eval_ok(r#"{"a":[1,2]}"#, "path(.a | . as $x | $x[0])"),
-        vec![r#"["a",0]"#]
-    );
-
-    // Slice assignment on null auto-vivifies as [].
-    assert_eq!(eval_ok("null", ".[0:1] = [1,2]"), vec!["[1,2]"]);
-    assert_eq!(
-        eval_ok("null", r#"setpath([{"start":0,"end":1}]; [1,2])"#),
-        vec!["[1,2]"]
-    );
-    assert_eq!(eval_ok("{}", ".a[0:1] = [1,2]"), vec![r#"{"a":[1,2]}"#]);
+        ("[1,2,3,4]", ".[-2.5:-0.5]", &["[2,3,4]"]),
+        ("[1,2,3,4]", ".[0:-0.5]", &["[1,2,3,4]"]),
+        (r#""abcd""#, ".[0:-0.5]", &[r#""abcd""#]),
+        ("[1,2,3,4]", "del(.[0:-0.5])", &["[]"]),
+        ("[1,2,3,4]", ".[-0.5:-0.2]", &["[4]"]),
+        ("[1,2,3]", "group_by(nan)", &["[[1],[2],[3]]"]),
+        ("[1,2,3]", "unique_by(nan)", &["[1,2,3]"]),
+        ("null", "[nan, nan, 1] | unique", &["[null,null,1]"]),
+        ("null", "[nan, 1, 2] | bsearch(nan)", &["-1"]),
+        ("null", "[null, nan, 1, 2] | bsearch(nan)", &["-2"]),
+        ("[[1,2]]", "[path(. as $d | 1 | $d)]", &["[[]]"]),
+        (
+            r#"{"a":[1,2]}"#,
+            "path(.a | . as $x | $x[0])",
+            &[r#"["a",0]"#],
+        ),
+        ("null", ".[0:1] = [1,2]", &["[1,2]"]),
+        (
+            "null",
+            r#"setpath([{"start":0,"end":1}]; [1,2])"#,
+            &["[1,2]"],
+        ),
+        ("{}", ".a[0:1] = [1,2]", &[r#"{"a":[1,2]}"#]),
+    ]);
+    for &(inp, expr) in &[
+        (
+            r#"[{"a":1}, 2, {"a":3}]"#,
+            "reduce .[] as $x (10; . - $x.a?)",
+        ),
+        ("[1]", "reduce .[] as $x (0; . + $x.a.b?)"),
+        (r#"{"a":1}"#, "1 as $x | path(.a | . + 0 | $x)"),
+        ("[1]", ".[0] | 1 as $x | path($x)"),
+        ("1", "1 as $x | path($x)"),
+    ] {
+        let _ = eval_jq_err(inp, expr);
+    }
 
     // DAG-bomb serialization limits across formatters, debug, stderr, and error.
     let small_cfg = JqRunConfig {
@@ -2114,7 +2019,7 @@ fn jq_reduce_slice_nan_path_and_resource_limits() {
         r#"format("json")"#,
     ] {
         let expr = format!("reduce range(30) as $_ ([1]; [., .]) | {op}");
-        let (_, err) = eval_res("null", &expr, small_cfg);
+        let (_, err) = eval_jq_with_cfg("null", &expr, small_cfg);
         assert!(
             err.is_some(),
             "DAG bomb must fail under memory limit for {op}"
@@ -2133,96 +2038,48 @@ fn jq_reduce_slice_nan_path_and_resource_limits() {
         r#"("a" * 50000) | split("")"#,
         r#"("a" * 50000) | explode"#,
     ] {
-        let (_, err) = eval_res("null", expr, med_cfg);
+        let (_, err) = eval_jq_with_cfg("null", expr, med_cfg);
         assert!(err.is_some(), "unbounded expansion must fail for `{expr}`");
     }
 
     // Cooperative CancelToken aborts regex match, explode, split, and @json.
-    for expr in [
+    assert_jq_cancelled(&[
         r#"("a" * 2000) | match("a"; "g")"#,
         r#"("a" * 2000) | explode"#,
         r#"("a" * 2000) | split("")"#,
         r#"("a" * 2000) | (. / "")"#,
         r#"reduce range(20) as $_ ([1]; [., .]) | @json"#,
-    ] {
-        let p = compile_jq(expr).unwrap();
-        let mut st = VmStore::new(b"");
-        let cancel = AtomicCancelToken::new();
-        cancel.cancel();
-        let mut hk = JqRuntimeHooks {
-            cancel: Some(&cancel),
-            ..jq_test_hooks()
-        };
-        let out = eval_jq_program(
-            &p.program,
-            ValueHandle::NULL,
-            &mut st,
-            JqRunConfig::default(),
-            &mut hk,
-        );
-        assert_eq!(
-            out.error.as_ref().map(|e| &e.kind),
-            Some(&JqEvalErrorKind::Cancelled),
-            "expected Cancelled for `{expr}`"
-        );
-    }
+    ]);
 }
 
 #[test]
 fn jq_modify_cow_path_provenance_uncatchable_limits_and_dos() {
-    use stury::engine::vm::{
-        JqEvalError, JqEvalErrorKind, JqRunConfig, JqRuntimeHooks, eval_jq_program,
-    };
-    use stury::host::AtomicCancelToken;
-    use stury::model::columnar::ScalarValue;
-    use stury::ops::query::{EmbedRegistry, QueryEngine, RegistryEmbedHook};
+    use stury::ops::query::{EmbedRegistry, RegistryEmbedHook};
 
-    let eval_res =
-        |input_json: &str, expr: &str, cfg: JqRunConfig| -> (Vec<String>, Option<JqEvalError>) {
-            let p = compile_jq(expr).unwrap();
-            let mut st = VmStore::new(input_json.as_bytes());
-            let inh = parse_json_strict_to_handle(input_json.as_bytes(), &mut st).unwrap();
-            let mut hk = jq_test_hooks();
-            let out = eval_jq_program(&p.program, inh, &mut st, cfg, &mut hk);
-            let vals = out
-                .outputs
-                .iter()
-                .map(|&h| handle_to_json(h, &st))
-                .collect();
-            (vals, out.error)
-        };
-    let eval_ok = |input_json: &str, expr: &str| -> Vec<String> {
-        let (vals, err) = eval_res(input_json, expr, JqRunConfig::default());
-        assert!(err.is_none(), "unexpected error on `{expr}`: {err:?}");
-        vals
-    };
-    let eval_err = |input_json: &str, expr: &str| {
-        let (_, err) = eval_res(input_json, expr, JqRunConfig::default());
-        assert!(err.is_some(), "expected error on `{expr}`");
-    };
-
-    // 1. COW aliasing in UpdateOp::Modify (`Op::AccLoad` flags == 2).
-    assert_eq!(
-        eval_ok(
+    // 1. COW aliasing in UpdateOp::Modify + 4. jq 1.8.2 path provenance on local/up-local/global variable loads.
+    assert_jq_cases(&[
+        (
             "null",
-            "{a: {p: {x: {z: {p: [1]}}, p: []}, q: {y: 99}}} | (.a.p.x, .a, .) |= (add | .p | (arrays[]? // objects))"
+            "{a: {p: {x: {z: {p: [1]}}, p: []}, q: {y: 99}}} | (.a.p.x, .a, .) |= (add | .p | (arrays[]? // objects))",
+            &[r#"{"x":1,"p":[]}"#],
         ),
-        vec![r#"{"x":1,"p":[]}"#]
-    );
-
-    // 4. jq 1.8.2 path provenance on local/up-local/global variable loads (all 14 verified cases).
-    for (expr, want) in [
-        ("1 | . as $x | path($x)", "[]"),
-        ("1 | path(. as $x | $x)", "[]"),
-        ("1 | (. as $x | $x) |= . + 1", "2"),
-        (r#"{"a":1} | del(.a | . as $x | $x)"#, "{}"),
-        (r#"{"a":1} | path(.a | . as $x | $x)"#, r#"["a"]"#),
-        ("1 | path(. as $x | 2 | $x)", "[]"),
-        (r#"{"a":1} | .a as $x | path(.a | . + 0 | $x)"#, r#"["a"]"#),
-        (r#"{"a":1} | . as $x | path($x.a)"#, r#"["a"]"#),
-    ] {
-        assert_eq!(eval_ok("null", expr), vec![want], "expr={expr}");
-    }
+        ("null", "1 | . as $x | path($x)", &["[]"]),
+        ("null", "1 | path(. as $x | $x)", &["[]"]),
+        ("null", "1 | (. as $x | $x) |= . + 1", &["2"]),
+        ("null", r#"{"a":1} | del(.a | . as $x | $x)"#, &["{}"]),
+        (
+            "null",
+            r#"{"a":1} | path(.a | . as $x | $x)"#,
+            &[r#"["a"]"#],
+        ),
+        ("null", "1 | path(. as $x | 2 | $x)", &["[]"]),
+        (
+            "null",
+            r#"{"a":1} | .a as $x | path(.a | . + 0 | $x)"#,
+            &[r#"["a"]"#],
+        ),
+        ("null", r#"{"a":1} | . as $x | path($x.a)"#, &[r#"["a"]"#]),
+    ]);
     for expr in [
         "1 | 1 as $x | path($x)",
         "[1] | .[0] | 1 as $x | path($x)",
@@ -2231,7 +2088,7 @@ fn jq_modify_cow_path_provenance_uncatchable_limits_and_dos() {
         r#"{"a":1,"b":1} | .a as $x | path(.b | $x)"#,
         r#"{"a":1} | . as $r | path(.a | $r.a)"#,
     ] {
-        eval_err("null", expr);
+        let _ = eval_jq_err("null", expr);
     }
 
     // 5. Resource-limit errors (Memory / Budget) are uncatchable by `try ... catch`, and builtin
@@ -2245,7 +2102,7 @@ fn jq_modify_cow_path_provenance_uncatchable_limits_and_dos() {
         r#"try (reduce range(30) as $_ ([1]; [., .]) | tojson) catch "caught""#,
         r#"try (("a" * 50000) | explode) catch "caught""#,
     ] {
-        let (_, err) = eval_res("null", expr, small_cfg);
+        let (_, err) = eval_jq_with_cfg("null", expr, small_cfg);
         assert_eq!(
             err.as_ref().map(|e| &e.kind),
             Some(&JqEvalErrorKind::Memory),
@@ -2256,7 +2113,7 @@ fn jq_modify_cow_path_provenance_uncatchable_limits_and_dos() {
         max_steps: 5_000,
         ..JqRunConfig::default()
     };
-    let (_, step_err) = eval_res(
+    let (_, step_err) = eval_jq_with_cfg(
         "null",
         r#"try (reduce range(100) as $_ ("a" * 200; . | split("") | length | "a" * 200)) catch "caught""#,
         tiny_steps,
@@ -2285,7 +2142,7 @@ fn jq_modify_cow_path_provenance_uncatchable_limits_and_dos() {
     let dag_text = eng
         .compile_jq(r#"try (reduce range(40) as $i (1; [., .]) | ~jq:text{ . }) catch "caught""#)
         .unwrap();
-    let dag_text_res = eng.eval_jq_scalar(&dag_text, &ScalarValue::Null, small_cfg);
+    let dag_text_res = eng.eval_jq_scalar(&dag_text, &nil(), small_cfg);
     assert!(
         matches!(
             dag_text_res.error.as_ref().map(|e| &e.kind),
@@ -2298,7 +2155,7 @@ fn jq_modify_cow_path_provenance_uncatchable_limits_and_dos() {
     let dag_sql = eng
         .compile_jq(r#"try (reduce range(40) as $i (1; [., .]) | ~sql{ SELECT 1 }) catch "caught""#)
         .unwrap();
-    let dag_sql_res = eng.eval_jq_scalar(&dag_sql, &ScalarValue::Null, small_cfg);
+    let dag_sql_res = eng.eval_jq_scalar(&dag_sql, &nil(), small_cfg);
     assert!(
         matches!(
             dag_sql_res.error.as_ref().map(|e| &e.kind),
@@ -2311,7 +2168,7 @@ fn jq_modify_cow_path_provenance_uncatchable_limits_and_dos() {
     let nested_budget = eng.compile_jq("~jq{ [range(10000)] }").unwrap();
     let nested_res = eng.eval_jq_scalar(
         &nested_budget,
-        &ScalarValue::Null,
+        &nil(),
         JqRunConfig {
             max_steps: 500,
             ..JqRunConfig::default()
@@ -2326,15 +2183,11 @@ fn jq_modify_cow_path_provenance_uncatchable_limits_and_dos() {
 
     // Nested ~jq also inherits caller CancelToken via query_jq_table.
     {
-        use stury::host::{InlineExecutor, NoopClock};
-        use stury::lang::sql::TableSchema;
-        use stury::model::columnar::LogicalType;
-        use stury::ops::query::BatchTableSource;
         let _ = (EmbedRegistry::with_builtins(), RegistryEmbedHook::new);
-        let src = std::sync::Arc::new(
+        let src = Arc::new(
             BatchTableSource::from_rows(
                 TableSchema::from_pairs([("v", LogicalType::Int64)]),
-                &[vec![ScalarValue::Int64(1)]],
+                &[vec![int(1)]],
             )
             .unwrap(),
         );
@@ -2363,14 +2216,17 @@ fn jq_modify_cow_path_provenance_uncatchable_limits_and_dos() {
     }
 
     // 9. Sub-quadratic `_strindices` (KMP) + bounded `eval_jq_index` on `(Array, Array)`.
-    assert_eq!(eval_ok(r#""aaa""#, r#"indices("aa")"#), vec!["[0,1]"]);
-    assert_eq!(eval_ok(r#""éaé""#, r#"indices("aé")"#), vec!["[1]"]);
-    assert_eq!(eval_ok(r#""ééé""#, r#"indices("éé")"#), vec!["[0,1]"]);
-    assert_eq!(
-        eval_ok("null", r#"("a" * 500000) | indices(("a" * 250000) + "b")"#),
-        vec!["[]"]
-    );
-    let (_, idx_mem) = eval_res(
+    assert_jq_cases(&[
+        (r#""aaa""#, r#"indices("aa")"#, &["[0,1]"]),
+        (r#""éaé""#, r#"indices("aé")"#, &["[1]"]),
+        (r#""ééé""#, r#"indices("éé")"#, &["[0,1]"]),
+        (
+            "null",
+            r#"("a" * 500000) | indices(("a" * 250000) + "b")"#,
+            &["[]"],
+        ),
+    ]);
+    let (_, idx_mem) = eval_jq_with_cfg(
         "null",
         r#"try (("a" * 100000) | indices("a")) catch "caught""#,
         JqRunConfig {
@@ -2388,44 +2244,23 @@ fn jq_modify_cow_path_provenance_uncatchable_limits_and_dos() {
         "reduce range(25) as $i (1; [., .]) as $dag | [range(500) | $dag] | .[[$dag]]?",
         "try ([range(40000) | 0] | .[([range(20000) | 0] + [1])]) catch \"caught\"",
     ] {
-        let (_, err) = eval_res("null", expr, JqRunConfig::default());
+        let err = eval_jq_err("null", expr);
         assert_eq!(
-            err.as_ref().map(|e| &e.kind),
-            Some(&JqEvalErrorKind::Budget),
+            err.kind,
+            JqEvalErrorKind::Budget,
             "expected uncatchable Budget error for `{expr}`, got {err:?}"
         );
     }
-    let (_, arr_mem) = eval_res("null", "[range(20000) | 0] | .[[0]]", small_cfg);
+    let (_, arr_mem) = eval_jq_with_cfg("null", "[range(20000) | 0] | .[[0]]", small_cfg);
     assert_eq!(
         arr_mem.as_ref().map(|e| &e.kind),
         Some(&JqEvalErrorKind::Memory),
         "expected Memory limit on array-needle eval_jq_index, got {arr_mem:?}"
     );
-    for expr in [
+    assert_jq_cancelled(&[
         r#"("a" * 2000) | indices("a")"#,
         "[range(2000) | 0] | .[[0]]",
-    ] {
-        let p = compile_jq(expr).unwrap();
-        let mut st = VmStore::new(b"");
-        let cancel = AtomicCancelToken::new();
-        cancel.cancel();
-        let mut hk = JqRuntimeHooks {
-            cancel: Some(&cancel),
-            ..jq_test_hooks()
-        };
-        let out = eval_jq_program(
-            &p.program,
-            ValueHandle::NULL,
-            &mut st,
-            JqRunConfig::default(),
-            &mut hk,
-        );
-        assert_eq!(
-            out.error.as_ref().map(|e| &e.kind),
-            Some(&JqEvalErrorKind::Cancelled),
-            "expected Cancelled for `{expr}`"
-        );
-    }
+    ]);
 }
 
 #[test]
@@ -2552,23 +2387,13 @@ fn hybrid_projected_parallel_json_emit_parity_and_fallbacks() {
     ]);
     let special_rows = vec![
         vec![
-            ScalarValue::Float64(-0.0),
-            ScalarValue::Utf8("a\"b\\c\n\t\r\x08\x0c\x01é".into()),
-            ScalarValue::Bool(true),
+            fval(-0.0),
+            txt("a\"b\\c\n\t\r\x08\x0c\x01é"),
+            bval(true),
             ScalarValue::Null,
         ],
-        vec![
-            ScalarValue::Float64(f64::NAN),
-            ScalarValue::Utf8("inf".into()),
-            ScalarValue::Bool(false),
-            ScalarValue::Int64(5),
-        ],
-        vec![
-            ScalarValue::Float64(f64::INFINITY),
-            ScalarValue::Utf8("int".into()),
-            ScalarValue::Bool(false),
-            ScalarValue::Int64(3),
-        ],
+        vec![fval(f64::NAN), txt("inf"), bval(false), int(5)],
+        vec![fval(f64::INFINITY), txt("int"), bval(false), int(3)],
     ];
     let sp_eng = QueryEngine::new().with_primary(Arc::new(
         BatchTableSource::from_rows(special_schema, &special_rows).unwrap(),
@@ -2720,14 +2545,8 @@ fn hybrid_absent_order_u64_variant_and_xml_parity() {
         assert_eq!(
             tape.to_scalar(0),
             ScalarValue::Struct(vec![
-                ("@a".into(), ScalarValue::Utf8("1".into())),
-                (
-                    "b".into(),
-                    ScalarValue::List(vec![
-                        ScalarValue::Utf8("hi".into()),
-                        ScalarValue::Utf8("yo".into())
-                    ])
-                ),
+                ("@a".into(), txt("1")),
+                ("b".into(), ScalarValue::List(vec![txt("hi"), txt("yo")])),
             ])
         );
     }
@@ -2878,28 +2697,11 @@ fn hybrid_ndjson_regex_test_parity_escapes_flags_and_vm_fallbacks() {
     assert_eq!(n_out, "2\n");
 }
 
-fn eval_jq_json_outputs(input_json: &str, expr: &str) -> Vec<String> {
-    let prog = compile_jq(expr).unwrap().program;
-    let mut store = VmStore::new(input_json.as_bytes());
-    let h = parse_json_strict_to_handle(input_json.as_bytes(), &mut store).unwrap();
-    let res =
-        JqSession::new(&prog).eval_row(h, &mut store, JqRunConfig::default(), &mut jq_test_hooks());
-    assert!(
-        res.error.is_none(),
-        "unexpected jq error for {input_json} | {expr}: {:?}",
-        res.error
-    );
-    res.outputs
-        .into_iter()
-        .map(|o| handle_to_json(o, &store))
-        .collect()
-}
-
 #[test]
 fn jq_modify_lens_pathless_and_silent_try_parity() {
     // 1. Static pathless ModifyLens updates (`.a.b |= f`, `.[] |= f`, `.[i] |= f`, chained,
     //    `+=`/`-=`/`//=`, empty/deletion, null auto-vivification, dup keys, breaks, errors).
-    let lens_ok: &[(&str, &str, &[&str])] = &[
+    assert_jq_cases(&[
         (
             r#"{"a":{"b":1},"c":9}"#,
             ".a.b |= . + 1",
@@ -2956,25 +2758,13 @@ fn jq_modify_lens_pathless_and_silent_try_parity() {
             "try (.[-5] |= 1) catch .",
             &[r#""Out of bounds negative array index""#],
         ),
-    ];
-    for &(inp, expr, want) in lens_ok {
-        let got = eval_jq_json_outputs(inp, expr);
-        assert_eq!(got, want, "ModifyLens mismatch for {inp} | {expr}");
-    }
+    ]);
 
     // `path(.a |= . + 1)` must still error (paused path expression).
-    let prog = compile_jq("path(.a |= . + 1)").unwrap().program;
-    let mut store = VmStore::new(br#"{"a":1}"#);
-    let h = parse_json_strict_to_handle(br#"{"a":1}"#, &mut store).unwrap();
-    let res =
-        JqSession::new(&prog).eval_row(h, &mut store, JqRunConfig::default(), &mut jq_test_hooks());
-    assert!(
-        res.error.is_some(),
-        "path(.a |= . + 1) must raise path error"
-    );
+    let _ = eval_jq_err(r#"{"a":1}"#, "path(.a |= . + 1)");
 
     // 2. Zero-alloc silent `?` / `try` / `?//` AND nested `catch` message preservation.
-    let try_cases: &[(&str, &str, &[&str])] = &[
+    assert_jq_cases(&[
         ("[1,2,3]", "[.[] | try .foo]", &["[]"]),
         ("[1,2,3]", "[.[] | (.foo)?]", &["[]"]),
         ("[1,2,3]", "[.[] | .foo?]", &["[]"]),
@@ -2997,11 +2787,7 @@ fn jq_modify_lens_pathless_and_silent_try_parity() {
         ),
         (r#"{"a":1}"#, r#"1 as $x | (try error("boom")), $x"#, &["1"]),
         (r#"{"a":1}"#, r#"{"a": 1} | .a as {$x} ?// $y | $y"#, &["1"]),
-    ];
-    for &(inp, expr, want) in try_cases {
-        let got = eval_jq_json_outputs(inp, expr);
-        assert_eq!(got, want, "silent try mismatch for {inp} | {expr}");
-    }
+    ]);
 }
 
 #[test]
@@ -3455,25 +3241,13 @@ fn mid_row_compaction_preserves_hooks_vars_extra_inputs_and_col_keys() {
         ("payload_text_column", LogicalType::Utf8),
     ]);
     let rows = vec![
-        vec![
-            ScalarValue::Int64(0),
-            ScalarValue::Utf8("row_zero_payload".into()),
-        ],
-        vec![
-            ScalarValue::Int64(1),
-            ScalarValue::Utf8("row_one_payload".into()),
-        ],
-        vec![
-            ScalarValue::Int64(2),
-            ScalarValue::Utf8("row_two_payload".into()),
-        ],
+        vec![int(0), txt("row_zero_payload")],
+        vec![int(1), txt("row_one_payload")],
+        vec![int(2), txt("row_two_payload")],
     ];
     let src = Arc::new(BatchTableSource::from_rows(schema, &rows).unwrap());
-    let myvar_val = ScalarValue::Utf8("PARAM_STRING_MUST_SURVIVE_COMPACTION_999".into());
-    let myobj_val = ScalarValue::Struct(vec![(
-        "nested_key".into(),
-        ScalarValue::Utf8("PARAM_OBJ_MUST_SURVIVE".into()),
-    )]);
+    let myvar_val = txt("PARAM_STRING_MUST_SURVIVE_COMPACTION_999");
+    let myobj_val = ScalarValue::Struct(vec![("nested_key".into(), txt("PARAM_OBJ_MUST_SURVIVE"))]);
     let eng = QueryEngine::new()
         .with_primary(src)
         .with_param("myvar", myvar_val.clone())
@@ -3484,18 +3258,15 @@ fn mid_row_compaction_preserves_hooks_vars_extra_inputs_and_col_keys() {
         ..JqRunConfig::default()
     };
 
-    let expected_row = |id: i64, txt: &str| {
+    let expected_row = |id: i64, text: &str| {
         ScalarValue::Struct(vec![
-            ("id".into(), ScalarValue::Int64(id)),
-            ("txt".into(), ScalarValue::Utf8(txt.into())),
+            ("id".into(), int(id)),
+            ("txt".into(), ScalarValue::Utf8(text.into())),
             ("v".into(), myvar_val.clone()),
             ("o".into(), myobj_val.clone()),
             (
                 "keys".into(),
-                ScalarValue::List(vec![
-                    ScalarValue::Utf8("payload_text_column".into()),
-                    ScalarValue::Utf8("row_identifier_col".into()),
-                ]),
+                ScalarValue::List(vec![txt("payload_text_column"), txt("row_identifier_col")]),
             ),
         ])
     };
@@ -3730,17 +3501,11 @@ fn jq_embed_targets_structured_peg_and_all_languages() {
     }"#;
 
     for (expr, want) in [
-        ("~sq(.sub){ input.x * 3 }", ScalarValue::Int64(21)),
-        (r#"~jq(.sub){ .a + $k }({"k": 10})"#, ScalarValue::Int64(15)),
-        ("~jsonpath(.nested){ $.n }", ScalarValue::Int64(99)),
-        (
-            "~xpath(.xml){ /root/item }",
-            ScalarValue::Utf8("xp-ok".into()),
-        ),
-        (
-            "~css(.html){ a attr{href} }",
-            ScalarValue::Utf8("https://stury.dev".into()),
-        ),
+        ("~sq(.sub){ input.x * 3 }", int(21)),
+        (r#"~jq(.sub){ .a + $k }({"k": 10})"#, int(15)),
+        ("~jsonpath(.nested){ $.n }", int(99)),
+        ("~xpath(.xml){ /root/item }", txt("xp-ok")),
+        ("~css(.html){ a attr{href} }", txt("https://stury.dev")),
     ] {
         assert_eq!(
             eng.query_jq_json(expr, doc).unwrap().values,

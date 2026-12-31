@@ -1006,12 +1006,10 @@ const CONFIG_SCHEMA_JSON: &str = concat!(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use stury::host::os_seed;
 
     #[test]
     fn auto_discovered_config_uses_jail_and_schema_allows_pipeline() {
-        let dir = std::env::temp_dir().join(format!("stury-cfg-jail-{:016x}", os_seed()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::cli::test_util::TempDir::new("cfg-jail");
         let cfg_path = dir.join("stury.toml");
         let cfg_path_s = cfg_path.to_string_lossy();
         let p = CfgParser {
@@ -1027,7 +1025,5 @@ mod tests {
 
         // CONFIG_SCHEMA_JSON must include `"pipeline":{"type":"object"}`.
         assert!(CONFIG_SCHEMA_JSON.contains(r#""pipeline":{"type":"object"}"#));
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

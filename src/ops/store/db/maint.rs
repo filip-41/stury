@@ -182,12 +182,34 @@ impl DbEngine {
             Ok(0)
         }
     }
+    #[allow(clippy::too_many_arguments)]
+    fn apply_cow_flip_and_unlink(
+        &self,
+        ws: &mut WriterState,
+        ops: (&[KvOp], &[KvOp]),
+        edits: &[VersionEdit],
+        seqs: (CommitSeq, CommitSeq),
+        staged: &[String],
+        drain_pending: bool,
+        on_synced: impl FnOnce(&mut WriterState),
+    ) -> Result<(u64, usize), DbError> {
+        let gc = try_lock_gc_exclusive(self.vfs.as_ref())?;
+        let mut rec =
+            self.apply_cow_and_flip(ws, ops, edits, seqs, gc.is_some(), None, staged, on_synced)?;
+        if gc.is_none() {
+            return Ok((rec, 0));
+        }
+        if drain_pending {
+            rec = rec.saturating_add(self.drain_pending_free_locked(ws)?);
+        }
+        Ok((rec, self.unlink_retired_locked(ws)?))
+    }
     pub(super) fn drain_pending_free(&self, ws: &mut WriterState) -> Result<u64, DbError> {
         let (pub_seq, gc_h, _) = self.gc_params();
         if ws.roots.pages[4] == 0 || pub_seq >= gc_h {
             return Ok(0);
         }
-        let Some(_gc_guard) = self.try_lock_gc_exclusive()? else {
+        let Some(_gc_guard) = try_lock_gc_exclusive(self.vfs.as_ref())? else {
             return Ok(0);
         };
         self.drain_pending_free_locked(ws)
@@ -264,28 +286,17 @@ impl DbEngine {
                 if !vdead.is_empty() {
                     self.sync_vlog_stats_edits(ws, false, false, &vdead, &[], &mut edits)?;
                 }
-                let gc_guard = self.try_lock_gc_exclusive()?;
-                let r = self.apply_cow_and_flip(
+                let (r, u) = self.apply_cow_flip_and_unlink(
                     ws,
                     (&pk_ops, &sec_ops),
                     &edits,
                     (pub_seq, gc_h),
-                    gc_guard.is_some(),
-                    None,
                     &[],
-                    |ws| {
-                        prune_dropped_indexes_mvcc(ws, None, gc_h);
-                    },
+                    true,
+                    |ws| prune_dropped_indexes_mvcc(ws, None, gc_h),
                 )?;
                 total.reclaimed_pages = total.reclaimed_pages.saturating_add(r);
-                if gc_guard.is_some() {
-                    total.reclaimed_pages = total
-                        .reclaimed_pages
-                        .saturating_add(self.drain_pending_free_locked(ws)?);
-                    total.unlinked_files = total
-                        .unlinked_files
-                        .saturating_add(self.unlink_retired_locked(ws)?);
-                }
+                total.unlinked_files = total.unlinked_files.saturating_add(u);
             } else {
                 prune_dropped_indexes_mvcc(ws, None, gc_h);
                 total.reclaimed_pages = total
@@ -309,14 +320,14 @@ impl DbEngine {
     ) -> Result<(SidxSegmentMeta, Arc<SidxReader>), DbError> {
         let (sidx_id, sty_id) = ids;
         let name = SegmentKind::Search.file_name(sidx_id);
-        let spec = SidxBuildSpec::standard(
-            sidx_id,
-            sty_id,
-            seqs.0,
-            seqs.1,
-            idx.index_id,
-            search_field_names(idx, def),
-        );
+        let spec = SidxBuildSpec {
+            segment_id: sidx_id,
+            bound_sty_id: sty_id,
+            min_seq: seqs.0,
+            max_seq: seqs.1,
+            index_id: idx.index_id,
+            field_names: search_field_names(idx, def),
+        };
         let bytes = SidxWriter::write_to_vec(&spec, docs)?;
         self.write_staged_file(&name, |file| {
             self.guard_write(
@@ -620,7 +631,7 @@ impl DbEngine {
             }
         };
         edits.push(VersionEdit::SetMinLiveWal(new_wal_id));
-        let gc_guard = self.try_lock_gc_exclusive()?;
+        let gc_guard = try_lock_gc_exclusive(self.vfs.as_ref())?;
         stats.reclaimed_pages = self.apply_cow_and_flip(
             ws,
             (&pk_ops, &sec_ops),
@@ -871,23 +882,18 @@ impl DbEngine {
                 prune_dropped_indexes_mvcc(ws, Some(tid), gc_h);
             };
             if !pk_ops.is_empty() || !sec_ops.is_empty() || !edits.is_empty() {
-                let gc_guard = self.try_lock_gc_exclusive()?;
-                stats.reclaimed_pages = self.apply_cow_and_flip(
+                (stats.reclaimed_pages, stats.unlinked_files) = self.apply_cow_flip_and_unlink(
                     ws,
                     (&pk_ops, &sec_ops),
                     &edits,
                     (pub_seq, gc_h),
-                    gc_guard.is_some(),
-                    None,
                     &[],
+                    false,
                     finish_purge,
                 )?;
                 stats.merged_segments = inputs
                     .len()
                     .max(usize::from(!pk_ops.is_empty() || !sec_ops.is_empty()));
-                if gc_guard.is_some() {
-                    stats.unlinked_files = self.unlink_retired_locked(ws)?;
-                }
             } else {
                 finish_purge(ws);
                 self.publish_view(ws);
@@ -959,11 +965,6 @@ impl DbEngine {
             )?;
         }
         for s in &inputs {
-            for (&sid, sm) in &ws.catalog.sidx_segments {
-                if sm.bound_sty_id == s.seg_id {
-                    edits.push(VersionEdit::RetireSidx(sid, pub_seq));
-                }
-            }
             edits.push(VersionEdit::RetireSegment(s.seg_id, pub_seq));
         }
         let mut sec_ops = Vec::new();
@@ -972,15 +973,13 @@ impl DbEngine {
             self.sync_vlog_stats_edits(ws, false, false, &vdead, &[], &mut edits)?;
         }
         let staged_names = staged_file_names(&staged_segs, &staged_sidxs);
-        let gc_guard = self.try_lock_gc_exclusive()?;
-        stats.reclaimed_pages = self.apply_cow_and_flip(
+        (stats.reclaimed_pages, stats.unlinked_files) = self.apply_cow_flip_and_unlink(
             ws,
             (&pk_ops, &sec_ops),
             &edits,
             (pub_seq, gc_h),
-            gc_guard.is_some(),
-            None,
             &staged_names,
+            false,
             |ws| {
                 ws.rt.sty_readers.extend(staged_segs);
                 ws.rt.sidx_readers.extend(staged_sidxs);
@@ -988,9 +987,6 @@ impl DbEngine {
             },
         )?;
         stats.merged_segments = inputs.len();
-        if gc_guard.is_some() {
-            stats.unlinked_files = self.unlink_retired_locked(ws)?;
-        }
         Ok(stats)
     }
 
@@ -1101,15 +1097,13 @@ impl DbEngine {
             .map(|(id, _, _)| SegmentKind::VLog.file_name(*id))
             .into_iter()
             .collect();
-        let gc_guard = self.try_lock_gc_exclusive()?;
-        stats.reclaimed_pages = self.apply_cow_and_flip(
+        (stats.reclaimed_pages, stats.unlinked_files) = self.apply_cow_flip_and_unlink(
             ws,
             (&pk_ops, &[]),
             &edits,
             (pub_seq, gc_h),
-            gc_guard.is_some(),
-            None,
             &staged_names,
+            false,
             |ws| {
                 if let Some((did, dest, ro)) = staged_dest {
                     ws.rt.vlog_readers.insert(did, ro);
@@ -1124,9 +1118,6 @@ impl DbEngine {
                 }
             },
         )?;
-        if gc_guard.is_some() {
-            stats.unlinked_files = self.unlink_retired_locked(ws)?;
-        }
         Ok(stats)
     }
 
@@ -1134,7 +1125,7 @@ impl DbEngine {
         if ws.catalog.retired_files.is_empty() {
             return Ok(0);
         }
-        let Some(_gc_guard) = self.try_lock_gc_exclusive()? else {
+        let Some(_gc_guard) = try_lock_gc_exclusive(self.vfs.as_ref())? else {
             return Ok(0);
         };
         self.unlink_retired_locked(ws)

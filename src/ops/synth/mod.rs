@@ -327,21 +327,18 @@ pub fn generate_row_json_prepared(
         derive_morsel_seed(opts.seed, morsel_idx) ^ in_morsel.wrapping_mul(0xbf58_476d_1ce4_e5b9);
     let mut rng = SplitMix64::new(seed);
     let mut out = Vec::with_capacity(128);
-    let mut refs_left = limits.max_ref_expansions_per_row;
     match &source.0 {
         PreparedSynthSourceInner::Schema(doc) => {
-            let root = doc.root;
-            emit_schema_node(
+            SchemaSynth {
                 doc,
-                root,
-                &mut rng,
-                &limits,
-                0,
-                &mut refs_left,
-                opts.fallback_pattern.as_deref(),
+                rng: &mut rng,
+                limits: &limits,
+                refs_left: limits.max_ref_expansions_per_row,
+                fallback_pattern: opts.fallback_pattern.as_deref(),
                 pattern_fallbacks,
-                &mut out,
-            )?;
+                out: &mut out,
+            }
+            .emit_node(doc.root, 0)?;
         }
         PreparedSynthSourceInner::Profile(prof) => {
             emit_profile_path(prof, "", &mut rng, &limits, 0, &mut out)?;
@@ -381,456 +378,325 @@ pub fn generate_ndjson(
     Ok((out, fallbacks))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn emit_schema_node(
-    doc: &SchemaDoc,
-    node_id: SchemaNodeId,
-    rng: &mut SplitMix64,
-    limits: &SynthLimits,
-    depth: usize,
-    refs_left: &mut usize,
-    fallback_pattern: Option<&str>,
-    pattern_fallbacks: &mut u64,
-    out: &mut Vec<u8>,
-) -> Result<(), SynthError> {
-    if depth >= limits.max_depth {
-        out.extend_from_slice(b"null");
-        return Ok(());
+struct SchemaSynth<'a> {
+    doc: &'a SchemaDoc,
+    rng: &'a mut SplitMix64,
+    limits: &'a SynthLimits,
+    refs_left: usize,
+    fallback_pattern: Option<&'a str>,
+    pattern_fallbacks: &'a mut u64,
+    out: &'a mut Vec<u8>,
+}
+
+impl SchemaSynth<'_> {
+    fn check_output_budget(&self) -> Result<(), SynthError> {
+        if (self.out.len() as u64) > self.limits.max_output_bytes {
+            return Err(SynthError::MaxOutputBytesExceeded {
+                max_output_bytes: self.limits.max_output_bytes,
+            });
+        }
+        Ok(())
     }
-    if (out.len() as u64) > limits.max_output_bytes {
-        return Err(SynthError::MaxOutputBytesExceeded {
-            max_output_bytes: limits.max_output_bytes,
-        });
+
+    fn consume_ref(&mut self) -> Result<(), SynthError> {
+        if self.refs_left == 0 {
+            return Err(SynthError::MaxRefExpansionsExceeded);
+        }
+        self.refs_left -= 1;
+        Ok(())
     }
-    let Some(node) = doc.node(node_id) else {
-        out.extend_from_slice(b"null");
-        return Ok(());
-    };
-    let types = node.types;
-    match doc.constraint(node_id) {
-        Constraint::True => emit_random_primitive(rng, limits, out),
-        Constraint::False => {
-            return Err(SynthError::InvalidSchema(String::from(
-                "schema forbids all values (false schema)",
-            )));
+
+    fn emit_node(&mut self, node_id: SchemaNodeId, depth: usize) -> Result<(), SynthError> {
+        if depth >= self.limits.max_depth {
+            self.out.extend_from_slice(b"null");
+            return Ok(());
         }
-        Constraint::Const(lit) => emit_literal(lit, out),
-        Constraint::Enum(lits) => {
-            if lits.is_empty() {
-                out.extend_from_slice(b"null");
-            } else {
-                let idx = (rng.next_word() as usize) % lits.len();
-                emit_literal(&lits[idx], out);
+        self.check_output_budget()?;
+        let Some(node) = self.doc.node(node_id) else {
+            self.out.extend_from_slice(b"null");
+            return Ok(());
+        };
+        let types = node.types;
+        match self.doc.constraint(node_id) {
+            Constraint::True => emit_random_primitive(self.rng, self.limits, self.out),
+            Constraint::False => {
+                return Err(SynthError::InvalidSchema(String::from(
+                    "schema forbids all values (false schema)",
+                )));
             }
-        }
-        Constraint::StaticRef { target, .. } => {
-            if *refs_left == 0 {
-                return Err(SynthError::MaxRefExpansionsExceeded);
-            }
-            *refs_left -= 1;
-            emit_schema_node(
-                doc,
-                target,
-                rng,
-                limits,
-                depth + 1,
-                refs_left,
-                fallback_pattern,
-                pattern_fallbacks,
-                out,
-            )?;
-        }
-        Constraint::DynamicRef { fallback, .. } => {
-            if *refs_left == 0 {
-                return Err(SynthError::MaxRefExpansionsExceeded);
-            }
-            *refs_left -= 1;
-            emit_schema_node(
-                doc,
-                fallback,
-                rng,
-                limits,
-                depth + 1,
-                refs_left,
-                fallback_pattern,
-                pattern_fallbacks,
-                out,
-            )?;
-        }
-        Constraint::AnyOf(ids) | Constraint::OneOf(ids) => {
-            if ids.is_empty() {
-                out.extend_from_slice(b"null");
-            } else {
-                let idx = (rng.next_word() as usize) % ids.len();
-                emit_schema_node(
-                    doc,
-                    ids[idx],
-                    rng,
-                    limits,
-                    depth + 1,
-                    refs_left,
-                    fallback_pattern,
-                    pattern_fallbacks,
-                    out,
-                )?;
-            }
-        }
-        Constraint::AllOf(ids) => {
-            let mut merged_props: Vec<(crate::ops::schema::SymbolId, SchemaNodeId)> = Vec::new();
-            let mut merged_req: Vec<crate::ops::schema::SymbolId> = Vec::new();
-            let mut any_obj = false;
-            collect_allof_object_branches(
-                doc,
-                ids,
-                &mut merged_props,
-                &mut merged_req,
-                &mut any_obj,
-                depth,
-                limits.max_depth,
-                refs_left,
-            )?;
-            if any_obj {
-                emit_object_props(
-                    doc,
-                    &merged_props,
-                    &merged_req,
-                    rng,
-                    limits,
-                    depth,
-                    refs_left,
-                    fallback_pattern,
-                    pattern_fallbacks,
-                    out,
-                )?;
-            } else if let Some(&first) = ids.first() {
-                emit_schema_node(
-                    doc,
-                    first,
-                    rng,
-                    limits,
-                    depth + 1,
-                    refs_left,
-                    fallback_pattern,
-                    pattern_fallbacks,
-                    out,
-                )?;
-            } else {
-                out.extend_from_slice(b"null");
-            }
-        }
-        Constraint::Numeric(spec) => {
-            let is_int =
-                types.intersects(SchemaType::SEMANTIC_INT) && !types.contains(SchemaType::NUMBER);
-            let max_opt = spec.max.map(|d| d.to_f64_lossy()).filter(|v| v.is_finite());
-            let lo = spec
-                .min
-                .map(|d| d.to_f64_lossy())
-                .filter(|v| v.is_finite())
-                .unwrap_or(match max_opt {
-                    Some(max) if max <= 0.0 => max - 100.0,
-                    _ => 0.0,
-                });
-            let hi = max_opt.unwrap_or(lo + 100.0);
-            let (orig_lo, orig_hi) = if hi < lo { (hi, lo) } else { (lo, hi) };
-            let (mut lo, mut hi) = (orig_lo, orig_hi);
-            if is_int {
-                if spec.min_exclusive {
-                    lo += 1.0;
-                }
-                if spec.max_exclusive {
-                    hi -= 1.0;
-                }
-                if hi < lo {
-                    hi = lo;
-                }
-                let li = libm::ceil(lo) as i64;
-                let hi_i = libm::floor(hi).max(libm::ceil(lo)) as i64;
-                let span = (i128::from(hi_i) - i128::from(li)).max(0) as u64;
-                let val = if span == u64::MAX {
-                    li
+            Constraint::Const(lit) => emit_literal(lit, self.out),
+            Constraint::Enum(lits) => {
+                if lits.is_empty() {
+                    self.out.extend_from_slice(b"null");
                 } else {
-                    li.wrapping_add((rng.next_word() % (span + 1)) as i64)
-                };
-                out.extend_from_slice(format!("{val}").as_bytes());
-            } else {
-                let span = orig_hi - orig_lo;
-                if span > 0.0 && span.is_finite() {
-                    let eps = span * 0.01;
+                    let idx = (self.rng.next_word() as usize) % lits.len();
+                    emit_literal(&lits[idx], self.out);
+                }
+            }
+            Constraint::StaticRef { target, .. }
+            | Constraint::DynamicRef {
+                fallback: target, ..
+            } => {
+                self.consume_ref()?;
+                self.emit_node(target, depth + 1)?;
+            }
+            Constraint::AnyOf(ids) | Constraint::OneOf(ids) => {
+                if ids.is_empty() {
+                    self.out.extend_from_slice(b"null");
+                } else {
+                    let idx = (self.rng.next_word() as usize) % ids.len();
+                    self.emit_node(ids[idx], depth + 1)?;
+                }
+            }
+            Constraint::AllOf(ids) => {
+                let mut merged_props: Vec<(crate::ops::schema::SymbolId, SchemaNodeId)> =
+                    Vec::new();
+                let mut merged_req: Vec<crate::ops::schema::SymbolId> = Vec::new();
+                let mut any_obj = false;
+                self.collect_allof_object_branches(
+                    ids,
+                    &mut merged_props,
+                    &mut merged_req,
+                    &mut any_obj,
+                    depth,
+                )?;
+                if any_obj {
+                    self.emit_object_props(&merged_props, &merged_req, depth)?;
+                } else if let Some(&first) = ids.first() {
+                    self.emit_node(first, depth + 1)?;
+                } else {
+                    self.out.extend_from_slice(b"null");
+                }
+            }
+            Constraint::Numeric(spec) => {
+                let is_int = types.intersects(SchemaType::SEMANTIC_INT)
+                    && !types.contains(SchemaType::NUMBER);
+                let max_opt = spec.max.map(|d| d.to_f64_lossy()).filter(|v| v.is_finite());
+                let lo = spec
+                    .min
+                    .map(|d| d.to_f64_lossy())
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(match max_opt {
+                        Some(max) if max <= 0.0 => max - 100.0,
+                        _ => 0.0,
+                    });
+                let hi = max_opt.unwrap_or(lo + 100.0);
+                let (orig_lo, orig_hi) = if hi < lo { (hi, lo) } else { (lo, hi) };
+                let (mut lo, mut hi) = (orig_lo, orig_hi);
+                if is_int {
                     if spec.min_exclusive {
-                        lo += eps;
-                        if lo <= orig_lo {
-                            lo = orig_lo + span * 0.25;
-                        }
+                        lo += 1.0;
                     }
                     if spec.max_exclusive {
-                        hi -= eps;
-                        if hi >= orig_hi {
-                            hi = orig_hi - span * 0.25;
+                        hi -= 1.0;
+                    }
+                    if hi < lo {
+                        hi = lo;
+                    }
+                    let li = libm::ceil(lo) as i64;
+                    let hi_i = libm::floor(hi).max(libm::ceil(lo)) as i64;
+                    let span = (i128::from(hi_i) - i128::from(li)).max(0) as u64;
+                    let val = if span == u64::MAX {
+                        li
+                    } else {
+                        li.wrapping_add((self.rng.next_word() % (span + 1)) as i64)
+                    };
+                    self.out.extend_from_slice(format!("{val}").as_bytes());
+                } else {
+                    let span = orig_hi - orig_lo;
+                    if span > 0.0 && span.is_finite() {
+                        let eps = span * 0.01;
+                        if spec.min_exclusive {
+                            lo += eps;
+                            if lo <= orig_lo {
+                                lo = orig_lo + span * 0.25;
+                            }
+                        }
+                        if spec.max_exclusive {
+                            hi -= eps;
+                            if hi >= orig_hi {
+                                hi = orig_hi - span * 0.25;
+                            }
                         }
                     }
-                }
-                if hi < lo {
-                    lo = (orig_lo + orig_hi) * 0.5;
-                    hi = lo;
-                }
-                let u = (rng.next_word() as f64) / (u64::MAX as f64);
-                let val = lo + u * (hi - lo);
-                let safe = if val.is_finite() { val } else { 0.0 };
-                out.extend_from_slice(format!("{safe}").as_bytes());
-            }
-        }
-        Constraint::String(spec) => {
-            if let Some(fmt_id) = spec.format
-                && let Some(fmt) = StringFormat::from_u16(fmt_id)
-                && let Some(s) = gen_format_string(fmt, rng)
-            {
-                push_json_str(out, &s);
-                return Ok(());
-            }
-            if let Some(rid) = spec.regex_id
-                && let Some(pat) = doc.regex_specs.get(rid as usize)
-            {
-                match generate_pattern(
-                    &pat.raw,
-                    rng,
-                    limits.max_pattern_steps,
-                    limits.max_string_len,
-                ) {
-                    Ok(s) => {
-                        push_json_str(out, &s);
-                        return Ok(());
+                    if hi < lo {
+                        lo = (orig_lo + orig_hi) * 0.5;
+                        hi = lo;
                     }
-                    Err(msg) => {
-                        if let Some(fb) = fallback_pattern {
-                            *pattern_fallbacks = pattern_fallbacks.saturating_add(1);
-                            push_json_str(out, fb);
+                    let u = (self.rng.next_word() as f64) / (u64::MAX as f64);
+                    let val = lo + u * (hi - lo);
+                    let safe = if val.is_finite() { val } else { 0.0 };
+                    self.out.extend_from_slice(format!("{safe}").as_bytes());
+                }
+            }
+            Constraint::String(spec) => {
+                if let Some(fmt_id) = spec.format
+                    && let Some(fmt) = StringFormat::from_u16(fmt_id)
+                    && let Some(s) = gen_format_string(fmt, self.rng)
+                {
+                    push_json_str(self.out, &s);
+                    return Ok(());
+                }
+                if let Some(rid) = spec.regex_id
+                    && let Some(pat) = self.doc.regex_specs.get(rid as usize)
+                {
+                    match generate_pattern(
+                        &pat.raw,
+                        self.rng,
+                        self.limits.max_pattern_steps,
+                        self.limits.max_string_len,
+                    ) {
+                        Ok(s) => {
+                            push_json_str(self.out, &s);
                             return Ok(());
                         }
-                        return Err(SynthError::UnsupportedPattern(msg));
+                        Err(msg) => {
+                            if let Some(fb) = self.fallback_pattern {
+                                *self.pattern_fallbacks = self.pattern_fallbacks.saturating_add(1);
+                                push_json_str(self.out, fb);
+                                return Ok(());
+                            }
+                            return Err(SynthError::UnsupportedPattern(msg));
+                        }
                     }
                 }
+                let min_l = (spec.min_len_chars as usize).min(self.limits.max_string_len);
+                let max_l = spec
+                    .max_len_chars
+                    .map_or(min_l.max(12), |m| m as usize)
+                    .min(self.limits.max_string_len)
+                    .max(min_l);
+                let s = gen_ascii_str(self.rng, min_l, max_l);
+                push_json_str(self.out, &s);
             }
-            let min_l = (spec.min_len_chars as usize).min(limits.max_string_len);
-            let max_l = spec
-                .max_len_chars
-                .map_or(min_l.max(12), |m| m as usize)
-                .min(limits.max_string_len)
-                .max(min_l);
-            let s = gen_ascii_str(rng, min_l, max_l);
-            push_json_str(out, &s);
-        }
-        Constraint::Array(arr) => {
-            let min_n = (arr.min_items as usize).min(limits.max_array_len);
-            let max_n = arr
-                .max_items
-                .map_or(min_n.max(3), |m| m as usize)
-                .min(limits.max_array_len)
-                .max(min_n);
-            let span = max_n.saturating_sub(min_n).saturating_add(1);
-            let len = min_n.saturating_add((rng.next_word() as usize) % span);
-            let prefix = doc.prefix_items(arr);
-            out.push(b'[');
-            for i in 0..len {
-                if (out.len() as u64) > limits.max_output_bytes {
-                    return Err(SynthError::MaxOutputBytesExceeded {
-                        max_output_bytes: limits.max_output_bytes,
-                    });
-                }
-                if i > 0 {
-                    out.push(b',');
-                }
-                let child = prefix.get(i).copied().or(arr.items);
-                if let Some(cid) = child {
-                    emit_schema_node(
-                        doc,
-                        cid,
-                        rng,
-                        limits,
-                        depth + 1,
-                        refs_left,
-                        fallback_pattern,
-                        pattern_fallbacks,
-                        out,
-                    )?;
-                } else {
-                    emit_random_primitive(rng, limits, out);
-                }
-            }
-            out.push(b']');
-        }
-        Constraint::Object(obj) => {
-            let props: Vec<(crate::ops::schema::SymbolId, SchemaNodeId)> =
-                obj.props.iter().map(|p| (p.name, p.schema)).collect();
-            emit_object_props(
-                doc,
-                &props,
-                &obj.required,
-                rng,
-                limits,
-                depth,
-                refs_left,
-                fallback_pattern,
-                pattern_fallbacks,
-                out,
-            )?;
-        }
-        Constraint::TypeOnly(t) => emit_for_type(t, rng, limits, out),
-        _ => emit_for_type(types, rng, limits, out),
-    }
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn collect_allof_object_branches(
-    doc: &SchemaDoc,
-    ids: &[SchemaNodeId],
-    props: &mut Vec<(crate::ops::schema::SymbolId, SchemaNodeId)>,
-    required: &mut Vec<crate::ops::schema::SymbolId>,
-    any_obj: &mut bool,
-    depth: usize,
-    max_depth: usize,
-    refs_left: &mut usize,
-) -> Result<(), SynthError> {
-    if depth >= max_depth {
-        return Ok(());
-    }
-    for &id in ids {
-        match doc.constraint(id) {
-            Constraint::Object(obj) => {
-                *any_obj = true;
-                for &req in &obj.required {
-                    if !required.contains(&req) {
-                        required.push(req);
+            Constraint::Array(arr) => {
+                let min_n = (arr.min_items as usize).min(self.limits.max_array_len);
+                let max_n = arr
+                    .max_items
+                    .map_or(min_n.max(3), |m| m as usize)
+                    .min(self.limits.max_array_len)
+                    .max(min_n);
+                let span = max_n.saturating_sub(min_n).saturating_add(1);
+                let len = min_n.saturating_add((self.rng.next_word() as usize) % span);
+                let prefix = self.doc.prefix_items(arr);
+                self.out.push(b'[');
+                for i in 0..len {
+                    self.check_output_budget()?;
+                    if i > 0 {
+                        self.out.push(b',');
                     }
-                }
-                for p in &obj.props {
-                    if let Some(existing) = props.iter_mut().find(|(n, _)| *n == p.name) {
-                        existing.1 = p.schema;
+                    if let Some(cid) = prefix.get(i).copied().or(arr.items) {
+                        self.emit_node(cid, depth + 1)?;
                     } else {
-                        props.push((p.name, p.schema));
+                        emit_random_primitive(self.rng, self.limits, self.out);
                     }
                 }
+                self.out.push(b']');
             }
-            Constraint::AllOf(sub) => {
-                collect_allof_object_branches(
-                    doc,
-                    sub,
-                    props,
-                    required,
-                    any_obj,
-                    depth + 1,
-                    max_depth,
-                    refs_left,
-                )?;
+            Constraint::Object(obj) => {
+                let props: Vec<(crate::ops::schema::SymbolId, SchemaNodeId)> =
+                    obj.props.iter().map(|p| (p.name, p.schema)).collect();
+                self.emit_object_props(&props, &obj.required, depth)?;
             }
-            Constraint::StaticRef { target, .. } => {
-                if *refs_left == 0 {
-                    return Err(SynthError::MaxRefExpansionsExceeded);
-                }
-                *refs_left -= 1;
-                collect_allof_object_branches(
-                    doc,
-                    &[target],
-                    props,
-                    required,
-                    any_obj,
-                    depth + 1,
-                    max_depth,
-                    refs_left,
-                )?;
-            }
-            Constraint::DynamicRef { fallback, .. } => {
-                if *refs_left == 0 {
-                    return Err(SynthError::MaxRefExpansionsExceeded);
-                }
-                *refs_left -= 1;
-                collect_allof_object_branches(
-                    doc,
-                    &[fallback],
-                    props,
-                    required,
-                    any_obj,
-                    depth + 1,
-                    max_depth,
-                    refs_left,
-                )?;
-            }
-            _ => {}
+            Constraint::TypeOnly(t) => emit_for_type(t, self.rng, self.limits, self.out),
+            _ => emit_for_type(types, self.rng, self.limits, self.out),
         }
+        Ok(())
     }
-    Ok(())
-}
 
-#[allow(clippy::too_many_arguments)]
-fn emit_object_props(
-    doc: &SchemaDoc,
-    props: &[(crate::ops::schema::SymbolId, SchemaNodeId)],
-    required: &[crate::ops::schema::SymbolId],
-    rng: &mut SplitMix64,
-    limits: &SynthLimits,
-    depth: usize,
-    refs_left: &mut usize,
-    fallback_pattern: Option<&str>,
-    pattern_fallbacks: &mut u64,
-    out: &mut Vec<u8>,
-) -> Result<(), SynthError> {
-    out.push(b'{');
-    let mut emitted = 0usize;
-    for &(pname, pschema) in props {
-        if emitted >= limits.max_map_entries {
-            break;
+    fn collect_allof_object_branches(
+        &mut self,
+        ids: &[SchemaNodeId],
+        props: &mut Vec<(crate::ops::schema::SymbolId, SchemaNodeId)>,
+        required: &mut Vec<crate::ops::schema::SymbolId>,
+        any_obj: &mut bool,
+        depth: usize,
+    ) -> Result<(), SynthError> {
+        if depth >= self.limits.max_depth {
+            return Ok(());
         }
-        if (out.len() as u64) > limits.max_output_bytes {
-            return Err(SynthError::MaxOutputBytesExceeded {
-                max_output_bytes: limits.max_output_bytes,
-            });
+        for &id in ids {
+            match self.doc.constraint(id) {
+                Constraint::Object(obj) => {
+                    *any_obj = true;
+                    for &req in &obj.required {
+                        if !required.contains(&req) {
+                            required.push(req);
+                        }
+                    }
+                    for p in &obj.props {
+                        if let Some(existing) = props.iter_mut().find(|(n, _)| *n == p.name) {
+                            existing.1 = p.schema;
+                        } else {
+                            props.push((p.name, p.schema));
+                        }
+                    }
+                }
+                Constraint::AllOf(sub) => {
+                    self.collect_allof_object_branches(sub, props, required, any_obj, depth + 1)?;
+                }
+                Constraint::StaticRef { target, .. }
+                | Constraint::DynamicRef {
+                    fallback: target, ..
+                } => {
+                    self.consume_ref()?;
+                    self.collect_allof_object_branches(
+                        &[target],
+                        props,
+                        required,
+                        any_obj,
+                        depth + 1,
+                    )?;
+                }
+                _ => {}
+            }
         }
-        let is_req = required.contains(&pname);
-        if !is_req && (rng.next_word() & 3) == 0 {
-            continue;
-        }
-        if emitted > 0 {
-            out.push(b',');
-        }
-        let name = doc.sym(pname).unwrap_or("");
-        push_json_str(out, name);
-        out.push(b':');
-        emit_schema_node(
-            doc,
-            pschema,
-            rng,
-            limits,
-            depth + 1,
-            refs_left,
-            fallback_pattern,
-            pattern_fallbacks,
-            out,
-        )?;
-        emitted += 1;
+        Ok(())
     }
-    for &req in required {
-        if props.iter().any(|(n, _)| *n == req) {
-            continue;
+
+    fn emit_object_props(
+        &mut self,
+        props: &[(crate::ops::schema::SymbolId, SchemaNodeId)],
+        required: &[crate::ops::schema::SymbolId],
+        depth: usize,
+    ) -> Result<(), SynthError> {
+        self.out.push(b'{');
+        let mut emitted = 0usize;
+        for &(pname, pschema) in props {
+            if emitted >= self.limits.max_map_entries {
+                break;
+            }
+            self.check_output_budget()?;
+            if !required.contains(&pname) && (self.rng.next_word() & 3) == 0 {
+                continue;
+            }
+            if emitted > 0 {
+                self.out.push(b',');
+            }
+            push_json_str(self.out, self.doc.sym(pname).unwrap_or(""));
+            self.out.push(b':');
+            self.emit_node(pschema, depth + 1)?;
+            emitted += 1;
         }
-        if emitted >= limits.max_map_entries {
-            break;
+        for &req in required {
+            if props.iter().any(|(n, _)| *n == req) {
+                continue;
+            }
+            if emitted >= self.limits.max_map_entries {
+                break;
+            }
+            self.check_output_budget()?;
+            if emitted > 0 {
+                self.out.push(b',');
+            }
+            push_json_str(self.out, self.doc.sym(req).unwrap_or(""));
+            self.out.push(b':');
+            emit_random_primitive(self.rng, self.limits, self.out);
+            emitted += 1;
         }
-        if (out.len() as u64) > limits.max_output_bytes {
-            return Err(SynthError::MaxOutputBytesExceeded {
-                max_output_bytes: limits.max_output_bytes,
-            });
-        }
-        if emitted > 0 {
-            out.push(b',');
-        }
-        let name = doc.sym(req).unwrap_or("");
-        push_json_str(out, name);
-        out.push(b':');
-        emit_random_primitive(rng, limits, out);
-        emitted += 1;
+        self.out.push(b'}');
+        Ok(())
     }
-    out.push(b'}');
-    Ok(())
 }
 
 fn emit_profile_path(

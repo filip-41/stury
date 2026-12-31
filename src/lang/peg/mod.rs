@@ -66,29 +66,12 @@ pub(crate) fn entry_field_names(src: &str) -> alloc::vec::Vec<String> {
         return alloc::vec::Vec::new();
     };
     fn collect(node: &parser::AstNode, out: &mut alloc::vec::Vec<String>) {
-        use parser::AstKind as AK;
-        match &node.kind {
-            AK::Field(name, inner, ..) => {
-                if !out.iter().any(|x| x == name) {
-                    out.push(name.clone());
-                }
-                collect(inner, out);
-            }
-            AK::ConstField(name, _) => {
-                if !out.iter().any(|x| x == name) {
-                    out.push(name.clone());
-                }
-            }
-            AK::Seq(xs) | AK::Choice(xs) => xs.iter().for_each(|x| collect(x, out)),
-            AK::Repeat(x, ..)
-            | AK::And(x)
-            | AK::Not(x)
-            | AK::Obj(x)
-            | AK::Arr(x)
-            | AK::Capture(x)
-            | AK::Coerce(x, _) => collect(x, out),
-            AK::Lit(_) | AK::Class(_) | AK::Any | AK::Regex(_) | AK::Call(..) | AK::Cut => {}
+        if let parser::AstKind::Field(name, ..) | parser::AstKind::ConstField(name, _) = &node.kind
+            && !out.iter().any(|x| x == name)
+        {
+            out.push(name.clone());
         }
+        node.for_each_child(&mut |c| collect(c, out));
     }
     let mut out = alloc::vec::Vec::new();
     if let Some(rule) = ast.rules.get(ast.entry_rule as usize) {

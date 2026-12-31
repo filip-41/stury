@@ -228,6 +228,19 @@ pub enum CompileErrorKind {
     Depth,
 }
 
+impl CompileErrorKind {
+    /// Returns the lowercase diagnostic label (`"syntax"`, `"semantic"`, or `"depth"`).
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Syntax => "syntax",
+            Self::Semantic => "semantic",
+            Self::Depth => "depth",
+        }
+    }
+}
+
 /// Error returned when compiling a JSONPath, XPath 1.0, or CSS4 query string.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CompileError {
@@ -254,12 +267,13 @@ impl CompileError {
 
 impl fmt::Display for CompileError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let kind = match self.kind {
-            CompileErrorKind::Syntax => "syntax",
-            CompileErrorKind::Semantic => "semantic",
-            CompileErrorKind::Depth => "depth",
-        };
-        write!(f, "{kind} error at byte {}: {}", self.offset, self.message)
+        write!(
+            f,
+            "{} error at byte {}: {}",
+            self.kind.as_str(),
+            self.offset,
+            self.message
+        )
     }
 }
 

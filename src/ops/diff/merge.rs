@@ -1345,6 +1345,30 @@ mod tests {
         }
     }
 
+    fn render_markers_for_test(
+        raw: &[u8],
+        ours_s: &mut EditSession,
+        rendered: &[u8],
+        edits: &[TextEdit],
+        conflicts: &[MergeConflict],
+        fmt: FormatId,
+        opts: &MergeOptions<'_>,
+    ) -> String {
+        let mut base_s = EditSession::parse(raw, fmt).unwrap();
+        let mut theirs_s = EditSession::parse(raw, fmt).unwrap();
+        let marked = render_conflict_markers(
+            &mut base_s,
+            ours_s,
+            &mut theirs_s,
+            rendered,
+            edits,
+            conflicts,
+            fmt,
+            opts,
+        );
+        String::from_utf8(marked).unwrap()
+    }
+
     fn marker_span<'a>(text: &'a str, path: &str) -> (usize, usize, &'a str) {
         let hdr = format!("<<<<<<< ours ({path})\n");
         let start = text
@@ -1411,8 +1435,7 @@ mod tests {
             FormatId::Json,
             &MergeOptions::default(),
         );
-        assert!(out.starts_with(bom), "must preserve UTF-8 BOM");
-        assert_eq!(&out[3..], br#"{"a": 10, "b": 20}"#);
+        assert!(out.starts_with(bom) && &out[3..] == br#"{"a": 10, "b": 20}"#);
 
         let enc = SourceEncoding::Utf16Le { has_bom: true };
         let enc_s = |b: &[u8]| SourceBuf::encode_from_utf8(b, enc).unwrap();
@@ -1438,14 +1461,12 @@ mod tests {
         };
         assert_eq!(merge_clean(raw, raw, raw, FormatId::Json, &no_dup), raw);
 
-        // With `guard_duplicate_keys: true` (default), byte-equal duplicate-key inputs must not bypass validation.
         let dup = br#"{"a":1,"a":2}"#;
         assert!(matches!(
             merge_cst(dup, dup, dup, FormatId::Json, &MergeOptions::default()),
             Err(MergeError::DuplicateKey { .. })
         ));
 
-        // With `reflow: true`, byte-equal inputs must still be reflowed instead of returned verbatim.
         let compact = br#"{"a":1,"b":2}"#;
         let reflowed = merge_clean(
             compact,
@@ -1461,11 +1482,11 @@ mod tests {
                 ..no_dup
             },
         );
-        assert_ne!(reflowed, compact);
         assert!(
-            core::str::from_utf8(&reflowed)
-                .unwrap()
-                .contains("\n  \"a\": 1")
+            reflowed != compact
+                && core::str::from_utf8(&reflowed)
+                    .unwrap()
+                    .contains("\n  \"a\": 1")
         );
 
         #[cfg(feature = "fmt-yaml")]
@@ -1499,8 +1520,11 @@ mod tests {
 
         let (std_text, conflicts) =
             merge_conflicts(base, ours, theirs, FormatId::Json, &marker_opts(false));
-        assert_eq!(conflicts.len(), 1);
-        assert!(std_text.contains("<<<<<<< ours (/host)\n") && !std_text.contains("|||||||"));
+        assert!(
+            conflicts.len() == 1
+                && std_text.contains("<<<<<<< ours (/host)\n")
+                && !std_text.contains("|||||||")
+        );
         assert!(std_text.contains("=======\n\"theirs.local\"\n>>>>>>> theirs\n"));
 
         let (d3_text, _) = merge_conflicts(
@@ -1516,9 +1540,16 @@ mod tests {
                 ..marker_opts(true)
             },
         );
-        assert!(d3_text.contains("<<<<<<<<<< LOCAL (/host)\n"));
-        assert!(d3_text.contains("|||||||||| ANCESTOR\n\"base.local\"\n"));
-        assert!(d3_text.contains("==========\n\"theirs.local\"\n>>>>>>>>>> REMOTE\n"));
+        for needle in [
+            "<<<<<<<<<< LOCAL (/host)\n",
+            "|||||||||| ANCESTOR\n\"base.local\"\n",
+            "==========\n\"theirs.local\"\n>>>>>>>>>> REMOTE\n",
+        ] {
+            assert!(
+                d3_text.contains(needle),
+                "missing {needle:?} in:\n{d3_text}"
+            );
+        }
 
         let (min_text, _) = merge_conflicts(
             base,
@@ -1547,8 +1578,10 @@ mod tests {
                 ..marker_opts(false)
             },
         );
-        assert!(max_text.contains(&format!("{}\n", "=".repeat(64))));
-        assert!(!max_text.contains(&"=".repeat(65)));
+        assert!(
+            max_text.contains(&format!("{}\n", "=".repeat(64)))
+                && !max_text.contains(&"=".repeat(65))
+        );
 
         let favor_ours = MergeOptions {
             favor: MergeFavor::Ours,
@@ -1563,11 +1596,16 @@ mod tests {
             merge_clean(base, ours, theirs, FormatId::Json, &favor_ours),
             ours
         );
-        let t_out = merge_clean(base, ours, theirs, FormatId::Json, &favor_theirs);
         assert!(
-            core::str::from_utf8(&t_out)
-                .unwrap()
-                .contains("\"theirs.local\"")
+            core::str::from_utf8(&merge_clean(
+                base,
+                ours,
+                theirs,
+                FormatId::Json,
+                &favor_theirs
+            ))
+            .unwrap()
+            .contains("\"theirs.local\"")
         );
 
         let obj = |n| DiffValue::Object(vec![(String::from("k"), DiffValue::Int(n))]);
@@ -1594,10 +1632,9 @@ mod tests {
             (&clean, &dup, &clean, "ours"),
             (&clean, &clean, &dup, "theirs"),
         ] {
-            assert!(matches!(
-                merge_values(b, o, t, &MergeOptions::default()),
-                Err(MergeError::DuplicateKey { revision, .. }) if revision == rev
-            ));
+            assert!(
+                matches!(merge_values(b, o, t, &MergeOptions::default()), Err(MergeError::DuplicateKey { revision, .. }) if revision == rev)
+            );
         }
         assert!(
             merge_values(
@@ -1607,7 +1644,7 @@ mod tests {
                 &MergeOptions {
                     guard_duplicate_keys: false,
                     ..MergeOptions::default()
-                },
+                }
             )
             .is_ok()
         );
@@ -1619,9 +1656,12 @@ mod tests {
             FormatId::Json,
             &marker_opts(false),
         );
-        assert_eq!(conflicts.len(), 2);
-        assert_eq!(text.matches("<<<<<<< ours").count(), 2, "{text}");
-        assert!(!text.ends_with(r#"{"a": 10, "b": 20}"#), "{text}");
+        assert!(
+            conflicts.len() == 2
+                && text.matches("<<<<<<< ours").count() == 2
+                && !text.ends_with(r#"{"a": 10, "b": 20}"#),
+            "{text}"
+        );
     }
 
     #[cfg(feature = "fmt-yaml")]
@@ -1637,9 +1677,10 @@ mod tests {
                 ..marker_opts(true)
             },
         );
-        assert_eq!(conflicts.len(), 1);
         assert!(
-            text.contains("b_theirs") && !text.contains("=======\n    v: a\n"),
+            conflicts.len() == 1
+                && text.contains("b_theirs")
+                && !text.contains("=======\n    v: a\n"),
             "{text}"
         );
     }
@@ -1693,11 +1734,7 @@ mod tests {
         use crate::ops::edit::{EditStep, EditTarget, InsertSpec, Position, ValueSpec};
 
         let raw = b"{\n  \"before\": 1,\n  \"target\": 2,\n  \"after\": 3\n}\n";
-        let (mut ours_s, mut base_s, mut theirs_s) = (
-            EditSession::parse(raw, FormatId::Json).unwrap(),
-            EditSession::parse(raw, FormatId::Json).unwrap(),
-            EditSession::parse(raw, FormatId::Json).unwrap(),
-        );
+        let mut ours_s = EditSession::parse(raw, FormatId::Json).unwrap();
         ours_s
             .set(
                 EditTarget::Path(&[EditStep::Key("before")]),
@@ -1784,17 +1821,15 @@ mod tests {
             ),
         ];
         let opts = marker_opts(false);
-        let marked = render_conflict_markers(
-            &mut base_s,
+        let text = render_markers_for_test(
+            raw,
             &mut ours_s,
-            &mut theirs_s,
             rendered,
             &committed.edits,
             &conflicts,
             FormatId::Json,
             &opts,
         );
-        let text = core::str::from_utf8(&marked).unwrap();
         for needle in [
             "  \"before\": 100000,\n",
             "<<<<<<< ours (/renamed)\n  \"renamed\": 2,\n=======\n22\n>>>>>>> theirs\n",
@@ -1826,11 +1861,7 @@ mod tests {
         use crate::ops::edit::EditTarget;
 
         let raw = b"{\n  \"conflict\": 2,\n  \"a\": 1,\n  \"b\": 3\n}\n";
-        let (mut ours_s, mut base_s, mut theirs_s) = (
-            EditSession::parse(raw, FormatId::Json).unwrap(),
-            EditSession::parse(raw, FormatId::Json).unwrap(),
-            EditSession::parse(raw, FormatId::Json).unwrap(),
-        );
+        let mut ours_s = EditSession::parse(raw, FormatId::Json).unwrap();
         ours_s.reorder(EditTarget::Path(&[]), &[1, 0, 2]).unwrap();
         let committed = ours_s.commit(EditOptions::default()).unwrap();
         let rendered = &committed.bytes;
@@ -1860,10 +1891,9 @@ mod tests {
             "/conflict",
         )
         .expect("must fall back to build_token_render_offsets");
-        assert!(cache.is_some());
-        assert_eq!(
-            core::str::from_utf8(&rendered[ls..le]).unwrap(),
-            "  \"conflict\": 2,\n"
+        assert!(
+            cache.is_some()
+                && core::str::from_utf8(&rendered[ls..le]).unwrap() == "  \"conflict\": 2,\n"
         );
 
         let conflicts = vec![make_conflict(
@@ -1873,21 +1903,16 @@ mod tests {
             DiffValue::Int(2),
             DiffValue::Int(20),
         )];
-        let marked = render_conflict_markers(
-            &mut base_s,
+        let text = render_markers_for_test(
+            raw,
             &mut ours_s,
-            &mut theirs_s,
             rendered,
             &committed.edits,
             &conflicts,
             FormatId::Json,
             &marker_opts(false),
         );
-        let text = core::str::from_utf8(&marked).unwrap();
-        assert!(
-            text.contains("  \"a\": 1,\n<<<<<<< ours (/conflict)\n  \"conflict\": 2,\n=======\n20\n>>>>>>> theirs\n  \"b\": 3\n"),
-            "{text}"
-        );
+        assert!(text.contains("  \"a\": 1,\n<<<<<<< ours (/conflict)\n  \"conflict\": 2,\n=======\n20\n>>>>>>> theirs\n  \"b\": 3\n"), "{text}");
     }
 
     #[cfg(feature = "fmt-yaml")]
@@ -1926,8 +1951,7 @@ mod tests {
             FormatId::Json,
             &opts,
         );
-        assert_eq!(conflicts.len(), 1);
-        assert_eq!(conflicts[0].path, "/a");
+        assert_eq!((conflicts.len(), conflicts[0].path.as_str()), (1, "/a"));
         let (ms, _, block) = marker_span(&text, "/a");
         assert!(
             text.find("b: 2").unwrap() < ms && !block.contains("b: 2"),
@@ -1957,15 +1981,18 @@ mod tests {
             FormatId::Yaml,
             &opts,
         );
-        assert_eq!(conflicts.len(), 1);
-        assert_eq!(conflicts[0].path, "/a");
+        assert_eq!((conflicts.len(), conflicts[0].path.as_str()), (1, "/a"));
         let (ms, _, block) = marker_span(&text, "/a");
         assert_eq!(
             block,
             "<<<<<<< ours (/a)\n\"ours\"\n||||||| base\n\"base\"\n=======\n\"theirs\"\n>>>>>>> theirs\n"
         );
-        assert!(!block.contains("a: base") && !block.contains("a: theirs"));
-        assert!(text.find("\"b\"").unwrap() < ms, "{text}");
+        assert!(
+            !block.contains("a: base")
+                && !block.contains("a: theirs")
+                && text.find("\"b\"").unwrap() < ms,
+            "{text}"
+        );
     }
 
     #[cfg(feature = "fmt-yaml")]
@@ -1979,11 +2006,12 @@ mod tests {
                 FormatId::Yaml,
                 &marker_opts(diff3),
             );
-            assert_eq!(conflicts.len(), 1);
-            assert_eq!(conflicts[0].path, "/msg");
+            assert_eq!((conflicts.len(), conflicts[0].path.as_str()), (1, "/msg"));
             let (_, me, block) = marker_span(&text, "/msg");
-            assert!(!block.contains("keep: 1"), "diff3={diff3}: {text}");
-            assert_eq!(&text[me + ">>>>>>> theirs\n".len()..], "keep: 1\n");
+            assert!(
+                !block.contains("keep: 1") && &text[me + ">>>>>>> theirs\n".len()..] == "keep: 1\n",
+                "diff3={diff3}: {text}"
+            );
             assert!(block.contains("msg: |\n  ours\n") && block.contains("msg: |\n  theirs\n"));
             if diff3 {
                 assert!(block.contains("||||||| base\nmsg: |\n  base\n"));
@@ -2001,7 +2029,7 @@ mod tests {
         let expected_marker = format!(
             "<<<<<<< ours (/svc/k)\n||||||| base\n{}=======\n{}>>>>>>> theirs\n",
             fmt_str_val("base", FormatId::Yaml),
-            fmt_str_val("theirs", FormatId::Yaml),
+            fmt_str_val("theirs", FormatId::Yaml)
         );
         for &(label, base, ours, theirs) in &[
             (
@@ -2030,10 +2058,11 @@ mod tests {
             let (mp, _, _) = marker_span(&text, "/svc/k");
             let block = &text[mp..];
             assert!(
-                !block.contains("k: base") && !block.contains("k: theirs"),
+                !block.contains("k: base")
+                    && !block.contains("k: theirs")
+                    && block == expected_marker,
                 "{label}:\n{block}"
             );
-            assert_eq!(block, expected_marker, "{label}");
         }
     }
 
@@ -2068,8 +2097,10 @@ mod tests {
                 (conflicts.len(), conflicts[0].path.as_str()),
                 (1, "/html/body/p/@id")
             );
-            assert!(text.contains("<section id=\"pre\">much longer shifted prefix</section>\n"));
-            assert!(text.contains("<p id=\"ours\">updated<div>tail</div>\n"));
+            assert!(
+                text.contains("<section id=\"pre\">much longer shifted prefix</section>\n")
+                    && text.contains("<p id=\"ours\">updated<div>tail</div>\n")
+            );
             let (mp, _, _) = marker_span(&text, "/html/body/p/@id");
             assert!(mp > text.find("</html>\n").unwrap(), "{text}");
             let block = &text[mp..];
@@ -2091,11 +2122,7 @@ mod tests {
 
         use crate::ops::edit::{EditStep, EditTarget};
         let html = b"<html>\n<body>\n  <p>first\n  <div>second</div>\n</body>\n</html>\n";
-        let (mut ours_s, mut base_s, mut theirs_s) = (
-            EditSession::parse(html, FormatId::Html).unwrap(),
-            EditSession::parse(html, FormatId::Html).unwrap(),
-            EditSession::parse(html, FormatId::Html).unwrap(),
-        );
+        let mut ours_s = EditSession::parse(html, FormatId::Html).unwrap();
         ours_s
             .reorder(
                 EditTarget::Path(&[EditStep::Key("html"), EditStep::Key("body")]),
@@ -2115,8 +2142,8 @@ mod tests {
                 "/html/body/p"
             )
             .is_none()
+                && cache.is_none()
         );
-        assert!(cache.is_none());
 
         let direct_conflicts = vec![make_conflict(
             "/html/body/p",
@@ -2125,17 +2152,15 @@ mod tests {
             DiffValue::String(String::from("first")),
             DiffValue::String(String::from("theirs")),
         )];
-        let marked = render_conflict_markers(
-            &mut base_s,
+        let direct_text = render_markers_for_test(
+            html,
             &mut ours_s,
-            &mut theirs_s,
             &committed.bytes,
             &committed.edits,
             &direct_conflicts,
             FormatId::Html,
             &marker_opts(true),
         );
-        let direct_text = core::str::from_utf8(&marked).unwrap();
         let rendered_str = core::str::from_utf8(&committed.bytes).unwrap();
         assert!(direct_text.starts_with(rendered_str));
         let direct_marker = &direct_text[rendered_str.len()..];
@@ -2146,7 +2171,7 @@ mod tests {
                 "<<<<<<< ours (/html/body/p)\n{}||||||| base\n{}=======\n{}>>>>>>> theirs\n",
                 fmt_str_val("first", FormatId::Html),
                 fmt_str_val("base", FormatId::Html),
-                fmt_str_val("theirs", FormatId::Html),
+                fmt_str_val("theirs", FormatId::Html)
             )
         );
     }
@@ -2286,8 +2311,11 @@ mod tests {
             FormatId::Json,
             &marker_opts(false),
         );
-        assert_eq!(conflicts.len(), 2);
-        assert_eq!(text.matches(r#"{"a":2,"b":20}"#).count(), 1, "{text}");
-        assert_eq!(text.matches("<<<<<<< ours").count(), 2, "{text}");
+        assert!(
+            conflicts.len() == 2
+                && text.matches(r#"{"a":2,"b":20}"#).count() == 1
+                && text.matches("<<<<<<< ours").count() == 2,
+            "{text}"
+        );
     }
 }

@@ -2053,12 +2053,27 @@ pub(crate) fn parse_json_value(_input: &[u8]) -> Result<DiffValue, PatchError> {
 mod tests {
     use super::*;
 
+    fn ts(ticks: i64, tz_id: u16, unit: u8) -> DiffValue {
+        DiffValue::Timestamp64 { ticks, tz_id, unit }
+    }
+
+    #[cfg(all(feature = "fmt-json", any(feature = "fmt-xml", feature = "fmt-html")))]
+    fn assert_cst_patch(src: &[u8], fmt: crate::FormatId, patch: &[u8], want: &[u8]) {
+        let mut s = crate::ops::edit::EditSession::parse(src, fmt).unwrap();
+        let ops = parse_json_patch(patch).unwrap();
+        apply_patch_to_session(&mut s, &ops).unwrap();
+        assert_eq!(
+            s.commit(crate::ops::edit::EditOptions::default())
+                .unwrap()
+                .bytes,
+            want
+        );
+    }
+
     fn build_nested_obj(depth: usize, leaf: DiffValue) -> DiffValue {
-        let mut cur = leaf;
-        for i in (0..depth).rev() {
-            cur = DiffValue::Object(vec![(format!("k{}", i % 7), cur)]);
-        }
-        cur
+        (0..depth).rev().fold(leaf, |cur, i| {
+            DiffValue::Object(vec![(format!("k{}", i % 7), cur)])
+        })
     }
 
     fn drop_value_spec_iter(mut root: ValueSpec) {
@@ -2103,34 +2118,30 @@ mod tests {
         #[cfg(feature = "__columnar")]
         {
             let sv = to_scalar_depth(&a, 0, depth + 16);
-            let rt = from_scalar_depth(&sv, 0, depth + 16);
-            assert!(rt.semantically_eq(&a));
+            assert!(from_scalar_depth(&sv, 0, depth + 16).semantically_eq(&a));
             drop_scalar_iter(sv);
         }
     }
 
     #[test]
     fn parse_tape_number_preserves_shortest_floats_and_exact_decimals() {
-        assert_eq!(parse_tape_number(b"0.1"), Some(DiffValue::Float(0.1)));
-        assert_eq!(
-            parse_tape_number(b"3.14"),
-            Some(DiffValue::Float("3.14".parse().unwrap()))
-        );
-        assert_eq!(parse_tape_number(b"19.99"), Some(DiffValue::Float(19.99)));
-
-        assert!(matches!(
-            parse_tape_number(b"18446744073709551617"),
-            Some(DiffValue::Decimal(_))
-        ));
-        assert!(matches!(
-            parse_tape_number(b"0.1234567890123456789"),
-            Some(DiffValue::Decimal(_))
-        ));
-        assert!(matches!(
-            parse_tape_number(b"1e400"),
-            Some(DiffValue::Decimal(_))
-        ));
-
+        for (raw, want) in [
+            (b"0.1".as_slice(), 0.1),
+            (b"3.14", "3.14".parse().unwrap()),
+            (b"19.99", 19.99),
+        ] {
+            assert_eq!(parse_tape_number(raw), Some(DiffValue::Float(want)));
+        }
+        for raw in [
+            b"18446744073709551617".as_slice(),
+            b"0.1234567890123456789",
+            b"1e400",
+        ] {
+            assert!(matches!(
+                parse_tape_number(raw),
+                Some(DiffValue::Decimal(_))
+            ));
+        }
         let a = parse_tape_number(b"18446744073709551616").unwrap();
         let b = parse_tape_number(b"18446744073709551617").unwrap();
         assert!(
@@ -2144,41 +2155,23 @@ mod tests {
     #[test]
     fn decimal_0_1_round_trips_xml_html_cbor_and_scalar() {
         #[cfg(feature = "fmt-xml")]
-        {
-            let mut s =
-                crate::ops::edit::EditSession::parse(b"<r><x>0</x></r>", crate::FormatId::Xml)
-                    .unwrap();
-            let ops = parse_json_patch(br#"[{"op":"replace","path":"/r/x","value":0.1}]"#).unwrap();
-            apply_patch_to_session(&mut s, &ops).unwrap();
-            assert_eq!(
-                s.commit(crate::ops::edit::EditOptions::default())
-                    .unwrap()
-                    .bytes,
-                b"<r><x>0.1</x></r>"
-            );
-        }
-
+        assert_cst_patch(
+            b"<r><x>0</x></r>",
+            crate::FormatId::Xml,
+            br#"[{"op":"replace","path":"/r/x","value":0.1}]"#,
+            b"<r><x>0.1</x></r>",
+        );
         #[cfg(feature = "fmt-html")]
-        {
-            let mut s =
-                crate::ops::edit::EditSession::parse(b"<div><p>0</p></div>", crate::FormatId::Html)
-                    .unwrap();
-            let ops =
-                parse_json_patch(br#"[{"op":"replace","path":"/div/p","value":0.1}]"#).unwrap();
-            apply_patch_to_session(&mut s, &ops).unwrap();
-            assert_eq!(
-                s.commit(crate::ops::edit::EditOptions::default())
-                    .unwrap()
-                    .bytes,
-                b"<div><p>0.1</p></div>"
-            );
-        }
-
+        assert_cst_patch(
+            b"<div><p>0</p></div>",
+            crate::FormatId::Html,
+            br#"[{"op":"replace","path":"/div/p","value":0.1}]"#,
+            b"<div><p>0.1</p></div>",
+        );
         #[cfg(feature = "fmt-binary")]
         {
             let jt = crate::formats::json::build(b"0.1").unwrap();
-            let mut cbor_bytes = Vec::new();
-            cbor_bytes.push(0xFB);
+            let mut cbor_bytes = vec![0xFB];
             cbor_bytes.extend_from_slice(&0.1f64.to_be_bytes());
             let ct = crate::formats::cbor::parse(&cbor_bytes).unwrap().tape;
             assert!(
@@ -2187,7 +2180,6 @@ mod tests {
                     .is_empty()
             );
         }
-
         #[cfg(feature = "__columnar")]
         {
             use crate::model::columnar::ScalarValue;
@@ -2210,9 +2202,8 @@ mod tests {
         }
 
         let injected = DiffValue::Decimal(String::from("1},{\"op\":\"remove\",\"path\":\"/admin"));
-        let mut strict_out = Vec::new();
         assert!(matches!(
-            write_diff_value_fmt(&injected, &mut strict_out, 0, true),
+            write_diff_value_fmt(&injected, &mut Vec::new(), 0, true),
             Err(DiffError::UnspellableValue(_))
         ));
         assert!(matches!(
@@ -2228,18 +2219,11 @@ mod tests {
     #[cfg(all(feature = "fmt-json", feature = "fmt-html"))]
     #[test]
     fn html_patch_preserves_bigint_decimal_as_element_text() {
-        let mut s =
-            crate::ops::edit::EditSession::parse(b"<div><p>0</p></div>", crate::FormatId::Html)
-                .unwrap();
-        let ops =
-            parse_json_patch(br#"[{"op":"replace","path":"/div/p","value":18446744073709551617}]"#)
-                .unwrap();
-        apply_patch_to_session(&mut s, &ops).unwrap();
-        assert_eq!(
-            s.commit(crate::ops::edit::EditOptions::default())
-                .unwrap()
-                .bytes,
-            b"<div><p>18446744073709551617</p></div>"
+        assert_cst_patch(
+            b"<div><p>0</p></div>",
+            crate::FormatId::Html,
+            br#"[{"op":"replace","path":"/div/p","value":18446744073709551617}]"#,
+            b"<div><p>18446744073709551617</p></div>",
         );
     }
 
@@ -2247,9 +2231,10 @@ mod tests {
     fn extreme_exponents_and_decimal128_precision_never_overflow() {
         let min_exp = "1e-170141183460469231731687303715884105728";
         let max_exp = "12e170141183460469231731687303715884105727";
-
-        assert!(mersenne_residue_decimal(min_exp.as_bytes()).is_some());
-        assert!(mersenne_residue_decimal(max_exp.as_bytes()).is_some());
+        assert!(
+            mersenne_residue_decimal(min_exp.as_bytes()).is_some()
+                && mersenne_residue_decimal(max_exp.as_bytes()).is_some()
+        );
 
         for (raw, expected) in [
             (min_exp, "1e-170141183460469231731687303715884105728"),
@@ -2267,31 +2252,12 @@ mod tests {
         #[cfg(feature = "__columnar")]
         {
             use crate::model::columnar::ScalarValue;
-            let i128_max_s = "170141183460469231731687303715884105727";
-            assert!(matches!(
-                to_scalar_depth(
-                    &DiffValue::Decimal(String::from(min_exp)),
-                    0,
-                    DEFAULT_MAX_DEPTH
-                ),
-                ScalarValue::Utf8(_)
-            ));
-            assert!(matches!(
-                to_scalar_depth(
-                    &DiffValue::Decimal(String::from(max_exp)),
-                    0,
-                    DEFAULT_MAX_DEPTH
-                ),
-                ScalarValue::Utf8(_)
-            ));
-            assert!(matches!(
-                to_scalar_depth(
-                    &DiffValue::Decimal(String::from(i128_max_s)),
-                    0,
-                    DEFAULT_MAX_DEPTH
-                ),
-                ScalarValue::Utf8(_)
-            ));
+            for raw in [min_exp, max_exp, "170141183460469231731687303715884105727"] {
+                assert!(matches!(
+                    to_scalar_depth(&DiffValue::Decimal(String::from(raw)), 0, DEFAULT_MAX_DEPTH),
+                    ScalarValue::Utf8(_)
+                ));
+            }
             assert_eq!(
                 to_scalar_depth(
                     &DiffValue::Decimal(String::from("0.00001")),
@@ -2301,7 +2267,7 @@ mod tests {
                 ScalarValue::Decimal128 {
                     value: 1,
                     precision: 5,
-                    scale: 5,
+                    scale: 5
                 }
             );
         }
@@ -2311,22 +2277,15 @@ mod tests {
     #[test]
     fn xml_patch_preserves_high_precision_and_bigint_decimals_in_elem_and_attr() {
         for num in ["0.1234567890123456789", "18446744073709551617"] {
-            let mut s = crate::ops::edit::EditSession::parse(
-                br#"<r a="0"><x>0</x></r>"#,
-                crate::FormatId::Xml,
-            )
-            .unwrap();
             let patch = format!(
                 r#"[{{"op":"replace","path":"/r/x","value":{num}}},{{"op":"replace","path":"/r/@a","value":{num}}}]"#
             );
-            let ops = parse_json_patch(patch.as_bytes()).unwrap();
-            apply_patch_to_session(&mut s, &ops).unwrap();
             let want = format!(r#"<r a="{num}"><x>{num}</x></r>"#);
-            assert_eq!(
-                s.commit(crate::ops::edit::EditOptions::default())
-                    .unwrap()
-                    .bytes,
-                want.as_bytes()
+            assert_cst_patch(
+                br#"<r a="0"><x>0</x></r>"#,
+                crate::FormatId::Xml,
+                patch.as_bytes(),
+                want.as_bytes(),
             );
         }
     }
@@ -2335,10 +2294,8 @@ mod tests {
     fn f64_to_canonical_decimal_chunking_matches_exact_extremes() {
         fn naive_f64_to_canonical_decimal(f: f64) -> (bool, Vec<u8>, i128) {
             let bits = f.to_bits();
-            let neg = (bits >> 63) != 0;
-            let abs = bits & 0x7fff_ffff_ffff_ffff;
-            let exp_raw = ((abs >> 52) & 0x7ff) as i32;
-            let frac = abs & ((1u64 << 52) - 1);
+            let (neg, abs) = ((bits >> 63) != 0, bits & 0x7fff_ffff_ffff_ffff);
+            let (exp_raw, frac) = (((abs >> 52) & 0x7ff) as i32, abs & ((1u64 << 52) - 1));
             let (mut mant, mut exp2) = if exp_raw == 0 {
                 (frac, -1074i32)
             } else {
@@ -2365,17 +2322,20 @@ mod tests {
             };
             let start = rev.iter().position(|&d| d != 0).unwrap_or(0);
             exp10 += start as i128;
-            let digits = rev[start..].iter().rev().map(|&d| d + b'0').collect();
-            (neg, digits, exp10)
+            (
+                neg,
+                rev[start..].iter().rev().map(|&d| d + b'0').collect(),
+                exp10,
+            )
         }
 
         for f in [1e22, f64::MIN_POSITIVE, 5e-324, f64::MAX, -f64::MAX] {
             let got = f64_to_canonical_decimal(f).unwrap();
-            let want = naive_f64_to_canonical_decimal(f);
-            assert_eq!(got, want, "mismatch for {f:e}");
-            let s = format_canonical_decimal(got.0, &got.1, got.2);
+            assert_eq!(got, naive_f64_to_canonical_decimal(f), "mismatch for {f:e}");
             assert_eq!(
-                s.parse::<f64>().unwrap(),
+                format_canonical_decimal(got.0, &got.1, got.2)
+                    .parse::<f64>()
+                    .unwrap(),
                 f,
                 "round-trip mismatch for {f:e}"
             );
@@ -2384,7 +2344,6 @@ mod tests {
             f64_to_canonical_decimal(1e22),
             Some((false, b"1".to_vec(), 22))
         );
-        // 1e23 and 1e308 stay Decimal because exp > 22.
         assert!(matches!(
             parse_tape_number(b"1e23"),
             Some(DiffValue::Decimal(_))
@@ -2436,17 +2395,19 @@ mod tests {
         let seed = 0x1234_5678_9abc_def0;
 
         // 1. Date32 equality, hashing, kind_tag, and non-equality with Int / Timestamp64.
-        let d_pos = DiffValue::Date32(19_723);
-        let d_pos_same = DiffValue::Date32(19_723);
-        let d_neg = DiffValue::Date32(-5);
-        assert!(d_pos.is_scalar());
-        assert_eq!(d_pos, d_pos_same);
-        assert!(d_pos.semantically_eq(&d_pos_same));
+        let (d_pos, d_pos_same, d_neg) = (
+            DiffValue::Date32(19_723),
+            DiffValue::Date32(19_723),
+            DiffValue::Date32(-5),
+        );
+        assert!(d_pos.is_scalar() && d_pos == d_pos_same && d_pos.semantically_eq(&d_pos_same));
         assert_eq!(d_pos.content_hash(seed), d_pos_same.content_hash(seed));
-        assert_ne!(d_pos, d_neg);
-        assert_ne!(d_pos, DiffValue::Int(19_723));
-        assert!(!d_pos.semantically_eq(&DiffValue::Int(19_723)));
-        assert_ne!(d_pos, DiffValue::UInt(19_723));
+        assert!(
+            d_pos != d_neg
+                && d_pos != DiffValue::Int(19_723)
+                && !d_pos.semantically_eq(&DiffValue::Int(19_723))
+                && d_pos != DiffValue::UInt(19_723)
+        );
         assert_ne!(d_pos.kind_tag(), DiffValue::Int(19_723).kind_tag());
         assert_eq!(d_pos.clone(), d_pos);
 
@@ -2458,122 +2419,73 @@ mod tests {
             (1_700_000_000_000_000_999i64, 7u16, 3u8),
         ];
         for &(ticks, tz_id, unit) in &ts_cases {
-            let a = DiffValue::Timestamp64 { ticks, tz_id, unit };
-            let b = DiffValue::Timestamp64 { ticks, tz_id, unit };
-            assert!(a.is_scalar());
-            assert_eq!(a, b);
-            assert!(a.semantically_eq(&b));
-            assert_eq!(a.content_hash(seed), b.content_hash(seed));
-            assert_eq!(a.clone(), a);
-            assert_ne!(a, DiffValue::Int(ticks));
-            assert_ne!(a, DiffValue::Date32(ticks as i32));
-            assert_ne!(a.kind_tag(), DiffValue::Int(ticks).kind_tag());
-            assert_ne!(a.kind_tag(), DiffValue::Date32(0).kind_tag());
-
-            // Different unit or different tz_id must not compare equal.
-            let diff_unit = DiffValue::Timestamp64 {
-                ticks,
-                tz_id,
-                unit: (unit + 1) % 4,
-            };
-            assert_ne!(a, diff_unit);
-            assert!(!a.semantically_eq(&diff_unit));
-            assert_ne!(a.content_hash(seed), diff_unit.content_hash(seed));
-
-            let diff_tz = DiffValue::Timestamp64 {
-                ticks,
-                tz_id: tz_id.wrapping_add(1),
-                unit,
-            };
-            assert_ne!(a, diff_tz);
-            assert!(!a.semantically_eq(&diff_tz));
-            assert_ne!(a.content_hash(seed), diff_tz.content_hash(seed));
-        }
-
-        // Same physical instant encoded with different units stays distinct in lossless DiffValue.
-        let ts_sec = DiffValue::Timestamp64 {
-            ticks: 1,
-            tz_id: 0,
-            unit: 0,
-        };
-        let ts_ms = DiffValue::Timestamp64 {
-            ticks: 1_000,
-            tz_id: 0,
-            unit: 1,
-        };
-        let ts_us = DiffValue::Timestamp64 {
-            ticks: 1_000_000,
-            tz_id: 0,
-            unit: 2,
-        };
-        let ts_ns = DiffValue::Timestamp64 {
-            ticks: 1_000_000_000,
-            tz_id: 0,
-            unit: 3,
-        };
-        let all_units = [&ts_sec, &ts_ms, &ts_us, &ts_ns];
-        for i in 0..all_units.len() {
-            for j in (i + 1)..all_units.len() {
-                assert_ne!(all_units[i], all_units[j]);
-                assert_ne!(
-                    all_units[i].content_hash(seed),
-                    all_units[j].content_hash(seed)
+            let (a, b) = (ts(ticks, tz_id, unit), ts(ticks, tz_id, unit));
+            assert!(
+                a.is_scalar()
+                    && a == b
+                    && a.semantically_eq(&b)
+                    && a.content_hash(seed) == b.content_hash(seed)
+                    && a.clone() == a
+            );
+            assert!(a != DiffValue::Int(ticks) && a != DiffValue::Date32(ticks as i32));
+            assert!(
+                a.kind_tag() != DiffValue::Int(ticks).kind_tag()
+                    && a.kind_tag() != DiffValue::Date32(0).kind_tag()
+            );
+            for other in [
+                ts(ticks, tz_id, (unit + 1) % 4),
+                ts(ticks, tz_id.wrapping_add(1), unit),
+            ] {
+                assert!(
+                    a != other
+                        && !a.semantically_eq(&other)
+                        && a.content_hash(seed) != other.content_hash(seed)
                 );
             }
         }
 
-        // Cross-field hash separation: swapping bit positions across ticks/tz_id/unit must not collide.
-        let ts_unit1 = DiffValue::Timestamp64 {
-            ticks: 0,
-            tz_id: 0,
-            unit: 1,
-        };
-        let ts_tick1 = DiffValue::Timestamp64 {
-            ticks: 1,
-            tz_id: 0,
-            unit: 0,
-        };
-        assert_ne!(ts_unit1.content_hash(seed), ts_tick1.content_hash(seed));
-        let ts_tz1 = DiffValue::Timestamp64 {
-            ticks: 0,
-            tz_id: 1,
-            unit: 0,
-        };
-        let ts_tick256 = DiffValue::Timestamp64 {
-            ticks: 256,
-            tz_id: 0,
-            unit: 0,
-        };
-        assert_ne!(ts_tz1.content_hash(seed), ts_tick256.content_hash(seed));
+        // Same physical instant with different units stays distinct; cross-field bit shifts never collide.
+        let all_units = [
+            ts(1, 0, 0),
+            ts(1_000, 0, 1),
+            ts(1_000_000, 0, 2),
+            ts(1_000_000_000, 0, 3),
+        ];
+        for i in 0..all_units.len() {
+            for j in (i + 1)..all_units.len() {
+                assert!(
+                    all_units[i] != all_units[j]
+                        && all_units[i].content_hash(seed) != all_units[j].content_hash(seed)
+                );
+            }
+        }
+        assert_ne!(
+            ts(0, 0, 1).content_hash(seed),
+            ts(1, 0, 0).content_hash(seed)
+        );
+        assert_ne!(
+            ts(0, 1, 0).content_hash(seed),
+            ts(256, 0, 0).content_hash(seed)
+        );
 
         // 3. `from_tape` round-trip for Date32 (positive & negative) and all 4 Timestamp64 units.
         let mut sink = TapeSink::new(b"");
-        let mut regs = sink.init_regs();
-        let (r, act) = sink.on_open(regs, 0, NodeKind::Array, NodeRole::Value);
+        let init = sink.init_regs();
+        let (mut regs, act) = sink.on_open(init, 0, NodeKind::Array, NodeRole::Value);
         assert_eq!(act, SinkAction::Continue);
-        regs = r;
-        for d in [19_723i32, -5i32] {
-            let (r, act) = sink.on_typed_scalar(
-                regs,
-                i64::from(d) as u64,
-                0,
-                NodeKind::Date32,
-                NodeRole::Value,
-                0,
-            );
-            assert_eq!(act, SinkAction::Continue);
-            regs = r;
-        }
-        for &(ticks, tz_id, unit) in &ts_cases {
-            let meta = u32::from(tz_id) | (u32::from(unit) << 16);
-            let (r, act) = sink.on_typed_scalar(
-                regs,
-                ticks as u64,
-                meta,
+        for (payload, meta, kind) in [
+            (19_723i64 as u64, 0u32, NodeKind::Date32),
+            ((-5i64) as u64, 0u32, NodeKind::Date32),
+        ]
+        .into_iter()
+        .chain(ts_cases.iter().map(|&(t, tz, u)| {
+            (
+                t as u64,
+                u32::from(tz) | (u32::from(u) << 16),
                 NodeKind::Timestamp64,
-                NodeRole::Value,
-                0,
-            );
+            )
+        })) {
+            let (r, act) = sink.on_typed_scalar(regs, payload, meta, kind, NodeRole::Value, 0);
             assert_eq!(act, SinkAction::Continue);
             regs = r;
         }
@@ -2582,42 +2494,18 @@ mod tests {
         sink.finish_regs(r);
         let tape = sink.finish(0).expect("tape finish");
 
-        let expected = DiffValue::Array(vec![
-            DiffValue::Date32(19_723),
-            DiffValue::Date32(-5),
-            DiffValue::Timestamp64 {
-                ticks: 1_700_000_000,
-                tz_id: 0,
-                unit: 0,
-            },
-            DiffValue::Timestamp64 {
-                ticks: 1_700_000_000_123,
-                tz_id: 1,
-                unit: 1,
-            },
-            DiffValue::Timestamp64 {
-                ticks: -1_000_000,
-                tz_id: 42,
-                unit: 2,
-            },
-            DiffValue::Timestamp64 {
-                ticks: 1_700_000_000_000_000_999,
-                tz_id: 7,
-                unit: 3,
-            },
-        ]);
-        assert_eq!(DiffValue::from_tape(&tape, 0), expected);
+        let mut expected = vec![DiffValue::Date32(19_723), DiffValue::Date32(-5)];
+        expected.extend(ts_cases.iter().map(|&(t, tz, u)| ts(t, tz, u)));
+        assert_eq!(DiffValue::from_tape(&tape, 0), DiffValue::Array(expected));
 
         // 4. `from_scalar` / `to_scalar` round-trips for Date32 and all 4 TimeUnits.
         #[cfg(feature = "__columnar")]
         {
             use crate::model::columnar::{ScalarValue as SV, TimeUnit};
-
             for d in [19_723i32, 0, -5] {
                 let sv = SV::Date32(d);
                 let dv = DiffValue::from_scalar(&sv);
-                assert_eq!(dv, DiffValue::Date32(d));
-                assert_eq!(dv.to_scalar(), sv);
+                assert_eq!((dv.clone(), dv.to_scalar()), (DiffValue::Date32(d), sv));
             }
             for (tu, (ticks, tz_id, unit)) in [
                 TimeUnit::Second,
@@ -2634,59 +2522,39 @@ mod tests {
                     unit: tu,
                 };
                 let dv = DiffValue::from_scalar(&sv);
-                assert_eq!(dv, DiffValue::Timestamp64 { ticks, tz_id, unit });
-                assert_eq!(dv.to_scalar(), sv);
+                assert_eq!((dv.clone(), dv.to_scalar()), (ts(ticks, tz_id, unit), sv));
             }
         }
 
         // 5. `to_value_spec` lowering.
-        assert_eq!(d_pos.to_value_spec(), Ok(ValueSpec::Int(19_723)));
-        assert_eq!(d_neg.to_value_spec(), Ok(ValueSpec::Int(-5)));
+        assert_eq!(
+            (d_pos.to_value_spec(), d_neg.to_value_spec()),
+            (Ok(ValueSpec::Int(19_723)), Ok(ValueSpec::Int(-5)))
+        );
         for &(ticks, tz_id, unit) in &ts_cases {
-            let dv = DiffValue::Timestamp64 { ticks, tz_id, unit };
-            assert_eq!(dv.to_value_spec(), Ok(ValueSpec::Int(ticks)));
+            assert_eq!(
+                ts(ticks, tz_id, unit).to_value_spec(),
+                Ok(ValueSpec::Int(ticks))
+            );
         }
 
         // 6. `write_diff_value_fmt` in strict and display modes.
         for (dv, display_want) in [
             (DiffValue::Date32(19_723), "\"date(19723)\""),
             (DiffValue::Date32(-5), "\"date(-5)\""),
+            (ts(1_700_000_000, 0, 0), "\"ts(1700000000,u=0,tz=0)\""),
             (
-                DiffValue::Timestamp64 {
-                    ticks: 1_700_000_000,
-                    tz_id: 0,
-                    unit: 0,
-                },
-                "\"ts(1700000000,u=0,tz=0)\"",
-            ),
-            (
-                DiffValue::Timestamp64 {
-                    ticks: 1_700_000_000_123,
-                    tz_id: 1,
-                    unit: 1,
-                },
+                ts(1_700_000_000_123, 1, 1),
                 "\"ts(1700000000123,u=1,tz=1)\"",
             ),
+            (ts(-1_000_000, 42, 2), "\"ts(-1000000,u=2,tz=42)\""),
             (
-                DiffValue::Timestamp64 {
-                    ticks: -1_000_000,
-                    tz_id: 42,
-                    unit: 2,
-                },
-                "\"ts(-1000000,u=2,tz=42)\"",
-            ),
-            (
-                DiffValue::Timestamp64 {
-                    ticks: 1_700_000_000_000_000_999,
-                    tz_id: 7,
-                    unit: 3,
-                },
+                ts(1_700_000_000_000_000_999, 7, 3),
                 "\"ts(1700000000000000999,u=3,tz=7)\"",
             ),
         ] {
-            let mut strict_out = Vec::new();
             assert!(matches!(
-                write_diff_value_fmt(&dv, &mut strict_out, 0, true),
+                write_diff_value_fmt(&dv, &mut Vec::new(), 0, true),
                 Err(DiffError::UnspellableValue(_))
             ));
             let mut display_out = Vec::new();

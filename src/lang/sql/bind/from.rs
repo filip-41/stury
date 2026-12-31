@@ -401,17 +401,10 @@ impl<'a> Binder<'a> {
                     let mut conjs = Vec::new();
                     self.plan.exprs().split_and(on_id, &mut conjs);
                     for c in conjs {
-                        if let Some(ExprNode::Binary(BinaryOp::Eq, el, er)) =
-                            self.plan.exprs().node(c)
-                            && let (Some(ExprNode::Col(ColId(cl))), Some(ExprNode::Col(ColId(cr)))) =
-                                (self.plan.exprs().node(el), self.plan.exprs().node(er))
-                        {
-                            let (lo, hi) = (cl.min(cr) as usize, cl.max(cr) as usize);
-                            if lo < l_len && hi >= l_len {
-                                lkeys.push(lo);
-                                rkeys.push(hi - l_len);
-                                continue;
-                            }
+                        if let Some((l, r)) = try_extract_cross_eq(self.plan.exprs(), c, l_len) {
+                            lkeys.push(l);
+                            rkeys.push(r);
+                            continue;
                         }
                         residual_parts.push(c);
                     }
@@ -487,19 +480,20 @@ impl<'a> Binder<'a> {
         args: &[SqlExpr],
         offset: usize,
     ) -> Result<(PlanId, Scope), SqlError> {
-        if !(2..=3).contains(&args.len()) {
-            return Err(sem(
-                offset,
-                "generate_series expects 2 or 3 arguments (start, stop[, step])",
-            ));
-        }
-        let a0 = eval_const_expr(&args[0], "generate_series arguments")?;
-        let a1 = eval_const_expr(&args[1], "generate_series arguments")?;
-        let a2 = args
-            .get(2)
-            .map(|e| eval_const_expr(e, "generate_series arguments"))
-            .transpose()?;
-
+        let check = |bad: bool, off: usize, msg: &'static str| {
+            if bad { Err(sem(off, msg)) } else { Ok(()) }
+        };
+        check(
+            !(2..=3).contains(&args.len()),
+            offset,
+            "generate_series expects 2 or 3 arguments (start, stop[, step])",
+        )?;
+        let ev = |e| eval_const_expr(e, "generate_series arguments");
+        let (a0, a1, a2) = (
+            ev(&args[0])?,
+            ev(&args[1])?,
+            args.get(2).map(ev).transpose()?,
+        );
         let (ConstVal::Scalar(start), ConstVal::Scalar(stop)) = (a0, a1) else {
             return Err(sem(
                 offset,
@@ -528,60 +522,57 @@ impl<'a> Binder<'a> {
                 unit: TimeUnit::Microsecond,
                 tz_id: 0,
             };
-            match a2 {
-                Some(ConstVal::Scalar(ScalarValue::Null)) => (
+            if matches!(a2, Some(ConstVal::Scalar(ScalarValue::Null))) {
+                let ty = if both_dates {
+                    LogicalType::Date32
+                } else {
+                    ts_ty
+                };
+                (
                     ScalarValue::Null,
                     ScalarValue::Null,
                     Some(ScalarValue::Null),
                     None,
-                    if both_dates {
-                        LogicalType::Date32
-                    } else {
-                        ts_ty
-                    },
-                ),
-                other => {
-                    let iv = match other {
-                        None => FrameInterval::from_days(1),
-                        Some(ConstVal::Interval(iv)) => iv,
-                        Some(ConstVal::Scalar(ScalarValue::Utf8(s))) => {
-                            FrameInterval::parse_str(&s).map_err(|m| sem(args[2].offset, m))?
-                        }
-                        _ => {
-                            return Err(sem(
-                                args[2].offset,
-                                "temporal generate_series step must be an INTERVAL or interval string",
-                            ));
-                        }
-                    };
-                    let step_off = args.get(2).map_or(offset, |a| a.offset);
-                    if iv.nanos % 1_000 != 0 {
+                    ty,
+                )
+            } else {
+                let iv = match a2 {
+                    None => FrameInterval::from_days(1),
+                    Some(ConstVal::Interval(iv)) => iv,
+                    Some(ConstVal::Scalar(ScalarValue::Utf8(s))) => {
+                        FrameInterval::parse_str(&s).map_err(|m| sem(args[2].offset, m))?
+                    }
+                    _ => {
                         return Err(sem(
-                            step_off,
-                            "generate_series step interval cannot have sub-microsecond precision",
+                            args[2].offset,
+                            "temporal generate_series step must be an INTERVAL or interval string",
                         ));
                     }
-                    let has_pos = iv.months > 0 || iv.days > 0 || iv.nanos > 0;
-                    let has_neg = iv.months < 0 || iv.days < 0 || iv.nanos < 0;
-                    if has_pos && has_neg {
-                        return Err(sem(
-                            step_off,
-                            "generate_series step interval cannot mix positive and negative components",
-                        ));
-                    }
-                    if !has_pos && !has_neg {
-                        return Err(sem(
-                            step_off,
-                            "generate_series step interval cannot be zero",
-                        ));
-                    }
-                    let out_ty = if both_dates && iv.nanos == 0 {
-                        LogicalType::Date32
-                    } else {
-                        ts_ty
-                    };
-                    (start, stop, None, Some(iv), out_ty)
-                }
+                };
+                let off = args.get(2).map_or(offset, |a| a.offset);
+                check(
+                    iv.nanos % 1_000 != 0,
+                    off,
+                    "generate_series step interval cannot have sub-microsecond precision",
+                )?;
+                let has_pos = iv.months > 0 || iv.days > 0 || iv.nanos > 0;
+                let has_neg = iv.is_negative();
+                check(
+                    has_pos && has_neg,
+                    off,
+                    "generate_series step interval cannot mix positive and negative components",
+                )?;
+                check(
+                    !has_pos && !has_neg,
+                    off,
+                    "generate_series step interval cannot be zero",
+                )?;
+                let out_ty = if both_dates && iv.nanos == 0 {
+                    LogicalType::Date32
+                } else {
+                    ts_ty
+                };
+                (start, stop, None, Some(iv), out_ty)
             }
         } else {
             let is_num = |v: &ScalarValue| {
@@ -594,18 +585,16 @@ impl<'a> Binder<'a> {
                         | ScalarValue::Float64(_)
                 )
             };
-            if !is_num(&start) {
-                return Err(sem(
-                    args[0].offset,
-                    "generate_series start must be numeric or temporal",
-                ));
-            }
-            if !is_num(&stop) {
-                return Err(sem(
-                    args[1].offset,
-                    "generate_series stop must be numeric or temporal",
-                ));
-            }
+            check(
+                !is_num(&start),
+                args[0].offset,
+                "generate_series start must be numeric or temporal",
+            )?;
+            check(
+                !is_num(&stop),
+                args[1].offset,
+                "generate_series stop must be numeric or temporal",
+            )?;
             let st_val = match a2 {
                 Some(ConstVal::Scalar(v)) if is_num(&v) => Some(v),
                 Some(ConstVal::Scalar(_)) => {
@@ -622,19 +611,17 @@ impl<'a> Binder<'a> {
                 }
                 None => None,
             };
-            if let Some(st) = &st_val {
-                match st {
-                    ScalarValue::Int64(0) | ScalarValue::Int32(0) => {
-                        return Err(sem(args[2].offset, "generate_series step cannot be zero"));
-                    }
-                    ScalarValue::Float64(f) if !f.is_finite() || *f == 0.0 => {
-                        return Err(sem(
-                            args[2].offset,
-                            "generate_series step must be finite and non-zero",
-                        ));
-                    }
-                    _ => {}
+            match &st_val {
+                Some(ScalarValue::Int64(0) | ScalarValue::Int32(0)) => {
+                    return Err(sem(args[2].offset, "generate_series step cannot be zero"));
                 }
+                Some(ScalarValue::Float64(f)) if !f.is_finite() || *f == 0.0 => {
+                    return Err(sem(
+                        args[2].offset,
+                        "generate_series step must be finite and non-zero",
+                    ));
+                }
+                _ => {}
             }
             let out_ty = if matches!(
                 (&start, &stop, &st_val),
@@ -799,60 +786,50 @@ impl<'a> Binder<'a> {
                 left_on.push(c);
                 continue;
             }
-            match self.plan.exprs().node(c) {
-                Some(ExprNode::Binary(BinaryOp::Eq, el, er)) => {
-                    if let (Some(ExprNode::Col(ColId(cl))), Some(ExprNode::Col(ColId(cr)))) =
-                        (self.plan.exprs().node(el), self.plan.exprs().node(er))
-                    {
-                        let (lo, hi) = (cl.min(cr) as usize, cl.max(cr) as usize);
-                        if lo < l_len && hi >= l_len {
-                            lkeys.push(lo);
-                            rkeys.push(hi - l_len);
-                            continue;
-                        }
+            if let Some((l, r)) = try_extract_cross_eq(self.plan.exprs(), c, l_len) {
+                lkeys.push(l);
+                rkeys.push(r);
+                continue;
+            }
+            if let Some(ExprNode::Binary(
+                op @ (BinaryOp::Ge | BinaryOp::Gt | BinaryOp::Le | BinaryOp::Lt),
+                el,
+                er,
+            )) = self.plan.exprs().node(c)
+            {
+                if let (Some(ExprNode::Col(ColId(cl))), Some(ExprNode::Col(ColId(cr)))) =
+                    (self.plan.exprs().node(el), self.plan.exprs().node(er))
+                {
+                    let Some((lc, rc, cmp)) =
+                        orient_cross_side_cmp(op, cl as usize, cr as usize, l_len)
+                    else {
+                        return Err(sem(
+                            offset,
+                            "ASOF JOIN inequality must compare a left column and a right column",
+                        ));
+                    };
+                    if asof_cond.is_some() {
+                        return Err(sem(
+                            offset,
+                            "ASOF JOIN ON clause supports only one inequality condition",
+                        ));
                     }
+                    asof_cond = Some((lc, rc, cmp));
+                    continue;
                 }
-                Some(ExprNode::Binary(
-                    op @ (BinaryOp::Ge | BinaryOp::Gt | BinaryOp::Le | BinaryOp::Lt),
-                    el,
-                    er,
-                )) => {
-                    if let (Some(ExprNode::Col(ColId(cl))), Some(ExprNode::Col(ColId(cr)))) =
-                        (self.plan.exprs().node(el), self.plan.exprs().node(er))
-                    {
-                        let Some((lc, rc, cmp)) =
-                            orient_cross_side_cmp(op, cl as usize, cr as usize, l_len)
-                        else {
-                            return Err(sem(
-                                offset,
-                                "ASOF JOIN inequality must compare a left column and a right column",
-                            ));
-                        };
-                        if asof_cond.is_some() {
-                            return Err(sem(
-                                offset,
-                                "ASOF JOIN ON clause supports only one inequality condition",
-                            ));
-                        }
-                        asof_cond = Some((lc, rc, cmp));
+                if op == BinaryOp::Le
+                    && let Some(ExprNode::Binary(BinaryOp::Sub, ea, eb)) =
+                        self.plan.exprs().node(el)
+                    && let (Some(ExprNode::Col(ColId(ca))), Some(ExprNode::Col(ColId(cb)))) =
+                        (self.plan.exprs().node(ea), self.plan.exprs().node(eb))
+                    && let Some(tol) = arena_lit_to_asof_tolerance(self.plan.exprs(), er, offset)?
+                {
+                    let (ca, cb) = (ca as usize, cb as usize);
+                    if (ca < l_len) != (cb < l_len) {
+                        diff_tol_conjs.push((ca, cb, tol));
                         continue;
                     }
-                    if op == BinaryOp::Le
-                        && let Some(ExprNode::Binary(BinaryOp::Sub, ea, eb)) =
-                            self.plan.exprs().node(el)
-                        && let (Some(ExprNode::Col(ColId(ca))), Some(ExprNode::Col(ColId(cb)))) =
-                            (self.plan.exprs().node(ea), self.plan.exprs().node(eb))
-                        && let Some(tol) =
-                            arena_lit_to_asof_tolerance(self.plan.exprs(), er, offset)?
-                    {
-                        let (ca, cb) = (ca as usize, cb as usize);
-                        if (ca < l_len) != (cb < l_len) {
-                            diff_tol_conjs.push((ca, cb, tol));
-                            continue;
-                        }
-                    }
                 }
-                _ => {}
             }
             return Err(sem(
                 offset,
@@ -925,6 +902,20 @@ impl<'a> Binder<'a> {
 }
 
 #[inline]
+fn try_extract_cross_eq(arena: &ExprArena, id: ExprId, l_len: usize) -> Option<(usize, usize)> {
+    let Some(ExprNode::Binary(BinaryOp::Eq, el, er)) = arena.node(id) else {
+        return None;
+    };
+    let (Some(ExprNode::Col(ColId(cl))), Some(ExprNode::Col(ColId(cr)))) =
+        (arena.node(el), arena.node(er))
+    else {
+        return None;
+    };
+    let (lo, hi) = (cl.min(cr) as usize, cl.max(cr) as usize);
+    (lo < l_len && hi >= l_len).then_some((lo, hi - l_len))
+}
+
+#[inline]
 fn orient_cross_side_cmp(
     op: BinaryOp,
     ca: usize,
@@ -965,27 +956,16 @@ fn expr_sides(arena: &ExprArena, root: ExprId, l_len: usize) -> (bool, bool, boo
 }
 
 fn parse_asof_tolerance_expr(expr: &SqlExpr) -> Result<AsofTolerance, SqlError> {
-    match &expr.kind {
-        ExprKind::Lit(sv) => AsofTolerance::from_scalar(sv)
+    const BAD_TOL: &str = "ASOF tolerance must be a non-negative numeric or INTERVAL literal";
+    match eval_const_expr(expr, "ASOF tolerance").map_err(|_| sem(expr.offset, BAD_TOL))? {
+        ConstVal::Scalar(sv) => AsofTolerance::from_scalar(&sv)
             .map_err(|m| sem(expr.offset, m))?
-            .ok_or_else(|| {
-                sem(
-                    expr.offset,
-                    "ASOF tolerance must be a non-negative numeric or INTERVAL literal",
-                )
-            }),
-        ExprKind::Interval(iv) => {
-            let tol = AsofTolerance::Interval(*iv);
+            .ok_or_else(|| sem(expr.offset, BAD_TOL)),
+        ConstVal::Interval(iv) => {
+            let tol = AsofTolerance::Interval(iv);
             tol.validate().map_err(|m| sem(expr.offset, m))?;
             Ok(tol)
         }
-        ExprKind::Unary(crate::ir::UnaryOp::Neg, _) => {
-            Err(sem(expr.offset, "ASOF tolerance must be non-negative"))
-        }
-        _ => Err(sem(
-            expr.offset,
-            "ASOF tolerance must be a non-negative numeric or INTERVAL literal",
-        )),
     }
 }
 

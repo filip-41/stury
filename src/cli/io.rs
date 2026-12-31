@@ -560,30 +560,19 @@ fn probe_orc_tail(reader: &dyn ReadAt, len: u64, head: &[u8]) -> bool {
 }
 
 fn sniff_read_at(reader: &dyn ReadAt, len: u64, limit: usize) -> SniffResult {
-    let mut r = if let Some(s) = reader.as_slice() {
-        let n = s.len().min(limit);
-        let head = &s[..n];
-        let mut sn = sniff_bytes_with_eof(head, (n as u64) >= len);
-        if sn.format.is_none() && (n as u64) < len && probe_orc_tail(reader, len, head) {
-            sn.format = Some(FormatId::Orc);
-            sn.confidence = stury::formats::detect::SniffConfidence::Definite;
-            sn.compression = CompressionKind::None;
-            sn.score = 100;
-        }
-        sn
+    let head: std::borrow::Cow<'_, [u8]> = if let Some(s) = reader.as_slice() {
+        std::borrow::Cow::Borrowed(&s[..s.len().min(limit)])
     } else {
-        let head = peek_read_at(reader, limit).unwrap_or_default();
-        let mut sn = sniff_bytes_with_eof(&head, (head.len() as u64) >= len);
-        if sn.format.is_none() && (head.len() as u64) < len && probe_orc_tail(reader, len, &head) {
-            sn.format = Some(FormatId::Orc);
-            sn.confidence = stury::formats::detect::SniffConfidence::Definite;
-            sn.compression = CompressionKind::None;
-            sn.score = 100;
-        }
-        sn
+        std::borrow::Cow::Owned(peek_read_at(reader, limit).unwrap_or_default())
     };
-    let _ = &mut r;
-    r
+    let mut sn = sniff_bytes_with_eof(&head, (head.len() as u64) >= len);
+    if sn.format.is_none() && (head.len() as u64) < len && probe_orc_tail(reader, len, &head) {
+        sn.format = Some(FormatId::Orc);
+        sn.confidence = stury::formats::detect::SniffConfidence::Definite;
+        sn.compression = CompressionKind::None;
+        sn.score = 100;
+    }
+    sn
 }
 
 pub(crate) enum InputSource {

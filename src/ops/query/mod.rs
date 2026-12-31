@@ -40,8 +40,6 @@ pub use sources::NdjsonTableSource;
 pub use sources::OrcTableSource;
 #[cfg(feature = "fmt-parquet")]
 pub use sources::ParquetTableSource;
-#[cfg(feature = "dbsty")]
-pub(crate) use sources::RowCountMorselSource;
 #[doc(hidden)]
 pub use sources::RowLookup;
 #[cfg(feature = "fmt-sheet")]
@@ -54,6 +52,8 @@ pub use sources::{
     BatchTableSource, ScanHint, TableSource, TextSearchHint, UnionTableSource,
     table_source_from_bytes, table_source_from_read_at,
 };
+#[cfg(feature = "dbsty")]
+pub(crate) use sources::{DynFilterWorkerState, RowCountMorselSource};
 pub use sq_wire::{SqCheckResult, SqFinding, SqLoc, SqQueryResult, SqRunOptions, SqSeverity};
 
 use alloc::collections::BTreeMap;

@@ -342,7 +342,7 @@ pub(crate) mod test_util {
     use crate::host::{CancelToken, IoError, MemSpillIo, SpillFile, SpillIo};
     use crate::model::columnar::{
         BufferBacking, BufferBackingList, ColumnData, ColumnVector, LogicalType, OwnedBatch,
-        StringView, VectorBatch,
+        ScalarValue, StringView, ValidityBitmap, VariantColumn, VectorBatch, variant_enc,
     };
 
     use super::{BatchSink, EngineError};
@@ -449,15 +449,52 @@ pub(crate) mod test_util {
     }
 
     #[allow(dead_code)]
+    pub(crate) fn col_bool(v: Vec<u8>) -> ColumnVector<'static> {
+        ColumnVector::new(LogicalType::Bool, ColumnData::FlatBool(v))
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn batch_of(cols: Vec<ColumnVector<'static>>, n: usize) -> OwnedBatch {
+        VectorBatch::dense(cols, n, 0)
+    }
+
+    #[allow(dead_code)]
     pub(crate) fn i64_batch(v: Vec<i64>) -> OwnedBatch {
+        i64_batch_seq(v, 0)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn i64_batch_seq(v: Vec<i64>, seq: u64) -> OwnedBatch {
         let len = v.len();
-        VectorBatch::dense(alloc::vec![col_i64(v)], len, 0)
+        VectorBatch::dense(alloc::vec![col_i64(v)], len, seq)
     }
 
     #[allow(dead_code)]
     pub(crate) fn i64_pair_batch(a: Vec<i64>, b: Vec<i64>) -> OwnedBatch {
         let len = a.len();
         VectorBatch::dense(alloc::vec![col_i64(a), col_i64(b)], len, 0)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn wide_i64_batch(ncols: usize, keys: &[i64], mult: i64) -> OwnedBatch {
+        let cols = (0..ncols)
+            .map(|c| {
+                col_i64(
+                    keys.iter()
+                        .map(|&k| if c == 0 { k } else { k * mult + c as i64 })
+                        .collect(),
+                )
+            })
+            .collect();
+        VectorBatch::dense(cols, keys.len(), 0)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn xorshift64(seed: &mut u64) -> u64 {
+        *seed ^= *seed << 13;
+        *seed ^= *seed >> 7;
+        *seed ^= *seed << 17;
+        *seed
     }
 
     #[allow(dead_code)]
@@ -544,6 +581,18 @@ pub(crate) mod test_util {
         I: IntoIterator<Item = B>,
         B: AsRef<[u8]>,
     {
+        make_outline_utf8_col_val(items, None)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn make_outline_utf8_col_val<I, B>(
+        items: I,
+        validity: Option<ValidityBitmap>,
+    ) -> ColumnVector<'static>
+    where
+        I: IntoIterator<Item = B>,
+        B: AsRef<[u8]>,
+    {
         let mut arena = Vec::new();
         let mut views = Vec::new();
         for item in items {
@@ -556,7 +605,7 @@ pub(crate) mod test_util {
                 views.push(StringView::new_outline(b, 0, off));
             }
         }
-        ColumnVector::new(
+        ColumnVector::with_validity(
             LogicalType::Utf8,
             ColumnData::StringView {
                 views,
@@ -566,7 +615,30 @@ pub(crate) mod test_util {
                     BufferBackingList::One(BufferBacking::from_vec(arena))
                 },
             },
+            validity,
         )
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn variant_col_from_scalars(vals: &[ScalarValue]) -> ColumnVector<'static> {
+        let mut vc = VariantColumn::with_capacity(vals.len());
+        let mut raw = Vec::new();
+        let mut arena = Vec::new();
+        for sv in vals {
+            raw.clear();
+            variant_enc::encode_scalar(&mut raw, sv);
+            if let Some(inline) = StringView::try_new_inline(&raw) {
+                vc.values.push(inline);
+            } else {
+                let off = arena.len() as u32;
+                arena.extend_from_slice(&raw);
+                vc.values.push(StringView::new_outline(&raw, 0, off));
+            }
+        }
+        if !arena.is_empty() {
+            let _ = vc.buffers.push(BufferBacking::from_vec(arena));
+        }
+        ColumnVector::new(LogicalType::Variant, ColumnData::Variant(Box::new(vc)))
     }
 }
 

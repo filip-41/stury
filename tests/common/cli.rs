@@ -2,9 +2,9 @@
 
 #![allow(dead_code)]
 
-use std::io::Write;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Output, Stdio};
 
 use stury::formats::json as fjson;
 use stury::model::columnar::ScalarValue;
@@ -200,6 +200,80 @@ pub fn json_field<'a>(v: &'a ScalarValue, key: &str) -> &'a ScalarValue {
         .find(|(k, _)| k.as_ref() == key)
         .unwrap_or_else(|| panic!("missing key '{key}' in {v:?}"))
         .1
+}
+
+pub fn json_path<'a>(mut v: &'a ScalarValue, path: &[&str]) -> &'a ScalarValue {
+    for &key in path {
+        v = json_field(v, key);
+    }
+    v
+}
+
+pub struct LspClient {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+}
+
+impl LspClient {
+    pub fn spawn(args: &[&str]) -> Self {
+        let mut child = Command::new(stury_bin())
+            .args(args)
+            .env_remove("STURY_CONFIG")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn stury lsp");
+        let stdin = child.stdin.take().unwrap();
+        let stdout = BufReader::new(child.stdout.take().unwrap());
+        Self {
+            child,
+            stdin,
+            stdout,
+        }
+    }
+
+    pub fn send(&mut self, json: &str) {
+        write!(self.stdin, "Content-Length: {}\r\n\r\n{json}", json.len()).unwrap();
+        self.stdin.flush().unwrap();
+    }
+
+    pub fn recv(&mut self) -> ScalarValue {
+        let mut clen = None;
+        loop {
+            let mut line = String::new();
+            let n = self.stdout.read_line(&mut line).expect("read header line");
+            assert!(n > 0, "unexpected EOF from stury lsp");
+            let trimmed = line.trim_end_matches(['\r', '\n']);
+            if trimmed.is_empty() {
+                break;
+            }
+            if let Some(rest) = trimmed.strip_prefix("Content-Length:") {
+                clen = Some(rest.trim().parse::<usize>().unwrap());
+            }
+        }
+        let len = clen.expect("missing Content-Length header");
+        let mut body = vec![0u8; len];
+        self.stdout.read_exact(&mut body).expect("read body");
+        let body_str = String::from_utf8(body).expect("utf8 lsp body");
+        parse_json_scalar(&body_str)
+    }
+
+    pub fn wait_code(mut self) -> i32 {
+        drop(self.stdin);
+        self.child.wait().unwrap().code().unwrap_or(-1)
+    }
+
+    pub fn shutdown_and_exit(mut self, shutdown_id: i64) {
+        self.send(&format!(
+            r#"{{"jsonrpc":"2.0","id":{shutdown_id},"method":"shutdown","params":null}}"#
+        ));
+        let sd = self.recv();
+        assert_eq!(json_field(&sd, "result"), &ScalarValue::Null);
+        self.send(r#"{"jsonrpc":"2.0","method":"exit","params":null}"#);
+        assert_eq!(self.wait_code(), 0);
+    }
 }
 
 pub fn cli_json(args: &[&str], stdin: Option<&[u8]>) -> ScalarValue {

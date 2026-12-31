@@ -628,61 +628,105 @@ fn map_pack_err(err: PackError) -> AvroError {
     }
 }
 
+#[inline(always)]
+fn read_avro_decimal_raw<'a>(
+    cur: &mut AvroCursor<'a>,
+    eff_ty: &AvroType,
+) -> Result<&'a [u8], AvroError> {
+    match eff_ty {
+        AvroType::Fixed(f) => cur.read_exact(f.size),
+        _ => cur.read_bytes(),
+    }
+}
+
+pub(crate) struct PrimCol<T> {
+    vals: Vec<T>,
+    val: ValidityBitmap,
+    has_null: bool,
+    lease: BudgetLease,
+}
+
+impl<T: Default> PrimCol<T> {
+    #[inline(always)]
+    fn new(cap: usize, budget: Option<&Arc<dyn BudgetAccount>>) -> Result<Self, AvroError> {
+        let bm_bytes = cap.div_ceil(64).saturating_mul(8);
+        let need = cap
+            .checked_mul(core::mem::size_of::<T>())
+            .and_then(|n| n.checked_add(bm_bytes))
+            .ok_or(AvroError::OutOfMemory)?;
+        let mut lease = BudgetLease::new(budget);
+        lease.try_grow_or(need, AvroError::OutOfMemory)?;
+        let mut vals = Vec::new();
+        vals.try_reserve_exact(cap)
+            .map_err(|_| AvroError::OutOfMemory)?;
+        Ok(Self {
+            vals,
+            val: ValidityBitmap::with_capacity(cap),
+            has_null: false,
+            lease,
+        })
+    }
+
+    #[inline(always)]
+    fn push_null(&mut self) {
+        self.vals.push(T::default());
+        self.val.push(false);
+        self.has_null = true;
+    }
+
+    #[inline(always)]
+    fn push(&mut self, v: T) {
+        self.vals.push(v);
+        self.val.push(true);
+    }
+
+    #[inline(always)]
+    fn finish(
+        self,
+        lt: LogicalType,
+        wrap: impl FnOnce(Vec<T>) -> ColumnData<'static>,
+    ) -> ColumnVector<'static> {
+        let Self {
+            vals,
+            val,
+            has_null,
+            lease,
+        } = self;
+        drop(lease);
+        ColumnVector::with_validity(lt, wrap(vals), has_null.then_some(val))
+    }
+}
+
 /// Typed per-column accumulator guaranteeing every emitted `VectorBatch` strictly matches the
 /// declared [`LogicalType`].
 pub(crate) enum ColBuilder {
     Null {
         len: usize,
     },
-    Bool {
-        vals: Vec<u8>,
-        val: ValidityBitmap,
-        has_null: bool,
-        lease: BudgetLease,
-    },
+    Bool(PrimCol<u8>),
     I32 {
         lt: LogicalType,
-        vals: Vec<i32>,
-        val: ValidityBitmap,
-        has_null: bool,
-        lease: BudgetLease,
+        col: PrimCol<i32>,
     },
     I64 {
         lt: LogicalType,
-        vals: Vec<i64>,
-        val: ValidityBitmap,
-        has_null: bool,
-        lease: BudgetLease,
+        col: PrimCol<i64>,
     },
-    F64 {
-        vals: Vec<f64>,
-        val: ValidityBitmap,
-        has_null: bool,
-        lease: BudgetLease,
-    },
+    F64(PrimCol<f64>),
     DecI32 {
         lt: LogicalType,
         prec: u8,
-        vals: Vec<i32>,
-        val: ValidityBitmap,
-        has_null: bool,
-        lease: BudgetLease,
+        col: PrimCol<i32>,
     },
     DecI64 {
         lt: LogicalType,
         prec: u8,
-        vals: Vec<i64>,
-        val: ValidityBitmap,
-        has_null: bool,
-        lease: BudgetLease,
+        col: PrimCol<i64>,
     },
     DecI128 {
         lt: LogicalType,
         prec: u8,
-        vals: Vec<i128>,
-        val: ValidityBitmap,
-        has_null: bool,
-        lease: BudgetLease,
+        col: PrimCol<i128>,
     },
     Str {
         lt: LogicalType,
@@ -713,108 +757,42 @@ impl ColBuilder {
     ) -> Result<Self, AvroError> {
         let lt = ty.logical_type();
         let inner = ty.as_nullable_union().map_or(ty, |(_, t)| t);
-        let bm_bytes = cap.div_ceil(64).saturating_mul(8);
-        let make_lease = |elem_sz: usize, extra: usize| -> Result<BudgetLease, AvroError> {
-            let need = cap
-                .checked_mul(elem_sz)
-                .and_then(|n| n.checked_add(extra))
-                .ok_or(AvroError::OutOfMemory)?;
-            let mut lease = BudgetLease::new(budget.as_ref());
-            lease.try_grow_or(need, AvroError::OutOfMemory)?;
-            Ok(lease)
-        };
+        let b = budget.as_ref();
         Ok(match (&lt, inner) {
             (LogicalType::Null, AvroType::Null) => Self::Null { len: 0 },
-            (LogicalType::Bool, AvroType::Boolean) => {
-                let lease = make_lease(1, bm_bytes)?;
-                let mut vals = Vec::new();
-                vals.try_reserve_exact(cap)
-                    .map_err(|_| AvroError::OutOfMemory)?;
-                Self::Bool {
-                    vals,
-                    val: ValidityBitmap::with_capacity(cap),
-                    has_null: false,
-                    lease,
-                }
-            }
-            (LogicalType::Int32 | LogicalType::Date32, AvroType::Int(_)) => {
-                let lease = make_lease(4, bm_bytes)?;
-                let mut vals = Vec::new();
-                vals.try_reserve_exact(cap)
-                    .map_err(|_| AvroError::OutOfMemory)?;
-                Self::I32 {
-                    lt,
-                    vals,
-                    val: ValidityBitmap::with_capacity(cap),
-                    has_null: false,
-                    lease,
-                }
-            }
+            (LogicalType::Bool, AvroType::Boolean) => Self::Bool(PrimCol::new(cap, b)?),
+            (LogicalType::Int32 | LogicalType::Date32, AvroType::Int(_)) => Self::I32 {
+                lt,
+                col: PrimCol::new(cap, b)?,
+            },
             (LogicalType::Int64 | LogicalType::Timestamp64 { .. }, AvroType::Long(_)) => {
-                let lease = make_lease(8, bm_bytes)?;
-                let mut vals = Vec::new();
-                vals.try_reserve_exact(cap)
-                    .map_err(|_| AvroError::OutOfMemory)?;
                 Self::I64 {
                     lt,
-                    vals,
-                    val: ValidityBitmap::with_capacity(cap),
-                    has_null: false,
-                    lease,
+                    col: PrimCol::new(cap, b)?,
                 }
             }
             (LogicalType::Float64, AvroType::Float | AvroType::Double) => {
-                let lease = make_lease(8, bm_bytes)?;
-                let mut vals = Vec::new();
-                vals.try_reserve_exact(cap)
-                    .map_err(|_| AvroError::OutOfMemory)?;
-                Self::F64 {
-                    vals,
-                    val: ValidityBitmap::with_capacity(cap),
-                    has_null: false,
-                    lease,
-                }
+                Self::F64(PrimCol::new(cap, b)?)
             }
             (LogicalType::Decimal { precision, .. }, AvroType::Bytes(_) | AvroType::Fixed(_)) => {
                 let prec = *precision;
                 if prec <= 9 {
-                    let lease = make_lease(4, bm_bytes)?;
-                    let mut vals = Vec::new();
-                    vals.try_reserve_exact(cap)
-                        .map_err(|_| AvroError::OutOfMemory)?;
                     Self::DecI32 {
                         lt,
                         prec,
-                        vals,
-                        val: ValidityBitmap::with_capacity(cap),
-                        has_null: false,
-                        lease,
+                        col: PrimCol::new(cap, b)?,
                     }
                 } else if prec <= 18 {
-                    let lease = make_lease(8, bm_bytes)?;
-                    let mut vals = Vec::new();
-                    vals.try_reserve_exact(cap)
-                        .map_err(|_| AvroError::OutOfMemory)?;
                     Self::DecI64 {
                         lt,
                         prec,
-                        vals,
-                        val: ValidityBitmap::with_capacity(cap),
-                        has_null: false,
-                        lease,
+                        col: PrimCol::new(cap, b)?,
                     }
                 } else {
-                    let lease = make_lease(16, bm_bytes)?;
-                    let mut vals = Vec::new();
-                    vals.try_reserve_exact(cap)
-                        .map_err(|_| AvroError::OutOfMemory)?;
                     Self::DecI128 {
                         lt,
                         prec,
-                        vals,
-                        val: ValidityBitmap::with_capacity(cap),
-                        has_null: false,
-                        lease,
+                        col: PrimCol::new(cap, b)?,
                     }
                 }
             }
@@ -836,7 +814,11 @@ impl ColBuilder {
                 budget,
             },
             _ => {
-                let lease = make_lease(core::mem::size_of::<ScalarValue>(), 0)?;
+                let need = cap
+                    .checked_mul(core::mem::size_of::<ScalarValue>())
+                    .ok_or(AvroError::OutOfMemory)?;
+                let mut lease = BudgetLease::new(b);
+                lease.try_grow_or(need, AvroError::OutOfMemory)?;
                 let mut scalars = Vec::new();
                 scalars
                     .try_reserve_exact(cap)
@@ -873,68 +855,11 @@ impl ColBuilder {
         if is_null {
             match self {
                 Self::Null { len } => *len += 1,
-                Self::Bool {
-                    vals,
-                    val,
-                    has_null,
-                    ..
-                } => {
-                    vals.push(0);
-                    val.push(false);
-                    *has_null = true;
-                }
-                Self::I32 {
-                    vals,
-                    val,
-                    has_null,
-                    ..
-                }
-                | Self::DecI32 {
-                    vals,
-                    val,
-                    has_null,
-                    ..
-                } => {
-                    vals.push(0);
-                    val.push(false);
-                    *has_null = true;
-                }
-                Self::I64 {
-                    vals,
-                    val,
-                    has_null,
-                    ..
-                }
-                | Self::DecI64 {
-                    vals,
-                    val,
-                    has_null,
-                    ..
-                } => {
-                    vals.push(0);
-                    val.push(false);
-                    *has_null = true;
-                }
-                Self::DecI128 {
-                    vals,
-                    val,
-                    has_null,
-                    ..
-                } => {
-                    vals.push(0);
-                    val.push(false);
-                    *has_null = true;
-                }
-                Self::F64 {
-                    vals,
-                    val,
-                    has_null,
-                    ..
-                } => {
-                    vals.push(0.0);
-                    val.push(false);
-                    *has_null = true;
-                }
+                Self::Bool(c) => c.push_null(),
+                Self::I32 { col, .. } | Self::DecI32 { col, .. } => col.push_null(),
+                Self::I64 { col, .. } | Self::DecI64 { col, .. } => col.push_null(),
+                Self::DecI128 { col, .. } => col.push_null(),
+                Self::F64(c) => c.push_null(),
                 Self::Str {
                     packer,
                     val,
@@ -967,55 +892,24 @@ impl ColBuilder {
 
         match self {
             Self::Null { len } => *len += 1,
-            Self::Bool { vals, val, .. } => {
-                vals.push(u8::from(cur.read_bool()?));
-                val.push(true);
+            Self::Bool(c) => c.push(u8::from(cur.read_bool()?)),
+            Self::I32 { col, .. } => col.push(cur.read_i32()?),
+            Self::I64 { col, .. } => col.push(cur.read_i64()?),
+            Self::F64(c) => c.push(match eff_ty {
+                AvroType::Float => cur.read_f32()?,
+                _ => cur.read_f64()?,
+            }),
+            Self::DecI32 { prec, col, .. } => {
+                let raw = read_avro_decimal_raw(cur, eff_ty)?;
+                col.push(decode_decimal_be(raw, *prec)? as i32);
             }
-            Self::I32 { vals, val, .. } => {
-                vals.push(cur.read_i32()?);
-                val.push(true);
+            Self::DecI64 { prec, col, .. } => {
+                let raw = read_avro_decimal_raw(cur, eff_ty)?;
+                col.push(decode_decimal_be(raw, *prec)? as i64);
             }
-            Self::I64 { vals, val, .. } => {
-                vals.push(cur.read_i64()?);
-                val.push(true);
-            }
-            Self::F64 { vals, val, .. } => {
-                let v = match eff_ty {
-                    AvroType::Float => cur.read_f32()?,
-                    _ => cur.read_f64()?,
-                };
-                vals.push(v);
-                val.push(true);
-            }
-            Self::DecI32 {
-                prec, vals, val, ..
-            } => {
-                let raw = match eff_ty {
-                    AvroType::Fixed(f) => cur.read_exact(f.size)?,
-                    _ => cur.read_bytes()?,
-                };
-                vals.push(decode_decimal_be(raw, *prec)? as i32);
-                val.push(true);
-            }
-            Self::DecI64 {
-                prec, vals, val, ..
-            } => {
-                let raw = match eff_ty {
-                    AvroType::Fixed(f) => cur.read_exact(f.size)?,
-                    _ => cur.read_bytes()?,
-                };
-                vals.push(decode_decimal_be(raw, *prec)? as i64);
-                val.push(true);
-            }
-            Self::DecI128 {
-                prec, vals, val, ..
-            } => {
-                let raw = match eff_ty {
-                    AvroType::Fixed(f) => cur.read_exact(f.size)?,
-                    _ => cur.read_bytes()?,
-                };
-                vals.push(decode_decimal_be(raw, *prec)?);
-                val.push(true);
+            Self::DecI128 { prec, col, .. } => {
+                let raw = read_avro_decimal_raw(cur, eff_ty)?;
+                col.push(decode_decimal_be(raw, *prec)?);
             }
             Self::Str {
                 packer,
@@ -1106,105 +1000,15 @@ impl ColBuilder {
                 },
                 (len > 0).then(|| ValidityBitmap::all_null(len)),
             )),
-            Self::Bool {
-                vals,
-                val,
-                has_null,
-                lease,
-            } => {
-                drop(lease);
-                Ok(ColumnVector::with_validity(
-                    LogicalType::Bool,
-                    ColumnData::FlatBool(vals),
-                    has_null.then_some(val),
-                ))
+            Self::Bool(c) => Ok(c.finish(LogicalType::Bool, ColumnData::FlatBool)),
+            Self::I32 { lt, col } | Self::DecI32 { lt, col, .. } => {
+                Ok(col.finish(lt, ColumnData::FlatI32))
             }
-            Self::I32 {
-                lt,
-                vals,
-                val,
-                has_null,
-                lease,
-            } => {
-                drop(lease);
-                Ok(ColumnVector::with_validity(
-                    lt,
-                    ColumnData::FlatI32(vals),
-                    has_null.then_some(val),
-                ))
+            Self::I64 { lt, col } | Self::DecI64 { lt, col, .. } => {
+                Ok(col.finish(lt, ColumnData::FlatI64))
             }
-            Self::I64 {
-                lt,
-                vals,
-                val,
-                has_null,
-                lease,
-            } => {
-                drop(lease);
-                Ok(ColumnVector::with_validity(
-                    lt,
-                    ColumnData::FlatI64(vals),
-                    has_null.then_some(val),
-                ))
-            }
-            Self::F64 {
-                vals,
-                val,
-                has_null,
-                lease,
-            } => {
-                drop(lease);
-                Ok(ColumnVector::with_validity(
-                    LogicalType::Float64,
-                    ColumnData::FlatF64(vals),
-                    has_null.then_some(val),
-                ))
-            }
-            Self::DecI32 {
-                lt,
-                vals,
-                val,
-                has_null,
-                lease,
-                ..
-            } => {
-                drop(lease);
-                Ok(ColumnVector::with_validity(
-                    lt,
-                    ColumnData::FlatI32(vals),
-                    has_null.then_some(val),
-                ))
-            }
-            Self::DecI64 {
-                lt,
-                vals,
-                val,
-                has_null,
-                lease,
-                ..
-            } => {
-                drop(lease);
-                Ok(ColumnVector::with_validity(
-                    lt,
-                    ColumnData::FlatI64(vals),
-                    has_null.then_some(val),
-                ))
-            }
-            Self::DecI128 {
-                lt,
-                vals,
-                val,
-                has_null,
-                lease,
-                ..
-            } => {
-                drop(lease);
-                Ok(ColumnVector::with_validity(
-                    lt,
-                    ColumnData::FlatI128(vals),
-                    has_null.then_some(val),
-                ))
-            }
+            Self::F64(c) => Ok(c.finish(LogicalType::Float64, ColumnData::FlatF64)),
+            Self::DecI128 { lt, col, .. } => Ok(col.finish(lt, ColumnData::FlatI128)),
             Self::Str {
                 lt,
                 packer,

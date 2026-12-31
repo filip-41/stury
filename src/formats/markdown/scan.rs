@@ -1138,95 +1138,44 @@ pub fn scan_markdown_read_at(
     Ok(finished_sink.index)
 }
 
-pub(super) fn probe_frontmatter_read_at(
-    ra: &dyn ReadAt,
-    opts: &MarkdownOptions,
+fn probe_frontmatter_open(
+    probe: &[u8],
     total_len: u64,
-) -> Result<Option<(FrontmatterSpan, u64, u32)>, MarkdownError> {
-    if !opts.frontmatter || total_len == 0 {
-        return Ok(None);
-    }
-    let init_len = total_len.min(MAX_FRONTMATTER_BYTES as u64) as usize;
-    let mut owned_probe = Vec::new();
-    let (probe, bom_off, fk, body_start, search_end): (
-        &[u8],
-        usize,
-        FrontmatterKind,
-        usize,
-        usize,
-    ) = if let Some(all) = ra.as_slice() {
-        let bom_off = if all.starts_with(b"\xEF\xBB\xBF") {
-            3
-        } else {
-            0
-        };
-        if bom_off >= init_len {
-            return Ok(None);
-        }
-        let ls0 = kern_md::scan_line_end(&all[bom_off..init_len]);
-        if ls0.end == kern_md::LineEnd::Eof
-            || (ls0.end == kern_md::LineEnd::Cr
-                && bom_off + ls0.total_len == init_len
-                && (init_len as u64) < total_len)
-        {
-            return Ok(None);
-        }
-        let Ok(first_line) = core::str::from_utf8(&all[bom_off..bom_off + ls0.content_len]) else {
-            return Ok(None);
-        };
-        let Some(fk) = FrontmatterKind::open_match(first_line) else {
-            return Ok(None);
-        };
-        let body_start = bom_off + ls0.total_len;
-        let search_end = body_start
-            .saturating_add(MAX_FRONTMATTER_BYTES)
-            .min(all.len());
-        (all, bom_off, fk, body_start, search_end)
+) -> Option<(usize, FrontmatterKind, usize, usize)> {
+    let bom_off = if probe.starts_with(b"\xEF\xBB\xBF") {
+        3
     } else {
-        owned_probe
-            .try_reserve_exact(init_len)
-            .map_err(|_| MarkdownError::OutOfMemory)?;
-        owned_probe.resize(init_len, 0);
-        ra.read_exact_at(0, &mut owned_probe)
-            .map_err(MarkdownError::Io)?;
-        let bom_off = if owned_probe.starts_with(b"\xEF\xBB\xBF") {
-            3
-        } else {
-            0
-        };
-        if bom_off >= owned_probe.len() {
-            return Ok(None);
-        }
-        let ls0 = kern_md::scan_line_end(&owned_probe[bom_off..]);
-        if ls0.end == kern_md::LineEnd::Eof
-            || (ls0.end == kern_md::LineEnd::Cr
-                && bom_off + ls0.total_len == init_len
-                && (init_len as u64) < total_len)
-        {
-            return Ok(None);
-        }
-        let Ok(first_line) = core::str::from_utf8(&owned_probe[bom_off..bom_off + ls0.content_len])
-        else {
-            return Ok(None);
-        };
-        let Some(fk) = FrontmatterKind::open_match(first_line) else {
-            return Ok(None);
-        };
-        let body_start = bom_off + ls0.total_len;
-        let search_end = (body_start as u64)
-            .saturating_add(MAX_FRONTMATTER_BYTES as u64)
-            .min(total_len) as usize;
-        if search_end > owned_probe.len() {
-            let old_len = owned_probe.len();
-            owned_probe
-                .try_reserve_exact(search_end - old_len)
-                .map_err(|_| MarkdownError::OutOfMemory)?;
-            owned_probe.resize(search_end, 0);
-            ra.read_exact_at(old_len as u64, &mut owned_probe[old_len..search_end])
-                .map_err(MarkdownError::Io)?;
-        }
-        (&owned_probe, bom_off, fk, body_start, search_end)
+        0
     };
+    let init_len = probe.len().min(MAX_FRONTMATTER_BYTES);
+    if bom_off >= init_len {
+        return None;
+    }
+    let ls0 = kern_md::scan_line_end(&probe[bom_off..init_len]);
+    if ls0.end == kern_md::LineEnd::Eof
+        || (ls0.end == kern_md::LineEnd::Cr
+            && bom_off + ls0.total_len == init_len
+            && (init_len as u64) < total_len)
+    {
+        return None;
+    }
+    let first_line = core::str::from_utf8(&probe[bom_off..bom_off + ls0.content_len]).ok()?;
+    let fk = FrontmatterKind::open_match(first_line)?;
+    let body_start = bom_off + ls0.total_len;
+    let search_end = (body_start as u64)
+        .saturating_add(MAX_FRONTMATTER_BYTES as u64)
+        .min(total_len) as usize;
+    Some((bom_off, fk, body_start, search_end))
+}
+
+fn probe_frontmatter_body(
+    probe: &[u8],
+    total_len: u64,
+    bom_off: usize,
+    fk: FrontmatterKind,
+    body_start: usize,
+    search_end: usize,
+) -> Option<(FrontmatterKind, FrontmatterSpan, u64, u32)> {
     let (close_a, close_b) = fk.close_delims();
     let mut scan = body_start;
     let mut body_lines: Vec<&str> = Vec::new();
@@ -1235,9 +1184,7 @@ pub(super) fn probe_frontmatter_read_at(
         if (search_end as u64) < total_len && ls.end == kern_md::LineEnd::Eof {
             break;
         }
-        let Ok(s) = core::str::from_utf8(&probe[scan..scan + ls.content_len]) else {
-            break;
-        };
+        let s = core::str::from_utf8(&probe[scan..scan + ls.content_len]).ok()?;
         let t = s.trim_end_matches([' ', '\t']);
         let truncated_at_limit = (search_end as u64) < total_len
             && ls.end == kern_md::LineEnd::Cr
@@ -1253,7 +1200,8 @@ pub(super) fn probe_frontmatter_read_at(
                 if body_end > body_start && probe[body_end - 1] == b'\r' {
                     body_end -= 1;
                 }
-                return Ok(Some((
+                return Some((
+                    fk,
                     FrontmatterSpan {
                         lang: fk.lang(),
                         byte_start: bom_off as u64,
@@ -1265,7 +1213,7 @@ pub(super) fn probe_frontmatter_read_at(
                     },
                     byte_end,
                     line_end + 1,
-                )));
+                ));
             }
             break;
         }
@@ -1275,7 +1223,54 @@ pub(super) fn probe_frontmatter_read_at(
             break;
         }
     }
-    Ok(None)
+    None
+}
+
+pub(super) fn probe_frontmatter_slice(
+    src: &[u8],
+) -> Option<(FrontmatterKind, FrontmatterSpan, u64, u32)> {
+    let total_len = src.len() as u64;
+    let (bom_off, fk, body_start, search_end) = probe_frontmatter_open(src, total_len)?;
+    probe_frontmatter_body(src, total_len, bom_off, fk, body_start, search_end)
+}
+
+pub(super) fn probe_frontmatter_read_at(
+    ra: &dyn ReadAt,
+    opts: &MarkdownOptions,
+    total_len: u64,
+) -> Result<Option<(FrontmatterSpan, u64, u32)>, MarkdownError> {
+    if !opts.frontmatter || total_len == 0 {
+        return Ok(None);
+    }
+    if let Some(all) = ra.as_slice() {
+        return Ok(probe_frontmatter_slice(all).map(|(_, fm, next_b, next_l)| (fm, next_b, next_l)));
+    }
+    let init_len = total_len.min(MAX_FRONTMATTER_BYTES as u64) as usize;
+    let mut owned_probe = Vec::new();
+    owned_probe
+        .try_reserve_exact(init_len)
+        .map_err(|_| MarkdownError::OutOfMemory)?;
+    owned_probe.resize(init_len, 0);
+    ra.read_exact_at(0, &mut owned_probe)
+        .map_err(MarkdownError::Io)?;
+    let Some((bom_off, fk, body_start, search_end)) =
+        probe_frontmatter_open(&owned_probe, total_len)
+    else {
+        return Ok(None);
+    };
+    if search_end > owned_probe.len() {
+        let old_len = owned_probe.len();
+        owned_probe
+            .try_reserve_exact(search_end - old_len)
+            .map_err(|_| MarkdownError::OutOfMemory)?;
+        owned_probe.resize(search_end, 0);
+        ra.read_exact_at(old_len as u64, &mut owned_probe[old_len..search_end])
+            .map_err(MarkdownError::Io)?;
+    }
+    Ok(
+        probe_frontmatter_body(&owned_probe, total_len, bom_off, fk, body_start, search_end)
+            .map(|(_, fm, next_b, next_l)| (fm, next_b, next_l)),
+    )
 }
 
 pub(super) struct SubReadAt<'a> {

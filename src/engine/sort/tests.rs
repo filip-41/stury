@@ -2,16 +2,18 @@ use super::super::budget::BudgetPool;
 use super::super::pipeline::CollectBatchSink;
 use super::merge::{kway_merge_spill_runs_into_sink, spill_batches_multiplexed};
 use super::*;
-use crate::engine::test_util::col_i64;
-use crate::host::{InlineExecutor, NeverCancel};
+use crate::engine::test_util::{CountingSpillIo, col_i64, i64_batch_seq};
+use crate::engine::{BatchSliceSource, EngineConfig, PipelineGraph, Sink};
+use crate::host::{InlineExecutor, MemSpillIo, NeverCancel, NoopClock, SpillIo};
 use crate::model::columnar::{
-    OwnedBatch, StringView, ValidityBitmap, VariantColumn, VariantMetadataBuilder, variant_enc,
+    BufferBacking, BufferBackingList, OwnedBatch, StringView, TimeUnit, ValidityBitmap,
+    VariantColumn, VariantMetadataBuilder, variant_enc,
 };
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+use core::sync::atomic::Ordering as AtomicOrdering;
 
 #[test]
 fn bit_skipping_radix_sort_and_topk_nulls_and_ties() {
@@ -71,9 +73,7 @@ fn bit_skipping_radix_sort_and_topk_nulls_and_ties() {
 
 #[test]
 fn cmp_scalars_cross_type_numerics_are_exact() {
-    let asc = SortKey::asc(0);
-    let f = ScalarValue::Float64;
-    let i = ScalarValue::Int64;
+    let (asc, f, i) = (SortKey::asc(0), ScalarValue::Float64, ScalarValue::Int64);
     for (a, b, mode, exp) in [
         (i(2), f(1.5), CmpMode::JqTotalOrder, Ordering::Greater),
         (i(1), f(1.5), CmpMode::JqTotalOrder, Ordering::Less),
@@ -106,24 +106,23 @@ fn cmp_scalars_cross_type_numerics_are_exact() {
 
 #[test]
 fn external_kway_sort_spill_with_variant_keys_matches_in_memory() {
-    use crate::engine::{BatchSliceSource, EngineConfig, PipelineGraph, Sink};
-    use crate::host::{MemSpillIo, NoopClock, SpillIo};
-
-    let n_batches = if cfg!(miri) { 4usize } else { 10usize };
-    let per_batch = if cfg!(miri) { 32usize } else { 200usize };
-
+    let (n_batches, per_batch) = if cfg!(miri) {
+        (4usize, 32usize)
+    } else {
+        (10usize, 200usize)
+    };
     let mut mb = VariantMetadataBuilder::with_seed(5);
     let k_n = mb.intern(b"n");
     let (meta, rm) = mb.finish();
 
     let mut batches = Vec::with_capacity(n_batches);
     for bi in 0..n_batches {
-        let mut arena = Vec::new();
-        let mut v_views = Vec::with_capacity(per_batch);
-        let mut ids = Vec::with_capacity(per_batch);
-        let mut bm = ValidityBitmap::all_valid(per_batch);
-        let mut any_null = false;
-
+        let (mut arena, mut v_views, mut ids) = (
+            Vec::new(),
+            Vec::with_capacity(per_batch),
+            Vec::with_capacity(per_batch),
+        );
+        let (mut bm, mut any_null) = (ValidityBitmap::all_valid(per_batch), false);
         for i in 0..per_batch {
             let g = (bi * per_batch + i) as i64;
             ids.push(g);
@@ -155,13 +154,10 @@ fn external_kway_sort_spill_with_variant_keys_matches_in_memory() {
                 }
             }
         }
-
         let var_bufs = if arena.is_empty() {
-            crate::model::columnar::BufferBackingList::Empty
+            BufferBackingList::Empty
         } else {
-            crate::model::columnar::BufferBackingList::One(
-                crate::model::columnar::BufferBacking::from_vec(arena),
-            )
+            BufferBackingList::One(BufferBacking::from_vec(arena))
         };
         let mut var_col = ColumnVector::new(
             LogicalType::Variant,
@@ -172,19 +168,11 @@ fn external_kway_sort_spill_with_variant_keys_matches_in_memory() {
             ))),
         );
         var_col.set_arrow_validity(any_null.then_some(bm));
-
-        batches.push(VectorBatch {
-            columns: vec![
-                var_col,
-                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(ids)),
-            ],
-            sel: None,
-            raw_len: per_batch,
-            batch_seq: bi as u64,
-            batch_sub_seq: 0,
-            outlier_mask: None,
-            outlier_rows: None,
-        });
+        batches.push(VectorBatch::dense(
+            vec![var_col, col_i64(ids)],
+            per_batch,
+            bi as u64,
+        ));
     }
 
     let keys = vec![
@@ -195,60 +183,58 @@ fn external_kway_sort_spill_with_variant_keys_matches_in_memory() {
         },
         SortKey::asc(1),
     ];
-
-    // Unspilled reference sort.
-    let src_ref = BatchSliceSource::from_batches(&batches);
     let (ref_out, _) = PipelineGraph::new()
         .with_sink(Sink::Sort(keys.clone()))
-        .execute(&src_ref, &InlineExecutor, &NeverCancel, &NoopClock)
+        .execute(
+            &BatchSliceSource::from_batches(&batches),
+            &InlineExecutor,
+            &NeverCancel,
+            &NoopClock,
+        )
         .unwrap();
 
-    // Tight-budget external k-way spill sort.
     let spill = Arc::new(MemSpillIo::new(32 << 20));
-    let tight_limit = if cfg!(miri) { 2 * 1024 } else { 12 * 1024 };
-    let pool = Arc::new(BudgetPool::new(tight_limit, Some(Arc::clone(&spill) as _)));
+    let pool = Arc::new(BudgetPool::new(
+        if cfg!(miri) { 2 * 1024 } else { 12 * 1024 },
+        Some(Arc::clone(&spill) as _),
+    ));
     let cfg = EngineConfig {
         budget_pool: Some(Arc::clone(&pool)),
         ..EngineConfig::default()
     };
-    let src_spill = BatchSliceSource::from_batches(&batches);
     let (spill_out, prof) = PipelineGraph::with_config(cfg)
         .with_sink(Sink::Sort(keys))
-        .execute(&src_spill, &InlineExecutor, &NeverCancel, &NoopClock)
+        .execute(
+            &BatchSliceSource::from_batches(&batches),
+            &InlineExecutor,
+            &NeverCancel,
+            &NoopClock,
+        )
         .unwrap();
+    assert!(prof.ops.last().unwrap().spilled_bytes > 0);
+    assert_eq!((spill.spill_bytes(), pool.used()), (0, 0));
 
-    assert!(
-        prof.ops.last().unwrap().spilled_bytes > 0,
-        "expected tight budget sort to spill sorted runs"
-    );
-    assert_eq!(spill.spill_bytes(), 0);
-    assert_eq!(pool.used(), 0);
-
-    let collect = |bs: &[OwnedBatch]| -> Vec<(ScalarValue, ScalarValue)> {
-        let mut rows = Vec::new();
-        for b in bs {
-            for r in 0..b.len() {
-                rows.push((
-                    b.columns[0].slice_row_typed_scalar(r),
-                    b.columns[1].slice_row_scalar(r),
-                ));
-            }
-        }
-        rows
+    let collect = |bs: &[OwnedBatch]| -> Vec<_> {
+        bs.iter()
+            .flat_map(|b| {
+                (0..b.len()).map(move |r| {
+                    (
+                        b.columns[0].slice_row_typed_scalar(r),
+                        b.columns[1].slice_row_scalar(r),
+                    )
+                })
+            })
+            .collect()
     };
-    let ref_rows = collect(&ref_out);
-    let spill_rows = collect(&spill_out);
-    assert_eq!(ref_rows.len(), n_batches * per_batch);
-    assert_eq!(ref_rows, spill_rows);
+    let (ref_rows, spill_rows) = (collect(&ref_out), collect(&spill_out));
+    assert_eq!(
+        (ref_rows.len(), &ref_rows),
+        (n_batches * per_batch, &spill_rows)
+    );
 }
 
 #[test]
 fn decimal_date32_timestamp64_external_sort_and_topk_preserve_values_and_order() {
-    use crate::engine::{BatchSliceSource, EngineConfig, PipelineGraph, Sink};
-    use crate::host::{MemSpillIo, NoopClock, SpillIo};
-    use crate::model::columnar::TimeUnit;
-
-    // Exercise Decimal(p <= 9) in FlatI32, Decimal(p <= 18) in FlatI64, Date32, and Timestamp64.
     let schema = [
         LogicalType::Decimal {
             precision: 9,
@@ -264,130 +250,115 @@ fn decimal_date32_timestamp64_external_sort_and_topk_preserve_values_and_order()
             tz_id: 0,
         },
     ];
-
-    let mut batches = Vec::new();
-    let n_batches = if cfg!(miri) { 3usize } else { 8usize };
-    let per_batch = if cfg!(miri) { 16usize } else { 128usize };
-    for bi in 0..n_batches {
-        let mut d9 = Vec::with_capacity(per_batch);
-        let mut d18 = Vec::with_capacity(per_batch);
-        let mut dt = Vec::with_capacity(per_batch);
-        let mut ts = Vec::with_capacity(per_batch);
-        for i in 0..per_batch {
-            let g = (bi * per_batch + i) as i64;
-            let key = ((g * 73 + 17) % 1000) - 500;
-            d9.push((key * 100) as i32);
-            d18.push(key * 10_000 + g);
-            dt.push(19_000 + (key as i32));
-            ts.push(1_700_000_000_000_000i64 + key * 1_000 + g);
-        }
-        batches.push(VectorBatch {
-            columns: vec![
-                ColumnVector::new(schema[0].clone(), ColumnData::FlatI32(d9)),
-                ColumnVector::new(schema[1].clone(), ColumnData::FlatI64(d18)),
-                ColumnVector::new(schema[2].clone(), ColumnData::FlatI32(dt)),
-                ColumnVector::new(schema[3].clone(), ColumnData::FlatI64(ts)),
-            ],
-            sel: None,
-            raw_len: per_batch,
-            batch_seq: bi as u64,
-            batch_sub_seq: 0,
-            outlier_mask: None,
-            outlier_rows: None,
-        });
-    }
+    let (n_batches, per_batch) = if cfg!(miri) {
+        (3usize, 16usize)
+    } else {
+        (8usize, 128usize)
+    };
+    let batches: Vec<OwnedBatch> = (0..n_batches)
+        .map(|bi| {
+            let (mut d9, mut d18, mut dt, mut ts) = (
+                Vec::with_capacity(per_batch),
+                Vec::with_capacity(per_batch),
+                Vec::with_capacity(per_batch),
+                Vec::with_capacity(per_batch),
+            );
+            for i in 0..per_batch {
+                let g = (bi * per_batch + i) as i64;
+                let key = ((g * 73 + 17) % 1000) - 500;
+                d9.push((key * 100) as i32);
+                d18.push(key * 10_000 + g);
+                dt.push(19_000 + (key as i32));
+                ts.push(1_700_000_000_000_000i64 + key * 1_000 + g);
+            }
+            VectorBatch::dense(
+                vec![
+                    ColumnVector::new(schema[0].clone(), ColumnData::FlatI32(d9)),
+                    ColumnVector::new(schema[1].clone(), ColumnData::FlatI64(d18)),
+                    ColumnVector::new(schema[2].clone(), ColumnData::FlatI32(dt)),
+                    ColumnVector::new(schema[3].clone(), ColumnData::FlatI64(ts)),
+                ],
+                per_batch,
+                bi as u64,
+            )
+        })
+        .collect();
 
     let keys = vec![SortKey::asc(0), SortKey::desc(1)];
-
-    // External Sort under tight budget forces spill + k-way merge through scalars_rows_to_owned_batch.
     let spill = Arc::new(MemSpillIo::new(16 << 20));
-    let budget_bytes = if cfg!(miri) { 512 } else { 4 * 1024 };
-    let tight = Arc::new(BudgetPool::new(budget_bytes, Some(Arc::clone(&spill) as _)));
+    let tight = Arc::new(BudgetPool::new(
+        if cfg!(miri) { 512 } else { 4 * 1024 },
+        Some(Arc::clone(&spill) as _),
+    ));
     let cfg = EngineConfig {
         budget_pool: Some(Arc::clone(&tight)),
         ..EngineConfig::default()
     };
-    let src_sort = BatchSliceSource::from_batches(&batches);
     let (sorted_out, prof) = PipelineGraph::with_config(cfg)
         .with_sink(Sink::Sort(keys.clone()))
-        .execute(&src_sort, &InlineExecutor, &NeverCancel, &NoopClock)
+        .execute(
+            &BatchSliceSource::from_batches(&batches),
+            &InlineExecutor,
+            &NeverCancel,
+            &NoopClock,
+        )
         .unwrap();
     assert!(prof.ops.last().unwrap().spilled_bytes > 0);
-    assert_eq!(spill.spill_bytes(), 0);
-    assert_eq!(tight.used(), 0);
+    assert_eq!((spill.spill_bytes(), tight.used()), (0, 0));
 
-    // TopK over the same batches exercises `cmp_col_row_vs_scalar` + `TopKCollector::finish_with_budget`.
     let k_limit = 15usize;
     let topk_out = topk_batches(&batches, &keys, k_limit, CmpMode::Sql3vl).unwrap();
-
     let extract = |bs: &[OwnedBatch]| -> Vec<(i128, i128, i32, i64)> {
-        let mut out = Vec::new();
-        for b in bs {
-            for r in 0..b.len() {
-                let ScalarValue::Decimal128 { value: v9, .. } =
-                    b.columns[0].slice_row_typed_scalar(r)
-                else {
-                    panic!("expected Decimal128 for p=9");
-                };
-                let ScalarValue::Decimal128 { value: v18, .. } =
-                    b.columns[1].slice_row_typed_scalar(r)
-                else {
-                    panic!("expected Decimal128 for p=18");
-                };
-                let ScalarValue::Date32(d) = b.columns[2].slice_row_typed_scalar(r) else {
-                    panic!("expected Date32");
-                };
-                let ScalarValue::Timestamp64 { ticks, .. } = b.columns[3].slice_row_typed_scalar(r)
-                else {
-                    panic!("expected Timestamp64");
-                };
-                out.push((v9, v18, d, ticks));
-            }
-        }
-        out
+        bs.iter()
+            .flat_map(|b| {
+                (0..b.len()).map(move |r| {
+                    match (
+                        b.columns[0].slice_row_typed_scalar(r),
+                        b.columns[1].slice_row_typed_scalar(r),
+                        b.columns[2].slice_row_typed_scalar(r),
+                        b.columns[3].slice_row_typed_scalar(r),
+                    ) {
+                        (
+                            ScalarValue::Decimal128 { value: v9, .. },
+                            ScalarValue::Decimal128 { value: v18, .. },
+                            ScalarValue::Date32(d),
+                            ScalarValue::Timestamp64 { ticks, .. },
+                        ) => (v9, v18, d, ticks),
+                        other => panic!("unexpected row {other:?}"),
+                    }
+                })
+            })
+            .collect()
     };
 
-    let sorted_rows = extract(&sorted_out);
-    let topk_rows = extract(&topk_out);
-    assert_eq!(sorted_rows.len(), n_batches * per_batch);
-    assert_eq!(topk_rows.len(), k_limit);
-    // Decimals must not be zeroed and TopK must match the first K sorted rows identically.
+    let (sorted_rows, topk_rows) = (extract(&sorted_out), extract(&topk_out));
+    assert_eq!(
+        (sorted_rows.len(), topk_rows.len()),
+        (n_batches * per_batch, k_limit)
+    );
     assert!(sorted_rows.iter().any(|r| r.0 != 0 && r.1 != 0));
     assert_eq!(&sorted_rows[..k_limit], &topk_rows[..]);
     for w in sorted_rows.windows(2) {
         assert!(w[0].0 < w[1].0 || (w[0].0 == w[1].0 && w[0].1 >= w[1].1));
     }
 
-    // Verify cross-scale Decimal and distinct Date32 < Timestamp64 ordering in cmp_scalars.
     let asc = SortKey::asc(0);
+    let d9 = ScalarValue::Decimal128 {
+        value: 150,
+        precision: 9,
+        scale: 2,
+    };
+    let d18 = ScalarValue::Decimal128 {
+        value: 15_000,
+        precision: 18,
+        scale: 4,
+    };
     assert_eq!(
-        cmp_scalars(
-            &ScalarValue::Decimal128 {
-                value: 150,
-                precision: 9,
-                scale: 2,
-            },
-            &ScalarValue::Decimal128 {
-                value: 15_000,
-                precision: 18,
-                scale: 4,
-            },
-            &asc,
-            CmpMode::JqTotalOrder,
-        ),
+        cmp_scalars(&d9, &d18, &asc, CmpMode::JqTotalOrder),
         Ordering::Equal
     );
     assert_eq!(
-        cmp_scalars(
-            &ScalarValue::Int64(2),
-            &ScalarValue::Decimal128 {
-                value: 150,
-                precision: 9,
-                scale: 2,
-            },
-            &asc,
-            CmpMode::JqTotalOrder,
-        ),
+        cmp_scalars(&ScalarValue::Int64(2), &d9, &asc, CmpMode::JqTotalOrder),
         Ordering::Greater
     );
     assert_eq!(
@@ -396,10 +367,10 @@ fn decimal_date32_timestamp64_external_sort_and_topk_preserve_values_and_order()
             &ScalarValue::Timestamp64 {
                 ticks: 0,
                 tz_id: 0,
-                unit: TimeUnit::Nanosecond,
+                unit: TimeUnit::Nanosecond
             },
             &asc,
-            CmpMode::JqTotalOrder,
+            CmpMode::JqTotalOrder
         ),
         Ordering::Less
     );
@@ -407,22 +378,14 @@ fn decimal_date32_timestamp64_external_sort_and_topk_preserve_values_and_order()
 
 #[test]
 fn sort_fallback_multiplexes_runs_into_single_spill_file() {
-    use crate::engine::test_util::CountingSpillIo;
-    use crate::host::SpillIo;
-
     let spill = CountingSpillIo::new(32 << 20);
     let schema = vec![LogicalType::Int64];
     let batches: Vec<_> = (0..8u64)
         .map(|bi| {
-            let vals: Vec<i64> = (0..128i64)
-                .map(|i| 10_000 - (bi as i64 * 128 + i))
-                .collect();
-            VectorBatch::dense(
-                vec![ColumnVector::new(
-                    LogicalType::Int64,
-                    ColumnData::FlatI64(vals),
-                )],
-                128,
+            i64_batch_seq(
+                (0..128i64)
+                    .map(|i| 10_000 - (bi as i64 * 128 + i))
+                    .collect(),
                 bi,
             )
         })
@@ -439,12 +402,7 @@ fn sort_fallback_multiplexes_runs_into_single_spill_file() {
         &NeverCancel,
     )
     .unwrap();
-    assert!(runs.len() >= 2, "expected multiple runs");
-    assert_eq!(
-        spill.created.load(AtomicOrdering::Relaxed),
-        1,
-        "all runs in one flush must share 1 SpillFile"
-    );
+    assert!(runs.len() >= 2 && spill.created.load(AtomicOrdering::Relaxed) == 1);
     let pool = BudgetPool::new(64 * 1024, Some(Arc::clone(&spill) as _));
     let mut out_sink = CollectBatchSink::new();
     kway_merge_spill_runs_into_sink(
@@ -458,17 +416,16 @@ fn sort_fallback_multiplexes_runs_into_single_spill_file() {
         &mut out_sink,
     )
     .unwrap();
-    assert_eq!(out_sink.rows(), 8 * 128);
-    assert_eq!(spill.spill_bytes(), 0);
-    assert_eq!(pool.used(), 0);
+    assert_eq!(
+        (out_sink.rows(), spill.spill_bytes(), pool.used()),
+        (8 * 128, 0, 0)
+    );
 }
 
 #[test]
 fn cmp_col_non_null_across_respects_logical_type_scale_and_unit() {
     use super::cmp_col_non_null_across;
-    use crate::model::columnar::TimeUnit;
 
-    // Decimal(18, 2) 1.50 (raw 150) > Decimal(18, 4) 1.0000 (raw 10000).
     let dec_a = ColumnVector::new(
         LogicalType::Decimal {
             precision: 18,
@@ -488,7 +445,6 @@ fn cmp_col_non_null_across_respects_logical_type_scale_and_unit() {
         Ordering::Greater
     );
 
-    // Timestamp64(Second) 2s (raw 2) > Timestamp64(Millisecond) 1500ms (raw 1500).
     let ts_a = ColumnVector::new(
         LogicalType::Timestamp64 {
             unit: TimeUnit::Second,
@@ -508,24 +464,23 @@ fn cmp_col_non_null_across_respects_logical_type_scale_and_unit() {
         Ordering::Greater
     );
 
-    // Utf8("z") < Binary(b"a") under JqTotalOrder (distinct LogicalType tags must not
-    // short-circuit through raw StringView byte comparison).
-    let utf8_col = ColumnVector::new(
-        LogicalType::Utf8,
-        ColumnData::StringView {
-            views: vec![StringView::try_new_inline(b"z").unwrap()],
-            buffers: crate::model::columnar::BufferBackingList::Empty,
-        },
-    );
-    let bin_col = ColumnVector::new(
-        LogicalType::Binary,
-        ColumnData::StringView {
-            views: vec![StringView::try_new_inline(b"a").unwrap()],
-            buffers: crate::model::columnar::BufferBackingList::Empty,
-        },
-    );
+    let mk_sv = |ty, b| {
+        ColumnVector::new(
+            ty,
+            ColumnData::StringView {
+                views: vec![StringView::try_new_inline(b).unwrap()],
+                buffers: BufferBackingList::Empty,
+            },
+        )
+    };
     assert_eq!(
-        cmp_col_non_null_across(&utf8_col, 0, &bin_col, 0, CmpMode::JqTotalOrder),
+        cmp_col_non_null_across(
+            &mk_sv(LogicalType::Utf8, b"z"),
+            0,
+            &mk_sv(LogicalType::Binary, b"a"),
+            0,
+            CmpMode::JqTotalOrder
+        ),
         Ordering::Less
     );
 }
@@ -533,42 +488,34 @@ fn cmp_col_non_null_across_respects_logical_type_scale_and_unit() {
 #[cfg(feature = "std")]
 #[test]
 fn gather_sorted_into_sink_cancels_mid_wave() {
-    use crate::engine::pipeline::{PipelineGraph, Sink};
-    use crate::engine::test_util::CancelAfterN;
-    use crate::host::NoopClock;
-    use crate::model::columnar::BatchSliceSource;
+    use crate::engine::test_util::{CancelAfterN, i64_batch};
 
     if cfg!(miri) {
         return;
     }
     let n = 16_384 + 2_048;
-    let batch = crate::engine::test_util::i64_batch(
-        (0..n).map(|i| ((i * 7_919 + 13) % n) as i64).collect(),
-    );
+    let batch = i64_batch((0..n).map(|i| ((i * 7_919 + 13) % n) as i64).collect());
     let exec = crate::host::ThreadPoolExecutor::new(4);
     let src = BatchSliceSource::from_batches(core::slice::from_ref(&batch));
-    let cancel = CancelAfterN::new(8);
     let res = PipelineGraph::new()
         .with_sink(Sink::Sort(vec![SortKey::asc(0)]))
-        .execute(&src, &exec, &cancel, &NoopClock);
+        .execute(&src, &exec, &CancelAfterN::new(8), &NoopClock);
     assert_eq!(res.unwrap_err(), EngineError::Cancelled);
 }
 
 #[cfg(feature = "std")]
 #[test]
 fn gather_sorted_into_sink_latches_one_shot_cancel_and_early_aborts_on_error() {
+    use crate::engine::test_util::{FlagCancel, OneShotCancel, i64_batch};
     use crate::host::CancelToken;
-    use core::sync::atomic::AtomicBool;
+    use core::sync::atomic::{AtomicBool, AtomicUsize};
 
     if cfg!(miri) {
         return;
     }
     let n = 16_384 + 2_048;
-    let batch = crate::engine::test_util::i64_batch(
-        (0..n).map(|i| ((i * 7_919 + 13) % n) as i64).collect(),
-    );
-    let schema = [LogicalType::Int64];
-    let keys = [SortKey::asc(0)];
+    let batch = i64_batch((0..n).map(|i| ((i * 7_919 + 13) % n) as i64).collect());
+    let (schema, keys) = ([LogicalType::Int64], [SortKey::asc(0)]);
     let (codec, total) =
         super::radix::RowAddrCodec::try_for_batches(core::slice::from_ref(&batch)).expect("codec");
     let exec = crate::host::ThreadPoolExecutor::new(2);
@@ -583,7 +530,7 @@ fn gather_sorted_into_sink_latches_one_shot_cancel_and_early_aborts_on_error() {
     )
     .expect("sort");
 
-    let cancel = crate::engine::test_util::OneShotCancel::new(1);
+    let cancel = OneShotCancel::new(1);
     let mut sink = CollectBatchSink::new();
     let err = super::merge::gather_sorted_into_sink(
         core::slice::from_ref(&batch),
@@ -625,7 +572,7 @@ fn gather_sorted_into_sink_latches_one_shot_cancel_and_early_aborts_on_error() {
     assert!(ran_par.load(AtomicOrdering::Relaxed) <= 2);
 
     let flag = Arc::new(AtomicBool::new(false));
-    let cancel_after_err = crate::engine::test_util::FlagCancel(Arc::clone(&flag));
+    let cancel_after_err = FlagCancel(Arc::clone(&flag));
     let err = super::merge::run_gather_wave(64, 2, &exec, &cancel_after_err, |i| {
         if i == 0 {
             flag.store(true, AtomicOrdering::Release);

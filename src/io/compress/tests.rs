@@ -861,6 +861,39 @@ fn gzip_multi_member_incremental_handles_valid_and_corrupt_trailing_without_eage
     assert!(out_multi[part_a.len()..].iter().all(|&b| b == b'B'));
 }
 
+fn codec_is_enabled(codec: OutputCodec) -> bool {
+    match codec {
+        OutputCodec::Gzip => cfg!(feature = "io-gzip"),
+        OutputCodec::Zstd => cfg!(all(
+            feature = "io-zstd-c",
+            not(target_family = "wasm"),
+            not(miri)
+        )),
+        OutputCodec::None | OutputCodec::Lz4 => true,
+    }
+}
+
+#[cfg(feature = "std")]
+fn write_chunked<W>(
+    w: &mut W,
+    data: &[u8],
+    steps: &[usize],
+    flush_every: usize,
+    mut write_fn: impl FnMut(&mut W, &[u8]),
+    mut flush_fn: impl FnMut(&mut W),
+) {
+    let (mut pos, mut idx) = (0usize, 0usize);
+    while pos < data.len() {
+        let take = steps[idx % steps.len()].min(data.len() - pos);
+        write_fn(w, &data[pos..pos + take]);
+        pos += take;
+        idx += 1;
+        if idx.is_multiple_of(flush_every) {
+            flush_fn(w);
+        }
+    }
+}
+
 #[test]
 fn compress_block_roundtrips_all_enabled_codecs() {
     let mut big = Vec::with_capacity(if cfg!(miri) { 2048 } else { 80 * 1024 });
@@ -879,49 +912,26 @@ fn compress_block_roundtrips_all_enabled_codecs() {
         &big,
     ];
 
-    let mut comp = Vec::new();
-    let mut decomp = Vec::new();
-    for &codec in &[
-        Codec::Uncompressed,
-        Codec::Snappy,
-        Codec::Lz4Raw,
-        Codec::Gzip,
-        Codec::Zstd,
+    let (mut comp, mut decomp) = (Vec::new(), Vec::new());
+    for &(codec, gate) in &[
+        (Codec::Uncompressed, OutputCodec::None),
+        (Codec::Snappy, OutputCodec::None),
+        (Codec::Lz4Raw, OutputCodec::None),
+        (Codec::Gzip, OutputCodec::Gzip),
+        (Codec::Zstd, OutputCodec::Zstd),
     ] {
         for &sample in samples {
             let res = compress_block(codec, sample, &mut comp);
-            match codec {
-                Codec::Gzip if !cfg!(feature = "io-gzip") => {
-                    assert!(matches!(res, Err(CompressError::Unsupported(_))));
-                    continue;
-                }
-                Codec::Zstd
-                    if !cfg!(all(
-                        feature = "io-zstd-c",
-                        not(target_family = "wasm"),
-                        not(miri)
-                    )) =>
-                {
-                    assert!(matches!(res, Err(CompressError::Unsupported(_))));
-                    continue;
-                }
-                _ => res.unwrap(),
+            if !codec_is_enabled(gate) {
+                assert!(matches!(res, Err(CompressError::Unsupported(_))));
+                continue;
             }
+            res.unwrap();
             if sample.len() > 1024 && codec != Codec::Uncompressed {
-                assert!(
-                    comp.len() < sample.len(),
-                    "{codec:?} failed to shrink repetitive block ({} vs {})",
-                    comp.len(),
-                    sample.len()
-                );
+                assert!(comp.len() < sample.len(), "{codec:?} failed to shrink");
             }
             decompress_block(codec, &comp, sample.len(), &mut decomp, 1 << 20).unwrap();
-            assert_eq!(
-                decomp.as_slice(),
-                sample,
-                "round-trip mismatch for {codec:?} len={}",
-                sample.len()
-            );
+            assert_eq!(decomp.as_slice(), sample, "{codec:?} len={}", sample.len());
         }
     }
 }
@@ -1011,7 +1021,7 @@ fn lz4_frame_dependent_blocks_checksums_and_streaming_reader() {
 #[test]
 fn output_codec_parse_and_extension() {
     use alloc::string::ToString;
-    let cases: &[(&str, OutputCodec)] = &[
+    for &(name, expected) in &[
         ("none", OutputCodec::None),
         ("RAW", OutputCodec::None),
         ("uncompressed", OutputCodec::None),
@@ -1023,8 +1033,7 @@ fn output_codec_parse_and_extension() {
         ("lz4", OutputCodec::Lz4),
         ("lz4-frame", OutputCodec::Lz4),
         ("LZ4_FRAME", OutputCodec::Lz4),
-    ];
-    for &(name, expected) in cases {
+    ] {
         assert_eq!(OutputCodec::parse(name), Some(expected), "name={name:?}");
         assert_eq!(
             OutputCodec::parse(expected.canonical_name()),
@@ -1032,16 +1041,19 @@ fn output_codec_parse_and_extension() {
         );
         assert_eq!(expected.to_string(), expected.canonical_name());
     }
-    assert_eq!(OutputCodec::parse(""), None);
-    assert_eq!(OutputCodec::parse("brotli"), None);
-    assert_eq!(OutputCodec::from_extension(".gz"), Some(OutputCodec::Gzip));
     assert_eq!(
-        OutputCodec::from_extension(" .gz "),
-        Some(OutputCodec::Gzip)
+        (OutputCodec::parse(""), OutputCodec::parse("brotli")),
+        (None, None)
     );
-    assert_eq!(OutputCodec::from_extension("zst"), Some(OutputCodec::Zstd));
-    assert_eq!(OutputCodec::from_extension(".LZ4"), Some(OutputCodec::Lz4));
-    assert_eq!(OutputCodec::from_extension("json"), None);
+    for (ext, want) in [
+        (".gz", Some(OutputCodec::Gzip)),
+        (" .gz ", Some(OutputCodec::Gzip)),
+        ("zst", Some(OutputCodec::Zstd)),
+        (".LZ4", Some(OutputCodec::Lz4)),
+        ("json", None),
+    ] {
+        assert_eq!(OutputCodec::from_extension(ext), want);
+    }
 }
 
 fn make_multiblock_payload(target_bytes: usize) -> Vec<u8> {
@@ -1061,7 +1073,6 @@ fn make_multiblock_payload(target_bytes: usize) -> Vec<u8> {
 fn compress_bytes_and_decompress_stream_roundtrip_all_codecs() {
     let big = make_multiblock_payload(if cfg!(miri) { 4096 } else { 256 * 1024 });
     let payloads: &[&[u8]] = &[b"", b"a", b"hello compressed world!", &big];
-
     let configs: &[(OutputCodec, &[Option<i32>])] = &[
         (OutputCodec::None, &[None]),
         (OutputCodec::Lz4, &[None, Some(1)]),
@@ -1072,61 +1083,44 @@ fn compress_bytes_and_decompress_stream_roundtrip_all_codecs() {
         (OutputCodec::Zstd, &[None, Some(1), Some(3), Some(9)]),
     ];
 
-    let mut comp = Vec::new();
-    let mut decomp = Vec::new();
+    let (mut comp, mut decomp) = (Vec::new(), Vec::new());
     for &(codec, levels) in configs {
         for &level in levels {
             for &sample in payloads {
                 let res = compress_bytes(codec, level, sample, &mut comp);
+                if !codec_is_enabled(codec) {
+                    assert!(matches!(res, Err(CompressError::Unsupported(_))));
+                    continue;
+                }
+                res.unwrap();
                 match codec {
-                    OutputCodec::Gzip if !cfg!(feature = "io-gzip") => {
-                        assert!(matches!(res, Err(CompressError::Unsupported(_))));
-                        continue;
+                    OutputCodec::Gzip => {
+                        assert!(comp.len() >= 18 && comp[..2] == [0x1F, 0x8B]);
+                        #[cfg(feature = "io-gzip")]
+                        {
+                            let mut portable = Vec::new();
+                            decompress_gzip_portable(&comp, &mut portable, sample.len(), true)
+                                .unwrap();
+                            assert_eq!(portable.as_slice(), sample);
+                        }
                     }
-                    OutputCodec::Zstd
-                        if !cfg!(all(
-                            feature = "io-zstd-c",
-                            not(target_family = "wasm"),
-                            not(miri)
-                        )) =>
-                    {
-                        assert!(matches!(res, Err(CompressError::Unsupported(_))));
-                        continue;
+                    OutputCodec::Lz4 => {
+                        assert!(
+                            comp.len() >= 15
+                                && u32::from_le_bytes(comp[..4].try_into().unwrap())
+                                    == LZ4_FRAME_MAGIC
+                        );
                     }
-                    _ => res.unwrap(),
+                    OutputCodec::Zstd => {
+                        assert!(
+                            comp.len() >= 9
+                                && u32::from_le_bytes(comp[..4].try_into().unwrap()) == 0xFD2F_B528
+                        );
+                    }
+                    OutputCodec::None => {}
                 }
-
-                if codec == OutputCodec::Gzip {
-                    assert!(comp.len() >= 18 && comp[0] == 0x1F && comp[1] == 0x8B);
-                    #[cfg(feature = "io-gzip")]
-                    {
-                        let mut portable = Vec::new();
-                        decompress_gzip_portable(&comp, &mut portable, sample.len(), true).unwrap();
-                        assert_eq!(portable.as_slice(), sample);
-                    }
-                } else if codec == OutputCodec::Lz4 {
-                    assert!(comp.len() >= 15);
-                    assert_eq!(
-                        u32::from_le_bytes(comp[..4].try_into().unwrap()),
-                        LZ4_FRAME_MAGIC
-                    );
-                } else if codec == OutputCodec::Zstd {
-                    assert!(comp.len() >= 9);
-                    assert_eq!(
-                        u32::from_le_bytes(comp[..4].try_into().unwrap()),
-                        0xFD2F_B528
-                    );
-                }
-
                 decompress_stream(codec, &comp, &mut decomp, 1 << 20).unwrap();
-                assert_eq!(
-                    decomp.as_slice(),
-                    sample,
-                    "compress_bytes roundtrip failed codec={codec:?} level={level:?} len={}",
-                    sample.len()
-                );
-
-                // `max_bytes` cap must reject streams larger than the budget.
+                assert_eq!(decomp.as_slice(), sample, "codec={codec:?} level={level:?}");
                 if sample.len() > 16 {
                     assert_eq!(
                         decompress_stream(codec, &comp, &mut decomp, sample.len() - 1),
@@ -1161,60 +1155,29 @@ fn compress_writer_streaming_roundtrip_all_codecs() {
     for &(codec, level) in configs {
         for &sample in payloads {
             let res = CompressWriter::new(Vec::<u8>::new(), codec, level);
-            let mut writer = match codec {
-                OutputCodec::Gzip if !cfg!(feature = "io-gzip") => {
-                    assert!(res.is_err());
-                    continue;
-                }
-                OutputCodec::Zstd
-                    if !cfg!(all(
-                        feature = "io-zstd-c",
-                        not(target_family = "wasm"),
-                        not(miri)
-                    )) =>
-                {
-                    assert!(res.is_err());
-                    continue;
-                }
-                _ => res.unwrap(),
-            };
-            assert_eq!(writer.codec(), codec);
-
-            // Write in uneven chunk sizes with intermediate flushes to stress streaming state.
-            let mut pos = 0usize;
-            let step_sizes: &[usize] = &[13, 777, 16_384, 70_000];
-            let mut step_idx = 0usize;
-            while pos < sample.len() {
-                let take = step_sizes[step_idx % step_sizes.len()].min(sample.len() - pos);
-                writer.write_all(&sample[pos..pos + take]).unwrap();
-                pos += take;
-                step_idx += 1;
-                if step_idx.is_multiple_of(3) {
-                    writer.flush().unwrap();
-                }
+            if !codec_is_enabled(codec) {
+                assert!(res.is_err());
+                continue;
             }
+            let mut writer = res.unwrap();
+            assert_eq!(writer.codec(), codec);
+            write_chunked(
+                &mut writer,
+                sample,
+                &[13, 777, 16_384, 70_000],
+                3,
+                |w, c| w.write_all(c).unwrap(),
+                |w| w.flush().unwrap(),
+            );
             let compressed = writer.finish().unwrap();
-
             if sample.len() >= 64 * 1024 && codec != OutputCodec::None {
                 assert!(
                     compressed.len() < sample.len(),
-                    "{codec:?} failed to compress 256 KiB payload ({} vs {})",
-                    compressed.len(),
-                    sample.len()
+                    "{codec:?} failed to shrink"
                 );
             }
-
-            // Verify roundtrip through `decompress_stream`.
             decompress_stream(codec, &compressed, &mut decomp, 1 << 20).unwrap();
-            assert_eq!(
-                decomp.as_slice(),
-                sample,
-                "CompressWriter roundtrip mismatch codec={codec:?} level={level:?} len={}",
-                sample.len()
-            );
-
-            // Also independently verify Gzip with portable `miniz_oxide` + IEEE CRC32/ISIZE
-            // and LZ4 with streaming `Lz4FrameReader` (7-byte reads).
+            assert_eq!(decomp.as_slice(), sample, "codec={codec:?} level={level:?}");
             #[cfg(feature = "io-gzip")]
             if codec == OutputCodec::Gzip {
                 let mut portable = Vec::new();
@@ -1238,7 +1201,14 @@ fn gzip_portable_writer_roundtrip_and_io_errors() {
         remaining: usize,
         fail_flush: bool,
     }
-
+    impl FailWriter {
+        const fn new(remaining: usize, fail_flush: bool) -> Self {
+            Self {
+                remaining,
+                fail_flush,
+            }
+        }
+    }
     impl Write for FailWriter {
         fn write(&mut self, buf: &[u8]) -> StdIoResult<usize> {
             if self.remaining == 0 {
@@ -1248,7 +1218,6 @@ fn gzip_portable_writer_roundtrip_and_io_errors() {
             self.remaining -= n;
             Ok(n)
         }
-
         fn flush(&mut self) -> StdIoResult<()> {
             if self.fail_flush {
                 Err(StdIoError::new(ErrorKind::BrokenPipe, "flush failed"))
@@ -1259,24 +1228,20 @@ fn gzip_portable_writer_roundtrip_and_io_errors() {
     }
 
     let big = make_multiblock_payload(if cfg!(miri) { 4096 } else { 64 * 1024 });
-    let samples: &[&[u8]] = &[b"", b"hello portable gzip!", &big];
     let mut out = Vec::new();
+    let samples: &[&[u8]] = &[b"", b"hello portable gzip!", &big];
     for &level in &[0, 1, 6, 9] {
         for &sample in samples {
             let mut w = writer::GzipStreamWriter::new_portable(Vec::<u8>::new(), level);
             assert_eq!(w.write_bytes(&[]).unwrap(), 0);
-            let mut pos = 0usize;
-            let chunks: &[usize] = &[7, 257, 17_000];
-            let mut idx = 0usize;
-            while pos < sample.len() {
-                let take = chunks[idx % chunks.len()].min(sample.len() - pos);
-                assert_eq!(w.write_bytes(&sample[pos..pos + take]).unwrap(), take);
-                pos += take;
-                idx += 1;
-                if idx.is_multiple_of(2) {
-                    w.flush().unwrap();
-                }
-            }
+            write_chunked(
+                &mut w,
+                sample,
+                &[7, 257, 17_000],
+                2,
+                |w, c| assert_eq!(w.write_bytes(c).unwrap(), c.len()),
+                |w| w.flush().unwrap(),
+            );
             let gz = w.finish().unwrap();
             decompress_with(Compression::Gzip, &gz, &mut out, 1 << 20).unwrap();
             assert_eq!(out.as_slice(), sample);
@@ -1285,44 +1250,31 @@ fn gzip_portable_writer_roundtrip_and_io_errors() {
         }
     }
 
-    // Propagates write error on header emission in write_bytes.
-    let mut hdr_fail = writer::GzipStreamWriter::new_portable(
-        FailWriter {
-            remaining: 0,
-            fail_flush: false,
-        },
-        6,
+    let mut hdr_fail = writer::GzipStreamWriter::new_portable(FailWriter::new(0, false), 6);
+    assert_eq!(
+        hdr_fail.write_bytes(b"hello").unwrap_err().kind(),
+        ErrorKind::BrokenPipe
     );
-    let err = hdr_fail.write_bytes(b"hello").unwrap_err();
-    assert_eq!(err.kind(), ErrorKind::BrokenPipe);
 
-    // Propagates flush error from underlying writer.
-    let mut flush_fail = writer::GzipStreamWriter::new_portable(
-        FailWriter {
-            remaining: usize::MAX,
-            fail_flush: true,
-        },
-        6,
-    );
+    let mut flush_fail =
+        writer::GzipStreamWriter::new_portable(FailWriter::new(usize::MAX, true), 6);
     flush_fail.write_bytes(b"hello").unwrap();
-    let err = flush_fail.flush().unwrap_err();
-    assert_eq!(err.kind(), ErrorKind::BrokenPipe);
+    assert_eq!(
+        flush_fail.flush().unwrap_err().kind(),
+        ErrorKind::BrokenPipe
+    );
 
-    // Propagates trailer write error in finish().
     let mut ref_w = writer::GzipStreamWriter::new_portable(Vec::<u8>::new(), 6);
     ref_w.write_bytes(b"hello").unwrap();
     let full_len = ref_w.finish().unwrap().len();
     assert!(full_len > 18);
-    let mut trailer_fail = writer::GzipStreamWriter::new_portable(
-        FailWriter {
-            remaining: full_len - 4,
-            fail_flush: false,
-        },
-        6,
-    );
+    let mut trailer_fail =
+        writer::GzipStreamWriter::new_portable(FailWriter::new(full_len - 4, false), 6);
     trailer_fail.write_bytes(b"hello").unwrap();
-    let err = trailer_fail.finish().unwrap_err();
-    assert_eq!(err.kind(), ErrorKind::BrokenPipe);
+    assert_eq!(
+        trailer_fail.finish().unwrap_err().kind(),
+        ErrorKind::BrokenPipe
+    );
 }
 
 #[cfg(feature = "std")]
@@ -1331,20 +1283,22 @@ fn compress_writer_drop_finalizes_trailer() {
     use std::io::Write;
     let payload = b"drop-finalized streaming frame payload";
     let mut out = Vec::new();
-    let check_drop = |codec: OutputCodec, level: Option<i32>, out: &mut Vec<u8>| {
+    for (codec, level) in [
+        (OutputCodec::Lz4, None),
+        (OutputCodec::Gzip, Some(6)),
+        (OutputCodec::Zstd, Some(3)),
+    ] {
+        if !codec_is_enabled(codec) {
+            continue;
+        }
         let mut sink = Vec::new();
         {
             let mut w = CompressWriter::new(&mut sink, codec, level).unwrap();
             w.write_all(payload).unwrap();
         }
-        decompress_stream(codec, &sink, out, 1024).unwrap();
+        decompress_stream(codec, &sink, &mut out, 1024).unwrap();
         assert_eq!(out.as_slice(), payload);
-    };
-    check_drop(OutputCodec::Lz4, None, &mut out);
-    #[cfg(feature = "io-gzip")]
-    check_drop(OutputCodec::Gzip, Some(6), &mut out);
-    #[cfg(all(feature = "io-zstd-c", not(target_family = "wasm"), not(miri)))]
-    check_drop(OutputCodec::Zstd, Some(3), &mut out);
+    }
 }
 
 #[cfg(all(
@@ -1413,100 +1367,64 @@ fn detect_compression_and_decompress_auto_bz2_xz_lz4_raw() {
     );
     assert_eq!(Compression::from_extension("xz"), Some(Compression::Xz));
 
-    let mut out = Vec::new();
-    assert_eq!(
-        decompress_auto(bz2_hello, &mut out, 1024).unwrap(),
-        Compression::Bzip2
-    );
-    assert_eq!(out, b"hello, bzip2 world!\n");
-
-    assert_eq!(
-        decompress_auto(xz_hello, &mut out, 1024).unwrap(),
-        Compression::Xz
-    );
-    assert_eq!(out, b"hello, xz world!\n");
-
     let mut lz4 = Vec::new();
     compress_bytes(OutputCodec::Lz4, None, b"lz4 auto", &mut lz4).unwrap();
     assert_eq!(detect_compression(&lz4), Compression::Lz4);
-    assert_eq!(
-        decompress_auto(&lz4, &mut out, 1024).unwrap(),
-        Compression::Lz4
-    );
-    assert_eq!(out, b"lz4 auto");
-
-    assert_eq!(
-        decompress_auto(b"plain", &mut out, 1024).unwrap(),
-        Compression::None
-    );
-    assert_eq!(out, b"plain");
+    let mut out = Vec::new();
+    let auto_cases: &[(&[u8], Compression, &[u8])] = &[
+        (bz2_hello, Compression::Bzip2, b"hello, bzip2 world!\n"),
+        (xz_hello, Compression::Xz, b"hello, xz world!\n"),
+        (&lz4, Compression::Lz4, b"lz4 auto"),
+        (b"plain", Compression::None, b"plain"),
+    ];
+    for &(input, kind, want) in auto_cases {
+        assert_eq!(decompress_auto(input, &mut out, 1024).unwrap(), kind);
+        assert_eq!(out, want);
+    }
 }
 
 #[cfg(feature = "io-gzip")]
 #[test]
 fn deflate_raw_portable_roundtrip_window_limits_and_trailing_bytes() {
     let payload = b"raw rfc 1951 deflate payload repeated repeated repeated!";
-    let mut comp = Vec::new();
+    let long = alloc::vec![b'a'; 16_384];
+    let (mut comp, mut out) = (Vec::new(), Vec::new());
+    type DecompFn = fn(&[u8], &mut Vec<u8>, usize) -> Result<(), CompressError>;
+    let fns: [DecompFn; 2] = [decompress_deflate_raw, decompress_deflate_raw_portable];
+
+    for &(src, cap) in &[(payload.as_slice(), 1024usize), (long.as_slice(), 32_768)] {
+        compress_deflate_raw(src, 6, &mut comp).unwrap();
+        for f in fns {
+            f(&comp, &mut out, cap).unwrap();
+            assert_eq!(out, src);
+        }
+        assert_eq!(
+            decompress_deflate_raw_portable(&comp, &mut out, src.len() - 1),
+            Err(OutOfMemory)
+        );
+        assert!(out.len() < src.len());
+    }
+
     compress_deflate_raw(payload, 6, &mut comp).unwrap();
-    let mut out = Vec::new();
-    decompress_deflate_raw(&comp, &mut out, 1024).unwrap();
-    assert_eq!(out, payload);
-    decompress_deflate_raw_portable(&comp, &mut out, 1024).unwrap();
-    assert_eq!(out, payload);
-    assert_eq!(
-        decompress_deflate_raw_portable(&comp, &mut out, payload.len() - 1),
-        Err(OutOfMemory)
-    );
-    assert!(out.len() < payload.len());
     assert_eq!(
         decompress_deflate_raw_portable_exact(&comp, &mut out, payload.len() - 1),
         Err(Corrupt("DEFLATE exceeded declared size"))
     );
     assert!(out.len() < payload.len());
-    // Truncated stream returns Corrupt (not OutOfMemory) even with exact max_bytes.
-    let trunc = &comp[..comp.len().saturating_sub(2)];
-    let mut trunc_out = Vec::new();
-    assert!(matches!(
-        decompress_deflate_raw(trunc, &mut trunc_out, payload.len()),
-        Err(Corrupt(_))
-    ));
-    assert!(matches!(
-        decompress_deflate_raw_portable(trunc, &mut trunc_out, payload.len()),
-        Err(Corrupt(_))
-    ));
-    assert!(trunc_out.len() <= payload.len());
-    // Empty input is rejected.
-    assert!(matches!(
-        decompress_deflate_raw(b"", &mut out, 1024),
-        Err(Corrupt(_))
-    ));
-    assert!(matches!(
-        decompress_deflate_raw_portable(b"", &mut out, 1024),
-        Err(Corrupt(_))
-    ));
-    // Trailing garbage bytes are rejected.
-    comp.push(0xAA);
-    assert!(matches!(
-        decompress_deflate_raw(&comp, &mut out, 1024),
-        Err(Corrupt(_))
-    ));
-    assert!(matches!(
-        decompress_deflate_raw_portable(&comp, &mut out, 1024),
-        Err(Corrupt(_))
-    ));
 
-    // Exercise portable LZ77 window retention across multiple 4 KiB chunks.
-    let long = alloc::vec![b'a'; 16_384];
-    compress_deflate_raw(&long, 6, &mut comp).unwrap();
-    decompress_deflate_raw(&comp, &mut out, 32_768).unwrap();
-    assert_eq!(out, long);
-    decompress_deflate_raw_portable(&comp, &mut out, 32_768).unwrap();
-    assert_eq!(out, long);
-    assert_eq!(
-        decompress_deflate_raw_portable(&comp, &mut out, 16_383),
-        Err(OutOfMemory)
-    );
-    assert!(out.len() <= 16_383);
+    let trunc = comp[..comp.len().saturating_sub(2)].to_vec();
+    let mut trail = comp.clone();
+    trail.push(0xAA);
+    for (bad, cap) in [
+        (trunc.as_slice(), payload.len()),
+        (b"".as_slice(), 1024),
+        (trail.as_slice(), 1024),
+    ] {
+        for f in fns {
+            assert!(matches!(f(bad, &mut out, cap), Err(Corrupt(_))));
+            assert!(out.len() <= cap);
+        }
+    }
 }
 
 #[test]

@@ -130,14 +130,13 @@ pub struct _ModelBase {
 }
 
 impl _ModelBase {
-    /// Initializes internal model slots on a freshly allocated `_ModelBase` subclass instance.
-    pub fn populate(
+    fn replace_state(
         &self,
         slots: Vec<Py<PyAny>>,
         fields_set_lo: u64,
         fields_set_ovf: Option<Vec<u64>>,
         extra: Option<Py<PyDict>>,
-        compiled: Py<_CompiledModel>,
+        compiled: Option<Option<Py<_CompiledModel>>>,
     ) {
         let old_slots = self
             .slots
@@ -153,13 +152,32 @@ impl _ModelBase {
             .lock()
             .ok()
             .and_then(|mut g| std::mem::replace(&mut *g, extra));
-        let old_compiled = self
-            .compiled
-            .lock()
-            .ok()
-            .and_then(|mut g| g.replace(compiled));
+        let old_compiled = compiled.and_then(|next| {
+            self.compiled
+                .lock()
+                .ok()
+                .and_then(|mut g| std::mem::replace(&mut *g, next))
+        });
         // Drop displaced Python references strictly AFTER releasing all leaf locks.
         drop((old_slots, old_extra, old_compiled));
+    }
+
+    /// Initializes internal model slots on a freshly allocated `_ModelBase` subclass instance.
+    pub fn populate(
+        &self,
+        slots: Vec<Py<PyAny>>,
+        fields_set_lo: u64,
+        fields_set_ovf: Option<Vec<u64>>,
+        extra: Option<Py<PyDict>>,
+        compiled: Py<_CompiledModel>,
+    ) {
+        self.replace_state(
+            slots,
+            fields_set_lo,
+            fields_set_ovf,
+            extra,
+            Some(Some(compiled)),
+        );
     }
 
     pub fn get_slot(&self, py: Python<'_>, idx: usize) -> Option<Py<PyAny>> {
@@ -373,11 +391,6 @@ impl _ModelBase {
         extra: Option<Py<PyDict>>,
         compiled: Option<Py<_CompiledModel>>,
     ) {
-        let old_slots = self
-            .slots
-            .lock()
-            .ok()
-            .map(|mut g| std::mem::replace(&mut *g, slots));
         let mut lo = 0u64;
         let mut ovf_vec: Option<Vec<u64>> = None;
         for idx in fields_set {
@@ -393,22 +406,7 @@ impl _ModelBase {
                 v[word] |= 1u64 << bit;
             }
         }
-        self.fields_set.store(lo, Ordering::Release);
-        if let Ok(mut ovf) = self.fields_set_ovf.lock() {
-            *ovf = ovf_vec;
-        }
-        let old_extra = self
-            .extra
-            .lock()
-            .ok()
-            .and_then(|mut g| std::mem::replace(&mut *g, extra));
-        let old_compiled = if let Some(c) = compiled {
-            self.compiled.lock().ok().and_then(|mut g| g.replace(c))
-        } else {
-            None
-        };
-        // Drop displaced Python references strictly AFTER releasing all leaf locks.
-        drop((old_slots, old_extra, old_compiled));
+        self.replace_state(slots, lo, ovf_vec, extra, compiled.map(Some));
     }
 
     fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
@@ -431,10 +429,6 @@ impl _ModelBase {
     }
 
     fn __clear__(&self) {
-        let old_slots = self.slots.lock().ok().map(|mut s| std::mem::take(&mut *s));
-        let old_extra = self.extra.lock().ok().and_then(|mut e| e.take());
-        let old_compiled = self.compiled.lock().ok().and_then(|mut c| c.take());
-        // Drop displaced refs strictly AFTER releasing leaf locks!
-        drop((old_slots, old_extra, old_compiled));
+        self.replace_state(Vec::new(), 0, None, None, Some(None));
     }
 }

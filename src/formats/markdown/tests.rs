@@ -366,6 +366,74 @@ fn read_view(md: &[u8], view: MarkdownView) -> MarkdownTableResult {
     )
 }
 
+#[cfg(feature = "__columnar")]
+fn cell(res: &MarkdownTableResult, col: usize, row: usize) -> ScalarValue {
+    res.batches[0].columns[col].slice_row_typed_scalar(row)
+}
+
+#[cfg(feature = "__columnar")]
+fn col_strs(res: &MarkdownTableResult, col: usize) -> Vec<String> {
+    res.batches
+        .iter()
+        .flat_map(|b| {
+            (0..b.len()).filter_map(|r| match b.columns[col].slice_row_typed_scalar(r) {
+                ScalarValue::Utf8(s) => Some(s),
+                _ => None,
+            })
+        })
+        .collect()
+}
+
+#[cfg(feature = "__columnar")]
+fn links_triples(ra: Arc<dyn ReadAt>) -> Vec<(String, String, i64)> {
+    let res = read_view_ra(
+        ra,
+        MarkdownTableOptions {
+            view: MarkdownView::Links,
+            ..Default::default()
+        },
+    );
+    res.batches
+        .iter()
+        .flat_map(|b| {
+            (0..b.len()).map(|r| {
+                let ScalarValue::Utf8(text) = b.columns[2].slice_row_typed_scalar(r) else {
+                    panic!()
+                };
+                let ScalarValue::Utf8(href) = b.columns[3].slice_row_typed_scalar(r) else {
+                    panic!()
+                };
+                let ScalarValue::Int64(line) = b.columns[7].slice_row_typed_scalar(r) else {
+                    panic!()
+                };
+                (text, href, line)
+            })
+        })
+        .collect()
+}
+
+fn wrap_md(input: &[u8], width: usize) -> String {
+    let (tape, facts) = parse_flat(input);
+    let mut out = Vec::new();
+    let wopts = MarkdownWriteOptions {
+        base: WriteOptions::default(),
+        preserve_styles: true,
+        max_width: Some(width),
+    };
+    write_markdown_at(&tape, 0, facts.as_ref(), &wopts, &mut out).unwrap();
+    String::from_utf8(out).unwrap()
+}
+
+fn link_hrefs(s: &str) -> Vec<String> {
+    parse_inline_tree(s, None, None)
+        .into_iter()
+        .filter_map(|n| match n {
+            TestInline::Link { href, .. } => Some(href),
+            _ => None,
+        })
+        .collect()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum TestInline {
     Text(String),
@@ -1376,27 +1444,27 @@ fn markdown_table_source_all_views_empty_preamble_and_projection() {
     let ra: Arc<dyn ReadAt> = Arc::new(OwnedReadAt::from_vec(md.as_bytes().to_vec()));
 
     let sec = read_view_ra(Arc::clone(&ra), MarkdownTableOptions::default());
-    assert_eq!(sec.names.len(), 25);
-    assert_eq!(sec.batches.len(), 1);
-    assert_eq!(sec.batches[0].len(), 3);
+    assert_eq!(
+        (sec.names.len(), sec.batches.len(), sec.batches[0].len()),
+        (25, 1, 3)
+    );
     for (r, lvl) in [(0, 0), (1, 1), (2, 2)] {
-        assert_eq!(
-            sec.batches[0].columns[1].slice_row_typed_scalar(r),
-            ScalarValue::Int32(lvl)
-        );
+        assert_eq!(cell(&sec, 1, r), ScalarValue::Int32(lvl));
     }
     assert_eq!(
-        sec.batches[0].columns[4].slice_row_typed_scalar(2),
+        cell(&sec, 4, 2),
         ScalarValue::Utf8(String::from("Install > Metrics"))
     );
     assert_eq!(
-        sec.batches[0].columns[6].slice_row_typed_scalar(0),
+        cell(&sec, 6, 0),
         ScalarValue::Utf8(String::from("title: Guide"))
     );
 
     let empty_sec = read_view(b"", MarkdownView::Sections);
-    assert_eq!(empty_sec.names.len(), 25);
-    assert!(empty_sec.batches.is_empty());
+    assert_eq!(
+        (empty_sec.names.len(), empty_sec.batches.is_empty()),
+        (25, true)
+    );
 
     let proj_src = MarkdownMorselSource::open_read_at(
         Arc::clone(&ra),
@@ -1407,8 +1475,10 @@ fn markdown_table_source_all_views_empty_preamble_and_projection() {
     )
     .unwrap();
     assert_eq!(proj_src.projected_column_names(), vec!["slug", "level"]);
-    let mut m = proj_src.claim_morsel().unwrap();
-    let mut st = proj_src.new_worker_state();
+    let (mut m, mut st) = (
+        proj_src.claim_morsel().unwrap(),
+        proj_src.new_worker_state(),
+    );
     let mut batch = VectorBatch::new_with_schema(proj_src.schema(), 16);
     assert!(
         proj_src
@@ -1425,14 +1495,17 @@ fn markdown_table_source_all_views_empty_preamble_and_projection() {
             ..Default::default()
         },
     );
-    assert_eq!(t0.names, vec!["Tool", "Version", "Active"]);
     assert_eq!(
-        t0.batches[0].columns[1].slice_row_typed_scalar(0),
-        ScalarValue::Int64(1)
-    );
-    assert_eq!(
-        t0.batches[0].columns[2].slice_row_typed_scalar(0),
-        ScalarValue::Bool(true)
+        (t0.names.clone(), cell(&t0, 1, 0), cell(&t0, 2, 0)),
+        (
+            vec![
+                String::from("Tool"),
+                String::from("Version"),
+                String::from("Active")
+            ],
+            ScalarValue::Int64(1),
+            ScalarValue::Bool(true)
+        )
     );
 
     let t_slug = read_view_ra(
@@ -1443,10 +1516,12 @@ fn markdown_table_source_all_views_empty_preamble_and_projection() {
             ..Default::default()
         },
     );
-    assert_eq!(t_slug.names, vec!["Tool", "Score"]);
     assert_eq!(
-        t_slug.batches[0].columns[1].slice_row_typed_scalar(0),
-        ScalarValue::Float64(99.5)
+        (t_slug.names.clone(), cell(&t_slug, 1, 0)),
+        (
+            vec![String::from("Tool"), String::from("Score")],
+            ScalarValue::Float64(99.5)
+        )
     );
 
     let t_all = read_view_ra(
@@ -1469,14 +1544,13 @@ fn markdown_table_source_all_views_empty_preamble_and_projection() {
             "Score"
         ]
     );
-    assert_eq!(t_all.batches[0].len(), 3);
     assert_eq!(
-        t_all.batches[0].columns[6].slice_row_typed_scalar(0),
-        ScalarValue::Null
-    );
-    assert_eq!(
-        t_all.batches[0].columns[6].slice_row_typed_scalar(2),
-        ScalarValue::Float64(99.5)
+        (
+            t_all.batches[0].len(),
+            cell(&t_all, 6, 0),
+            cell(&t_all, 6, 2)
+        ),
+        (3, ScalarValue::Null, ScalarValue::Float64(99.5))
     );
 
     let code = read_view_ra(
@@ -1488,16 +1562,12 @@ fn markdown_table_source_all_views_empty_preamble_and_projection() {
     );
     assert_eq!((code.names.len(), code.batches[0].len()), (14, 1));
     assert_eq!(
-        code.batches[0].columns[1].slice_row_typed_scalar(0),
-        ScalarValue::Utf8(String::from("rust"))
-    );
-    assert_eq!(
-        code.batches[0].columns[2].slice_row_typed_scalar(0),
-        ScalarValue::Utf8(String::from("no_run"))
-    );
-    assert_eq!(
-        code.batches[0].columns[5].slice_row_typed_scalar(0),
-        ScalarValue::Utf8(String::from("install"))
+        (cell(&code, 1, 0), cell(&code, 2, 0), cell(&code, 5, 0)),
+        (
+            ScalarValue::Utf8(String::from("rust")),
+            ScalarValue::Utf8(String::from("no_run")),
+            ScalarValue::Utf8(String::from("install"))
+        )
     );
 
     let links = read_view_ra(
@@ -1508,36 +1578,18 @@ fn markdown_table_source_all_views_empty_preamble_and_projection() {
         },
     );
     assert_eq!((links.names.len(), links.batches[0].len()), (10, 3));
+    assert_eq!(col_strs(&links, 1), vec!["link", "autolink", "image"]);
     assert_eq!(
-        links.batches[0].columns[1].slice_row_typed_scalar(0),
-        ScalarValue::Utf8(String::from("link"))
-    );
-    assert_eq!(
-        links.batches[0].columns[3].slice_row_typed_scalar(0),
+        cell(&links, 3, 0),
         ScalarValue::Utf8(String::from("https://docs.example.org"))
-    );
-    assert_eq!(
-        links.batches[0].columns[1].slice_row_typed_scalar(1),
-        ScalarValue::Utf8(String::from("autolink"))
-    );
-    assert_eq!(
-        links.batches[0].columns[1].slice_row_typed_scalar(2),
-        ScalarValue::Utf8(String::from("image"))
     );
 }
 
 #[test]
 fn gfm_autolinks_preserve_underscores_ampersands_tildes_and_bangs() {
     let input = "See https://example.com/a?x=1&y=2 and https://example.com/a_b_c and https://example.com/a~b!c and user_name@example.com done";
-    let hrefs: Vec<String> = parse_inline_tree(input, None, None)
-        .into_iter()
-        .filter_map(|n| match n {
-            TestInline::Link { href, .. } => Some(href),
-            _ => None,
-        })
-        .collect();
     assert_eq!(
-        hrefs,
+        link_hrefs(input),
         vec![
             "https://example.com/a?x=1&y=2",
             "https://example.com/a_b_c",
@@ -1569,8 +1621,7 @@ fn gfm_autolinks_preserve_underscores_ampersands_tildes_and_bangs() {
             _ => {}
         }
     }
-    assert!(found_in_em);
-    assert_eq!(nested_link_count, 0);
+    assert!(found_in_em && nested_link_count == 0);
 }
 
 #[test]
@@ -1645,7 +1696,7 @@ fn indented_nested_list_depth_and_utf8_fence_prefix_in_scanner_and_validator() {
 }
 
 #[test]
-fn blockquote_unclosed_fence_tab_and_multiline_ref_defs() {
+fn blockquote_unclosed_fence_tab_multiline_ref_cr_and_list_table_edges() {
     let md = "> ```rust\n> unclosed fence inside blockquote\n\n[after]: https://after.example.com\n\n>\t[tabref]: https://tab.example.com\n\n> [multi]:\n> https://multi.example.com\n\nLinks: [a][after] [b][tabref] [c][multi]\n";
     let (tape, _) = parse_markdown(md.as_bytes()).unwrap();
     assert_eq!(
@@ -1656,33 +1707,10 @@ fn blockquote_unclosed_fence_tab_and_multiline_ref_defs() {
             "https://multi.example.com",
         ]
     );
-}
 
-#[test]
-fn write_wraps_prose_after_bare_lt() {
-    let (tape, facts) = parse_markdown(b"if x < 5 then word1 word2 word3 word4 word5\n").unwrap();
-    let mut out = Vec::new();
-    let opts = MarkdownWriteOptions {
-        max_width: Some(20),
-        ..Default::default()
-    };
-    write_markdown_at(&tape, 0, facts.as_ref(), &opts, &mut out).unwrap();
-    let rendered = String::from_utf8(out).unwrap();
-    let lines: Vec<&str> = rendered.lines().collect();
-    assert!(
-        lines.len() >= 2 && lines.iter().all(|l| l.chars().count() <= 20),
-        "{rendered:?}"
-    );
-}
-
-#[test]
-fn bare_cr_matches_slice_and_streaming_read_at() {
     let idx = assert_scan_parity(b"# One\rBody line\r\n## Two\rMore\nEnd");
     assert_eq!((idx.stats.lines, idx.headings.len()), (5, 2));
-}
 
-#[test]
-fn tight_list_item_table_on_line_two_parses_as_table() {
     let tags = find_elem_tags(
         &parse_markdown(b"- Label\n  | A | B |\n  | --- | --- |\n  | 1 | 2 |\n")
             .unwrap()
@@ -1729,10 +1757,9 @@ fn all_sheets_all_null_col_widens_to_int64_and_duplicate_projections_work() {
         },
     );
     let val_pos = res.names.iter().position(|n| n == "val").unwrap();
-    assert_eq!(res.schema[val_pos], LogicalType::Int64);
     assert_eq!(
-        res.batches[0].columns[val_pos].slice_row_typed_scalar(1),
-        ScalarValue::Int64(42)
+        (res.schema[val_pos].clone(), cell(&res, val_pos, 1)),
+        (LogicalType::Int64, ScalarValue::Int64(42))
     );
 
     for view in [
@@ -1804,30 +1831,20 @@ fn sections_max_section_bytes_line_end_and_links_abrupt_comment() {
         b"<!-->\n[one](https://one.example)\n<!--->\n[two](https://two.example)\n",
         MarkdownView::Links,
     );
-    assert_eq!(lres.batches[0].len(), 2);
     assert_eq!(
-        lres.batches[0].columns[3].slice_row_typed_scalar(0),
-        ScalarValue::Utf8(String::from("https://one.example"))
-    );
-    assert_eq!(
-        lres.batches[0].columns[3].slice_row_typed_scalar(1),
-        ScalarValue::Utf8(String::from("https://two.example"))
+        col_strs(&lres, 3),
+        vec!["https://one.example", "https://two.example"]
     );
 }
 
 #[test]
 fn split_md_wrap_tokens_linear_and_accurate() {
-    let wrap_md = |input: &[u8], width: usize| -> String {
-        let (tape, facts) = parse_flat(input);
-        let mut out = Vec::new();
-        let wopts = MarkdownWriteOptions {
-            base: WriteOptions::default(),
-            preserve_styles: true,
-            max_width: Some(width),
-        };
-        write_markdown_at(&tape, 0, facts.as_ref(), &wopts, &mut out).unwrap();
-        String::from_utf8(out).unwrap()
-    };
+    let bare_lt = wrap_md(b"if x < 5 then word1 word2 word3 word4 word5\n", 20);
+    let bare_lines: Vec<&str> = bare_lt.lines().collect();
+    assert!(
+        bare_lines.len() >= 2 && bare_lines.iter().all(|l| l.chars().count() <= 20),
+        "{bare_lt:?}"
+    );
 
     let lt_wrapped = wrap_md(format!("{}>\n", "<1 ".repeat(20_000)).as_bytes(), 40);
     assert!(lt_wrapped.contains("<1") && lt_wrapped.trim_end().ends_with('>'));
@@ -1851,58 +1868,44 @@ fn split_md_wrap_tokens_linear_and_accurate() {
 
 #[test]
 fn gfm_autolinks_linear_on_adversarial_inputs() {
-    let trail = format!("https://a.b/{}", ").".repeat(50_000));
-    let n1 = parse_inline_tree(&trail, None, None);
-    assert!(matches!(&n1[0], TestInline::Link { href, .. } if href == "https://a.b/"));
+    assert_eq!(
+        link_hrefs(&format!("https://a.b/{}", ").".repeat(50_000))),
+        vec!["https://a.b/"]
+    );
     for sample in [
         "(http://".repeat(50_000),
         "(www.".repeat(50_000),
         "_www.a_".repeat(50_000),
         "(https://a)".repeat(50_000),
     ] {
-        let nodes = parse_inline_tree(&sample, None, None);
-        assert!(!nodes.iter().any(|n| matches!(n, TestInline::Link { .. })));
+        assert!(link_hrefs(&sample).is_empty());
     }
 }
 
 #[test]
 fn backslash_escapes_suppress_gfm_autolinks() {
-    let text_of = |s: &str| parse_inline_tree(s, None, None);
     for (src, exp) in [
         (r"https\://example.com", "https://example.com"),
         (r"www\.example.com", "www.example.com"),
         (r"user\@example.com", "user@example.com"),
     ] {
-        assert_eq!(text_of(src), vec![TestInline::Text(String::from(exp))]);
+        assert_eq!(
+            parse_inline_tree(src, None, None),
+            vec![TestInline::Text(String::from(exp))]
+        );
     }
-    let tail = text_of(r"https://example.com\*tail");
+    let tail = parse_inline_tree(r"https://example.com\*tail", None, None);
     assert_eq!(tail.len(), 2);
     assert!(
         matches!(&tail[0], TestInline::Link { href, is_autolink: true, .. } if href == "https://example.com")
     );
     assert_eq!(tail[1], TestInline::Text(String::from("*tail")));
-
-    for (input, exp_href) in [
-        (
-            "https://example.com/a?x=1&y=2",
-            "https://example.com/a?x=1&y=2",
-        ),
-        ("https://example.com/a_b_c", "https://example.com/a_b_c"),
-        ("user_name@example.com", "mailto:user_name@example.com"),
-    ] {
-        let nodes = text_of(input);
-        assert_eq!(nodes.len(), 1);
-        assert!(
-            matches!(&nodes[0], TestInline::Link { href, is_autolink: true, .. } if href == exp_href)
-        );
-    }
-
     assert!(matches!(
-        &text_of(r"*https\://example.com*")[0],
+        &parse_inline_tree(r"*https\://example.com*", None, None)[0],
         TestInline::Em { children, .. } if children == &vec![TestInline::Text(String::from("https://example.com"))]
     ));
     assert!(matches!(
-        &text_of(r"[https\://a.b](https://c.d)")[0],
+        &parse_inline_tree(r"[https\://a.b](https://c.d)", None, None)[0],
         TestInline::Link { children, .. } if children == &vec![TestInline::Text(String::from("https://a.b"))]
     ));
 }
@@ -1922,16 +1925,7 @@ fn streaming_crlf_split_and_mixed_case_www() {
             ..Default::default()
         },
     );
-    let hrefs: Vec<String> = res
-        .batches
-        .iter()
-        .flat_map(|b| {
-            (0..b.len()).filter_map(|r| match b.columns[3].slice_row_typed_scalar(r) {
-                ScalarValue::Utf8(h) => Some(h),
-                _ => None,
-            })
-        })
-        .collect();
+    let hrefs = col_strs(&res, 3);
     assert!(hrefs.iter().any(|h| h == "https://ref.example"));
     assert!(hrefs.iter().any(|h| h == "http://Www.example.com"));
 }
@@ -1939,41 +1933,23 @@ fn streaming_crlf_split_and_mixed_case_www() {
 #[test]
 fn bare_nested_list_markers_enforced_by_max_depth() {
     let md = b"-\n  -\n    -\n";
-    assert_eq!(
-        validate_markdown(
-            md,
-            &MarkdownOptions {
-                max_depth: 2,
-                ..Default::default()
-            },
-            &NeverCancel
-        ),
-        Err(MarkdownError::DepthLimitExceeded)
-    );
-    assert_eq!(
-        validate_markdown(
-            md,
-            &MarkdownOptions {
-                max_depth: 3,
-                ..Default::default()
-            },
-            &NeverCancel
-        ),
-        Ok(())
-    );
+    for (max_depth, exp) in [(2, Err(MarkdownError::DepthLimitExceeded)), (3, Ok(()))] {
+        assert_eq!(
+            validate_markdown(
+                md,
+                &MarkdownOptions {
+                    max_depth,
+                    ..Default::default()
+                },
+                &NeverCancel
+            ),
+            exp
+        );
+    }
 }
 
 #[test]
 fn gfm_autolink_trailing_punct_and_linear_dos_guards() {
-    let link_hrefs = |s: &str| -> Vec<String> {
-        parse_inline_tree(s, None, None)
-            .into_iter()
-            .filter_map(|n| match n {
-                TestInline::Link { href, .. } => Some(href),
-                _ => None,
-            })
-            .collect()
-    };
     for (src, exp) in [
         ("Visit https://example.com.", vec!["https://example.com"]),
         ("See www.example.com.", vec!["http://www.example.com"]),
@@ -1981,6 +1957,8 @@ fn gfm_autolink_trailing_punct_and_linear_dos_guards() {
         ("https://example.com_", vec!["https://example.com"]),
         ("https://example.com.?", vec!["https://example.com"]),
         ("https://example.com.?a=1", vec![]),
+        (r"foo\!https://example.com", vec![]),
+        (r"foo\.www.example.com", vec![]),
     ] {
         assert_eq!(link_hrefs(src), exp, "src={src:?}");
     }
@@ -2024,47 +2002,15 @@ fn ref_and_footnote_label_999_char_cap_linear() {
     );
 }
 
-#[test]
-fn escaped_char_before_gfm_autolink_blocks_link() {
-    for input in [r"foo\!https://example.com", r"foo\.www.example.com"] {
-        let nodes = parse_inline_tree(input, None, None);
-        assert!(!nodes.iter().any(|n| matches!(n, TestInline::Link { .. })));
-    }
-}
-
 #[cfg(feature = "__columnar")]
 #[test]
 fn streaming_links_view_peels_tab_blockquote_ref_def() {
-    let res = read_view_ra(
-        Arc::new(SliceReadAt::new(
-            b">\t[ref]: https://example.com\n\nSee [ref]\n".as_slice(),
-        )),
-        MarkdownTableOptions {
-            view: MarkdownView::Links,
-            ..Default::default()
-        },
-    );
-    let rows: Vec<(i64, String, String)> = res
-        .batches
-        .iter()
-        .flat_map(|b| {
-            (0..b.len()).filter_map(|r| {
-                match (
-                    b.columns[2].slice_row_typed_scalar(r),
-                    b.columns[3].slice_row_typed_scalar(r),
-                    b.columns[7].slice_row_typed_scalar(r),
-                ) {
-                    (ScalarValue::Utf8(t), ScalarValue::Utf8(h), ScalarValue::Int64(l)) => {
-                        Some((l, t, h))
-                    }
-                    _ => None,
-                }
-            })
-        })
-        .collect();
+    let rows = links_triples(Arc::new(SliceReadAt::new(
+        b">\t[ref]: https://example.com\n\nSee [ref]\n".as_slice(),
+    )));
     assert!(
         rows.iter()
-            .any(|(l, t, h)| *l == 3 && t == "ref" && h == "https://example.com")
+            .any(|(t, h, l)| *l == 3 && t == "ref" && h == "https://example.com")
     );
 }
 
@@ -2353,48 +2299,34 @@ fn columnar_views_edge_cases() {
         },
     );
     assert_eq!(
-        sec.batches[0].columns[0].slice_row_typed_scalar(0),
-        ScalarValue::Int64(0)
-    );
-    assert_eq!(
-        sec.batches[0].columns[2].slice_row_typed_scalar(0),
-        ScalarValue::Utf8(String::new())
+        (cell(&sec, 0, 0), cell(&sec, 2, 0)),
+        (ScalarValue::Int64(0), ScalarValue::Utf8(String::new()))
     );
     for (res, idx_c, slug_c) in [(&code, 4usize, 5usize), (&links, 5, 6)] {
         assert_eq!(
-            res.batches[0].columns[idx_c].slice_row_typed_scalar(0),
-            ScalarValue::Int64(0)
-        );
-        assert_eq!(
-            res.batches[0].columns[slug_c].slice_row_typed_scalar(0),
-            ScalarValue::Utf8(String::new())
-        );
-        assert_eq!(
-            res.batches[0].columns[idx_c].slice_row_typed_scalar(1),
-            ScalarValue::Int64(1)
-        );
-        assert_eq!(
-            res.batches[0].columns[slug_c].slice_row_typed_scalar(1),
-            ScalarValue::Utf8(String::from("one"))
+            (
+                cell(res, idx_c, 0),
+                cell(res, slug_c, 0),
+                cell(res, idx_c, 1),
+                cell(res, slug_c, 1)
+            ),
+            (
+                ScalarValue::Int64(0),
+                ScalarValue::Utf8(String::new()),
+                ScalarValue::Int64(1),
+                ScalarValue::Utf8(String::from("one"))
+            )
         );
     }
 
     let links_md = "> ```\n> https://in-bq-fence.example\n> ```\n\n> <!-- unclosed comment in bq\n\nSee [a] [b] [c].\n\n[a]: https://a.test\n[b]: https://b.test\n[c]:\n  https://c.test\n  \"C Title\"\n";
     let lres = read_view(links_md.as_bytes(), MarkdownView::Links);
-    let got_hrefs: Vec<String> = (0..lres.batches[0].len())
-        .filter_map(
-            |r| match lres.batches[0].columns[3].slice_row_typed_scalar(r) {
-                ScalarValue::Utf8(s) => Some(s),
-                _ => None,
-            },
-        )
-        .collect();
     assert_eq!(
-        got_hrefs,
+        col_strs(&lres, 3),
         vec!["https://a.test", "https://b.test", "https://c.test"]
     );
     assert_eq!(
-        lres.batches[0].columns[4].slice_row_typed_scalar(2),
+        cell(&lres, 4, 2),
         ScalarValue::Utf8(String::from("C Title"))
     );
 
@@ -2407,10 +2339,9 @@ fn columnar_views_edge_cases() {
             ..Default::default()
         },
     );
-    assert_eq!(cr_lres.batches[0].len(), 2);
     assert_eq!(
-        cr_lres.batches[0].columns[7].slice_row_typed_scalar(0),
-        ScalarValue::Int64(3)
+        (cr_lres.batches[0].len(), cell(&cr_lres, 7, 0)),
+        (2, ScalarValue::Int64(3))
     );
 
     let cr_tres = read_view(
@@ -2418,12 +2349,16 @@ fn columnar_views_edge_cases() {
         MarkdownView::Tables,
     );
     assert_eq!(
-        (cr_tres.names, cr_tres.batches[0].len()),
-        (vec![String::from("k"), String::from("v")], 2)
-    );
-    assert_eq!(
-        cr_tres.batches[0].columns[1].slice_row_typed_scalar(1),
-        ScalarValue::Int64(99)
+        (
+            cr_tres.names.clone(),
+            cr_tres.batches[0].len(),
+            cell(&cr_tres, 1, 1)
+        ),
+        (
+            vec![String::from("k"), String::from("v")],
+            2,
+            ScalarValue::Int64(99)
+        )
     );
 
     let cr_sres = read_view_opts(
@@ -2435,9 +2370,7 @@ fn columnar_views_edge_cases() {
         },
     );
     assert!(cr_sres.batches[0].len() >= 2);
-    assert!(
-        matches!(cr_sres.batches[0].columns[9].slice_row_typed_scalar(1), ScalarValue::Int64(n) if n > 1)
-    );
+    assert!(matches!(cell(&cr_sres, 9, 1), ScalarValue::Int64(n) if n > 1));
 }
 
 #[test]
@@ -2536,16 +2469,7 @@ fn writer_wrap_escaping_cross_node_brackets_and_max_nodes_clamp() {
         "hello world ===",
         "hello world ~~~rust",
     ] {
-        let src = format!("{prose}\n");
-        let (tape, facts) = parse_flat(src.as_bytes());
-        let mut out = Vec::new();
-        let wopts = MarkdownWriteOptions {
-            base: WriteOptions::default(),
-            preserve_styles: true,
-            max_width: Some(11),
-        };
-        write_markdown_at(&tape, 0, facts.as_ref(), &wopts, &mut out).unwrap();
-        let md_str = String::from_utf8(out).unwrap();
+        let md_str = wrap_md(format!("{prose}\n").as_bytes(), 11);
         assert!(md_str.contains('\n'), "expected wrap for {prose:?}");
         assert_eq!(
             find_elem_tags(&parse_flat(md_str.as_bytes()).0),
@@ -2752,22 +2676,22 @@ fn block_scan_html345_long_fences_nested_lists_and_bq_html_index() {
 fn columnar_cr_bom_code_strip_list_fence_and_preamble_tables() {
     let cr_doc = b"| k | v |\r| - | - |\r| a | 42 |\r\r[ok](https://cr.example)\r";
     let tbl_cr = read_view(cr_doc, MarkdownView::Tables);
-    assert_eq!(tbl_cr.names, vec!["k", "v"]);
     assert_eq!(
-        tbl_cr.batches[0].columns[1].slice_row_typed_scalar(0),
-        ScalarValue::Int64(42)
+        (tbl_cr.names.clone(), cell(&tbl_cr, 1, 0)),
+        (
+            vec![String::from("k"), String::from("v")],
+            ScalarValue::Int64(42)
+        )
     );
     assert_eq!(
-        read_view(cr_doc, MarkdownView::Links).batches[0].columns[3].slice_row_typed_scalar(0),
-        ScalarValue::Utf8(String::from("https://cr.example"))
+        col_strs(&read_view(cr_doc, MarkdownView::Links), 3),
+        vec!["https://cr.example"]
     );
 
     let m4_links = b"<![CDATA[\n\n[fake](https://bad.example)\n[fake_ref]: https://bad.example\n]]>\n\n10. item\n\n    [a]: https://list-ref.example\n\n10. item2\n    ```rust\n    [fake_in_fence](https://bad.example)\n    ```\n\n[ok][a]\n";
-    let res_m4 = read_view(m4_links, MarkdownView::Links);
-    assert_eq!((res_m4.batches.len(), res_m4.batches[0].len()), (1, 1));
     assert_eq!(
-        res_m4.batches[0].columns[3].slice_row_typed_scalar(0),
-        ScalarValue::Utf8(String::from("https://list-ref.example"))
+        col_strs(&read_view(m4_links, MarkdownView::Links), 3),
+        vec!["https://list-ref.example"]
     );
 
     let bom_md = b"\xEF\xBB\xBF[ref]: https://bom.example\n\n[click][ref]\n";
@@ -2782,26 +2706,17 @@ fn columnar_cr_bom_code_strip_list_fence_and_preamble_tables() {
                 ..Default::default()
             },
         );
-        assert_eq!((r.batches.len(), r.batches[0].len()), (1, 1));
-        assert_eq!(
-            r.batches[0].columns[3].slice_row_typed_scalar(0),
-            ScalarValue::Utf8(String::from("https://bom.example"))
-        );
+        assert_eq!(col_strs(&r, 3), vec!["https://bom.example"]);
     }
 
     let code_md = b"> ```rust\n> let a = 1;\n> ```\n\n  ```rust\n  let b = 2;\n   let c = 3;\n  ```\n\n>   ```rust\n>   let d = 4;\n>   ```\n\n- - - item\n      ```rust\n      let e = 5;\n      ```\n";
-    let res_code = read_view(code_md, MarkdownView::Code);
-    assert_eq!(res_code.batches[0].len(), 4);
-    let bodies: Vec<ScalarValue> = (0..4)
-        .map(|r| res_code.batches[0].columns[3].slice_row_typed_scalar(r))
-        .collect();
     assert_eq!(
-        bodies,
+        col_strs(&read_view(code_md, MarkdownView::Code), 3),
         vec![
-            ScalarValue::Utf8(String::from("let a = 1;\n")),
-            ScalarValue::Utf8(String::from("let b = 2;\n let c = 3;\n")),
-            ScalarValue::Utf8(String::from("let d = 4;\n")),
-            ScalarValue::Utf8(String::from("let e = 5;\n")),
+            "let a = 1;\n",
+            "let b = 2;\n let c = 3;\n",
+            "let d = 4;\n",
+            "let e = 5;\n",
         ]
     );
 
@@ -2815,26 +2730,9 @@ fn columnar_cr_bom_code_strip_list_fence_and_preamble_tables() {
             ..Default::default()
         },
     );
-    assert_eq!(
-        tbls.batches[0].columns[1].slice_row_typed_scalar(0),
-        sec.batches[0].columns[2].slice_row_typed_scalar(0)
-    );
-    assert_eq!(
-        tbls.batches[0].columns[1].slice_row_typed_scalar(0),
-        ScalarValue::Utf8(String::new())
-    );
-    assert_eq!(
-        tbls.batches[0].columns[2].slice_row_typed_scalar(0),
-        ScalarValue::Utf8(String::new())
-    );
-    assert_eq!(
-        tbls.batches[0].columns[1].slice_row_typed_scalar(1),
-        ScalarValue::Utf8(String::from("sec"))
-    );
-    assert_eq!(
-        tbls.batches[0].columns[2].slice_row_typed_scalar(1),
-        ScalarValue::Utf8(String::from("Sec"))
-    );
+    assert_eq!(cell(&tbls, 1, 0), cell(&sec, 2, 0));
+    assert_eq!(col_strs(&tbls, 1), vec!["", "sec"]);
+    assert_eq!(col_strs(&tbls, 2), vec!["", "Sec"]);
 }
 
 #[test]
@@ -3981,24 +3879,14 @@ fn code_view_list_indented_blockquote_fence_and_links_nul_sanitization() {
         MarkdownView::Links,
     );
     assert_eq!(
-        (res_links.batches.len(), res_links.batches[0].len()),
-        (1, 2)
-    );
-    assert_eq!(
-        res_links.batches[0].columns[3].slice_row_typed_scalar(0),
-        ScalarValue::Utf8(String::from("https://ex.com/a\u{FFFD}b"))
-    );
-    assert_eq!(
-        res_links.batches[0].columns[4].slice_row_typed_scalar(0),
-        ScalarValue::Utf8(String::from("t\u{FFFD}u"))
-    );
-    assert_eq!(
-        res_links.batches[0].columns[3].slice_row_typed_scalar(1),
-        ScalarValue::Utf8(String::from("pic\u{FFFD}.png"))
-    );
-    assert_eq!(
-        res_links.batches[0].columns[4].slice_row_typed_scalar(1),
-        ScalarValue::Utf8(String::from("i\u{FFFD}t"))
+        (col_strs(&res_links, 3), col_strs(&res_links, 4)),
+        (
+            vec![
+                String::from("https://ex.com/a\u{FFFD}b"),
+                String::from("pic\u{FFFD}.png")
+            ],
+            vec![String::from("t\u{FFFD}u"), String::from("i\u{FFFD}t")]
+        )
     );
 
     assert!(
@@ -4216,36 +4104,27 @@ fn virtual_tabs_writer_table_delim_nbsp_fm_ref_budget_and_task_table() {
 #[test]
 fn links_view_multiline_links_and_multiline_code_spans() {
     let md = "[click\nhere](https://example.com)\n\n`code\n[fake](https://x.com)\nend`\n\nSee [intro](https://intro.example)\n| [hdr](https://hdr.example) | b |\n| --- | --- |\n| [cell](https://cell.example) | 1 |\n";
-    let res = read_view(md.as_bytes(), MarkdownView::Links);
-    assert_eq!(res.batches.len(), 1);
-    let b = &res.batches[0];
-    assert_eq!(b.len(), 4);
-    let hrefs: Vec<String> = (0..b.len())
-        .map(|r| match b.columns[3].slice_row_typed_scalar(r) {
-            ScalarValue::Utf8(s) => s,
-            other => panic!("{other:?}"),
-        })
-        .collect();
     assert_eq!(
-        hrefs,
+        links_triples(Arc::new(OwnedReadAt::from_vec(md.as_bytes().to_vec()))),
         vec![
-            "https://example.com",
-            "https://intro.example",
-            "https://hdr.example",
-            "https://cell.example"
+            (
+                String::from("click\nhere"),
+                String::from("https://example.com"),
+                1
+            ),
+            (
+                String::from("intro"),
+                String::from("https://intro.example"),
+                8
+            ),
+            (String::from("hdr"), String::from("https://hdr.example"), 9),
+            (
+                String::from("cell"),
+                String::from("https://cell.example"),
+                11
+            ),
         ]
     );
-    assert_eq!(
-        b.columns[2].slice_row_typed_scalar(0),
-        ScalarValue::Utf8(String::from("click\nhere"))
-    );
-    let lines: Vec<i64> = (0..b.len())
-        .map(|r| match b.columns[7].slice_row_typed_scalar(r) {
-            ScalarValue::Int64(n) => n,
-            other => panic!("{other:?}"),
-        })
-        .collect();
-    assert_eq!(lines, vec![1, 8, 9, 11]);
 }
 
 #[test]
@@ -4444,39 +4323,12 @@ fn markdown_block_frontmatter_writer_and_casefold() {
 #[cfg(feature = "__columnar")]
 #[test]
 fn links_view_streaming_long_html_comment_and_exact_multiline_lines() {
-    let extract = |ra: Arc<dyn ReadAt>| -> Vec<(String, String, i64)> {
-        let res = read_view_ra(
-            ra,
-            MarkdownTableOptions {
-                view: MarkdownView::Links,
-                ..Default::default()
-            },
-        );
-        res.batches
-            .iter()
-            .flat_map(|b| {
-                (0..b.len()).map(|r| {
-                    let ScalarValue::Utf8(text) = b.columns[2].slice_row_typed_scalar(r) else {
-                        panic!()
-                    };
-                    let ScalarValue::Utf8(href) = b.columns[3].slice_row_typed_scalar(r) else {
-                        panic!()
-                    };
-                    let ScalarValue::Int64(line) = b.columns[7].slice_row_typed_scalar(r) else {
-                        panic!()
-                    };
-                    (text, href, line)
-                })
-            })
-            .collect()
-    };
-
     let doc = format!(
         "<!-- {} -->\n\n[r]: https://ref.example\n\n[ok](https://example.com) and [r]\n",
         "x".repeat(70_000)
     );
-    let slice_rows = extract(Arc::new(OwnedReadAt::from_vec(doc.as_bytes().to_vec())));
-    let stream_rows = extract(Arc::new(NonSliceReadAt(doc.into_bytes())));
+    let slice_rows = links_triples(Arc::new(OwnedReadAt::from_vec(doc.as_bytes().to_vec())));
+    let stream_rows = links_triples(Arc::new(NonSliceReadAt(doc.into_bytes())));
     assert_eq!(
         stream_rows,
         vec![
@@ -4488,7 +4340,7 @@ fn links_view_streaming_long_html_comment_and_exact_multiline_lines() {
 
     let multi = "line 1\nline 2 [a](https://a.example)\nline 3 [b](https://b.example) and ![img](https://img.example)\n[multi\nline](https://m.example\n\"title\")\nline 7 [after](https://after.example)\n[outer\n![inner](https://in.example)](https://out.example)\n";
     assert_eq!(
-        extract(Arc::new(NonSliceReadAt(multi.as_bytes().to_vec()))),
+        links_triples(Arc::new(NonSliceReadAt(multi.as_bytes().to_vec()))),
         vec![
             (String::from("a"), String::from("https://a.example"), 2),
             (String::from("b"), String::from("https://b.example"), 3),
@@ -4713,41 +4565,68 @@ fn streaming_html_probe_respects_empty_second_line_blocked() {
 }
 
 #[test]
-fn table_header_escaped_backtick_before_pipe() {
-    let opts = MarkdownOptions::default();
+fn table_header_escaped_backtick_and_indented_body_row() {
+    for (src, header, exp_tags, exp_texts, check_parity) in [
+        (
+            b"| \\`foo \\| bar |\n| --- |\n".as_slice(),
+            "\\`foo | bar",
+            Some(&["table", "thead", "tr", "th"][..]),
+            vec!["`foo | bar"],
+            true,
+        ),
+        (
+            b"| \\`foo `bar \\| baz` \\| qux |\n| --- |\n",
+            "\\`foo `bar | baz` | qux",
+            Some(&["table", "thead", "tr", "th", "code"][..]),
+            vec!["`foo ", "bar | baz", " | qux"],
+            false,
+        ),
+        (
+            b"| \\\\`bar \\| baz` |\n| --- |\n",
+            "\\\\`bar | baz`",
+            None,
+            vec!["\\", "bar | baz"],
+            false,
+        ),
+    ] {
+        let idx = if check_parity {
+            assert_scan_parity(src)
+        } else {
+            scan_markdown_bytes(src, &MarkdownOptions::default(), &NeverCancel).unwrap()
+        };
+        assert_eq!(
+            (idx.tables.len(), idx.tables[0].headers.as_slice()),
+            (1, &[String::from(header)][..])
+        );
+        let (tape, _) = parse_flat(src);
+        if let Some(tags) = exp_tags {
+            assert_eq!(find_elem_tags(&tape), tags);
+        }
+        if exp_texts.len() == 1 {
+            assert_eq!(collect_text_concat(&tape), exp_texts[0]);
+        } else {
+            assert_eq!(collect_texts(&tape), exp_texts);
+        }
+    }
 
-    let src1 = b"| \\`foo \\| bar |\n| --- |\n";
-    let idx1_s = assert_scan_parity(src1);
+    let body4 = b"| a | b |\n| --- | --- |\n    | 1 | 2 |\n";
+    let (tape4, _) = parse_flat(body4);
     assert_eq!(
-        (idx1_s.tables.len(), idx1_s.tables[0].headers.as_slice()),
-        (1, &[String::from("\\`foo | bar")][..])
+        find_elem_tags(&tape4),
+        vec![
+            "table", "thead", "tr", "th", "th", "tbody", "tr", "td", "td"
+        ]
     );
-    let (tape1, _) = parse_flat(src1);
-    assert_eq!(find_elem_tags(&tape1), vec!["table", "thead", "tr", "th"]);
-    assert_eq!(collect_text_concat(&tape1), "`foo | bar");
-
-    let src2 = b"| \\`foo `bar \\| baz` \\| qux |\n| --- |\n";
-    let idx2 = scan_markdown_bytes(src2, &opts, &NeverCancel).unwrap();
+    assert_eq!(collect_texts(&tape4), vec!["a", "b", "1", "2"]);
+    let idx4 = scan_markdown_bytes(body4, &MarkdownOptions::default(), &NeverCancel).unwrap();
     assert_eq!(
-        (idx2.tables.len(), idx2.tables[0].headers.as_slice()),
-        (1, &[String::from("\\`foo `bar | baz` | qux")][..])
+        (
+            idx4.tables.len(),
+            idx4.tables[0].row_count,
+            idx4.code_blocks.is_empty()
+        ),
+        (1, 1, true)
     );
-    let (tape2, _) = parse_flat(src2);
-    assert_eq!(
-        find_elem_tags(&tape2),
-        vec!["table", "thead", "tr", "th", "code"]
-    );
-    assert_eq!(collect_texts(&tape2), vec!["`foo ", "bar | baz", " | qux"]);
-
-    let src3 = b"| \\\\`bar \\| baz` |\n| --- |\n";
-    assert_eq!(
-        scan_markdown_bytes(src3, &opts, &NeverCancel)
-            .unwrap()
-            .tables[0]
-            .headers,
-        vec!["\\\\`bar | baz`"]
-    );
-    assert_eq!(collect_texts(&parse_flat(src3).0), vec!["\\", "bar | baz"]);
 }
 
 #[test]
@@ -4827,22 +4706,6 @@ fn anti_dos_unmatched_backtick_runs_and_angle_runs_linear() {
     let lt_text = collect_text_concat(&parse_flat("<".repeat(100_000).as_bytes()).0);
     assert_eq!(lt_text.len(), 100_000);
     assert!(lt_text.bytes().all(|b| b == b'<'));
-}
-
-#[test]
-fn gfm_table_body_row_indented_four_spaces() {
-    let src = b"| a | b |\n| --- | --- |\n    | 1 | 2 |\n";
-    let (tape, _) = parse_flat(src);
-    assert_eq!(
-        find_elem_tags(&tape),
-        vec![
-            "table", "thead", "tr", "th", "th", "tbody", "tr", "td", "td"
-        ]
-    );
-    assert_eq!(collect_texts(&tape), vec!["a", "b", "1", "2"]);
-    let idx = scan_markdown_bytes(src, &MarkdownOptions::default(), &NeverCancel).unwrap();
-    assert_eq!((idx.tables.len(), idx.tables[0].row_count), (1, 1));
-    assert!(idx.code_blocks.is_empty());
 }
 
 #[test]

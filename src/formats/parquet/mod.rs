@@ -186,16 +186,16 @@ pub(crate) fn read_uleb128_u64(src: &[u8], pos: &mut usize) -> Result<u64, Parqu
 #[inline]
 pub(crate) fn read_zigzag_i32(src: &[u8], pos: &mut usize) -> Result<i32, ParquetError> {
     u32::try_from(read_uleb128_u64(src, pos)?)
-        .map(crate::model::columnar::encoding::zigzag_decode_i32)
+        .map(crate::model::wire::zigzag_decode_32)
         .map_err(|_| ParquetError::Corrupt("varint32 overflow"))
 }
 
 /// Reads a ZigZag-encoded signed 64-bit integer from `src` starting at `*pos`.
 #[inline]
 pub(crate) fn read_zigzag_i64(src: &[u8], pos: &mut usize) -> Result<i64, ParquetError> {
-    Ok(crate::model::columnar::encoding::zigzag_decode(
-        read_uleb128_u64(src, pos)?,
-    ))
+    Ok(crate::model::wire::zigzag_decode_64(read_uleb128_u64(
+        src, pos,
+    )?))
 }
 
 #[cfg(test)]

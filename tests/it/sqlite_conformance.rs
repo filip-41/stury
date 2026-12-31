@@ -24,6 +24,10 @@ fn run_py_sqlite(script: &str) -> Vec<u8> {
     out.stdout
 }
 
+use crate::common::columnar::{
+    col_bool, col_f64, col_i32_opt, col_i64, col_u64, col_utf8, col_utf8_opt,
+    variant_col_from_scalars,
+};
 use crate::common::mocks::TempDir as TempDirGuard;
 
 #[test]
@@ -893,7 +897,7 @@ fn verify_sqlite_with_python(db_path: &std::path::Path, check_script: &str) {
 #[test]
 fn sqlite_writer_passes_python_sqlite3_integrity_all_types_overflow_and_12k_rows() {
     use stury::formats::sqlite::{SqliteWriteOptions, write_sqlite_batches};
-    use stury::model::columnar::{ColumnData, ColumnVector, TimeUnit, ValidityBitmap, VectorBatch};
+    use stury::model::columnar::{ColumnData, ColumnVector, TimeUnit, VectorBatch};
 
     let tmp = TempDirGuard::new("sqlite_writer_py");
 
@@ -905,8 +909,7 @@ fn sqlite_writer_passes_python_sqlite3_integrity_all_types_overflow_and_12k_rows
         SqliteWriteOptions::default(),
     )
     .unwrap();
-    let empty_path = tmp.root().join("empty.sqlite");
-    std::fs::write(&empty_path, &empty_db).unwrap();
+    let empty_path = tmp.write("empty.sqlite", &empty_db);
     verify_sqlite_with_python(
         &empty_path,
         r#"
@@ -923,22 +926,13 @@ assert cols == ["id", "label"], cols
     // 2. All types + >8 KiB overflow BLOB & TEXT + quoted table name
     let big_blob: Vec<u8> = (0..10_500usize).map(|i| ((i * 31) & 0xFF) as u8).collect();
     let big_text = "overflow_payload_".repeat(600);
-    let mut null_bm = ValidityBitmap::all_valid(2);
-    null_bm.set_null(0);
     let batch = VectorBatch::dense(
         vec![
-            ColumnVector::with_validity(
-                LogicalType::Int32,
-                ColumnData::FlatI32(vec![0, -12345]),
-                Some(null_bm),
-            ),
-            ColumnVector::new(LogicalType::Bool, ColumnData::FlatBool(vec![0, 1])),
-            ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![0, i64::MIN])),
-            ColumnVector::new(LogicalType::UInt64, ColumnData::FlatU64(vec![1, u64::MAX])),
-            ColumnVector::new(
-                LogicalType::Float64,
-                ColumnData::FlatF64(vec![2.25, f64::NAN]),
-            ),
+            col_i32_opt(&[None, Some(-12345)]),
+            col_bool(vec![false, true]),
+            col_i64(vec![0, i64::MIN]),
+            col_u64(vec![1, u64::MAX]),
+            col_f64(vec![2.25, f64::NAN]),
             ColumnVector::new(
                 LogicalType::Decimal {
                     precision: 20,
@@ -954,14 +948,7 @@ assert cols == ["id", "label"], cols
                 },
                 ColumnData::FlatI64(vec![0, 1_700_000_000_500]),
             ),
-            ColumnVector::try_from_scalars(
-                LogicalType::Utf8,
-                &[
-                    ScalarValue::Utf8("alpha".into()),
-                    ScalarValue::Utf8(big_text.clone()),
-                ],
-            )
-            .unwrap(),
+            col_utf8(&["alpha", &big_text]),
             ColumnVector::try_from_scalars(
                 LogicalType::Binary,
                 &[
@@ -970,14 +957,10 @@ assert cols == ["id", "label"], cols
                 ],
             )
             .unwrap(),
-            ColumnVector::try_from_scalars(
-                LogicalType::Variant,
-                &[
-                    ScalarValue::Int64(77),
-                    ScalarValue::Struct(vec![("nested".into(), ScalarValue::Bool(true))]),
-                ],
-            )
-            .unwrap(),
+            variant_col_from_scalars(&[
+                ScalarValue::Int64(77),
+                ScalarValue::Struct(vec![("nested".into(), ScalarValue::Bool(true))]),
+            ]),
         ],
         2,
         0,
@@ -1002,8 +985,7 @@ assert cols == ["id", "label"], cols
         },
     )
     .unwrap();
-    let typed_path = tmp.root().join("all_types.sqlite");
-    std::fs::write(&typed_path, &typed_db).unwrap();
+    let typed_path = tmp.write("all_types.sqlite", &typed_db);
     verify_sqlite_with_python(
         &typed_path,
         r#"
@@ -1047,7 +1029,7 @@ assert rows[1][10] == '{"nested":true}'
         .collect();
     let big_batch = VectorBatch::dense(
         vec![
-            ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(ids)),
+            col_i64(ids),
             ColumnVector::try_from_scalars(LogicalType::Utf8, &labels).unwrap(),
         ],
         n,
@@ -1065,8 +1047,7 @@ assert rows[1][10] == '{"nested":true}'
             },
         )
         .unwrap();
-        let p = tmp.root().join(format!("rows12k_{ps}.sqlite"));
-        std::fs::write(&p, &big_db).unwrap();
+        let p = tmp.write(&format!("rows12k_{ps}.sqlite"), &big_db);
         verify_sqlite_with_python(
             &p,
             r#"
@@ -1087,15 +1068,13 @@ fn cli_fmt_and_sql_to_sqlite_passes_integrity_check() {
     use crate::common::cli::cli_ok;
 
     let tmp = TempDirGuard::new("cli_to_sqlite");
-    let csv_path = tmp.root().join("sales.csv");
-    std::fs::write(
-        &csv_path,
+    let csv_s = tmp.write_s(
+        "sales.csv",
         "id,region,amount\n1,us,10.5\n2,eu,25.0\n3,us,14.5\n",
-    )
-    .unwrap();
+    );
 
     // 1. stury fmt --to sqlite
-    let out_fmt = tmp.root().join("sales_fmt.sqlite");
+    let out_fmt = tmp.path("sales_fmt.sqlite");
     cli_ok(
         &[
             "fmt",
@@ -1103,7 +1082,7 @@ fn cli_fmt_and_sql_to_sqlite_passes_integrity_check() {
             "sqlite",
             "-o",
             out_fmt.to_str().unwrap(),
-            csv_path.to_str().unwrap(),
+            &csv_s,
         ],
         None,
     );
@@ -1119,7 +1098,7 @@ assert con.execute('SELECT COUNT(*) FROM "data"').fetchone() == (3,)
     );
 
     // 2. stury --sql '...' --to sqlite --out-sheet summary
-    let out_sql = tmp.root().join("summary.sqlite");
+    let out_sql = tmp.path("summary.sqlite");
     cli_ok(
         &[
             "--sql",
@@ -1130,7 +1109,7 @@ assert con.execute('SELECT COUNT(*) FROM "data"').fetchone() == (3,)
             "summary",
             "-o",
             out_sql.to_str().unwrap(),
-            csv_path.to_str().unwrap(),
+            &csv_s,
         ],
         None,
     );
@@ -1155,18 +1134,13 @@ fn cli_pipeline_end_to_end_sql_anonymize_check_sqlite_and_partitioned() {
     let dir = tmp.root();
 
     // Source CSV + join lookup CSV
-    std::fs::write(
-        dir.join("orders.csv"),
+    let orders_csv = tmp.write_s(
+        "orders.csv",
         "id,email,amount,region,day\n1,alice@acme.com,120.5,us,2026-01-10\n2,bob@acme.com,-5.0,eu,2026-01-11\n3,carol@acme.com,80.0,eu,2026-01-12\n",
-    )
-    .unwrap();
-    std::fs::write(
-        dir.join("regions.csv"),
-        "code,name\nus,United States\neu,Europe\n",
-    )
-    .unwrap();
-    std::fs::write(
-        dir.join("order.schema.json"),
+    );
+    tmp.write("regions.csv", "code,name\nus,United States\neu,Europe\n");
+    tmp.write(
+        "order.schema.json",
         r#"{
   "type": "object",
   "required": ["id", "email", "amount"],
@@ -1175,13 +1149,11 @@ fn cli_pipeline_end_to_end_sql_anonymize_check_sqlite_and_partitioned() {
     "amount": { "type": "number", "minimum": 0 }
   }
 }"#,
-    )
-    .unwrap();
+    );
 
     // 1. Standalone TOML pipeline: CSV -> SQL join -> anonymize -> check(quarantine) -> SQLite
-    let spec_toml = dir.join("etl.toml");
-    std::fs::write(
-        &spec_toml,
+    let spec_toml = tmp.write_s(
+        "etl.toml",
         r#"
 name = "orders-etl"
 max_memory = "64M"
@@ -1215,19 +1187,18 @@ path = "clean_orders.sqlite"
 format = "sqlite"
 table = "clean_orders"
 "#,
-    )
-    .unwrap();
+    );
 
     // --dry-run must print plan and write NO files
     cli_ok_contains(
-        &["pipeline", spec_toml.to_str().unwrap(), "--dry-run"],
+        &["pipeline", &spec_toml, "--dry-run"],
         None,
         &["Pipeline Plan: orders-etl"],
     );
     assert!(!dir.join("clean_orders.sqlite").exists());
 
     // Execute full pipeline
-    cli_ok(&["pipeline", spec_toml.to_str().unwrap()], None);
+    cli_ok(&["pipeline", &spec_toml], None);
 
     verify_sqlite_with_python(
         &dir.join("clean_orders.sqlite"),
@@ -1247,9 +1218,8 @@ assert rows[1][0] == 3 and rows[1][1].endswith(".invalid") and rows[1][2] == 80.
     assert!(bad.contains("-5"));
 
     // 2. Named [pipeline.part_out] inside stury.toml writing Hive-partitioned Parquet!
-    let cfg_path = dir.join("stury.toml");
-    std::fs::write(
-        &cfg_path,
+    let cfg_path = tmp.write_s(
+        "stury.toml",
         r#"
 version = 1
 
@@ -1265,24 +1235,14 @@ path = "part_parquet"
 format = "parquet"
 partition_by = ["region"]
 "#,
-    )
-    .unwrap();
-    cli_ok(
-        &[
-            "pipeline",
-            "part_out",
-            "--config",
-            cfg_path.to_str().unwrap(),
-        ],
-        None,
     );
+    cli_ok(&["pipeline", "part_out", "--config", &cfg_path], None);
     assert!(dir.join("part_parquet/region=us").is_dir());
     assert!(dir.join("part_parquet/region=eu").is_dir());
 
     // 3. check stage with on_error = "fail" exits with code 1
-    let fail_spec = dir.join("fail.json");
-    std::fs::write(
-        &fail_spec,
+    let fail_spec = tmp.write_s(
+        "fail.json",
         r#"{
   "source": { "path": "orders.csv" },
   "stages": [
@@ -1290,28 +1250,19 @@ partition_by = ["region"]
   ],
   "sink": { "path": "should_not_exist.ndjson" }
 }"#,
-    )
-    .unwrap();
-    cli_expect_raw(&["pipeline", fail_spec.to_str().unwrap()], None, 1);
+    );
+    cli_expect_raw(&["pipeline", &fail_spec], None, 1);
     assert!(!dir.join("should_not_exist.ndjson").exists());
 
     // 4. YAML pipeline spec with `jq` query stage + `sq` query stage + Parquet -> SQLite conversion
-    let pq_path = dir.join("orders.parquet");
+    let pq_path = tmp.path_s("orders.parquet");
     cli_ok(
-        &[
-            "fmt",
-            "--to",
-            "parquet",
-            "-o",
-            pq_path.to_str().unwrap(),
-            dir.join("orders.csv").to_str().unwrap(),
-        ],
+        &["fmt", "--to", "parquet", "-o", &pq_path, &orders_csv],
         None,
     );
 
-    let yaml_spec = dir.join("etl.yaml");
-    std::fs::write(
-        &yaml_spec,
+    let yaml_spec = tmp.write_s(
+        "etl.yaml",
         r#"
 name: yaml-jq-sq-etl
 source:
@@ -1328,9 +1279,8 @@ sink:
   format: sqlite
   table: doubled_orders
 "#,
-    )
-    .unwrap();
-    cli_ok(&["pipeline", yaml_spec.to_str().unwrap()], None);
+    );
+    cli_ok(&["pipeline", &yaml_spec], None);
     verify_sqlite_with_python(
         &dir.join("from_yaml.sqlite"),
         r#"
@@ -1344,9 +1294,8 @@ assert rows == [(1, "us", 241.0), (3, "eu", 160.0)], rows
     );
 
     // 5. JSON and XLSX -> SQLite via `stury fmt --to sqlite`
-    let json_path = dir.join("items.json");
-    std::fs::write(&json_path, r#"[{"k":"a","v":1},{"k":"b","v":2}]"#).unwrap();
-    let json_sqlite = dir.join("from_json.sqlite");
+    let json_path = tmp.write_s("items.json", r#"[{"k":"a","v":1},{"k":"b","v":2}]"#);
+    let json_sqlite = tmp.path("from_json.sqlite");
     cli_ok(
         &[
             "fmt",
@@ -1354,7 +1303,7 @@ assert rows == [(1, "us", 241.0), (3, "eu", 160.0)], rows
             "sqlite",
             "-o",
             json_sqlite.to_str().unwrap(),
-            json_path.to_str().unwrap(),
+            &json_path,
         ],
         None,
     );
@@ -1368,19 +1317,12 @@ assert con.execute('SELECT k, v FROM "data" ORDER BY k').fetchall() == [("a", 1)
 "#,
     );
 
-    let xlsx_path = dir.join("items.xlsx");
+    let xlsx_path = tmp.path_s("items.xlsx");
     cli_ok(
-        &[
-            "fmt",
-            "--to",
-            "xlsx",
-            "-o",
-            xlsx_path.to_str().unwrap(),
-            dir.join("orders.csv").to_str().unwrap(),
-        ],
+        &["fmt", "--to", "xlsx", "-o", &xlsx_path, &orders_csv],
         None,
     );
-    let xlsx_sqlite = dir.join("from_xlsx.sqlite");
+    let xlsx_sqlite = tmp.path("from_xlsx.sqlite");
     cli_ok(
         &[
             "fmt",
@@ -1388,7 +1330,7 @@ assert con.execute('SELECT k, v FROM "data" ORDER BY k').fetchall() == [("a", 1)
             "sqlite",
             "-o",
             xlsx_sqlite.to_str().unwrap(),
-            xlsx_path.to_str().unwrap(),
+            &xlsx_path,
         ],
         None,
     );
@@ -1403,36 +1345,50 @@ assert con.execute('SELECT COUNT(*) FROM "data"').fetchone() == (3,)
     );
 }
 
+fn write_wide_i64_sqlite(
+    prefix: &str,
+    width: usize,
+    n_cols: usize,
+    rows: usize,
+    page_size: u32,
+) -> Vec<u8> {
+    use stury::formats::sqlite::{SqliteWriteOptions, write_sqlite_batches};
+    use stury::model::columnar::VectorBatch;
+
+    let names: Vec<String> = (0..n_cols)
+        .map(|i| format!("{prefix}_{i:0width$}"))
+        .collect();
+    let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    let schema = vec![LogicalType::Int64; n_cols];
+    let cols = (0..n_cols)
+        .map(|i| col_i64((0..rows).map(|r| (r * 1000 + i) as i64).collect()))
+        .collect();
+    let batch = VectorBatch::dense(cols, rows, 0);
+    write_sqlite_batches(
+        &name_refs,
+        &schema,
+        &[batch],
+        SqliteWriteOptions {
+            page_size,
+            ..SqliteWriteOptions::default()
+        },
+    )
+    .expect("wide i64 sqlite write")
+}
+
 #[test]
 fn sqlite_writer_wide_schema_zero_col_nonempty_and_nul_col_regression() {
     use stury::formats::sqlite::{SqliteWriteOptions, write_sqlite_batches};
-    use stury::model::columnar::{ColumnData, ColumnVector, VectorBatch};
+    use stury::model::columnar::VectorBatch;
     use stury::model::write::WriteError;
 
     let tmp = TempDirGuard::new("sqlite_writer_regressions");
 
     // 1. 250-column table on 4 KiB pages (hits Page 1 modular overflow window)
-    let names_250: Vec<String> = (0..250).map(|i| format!("col_{i:03}")).collect();
-    let name_refs_250: Vec<&str> = names_250.iter().map(String::as_str).collect();
-    let schema_250 = vec![LogicalType::Int64; 250];
-    let cols_250: Vec<ColumnVector<'static>> = (0..250)
-        .map(|i| {
-            ColumnVector::new(
-                LogicalType::Int64,
-                ColumnData::FlatI64(vec![i as i64, 1000 + i as i64]),
-            )
-        })
-        .collect();
-    let batch_250 = VectorBatch::dense(cols_250, 2, 0);
-    let db_250 = write_sqlite_batches(
-        &name_refs_250,
-        &schema_250,
-        &[batch_250],
-        SqliteWriteOptions::default(),
-    )
-    .expect("250-col 4KiB write");
-    let p_250 = tmp.root().join("wide_250.sqlite");
-    std::fs::write(&p_250, &db_250).unwrap();
+    let p_250 = tmp.write(
+        "wide_250.sqlite",
+        write_wide_i64_sqlite("col", 3, 250, 2, 4096),
+    );
     verify_sqlite_with_python(
         &p_250,
         r#"
@@ -1448,25 +1404,10 @@ assert rows == [(0, 125, 249), (1000, 1125, 1249)], rows
     );
 
     // 2. 30-column table on 512 B pages (hits Page 1 modular overflow window on small pages)
-    let names_30: Vec<String> = (0..30).map(|i| format!("field_{i:02}")).collect();
-    let name_refs_30: Vec<&str> = names_30.iter().map(String::as_str).collect();
-    let schema_30 = vec![LogicalType::Int64; 30];
-    let cols_30: Vec<ColumnVector<'static>> = (0..30)
-        .map(|i| ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![i as i64])))
-        .collect();
-    let batch_30 = VectorBatch::dense(cols_30, 1, 0);
-    let db_30 = write_sqlite_batches(
-        &name_refs_30,
-        &schema_30,
-        &[batch_30],
-        SqliteWriteOptions {
-            page_size: 512,
-            ..SqliteWriteOptions::default()
-        },
-    )
-    .expect("30-col 512B write");
-    let p_30 = tmp.root().join("wide_30_512.sqlite");
-    std::fs::write(&p_30, &db_30).unwrap();
+    let p_30 = tmp.write(
+        "wide_30_512.sqlite",
+        write_wide_i64_sqlite("field", 2, 30, 1, 512),
+    );
     verify_sqlite_with_python(
         &p_30,
         r#"
@@ -1485,8 +1426,7 @@ assert row == (0, 15, 29), row
     let batch_0 = VectorBatch::dense(Vec::new(), 7, 0);
     let db_0 = write_sqlite_batches(&[], &[], &[batch_0], SqliteWriteOptions::default())
         .expect("0-col non-empty write");
-    let p_0 = tmp.root().join("zero_col_nonempty.sqlite");
-    std::fs::write(&p_0, &db_0).unwrap();
+    let p_0 = tmp.write("zero_col_nonempty.sqlite", &db_0);
     verify_sqlite_with_python(
         &p_0,
         r#"
@@ -1531,30 +1471,16 @@ fn pipeline_regressions_cwd_output_jq_variant_per_field_and_proto_avro_check() {
 
     // 1. CLI `-o` resolves relative to CWD, not spec's `base_dir`
     let tmp = TempDirGuard::new("pipeline_cwd_o");
-    let sub = tmp.root().join("specs");
-    let work_cwd = tmp.root().join("cwd_dir");
-    std::fs::create_dir_all(&sub).unwrap();
-    std::fs::create_dir_all(&work_cwd).unwrap();
-    std::fs::write(sub.join("in.csv"), "id,val\n1,10\n2,20\n").unwrap();
-    let spec_path = sub.join("job.toml");
-    std::fs::write(
-        &spec_path,
-        r#"
-[source]
-path = "in.csv"
-[sink]
-path = "default_in_specs.ndjson"
-"#,
-    )
-    .unwrap();
+    let sub = tmp.mkdir("specs");
+    let work_cwd = tmp.mkdir("cwd_dir");
+    tmp.write("specs/in.csv", "id,val\n1,10\n2,20\n");
+    let spec_path = tmp.write_s(
+        "specs/job.toml",
+        "\n[source]\npath = \"in.csv\"\n[sink]\npath = \"default_in_specs.ndjson\"\n",
+    );
     cli_ok_in(
         &work_cwd,
-        &[
-            "pipeline",
-            spec_path.to_str().unwrap(),
-            "-o",
-            "out_in_cwd.ndjson",
-        ],
+        &["pipeline", &spec_path, "-o", "out_in_cwd.ndjson"],
         None,
     );
     assert!(
@@ -1582,14 +1508,7 @@ expr = 'if .id == 1 then {{v: {big_i64}}} else {{v: 1.5}} end'
     )
     .unwrap();
     let jq_schema = TableSchema::from_pairs([("id", LogicalType::Int64)]);
-    let jq_batch = VectorBatch::dense(
-        vec![ColumnVector::new(
-            LogicalType::Int64,
-            ColumnData::FlatI64(vec![1, 2]),
-        )],
-        2,
-        0,
-    );
+    let jq_batch = VectorBatch::dense(vec![col_i64(vec![1, 2])], 2, 0);
     let mut jq_sink = CollectPipelineSink::new();
     run_pipeline(
         &jq_spec,
@@ -1661,18 +1580,8 @@ rules = [
         user_ty,
         ColumnData::Struct {
             fields: vec![
-                (
-                    Box::from("email"),
-                    ColumnVector::try_from_scalars(
-                        LogicalType::Utf8,
-                        &[ScalarValue::Utf8("alice@corp.io".into())],
-                    )
-                    .unwrap(),
-                ),
-                (
-                    Box::from("tier"),
-                    ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![3])),
-                ),
+                (Box::from("email"), col_utf8(&["alice@corp.io"])),
+                (Box::from("tier"), col_i64(vec![3])),
             ],
             len: 1,
         },
@@ -1680,21 +1589,14 @@ rules = [
     let meta_col = ColumnVector::new(
         meta_ty,
         ColumnData::Struct {
-            fields: vec![(
-                Box::from("tag"),
-                ColumnVector::try_from_scalars(
-                    LogicalType::Utf8,
-                    &[ScalarValue::Utf8("secret".into())],
-                )
-                .unwrap(),
-            )],
+            fields: vec![(Box::from("tag"), col_utf8(&["secret"]))],
             len: 1,
         },
     );
     let pf_batch = VectorBatch::dense(
         vec![
-            ColumnVector::new(LogicalType::Float64, ColumnData::FlatF64(vec![100.0])),
-            ColumnVector::new(LogicalType::Float64, ColumnData::FlatF64(vec![100.0])),
+            col_f64(vec![100.0]),
+            col_f64(vec![100.0]),
             ColumnVector::new(LogicalType::Date32, ColumnData::FlatI32(vec![20_000])),
             ColumnVector::new(LogicalType::Date32, ColumnData::FlatI32(vec![20_000])),
             ColumnVector::new(
@@ -1836,14 +1738,7 @@ schema_inline = """
     let avro_schema =
         TableSchema::from_pairs([("id", LogicalType::Int64), ("name", LogicalType::Utf8)]);
     let avro_batch = VectorBatch::dense(
-        vec![
-            ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![1, 2])),
-            ColumnVector::try_from_scalars(
-                LogicalType::Utf8,
-                &[ScalarValue::Utf8("ok".into()), ScalarValue::Null],
-            )
-            .unwrap(),
-        ],
+        vec![col_i64(vec![1, 2]), col_utf8_opt(&[Some("ok"), None])],
         2,
         0,
     );
@@ -1882,15 +1777,7 @@ message User {
         Some(FormatId::Toml),
     )
     .unwrap();
-    let ok_batch = VectorBatch::dense(
-        vec![
-            ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![1])),
-            ColumnVector::try_from_scalars(LogicalType::Utf8, &[ScalarValue::Utf8("alice".into())])
-                .unwrap(),
-        ],
-        1,
-        0,
-    );
+    let ok_batch = VectorBatch::dense(vec![col_i64(vec![1]), col_utf8(&["alice"])], 1, 0);
     let mut proto_sink = CollectPipelineSink::new();
     let proto_rep = run_pipeline(
         &proto_spec,
@@ -1905,20 +1792,17 @@ message User {
     assert_eq!(proto_rep.rows_out, 1);
 
     // CLI file-based .avsc and .proto auto-detection in `stury pipeline`
-    std::fs::write(
-        sub.join("user.proto"),
+    tmp.write(
+        "specs/user.proto",
         "syntax = \"proto3\";\nmessage User {\n  int64 id = 1;\n  string name = 2;\n}\n",
-    )
-    .unwrap();
-    std::fs::write(
-        sub.join("user.avsc"),
+    );
+    tmp.write(
+        "specs/user.avsc",
         r#"{"type":"record","name":"User","fields":[{"name":"id","type":"long"},{"name":"name","type":"string"}]}"#,
-    )
-    .unwrap();
-    std::fs::write(sub.join("users.ndjson"), "{\"id\":1,\"name\":\"alice\"}\n").unwrap();
-    let cli_pa_spec = sub.join("proto_avro.toml");
-    std::fs::write(
-        &cli_pa_spec,
+    );
+    tmp.write("specs/users.ndjson", "{\"id\":1,\"name\":\"alice\"}\n");
+    let cli_pa_spec = tmp.write_s(
+        "specs/proto_avro.toml",
         r#"
 [source]
 path = "users.ndjson"
@@ -1936,8 +1820,7 @@ on_error = "fail"
 [sink]
 path = "checked.ndjson"
 "#,
-    )
-    .unwrap();
-    cli_ok(&["pipeline", cli_pa_spec.to_str().unwrap()], None);
+    );
+    cli_ok(&["pipeline", &cli_pa_spec], None);
     assert!(sub.join("checked.ndjson").is_file());
 }

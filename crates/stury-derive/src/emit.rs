@@ -1199,28 +1199,27 @@ pub(crate) fn emit_model(item: &DeriveItem) -> Result<TokenStream, Error> {
         }
         ItemBody::Enum(vs) => {
             o.push_str("match *self{\n");
+            let emit_variant_ptr_base = |o: &mut String, v: &Variant| -> &'static str {
+                let seg = match &item.tagging {
+                    EnumTagging::External => Some(v.wire_name.as_str()),
+                    EnumTagging::Adjacent { content, .. } => Some(content.as_str()),
+                    EnumTagging::Internal { .. } | EnumTagging::Untagged => None,
+                };
+                if let Some(s) = seg {
+                    w!(o, "let __vp={tm}::join_pointer(__p,{});", q(s));
+                    "__vp.as_str()"
+                } else {
+                    "__p"
+                }
+            };
             for v in vs {
                 let _ = write!(o, "{}=>{{", var_match_pat(v));
                 if !v.skip {
                     match &v.fields {
                         Fields::Unit => {}
                         Fields::Named(fs) => {
-                            let any_checks = fs.iter().any(|f| !f.skip && has_field_checks(f));
-                            if any_checks {
-                                let (base_p, seg) = match &item.tagging {
-                                    EnumTagging::External => {
-                                        ("__vp.as_str()", Some(v.wire_name.as_str()))
-                                    }
-                                    EnumTagging::Adjacent { content, .. } => {
-                                        ("__vp.as_str()", Some(content.as_str()))
-                                    }
-                                    EnumTagging::Internal { .. } | EnumTagging::Untagged => {
-                                        ("__p", None)
-                                    }
-                                };
-                                if let Some(s) = seg {
-                                    w!(o, "let __vp={tm}::join_pointer(__p,{});", q(s));
-                                }
+                            if fs.iter().any(|f| !f.skip && has_field_checks(f)) {
+                                let base_p = emit_variant_ptr_base(o, v);
                                 for (i, f) in fs.iter().enumerate().filter(|(_, f)| !f.skip) {
                                     emit_field_checks(
                                         o,
@@ -1235,8 +1234,7 @@ pub(crate) fn emit_model(item: &DeriveItem) -> Result<TokenStream, Error> {
                         }
                         Fields::Tuple(fs) => {
                             let act = active(fs);
-                            let any_checks = act.iter().any(|&i| has_field_checks(&fs[i]));
-                            if any_checks {
+                            if act.iter().any(|&i| has_field_checks(&fs[i])) {
                                 if act.len() == 1 {
                                     let i = act[0];
                                     let seg = match &item.tagging {
@@ -1257,20 +1255,7 @@ pub(crate) fn emit_model(item: &DeriveItem) -> Result<TokenStream, Error> {
                                         &fs[i],
                                     );
                                 } else {
-                                    let (base_p, seg) = match &item.tagging {
-                                        EnumTagging::External => {
-                                            ("__vp.as_str()", Some(v.wire_name.as_str()))
-                                        }
-                                        EnumTagging::Adjacent { content, .. } => {
-                                            ("__vp.as_str()", Some(content.as_str()))
-                                        }
-                                        EnumTagging::Internal { .. } | EnumTagging::Untagged => {
-                                            ("__p", None)
-                                        }
-                                    };
-                                    if let Some(s) = seg {
-                                        w!(o, "let __vp={tm}::join_pointer(__p,{});", q(s));
-                                    }
+                                    let base_p = emit_variant_ptr_base(o, v);
                                     for (pos, &i) in act.iter().enumerate() {
                                         emit_field_checks(
                                             o,

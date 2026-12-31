@@ -63,17 +63,14 @@ impl<'src> TapeSink<'src> {
 
     #[inline]
     #[must_use]
-    pub(crate) fn with_max_nodes(src: &'src [u8], max_nodes: usize) -> Self {
-        let limit = max_nodes.min(MAX_TAPE_NODES);
-        let upper = limit.min(4 << 20);
-        let cap = (src.len() >> 4).clamp(16.min(upper), upper);
+    fn with_cap_and_limit(src: &'src [u8], cap: usize, max_nodes: usize) -> Self {
         let mut tape = TreeTape::new(src);
         let _ = tape.nodes.try_reserve(cap);
         Self {
             base: core::ptr::null_mut(),
             out_end: core::ptr::null_mut(),
             len: 0,
-            max_nodes: limit,
+            max_nodes,
             depth: 0,
             failure: TapeFailure::None,
             tape,
@@ -84,21 +81,20 @@ impl<'src> TapeSink<'src> {
 
     #[inline]
     #[must_use]
+    pub(crate) fn with_max_nodes(src: &'src [u8], max_nodes: usize) -> Self {
+        let limit = max_nodes.min(MAX_TAPE_NODES);
+        let upper = limit.min(4 << 20);
+        Self::with_cap_and_limit(src, (src.len() >> 4).clamp(16.min(upper), upper), limit)
+    }
+
+    #[inline]
+    #[must_use]
     pub(crate) fn with_capacity(src: &'src [u8], cap: usize) -> Self {
-        let cap = cap.clamp(16, MAX_TAPE_NODES.min(4 << 20));
-        let mut tape = TreeTape::new(src);
-        let _ = tape.nodes.try_reserve(cap);
-        Self {
-            base: core::ptr::null_mut(),
-            out_end: core::ptr::null_mut(),
-            len: 0,
-            max_nodes: MAX_TAPE_NODES,
-            depth: 0,
-            failure: TapeFailure::None,
-            tape,
-            frames: [const { MaybeUninit::uninit() }; INLINE_DEPTH],
-            frames_overflow: Vec::new(),
-        }
+        Self::with_cap_and_limit(
+            src,
+            cap.clamp(16, MAX_TAPE_NODES.min(4 << 20)),
+            MAX_TAPE_NODES,
+        )
     }
 
     #[inline]
@@ -886,66 +882,110 @@ impl DemandSink for TapeSink<'_> {
 mod tests {
     use super::*;
 
+    struct TestTapeDriver<'src> {
+        sink: TapeSink<'src>,
+        regs: TapeRegs,
+    }
+
+    impl<'src> TestTapeDriver<'src> {
+        fn new(src: &'src [u8]) -> Self {
+            Self::from_sink(TapeSink::new(src))
+        }
+        fn with_capacity(src: &'src [u8], cap: usize) -> Self {
+            Self::from_sink(TapeSink::with_capacity(src, cap))
+        }
+        fn with_max_nodes(src: &'src [u8], max_nodes: usize) -> Self {
+            Self::from_sink(TapeSink::with_max_nodes(src, max_nodes))
+        }
+        fn from_sink(mut sink: TapeSink<'src>) -> Self {
+            let regs = sink.init_regs();
+            Self { sink, regs }
+        }
+        fn open(&mut self, off: u64, kind: NodeKind, role: NodeRole) {
+            let (r, act) = self.sink.on_open(self.regs, off, kind, role);
+            assert_eq!(act, SinkAction::Continue);
+            self.regs = r;
+        }
+        fn close(&mut self, off: u64, kind: NodeKind) {
+            let (r, act) = self.sink.on_close(self.regs, off, kind);
+            assert_eq!(act, SinkAction::Continue);
+            self.regs = r;
+        }
+        fn scalar(&mut self, lo: u64, len: u32, kind: NodeKind, role: NodeRole, flags: u16) {
+            let (r, act) = self.sink.on_scalar(self.regs, lo, len, kind, role, flags);
+            assert_eq!(act, SinkAction::Continue);
+            self.regs = r;
+        }
+        fn bytes(&mut self, b: &[u8], kind: NodeKind, role: NodeRole, flags: u16) {
+            let (r, act) = self.sink.on_scalar_bytes(self.regs, b, kind, role, flags);
+            assert_eq!(act, SinkAction::Continue);
+            self.regs = r;
+        }
+        fn typed(&mut self, payload: u64, meta: u32, kind: NodeKind, role: NodeRole) {
+            let (r, act) = self
+                .sink
+                .on_typed_scalar(self.regs, payload, meta, kind, role, 0);
+            assert_eq!(act, SinkAction::Continue);
+            self.regs = r;
+        }
+        fn finish(mut self, root_close: u64) -> Result<TreeTape<'src>, ParseError> {
+            self.sink.finish_regs(self.regs);
+            self.sink.finish(root_close)
+        }
+    }
+
     #[test]
     fn tree_tape_node_arena_and_container_len() {
-        let mut sink = TapeSink::new(br#"["hi"]"#);
-        let mut regs = sink.init_regs();
-        let (r, act) = sink.on_open(regs, 0, NodeKind::Array, NodeRole::Value);
-        assert_eq!(act, SinkAction::Continue);
-        regs = r;
-        let (r, act) = sink.on_scalar(
-            regs,
+        let mut d = TestTapeDriver::new(br#"["hi"]"#);
+        d.open(0, NodeKind::Array, NodeRole::Value);
+        d.scalar(
             2,
             2,
             NodeKind::String,
             NodeRole::Value,
             node_flags::PURE_ASCII,
         );
-        assert_eq!(act, SinkAction::Continue);
-        regs = r;
-        let (r, act) = sink.on_scalar_bytes(
-            regs,
+        d.bytes(
             b"decoded",
             NodeKind::String,
             NodeRole::Value,
             node_flags::PURE_ASCII,
         );
-        assert_eq!(act, SinkAction::Continue);
-        regs = r;
         let ts_meta = 42u32 | (1u32 << 16);
-        let (r, act) = sink.on_typed_scalar(
-            regs,
+        d.typed(
             1_700_000_000,
             ts_meta,
             NodeKind::Timestamp64,
             NodeRole::Value,
-            0,
         );
-        assert_eq!(act, SinkAction::Continue);
-        regs = r;
-        let (r, act) = sink.on_close(regs, 5, NodeKind::Array);
-        assert_eq!(act, SinkAction::Continue);
-        sink.finish_regs(r);
-        let tape = sink.finish(6).expect("tape finish");
+        d.close(5, NodeKind::Array);
+        let tape = d.finish(6).expect("tape finish");
 
-        assert_eq!(tape.nodes().len(), 4);
-        assert_eq!(tape.root_close(), 6);
+        assert_eq!((tape.nodes().len(), tape.root_close()), (4, 6));
         assert!(tape.nodes()[0].is_container());
-        assert_eq!(tape.container_len(0), Some(3));
-        assert_eq!(tape.container_len(1), None);
+        assert_eq!(
+            (tape.container_len(0), tape.container_len(1)),
+            (Some(3), None)
+        );
         assert_eq!(tape.raw_bytes(tape.nodes()[0]), None);
         assert_eq!(tape.raw_bytes(tape.nodes()[1]), Some(b"hi".as_slice()));
         assert_eq!(tape.src_bytes(tape.nodes()[1]), Some(b"hi".as_slice()));
         assert_eq!(tape.raw_bytes(tape.nodes()[2]), Some(b"decoded".as_slice()));
         assert_eq!(tape.src_bytes(tape.nodes()[2]), None);
-        assert_eq!(tape.nodes()[3].kind(), Some(NodeKind::Timestamp64));
-        assert_eq!(tape.nodes()[3].n(), ts_meta);
-        assert_eq!(tape.raw_bytes(tape.nodes()[3]), None);
-        assert_eq!(tape.src_bytes(tape.nodes()[3]), None);
+        assert_eq!(
+            (tape.nodes()[3].kind(), tape.nodes()[3].n()),
+            (Some(NodeKind::Timestamp64), ts_meta)
+        );
+        assert_eq!(
+            (
+                tape.raw_bytes(tape.nodes()[3]),
+                tape.src_bytes(tape.nodes()[3])
+            ),
+            (None, None)
+        );
 
         for v in 0..=16u8 {
-            let k = ParseErrorKind::from_u8(v).expect("valid error kind");
-            assert_eq!(k as u8, v);
+            assert_eq!(ParseErrorKind::from_u8(v).expect("valid") as u8, v);
         }
         assert_eq!(ParseErrorKind::from_u8(17), None);
 
@@ -956,152 +996,71 @@ mod tests {
             role: 99,
             flags: 0,
         };
-        assert_eq!(corrupt.kind(), None);
-        assert_eq!(corrupt.role(), None);
-        assert_eq!(tape.raw_bytes(corrupt), None);
+        assert_eq!(
+            (corrupt.kind(), corrupt.role(), tape.raw_bytes(corrupt)),
+            (None, None, None)
+        );
     }
 
     #[test]
     fn tree_tape_ordered_markup_nodes() {
         let src = br#"<!--pre--><p id="1">hi<!--c--><?pi ok?><b/></p>"#;
-        let mut sink = TapeSink::new(src);
-        let mut regs = sink.init_regs();
-        let (r, act) = sink.on_open(regs, 0, NodeKind::Document, NodeRole::Value);
-        assert_eq!(act, SinkAction::Continue);
-        regs = r;
-        let (r, act) = sink.on_scalar(
-            regs,
-            4,
-            3,
-            NodeKind::Comment,
-            NodeRole::Value,
-            node_flags::PURE_ASCII,
-        );
-        assert_eq!(act, SinkAction::Continue);
-        regs = r;
-        let (r, act) = sink.on_open(regs, 10, NodeKind::Element, NodeRole::Value);
-        assert_eq!(act, SinkAction::Continue);
-        regs = r;
-        let (r, act) = sink.on_scalar(
-            regs,
-            11,
-            1,
-            NodeKind::String,
-            NodeRole::Key,
-            node_flags::PURE_ASCII,
-        );
-        assert_eq!(act, SinkAction::Continue);
-        regs = r;
-        let (r, act) = sink.on_scalar(
-            regs,
-            13,
-            2,
-            NodeKind::String,
-            NodeRole::Key,
-            node_flags::PURE_ASCII,
-        );
-        assert_eq!(act, SinkAction::Continue);
-        regs = r;
-        let (r, act) = sink.on_scalar(
-            regs,
-            17,
-            1,
-            NodeKind::Attr,
-            NodeRole::Value,
-            node_flags::PURE_ASCII,
-        );
-        assert_eq!(act, SinkAction::Continue);
-        regs = r;
-        let (r, act) = sink.on_scalar(
-            regs,
-            20,
-            2,
-            NodeKind::Text,
-            NodeRole::Value,
-            node_flags::PURE_ASCII,
-        );
-        assert_eq!(act, SinkAction::Continue);
-        regs = r;
-        let (r, act) = sink.on_scalar(
-            regs,
-            26,
-            1,
-            NodeKind::Comment,
-            NodeRole::Value,
-            node_flags::PURE_ASCII,
-        );
-        assert_eq!(act, SinkAction::Continue);
-        regs = r;
-        let (r, act) = sink.on_scalar(
-            regs,
-            32,
-            2,
-            NodeKind::String,
-            NodeRole::Key,
-            node_flags::PURE_ASCII,
-        );
-        assert_eq!(act, SinkAction::Continue);
-        regs = r;
-        let (r, act) = sink.on_scalar(
-            regs,
-            35,
-            2,
-            NodeKind::Pi,
-            NodeRole::Value,
-            node_flags::PURE_ASCII,
-        );
-        assert_eq!(act, SinkAction::Continue);
-        regs = r;
-        let (r, act) = sink.on_open(regs, 39, NodeKind::Element, NodeRole::Value);
-        assert_eq!(act, SinkAction::Continue);
-        regs = r;
-        let (r, act) = sink.on_scalar(
-            regs,
-            40,
-            1,
-            NodeKind::String,
-            NodeRole::Key,
-            node_flags::PURE_ASCII,
-        );
-        assert_eq!(act, SinkAction::Continue);
-        regs = r;
-        let (r, act) = sink.on_close(regs, 43, NodeKind::Element);
-        assert_eq!(act, SinkAction::Continue);
-        regs = r;
-        let (r, act) = sink.on_close(regs, 47, NodeKind::Element);
-        assert_eq!(act, SinkAction::Continue);
-        regs = r;
-        let (r, act) = sink.on_close(regs, src.len() as u64, NodeKind::Document);
-        assert_eq!(act, SinkAction::Continue);
-        sink.finish_regs(r);
-        let tape = sink.finish(src.len() as u64).expect("markup tape");
+        let mut d = TestTapeDriver::new(src);
+        let pa = node_flags::PURE_ASCII;
+        d.open(0, NodeKind::Document, NodeRole::Value);
+        d.scalar(4, 3, NodeKind::Comment, NodeRole::Value, pa);
+        d.open(10, NodeKind::Element, NodeRole::Value);
+        for (off, len, kind, role) in [
+            (11, 1, NodeKind::String, NodeRole::Key),
+            (13, 2, NodeKind::String, NodeRole::Key),
+            (17, 1, NodeKind::Attr, NodeRole::Value),
+            (20, 2, NodeKind::Text, NodeRole::Value),
+            (26, 1, NodeKind::Comment, NodeRole::Value),
+            (32, 2, NodeKind::String, NodeRole::Key),
+            (35, 2, NodeKind::Pi, NodeRole::Value),
+        ] {
+            d.scalar(off, len, kind, role, pa);
+        }
+        d.open(39, NodeKind::Element, NodeRole::Value);
+        d.scalar(40, 1, NodeKind::String, NodeRole::Key, pa);
+        d.close(43, NodeKind::Element);
+        d.close(47, NodeKind::Element);
+        d.close(src.len() as u64, NodeKind::Document);
+        let tape = d.finish(src.len() as u64).expect("markup tape");
 
         assert_eq!(tape.nodes().len(), 12);
-        assert!(tape.nodes()[0].is_container());
-        assert_eq!(tape.nodes()[0].kind(), Some(NodeKind::Document));
-        assert_eq!(tape.nodes()[0].n(), 12);
-        assert_eq!(tape.container_len(0), Some(2));
-        assert_eq!(tape.nodes()[1].kind(), Some(NodeKind::Comment));
-        assert_eq!(tape.raw_bytes(tape.nodes()[1]), Some(b"pre".as_slice()));
-        assert!(tape.nodes()[2].is_container());
-        assert_eq!(tape.nodes()[2].kind(), Some(NodeKind::Element));
-        assert_eq!(tape.nodes()[2].n(), 10);
-        assert_eq!(tape.container_len(2), Some(5));
-        assert_eq!(tape.raw_bytes(tape.nodes()[3]), Some(b"p".as_slice()));
-        assert_eq!(tape.raw_bytes(tape.nodes()[4]), Some(b"id".as_slice()));
-        assert_eq!(tape.nodes()[5].kind(), Some(NodeKind::Attr));
-        assert_eq!(tape.raw_bytes(tape.nodes()[5]), Some(b"1".as_slice()));
-        assert_eq!(tape.nodes()[6].kind(), Some(NodeKind::Text));
-        assert_eq!(tape.raw_bytes(tape.nodes()[6]), Some(b"hi".as_slice()));
-        assert_eq!(tape.nodes()[7].kind(), Some(NodeKind::Comment));
-        assert_eq!(tape.raw_bytes(tape.nodes()[7]), Some(b"c".as_slice()));
-        assert_eq!(tape.raw_bytes(tape.nodes()[8]), Some(b"pi".as_slice()));
-        assert_eq!(tape.nodes()[9].kind(), Some(NodeKind::Pi));
-        assert_eq!(tape.raw_bytes(tape.nodes()[9]), Some(b"ok".as_slice()));
-        assert_eq!(tape.nodes()[10].kind(), Some(NodeKind::Element));
-        assert_eq!(tape.nodes()[10].n(), 2);
-        assert_eq!(tape.container_len(10), Some(0));
-        assert_eq!(tape.raw_bytes(tape.nodes()[11]), Some(b"b".as_slice()));
+        for (idx, kind, n, clen) in [
+            (0, NodeKind::Document, 12u32, Some(2)),
+            (2, NodeKind::Element, 10, Some(5)),
+            (10, NodeKind::Element, 2, Some(0)),
+        ] {
+            assert!(tape.nodes()[idx].is_container());
+            assert_eq!(
+                (
+                    tape.nodes()[idx].kind(),
+                    tape.nodes()[idx].n(),
+                    tape.container_len(idx as u32)
+                ),
+                (Some(kind), n, clen)
+            );
+        }
+        let want_scalars: &[(usize, NodeKind, &[u8])] = &[
+            (1, NodeKind::Comment, b"pre"),
+            (3, NodeKind::String, b"p"),
+            (4, NodeKind::String, b"id"),
+            (5, NodeKind::Attr, b"1"),
+            (6, NodeKind::Text, b"hi"),
+            (7, NodeKind::Comment, b"c"),
+            (8, NodeKind::String, b"pi"),
+            (9, NodeKind::Pi, b"ok"),
+            (11, NodeKind::String, b"b"),
+        ];
+        for &(idx, kind, want) in want_scalars {
+            assert_eq!(
+                (tape.nodes()[idx].kind(), tape.raw_bytes(tape.nodes()[idx])),
+                (Some(kind), Some(want))
+            );
+        }
     }
 
     #[test]
@@ -1109,66 +1068,51 @@ mod tests {
         const COUNT: usize = 65_536;
         let src = b"0";
 
-        // 1. Exercise `close_array_run` with >= 65,535 children in the innermost array followed by
-        //    8 nested array closes (stacked-borrows safety across `push_overflow_count_fields`).
-        let mut sink = TapeSink::with_capacity(src, COUNT + 16);
-        let mut regs = sink.init_regs();
-        let (r, act, done) = sink.open_array_run(regs, 0, 8);
+        // 1. `close_array_run` with >= 65,535 children in innermost array + 8 nested closes.
+        let mut d = TestTapeDriver::with_capacity(src, COUNT + 16);
+        let (r, act, done) = d.sink.open_array_run(d.regs, 0, 8);
         assert_eq!((act, done), (SinkAction::Continue, 8));
-        regs = r;
+        d.regs = r;
         for _ in 0..COUNT {
-            let (r, act) = sink.on_scalar(
-                regs,
+            d.scalar(
                 0,
                 1,
                 NodeKind::Number,
                 NodeRole::Value,
                 node_flags::INT_FAST,
             );
-            assert_eq!(act, SinkAction::Continue);
-            regs = r;
         }
-        let (r, act, closed) = sink.close_array_run(regs, 0, 8);
+        let (r, act, closed) = d.sink.close_array_run(d.regs, 0, 8);
         assert_eq!((act, closed), (SinkAction::Continue, 8));
-        sink.finish_regs(r);
-        let tape = sink.finish(1).expect("tape finish close_array_run");
-        assert_eq!(tape.container_len(0), Some(1));
-        assert_eq!(tape.container_len(7), Some(COUNT as u32));
+        d.regs = r;
+        let tape = d.finish(1).expect("tape finish close_array_run");
+        assert_eq!(
+            (tape.container_len(0), tape.container_len(7)),
+            (Some(1), Some(COUNT as u32))
+        );
 
-        // 2. Exercise `close_inline_run` with >= 65,535 children in the inner array and an outer
-        //    object close.
-        let mut sink2 = TapeSink::with_capacity(src, COUNT + 8);
-        let mut regs2 = sink2.init_regs();
-        let (r, act) = sink2.on_open(regs2, 0, NodeKind::Object, NodeRole::Value);
-        assert_eq!(act, SinkAction::Continue);
-        regs2 = r;
-        let (r, act) = sink2.on_scalar(
-            regs2,
+        // 2. `close_inline_run` with >= 65,535 children in inner array + outer object close.
+        let mut d2 = TestTapeDriver::with_capacity(src, COUNT + 8);
+        d2.open(0, NodeKind::Object, NodeRole::Value);
+        d2.scalar(
             0,
             1,
             NodeKind::String,
             NodeRole::Key,
             node_flags::PURE_ASCII,
         );
-        assert_eq!(act, SinkAction::Continue);
-        regs2 = r;
-        let (r, act) = sink2.on_open(regs2, 0, NodeKind::Array, NodeRole::Value);
-        assert_eq!(act, SinkAction::Continue);
-        regs2 = r;
+        d2.open(0, NodeKind::Array, NodeRole::Value);
         for _ in 0..COUNT {
-            let (r, act) = sink2.on_scalar(
-                regs2,
+            d2.scalar(
                 0,
                 1,
                 NodeKind::Number,
                 NodeRole::Value,
                 node_flags::INT_FAST,
             );
-            assert_eq!(act, SinkAction::Continue);
-            regs2 = r;
         }
         let mut step = 0usize;
-        let (r, act) = sink2.close_inline_run(regs2, || {
+        let (r, act) = d2.sink.close_inline_run(d2.regs, || {
             step += 1;
             if step == 1 {
                 (0, NodeKind::Array, true)
@@ -1177,23 +1121,25 @@ mod tests {
             }
         });
         assert_eq!(act, SinkAction::Continue);
-        sink2.finish_regs(r);
-        let tape2 = sink2.finish(1).expect("tape finish close_inline_run");
-        assert_eq!(tape2.container_len(0), Some(1));
-        assert_eq!(tape2.container_len(2), Some(COUNT as u32));
+        d2.regs = r;
+        let tape2 = d2.finish(1).expect("tape finish close_inline_run");
+        assert_eq!(
+            (tape2.container_len(0), tape2.container_len(2)),
+            (Some(1), Some(COUNT as u32))
+        );
     }
 
     #[test]
     fn open_array_run_respects_max_nodes_via_scalar_fallback() {
         let src = b"[[[[[]]]]]";
-        let mut sink = TapeSink::with_max_nodes(src, 3);
-        let regs = sink.init_regs();
-        let (r, act, opened) = sink.open_array_run(regs, 0, 5);
-        assert_eq!(act, SinkAction::Abort);
-        assert_eq!(opened, 4);
-        sink.finish_regs(r);
-        let err = sink.finish(src.len() as u64).unwrap_err();
-        assert_eq!(err.kind, ParseErrorKind::NodeLimitExceeded);
+        let mut d = TestTapeDriver::with_max_nodes(src, 3);
+        let (r, act, opened) = d.sink.open_array_run(d.regs, 0, 5);
+        assert_eq!((act, opened), (SinkAction::Abort, 4));
+        d.regs = r;
+        assert_eq!(
+            d.finish(src.len() as u64).unwrap_err().kind,
+            ParseErrorKind::NodeLimitExceeded
+        );
     }
 
     #[test]
@@ -1201,7 +1147,6 @@ mod tests {
         use alloc::format;
         use alloc::string::String;
 
-        // Build a flat JSON array of 100 numbers: `[0,1,2,...,99]`.
         let mut json = String::from("[");
         for i in 0..100 {
             if i > 0 {
@@ -1213,21 +1158,37 @@ mod tests {
         let src = json.as_bytes();
         assert!(src.len() > 192);
 
-        // Drive `emit_number_block_unchecked` across 64-byte blocks with scalar fallback on `None`.
-        let run = |max_nodes: usize| {
-            let mut sink = TapeSink::with_max_nodes(src, max_nodes);
-            let mut regs = sink.init_regs();
-            let (r, act) = sink.on_open(regs, 0, NodeKind::Array, NodeRole::Value);
+        let emit_num = |d: &mut TestTapeDriver<'_>,
+                        start: usize,
+                        end: usize,
+                        emitted: &mut usize,
+                        aborted: &mut Option<usize>|
+         -> bool {
+            let (r2, act) = d.sink.on_scalar(
+                d.regs,
+                start as u64,
+                (end - start) as u32,
+                NodeKind::Number,
+                NodeRole::Value,
+                node_flags::INT_FAST,
+            );
+            d.regs = r2;
+            if act == SinkAction::Abort {
+                *aborted = Some(*emitted + 1);
+                return false;
+            }
             assert_eq!(act, SinkAction::Continue);
-            regs = r;
+            *emitted += 1;
+            true
+        };
 
+        let run = |max_nodes: usize| {
+            let mut d = TestTapeDriver::with_max_nodes(src, max_nodes);
+            d.open(0, NodeKind::Array, NodeRole::Value);
             let base = src.as_ptr();
-            let mut off = 1usize;
-            let mut num_start = 1usize;
-            let mut fast_blocks = 0usize;
-            let mut fallback_blocks = 0usize;
-            let mut emitted_nodes = 1usize; // root Array open
-            let mut aborted_at_node = None;
+            let (mut off, mut num_start) = (1usize, 1usize);
+            let (mut fast_blocks, mut fallback_blocks, mut emitted) = (0usize, 0usize, 1usize);
+            let mut aborted_at = None;
 
             while off + 64 < src.len() {
                 let mut comma_mask = 0u64;
@@ -1237,15 +1198,12 @@ mod tests {
                     }
                 }
                 assert_ne!(comma_mask, 0);
-                let top = 63 - comma_mask.leading_zeros() as usize;
-                let block_nums = comma_mask.count_ones() as usize;
-
                 // SAFETY: `base` points to `src`, `off + 64 <= src.len() - 1`, `num_start <= off`,
                 // every byte in `src[off..off + 64]` is an ASCII digit or `,`, and `depth == 1`.
                 let fast = unsafe {
-                    sink.emit_number_block_unchecked(
+                    d.sink.emit_number_block_unchecked(
                         crate::model::InternalToken(()),
-                        regs,
+                        d.regs,
                         base,
                         base.add(off),
                         base.add(num_start),
@@ -1260,141 +1218,104 @@ mod tests {
                 };
                 if let Some((r2, act)) = fast {
                     assert_eq!(act, SinkAction::Continue);
-                    regs = r2;
+                    d.regs = r2;
                     fast_blocks += 1;
-                    emitted_nodes += block_nums;
+                    emitted += comma_mask.count_ones() as usize;
                 } else {
-                    // Fallback must leave `failure_kind()` clean so scalar calls report exact node.
-                    assert_eq!(sink.failure_kind(), None);
+                    assert_eq!(d.sink.failure_kind(), None);
                     fallback_blocks += 1;
-                    let mut m = comma_mask;
-                    let mut cur_start = num_start;
+                    let (mut m, mut cur) = (comma_mask, num_start);
                     while m != 0 {
-                        let bit_idx = m.trailing_zeros() as usize;
-                        let end = off + bit_idx;
-                        let (r2, act) = sink.on_scalar(
-                            regs,
-                            cur_start as u64,
-                            (end - cur_start) as u32,
-                            NodeKind::Number,
-                            NodeRole::Value,
-                            node_flags::INT_FAST,
-                        );
-                        regs = r2;
-                        if act == SinkAction::Abort {
-                            aborted_at_node = Some(emitted_nodes + 1);
+                        let end = off + m.trailing_zeros() as usize;
+                        if !emit_num(&mut d, cur, end, &mut emitted, &mut aborted_at) {
                             break;
                         }
-                        assert_eq!(act, SinkAction::Continue);
-                        emitted_nodes += 1;
-                        cur_start = end + 1;
+                        cur = end + 1;
                         m &= m - 1;
                     }
-                    if aborted_at_node.is_some() {
+                    if aborted_at.is_some() {
                         break;
                     }
                 }
-                num_start = off + top + 1;
+                num_start = off + (63 - comma_mask.leading_zeros() as usize) + 1;
                 off += 64;
             }
 
-            if aborted_at_node.is_none() {
-                let mut cur_start = num_start;
+            if aborted_at.is_none() {
+                let mut cur = num_start;
                 for (pos, &b) in src.iter().enumerate().skip(off) {
                     if b == b',' || b == b']' {
-                        let (r2, act) = sink.on_scalar(
-                            regs,
-                            cur_start as u64,
-                            (pos - cur_start) as u32,
-                            NodeKind::Number,
-                            NodeRole::Value,
-                            node_flags::INT_FAST,
-                        );
-                        regs = r2;
-                        if act == SinkAction::Abort {
-                            aborted_at_node = Some(emitted_nodes + 1);
+                        if !emit_num(&mut d, cur, pos, &mut emitted, &mut aborted_at) {
                             break;
                         }
-                        assert_eq!(act, SinkAction::Continue);
-                        emitted_nodes += 1;
-                        cur_start = pos + 1;
+                        cur = pos + 1;
                     }
                 }
-                if aborted_at_node.is_none() {
-                    let (r2, act) = sink.on_close(regs, (src.len() - 1) as u64, NodeKind::Array);
-                    assert_eq!(act, SinkAction::Continue);
-                    regs = r2;
+                if aborted_at.is_none() {
+                    d.close((src.len() - 1) as u64, NodeKind::Array);
                 }
             }
-
-            sink.finish_regs(regs);
-            let res = sink.finish(src.len() as u64);
             (
                 fast_blocks,
                 fallback_blocks,
-                emitted_nodes,
-                aborted_at_node,
-                res,
+                emitted,
+                aborted_at,
+                d.finish(src.len() as u64),
             )
         };
 
-        // 1. With max_nodes = 80: block 1 uses `emit_number_block_unchecked`, subsequent blocks
-        //    fall back cleanly to scalar and abort at the exact 81st node with NodeLimitExceeded.
+        // 1. max_nodes = 80: block 1 uses fast path, later blocks fall back cleanly and abort at 81.
         let (fast, fallback, emitted, aborted_at, res) = run(80);
-        assert_eq!(
-            fast, 1,
-            "block 1 should run through emit_number_block_unchecked"
-        );
-        assert!(
-            fallback >= 1,
-            "later blocks should fall back cleanly to scalar"
-        );
-        assert_eq!(emitted, 80);
-        assert_eq!(aborted_at, Some(81));
+        assert_eq!(fast, 1);
+        assert!(fallback >= 1);
+        assert_eq!((emitted, aborted_at), (80, Some(81)));
         assert_eq!(res.unwrap_err().kind, ParseErrorKind::NodeLimitExceeded);
 
-        // 2. With max_nodes = 101 (exact fit: 1 array + 100 numbers): fast-path + fallback
-        //    handoff preserves every number in order.
+        // 2. max_nodes = 101 (exact fit): fast-path + fallback handoff preserves all numbers in order.
         let (fast_ok, fallback_ok, emitted_ok, aborted_ok, res_ok) = run(101);
-        assert!(fast_ok >= 1);
-        assert!(fallback_ok >= 1);
-        assert_eq!(emitted_ok, 101);
-        assert_eq!(aborted_ok, None);
+        assert!(fast_ok >= 1 && fallback_ok >= 1);
+        assert_eq!((emitted_ok, aborted_ok), (101, None));
         let tape = res_ok.expect("exact max_nodes=101 should succeed");
-        assert_eq!(tape.nodes().len(), 101);
-        assert_eq!(tape.container_len(0), Some(100));
+        assert_eq!(
+            (tape.nodes().len(), tape.container_len(0)),
+            (101, Some(100))
+        );
         for i in 0..100 {
-            let expected = format!("{i}");
             assert_eq!(
                 tape.raw_bytes(tape.nodes()[i + 1]),
-                Some(expected.as_bytes())
+                Some(format!("{i}").as_bytes())
             );
         }
     }
 
     #[test]
     fn container_key_role_preserved_on_open_and_close() {
-        let mut sink = TapeSink::new(&[]);
-        let mut regs = sink.init_regs();
-        (regs, _) = sink.on_open(regs, 0, NodeKind::Object, NodeRole::Value);
-        // Key is an array `[1, 2]` with NodeRole::Key.
-        (regs, _) = sink.on_open(regs, 0, NodeKind::Array, NodeRole::Key);
-        (regs, _) = sink.on_typed_scalar(regs, 1, 0, NodeKind::Int, NodeRole::Value, 0);
-        (regs, _) = sink.on_typed_scalar(regs, 2, 0, NodeKind::Int, NodeRole::Value, 0);
-        (regs, _) = sink.on_close(regs, 0, NodeKind::Array);
-        // Value is `42` with NodeRole::Value.
-        (regs, _) = sink.on_typed_scalar(regs, 42, 0, NodeKind::Int, NodeRole::Value, 0);
-        (regs, _) = sink.on_close(regs, 0, NodeKind::Object);
-        sink.finish_regs(regs);
-        let tape = sink.finish(0).unwrap();
+        let mut d = TestTapeDriver::new(&[]);
+        d.open(0, NodeKind::Object, NodeRole::Value);
+        d.open(0, NodeKind::Array, NodeRole::Key);
+        d.typed(1, 0, NodeKind::Int, NodeRole::Value);
+        d.typed(2, 0, NodeKind::Int, NodeRole::Value);
+        d.close(0, NodeKind::Array);
+        d.typed(42, 0, NodeKind::Int, NodeRole::Value);
+        d.close(0, NodeKind::Object);
+        let tape = d.finish(0).unwrap();
 
-        assert_eq!(tape.nodes()[0].kind(), Some(NodeKind::Object));
-        assert_eq!(tape.container_len(0), Some(1));
-        assert_eq!(tape.nodes()[1].kind(), Some(NodeKind::Array));
-        assert_eq!(tape.nodes()[1].role(), Some(NodeRole::Key));
-        assert_eq!(tape.container_len(1), Some(2));
-        assert_eq!(tape.next_sibling(1), 4);
-        assert_eq!(tape.nodes()[4].kind(), Some(NodeKind::Int));
-        assert_eq!(tape.nodes()[4].role(), Some(NodeRole::Value));
+        assert_eq!(
+            (tape.nodes()[0].kind(), tape.container_len(0)),
+            (Some(NodeKind::Object), Some(1))
+        );
+        assert_eq!(
+            (
+                tape.nodes()[1].kind(),
+                tape.nodes()[1].role(),
+                tape.container_len(1),
+                tape.next_sibling(1)
+            ),
+            (Some(NodeKind::Array), Some(NodeRole::Key), Some(2), 4)
+        );
+        assert_eq!(
+            (tape.nodes()[4].kind(), tape.nodes()[4].role()),
+            (Some(NodeKind::Int), Some(NodeRole::Value))
+        );
     }
 }

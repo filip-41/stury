@@ -1317,46 +1317,28 @@ mod tests {
 
     #[test]
     fn wide_schemas_and_nonempty_zero_column_table_validate() {
-        // 250-column table on 4 KiB pages (modular overflow window regression).
-        let names_250: Vec<String> = (0..250).map(|i| format!("column_name_{i:03}")).collect();
-        let name_refs_250: Vec<&str> = names_250.iter().map(String::as_str).collect();
-        let schema_250 = vec![LogicalType::Int64; 250];
-        let cols_250: Vec<ColumnVector<'static>> = (0..250)
-            .map(|i| ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![i as i64])))
-            .collect();
-        let batch_250 = VectorBatch::dense(cols_250, 1, 0);
-        let db_250 = write_sqlite_batches(
-            &name_refs_250,
-            &schema_250,
-            &[batch_250],
-            SqliteWriteOptions::default(),
-        )
-        .expect("250-col 4KiB write");
-        let r250 = SqliteReader::open(OwnedReadAt::from_vec(db_250)).expect("open 250-col");
-        r250.validate(&NeverCancel).expect("validate 250-col");
-        assert_eq!(r250.find_table("data").unwrap().columns.len(), 250);
-
-        // 30-column table on 512 B pages (modular overflow window regression).
-        let names_30: Vec<String> = (0..30).map(|i| format!("field_{i:02}")).collect();
-        let name_refs_30: Vec<&str> = names_30.iter().map(String::as_str).collect();
-        let schema_30 = vec![LogicalType::Int64; 30];
-        let cols_30: Vec<ColumnVector<'static>> = (0..30)
-            .map(|i| ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![i as i64])))
-            .collect();
-        let batch_30 = VectorBatch::dense(cols_30, 1, 0);
-        let db_30 = write_sqlite_batches(
-            &name_refs_30,
-            &schema_30,
-            &[batch_30],
-            SqliteWriteOptions {
-                page_size: 512,
-                ..SqliteWriteOptions::default()
-            },
-        )
-        .expect("30-col 512B write");
-        let r30 = SqliteReader::open(OwnedReadAt::from_vec(db_30)).expect("open 30-col");
-        r30.validate(&NeverCancel).expect("validate 30-col");
-        assert_eq!(r30.find_table("data").unwrap().columns.len(), 30);
+        for (ncols, page_size, prefix) in [(250usize, 4096u32, "column_name"), (30, 512, "field")] {
+            let names: Vec<String> = (0..ncols).map(|i| format!("{prefix}_{i:03}")).collect();
+            let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
+            let schema = vec![LogicalType::Int64; ncols];
+            let cols: Vec<ColumnVector<'static>> = (0..ncols)
+                .map(|i| ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![i as i64])))
+                .collect();
+            let batch = VectorBatch::dense(cols, 1, 0);
+            let db = write_sqlite_batches(
+                &name_refs,
+                &schema,
+                &[batch],
+                SqliteWriteOptions {
+                    page_size,
+                    ..SqliteWriteOptions::default()
+                },
+            )
+            .expect("wide table write");
+            let r = SqliteReader::open(OwnedReadAt::from_vec(db)).expect("open wide");
+            r.validate(&NeverCancel).expect("validate wide");
+            assert_eq!(r.find_table("data").unwrap().columns.len(), ncols);
+        }
 
         // 0-column non-empty table matches synthetic `"_empty"` column and 4-byte min cell size.
         let batch_0 = VectorBatch::dense(Vec::new(), 5, 0);

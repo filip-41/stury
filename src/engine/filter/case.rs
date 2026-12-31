@@ -19,21 +19,6 @@ use super::{ErrorMask, ErrorPolicy, EvalEnv};
 const CASE_UNDECIDED: u8 = 254;
 const CASE_NULL: u8 = 255;
 
-#[inline]
-fn record_case_null_absent(
-    col: &ColumnVector<'_>,
-    row: usize,
-    dst_row: usize,
-    len: usize,
-    val_bm: &mut Option<ValidityBitmap>,
-    abs_bm: &mut Option<Box<ValidityBitmap>>,
-) {
-    mark_null(val_bm, len, dst_row);
-    if col.is_absent(row) {
-        mark_absent(abs_bm, len, dst_row);
-    }
-}
-
 enum CaseNumArm<'a, 'src, T: Copy> {
     Flat {
         vals: &'a [T],
@@ -360,59 +345,50 @@ fn gather_case_strings<'src>(
     let mut views = Vec::with_capacity(len);
     let mut val_bm: Option<ValidityBitmap> = None;
     let mut abs_bm: Option<Box<ValidityBitmap>> = None;
+    let mut mark_null_at = |row: usize, is_absent: bool| -> StringView {
+        mark_null(&mut val_bm, len, row);
+        if is_absent {
+            mark_absent(&mut abs_bm, len, row);
+        }
+        StringView::EMPTY
+    };
     let arm_count = parsed.len();
     for (row, &tag) in branch_idx.iter().enumerate() {
         let idx = tag as usize;
-        if idx >= arm_count {
-            mark_null(&mut val_bm, len, row);
-            views.push(StringView::EMPTY);
-            continue;
-        }
-        match &parsed[idx] {
-            CaseStrArm::Flat {
-                views: svs,
-                base,
-                col,
-                all_valid,
-            } => {
-                if *all_valid || col.is_valid(row) {
-                    views.push(svs[row].shift_buf_idx(*base));
-                } else {
-                    record_case_null_absent(col, row, row, len, &mut val_bm, &mut abs_bm);
-                    views.push(StringView::EMPTY);
+        let sv = if idx >= arm_count {
+            mark_null_at(row, false)
+        } else {
+            match &parsed[idx] {
+                CaseStrArm::Flat {
+                    views: svs,
+                    base,
+                    col,
+                    all_valid,
+                } if *all_valid || col.is_valid(row) => svs[row].shift_buf_idx(*base),
+                CaseStrArm::Flat { col, .. } => mark_null_at(row, col.is_absent(row)),
+                CaseStrArm::Dict { col, .. } if !col.is_valid(row) => {
+                    mark_null_at(row, col.is_absent(row))
                 }
-            }
-            CaseStrArm::Dict {
-                keys,
-                views: svs,
-                base,
-                values,
-                col,
-            } => {
-                if !col.is_valid(row) {
-                    record_case_null_absent(col, row, row, len, &mut val_bm, &mut abs_bm);
-                    views.push(StringView::EMPTY);
-                } else {
+                CaseStrArm::Dict {
+                    keys,
+                    views: svs,
+                    base,
+                    values,
+                    ..
+                } => {
                     let k = keys.get(row);
                     if values.is_valid(k) {
-                        views.push(svs[k].shift_buf_idx(*base));
+                        svs[k].shift_buf_idx(*base)
                     } else {
-                        record_case_null_absent(values, k, row, len, &mut val_bm, &mut abs_bm);
-                        views.push(StringView::EMPTY);
+                        mark_null_at(row, values.is_absent(k))
                     }
                 }
+                CaseStrArm::ConstValid(sv) => *sv,
+                CaseStrArm::ConstNull => mark_null_at(row, false),
+                CaseStrArm::ConstAbsent => mark_null_at(row, true),
             }
-            CaseStrArm::ConstValid(sv) => views.push(*sv),
-            CaseStrArm::ConstNull => {
-                mark_null(&mut val_bm, len, row);
-                views.push(StringView::EMPTY);
-            }
-            CaseStrArm::ConstAbsent => {
-                mark_null(&mut val_bm, len, row);
-                mark_absent(&mut abs_bm, len, row);
-                views.push(StringView::EMPTY);
-            }
-        }
+        };
+        views.push(sv);
     }
     Some(ColumnVector::with_validity_and_absent(
         out_ty.clone(),

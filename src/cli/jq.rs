@@ -34,10 +34,10 @@ use super::config::{ProjectConfig, resolve_opt_for_file};
 use super::diag::{CliError as E, EXIT_OK, EXIT_RUNTIME, auto_detect_hint, line_col};
 use super::input::{
     DocCtx, Item, OptExit, ReadLineOutcome, Res, batch_row_struct, check_tape_node_cap,
-    drive_inputs, emit_analyze, existing_file_filter_hint, finish_out, for_each_doc,
-    for_each_rs_stream, input_files, into_br, is_table_for, jline_err, jopts, load_table,
-    make_engine, map_source_err, map_write_err, read_bounded_line, read_opts_from_cli,
-    resolve_bindings, resolve_filter, scan_table_to_scalar_rows, table_source_from_input,
+    cross_dialect_hint, drive_inputs, emit_analyze, finish_out, for_each_doc, for_each_rs_stream,
+    input_files, into_br, is_table_for, jline_err, jopts, load_table, make_engine, map_source_err,
+    map_write_err, read_bounded_line, read_opts_from_cli, resolve_bindings, resolve_filter,
+    scan_table_to_scalar_rows, table_source_from_input,
 };
 use super::io::{
     ByteReadToStd, FsModuleLoader, InputSource, LazyExecutor, detect_format_from_path,
@@ -356,67 +356,15 @@ pub(crate) fn run_json_stream(o: &CliOptions) -> Res {
             .map(|p| p.map(str::to_owned))
             .collect();
         let mut stream = JsonEventInputStream::new(o, files, cfg);
-        let mut stop_exit = None;
-        if o.max_steps.is_none() {
-            r.cfg.max_steps = r.cfg.max_steps.max(1_000_000_000);
-        }
-        if o.null_input {
-            let mut st = r.vm_store.take_prepared(&mut r.sess);
-            let ctx = stream.current_doc_ctx_owned();
-            let eval_res = r.eval_in_store(
-                ValueHandle::NULL,
-                &mut st,
-                Some(DocCtx(&ctx.0, ctx.1, ctx.2)),
-                Vec::new(),
-                Some(&mut stream as &mut dyn JqInputSource),
-                &mut out,
-            );
-            r.vm_store.put(st);
-            match eval_res {
-                Ok((ex, _)) => stop_exit = ex,
-                Err(e) => {
-                    let _ = out.flush_final();
-                    return Err(stream.take_fatal_err_for(&e).unwrap_or(e));
-                }
-            }
-        } else {
-            loop {
-                let mut st = r.vm_store.take_prepared(&mut r.sess);
-                let first = match stream.next_input(&mut st) {
-                    Ok(Some(h)) => h,
-                    Ok(None) => {
-                        r.vm_store.put(st);
-                        break;
-                    }
-                    Err(msg) => {
-                        r.vm_store.put(st);
-                        let _ = out.flush_final();
-                        return Err(stream.take_fatal_err().unwrap_or_else(|| parse_err(msg)));
-                    }
-                };
-                let ctx = stream.current_doc_ctx_owned();
-                let eval_res = r.eval_in_store(
-                    first,
-                    &mut st,
-                    Some(DocCtx(&ctx.0, ctx.1, ctx.2)),
-                    Vec::new(),
-                    Some(&mut stream as &mut dyn JqInputSource),
-                    &mut out,
-                );
-                r.vm_store.put(st);
-                match eval_res {
-                    Ok((Some(ex), _)) => {
-                        stop_exit = Some(ex);
-                        break;
-                    }
-                    Ok((None, _)) => {}
-                    Err(e) => {
-                        let _ = out.flush_final();
-                        return Err(stream.take_fatal_err_for(&e).unwrap_or(e));
-                    }
-                }
-            }
-        }
+        let stop_exit = r.run_lazy_stream(
+            o,
+            &mut stream,
+            &mut out,
+            JsonEventInputStream::current_doc_ctx_owned,
+            |_| {},
+            |s, e| s.take_fatal_err_for(&e).unwrap_or(e),
+            |s, msg| s.take_fatal_err().unwrap_or_else(|| parse_err(msg)),
+        )?;
         ok_ev = stream.ok_ev;
         err_ev = stream.err_ev;
         if let Some(ex) = stop_exit {
@@ -521,71 +469,6 @@ fn jq_cfg(o: &CliOptions) -> JqRunConfig {
     c
 }
 
-fn jq_cross_dialect_hint(o: &CliOptions, src: &str) -> Option<String> {
-    if let Some(h) = existing_file_filter_hint(o, src) {
-        return Some(h);
-    }
-    if o.explicit_lang {
-        return None;
-    }
-    let t = src.trim();
-    if !o.files.is_empty()
-        && !t.is_empty()
-        && t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-    {
-        const SUBS: &[&str] = &[
-            "check",
-            "validate",
-            "fmt",
-            "edit",
-            "diff",
-            "patch",
-            "merge",
-            "inspect",
-            "schema",
-            "db",
-            "config",
-            "completions",
-            "help",
-            "repl",
-            "serve",
-            "mcp",
-        ];
-        if let Some(sub) = stury::lang::did_you_mean(t, SUBS.iter().copied()) {
-            return Some(format!(
-                "did you mean the '{sub}' subcommand (e.g. stury {sub} {})?",
-                o.files[0]
-            ));
-        }
-    }
-    let t = src.trim_start();
-    let b1_alpha = t.as_bytes().get(1).is_some_and(u8::is_ascii_alphabetic);
-    let up = t.to_ascii_uppercase();
-    let msg = if up.starts_with("SELECT ") || up.starts_with("WITH ") {
-        "query looks like SQL; pass --sql"
-    } else if t.starts_with("$.") || t.starts_with("$[") {
-        "query looks like JSONPath; pass --jsonpath"
-    } else if t.starts_with("//") || (t.starts_with('/') && b1_alpha) {
-        "query looks like XPath; pass --xpath"
-    } else if t.starts_with("for ")
-        || t.starts_with("from ")
-        || t.starts_with("input.")
-        || t.starts_with("input[")
-        || t.starts_with("check ")
-        || t.starts_with("check{")
-        || t.starts_with("update ")
-        || t.starts_with("update{")
-        || t.starts_with("shape ")
-        || t.starts_with("let ")
-        || (t.starts_with("def ") && t.contains('='))
-    {
-        "expression looks like sq; pass --sq (or set defaults.query_lang = \"sq\" in stury.toml)"
-    } else {
-        return None;
-    };
-    Some(msg.to_owned())
-}
-
 fn compile_jq_cli(
     o: &CliOptions,
     flt: &str,
@@ -607,7 +490,7 @@ fn compile_jq_cli(
     };
     stury::lang::jq::compile_jq_with_options(flt, &copts).map_err(|e| {
         let mut err = E::compile(format!("{e}"), Some(flt), Some(e.offset));
-        if let Some(h) = jq_cross_dialect_hint(o, flt) {
+        if let Some(h) = cross_dialect_hint(o, flt, super::args::QueryLang::Jq) {
             err = err.with_hint(h);
         }
         err
@@ -1556,29 +1439,80 @@ impl JqRunner {
         res.map(|(e, _)| e)
     }
 
-    fn eval_lazy_one(
+    fn eval_lazy_one<S: JqInputSource>(
         &mut self,
         first: ValueHandle,
         mut st: VmStore<'static>,
-        stream: &mut CliLazyInputStream<'_>,
+        stream: &mut S,
+        ctx: (String, i64, i64),
         out: &mut OutWriter,
     ) -> OptExit {
-        let ctx = stream.current_doc_ctx_owned();
         let eval_res = self.eval_in_store(
             first,
             &mut st,
             Some(DocCtx(&ctx.0, ctx.1, ctx.2)),
             Vec::new(),
-            Some(stream),
+            Some(stream as &mut dyn JqInputSource),
             out,
         );
         self.vm_store.put(st);
-        match eval_res {
-            Ok((ex, _)) => {
-                let _ = stream.take_fatal_err();
-                Ok(ex)
+        eval_res.map(|(ex, _)| ex)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_lazy_stream<S: JqInputSource>(
+        &mut self,
+        o: &CliOptions,
+        stream: &mut S,
+        out: &mut OutWriter,
+        mut doc_ctx: impl FnMut(&S) -> (String, i64, i64),
+        mut on_ok: impl FnMut(&mut S),
+        mut on_eval_err: impl FnMut(&mut S, E) -> E,
+        mut on_next_err: impl FnMut(&mut S, String) -> E,
+    ) -> OptExit {
+        if o.max_steps.is_none() {
+            self.cfg.max_steps = self.cfg.max_steps.max(1_000_000_000);
+        }
+        if o.null_input {
+            let st = self.vm_store.take_prepared(&mut self.sess);
+            let ctx = doc_ctx(stream);
+            return match self.eval_lazy_one(ValueHandle::NULL, st, stream, ctx, out) {
+                Ok(ex) => {
+                    on_ok(stream);
+                    Ok(ex)
+                }
+                Err(e) => {
+                    let _ = out.flush_final();
+                    Err(on_eval_err(stream, e))
+                }
+            };
+        }
+        loop {
+            let mut st = self.vm_store.take_prepared(&mut self.sess);
+            let first = match stream.next_input(&mut st) {
+                Ok(Some(h)) => h,
+                Ok(None) => {
+                    self.vm_store.put(st);
+                    return Ok(None);
+                }
+                Err(msg) => {
+                    self.vm_store.put(st);
+                    let _ = out.flush_final();
+                    return Err(on_next_err(stream, msg));
+                }
+            };
+            let ctx = doc_ctx(stream);
+            match self.eval_lazy_one(first, st, stream, ctx, out) {
+                Ok(Some(ex)) => {
+                    on_ok(stream);
+                    return Ok(Some(ex));
+                }
+                Ok(None) => on_ok(stream),
+                Err(e) => {
+                    let _ = out.flush_final();
+                    return Err(on_eval_err(stream, e));
+                }
             }
-            Err(e) => Err(stream.take_fatal_err().unwrap_or(e)),
         }
     }
 
@@ -1589,36 +1523,18 @@ impl JqRunner {
         project_cfg: Option<&ProjectConfig>,
         out: &mut OutWriter,
     ) -> OptExit {
-        if o.max_steps.is_none() {
-            self.cfg.max_steps = self.cfg.max_steps.max(1_000_000_000);
-        }
         let mut stream = CliLazyInputStream::new(o, ex, project_cfg)?;
-        let exit = if o.null_input {
-            let st = self.vm_store.take_prepared(&mut self.sess);
-            self.eval_lazy_one(ValueHandle::NULL, st, &mut stream, out)?
-        } else {
-            let mut stop = None;
-            loop {
-                let mut st = self.vm_store.take_prepared(&mut self.sess);
-                let first = match stream.next_input(&mut st) {
-                    Ok(Some(h)) => h,
-                    Ok(None) => {
-                        self.vm_store.put(st);
-                        break;
-                    }
-                    Err(msg) => {
-                        self.vm_store.put(st);
-                        let _ = out.flush_final();
-                        return Err(stream.take_fatal_err().unwrap_or_else(|| E::runtime(msg)));
-                    }
-                };
-                if let Some(ex) = self.eval_lazy_one(first, st, &mut stream, out)? {
-                    stop = Some(ex);
-                    break;
-                }
-            }
-            stop
-        };
+        let exit = self.run_lazy_stream(
+            o,
+            &mut stream,
+            out,
+            CliLazyInputStream::current_doc_ctx_owned,
+            |s| {
+                let _ = s.take_fatal_err();
+            },
+            |s, e| s.take_fatal_err().unwrap_or(e),
+            |s, msg| s.take_fatal_err().unwrap_or_else(|| E::runtime(msg)),
+        )?;
         stream.finish_quarantine()?;
         Ok(exit)
     }
@@ -2443,12 +2359,7 @@ mod tests {
 
     #[test]
     fn parallel_raw_regex_join_output_counts_empty_matches_for_exit_status() {
-        let dir = env::temp_dir().join(format!(
-            "stury_jq_test_{}_{}",
-            std::process::id(),
-            Instant::now().elapsed().as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::cli::test_util::TempDir::new("jq_regex");
         let path = dir.join("empty_lines.txt");
         let mut data = Vec::with_capacity(CompiledRegex::READ_AT_CHUNK_BYTES * 3);
         while data.len() < CompiledRegex::READ_AT_CHUNK_BYTES * 3 {
@@ -2469,7 +2380,6 @@ mod tests {
         let re = raw_regex_fast_candidate(&o, r#"select(test("^$"))"#, out_f, &wopts).unwrap();
         let mut out = OutWriter::for_options(&o).unwrap();
         let res = run_jq_raw_regex_fast(&o, &re, &wopts, &mut out, Instant::now()).unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(
             res,
             RunExit::Code(EXIT_OK),
@@ -2509,12 +2419,7 @@ mod tests {
 
     #[test]
     fn lazy_reduce_and_foreach_inputs_stream_bounded_memory_parity() {
-        let dir = env::temp_dir().join(format!(
-            "stury_jq_lazy_inputs_{}_{}",
-            std::process::id(),
-            Instant::now().elapsed().as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::cli::test_util::TempDir::new("jq_lazy_inputs");
 
         let pad = "p".repeat(256);
         let rows: usize = 16_000; // ~4.5 MiB NDJSON, 8x larger than the 512 KiB --max-memory cap
@@ -2624,15 +2529,11 @@ mod tests {
             std::fs::read_to_string(&out_nums).unwrap(),
             format!("{num_sum}\n")
         );
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn json_stream_fromstream_inputs_streams_and_preserves_error_exit_code() {
-        let dir = std::env::temp_dir().join(format!("stury_stream_inputs_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::cli::test_util::TempDir::new("jq_stream_inputs");
 
         let multi = dir.join("multi.json");
         std::fs::write(&multi, "{\"a\":1,\"b\":[2,3]}\n{\"c\":\"hi\"}\n").unwrap();
@@ -2742,7 +2643,5 @@ mod tests {
             "stale stream fatal_err overwrote distinct error: {:?}",
             catch_err.message
         );
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

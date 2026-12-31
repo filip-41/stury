@@ -1330,20 +1330,41 @@ fn strip_hoisted_comments(tree: &mut CstTree, hoisted: &[HoistedComment]) -> Res
     Ok(())
 }
 
-#[cfg(all(test, feature = "fmt-json"))]
-mod tests {
+#[cfg(all(
+    test,
+    any(feature = "fmt-json", feature = "fmt-markdown", feature = "fmt-html")
+))]
+#[allow(dead_code)]
+mod test_helpers {
     use super::*;
-
-    fn commit_v(s: &mut EditSession) -> CommitResult {
+    pub(super) fn k(s: &str) -> EditStep<'_> {
+        EditStep::Key(s)
+    }
+    pub(super) fn vs(s: &str) -> ValueSpec {
+        ValueSpec::String(s.into())
+    }
+    pub(super) fn mem(key: &str, value: ValueSpec) -> InsertSpec {
+        InsertSpec::Member {
+            key: key.into(),
+            value,
+        }
+    }
+    pub(super) fn commit_v(s: &mut EditSession) -> CommitResult {
         s.commit(EditOptions {
             verify: true,
             ..Default::default()
         })
         .expect("commit")
     }
-    fn k(s: &str) -> EditStep<'_> {
-        EditStep::Key(s)
+    pub(super) fn commit_v_str(s: &mut EditSession) -> String {
+        String::from_utf8(commit_v(s).bytes).unwrap()
     }
+}
+
+#[cfg(all(test, feature = "fmt-json"))]
+mod tests {
+    use super::test_helpers::{commit_v, k, mem};
+    use super::*;
 
     #[test]
     fn edit_session_basic_roundtrip_and_strict_conversion() {
@@ -1354,10 +1375,10 @@ mod tests {
         s.insert(
             EditTarget::Path(&[]),
             Position::Last,
-            InsertSpec::Member {
-                key: "c".into(),
-                value: ValueSpec::Array(vec![ValueSpec::Bool(true), ValueSpec::Null]),
-            },
+            mem(
+                "c",
+                ValueSpec::Array(vec![ValueSpec::Bool(true), ValueSpec::Null]),
+            ),
         )
         .unwrap();
         let res = commit_v(&mut s);
@@ -1554,24 +1575,14 @@ mod tests {
 
 #[cfg(all(test, feature = "fmt-markdown"))]
 mod markdown_tests {
+    use super::test_helpers::{commit_v_str, k, mem, vs};
     use super::*;
 
-    fn k(s: &str) -> EditStep<'_> {
-        EditStep::Key(s)
-    }
-    fn vs(s: &str) -> ValueSpec {
-        ValueSpec::String(s.into())
-    }
-    fn commit_v_str(s: &mut EditSession) -> String {
-        String::from_utf8(
-            s.commit(EditOptions {
-                verify: true,
-                ..Default::default()
-            })
-            .unwrap()
-            .bytes,
-        )
-        .unwrap()
+    fn fm_path<'a>(tail: &[EditStep<'a>]) -> Vec<EditStep<'a>> {
+        let mut p = Vec::with_capacity(tail.len() + 1);
+        p.push(k("frontmatter"));
+        p.extend_from_slice(tail);
+        p
     }
 
     #[cfg(feature = "fmt-yaml")]
@@ -1580,31 +1591,27 @@ mod markdown_tests {
         let md = "---\n# Header comment\ntitle: Original Title\ndraft: true\nmeta:\n  author: Ada\n  version: 1\ntags:\n  - rust\n  - markdown\n---\n\n# Untouched Heading\n\nEvery byte of *this* prose   stays  verbatim!\n";
         let mut s = EditSession::parse(md.as_bytes(), FormatId::Markdown).unwrap();
         s.set(
-            EditTarget::Path(&[k("frontmatter"), k("title")]),
+            EditTarget::Path(&fm_path(&[k("title")])),
             vs("Updated Title"),
         )
         .unwrap();
         s.set(
-            EditTarget::Path(&[k("frontmatter"), k("meta"), k("version")]),
+            EditTarget::Path(&fm_path(&[k("meta"), k("version")])),
             ValueSpec::Int(2),
         )
         .unwrap();
         s.set(
-            EditTarget::Path(&[k("frontmatter"), k("tags"), EditStep::Index(1)]),
+            EditTarget::Path(&fm_path(&[k("tags"), EditStep::Index(1)])),
             vs("cst"),
         )
         .unwrap();
         s.insert(
-            EditTarget::Path(&[k("frontmatter")]),
+            EditTarget::Path(&fm_path(&[])),
             Position::Last,
-            InsertSpec::Member {
-                key: "published".into(),
-                value: ValueSpec::Bool(true),
-            },
+            mem("published", ValueSpec::Bool(true)),
         )
         .unwrap();
-        s.delete(EditTarget::Path(&[k("frontmatter"), k("draft")]))
-            .unwrap();
+        s.delete(EditTarget::Path(&fm_path(&[k("draft")]))).unwrap();
         let out = commit_v_str(&mut s);
         for needle in [
             "# Header comment\n",
@@ -1629,19 +1636,15 @@ mod markdown_tests {
     fn edit_session_markdown_toml_frontmatter_edit_insert_delete() {
         let md = "+++\n# TOML comment\ntitle = \"Old\"\ndraft = true\n+++\n\n# Body\n\nKeep this prose byte-for-byte.\n";
         let mut s = EditSession::parse(md.as_bytes(), FormatId::Markdown).unwrap();
-        s.set(EditTarget::Path(&[k("frontmatter"), k("title")]), vs("New"))
+        s.set(EditTarget::Path(&fm_path(&[k("title")])), vs("New"))
             .unwrap();
         s.insert(
-            EditTarget::Path(&[k("frontmatter")]),
+            EditTarget::Path(&fm_path(&[])),
             Position::Last,
-            InsertSpec::Member {
-                key: "weight".into(),
-                value: ValueSpec::Int(10),
-            },
+            mem("weight", ValueSpec::Int(10)),
         )
         .unwrap();
-        s.delete(EditTarget::Path(&[k("frontmatter"), k("draft")]))
-            .unwrap();
+        s.delete(EditTarget::Path(&fm_path(&[k("draft")]))).unwrap();
         let out = commit_v_str(&mut s);
         assert!(
             out.contains("# TOML comment\n")
@@ -1682,10 +1685,7 @@ mod markdown_tests {
         // 2. RFC 6902 patch across frontmatter, table, task, link, and section.
         #[cfg(not(feature = "fmt-yaml"))]
         assert_eq!(
-            s.set(
-                EditTarget::Path(&[k("frontmatter"), k("title")]),
-                vs("Guide v2")
-            ),
+            s.set(EditTarget::Path(&fm_path(&[k("title")])), vs("Guide v2")),
             Err(EditError::InvalidTarget)
         );
         let rep = |path: &str, value| crate::ops::diff::DiffOp::Replace {
@@ -1756,44 +1756,30 @@ mod markdown_tests {
     fn edit_session_markdown_comment_only_fm_crlf_creation_yaml11_and_cached_batch() {
         let doc = "---\n# Keep this header comment\ndraft: true\n---\n\n# Body\n\nProse.\n";
         let mut s = EditSession::parse(doc.as_bytes(), FormatId::Markdown).unwrap();
+        let (fm_root, fm_title) = (fm_path(&[]), fm_path(&[k("title")]));
         s.set(
-            EditTarget::Path(&[k("frontmatter"), k("#text")]),
+            EditTarget::Path(&fm_path(&[k("#text")])),
             vs("# Keep this header comment\n"),
         )
         .unwrap();
-        assert!(
-            s.resolve(EditTarget::Path(&[k("frontmatter"), k("title")]))
-                .is_err()
-        );
+        assert!(s.resolve(EditTarget::Path(&fm_title)).is_err());
         s.insert(
-            EditTarget::Path(&[k("frontmatter")]),
+            EditTarget::Path(&fm_root),
             Position::Last,
-            InsertSpec::Member {
-                key: "title".into(),
-                value: vs("Hello"),
-            },
+            mem("title", vs("Hello")),
         )
         .unwrap();
-        assert!(
-            s.resolve(EditTarget::Path(&[k("frontmatter"), k("title")]))
-                .is_ok()
-        );
+        assert!(s.resolve(EditTarget::Path(&fm_title)).is_ok());
         assert!(!s.project_tape().unwrap().0.nodes().is_empty());
         s.insert(
-            EditTarget::Path(&[k("frontmatter")]),
+            EditTarget::Path(&fm_root),
             Position::Last,
-            InsertSpec::Member {
-                key: "confirm".into(),
-                value: vs("yes"),
-            },
+            mem("confirm", vs("yes")),
         )
         .unwrap();
         assert!(
             s.transaction::<EditError>(|tx| {
-                tx.set(
-                    EditTarget::Path(&[k("frontmatter"), k("title")]),
-                    vs("Rolled Back"),
-                )?;
+                tx.set(EditTarget::Path(&fm_title), vs("Rolled Back"))?;
                 Err(EditError::NotFound)
             })
             .is_err()
@@ -1814,13 +1800,13 @@ mod markdown_tests {
             .insert(
                 EditTarget::Path(&[]),
                 Position::First,
-                InsertSpec::Member {
-                    key: "frontmatter".into(),
-                    value: ValueSpec::Object(vec![
+                mem(
+                    "frontmatter",
+                    ValueSpec::Object(vec![
                         ("title".into(), vs("Doc")),
                         ("flag".into(), vs("yes")),
                     ]),
-                },
+                ),
             )
             .unwrap();
         let out_crlf = commit_v_str(&mut s_crlf);
@@ -1841,37 +1827,17 @@ mod markdown_tests {
 
 #[cfg(all(test, feature = "fmt-html"))]
 mod html_tests {
+    use super::test_helpers::{commit_v, commit_v_str, k, mem, vs};
     use super::*;
 
-    fn k(s: &str) -> EditStep<'_> {
-        EditStep::Key(s)
-    }
-    fn vs(s: &str) -> ValueSpec {
-        ValueSpec::String(s.into())
-    }
-    fn mem(key: &str, value: ValueSpec) -> InsertSpec {
-        InsertSpec::Member {
-            key: key.into(),
-            value,
-        }
-    }
-    fn commit_v(s: &mut EditSession) -> Vec<u8> {
-        s.commit(EditOptions {
-            verify: true,
-            ..Default::default()
-        })
-        .unwrap()
-        .bytes
-    }
-    fn commit_v_str(s: &mut EditSession) -> String {
-        String::from_utf8(commit_v(s)).unwrap()
+    fn parse_html(src: &[u8]) -> EditSession {
+        EditSession::parse(src, FormatId::Html).unwrap()
     }
     fn nested_div_spec(levels: usize) -> ValueSpec {
         (0..levels).fold(vs("leaf"), |cur, _| {
             ValueSpec::Object(vec![("div".into(), cur)])
         })
     }
-
     fn assert_depth_boundary(
         doc: &[u8],
         path: &[EditStep<'_>],
@@ -1880,13 +1846,13 @@ mod html_tests {
         exact_ok: ValueSpec,
     ) {
         use crate::model::cst::CstLimitError;
-        let mut sess = EditSession::parse(doc, FormatId::Html).unwrap();
+        let mut sess = parse_html(doc);
         assert_eq!(
             sess.insert(EditTarget::Path(path), Position::Last, mem(key, too_deep))
                 .unwrap_err(),
             EditError::Limit(CstLimitError::DepthExceeded)
         );
-        assert_eq!(commit_v(&mut sess), doc);
+        assert_eq!(commit_v(&mut sess).bytes, doc);
         sess.insert(EditTarget::Path(path), Position::Last, mem(key, exact_ok))
             .unwrap();
         assert!(commit_v_str(&mut sess).contains("leaf"));
@@ -1896,7 +1862,7 @@ mod html_tests {
     fn edit_session_html_lossless_attrs_text_delete_and_insert() {
         let html = "<!DOCTYPE html>\n<html>\n<body>\n  <!-- keep -->\n  <ul>\n    <li>one\n    <li>two\n  </ul>\n  <a class=\"ad\" href='/old'>Buy</a>\n  <script>if (a < b) {}</script>\n</body>\n</html>\n";
         let a_path = [k("html"), k("body"), k("a")];
-        let mut s = EditSession::parse(html.as_bytes(), FormatId::Html).unwrap();
+        let mut s = parse_html(html.as_bytes());
         s.set(
             EditTarget::Path(&[a_path[0], a_path[1], a_path[2], EditStep::Attr("href")]),
             vs("/sale"),
@@ -1929,8 +1895,7 @@ mod html_tests {
 
     #[test]
     fn edit_session_html_delete_unclosed_li_and_insert_child() {
-        let mut s =
-            EditSession::parse(b"<ul><li>one<li>two<li>three</ul>", FormatId::Html).unwrap();
+        let mut s = parse_html(b"<ul><li>one<li>two<li>three</ul>");
         s.delete(EditTarget::Path(&[k("ul"), k("li"), EditStep::Index(1)]))
             .unwrap();
         s.insert(
@@ -1948,7 +1913,7 @@ mod html_tests {
     #[test]
     fn edit_session_html_transaction_rollback_and_fast_commit() {
         let html = b"<div id='x'><a href='/old'>hi</a><script>var a = 1;</script></div>";
-        let mut s = EditSession::parse(html, FormatId::Html).unwrap();
+        let mut s = parse_html(html);
         assert!(
             s.apply_batch(&[
                 BatchEditOp::Set {
@@ -1985,8 +1950,7 @@ mod html_tests {
 
     #[test]
     fn edit_session_html_set_path_upsert_attr_and_delete_fact() {
-        let mut s =
-            EditSession::parse(b"<main><a href='/old'>go</a></main>", FormatId::Html).unwrap();
+        let mut s = parse_html(b"<main><a href='/old'>go</a></main>");
         let target_attr = [k("main"), k("a"), EditStep::Attr("target")];
         assert_eq!(
             s.set(EditTarget::Path(&target_attr), vs("_blank")),
@@ -2006,11 +1970,7 @@ mod html_tests {
 
     #[test]
     fn edit_session_html_provenance_reorder_and_layout_errors() {
-        let mut s = EditSession::parse(
-            b"<ul>\n  <li>a</li>\n  <li>b</li>\n  <li>c</li>\n</ul>",
-            FormatId::Html,
-        )
-        .unwrap();
+        let mut s = parse_html(b"<ul>\n  <li>a</li>\n  <li>b</li>\n  <li>c</li>\n</ul>");
         let ul = [k("ul")];
         let (tape, _, prov) = s.project_tape().unwrap();
         assert!(prov.len() == tape.nodes().len() && !prov.is_empty());
@@ -2039,15 +1999,14 @@ mod html_tests {
             "<ul>\n  <li>a</li>\n  <li>C!</li>\n  <li>b</li>\n</ul>"
         );
 
-        let mut s_del =
-            EditSession::parse(b"<ul><li>1</li><li>2</li><li>3</li></ul>", FormatId::Html).unwrap();
+        let mut s_del = parse_html(b"<ul><li>1</li><li>2</li><li>3</li></ul>");
         s_del
             .delete(EditTarget::Path(&[k("ul"), k("li"), EditStep::Index(1)]))
             .unwrap();
         s_del.reorder(EditTarget::Path(&ul), &[1, 0]).unwrap();
         assert_eq!(commit_v_str(&mut s_del), "<ul><li>3</li><li>1</li></ul>");
 
-        let frag = EditSession::parse(b"<div><a>1</a><b>2</b></div>", FormatId::Html).unwrap();
+        let frag = parse_html(b"<div><a>1</a><b>2</b></div>");
         let (ftape, _, fprov) = frag.project_tape().unwrap();
         let elem_tags: Vec<_> = ftape
             .nodes()
@@ -2074,7 +2033,7 @@ mod html_tests {
                 && elem_tags[1].1 != elem_tags[2].1
         );
 
-        let mut frag_t = EditSession::parse(b"<div><a>1</a>tail</div>", FormatId::Html).unwrap();
+        let mut frag_t = parse_html(b"<div><a>1</a>tail</div>");
         let (tt, _, tp) = frag_t.project_tape().unwrap();
         let (mut div_cid, mut a_cid, mut tail_cid) = (None, None, None);
         for (idx, n) in tt.nodes().iter().enumerate() {
@@ -2098,9 +2057,9 @@ mod html_tests {
         assert!(tail_cid == div_cid && tail_cid != a_cid);
         let a_target = EditTarget::Node(a_cid.unwrap());
         frag_t.set(a_target, vs("ONE")).unwrap();
-        assert_eq!(commit_v(&mut frag_t), b"<div><a>ONE</a>tail</div>");
+        assert_eq!(commit_v(&mut frag_t).bytes, b"<div><a>ONE</a>tail</div>");
         frag_t.delete(a_target).unwrap();
-        assert_eq!(commit_v(&mut frag_t), b"<div>tail</div>");
+        assert_eq!(commit_v(&mut frag_t).bytes, b"<div>tail</div>");
     }
 
     #[test]
@@ -2164,9 +2123,9 @@ mod html_tests {
                 value: vs("TWO"),
             },
         ];
-        let mut s = EditSession::parse(html, FormatId::Html).unwrap();
+        let mut s = parse_html(html);
         s.apply_batch(&ops).unwrap();
-        assert_eq!(commit_v(&mut s), want);
+        assert_eq!(commit_v(&mut s).bytes, want);
         assert_eq!(
             EditSession::try_fast_html_commit(
                 html,
@@ -2190,7 +2149,7 @@ mod html_tests {
             Err(EditError::LayoutConflict)
         );
 
-        let mut s2 = EditSession::parse(b"<div><a>1</a><b>2</b></div>", FormatId::Html).unwrap();
+        let mut s2 = parse_html(b"<div><a>1</a><b>2</b></div>");
         let a_resolved = s2.resolve(EditTarget::Path(&[k("div"), k("a")])).unwrap();
         let (tape, _, prov) = s2.project_tape().unwrap();
         let a_prov = tape
@@ -2216,12 +2175,12 @@ mod html_tests {
         .unwrap();
         s2.set(EditTarget::Node(ins_cid), vs("MID")).unwrap();
         assert_eq!(
-            commit_v(&mut s2),
+            commit_v(&mut s2).bytes,
             b"<div><a>1</a><span>MID</span><b>2</b></div>"
         );
         s2.delete(EditTarget::Node(ins_cid)).unwrap();
         s2.delete(EditTarget::Node(a_resolved)).unwrap();
-        assert_eq!(commit_v(&mut s2), b"<div><b>2</b></div>");
+        assert_eq!(commit_v(&mut s2).bytes, b"<div><b>2</b></div>");
     }
 
     #[test]
@@ -2260,7 +2219,7 @@ mod html_tests {
                 b"<ul><li>x</li><li>1</li><li>2</li><li>y</li></ul>",
             ),
         ] {
-            let mut s = EditSession::parse(doc, FormatId::Html).unwrap();
+            let mut s = parse_html(doc);
             let pos = match kind {
                 0 => Position::First,
                 1 => Position::At(1),
@@ -2275,11 +2234,11 @@ mod html_tests {
             };
             s.insert(EditTarget::Path(&[k("ul")]), pos, mem("li", val))
                 .unwrap();
-            assert_eq!(commit_v(&mut s), want);
+            assert_eq!(commit_v(&mut s).bytes, want);
         }
 
         let base = b"<div><p>keep</p></div>";
-        let mut s_bad = EditSession::parse(base, FormatId::Html).unwrap();
+        let mut s_bad = parse_html(base);
         assert!(
             s_bad
                 .insert(
@@ -2288,7 +2247,7 @@ mod html_tests {
                     mem(
                         "section",
                         ValueSpec::Object(vec![("script".into(), vs("</script>"))])
-                    ),
+                    )
                 )
                 .is_err()
         );
@@ -2297,7 +2256,7 @@ mod html_tests {
 
     #[test]
     fn html_canonical_decimals_on_attr_text_and_item_insert() {
-        let mut s = EditSession::parse(b"<p a=\"0\">old</p>", FormatId::Html).unwrap();
+        let mut s = parse_html(b"<p a=\"0\">old</p>");
         s.set(
             EditTarget::Path(&[k("p"), EditStep::Attr("a")]),
             ValueSpec::Raw("123456789012345678901234567890.50".into()),
@@ -2324,7 +2283,7 @@ mod html_tests {
             .unwrap();
         }
         assert_eq!(
-            commit_v(&mut s),
+            commit_v(&mut s).bytes,
             b"<p a=\"123456789012345678901234567890.50\">-99.250042.0<b>hi</b></p>"
         );
     }
@@ -2336,7 +2295,7 @@ mod html_tests {
 
         let base = b"<html><body><p>keep</p></body></html>";
         let body_path = [k("html"), k("body")];
-        let mut s = EditSession::parse(base, FormatId::Html).unwrap();
+        let mut s = parse_html(base);
         assert_eq!(
             s.insert(
                 EditTarget::Path(&body_path),
@@ -2346,7 +2305,7 @@ mod html_tests {
             .unwrap_err(),
             EditError::Limit(CstLimitError::DepthExceeded)
         );
-        assert_eq!(commit_v(&mut s), base);
+        assert_eq!(commit_v(&mut s).bytes, base);
 
         let existing_divs = 498;
         let deep_html = alloc::format!(
@@ -2366,7 +2325,7 @@ mod html_tests {
         );
 
         let arr = (0..=MAX_D).fold(vs("x"), |a, _| ValueSpec::Array(vec![a]));
-        let mut s_arr = EditSession::parse(base, FormatId::Html).unwrap();
+        let mut s_arr = parse_html(base);
         assert_eq!(
             s_arr
                 .insert(
@@ -2377,7 +2336,7 @@ mod html_tests {
                 .unwrap_err(),
             EditError::Limit(CstLimitError::DepthExceeded)
         );
-        assert_eq!(commit_v(&mut s_arr), base);
+        assert_eq!(commit_v(&mut s_arr).bytes, base);
 
         let wrap_to_max =
             |leaf| (0..(MAX_D - 2)).fold(leaf, |c, _| ValueSpec::Object(vec![("div".into(), c)]));
@@ -2388,7 +2347,7 @@ mod html_tests {
                 EditError::Limit(CstLimitError::DepthExceeded),
             ),
         ] {
-            let mut sess = EditSession::parse(base, FormatId::Html).unwrap();
+            let mut sess = parse_html(base);
             assert_eq!(
                 sess.insert(
                     EditTarget::Path(&body_path),
@@ -2398,7 +2357,7 @@ mod html_tests {
                 .unwrap_err(),
                 want_err
             );
-            assert_eq!(commit_v(&mut sess), base);
+            assert_eq!(commit_v(&mut sess).bytes, base);
         }
 
         let depth_cases: &[(&[u8], &[EditStep<'_>], &str, usize)] = &[
@@ -2511,7 +2470,7 @@ mod html_tests {
         use crate::formats::html::edit::HtmlNodeId;
         use crate::model::cst::CstLimitError;
 
-        let s = EditSession::parse(b"<div></div>", FormatId::Html).unwrap();
+        let s = parse_html(b"<div></div>");
         let max_synth = HtmlNodeId(SYNTH_HTML_TAG - 1);
         let cid = ChildId::node(encode_html_id(&s.tree, &[], max_synth).unwrap()).unwrap();
         assert_eq!(

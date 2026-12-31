@@ -153,6 +153,34 @@ fn format_display_path(base_prefix: &str, rel: &Path) -> String {
     }
 }
 
+fn check_jail_entry(ctx: &WalkCtx<'_>, fname: &str, is_symlink: bool) -> Result<(), E> {
+    if ctx.jail.is_some() {
+        if is_sensitive_dir_component(fname) {
+            return Err(E::usage(format!(
+                "stury: SQL glob '{}' references a blocked sensitive directory",
+                ctx.full_pattern
+            )));
+        }
+        if is_symlink {
+            return Err(E::usage(format!(
+                "stury: SQL glob '{}' refuses symlink inside jailed workspace",
+                ctx.full_pattern
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn ensure_regular_file(path: &Path, pattern: &str) -> Result<(), E> {
+    let meta = fs::metadata(path).map_err(|e| E::rt_at(pattern, e))?;
+    if !meta.is_file() {
+        return Err(E::usage(format!(
+            "stury: SQL file path '{pattern}' is not a regular file"
+        )));
+    }
+    Ok(())
+}
+
 fn walk_dir(ctx: &mut WalkCtx<'_>, dir: &Path, rel: &Path, depth: usize) -> Result<(), E> {
     cancel::check_cancelled()?;
     if depth > MAX_GLOB_DEPTH {
@@ -247,37 +275,11 @@ fn walk_dir(ctx: &mut WalkCtx<'_>, dir: &Path, rel: &Path, depth: usize) -> Resu
             };
             if is_dir {
                 if should_descend(ctx.full_pattern, &disp) {
-                    if ctx.jail.is_some() {
-                        if is_sensitive_dir_component(&fname) {
-                            return Err(E::usage(format!(
-                                "stury: SQL glob '{}' references a blocked sensitive directory",
-                                ctx.full_pattern
-                            )));
-                        }
-                        if is_symlink {
-                            return Err(E::usage(format!(
-                                "stury: SQL glob '{}' refuses symlink inside jailed workspace",
-                                ctx.full_pattern
-                            )));
-                        }
-                    }
+                    check_jail_entry(ctx, &fname, is_symlink)?;
                     walk_dir(ctx, &path, &child_rel, depth + 1)?;
                 }
             } else if match_glob(ctx.full_pattern, &disp) {
-                if ctx.jail.is_some() {
-                    if is_sensitive_dir_component(&fname) {
-                        return Err(E::usage(format!(
-                            "stury: SQL glob '{}' references a blocked sensitive directory",
-                            ctx.full_pattern
-                        )));
-                    }
-                    if is_symlink {
-                        return Err(E::usage(format!(
-                            "stury: SQL glob '{}' refuses symlink inside jailed workspace",
-                            ctx.full_pattern
-                        )));
-                    }
-                }
+                check_jail_entry(ctx, &fname, is_symlink)?;
                 // Reject non-regular files (FIFOs/sockets/devices).
                 let fmeta = match fs::metadata(&path) {
                     Ok(m) => m,
@@ -354,21 +356,10 @@ fn expand_local_glob_inner(
             let canon = ws
                 .resolve_existing(pattern, JailPolicy::STRICT)
                 .map_err(map_jail_err)?;
-            let meta = fs::metadata(&canon).map_err(|e| E::rt_at(pattern, e))?;
-            if !meta.is_file() {
-                return Err(E::usage(format!(
-                    "stury: SQL file path '{pattern}' is not a regular file"
-                )));
-            }
+            ensure_regular_file(&canon, pattern)?;
             return Ok(vec![canon.to_string_lossy().replace('\\', "/")]);
         }
-        let p = Path::new(pattern);
-        let meta = fs::metadata(p).map_err(|e| E::rt_at(pattern, e))?;
-        if !meta.is_file() {
-            return Err(E::usage(format!(
-                "stury: SQL file path '{pattern}' is not a regular file"
-            )));
-        }
+        ensure_regular_file(Path::new(pattern), pattern)?;
         return Ok(vec![pattern.replace('\\', "/")]);
     }
 
@@ -631,19 +622,7 @@ pub(crate) fn resolve_sql_globs(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn mk_tmp(tag: &str) -> PathBuf {
-        let p = std::env::temp_dir().join(format!(
-            "stury_glob_{tag}_{}_{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir_all(&p).unwrap();
-        p
-    }
+    use crate::cli::test_util::TempDir;
 
     #[test]
     fn reject_uri_unc_and_nul_patterns() {
@@ -662,8 +641,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn reject_symlink_loop_and_jail_escape() {
-        let root = mk_tmp("sec");
-        let outside = mk_tmp("outside");
+        let root = TempDir::new("glob_sec");
+        let outside = TempDir::new("glob_outside");
         let data = root.join("data");
         fs::create_dir_all(&data).unwrap();
         fs::write(data.join("ok.csv"), "id,v\n1,10\n").unwrap();
@@ -696,9 +675,6 @@ mod tests {
             "expected jail symlink refusal, got: {}",
             err.message
         );
-
-        let _ = fs::remove_dir_all(&root);
-        let _ = fs::remove_dir_all(&outside);
     }
 
     #[test]
@@ -720,8 +696,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn jail_ignores_unrelated_symlinks_rebases_uncleaned_root_and_blocks_sensitive_dirs() {
-        let root = mk_tmp("jail_fine");
-        let outside = mk_tmp("jail_out");
+        let root = TempDir::new("glob_jail_fine");
+        let outside = TempDir::new("glob_jail_out");
         let data = root.join("data");
         let git_dir = root.join(".git");
         let ssh_dir = root.join("sub/.ssh");
@@ -768,14 +744,11 @@ mod tests {
                 err.message
             );
         }
-
-        let _ = fs::remove_dir_all(&root);
-        let _ = fs::remove_dir_all(&outside);
     }
 
     #[test]
     fn jail_strips_ancestor_host_hive_segments() {
-        let base = mk_tmp("host_hive");
+        let base = TempDir::new("glob_host_hive");
         let ws = base.join("host_env=secret").join("ws");
         let part_dir = ws.join("data").join("year=2024");
         fs::create_dir_all(&part_dir).unwrap();
@@ -822,7 +795,5 @@ mod tests {
         assert!(attached_lit);
         let res_lit = eng_lit.query_sql_serial(sql_lit).unwrap();
         assert_eq!(res_lit.column_names, vec!["id", "v", "year"]);
-
-        let _ = fs::remove_dir_all(&base);
     }
 }

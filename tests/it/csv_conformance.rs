@@ -34,10 +34,34 @@ fn collect_rows(batches: &[VectorBatch<'_>]) -> Vec<Vec<ScalarValue>> {
     crate::common::columnar::collect_rows(batches)
 }
 
-#[test]
-fn exhaustive_chunk_boundary_embedded_newlines_1t_and_4t() {
+fn read_csv_default<'a>(
+    bytes: &'a [u8],
+    exec: &dyn Executor,
+) -> (stury::formats::csv::CsvSchema, Vec<VectorBatch<'a>>) {
+    read_csv_batches(
+        bytes,
+        CsvOptions::default(),
+        None,
+        Vec::new(),
+        exec,
+        &NeverCancel,
+    )
+    .expect("default csv read")
+}
+
+fn read_csv_read_at_default(
+    reader: Arc<dyn ReadAt>,
+    opts: CsvOptions,
+    exec: &dyn Executor,
+) -> (stury::formats::csv::CsvSchema, Vec<VectorBatch<'static>>) {
+    read_csv_read_at_batches(reader, opts, None, Vec::new(), exec, &NeverCancel)
+        .expect("read_at csv read")
+}
+
+fn assert_chunk_boundary_sweep(use_read_at: bool) {
     let pool1 = ThreadPoolExecutor::new(1);
     let pool4 = ThreadPoolExecutor::new(4);
+    let mode = if use_read_at { "read_at" } else { "slice" };
 
     // Sweep prefix padding across 0..=140 so the opening `"`, embedded `\n`, embedded `\r\n`,
     // doubled `""`, and closing `"` land on EVERY offset modulo 64, 128, and 256.
@@ -51,41 +75,48 @@ fn exhaustive_chunk_boundary_embedded_newlines_1t_and_4t() {
              4,tail_row,40\n"
         );
         let bytes = csv.as_bytes();
-
-        let (schema_ref, ref_batches) = read_csv_batches(
-            bytes,
-            CsvOptions::default(),
-            None,
-            Vec::new(),
-            &InlineExecutor,
-            &NeverCancel,
-        )
-        .expect("baseline read");
+        let (schema_ref, ref_batches) = read_csv_default(bytes, &InlineExecutor);
         assert_eq!(schema_ref.columns.len(), 3);
         let want = collect_rows(&ref_batches);
         assert_eq!(want.len(), 4);
 
+        let reader: Option<Arc<dyn ReadAt>> = use_read_at.then(|| {
+            let r: Arc<dyn ReadAt> = Arc::new(NonSliceReadAt(bytes.to_vec()));
+            assert_eq!(
+                sniff_csv_read_at(r.as_ref(), &CsvOptions::default()).unwrap(),
+                schema_ref
+            );
+            r
+        });
+
         for chunk_size in [64usize, 128, 256] {
+            let opts = CsvOptions {
+                chunk_size,
+                ..CsvOptions::default()
+            };
             for (label, exec) in [
                 ("1t", &pool1 as &dyn Executor),
                 ("4t", &pool4 as &dyn Executor),
             ] {
-                let (_, batches) = read_csv_batches(
-                    bytes,
-                    CsvOptions {
-                        chunk_size,
-                        ..CsvOptions::default()
-                    },
-                    None,
-                    Vec::new(),
-                    exec,
-                    &NeverCancel,
-                )
-                .expect("chunked read");
-                let got = collect_rows(&batches);
+                let got = if let Some(r) = &reader {
+                    collect_rows(&read_csv_read_at_default(Arc::clone(r), opts.clone(), exec).1)
+                } else {
+                    collect_rows(
+                        &read_csv_batches(
+                            bytes,
+                            opts.clone(),
+                            None,
+                            Vec::new(),
+                            exec,
+                            &NeverCancel,
+                        )
+                        .expect("chunked read")
+                        .1,
+                    )
+                };
                 assert_eq!(
                     got, want,
-                    "mismatch at pad={pad} chunk_size={chunk_size} exec={label}"
+                    "{mode} mismatch at pad={pad} chunk_size={chunk_size} exec={label}"
                 );
             }
         }
@@ -100,35 +131,30 @@ fn exhaustive_chunk_boundary_embedded_newlines_1t_and_4t() {
         "D".repeat(70),
     );
     let bytes = long_quoted.as_bytes();
-    let (_, want_b) = read_csv_batches(
-        bytes,
-        CsvOptions::default(),
-        None,
-        Vec::new(),
-        &InlineExecutor,
-        &NeverCancel,
-    )
-    .unwrap();
-    let want = collect_rows(&want_b);
+    let want = collect_rows(&read_csv_default(bytes, &InlineExecutor).1);
+    let reader: Option<Arc<dyn ReadAt>> =
+        use_read_at.then(|| Arc::new(NonSliceReadAt(bytes.to_vec())) as Arc<dyn ReadAt>);
     for chunk_size in [64usize, 128, 256] {
-        let (_, b4) = read_csv_batches(
-            bytes,
-            CsvOptions {
-                chunk_size,
-                ..CsvOptions::default()
-            },
-            None,
-            Vec::new(),
-            &pool4,
-            &NeverCancel,
-        )
-        .unwrap();
-        assert_eq!(
-            collect_rows(&b4),
-            want,
-            "multi-chunk span chunk_size={chunk_size}"
-        );
+        let opts = CsvOptions {
+            chunk_size,
+            ..CsvOptions::default()
+        };
+        let got = if let Some(r) = &reader {
+            collect_rows(&read_csv_read_at_default(Arc::clone(r), opts, &pool4).1)
+        } else {
+            collect_rows(
+                &read_csv_batches(bytes, opts, None, Vec::new(), &pool4, &NeverCancel)
+                    .unwrap()
+                    .1,
+            )
+        };
+        assert_eq!(got, want, "{mode} multi-chunk span chunk_size={chunk_size}");
     }
+}
+
+#[test]
+fn exhaustive_chunk_boundary_embedded_newlines_1t_and_4t() {
+    assert_chunk_boundary_sweep(false);
 }
 
 #[test]
@@ -250,24 +276,8 @@ fn large_file_parallel_quote_free_quoted_filter_and_batch_reuse() {
     }
     assert!(csv_q.len() > 256 * 1024);
 
-    let (_, q_1t) = read_csv_batches(
-        csv_q.as_bytes(),
-        CsvOptions::default(),
-        None,
-        Vec::new(),
-        &InlineExecutor,
-        &NeverCancel,
-    )
-    .unwrap();
-    let (_, q_4t) = read_csv_batches(
-        csv_q.as_bytes(),
-        CsvOptions::default(),
-        None,
-        Vec::new(),
-        &pool4,
-        &NeverCancel,
-    )
-    .unwrap();
+    let (_, q_1t) = read_csv_default(csv_q.as_bytes(), &InlineExecutor);
+    let (_, q_4t) = read_csv_default(csv_q.as_bytes(), &pool4);
     assert_eq!(collect_rows(&q_4t), collect_rows(&q_1t));
 }
 
@@ -370,100 +380,7 @@ id,name,score,active,dt\n\
 
 #[test]
 fn read_at_exhaustive_chunk_boundary_sweep_1t_and_4t() {
-    let pool1 = ThreadPoolExecutor::new(1);
-    let pool4 = ThreadPoolExecutor::new(4);
-
-    for pad in 0..=140usize {
-        let filler = "a".repeat(pad);
-        let csv = format!(
-            "id,note,val\n\
-             1,{filler},10\n\
-             2,\"open\nembedded\r\nwith \"\"quotes\"\" and,commas\",20\n\
-             3,\"second\nmultiline\nspanning\nchunks\",30\n\
-             4,tail_row,40\n"
-        );
-        let bytes = csv.as_bytes();
-        let (schema_ref, ref_batches) = read_csv_batches(
-            bytes,
-            CsvOptions::default(),
-            None,
-            Vec::new(),
-            &InlineExecutor,
-            &NeverCancel,
-        )
-        .expect("baseline read");
-        let want = collect_rows(&ref_batches);
-        let reader: Arc<dyn ReadAt> = Arc::new(NonSliceReadAt(bytes.to_vec()));
-        assert_eq!(
-            sniff_csv_read_at(reader.as_ref(), &CsvOptions::default()).unwrap(),
-            schema_ref
-        );
-
-        for chunk_size in [64usize, 128, 256] {
-            for (label, exec) in [
-                ("1t", &pool1 as &dyn Executor),
-                ("4t", &pool4 as &dyn Executor),
-            ] {
-                let (_, batches) = read_csv_read_at_batches(
-                    Arc::clone(&reader),
-                    CsvOptions {
-                        chunk_size,
-                        ..CsvOptions::default()
-                    },
-                    None,
-                    Vec::new(),
-                    exec,
-                    &NeverCancel,
-                )
-                .expect("read_at chunked read");
-                assert_eq!(
-                    collect_rows(&batches),
-                    want,
-                    "read_at mismatch pad={pad} chunk_size={chunk_size} exec={label}"
-                );
-            }
-        }
-    }
-
-    // Multi-chunk quoted field spanning > 4 consecutive 64-byte chunks with embedded `\n`.
-    let long_quoted = format!(
-        "k,text,n\n1,\"{}\n{}\n{}\n{}\",100\n2,after,200\n",
-        "A".repeat(70),
-        "B".repeat(70),
-        "C".repeat(70),
-        "D".repeat(70),
-    );
-    let bytes = long_quoted.as_bytes();
-    let (_, want_b) = read_csv_batches(
-        bytes,
-        CsvOptions::default(),
-        None,
-        Vec::new(),
-        &InlineExecutor,
-        &NeverCancel,
-    )
-    .unwrap();
-    let want = collect_rows(&want_b);
-    let reader: Arc<dyn ReadAt> = Arc::new(NonSliceReadAt(bytes.to_vec()));
-    for chunk_size in [64usize, 128, 256] {
-        let (_, b4) = read_csv_read_at_batches(
-            Arc::clone(&reader),
-            CsvOptions {
-                chunk_size,
-                ..CsvOptions::default()
-            },
-            None,
-            Vec::new(),
-            &pool4,
-            &NeverCancel,
-        )
-        .unwrap();
-        assert_eq!(
-            collect_rows(&b4),
-            want,
-            "read_at multi-chunk span chunk_size={chunk_size}"
-        );
-    }
+    assert_chunk_boundary_sweep(true);
 }
 
 #[test]
@@ -664,15 +581,7 @@ fn read_at_single_pass_speculative_reads_approx_1x_file_bytes() {
     );
     assert!(src.num_morsels() >= 6);
 
-    let (_, batches) = read_csv_read_at_batches(
-        Arc::clone(&reader),
-        opts.clone(),
-        None,
-        Vec::new(),
-        &pool4,
-        &NeverCancel,
-    )
-    .unwrap();
+    let (_, batches) = read_csv_read_at_default(Arc::clone(&reader), opts.clone(), &pool4);
     let total_rows: usize = batches.iter().map(VectorBatch::len).sum();
     assert_eq!(total_rows, 25_000);
 
@@ -1144,15 +1053,7 @@ fn csv_wide_row0_cr_before_delim_strict_row0_quotes_budget_and_leading_blanks() 
 
     // 2. `\r` before delim keeps sniffer and scanner consistent (`123\r` -> Utf8, no TypeParseError).
     let cr_delim = b"a,b\n123\r,ok\n456,ok\n";
-    let (cr_schema, cr_batches) = read_csv_batches(
-        cr_delim,
-        CsvOptions::default(),
-        None,
-        vec![],
-        &InlineExecutor,
-        &NeverCancel,
-    )
-    .unwrap();
+    let (cr_schema, cr_batches) = read_csv_default(cr_delim, &InlineExecutor);
     assert_eq!(cr_schema.columns[0].logical_type, LogicalType::Utf8);
     assert_eq!(collect_rows(&cr_batches).len(), 2);
 
@@ -1281,24 +1182,8 @@ fn speculative_chunking_boundary_refutation_late_quote_and_fused_predicates() {
         id += 1;
     }
     let bytes = csv_refute.as_bytes();
-    let (_, ref_1t) = read_csv_batches(
-        bytes,
-        CsvOptions::default(),
-        None,
-        Vec::new(),
-        &InlineExecutor,
-        &NeverCancel,
-    )
-    .unwrap();
-    let (_, par_4t) = read_csv_batches(
-        bytes,
-        CsvOptions::default(),
-        None,
-        Vec::new(),
-        &pool4,
-        &NeverCancel,
-    )
-    .unwrap();
+    let (_, ref_1t) = read_csv_default(bytes, &InlineExecutor);
+    let (_, par_4t) = read_csv_default(bytes, &pool4);
     let want_all = collect_rows(&ref_1t);
     assert_eq!(collect_rows(&par_4t), want_all);
 
@@ -1314,24 +1199,8 @@ fn speculative_chunking_boundary_refutation_late_quote_and_fused_predicates() {
         }
     }
     let lq_bytes = csv_late_q.as_bytes();
-    let (_, lq_1t) = read_csv_batches(
-        lq_bytes,
-        CsvOptions::default(),
-        None,
-        Vec::new(),
-        &InlineExecutor,
-        &NeverCancel,
-    )
-    .unwrap();
-    let (_, lq_4t) = read_csv_batches(
-        lq_bytes,
-        CsvOptions::default(),
-        None,
-        Vec::new(),
-        &pool4,
-        &NeverCancel,
-    )
-    .unwrap();
+    let (_, lq_1t) = read_csv_default(lq_bytes, &InlineExecutor);
+    let (_, lq_4t) = read_csv_default(lq_bytes, &pool4);
     let lq_rows = collect_rows(&lq_4t);
     assert_eq!(lq_rows, collect_rows(&lq_1t));
     assert_eq!(
@@ -1415,18 +1284,14 @@ fn multi_offset_sniffing_catches_late_schema_drift_without_quote_corruption() {
     assert_eq!(s_ra.columns[2].logical_type, LogicalType::Utf8);
 
     // Must parse cleanly in strict mode without TypeParseError!
-    let (_, batches) = read_csv_read_at_batches(
+    let (_, batches) = read_csv_read_at_default(
         Arc::new(NonSliceReadAt(drift_bytes)),
         CsvOptions {
             reject_errors: true,
             ..CsvOptions::default()
         },
-        None,
-        Vec::new(),
         &InlineExecutor,
-        &NeverCancel,
-    )
-    .unwrap();
+    );
     let total: usize = batches.iter().map(VectorBatch::len).sum();
     assert_eq!(total, 5_000);
 
@@ -1688,18 +1553,14 @@ fn csv_column_cap_dialect_validation_budget_and_nested_dict_writer() {
     let big_bytes = big_csv.into_bytes();
     let big_schema = sniff_csv(&big_bytes, &CsvOptions::default()).unwrap();
     let pool2 = ThreadPoolExecutor::new(2);
-    let (_, spec_batches) = read_csv_read_at_batches(
+    let (_, spec_batches) = read_csv_read_at_default(
         Arc::new(NonSliceReadAt(big_bytes.clone())),
         CsvOptions {
             chunk_size: usize::MAX,
             ..CsvOptions::default()
         },
-        None,
-        Vec::new(),
         &pool2,
-        &NeverCancel,
-    )
-    .unwrap();
+    );
     let total_spec: usize = spec_batches.iter().map(VectorBatch::len).sum();
     assert_eq!(total_spec, 10_000);
 
@@ -1785,15 +1646,7 @@ fn wide_schema_multi_batch_scan_preserves_values_under_bounded_spans() {
         csv.push('\n');
     }
 
-    let (schema, batches) = read_csv_batches(
-        csv.as_bytes(),
-        CsvOptions::default(),
-        None,
-        Vec::new(),
-        &InlineExecutor,
-        &NeverCancel,
-    )
-    .expect("wide schema scan");
+    let (schema, batches) = read_csv_default(csv.as_bytes(), &InlineExecutor);
     assert_eq!(schema.columns.len(), ncols);
     assert!(
         batches.len() >= 3,
@@ -1821,15 +1674,7 @@ fn wide_schema_multi_batch_scan_preserves_values_under_bounded_spans() {
         quoted_csv.push_str(&format!(",{c}"));
     }
     quoted_csv.push('\n');
-    let (_, q_batches) = read_csv_batches(
-        quoted_csv.as_bytes(),
-        CsvOptions::default(),
-        None,
-        Vec::new(),
-        &InlineExecutor,
-        &NeverCancel,
-    )
-    .expect("wide schema quoted scan");
+    let (_, q_batches) = read_csv_default(quoted_csv.as_bytes(), &InlineExecutor);
     let q_rows = collect_rows(&q_batches);
     assert_eq!(q_rows.len(), nrows + 1);
     assert_eq!(q_rows[nrows][0], ScalarValue::Int64(999_999));

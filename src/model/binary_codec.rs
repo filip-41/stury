@@ -1431,25 +1431,23 @@ mod tests {
                 out.push(b'D');
             }
             fn write_str(s: &[u8], out: &mut Vec<u8>) -> Result<(), ()> {
-                out.push(b'S');
-                out.push(s.len() as u8);
+                out.extend_from_slice(&[b'S', s.len() as u8]);
                 out.extend_from_slice(s);
                 Ok(())
             }
             fn write_bin(b: &[u8], out: &mut Vec<u8>) -> Result<(), ()> {
-                out.push(b'B');
-                out.push(b.len() as u8);
+                out.extend_from_slice(&[b'B', b.len() as u8]);
                 out.extend_from_slice(b);
                 Ok(())
             }
             fn write_temporal_or_dec(
                 p: u64,
                 m: u32,
-                _k: NK,
-                _ctx: (),
-                _opts: (),
+                _: NK,
+                _: (),
+                _: (),
                 out: &mut Vec<u8>,
-                _sc: &mut Vec<u8>,
+                _: &mut Vec<u8>,
             ) -> Result<(), ()> {
                 out.push(b'T');
                 out.extend_from_slice(&p.to_le_bytes());
@@ -1457,8 +1455,7 @@ mod tests {
                 Ok(())
             }
             fn write_container_head(is_map: bool, n: usize, out: &mut Vec<u8>) -> Result<(), ()> {
-                out.push(if is_map { b'M' } else { b'A' });
-                out.push(n as u8);
+                out.extend_from_slice(&[if is_map { b'M' } else { b'A' }, n as u8]);
                 Ok(())
             }
             fn finish_map(_: Vec<()>, _: (), _: &mut Vec<u8>) -> Result<(), ()> {
@@ -1491,7 +1488,6 @@ mod tests {
             }
         }
 
-        // 1. Timestamp64 must preserve tz_id in meta low 16 bits.
         let ts = ScalarValue::Timestamp64 {
             ticks: 1234,
             unit: TimeUnit::Millisecond,
@@ -1500,25 +1496,24 @@ mod tests {
         let (mut out, mut sc) = (Vec::new(), Vec::new());
         encode_scalar::<MockCodec>(&ts, (), 0, &mut out, &mut sc).unwrap();
         assert_eq!(out[0], b'T');
-        let ticks = u64::from_le_bytes(out[1..9].try_into().unwrap());
-        let meta = u32::from_le_bytes(out[9..13].try_into().unwrap());
-        assert_eq!(ticks, 1234);
-        assert_eq!(meta, (1u32 << 16) | 7);
+        assert_eq!(u64::from_le_bytes(out[1..9].try_into().unwrap()), 1234);
+        assert_eq!(
+            u32::from_le_bytes(out[9..13].try_into().unwrap()),
+            (1u32 << 16) | 7
+        );
 
-        // 2. ScalarValue::Variant must decode variant structure instead of calling write_bin.
         let mut enc = VariantSubtreeEncoder::new();
         assert!(enc.open_container(true));
         enc.push_key(b"k");
         enc.push_i64(99);
         assert!(enc.close_container());
-        let (mut meta_b, mut val_b) = (Vec::new(), Vec::new());
+        let (mut meta_b, mut val_b, mut framed) = (Vec::new(), Vec::new(), Vec::new());
         assert!(enc.finish_into(&mut meta_b, &mut val_b));
-        let mut framed = Vec::new();
         frame_variant_into(&meta_b, &val_b, &mut framed);
-        let sv = ScalarValue::Variant(framed);
 
         out.clear();
-        encode_scalar::<MockCodec>(&sv, (), 0, &mut out, &mut sc).unwrap();
+        encode_scalar::<MockCodec>(&ScalarValue::Variant(framed), (), 0, &mut out, &mut sc)
+            .unwrap();
         assert_ne!(out[0], b'B', "Variant must not be emitted as raw binary");
         let mut expected = alloc::vec![b'M', 1, b'S', 1, b'k', b'I'];
         expected.extend_from_slice(&99i64.to_le_bytes());

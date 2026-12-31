@@ -925,70 +925,79 @@ mod tests {
     use crate::model::columnar::{ColumnData, TimeUnit};
     use crate::model::format::FormatId;
 
+    fn i64_col(xs: Vec<i64>) -> ColumnVector<'static> {
+        ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(xs))
+    }
+
+    fn utf8_col(xs: &[&str]) -> ColumnVector<'static> {
+        let vals: Vec<ScalarValue> = xs
+            .iter()
+            .map(|s| ScalarValue::Utf8(String::from(*s)))
+            .collect();
+        ColumnVector::try_from_scalars(LogicalType::Utf8, &vals).unwrap()
+    }
+
+    fn run_test_pipeline(
+        spec: &PipelineSpec,
+        resources: PipelineResources,
+    ) -> Result<(PipelineReport, PipelineTable), PipelineError> {
+        let mut sink = CollectPipelineSink::new();
+        let rep = run_pipeline(
+            spec,
+            resources,
+            None,
+            &InlineExecutor,
+            &NeverCancel,
+            &NoopClock,
+            &mut sink,
+        )?;
+        Ok((rep, sink.into_table()))
+    }
+
     fn sample_typed_batch() -> (TableSchema, OwnedBatch) {
+        let dec_ty = LogicalType::Decimal {
+            precision: 18,
+            scale: 2,
+        };
+        let ts_ty = LogicalType::Timestamp64 {
+            unit: TimeUnit::Millisecond,
+            tz_id: 1,
+        };
         let schema = TableSchema::from_pairs([
             ("id", LogicalType::Int64),
             ("email", LogicalType::Utf8),
-            (
-                "amount",
-                LogicalType::Decimal {
-                    precision: 18,
-                    scale: 2,
-                },
-            ),
+            ("amount", dec_ty.clone()),
             ("event_date", LogicalType::Date32),
-            (
-                "created_at",
-                LogicalType::Timestamp64 {
-                    unit: TimeUnit::Millisecond,
-                    tz_id: 1,
-                },
-            ),
+            ("created_at", ts_ty.clone()),
             ("payload", LogicalType::Binary),
         ]);
+        let bin_col = ColumnVector::try_from_scalars(
+            LogicalType::Binary,
+            &[
+                ScalarValue::Binary(vec![0xCA, 0xFE]),
+                ScalarValue::Binary(vec![0xBA, 0xBE]),
+                ScalarValue::Binary(vec![0xDE, 0xAD]),
+            ],
+        )
+        .unwrap();
         let batch = VectorBatch::dense(
             vec![
-                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![1, 2, 3])),
-                ColumnVector::try_from_scalars(
-                    LogicalType::Utf8,
-                    &[
-                        ScalarValue::Utf8(String::from("alice@example.com")),
-                        ScalarValue::Utf8(String::from("bob@example.com")),
-                        ScalarValue::Utf8(String::from("carol@example.com")),
-                    ],
-                )
-                .unwrap(),
-                ColumnVector::new(
-                    LogicalType::Decimal {
-                        precision: 18,
-                        scale: 2,
-                    },
-                    ColumnData::FlatI128(vec![1050, -500, 4299]),
-                ),
+                i64_col(vec![1, 2, 3]),
+                utf8_col(&["alice@example.com", "bob@example.com", "carol@example.com"]),
+                ColumnVector::new(dec_ty, ColumnData::FlatI128(vec![1050, -500, 4299])),
                 ColumnVector::new(
                     LogicalType::Date32,
                     ColumnData::FlatI32(vec![19_723, 19_724, 19_725]),
                 ),
                 ColumnVector::new(
-                    LogicalType::Timestamp64 {
-                        unit: TimeUnit::Millisecond,
-                        tz_id: 1,
-                    },
+                    ts_ty,
                     ColumnData::FlatI64(vec![
                         1_700_000_000_000,
                         1_700_000_001_000,
                         1_700_000_002_000,
                     ]),
                 ),
-                ColumnVector::try_from_scalars(
-                    LogicalType::Binary,
-                    &[
-                        ScalarValue::Binary(vec![0xCA, 0xFE]),
-                        ScalarValue::Binary(vec![0xBA, 0xBE]),
-                        ScalarValue::Binary(vec![0xDE, 0xAD]),
-                    ],
-                )
-                .unwrap(),
+                bin_col,
             ],
             3,
             0,
@@ -1043,13 +1052,15 @@ path = "out.sqlite"
 format = "sqlite"
 "#;
         let spec = parse_pipeline_spec(toml_spec.as_bytes(), Some(FormatId::Toml)).unwrap();
-        assert_eq!(spec.name.as_deref(), Some("typed-etl"));
-        assert_eq!(spec.stages.len(), 3);
+        assert_eq!(
+            (spec.name.as_deref(), spec.stages.len()),
+            (Some("typed-etl"), 3)
+        );
         assert!(spec.format_explain().contains("Pipeline Plan: typed-etl"));
 
         let (tschema, batch) = sample_typed_batch();
-        let src = Arc::new(BatchTableSource::new(tschema, vec![batch]));
-        let mut resources = PipelineResources::new(src);
+        let mut resources =
+            PipelineResources::new(Arc::new(BatchTableSource::new(tschema, vec![batch])));
         let q_collect = Arc::new(crate::host::SyncLock::new(Vec::<OwnedBatch>::new()));
         struct SharedQuarantine(Arc<crate::host::SyncLock<Vec<OwnedBatch>>>);
         impl BatchSink for SharedQuarantine {
@@ -1065,24 +1076,11 @@ format = "sqlite"
             .quarantine_sinks
             .insert(2, Box::new(SharedQuarantine(Arc::clone(&q_collect))));
 
-        let mut sink = CollectPipelineSink::new();
-        let report = run_pipeline(
-            &spec,
-            resources,
-            None,
-            &InlineExecutor,
-            &NeverCancel,
-            &NoopClock,
-            &mut sink,
-        )
-        .expect("run_pipeline");
-
-        assert_eq!(report.rows_in, 3);
-        assert_eq!(report.rows_out, 2);
-        assert_eq!(report.rows_quarantined, 1);
-
-        let out = sink.into_table();
-        // Exact columnar types preserved across SQL -> anonymize -> check without JSON roundtrip!
+        let (report, out) = run_test_pipeline(&spec, resources).expect("run_pipeline");
+        assert_eq!(
+            (report.rows_in, report.rows_out, report.rows_quarantined),
+            (3, 2, 1)
+        );
         assert_eq!(
             out.schema[2],
             LogicalType::Decimal {
@@ -1100,7 +1098,6 @@ format = "sqlite"
         );
         assert_eq!(out.schema[5], LogicalType::Binary);
 
-        // Email anonymized to .invalid domain; row 2 (amount=-5.00) quarantined!
         let b0 = &out.batches[0];
         assert_eq!(b0.len(), 2);
         assert_eq!(
@@ -1111,12 +1108,13 @@ format = "sqlite"
             b0.columns[0].slice_row_typed_scalar(1),
             ScalarValue::Int64(3)
         );
-        if let ScalarValue::Utf8(e0) = b0.columns[1].slice_row_typed_scalar(0) {
-            assert!(e0.ends_with(".invalid"), "anonymized email: {e0}");
-            assert_ne!(e0, "alice@example.com");
-        } else {
+        let ScalarValue::Utf8(e0) = b0.columns[1].slice_row_typed_scalar(0) else {
             panic!("expected Utf8 email");
-        }
+        };
+        assert!(
+            e0.ends_with(".invalid") && e0 != "alice@example.com",
+            "anonymized email: {e0}"
+        );
         assert_eq!(
             b0.columns[2].slice_row_typed_scalar(0),
             ScalarValue::Decimal128 {
@@ -1130,15 +1128,14 @@ format = "sqlite"
             ScalarValue::Binary(vec![0xCA, 0xFE])
         );
 
-        q_collect.with(|q_batches| {
-            assert_eq!(q_batches.len(), 1);
-            assert_eq!(q_batches[0].len(), 1);
+        q_collect.with(|q| {
+            assert_eq!((q.len(), q[0].len()), (1, 1));
             assert_eq!(
-                q_batches[0].columns[0].slice_row_typed_scalar(0),
+                q[0].columns[0].slice_row_typed_scalar(0),
                 ScalarValue::Int64(2)
             );
             assert_eq!(
-                q_batches[0].columns[2].slice_row_typed_scalar(0),
+                q[0].columns[2].slice_row_typed_scalar(0),
                 ScalarValue::Decimal128 {
                     value: -500,
                     precision: 18,
@@ -1159,17 +1156,9 @@ schema_inline = '{"type":"object","properties":{"amount":{"type":"number","minim
 "#;
         let spec = parse_pipeline_spec(toml_spec.as_bytes(), Some(FormatId::Toml)).unwrap();
         let (tschema, batch) = sample_typed_batch();
-        let resources =
-            PipelineResources::new(Arc::new(BatchTableSource::new(tschema, vec![batch])));
-        let mut sink = CollectPipelineSink::new();
-        let err = run_pipeline(
+        let err = run_test_pipeline(
             &spec,
-            resources,
-            None,
-            &InlineExecutor,
-            &NeverCancel,
-            &NoopClock,
-            &mut sink,
+            PipelineResources::new(Arc::new(BatchTableSource::new(tschema, vec![batch]))),
         )
         .unwrap_err();
         assert!(matches!(
@@ -1181,21 +1170,13 @@ schema_inline = '{"type":"object","properties":{"amount":{"type":"number","minim
     #[test]
     fn pipeline_enforces_shared_budget_limit() {
         let spec = PipelineSpec {
-            max_memory: Some(32), // deliberately tiny budget
+            max_memory: Some(32),
             ..PipelineSpec::default()
         };
         let (tschema, batch) = sample_typed_batch();
-        let resources =
-            PipelineResources::new(Arc::new(BatchTableSource::new(tschema, vec![batch])));
-        let mut sink = CollectPipelineSink::new();
-        let err = run_pipeline(
+        let err = run_test_pipeline(
             &spec,
-            resources,
-            None,
-            &InlineExecutor,
-            &NeverCancel,
-            &NoopClock,
-            &mut sink,
+            PipelineResources::new(Arc::new(BatchTableSource::new(tschema, vec![batch]))),
         )
         .unwrap_err();
         assert!(matches!(
@@ -1223,12 +1204,26 @@ path = "out.sqlite"
 format = "sqlite"
 "#;
         let spec = parse_pipeline_from_config(cfg.as_bytes(), "daily").unwrap();
-        assert_eq!(spec.name.as_deref(), Some("daily"));
-        assert_eq!(spec.max_memory, Some(32 * 1024 * 1024));
-        assert_eq!(spec.source.path, "events.parquet");
-        assert_eq!(spec.sink.format, Some(FormatId::Sqlite));
-        let err = parse_pipeline_from_config(cfg.as_bytes(), "missing").unwrap_err();
-        assert!(err.to_string().contains("available: daily"));
+        assert_eq!(
+            (
+                spec.name.as_deref(),
+                spec.max_memory,
+                spec.source.path.as_str(),
+                spec.sink.format
+            ),
+            (
+                Some("daily"),
+                Some(32 * 1024 * 1024),
+                "events.parquet",
+                Some(FormatId::Sqlite)
+            )
+        );
+        assert!(
+            parse_pipeline_from_config(cfg.as_bytes(), "missing")
+                .unwrap_err()
+                .to_string()
+                .contains("available: daily")
+        );
     }
 
     #[cfg(all(
@@ -1239,26 +1234,17 @@ format = "sqlite"
     ))]
     #[test]
     fn pipeline_incremental_budget_release_avoids_2x_peak() {
-        // 8 batches of 256 rows each: budget set to ~1.4x total table size (would fail at 2x!).
+        // 8 batches of 256 rows each: budget set to ~1.33x total table size (< 2x!).
         let schema =
             TableSchema::from_pairs([("id", LogicalType::Int64), ("v", LogicalType::Int64)]);
         let batches: Vec<OwnedBatch> = (0..8u64)
             .map(|seq| {
                 let ids: Vec<i64> = (0..256).map(|i| (seq as i64) * 256 + i).collect();
-                let vs = ids.clone();
-                VectorBatch::dense(
-                    vec![
-                        ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(ids)),
-                        ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vs)),
-                    ],
-                    256,
-                    seq,
-                )
+                VectorBatch::dense(vec![i64_col(ids.clone()), i64_col(ids)], 256, seq)
             })
             .collect();
         let total_bytes: usize = batches.iter().map(estimate_batch_untracked_bytes).sum();
-        let budget_limit = total_bytes + (total_bytes / 3); // 1.33x total (< 2x!)
-
+        let budget_limit = total_bytes + (total_bytes / 3);
         let toml_spec = r#"
 [[stages]]
 kind = "anonymize"
@@ -1272,16 +1258,9 @@ schema_inline = '{"type":"object","properties":{"id":{"type":"integer","minimum"
 "#;
         let mut spec = parse_pipeline_spec(toml_spec.as_bytes(), Some(FormatId::Toml)).unwrap();
         spec.max_memory = Some(budget_limit);
-        let resources = PipelineResources::new(Arc::new(BatchTableSource::new(schema, batches)));
-        let mut sink = CollectPipelineSink::new();
-        let report = run_pipeline(
+        let (report, _) = run_test_pipeline(
             &spec,
-            resources,
-            None,
-            &InlineExecutor,
-            &NeverCancel,
-            &NoopClock,
-            &mut sink,
+            PipelineResources::new(Arc::new(BatchTableSource::new(schema, batches))),
         )
         .expect("incremental budget release should succeed below 2x");
         assert_eq!(report.rows_out, 8 * 256);
@@ -1296,15 +1275,13 @@ schema_inline = '{"type":"object","properties":{"id":{"type":"integer","minimum"
     #[cfg(all(feature = "fmt-config", feature = "cst", feature = "fmt-json"))]
     #[test]
     fn pipeline_anonymize_variant_bucket_constant_containers_absent_redact_and_sliced_list() {
-        use crate::model::columnar::{ColumnData, ValidityBitmap};
+        use crate::model::columnar::ValidityBitmap;
 
-        // 1. Variant NumericBucket + Constant Struct/List + Absent Redact + Sliced List per_entity_shift
         let var_col = ColumnVector::try_from_scalars(
             LogicalType::Variant,
             &[ScalarValue::Int64(27), ScalarValue::Float64(43.5)],
         )
         .unwrap();
-
         let const_struct = ColumnVector::new(
             LogicalType::Struct(Arc::from([
                 (Box::from("email"), LogicalType::Utf8),
@@ -1329,10 +1306,10 @@ schema_inline = '{"type":"object","properties":{"id":{"type":"integer","minimum"
             },
         );
 
-        let mut red_valid = ValidityBitmap::all_valid(2);
+        let (mut red_valid, mut red_absent) =
+            (ValidityBitmap::all_valid(2), ValidityBitmap::all_null(2));
         red_valid.set_null(1);
-        let mut red_absent = ValidityBitmap::all_null(2);
-        red_absent.set_valid(1); // row 1 is Absent
+        red_absent.set_valid(1);
         let mut absent_col = ColumnVector::try_from_scalars(
             LogicalType::Utf8,
             &[ScalarValue::Utf8("sec".into()), ScalarValue::Null],
@@ -1340,34 +1317,20 @@ schema_inline = '{"type":"object","properties":{"id":{"type":"integer","minimum"
         .unwrap();
         absent_col.set_validity_and_absent(Some(red_valid), Some(Box::new(red_absent)));
 
-        // Sliced list: values has 5 elements, offsets starts at 2 (sliced prefix + trailing elem)
-        let list_vals = ColumnVector::try_from_scalars(
-            LogicalType::Utf8,
-            &[
-                ScalarValue::Utf8("2020-01-01".into()),
-                ScalarValue::Utf8("2020-01-02".into()),
-                ScalarValue::Utf8("2020-01-03".into()),
-                ScalarValue::Utf8("2020-01-04".into()),
-                ScalarValue::Utf8("2020-01-05".into()),
-            ],
-        )
-        .unwrap();
         let sliced_list = ColumnVector::new(
             LogicalType::List(Box::new(LogicalType::Utf8)),
             ColumnData::List {
                 offsets: vec![2, 3, 4],
-                values: Box::new(list_vals),
+                values: Box::new(utf8_col(&[
+                    "2020-01-01",
+                    "2020-01-02",
+                    "2020-01-03",
+                    "2020-01-04",
+                    "2020-01-05",
+                ])),
             },
         );
-        let entity_col = ColumnVector::try_from_scalars(
-            LogicalType::Utf8,
-            &[
-                ScalarValue::Utf8("ent1".into()),
-                ScalarValue::Utf8("ent2".into()),
-            ],
-        )
-        .unwrap();
-
+        let entity_col = utf8_col(&["ent1", "ent2"]);
         let schema = TableSchema::from_pairs([
             ("vnum", LogicalType::Variant),
             ("cstruct", const_struct.logical_type.clone()),
@@ -1402,21 +1365,12 @@ rules = [
 ]
 "#;
         let spec = parse_pipeline_spec(toml_spec.as_bytes(), Some(FormatId::Toml)).unwrap();
-        let resources =
-            PipelineResources::new(Arc::new(BatchTableSource::new(schema, vec![batch])));
-        let mut sink = CollectPipelineSink::new();
-        run_pipeline(
+        let (_, tbl) = run_test_pipeline(
             &spec,
-            resources,
-            None,
-            &InlineExecutor,
-            &NeverCancel,
-            &NoopClock,
-            &mut sink,
+            PipelineResources::new(Arc::new(BatchTableSource::new(schema, vec![batch]))),
         )
         .unwrap();
-        let b = &sink.into_table().batches[0];
-        // Variant numbers bucketed cleanly (not nulled)
+        let b = &tbl.batches[0];
         assert_eq!(
             b.columns[0].slice_row_typed_scalar(0),
             ScalarValue::Float64(20.0)
@@ -1425,51 +1379,35 @@ rules = [
             b.columns[0].slice_row_typed_scalar(1),
             ScalarValue::Float64(40.0)
         );
-        // Constant struct & list anonymized
-        if let ScalarValue::Struct(fs) = b.columns[1].slice_row_typed_scalar(0) {
-            let ScalarValue::Utf8(ref em) = fs[0].1 else {
-                panic!("expected utf8")
-            };
-            assert!(em.ends_with(".invalid"), "{em}");
-        } else {
+        let ScalarValue::Struct(fs) = b.columns[1].slice_row_typed_scalar(0) else {
             panic!("expected struct");
-        }
-        if let ScalarValue::List(xs) = b.columns[2].slice_row_typed_scalar(0) {
-            let ScalarValue::Utf8(ref em) = xs[0] else {
-                panic!("expected utf8")
-            };
-            assert!(em.ends_with(".invalid"), "{em}");
-        } else {
+        };
+        assert!(matches!(&fs[0].1, ScalarValue::Utf8(em) if em.ends_with(".invalid")));
+        let ScalarValue::List(xs) = b.columns[2].slice_row_typed_scalar(0) else {
             panic!("expected list");
-        }
-        // Row 0 redacted, row 1 remains Absent (not "[REDACTED]")
+        };
+        assert!(matches!(&xs[0], ScalarValue::Utf8(em) if em.ends_with(".invalid")));
         assert_eq!(
             b.columns[3].slice_row_typed_scalar(0),
             ScalarValue::Utf8(String::from("[REDACTED]"))
         );
-        assert!(
-            b.columns[3].is_absent(1),
-            "Absent must be preserved on redact"
-        );
-        assert!(!b.columns[3].is_valid(1));
+        assert!(b.columns[3].is_absent(1) && !b.columns[3].is_valid(1));
     }
 
     #[cfg(all(feature = "fmt-json", feature = "cst", feature = "schema-validate"))]
     #[test]
     fn pipeline_multi_batch_schema_drift_jq_chunking_root_quarantine_and_json5_spec() {
-        use crate::model::columnar::ColumnData;
-
         // 1. JSONC and JSON5 specs parse cleanly
-        let jsonc = br#"{
-            // pipeline comment
-            "stages": [],
-        }"#;
-        assert!(parse_pipeline_spec(jsonc, Some(FormatId::Jsonc)).is_ok());
-        let json5 = br#"{
-            // unquoted keys & single quotes
-            stages: [{ kind: 'query', lang: 'jq', expr: '.' }],
-        }"#;
-        assert!(parse_pipeline_spec(json5, Some(FormatId::Json5)).is_ok());
+        assert!(
+            parse_pipeline_spec(br#"{"stages": [], /* comment */}"#, Some(FormatId::Jsonc)).is_ok()
+        );
+        assert!(
+            parse_pipeline_spec(
+                br#"{ /* unquoted */ stages: [{ kind: 'query', lang: 'jq', expr: '.' }], }"#,
+                Some(FormatId::Json5)
+            )
+            .is_ok()
+        );
 
         // 2. Multi-batch schema drift reconciliation across scan + anonymize
         let b0 = VectorBatch::dense(
@@ -1483,31 +1421,13 @@ rules = [
             1,
             0,
         );
-        let b1 = VectorBatch::dense(
-            vec![
-                ColumnVector::try_from_scalars(
-                    LogicalType::Utf8,
-                    &[ScalarValue::Utf8(String::from("hi"))],
-                )
-                .unwrap(),
-            ],
-            1,
-            1,
-        );
+        let b1 = VectorBatch::dense(vec![utf8_col(&["hi"])], 1, 1);
         let ts = TableSchema::from_pairs([("x", LogicalType::Variant)]);
-        let resources = PipelineResources::new(Arc::new(BatchTableSource::new(ts, vec![b0, b1])));
-        let mut sink = CollectPipelineSink::new();
-        run_pipeline(
+        let (_, out) = run_test_pipeline(
             &PipelineSpec::default(),
-            resources,
-            None,
-            &InlineExecutor,
-            &NeverCancel,
-            &NoopClock,
-            &mut sink,
+            PipelineResources::new(Arc::new(BatchTableSource::new(ts, vec![b0, b1]))),
         )
         .unwrap();
-        let out = sink.into_table();
         assert_eq!(out.schema, vec![LogicalType::Utf8]);
 
         // 3. scalars_to_pipeline_table chunks into <= BATCH_SIZE batches under BudgetPool
@@ -1516,9 +1436,14 @@ rules = [
             .map(|i| ScalarValue::Int64(i as i64))
             .collect();
         let (tbl, _res) = scalars_to_pipeline_table(vals, &budget, &NeverCancel).unwrap();
-        assert_eq!(tbl.batches.len(), 2);
-        assert_eq!(tbl.batches[0].len(), BATCH_SIZE);
-        assert_eq!(tbl.batches[1].len(), 50);
+        assert_eq!(
+            (
+                tbl.batches.len(),
+                tbl.batches[0].len(),
+                tbl.batches[1].len()
+            ),
+            (2, BATCH_SIZE, 50)
+        );
 
         // 4. Root-level schema failure must quarantine ALL rows even when a row-level error also fires
         let schema_doc = compile_inline_schema(
@@ -1526,15 +1451,7 @@ rules = [
             None,
         )
         .unwrap();
-        let q_batch = VectorBatch::dense(
-            vec![ColumnVector::new(
-                LogicalType::Int64,
-                ColumnData::FlatI64(vec![-1, 5, 10]),
-            )],
-            3,
-            0,
-        );
-        let mut scratch = ValidateScratch::default();
+        let q_batch = VectorBatch::dense(vec![i64_col(vec![-1, 5, 10])], 3, 0);
         let outcome = check::check_batch_in_process(
             0,
             q_batch,
@@ -1542,14 +1459,10 @@ rules = [
             &schema_doc,
             CheckOnError::Quarantine,
             &budget,
-            &mut scratch,
+            &mut ValidateScratch::default(),
             &NeverCancel,
         )
         .unwrap();
-        assert_eq!(
-            outcome.rows_valid, 0,
-            "root-level error must quarantine all rows"
-        );
-        assert_eq!(outcome.rows_failed, 3);
+        assert_eq!((outcome.rows_valid, outcome.rows_failed), (0, 3));
     }
 }

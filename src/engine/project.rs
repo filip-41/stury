@@ -70,6 +70,123 @@ pub(crate) fn compact_outliers_by_sel<'src>(
     (outlier_mask, outlier_rows)
 }
 
+type Outliers<'src> = (Option<ValidityBitmap>, Option<OutlierRows<'src>>);
+
+enum ProjectCols<'a, 'src> {
+    Borrowed(&'a VectorBatch<'src>),
+    Owned(VectorBatch<'src>),
+}
+
+impl<'src> ProjectCols<'_, 'src> {
+    #[inline(always)]
+    fn batch(&self) -> &VectorBatch<'src> {
+        match self {
+            Self::Borrowed(b) => b,
+            Self::Owned(b) => b,
+        }
+    }
+}
+
+#[inline(always)]
+fn apply_project_impl<'src>(
+    src: ProjectCols<'_, 'src>,
+    arena: &ExprArena,
+    exprs: &[ExprId],
+    dialect: EvalDialect,
+) -> Result<VectorBatch<'src>, EngineError> {
+    let batch = src.batch();
+    let preserve_outliers =
+        batch.has_outliers() && matches!(dialect, EvalDialect::Jq2vl | EvalDialect::Sq);
+    let (raw_len, batch_seq, batch_sub_seq, ncols) = (
+        batch.len(),
+        batch.batch_seq,
+        batch.batch_sub_seq,
+        batch.columns.len(),
+    );
+    let mut refs = Vec::new();
+    let (mut columns, mut has_pass) = (Vec::with_capacity(exprs.len()), false);
+    for &expr in exprs {
+        columns.push(match arena.node(expr) {
+            Some(ExprNode::Col(col_id)) => {
+                let idx = col_id.0 as usize;
+                super::check_col(idx, ncols)?;
+                if matches!(src, ProjectCols::Owned(_)) {
+                    if refs.is_empty() {
+                        refs.resize(ncols, 0u32);
+                    }
+                    refs[idx] += 1;
+                }
+                has_pass = true;
+                ColumnVector::new_empty(LogicalType::Null, 0)
+            }
+            Some(_) => eval_project_expr(batch, arena, expr, dialect, preserve_outliers)?,
+            None => return Err(EngineError::InvalidPlan("ExprId out of bounds")),
+        });
+    }
+    let (sel, (outlier_mask, outlier_rows), mut slots, borrowed_cols) = match src {
+        ProjectCols::Borrowed(b) => {
+            let sel = b.sel.as_deref().map(alloc::borrow::Cow::Borrowed);
+            let out: Outliers<'src> = match sel.as_deref() {
+                Some(s) => {
+                    compact_outliers_by_sel(b.outlier_mask.as_ref(), b.outlier_rows.as_ref(), s)
+                }
+                None => (b.outlier_mask.clone(), b.outlier_rows.clone()),
+            };
+            (sel, out, Vec::new(), Some(b.columns.as_slice()))
+        }
+        ProjectCols::Owned(mut b) => {
+            let sel = b.sel.take().map(alloc::borrow::Cow::Owned);
+            let out: Outliers<'src> = match sel.as_deref() {
+                Some(s) => {
+                    compact_outliers_by_sel(b.outlier_mask.as_ref(), b.outlier_rows.as_ref(), s)
+                }
+                None => (b.outlier_mask.take(), b.outlier_rows.take()),
+            };
+            let slots = if has_pass {
+                b.columns.into_iter().map(Some).collect()
+            } else {
+                Vec::new()
+            };
+            (sel, out, slots, None)
+        }
+    };
+    if has_pass {
+        for (&expr, slot) in exprs.iter().zip(&mut columns) {
+            if let Some(ExprNode::Col(col_id)) = arena.node(expr) {
+                let idx = col_id.0 as usize;
+                let mut c = if let Some(cols) = borrowed_cols {
+                    cols[idx].clone()
+                } else {
+                    refs[idx] -= 1;
+                    if refs[idx] == 0 {
+                        slots[idx].take().expect("passthrough column slot")
+                    } else {
+                        slots[idx]
+                            .as_ref()
+                            .expect("passthrough column slot")
+                            .clone()
+                    }
+                };
+                if let Some(s) = sel.as_deref() {
+                    c.compact_by_sel(s);
+                }
+                *slot = c;
+            }
+        }
+    }
+    let mut out = VectorBatch {
+        columns,
+        sel: None,
+        raw_len,
+        batch_seq,
+        batch_sub_seq,
+        outlier_mask,
+        outlier_rows,
+    };
+    out.compact_dead_buffers();
+    Ok(out)
+}
+
 /// Evaluates arena-indexed projection `exprs` inside `arena` over `batch`, emitting a dense
 /// projected [`VectorBatch`].
 ///
@@ -82,144 +199,18 @@ pub fn apply_project_arena<'src>(
     exprs: &[ExprId],
     dialect: EvalDialect,
 ) -> Result<VectorBatch<'src>, EngineError> {
-    let preserve_outliers =
-        batch.has_outliers() && matches!(dialect, EvalDialect::Jq2vl | EvalDialect::Sq);
-    let mut columns = Vec::with_capacity(exprs.len());
-    for &expr in exprs {
-        let col = match arena.node(expr) {
-            Some(ExprNode::Col(col_id)) => {
-                let idx = col_id.0 as usize;
-                let mut cloned = batch
-                    .columns
-                    .get(idx)
-                    .ok_or(EngineError::ColumnOutOfBounds {
-                        index: idx,
-                        num_columns: batch.columns.len(),
-                    })?
-                    .clone();
-                if let Some(sel) = &batch.sel {
-                    cloned.compact_by_sel(sel);
-                }
-                cloned
-            }
-            Some(_) => eval_project_expr(batch, arena, expr, dialect, preserve_outliers)?,
-            None => return Err(EngineError::InvalidPlan("ExprId out of bounds")),
-        };
-        columns.push(col);
-    }
-    let outliers = match &batch.sel {
-        Some(sel) => compact_outliers_by_sel(
-            batch.outlier_mask.as_ref(),
-            batch.outlier_rows.as_ref(),
-            sel,
-        ),
-        None => (batch.outlier_mask.clone(), batch.outlier_rows.clone()),
-    };
-    Ok(finish_project_batch(
-        columns,
-        batch.len(),
-        batch.batch_seq,
-        batch.batch_sub_seq,
-        outliers,
-    ))
+    apply_project_impl(ProjectCols::Borrowed(batch), arena, exprs, dialect)
 }
 
 /// Evaluates arena-indexed projection `exprs` over an owned `batch`, moving passthrough columns
 /// directly without cloning whenever each source column is referenced at most once.
 pub(crate) fn apply_project_arena_owned<'src>(
-    mut batch: VectorBatch<'src>,
+    batch: VectorBatch<'src>,
     arena: &ExprArena,
     exprs: &[ExprId],
     dialect: EvalDialect,
 ) -> Result<VectorBatch<'src>, EngineError> {
-    let preserve_outliers =
-        batch.has_outliers() && matches!(dialect, EvalDialect::Jq2vl | EvalDialect::Sq);
-    let ncols = batch.columns.len();
-    let mut col_refs = alloc::vec![0u32; ncols];
-    let mut computed = Vec::with_capacity(exprs.len());
-    for &expr in exprs {
-        match arena.node(expr) {
-            Some(ExprNode::Col(col_id)) => {
-                let idx = col_id.0 as usize;
-                super::check_col(idx, ncols)?;
-                col_refs[idx] += 1;
-                computed.push(None);
-            }
-            Some(_) => computed.push(Some(eval_project_expr(
-                &batch,
-                arena,
-                expr,
-                dialect,
-                preserve_outliers,
-            )?)),
-            None => return Err(EngineError::InvalidPlan("ExprId out of bounds")),
-        }
-    }
-    let (raw_len, batch_seq, batch_sub_seq, sel) = (
-        batch.len(),
-        batch.batch_seq,
-        batch.batch_sub_seq,
-        batch.sel.take(),
-    );
-    let outliers = match &sel {
-        Some(s) => {
-            compact_outliers_by_sel(batch.outlier_mask.as_ref(), batch.outlier_rows.as_ref(), s)
-        }
-        None => (batch.outlier_mask.take(), batch.outlier_rows.take()),
-    };
-    let mut slots: Vec<Option<ColumnVector<'src>>> = batch.columns.into_iter().map(Some).collect();
-    let columns = exprs
-        .iter()
-        .zip(computed)
-        .map(|(&expr, comp)| {
-            comp.unwrap_or_else(|| {
-                let Some(ExprNode::Col(col_id)) = arena.node(expr) else {
-                    unreachable!()
-                };
-                let idx = col_id.0 as usize;
-                col_refs[idx] -= 1;
-                let mut c = if col_refs[idx] == 0 {
-                    slots[idx].take().expect("passthrough column slot")
-                } else {
-                    slots[idx]
-                        .as_ref()
-                        .expect("passthrough column slot")
-                        .clone()
-                };
-                if let Some(s) = &sel {
-                    c.compact_by_sel(s);
-                }
-                c
-            })
-        })
-        .collect();
-    Ok(finish_project_batch(
-        columns,
-        raw_len,
-        batch_seq,
-        batch_sub_seq,
-        outliers,
-    ))
-}
-
-fn finish_project_batch<'src>(
-    columns: Vec<ColumnVector<'src>>,
-    raw_len: usize,
-    batch_seq: u64,
-    batch_sub_seq: u32,
-    (outlier_mask, outlier_rows): (Option<ValidityBitmap>, Option<OutlierRows<'src>>),
-) -> VectorBatch<'src> {
-    let mut out = VectorBatch {
-        columns,
-        sel: None,
-        raw_len,
-        batch_seq,
-        batch_sub_seq,
-        outlier_mask,
-        outlier_rows,
-    };
-    out.compact_dead_buffers();
-    out
+    apply_project_impl(ProjectCols::Owned(batch), arena, exprs, dialect)
 }
 
 fn eval_project_expr<'src>(

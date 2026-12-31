@@ -296,6 +296,21 @@ pub(crate) fn col_row_null_absent(col: &ColumnVector<'_>, row: usize) -> (bool, 
     }
 }
 
+#[inline(always)]
+fn mask_retain_rows(mask: &mut [u64; 32], raw_len: usize, mut keep: impl FnMut(usize) -> bool) {
+    let n_words = raw_len.div_ceil(64);
+    for (w_idx, mw) in mask.iter_mut().enumerate().take(n_words) {
+        let mut w = *mw;
+        while w != 0 {
+            let b = w.trailing_zeros() as usize;
+            if !keep((w_idx << 6) | b) {
+                *mw &= !(1u64 << b);
+            }
+            w &= w - 1;
+        }
+    }
+}
+
 #[inline]
 fn and_col_non_null(mask: &mut [u64; 32], col: &ColumnVector<'_>, raw_len: usize) {
     if let Some(val) = col.validity() {
@@ -315,33 +330,13 @@ fn and_col_non_null(mask: &mut [u64; 32], col: &ColumnVector<'_>, raw_len: usize
             }
         }
         ColumnData::Dictionary { keys, values } => {
-            let n_words = raw_len.div_ceil(64);
-            for (w_idx, mw) in mask.iter_mut().enumerate().take(n_words) {
-                let mut w = *mw;
-                while w != 0 {
-                    let b = w.trailing_zeros() as usize;
-                    let r = (w_idx << 6) | b;
-                    if col_row_is_null(values, keys.get(r)) {
-                        *mw &= !(1u64 << b);
-                    }
-                    w &= w - 1;
-                }
-            }
+            mask_retain_rows(mask, raw_len, |r| !col_row_is_null(values, keys.get(r)));
         }
         ColumnData::Variant(vc) => {
-            let n_words = raw_len.div_ceil(64);
-            for (w_idx, mw) in mask.iter_mut().enumerate().take(n_words) {
-                let mut w = *mw;
-                while w != 0 {
-                    let b = w.trailing_zeros() as usize;
-                    let r = (w_idx << 6) | b;
-                    let sv = vc.values[r];
-                    if sv.is_empty() || sv.inline_bytes() == Some(&[0x00]) {
-                        *mw &= !(1u64 << b);
-                    }
-                    w &= w - 1;
-                }
-            }
+            mask_retain_rows(mask, raw_len, |r| {
+                let sv = vc.values[r];
+                !sv.is_empty() && sv.inline_bytes() != Some(&[0x00])
+            });
         }
         _ => {}
     }
@@ -352,19 +347,9 @@ fn and_col_non_null_non_nan(mask: &mut [u64; 32], col: &ColumnVector<'_>, raw_le
     and_col_non_null(mask, col, raw_len);
     match &col.data {
         ColumnData::FlatF64(vals) => {
-            let n_words = raw_len.div_ceil(64);
-            for (w_idx, mw) in mask.iter_mut().enumerate().take(n_words) {
-                let mut w = *mw;
-                while w != 0 {
-                    let b = w.trailing_zeros() as usize;
-                    let r = (w_idx << 6) | b;
-                    let mag = vals[r].to_bits() & 0x7FFF_FFFF_FFFF_FFFF;
-                    if mag > 0x7FF0_0000_0000_0000 {
-                        *mw &= !(1u64 << b);
-                    }
-                    w &= w - 1;
-                }
-            }
+            mask_retain_rows(mask, raw_len, |r| {
+                (vals[r].to_bits() & 0x7FFF_FFFF_FFFF_FFFF) <= 0x7FF0_0000_0000_0000
+            });
         }
         ColumnData::Constant {
             value: ScalarValue::Float64(f),
@@ -373,36 +358,19 @@ fn and_col_non_null_non_nan(mask: &mut [u64; 32], col: &ColumnVector<'_>, raw_le
             *mask = [0u64; 32];
         }
         ColumnData::Dictionary { keys, values } => {
-            let n_words = raw_len.div_ceil(64);
-            for (w_idx, mw) in mask.iter_mut().enumerate().take(n_words) {
-                let mut w = *mw;
-                while w != 0 {
-                    let b = w.trailing_zeros() as usize;
-                    let r = (w_idx << 6) | b;
-                    if let ScalarValue::Float64(f) = values.slice_row_typed_scalar(keys.get(r))
-                        && f.is_nan()
-                    {
-                        *mw &= !(1u64 << b);
-                    }
-                    w &= w - 1;
-                }
-            }
+            mask_retain_rows(mask, raw_len, |r| {
+                !matches!(
+                    values.slice_row_typed_scalar(keys.get(r)),
+                    ScalarValue::Float64(f) if f.is_nan()
+                )
+            });
         }
         ColumnData::Variant(vc) => {
-            let n_words = raw_len.div_ceil(64);
-            for (w_idx, mw) in mask.iter_mut().enumerate().take(n_words) {
-                let mut w = *mw;
-                while w != 0 {
-                    let b = w.trailing_zeros() as usize;
-                    let r = (w_idx << 6) | b;
-                    if let ScalarValue::Float64(f) = vc.slice_row_scalar(r)
-                        && f.is_nan()
-                    {
-                        *mw &= !(1u64 << b);
-                    }
-                    w &= w - 1;
-                }
-            }
+            mask_retain_rows(
+                mask,
+                raw_len,
+                |r| !matches!(vc.slice_row_scalar(r), ScalarValue::Float64(f) if f.is_nan()),
+            );
         }
         _ => {}
     }
@@ -869,18 +837,13 @@ pub(crate) fn validate_generic_order_cols(
                 mask[w] &= g[bi][w];
             }
         }
-        let n_words = b.raw_len.div_ceil(64);
-        for (w_idx, &mw) in mask.iter().enumerate().take(n_words) {
-            let mut w = mw;
-            while w != 0 {
-                let p = (w_idx << 6) | (w.trailing_zeros() as usize);
-                for &c in ord_cols {
-                    let sv = b.columns[c].slice_row_typed_scalar(p);
-                    let _ = validate_generic_order_scalar(&sv, runtime_cat, runtime_tz, None)?;
-                }
-                w &= w - 1;
+        try_for_each_mask_row(&mask, b.raw_len, |p| {
+            for &c in ord_cols {
+                let sv = b.columns[c].slice_row_typed_scalar(p);
+                let _ = validate_generic_order_scalar(&sv, runtime_cat, runtime_tz, None)?;
             }
-        }
+            Ok::<(), EngineError>(())
+        })?;
     }
     Ok(())
 }
@@ -1444,74 +1407,46 @@ impl ExactNum {
         exp5: 0,
     };
 
-    #[inline]
-    const fn from_i128(v: i128) -> Self {
-        if v == 0 {
+    #[inline(always)]
+    const fn from_raw(neg: bool, coeff: u128, exp2: i32, exp5: i32) -> Self {
+        if coeff == 0 {
             return Self::ZERO;
         }
-        let coeff = v.unsigned_abs();
         let tz = coeff.trailing_zeros();
         Self {
-            neg: v < 0,
+            neg,
             coeff: coeff >> tz,
-            exp2: tz as i32,
-            exp5: 0,
+            exp2: exp2 + tz as i32,
+            exp5,
         }
+    }
+
+    #[inline]
+    const fn from_i128(v: i128) -> Self {
+        Self::from_raw(v < 0, v.unsigned_abs(), 0, 0)
     }
 
     #[inline]
     const fn from_u128(v: u128) -> Self {
-        if v == 0 {
-            return Self::ZERO;
-        }
-        let tz = v.trailing_zeros();
-        Self {
-            neg: false,
-            coeff: v >> tz,
-            exp2: tz as i32,
-            exp5: 0,
-        }
+        Self::from_raw(false, v, 0, 0)
     }
 
     #[inline]
     const fn from_decimal(v: i128, scale: i8) -> Self {
-        if v == 0 {
-            return Self::ZERO;
-        }
-        let coeff = v.unsigned_abs();
         let exp = -(scale as i32);
-        let tz = coeff.trailing_zeros();
-        Self {
-            neg: v < 0,
-            coeff: coeff >> tz,
-            exp2: exp + tz as i32,
-            exp5: exp,
-        }
+        Self::from_raw(v < 0, v.unsigned_abs(), exp, exp)
     }
 
     #[inline]
     const fn from_u128_decimal(coeff: u128, scale: i8) -> Self {
-        if coeff == 0 {
-            return Self::ZERO;
-        }
         let exp = -(scale as i32);
-        let tz = coeff.trailing_zeros();
-        Self {
-            neg: false,
-            coeff: coeff >> tz,
-            exp2: exp + tz as i32,
-            exp5: exp,
-        }
+        Self::from_raw(false, coeff, exp, exp)
     }
 
     #[inline]
     fn from_finite_f64(f: f64) -> Self {
         debug_assert!(f.is_finite());
-        if f == 0.0 {
-            return Self::ZERO;
-        }
         let bits = f.to_bits();
-        let neg = (bits >> 63) != 0;
         let exp_raw = ((bits >> 52) & 0x7FF) as i32;
         let frac = bits & ((1u64 << 52) - 1);
         let (mant, exp2) = if exp_raw == 0 {
@@ -1519,13 +1454,7 @@ impl ExactNum {
         } else {
             ((1u64 << 52) | frac, exp_raw - 1075)
         };
-        let tz = mant.trailing_zeros();
-        Self {
-            neg,
-            coeff: u128::from(mant >> tz),
-            exp2: exp2 + tz as i32,
-            exp5: 0,
-        }
+        Self::from_raw((bits >> 63) != 0, u128::from(mant), exp2, 0)
     }
 
     #[inline]
@@ -2061,67 +1990,30 @@ pub(crate) fn gather_packed_column(
     refs: &[PackedRowRef],
     budget: Option<&Arc<dyn BudgetAccount>>,
 ) -> Result<ColumnVector<'static>, EngineError> {
-    match &cache.cols[col_idx] {
-        CachedColSlices::FlatI64 { slices, validities } => {
-            let (dst, val) = gather_flat_slice(slices, validities.as_deref(), refs);
-            return Ok(ColumnVector::with_validity(
-                ty.clone(),
-                ColumnData::FlatI64(dst),
-                val,
-            ));
-        }
-        CachedColSlices::FlatF64 { slices, validities } => {
-            let (dst, val) = gather_flat_slice(slices, validities.as_deref(), refs);
-            return Ok(ColumnVector::with_validity(
-                ty.clone(),
-                ColumnData::FlatF64(dst),
-                val,
-            ));
-        }
-        CachedColSlices::FlatI32 { slices, validities } => {
-            let (dst, val) = gather_flat_slice(slices, validities.as_deref(), refs);
-            return Ok(ColumnVector::with_validity(
-                ty.clone(),
-                ColumnData::FlatI32(dst),
-                val,
-            ));
-        }
-        CachedColSlices::FlatU64 { slices, validities } => {
-            let (dst, val) = gather_flat_slice(slices, validities.as_deref(), refs);
-            return Ok(ColumnVector::with_validity(
-                ty.clone(),
-                ColumnData::FlatU64(dst),
-                val,
-            ));
-        }
-        CachedColSlices::FlatI128 { slices, validities } => {
-            let (dst, val) = gather_flat_slice(slices, validities.as_deref(), refs);
-            return Ok(ColumnVector::with_validity(
-                ty.clone(),
-                ColumnData::FlatI128(dst),
-                val,
-            ));
-        }
-        CachedColSlices::FlatBool { slices, validities } => {
-            let (dst, val) = gather_flat_slice(slices, validities.as_deref(), refs);
-            return Ok(ColumnVector::with_validity(
-                ty.clone(),
-                ColumnData::FlatBool(dst),
-                val,
-            ));
-        }
-        CachedColSlices::General => {}
+    macro_rules! dispatch_flat {
+        ($($var:ident),+ $(,)?) => {
+            match &cache.cols[col_idx] {
+                $(
+                    CachedColSlices::$var { slices, validities } => {
+                        let (dst, val) = gather_flat_slice(slices, validities.as_deref(), refs);
+                        return Ok(ColumnVector::with_validity(
+                            ty.clone(),
+                            ColumnData::$var(dst),
+                            val,
+                        ));
+                    }
+                )+
+                CachedColSlices::General => {}
+            }
+        };
     }
+    dispatch_flat!(FlatI64, FlatF64, FlatI32, FlatU64, FlatI128, FlatBool);
 
     // General path supporting StringView, Dictionary, Constant, Variant, Struct, List, and mixed
     // batch specializations.
     let n = refs.len();
     let batches = cache.batches;
-    let mut dst = VectorBatch::new_with_schema(core::slice::from_ref(ty), n)
-        .columns
-        .pop()
-        .unwrap()
-        .data;
+    let mut dst = ColumnVector::new_empty(ty.clone(), n).data;
     let mut validity: Option<ValidityBitmap> = None;
     let mut absent: Option<Box<ValidityBitmap>> = None;
     let mut str_arena: Vec<u8> = Vec::new();

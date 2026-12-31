@@ -19,6 +19,16 @@ pub use bytecode::{
     ACC_STEP_BACKTRACK, Instr, JqBinOp, JqEmbedSpec, JqExitCode, JqFormatKind, JqProgram, Op,
 };
 
+#[cfg(any(feature = "query-core", feature = "query-peg"))]
+#[inline]
+pub(crate) fn is_ascii_ident(s: &str) -> bool {
+    let [first, rest @ ..] = s.as_bytes() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || *first == b'_')
+        && rest.iter().all(|&c| c.is_ascii_alphanumeric() || c == b'_')
+}
+
 /// Evaluation mode for cross-language `~lang{...}` / `~lang#{...}#` embedded queries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[repr(u8)]
@@ -384,92 +394,70 @@ mod tests {
                 (rt, rk, rp) = (rt | (bt << lane), rk | (bk << lane), rp | (bp << lane));
             }
         }
-        let a4 = LogicPlanes::from_column_planes(lt, lk, lp, LogicMode::Sq4vl);
-        let b4 = LogicPlanes::from_column_planes(rt, rk, rp, LogicMode::Sq4vl);
-        let (and4, or4, not4) = (a4.and(b4), a4.or(b4), a4.not());
-        for (i, &a) in all4.iter().enumerate() {
-            for (j, &b) in all4.iter().enumerate() {
-                let lane = (i * 4 + j) as u32;
-                let (e_and, e_or) = (
-                    all4[(a as usize).min(b as usize)],
-                    all4[(a as usize).max(b as usize)],
-                );
-                assert_eq!(
-                    (decode_lane(and4, lane), decode_lane(or4, lane)),
-                    (e_and, e_or)
-                );
-                assert_eq!(
-                    (and4.to_truthy_mask() >> lane) & 1,
-                    u64::from(e_and == Val4::True)
-                );
-                assert_eq!(
-                    (or4.to_truthy_mask() >> lane) & 1,
-                    u64::from(e_or == Val4::True)
-                );
-                let e_not = match a {
-                    Val4::True => Val4::False,
-                    Val4::False => Val4::True,
-                    other => other,
-                };
-                assert_eq!(decode_lane(not4, lane), e_not);
+        let norm = |mode: LogicMode, v: Val4| match mode {
+            LogicMode::Sq4vl => v,
+            LogicMode::Sql3vl if v == Val4::Absent => Val4::Null,
+            LogicMode::Sql3vl => v,
+            LogicMode::Jq2vl if v == Val4::True => Val4::True,
+            LogicMode::Jq2vl => Val4::False,
+        };
+        for mode in [LogicMode::Sq4vl, LogicMode::Sql3vl, LogicMode::Jq2vl] {
+            let a_pl = LogicPlanes::from_column_planes(lt, lk, lp, mode);
+            let b_pl = LogicPlanes::from_column_planes(rt, rk, rp, mode);
+            let (and_p, or_p, not_p, not_for_p) = (
+                a_pl.and(b_pl),
+                a_pl.or(b_pl),
+                a_pl.not(),
+                a_pl.not_for(mode),
+            );
+            if mode != LogicMode::Sq4vl {
+                assert_eq!((a_pl.p, and_p.p, or_p.p, not_p.p), (!0, !0, !0, !0));
             }
-        }
-        let a3 = LogicPlanes::from_column_planes(lt, lk, lp, LogicMode::Sql3vl);
-        let b3 = LogicPlanes::from_column_planes(rt, rk, rp, LogicMode::Sql3vl);
-        let (and3, or3, not3) = (a3.and(b3), a3.or(b3), a3.not());
-        assert_eq!((a3.p, and3.p, or3.p, not3.p), (!0, !0, !0, !0));
-        let norm3 = |v: Val4| if v == Val4::Absent { Val4::Null } else { v };
-        for (i, &a) in all4.iter().enumerate() {
-            for (j, &b) in all4.iter().enumerate() {
-                let lane = (i * 4 + j) as u32;
-                let (na, nb) = (norm3(a), norm3(b));
-                assert_eq!(
-                    decode_lane(and3, lane),
-                    all4[(na as usize).min(nb as usize)]
-                );
-                assert_eq!(decode_lane(or3, lane), all4[(na as usize).max(nb as usize)]);
-                assert_eq!(
-                    decode_lane(not3, lane),
-                    match na {
+            if mode == LogicMode::Jq2vl {
+                assert_eq!((a_pl.k, and_p.k, or_p.k, not_p.k), (!0, !0, !0, !0));
+            }
+            for (i, &a) in all4.iter().enumerate() {
+                for (j, &b) in all4.iter().enumerate() {
+                    let lane = (i * 4 + j) as u32;
+                    let (na, nb) = (norm(mode, a), norm(mode, b));
+                    let (e_and, e_or) = (
+                        all4[(na as usize).min(nb as usize)],
+                        all4[(na as usize).max(nb as usize)],
+                    );
+                    let e_not = match na {
                         Val4::True => Val4::False,
                         Val4::False => Val4::True,
-                        _ => Val4::Null,
-                    }
-                );
-            }
-        }
-        let a2 = LogicPlanes::from_column_planes(lt, lk, lp, LogicMode::Jq2vl);
-        let b2 = LogicPlanes::from_column_planes(rt, rk, rp, LogicMode::Jq2vl);
-        let (and2, or2, not2) = (a2.and(b2), a2.or(b2), a2.not());
-        assert_eq!((a2.k, a2.p, and2.k, or2.k, not2.k), (!0, !0, !0, !0, !0));
-        for (i, &a) in all4.iter().enumerate() {
-            for (j, &b) in all4.iter().enumerate() {
-                let lane = (i * 4 + j) as u32;
-                let (ba, bb) = (a == Val4::True, b == Val4::True);
-                assert_eq!(
-                    decode_lane(and2, lane),
-                    if ba && bb { Val4::True } else { Val4::False }
-                );
-                assert_eq!(
-                    decode_lane(a4.not_for(LogicMode::Sq4vl), lane),
-                    if ba { Val4::False } else { Val4::True }
-                );
-                assert_eq!(
-                    decode_lane(a3.not_for(LogicMode::Sql3vl), lane),
-                    decode_lane(not3, lane)
-                );
-                assert_eq!(
-                    decode_lane(a2.not_for(LogicMode::Jq2vl), lane),
-                    decode_lane(not2, lane)
-                );
-                assert_eq!(
-                    decode_lane(or2, lane),
-                    if ba || bb { Val4::True } else { Val4::False }
-                );
-                assert_eq!(
-                    decode_lane(not2, lane),
-                    if !ba { Val4::True } else { Val4::False }
-                );
+                        other => other,
+                    };
+                    let e_not_for = if mode == LogicMode::Sq4vl {
+                        if a == Val4::True {
+                            Val4::False
+                        } else {
+                            Val4::True
+                        }
+                    } else {
+                        e_not
+                    };
+                    assert_eq!(
+                        (
+                            decode_lane(and_p, lane),
+                            decode_lane(or_p, lane),
+                            decode_lane(not_p, lane),
+                            decode_lane(not_for_p, lane),
+                        ),
+                        (e_and, e_or, e_not, e_not_for)
+                    );
+                    assert_eq!(
+                        (
+                            (and_p.to_truthy_mask() >> lane) & 1,
+                            (or_p.to_truthy_mask() >> lane) & 1,
+                        ),
+                        (
+                            u64::from(e_and == Val4::True),
+                            u64::from(e_or == Val4::True)
+                        )
+                    );
+                }
             }
         }
     }

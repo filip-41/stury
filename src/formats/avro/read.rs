@@ -13,9 +13,9 @@ use crate::model::columnar::{
     BATCH_SIZE, LogicalType, MorselSource, OwnedBatch, VariantSubtreeEncoder, VectorBatch,
 };
 
-use super::codec::{AvroCursor, ColBuilder, MAX_ZERO_BYTE_ELEMS, min_encoded_size};
+use super::codec::{AvroCursor, ColBuilder};
 use super::container::{
-    AvroBlockSrc, AvroFileMeta, BudgetLease, ReadAtCursor, StreamBlockSrc,
+    AvroBlockSrc, AvroFileMeta, BudgetLease, ReadAtCursor, StreamBlockSrc, check_block_count,
     parse_avro_header_stream, read_avro_header, read_next_block_from_slice, read_next_block_src,
     skip_and_verify_next_block_src,
 };
@@ -112,28 +112,6 @@ fn col_type_at(meta: &AvroFileMeta, idx: usize) -> &AvroType {
         AvroType::Record(r) => &r.fields[idx].schema,
         other => other,
     }
-}
-
-fn check_block_count(
-    meta: &AvroFileMeta,
-    count: usize,
-    block_len: usize,
-    max_depth: usize,
-    zero_byte_elems: &mut usize,
-) -> Result<(), AvroError> {
-    let min_row = min_encoded_size(&meta.schema.root, 0, max_depth);
-    if let Some(max_count) = block_len.checked_div(min_row) {
-        ensure(
-            count <= max_count,
-            "Avro block object count exceeds decompressed block size",
-        )?;
-    } else {
-        *zero_byte_elems = zero_byte_elems
-            .checked_add(count)
-            .filter(|&n| n <= MAX_ZERO_BYTE_ELEMS)
-            .ok_or(AvroError::OutOfMemory)?;
-    }
-    Ok(())
 }
 
 /// Shared block-draining state machine reused by [`AvroStreamReader`], [`AvroFileSource`], and
@@ -328,7 +306,8 @@ impl BlockReaderState {
                         meta,
                         count,
                         self.raw_buf.len(),
-                        opts.max_depth,
+                        opts,
+                        false,
                         &mut self.zero_byte_elems,
                     )?;
                 }
@@ -425,7 +404,8 @@ impl BlockReaderState {
                                 meta,
                                 count,
                                 blen,
-                                opts.max_depth,
+                                opts,
+                                false,
                                 &mut self.zero_byte_elems,
                             )?;
                         }

@@ -2181,6 +2181,67 @@ fn outcome_to_result(
 mod tests {
     use super::*;
     use crate::engine::stdlib::scalars_to_column;
+    use crate::host::{Executor, InlineExecutor, NeverCancel, NoopClock};
+    use crate::lang::sql::TableSchema;
+    use crate::ops::query::{BatchTableSource, QueryOptions};
+
+    struct DriftingSrc(BatchTableSource);
+    impl TableSource for DriftingSrc {
+        fn table_schema(&self) -> TableSchema {
+            self.0.table_schema()
+        }
+        fn may_drift_schema(&self) -> bool {
+            true
+        }
+        fn open_source(
+            &self,
+            projection: Option<&[usize]>,
+            predicates: &[ScanPredicate],
+            dynamic_filter: Option<Arc<crate::model::columnar::DynamicFilterSlot>>,
+            budget: Option<Arc<dyn BudgetAccount>>,
+            exec: &dyn Executor,
+            cancel: &dyn CancelToken,
+        ) -> Result<Box<dyn DynMorselSource<'static>>, EngineError> {
+            self.0
+                .open_source(projection, predicates, dynamic_filter, budget, exec, cancel)
+        }
+    }
+
+    /// Advertises `parallelism() == 4` while `run_parallel` falls back to `active == 1`.
+    struct ActiveOneExec;
+    impl Executor for ActiveOneExec {
+        fn parallelism(&self) -> usize {
+            4
+        }
+        fn run_parallel(&self, _workers: usize, task: &(dyn Fn(usize, usize) + Sync)) {
+            task(0, 1);
+        }
+    }
+
+    fn flat_batch(cols: Vec<ColumnVector<'static>>, rows: usize, seq: u64) -> OwnedBatch {
+        VectorBatch::dense(cols, rows, seq)
+    }
+
+    fn run_jq_json(eng: &QueryEngine, expr: &str) -> (JqStreamOutcome, Vec<String>) {
+        let c = eng.compile_jq(expr).unwrap();
+        let mut out = Vec::new();
+        let oc = eng
+            .query_jq_table_into_json(
+                &c,
+                JqRunConfig::default(),
+                &InlineExecutor,
+                &NeverCancel,
+                &NoopClock,
+                &mut out,
+            )
+            .unwrap();
+        let lines = core::str::from_utf8(&out)
+            .unwrap()
+            .lines()
+            .map(String::from)
+            .collect();
+        (oc, lines)
+    }
 
     #[test]
     fn write_scalar_jq_handles_nested_variant_without_recursion() {
@@ -2199,55 +2260,46 @@ mod tests {
                 ]),
             ),
         ]);
-        let col = scalars_to_column(LogicalType::Variant, &[nested]).unwrap();
-        let variant_sc = col.slice_row_typed_scalar(0);
+        let variant_sc = scalars_to_column(LogicalType::Variant, &[nested])
+            .unwrap()
+            .slice_row_typed_scalar(0);
         assert!(matches!(variant_sc, ScalarValue::Variant(_)));
         let mut out = Vec::new();
         let mut sink = JsonSink::compact_direct(&mut out);
         let _ = crate::model::write::write_scalar_json(&variant_sc, 0, &mut sink);
         let _ = sink.flush_buf();
         let text = core::str::from_utf8(&out).unwrap();
-        assert!(text.contains("\"a\":1"), "{text}");
-        assert!(text.contains("\"n\":{\"k\":42}"), "{text}");
-        assert!(text.contains("\"arr\":[1,\"two\",{\"x\":true}]"), "{text}");
+        for needle in [
+            "\"a\":1",
+            "\"n\":{\"k\":42}",
+            "\"arr\":[1,\"two\",{\"x\":true}]",
+        ] {
+            assert!(text.contains(needle), "{text}");
+        }
     }
 
     #[test]
     fn filter_only_hybrid_pushes_predicates_and_streams_broken_pipe() {
-        use crate::host::{InlineExecutor, NeverCancel, NoopClock};
-        use crate::lang::sql::TableSchema;
-        use crate::ops::query::BatchTableSource;
         use core::sync::atomic::{AtomicUsize, Ordering};
 
-        struct SpySource {
-            inner: BatchTableSource,
-            pushed_count: Arc<AtomicUsize>,
-            batches_emitted: Arc<AtomicUsize>,
-        }
-        struct SpyCursor<'a> {
-            inner: Box<dyn DynMorselCursor<'static> + 'a>,
-            emitted: Arc<AtomicUsize>,
-        }
+        struct SpyCursor<'a>(Box<dyn DynMorselCursor<'static> + 'a>, Arc<AtomicUsize>);
         impl DynMorselCursor<'static> for SpyCursor<'_> {
             fn next_batch(
                 &mut self,
                 out: &mut VectorBatch<'static>,
                 cancel: &dyn CancelToken,
             ) -> Result<bool, SourceError> {
-                let ok = self.inner.next_batch(out, cancel)?;
+                let ok = self.0.next_batch(out, cancel)?;
                 if ok {
-                    self.emitted.fetch_add(1, Ordering::Relaxed);
+                    self.1.fetch_add(1, Ordering::Relaxed);
                 }
                 Ok(ok)
             }
         }
-        struct SpyMorsel {
-            inner: Box<dyn DynMorselSource<'static>>,
-            emitted: Arc<AtomicUsize>,
-        }
+        struct SpyMorsel(Box<dyn DynMorselSource<'static>>, Arc<AtomicUsize>);
         impl DynMorselSource<'static> for SpyMorsel {
             fn schema(&self) -> &[LogicalType] {
-                self.inner.schema()
+                self.0.schema()
             }
             fn suggested_parallelism(&self) -> usize {
                 1
@@ -2256,11 +2308,13 @@ mod tests {
             where
                 'static: 'a,
             {
-                Box::new(SpyCursor {
-                    inner: self.inner.new_cursor(),
-                    emitted: Arc::clone(&self.emitted),
-                })
+                Box::new(SpyCursor(self.0.new_cursor(), Arc::clone(&self.1)))
             }
+        }
+        struct SpySource {
+            inner: BatchTableSource,
+            pushed: Arc<AtomicUsize>,
+            emitted: Arc<AtomicUsize>,
         }
         impl TableSource for SpySource {
             fn table_schema(&self) -> TableSchema {
@@ -2270,23 +2324,17 @@ mod tests {
                 &self,
                 projection: Option<&[usize]>,
                 predicates: &[ScanPredicate],
-                dynamic_filter: Option<Arc<crate::model::columnar::DynamicFilterSlot>>,
+                df: Option<Arc<crate::model::columnar::DynamicFilterSlot>>,
                 budget: Option<Arc<dyn BudgetAccount>>,
                 exec: &dyn Executor,
                 cancel: &dyn CancelToken,
             ) -> Result<Box<dyn DynMorselSource<'static>>, EngineError> {
-                self.pushed_count.store(predicates.len(), Ordering::Relaxed);
-                Ok(Box::new(SpyMorsel {
-                    inner: self.inner.open_source(
-                        projection,
-                        predicates,
-                        dynamic_filter,
-                        budget,
-                        exec,
-                        cancel,
-                    )?,
-                    emitted: Arc::clone(&self.batches_emitted),
-                }))
+                self.pushed.store(predicates.len(), Ordering::Relaxed);
+                Ok(Box::new(SpyMorsel(
+                    self.inner
+                        .open_source(projection, predicates, df, budget, exec, cancel)?,
+                    Arc::clone(&self.emitted),
+                )))
             }
         }
         struct PipeCapWriter {
@@ -2312,7 +2360,7 @@ mod tests {
             .map(|bi| {
                 let ids: Vec<i64> = (0..32).map(|r| bi * 32 + r).collect();
                 let vals: Vec<i64> = ids.iter().map(|&x| x * 10).collect();
-                VectorBatch::dense(
+                flat_batch(
                     vec![
                         ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(ids)),
                         ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vals)),
@@ -2322,12 +2370,11 @@ mod tests {
                 )
             })
             .collect();
-        let pushed = Arc::new(AtomicUsize::new(0));
-        let emitted = Arc::new(AtomicUsize::new(0));
+        let (pushed, emitted) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
         let spy = Arc::new(SpySource {
             inner: BatchTableSource::new(schema, batches),
-            pushed_count: Arc::clone(&pushed),
-            batches_emitted: Arc::clone(&emitted),
+            pushed: Arc::clone(&pushed),
+            emitted: Arc::clone(&emitted),
         });
         let eng = QueryEngine::new().with_primary(spy);
 
@@ -2348,12 +2395,9 @@ mod tests {
             )
             .unwrap()
             .expect("filter-only select must run vectorized on fixed-schema source");
-        assert!(oc.used_hybrid_prefix);
         assert!(
-            pushed.load(Ordering::Relaxed) >= 1,
-            "expected pushed Jq2vl predicate"
+            oc.used_hybrid_prefix && pushed.load(Ordering::Relaxed) >= 1 && oc.emitted == 320 - 11
         );
-        assert_eq!(oc.emitted, 320 - 11);
 
         // BrokenPipe stops early without scanning all 10 batches!
         emitted.store(0, Ordering::Relaxed);
@@ -2371,25 +2415,19 @@ mod tests {
                 &mut head,
             )
             .unwrap();
-        assert!(bp_oc.broken_pipe && bp_oc.halted && bp_oc.exit_code == 0);
         assert!(
-            emitted.load(Ordering::Relaxed) < 10,
-            "expected early exit on BrokenPipe, scanned {} batches",
-            emitted.load(Ordering::Relaxed)
+            bp_oc.broken_pipe
+                && bp_oc.halted
+                && bp_oc.exit_code == 0
+                && emitted.load(Ordering::Relaxed) < 10
         );
     }
 
     #[test]
     fn hybrid_jq_late_f64_imprecise_overflow_and_drift_buf_oom_never_corrupt_output() {
-        use crate::host::{InlineExecutor, NeverCancel, NoopClock};
-        use crate::lang::sql::TableSchema;
-        use crate::ops::query::{BatchTableSource, QueryOptions};
-
-        // 1. Fixed-schema multi-batch Float64 source where batch 0 is normal and batch 1 has
-        //    an imprecise integer float (`1e18`): must NOT emit partial output or return Overflow.
-        let f_schema = TableSchema::from_pairs([("x", LogicalType::Float64)]);
+        // 1. Multi-batch Float64 with imprecise integer float (`1e18`) in batch 1: clean fallback.
         let f_batches = vec![
-            VectorBatch::dense(
+            flat_batch(
                 vec![ColumnVector::new(
                     LogicalType::Float64,
                     ColumnData::FlatF64(vec![1.5, 2.5]),
@@ -2397,7 +2435,7 @@ mod tests {
                 2,
                 0,
             ),
-            VectorBatch::dense(
+            flat_batch(
                 vec![ColumnVector::new(
                     LogicalType::Float64,
                     ColumnData::FlatF64(vec![1e18]),
@@ -2406,35 +2444,24 @@ mod tests {
                 1,
             ),
         ];
-        let f_eng =
-            QueryEngine::new().with_primary(Arc::new(BatchTableSource::new(f_schema, f_batches)));
-        let c_f = f_eng.compile_jq(".x").unwrap();
-        let mut f_out = Vec::new();
-        let f_oc = f_eng
-            .query_jq_table_into_json(
-                &c_f,
-                JqRunConfig::default(),
-                &InlineExecutor,
-                &NeverCancel,
-                &NoopClock,
-                &mut f_out,
-            )
-            .unwrap();
-        assert_eq!(f_oc.emitted, 3);
-        let f_lines: Vec<&str> = core::str::from_utf8(&f_out).unwrap().lines().collect();
+        let f_eng = QueryEngine::new().with_primary(Arc::new(BatchTableSource::new(
+            TableSchema::from_pairs([("x", LogicalType::Float64)]),
+            f_batches,
+        )));
+        let (f_oc, f_lines) = run_jq_json(&f_eng, ".x");
         assert_eq!(
-            f_lines.len(),
-            3,
-            "must emit exactly 3 lines without partial duplicates: {f_lines:?}"
+            (
+                f_oc.emitted,
+                f_lines.len(),
+                f_lines[0].as_str(),
+                f_lines[1].as_str()
+            ),
+            (3, 3, "1.5", "2.5")
         );
-        assert_eq!(f_lines[0], "1.5");
-        assert_eq!(f_lines[1], "2.5");
 
-        // 2. Fixed-schema multi-batch Int64 source where batch 1 triggers arithmetic Overflow
-        //    (`i64::MAX + 1`): must fall back cleanly with zero partial bytes written to `out`.
-        let i_schema = TableSchema::from_pairs([("a", LogicalType::Int64)]);
+        // 2. Multi-batch Int64 triggering Overflow (`i64::MAX + 1`) in batch 1: zero partial bytes.
         let i_batches = vec![
-            VectorBatch::dense(
+            flat_batch(
                 vec![ColumnVector::new(
                     LogicalType::Int64,
                     ColumnData::FlatI64(vec![10, 20]),
@@ -2442,7 +2469,7 @@ mod tests {
                 2,
                 0,
             ),
-            VectorBatch::dense(
+            flat_batch(
                 vec![ColumnVector::new(
                     LogicalType::Int64,
                     ColumnData::FlatI64(vec![i64::MAX]),
@@ -2451,49 +2478,22 @@ mod tests {
                 1,
             ),
         ];
-        let i_eng =
-            QueryEngine::new().with_primary(Arc::new(BatchTableSource::new(i_schema, i_batches)));
-        let c_add = i_eng.compile_jq(".a + 1").unwrap();
-        let mut i_out = Vec::new();
-        let i_oc = i_eng
-            .query_jq_table_into_json(
-                &c_add,
-                JqRunConfig::default(),
-                &InlineExecutor,
-                &NeverCancel,
-                &NoopClock,
-                &mut i_out,
-            )
-            .unwrap();
-        assert_eq!(i_oc.emitted, 3);
-        let i_lines: Vec<&str> = core::str::from_utf8(&i_out).unwrap().lines().collect();
-        assert_eq!(i_lines.len(), 3, "got {i_lines:?}");
-        assert_eq!(i_lines[0], "11");
-        assert_eq!(i_lines[1], "21");
+        let i_eng = QueryEngine::new().with_primary(Arc::new(BatchTableSource::new(
+            TableSchema::from_pairs([("a", LogicalType::Int64)]),
+            i_batches,
+        )));
+        let (i_oc, i_lines) = run_jq_json(&i_eng, ".a + 1");
+        assert_eq!(
+            (
+                i_oc.emitted,
+                i_lines.len(),
+                i_lines[0].as_str(),
+                i_lines[1].as_str()
+            ),
+            (3, 3, "11", "21")
+        );
 
         // 3. Tiny `BudgetPool` causing `drift_buf` OOM must fall back cleanly to streaming VM.
-        struct DriftingSrc(BatchTableSource);
-        impl TableSource for DriftingSrc {
-            fn table_schema(&self) -> TableSchema {
-                self.0.table_schema()
-            }
-            fn may_drift_schema(&self) -> bool {
-                true
-            }
-            fn open_source(
-                &self,
-                projection: Option<&[usize]>,
-                predicates: &[ScanPredicate],
-                dynamic_filter: Option<Arc<crate::model::columnar::DynamicFilterSlot>>,
-                budget: Option<Arc<dyn BudgetAccount>>,
-                exec: &dyn Executor,
-                cancel: &dyn CancelToken,
-            ) -> Result<Box<dyn DynMorselSource<'static>>, EngineError> {
-                self.0
-                    .open_source(projection, predicates, dynamic_filter, budget, exec, cancel)
-            }
-        }
-        let d_schema = TableSchema::from_pairs([("s", LogicalType::Utf8)]);
         let rows: Vec<Vec<ScalarValue>> = (0..32)
             .map(|i| {
                 vec![ScalarValue::Utf8(alloc::format!(
@@ -2502,50 +2502,25 @@ mod tests {
             })
             .collect();
         let mut opts = QueryOptions::default();
-        opts.engine.memory_limit = 64; // smaller than serialized drift_buf!
+        opts.engine.memory_limit = 64;
         let d_eng = QueryEngine::new()
             .with_options(opts)
             .with_primary(Arc::new(DriftingSrc(
-                BatchTableSource::from_rows(d_schema, &rows).unwrap(),
+                BatchTableSource::from_rows(
+                    TableSchema::from_pairs([("s", LogicalType::Utf8)]),
+                    &rows,
+                )
+                .unwrap(),
             )));
-        let c_s = d_eng.compile_jq(".s").unwrap();
-        let mut d_out = Vec::new();
-        let d_oc = d_eng
-            .query_jq_table_into_json(
-                &c_s,
-                JqRunConfig::default(),
-                &InlineExecutor,
-                &NeverCancel,
-                &NoopClock,
-                &mut d_out,
-            )
-            .unwrap();
-        assert_eq!(d_oc.emitted, 32);
-        assert_eq!(core::str::from_utf8(&d_out).unwrap().lines().count(), 32);
+        let (d_oc, d_lines) = run_jq_json(&d_eng, ".s");
+        assert_eq!((d_oc.emitted, d_lines.len()), (32, 32));
     }
 
     #[test]
     fn jq_vm_parallel_window_active_one_fallback_preserves_all_batches_in_order() {
-        use crate::host::{Executor, NeverCancel, NoopClock};
-
-        /// Advertises `parallelism() == 4` so `JqVmBatchSink` accumulates parallel windows,
-        /// while `run_parallel` falls back to `active == 1` (permitted by `Executor` on
-        /// nested/contended pool execution).
-        struct FallbackActiveOneExec;
-        impl Executor for FallbackActiveOneExec {
-            fn parallelism(&self) -> usize {
-                4
-            }
-            fn run_parallel(&self, _workers: usize, task: &(dyn Fn(usize, usize) + Sync)) {
-                task(0, 1);
-            }
-        }
-
         let eng = QueryEngine::new();
         let mut program = eng.compile_jq(".id * 10 + 1").unwrap().program;
-        // `compile_jq` interns 4 built-in globals (`ENV`, `DOCINDEX`, `FILEINDEX`, `FILENAME`);
-        // this pure expression never executes `Op::LoadGlobal`, so clearing `globals` enables
-        // `JqVmBatchSink`'s parallel window path for testing `flush_parallel_window`.
+        // Clear built-in globals so pure expr exercises `JqVmBatchSink::flush_parallel_window`.
         program.globals.clear();
         let col_names = vec![String::from("id")];
         let mut out = Vec::new();
@@ -2557,7 +2532,7 @@ mod tests {
                 as_obj: true,
                 cfg: JqRunConfig::default(),
                 env: RunEnv {
-                    exec: &FallbackActiveOneExec,
+                    exec: &ActiveOneExec,
                     cancel: &NeverCancel,
                     clock: &NoopClock,
                 },
@@ -2569,24 +2544,19 @@ mod tests {
             sink.parallel_window_cap >= 2,
             "test must exercise flush_parallel_window"
         );
-
-        // Batch 0 flushes serially; batches 1..=7 exercise both a full parallel window
-        // flush (4 batches) and a partial trailing window flush on `finish()` (3 batches).
         for bi in 0..8i64 {
-            let batch = VectorBatch::dense(
+            sink.push_batch(flat_batch(
                 vec![ColumnVector::new(
                     LogicalType::Int64,
                     ColumnData::FlatI64(vec![bi * 2, bi * 2 + 1]),
                 )],
                 2,
                 bi as u64,
-            );
-            sink.push_batch(batch).unwrap();
+            ))
+            .unwrap();
         }
         sink.finish().unwrap();
-        let oc = sink.into_outcome();
-
-        assert_eq!(oc.emitted, 16);
+        assert_eq!(sink.into_outcome().emitted, 16);
         let lines: Vec<&str> = core::str::from_utf8(&out).unwrap().lines().collect();
         let expected: Vec<String> = (0..16i64)
             .map(|i| alloc::format!("{}", i * 10 + 1))
@@ -2596,65 +2566,32 @@ mod tests {
 
     #[test]
     fn hybrid_parallel_json_sink_active_lt_workers_preserves_order_and_absent() {
-        use crate::host::{Executor, NeverCancel, NoopClock};
-        use crate::lang::sql::TableSchema;
-        use crate::ops::query::BatchTableSource;
-
-        struct ActiveOneExec;
-        impl Executor for ActiveOneExec {
-            fn parallelism(&self) -> usize {
-                4
-            }
-            fn run_parallel(&self, _workers: usize, task: &(dyn Fn(usize, usize) + Sync)) {
-                task(0, 1);
-            }
-        }
-        struct DriftWrap(BatchTableSource);
-        impl TableSource for DriftWrap {
-            fn table_schema(&self) -> TableSchema {
-                self.0.table_schema()
-            }
-            fn may_drift_schema(&self) -> bool {
-                true
-            }
-            fn open_source(
-                &self,
-                projection: Option<&[usize]>,
-                predicates: &[ScanPredicate],
-                dynamic_filter: Option<Arc<crate::model::columnar::DynamicFilterSlot>>,
-                budget: Option<Arc<dyn BudgetAccount>>,
-                exec: &dyn Executor,
-                cancel: &dyn CancelToken,
-            ) -> Result<Box<dyn DynMorselSource<'static>>, EngineError> {
-                self.0
-                    .open_source(projection, predicates, dynamic_filter, budget, exec, cancel)
-            }
-        }
-
         let schema =
             TableSchema::from_pairs([("id", LogicalType::Int64), ("opt", LogicalType::Int64)]);
-        let mut batches = Vec::new();
-        for seq in [2u64, 0, 1] {
-            let mut opt = ColumnVector::new(
-                LogicalType::Int64,
-                ColumnData::FlatI64(vec![seq as i64 * 10, seq as i64 * 10 + 1]),
-            );
-            // Row 1 has `opt` absent.
-            opt.set_absent(1);
-            batches.push(VectorBatch::dense(
-                vec![
-                    ColumnVector::new(
-                        LogicalType::Int64,
-                        ColumnData::FlatI64(vec![seq as i64 * 2, seq as i64 * 2 + 1]),
-                    ),
-                    opt,
-                ],
-                2,
-                seq,
-            ));
-        }
-        let eng = QueryEngine::new()
-            .with_primary(Arc::new(DriftWrap(BatchTableSource::new(schema, batches))));
+        let batches: Vec<_> = [2u64, 0, 1]
+            .into_iter()
+            .map(|seq| {
+                let mut opt = ColumnVector::new(
+                    LogicalType::Int64,
+                    ColumnData::FlatI64(vec![seq as i64 * 10, seq as i64 * 10 + 1]),
+                );
+                opt.set_absent(1);
+                flat_batch(
+                    vec![
+                        ColumnVector::new(
+                            LogicalType::Int64,
+                            ColumnData::FlatI64(vec![seq as i64 * 2, seq as i64 * 2 + 1]),
+                        ),
+                        opt,
+                    ],
+                    2,
+                    seq,
+                )
+            })
+            .collect();
+        let eng = QueryEngine::new().with_primary(Arc::new(DriftingSrc(BatchTableSource::new(
+            schema, batches,
+        ))));
         let compiled = eng.compile_jq("{id: .id, opt: .opt}").unwrap();
         let mut out = Vec::new();
         let oc = eng
@@ -2668,8 +2605,7 @@ mod tests {
             )
             .unwrap()
             .expect("hybrid path should run");
-        assert!(oc.used_hybrid_prefix);
-        assert_eq!(oc.emitted, 6);
+        assert!(oc.used_hybrid_prefix && oc.emitted == 6);
         let lines: Vec<&str> = core::str::from_utf8(&out).unwrap().lines().collect();
         assert_eq!(
             lines,
@@ -2679,7 +2615,7 @@ mod tests {
                 r#"{"id":2,"opt":10}"#,
                 r#"{"id":3}"#,
                 r#"{"id":4,"opt":20}"#,
-                r#"{"id":5}"#,
+                r#"{"id":5}"#
             ]
         );
     }

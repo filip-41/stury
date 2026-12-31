@@ -24,15 +24,13 @@ use super::RunExit;
 use super::args::{CliOptions, OutputFormat};
 use super::cancel;
 use super::diag::{CliError as E, EXIT_OK};
-use super::eval::{
-    CompiledQuery, EvalError, QueryInput, compile_query, eval_compiled_with_cancel, scalar_stats,
-};
+use super::eval::{CompiledQuery, EvalError, QueryInput, eval_compiled_with_cancel, scalar_stats};
 use super::follow::{
     CarryBuf, DEFAULT_MAX_CARRY_BYTES, DEFAULT_POLL_MS, FollowMode, TrackedFile,
-    emit_streaming_scalars,
+    build_streaming_write_opts, compile_follow_query, emit_streaming_scalars,
 };
-use super::input::{Res, resolve_filter};
-use super::out::{OutWriter, build_write_options};
+use super::input::Res;
+use super::out::OutWriter;
 
 /// Maximum number of sliding panes (`--window / --every`).
 pub(crate) const MAX_PANES: usize = 360;
@@ -476,20 +474,30 @@ fn attach_window_meta(
     }
 }
 
-struct WindowEmitter {
+struct WindowEmitter<'a> {
+    filter: &'a CompiledQuery,
+    o: &'a CliOptions,
+    eng: &'a QueryEngine,
+    eval_clock: &'a stury::host::MonotonicClock,
     out_fmt: F,
     wo: WriteOptions,
     csv_header: Option<Vec<String>>,
     events_emitted: u64,
 }
 
-impl WindowEmitter {
-    fn new(o: &CliOptions) -> Self {
-        let (out_fmt, mut wo) = build_write_options(o);
-        if matches!(out_fmt, F::Json) && o.explicit_indent.is_none() && !o.tab {
-            wo.compact = true;
-        }
+impl<'a> WindowEmitter<'a> {
+    fn new(
+        filter: &'a CompiledQuery,
+        o: &'a CliOptions,
+        eng: &'a QueryEngine,
+        eval_clock: &'a stury::host::MonotonicClock,
+    ) -> Self {
+        let (out_fmt, wo) = build_streaming_write_opts(o);
         Self {
+            filter,
+            o,
+            eng,
+            eval_clock,
             out_fmt,
             wo,
             csv_header: None,
@@ -497,14 +505,41 @@ impl WindowEmitter {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    fn advance_and_emit(
+        &mut self,
+        state: &mut WindowState,
+        clock: &dyn Clock,
+        out: &mut OutWriter,
+    ) -> Result<Option<RunExit>, E> {
+        let adv = state.advance(clock);
+        report_skipped_empty(adv.skipped_empty);
+        for win in adv.windows {
+            if let Some(exit) = self.emit_window(win, cancel::token(), out)? {
+                return Ok(Some(exit));
+            }
+        }
+        Ok(None)
+    }
+
+    fn flush_and_finish(
+        &mut self,
+        state: &mut WindowState,
+        clock: &dyn Clock,
+        include_empty: bool,
+        out: &mut OutWriter,
+    ) -> Res {
+        if let Some(win) = state.flush_final(clock, include_empty)
+            && let Some(exit) = self.emit_window(win, cancel::token(), out)?
+        {
+            return Ok(exit);
+        }
+        let _ = out.flush_final();
+        Ok(RunExit::Code(EXIT_OK))
+    }
+
     fn emit_window(
         &mut self,
         win: EmittedWindow,
-        filter: &CompiledQuery,
-        o: &CliOptions,
-        eng: &QueryEngine,
-        clock: &stury::host::MonotonicClock,
         cancel_tok: &dyn CancelToken,
         out: &mut OutWriter,
     ) -> Result<Option<RunExit>, E> {
@@ -518,7 +553,14 @@ impl WindowEmitter {
             ndjson_rows: None,
             raw_line: false,
         };
-        let vals = match eval_compiled_with_cancel(filter, inp, o, eng, clock, cancel_tok) {
+        let vals = match eval_compiled_with_cancel(
+            self.filter,
+            inp,
+            self.o,
+            self.eng,
+            self.eval_clock,
+            cancel_tok,
+        ) {
             Ok(v) => v,
             Err(EvalError::Cancelled) => return Err(cancel::cancelled_error()),
             Err(EvalError::Compile(m, _) | EvalError::Runtime(m)) => {
@@ -528,8 +570,8 @@ impl WindowEmitter {
         if vals.is_empty() {
             return Ok(None);
         }
-        let is_raw = o.raw_output || matches!(o.to, Some(OutputFormat::Raw));
-        let rendered: Vec<ScalarValue> = if !is_raw && !o.no_window_meta {
+        let is_raw = self.o.raw_output || matches!(self.o.to, Some(OutputFormat::Raw));
+        let rendered: Vec<ScalarValue> = if !is_raw && !self.o.no_window_meta {
             vals.into_iter()
                 .map(|v| attach_window_meta(v, start_wall_ns, end_wall_ns, count))
                 .collect()
@@ -539,7 +581,7 @@ impl WindowEmitter {
 
         if let Some(exit) = emit_streaming_scalars(
             &rendered,
-            o,
+            self.o,
             self.out_fmt,
             &self.wo,
             &mut self.csv_header,
@@ -548,7 +590,9 @@ impl WindowEmitter {
             return Ok(Some(exit));
         }
         self.events_emitted = self.events_emitted.saturating_add(1);
-        if o.follow_max_events
+        if self
+            .o
+            .follow_max_events
             .is_some_and(|limit| self.events_emitted >= limit)
         {
             let _ = out.flush_final();
@@ -572,16 +616,7 @@ pub(crate) fn run_follow_window(o: &CliOptions) -> Res {
         .every_ns
         .ok_or_else(|| E::usage("stury: --every duration is required"))?;
     let window_ns = o.window_ns.unwrap_or(every_ns);
-    let (flt, _) = resolve_filter(o)?;
-    let filter: CompiledQuery = compile_query(o.lang, &flt, o).map_err(|e| match e {
-        EvalError::Compile(m, off) => E::compile(
-            format!("stury: {} error: {m}", o.lang.name()),
-            Some(&flt),
-            off,
-        ),
-        EvalError::Runtime(m) => E::runtime(format!("stury: {m}")),
-        EvalError::Cancelled => cancel::cancelled_error(),
-    })?;
+    let filter = compile_follow_query(o)?;
 
     let poll_ms = o.follow_poll_ms.unwrap_or(DEFAULT_POLL_MS);
     let max_memory = o.max_memory.unwrap_or(DEFAULT_MAX_CARRY_BYTES);
@@ -590,26 +625,20 @@ pub(crate) fn run_follow_window(o: &CliOptions) -> Res {
     let eng = QueryEngine::new();
     let mut out = OutWriter::for_options(o)?;
     let mut state = WindowState::new(every_ns, window_ns, o.emit_empty, max_memory, &clock);
-    let mut emitter = WindowEmitter::new(o);
+    let mut emitter = WindowEmitter::new(&filter, o, &eng, &eval_clock);
 
     let use_stdin = o.files.is_empty() || (o.files.len() == 1 && o.files[0] == "-");
     let flush_on_cancel =
-        |state: &mut WindowState, emitter: &mut WindowEmitter, out: &mut OutWriter| -> Res {
+        |state: &mut WindowState, emitter: &mut WindowEmitter<'_>, out: &mut OutWriter| -> Res {
             if let Some(win) = state.flush_final(&clock, false) {
-                let _ = emitter.emit_window(win, &filter, o, &eng, &eval_clock, &NeverCancel, out);
+                let _ = emitter.emit_window(win, &NeverCancel, out);
             }
             let _ = out.flush_final();
             Err(cancel::cancelled_error())
         };
 
     if use_stdin {
-        let mode = if o.raw_input {
-            FollowMode::RawLines
-        } else if o.seq || o.from == Some(F::Rfc7464) {
-            FollowMode::Rfc7464
-        } else {
-            FollowMode::Ndjson
-        };
+        let mode = FollowMode::from_options(o, None);
         let mut carry = CarryBuf::new(mode);
         let rx = spawn_stdin_reader()?;
         loop {
@@ -634,21 +663,7 @@ pub(crate) fn run_follow_window(o: &CliOptions) -> Res {
                     {
                         state.push_record(sc)?;
                     }
-                    if let Some(win) = state.flush_final(&clock, o.emit_empty)
-                        && let Some(exit) = emitter.emit_window(
-                            win,
-                            &filter,
-                            o,
-                            &eng,
-                            &eval_clock,
-                            cancel::token(),
-                            &mut out,
-                        )?
-                    {
-                        return Ok(exit);
-                    }
-                    let _ = out.flush_final();
-                    return Ok(RunExit::Code(EXIT_OK));
+                    return emitter.flush_and_finish(&mut state, &clock, o.emit_empty, &mut out);
                 }
                 Ok(StdinEvent::Err(e)) => {
                     if cancel::is_cancelled() {
@@ -657,38 +672,12 @@ pub(crate) fn run_follow_window(o: &CliOptions) -> Res {
                     return Err(E::rt_at("<stdin>", e));
                 }
                 Err(RecvTimeoutError::Disconnected) => {
-                    if let Some(win) = state.flush_final(&clock, false)
-                        && let Some(exit) = emitter.emit_window(
-                            win,
-                            &filter,
-                            o,
-                            &eng,
-                            &eval_clock,
-                            cancel::token(),
-                            &mut out,
-                        )?
-                    {
-                        return Ok(exit);
-                    }
-                    let _ = out.flush_final();
-                    return Ok(RunExit::Code(EXIT_OK));
+                    return emitter.flush_and_finish(&mut state, &clock, false, &mut out);
                 }
                 Err(RecvTimeoutError::Timeout) => {}
             }
-            let adv = state.advance(&clock);
-            report_skipped_empty(adv.skipped_empty);
-            for win in adv.windows {
-                if let Some(exit) = emitter.emit_window(
-                    win,
-                    &filter,
-                    o,
-                    &eng,
-                    &eval_clock,
-                    cancel::token(),
-                    &mut out,
-                )? {
-                    return Ok(exit);
-                }
+            if let Some(exit) = emitter.advance_and_emit(&mut state, &clock, &mut out)? {
+                return Ok(exit);
             }
         }
     }
@@ -735,20 +724,8 @@ pub(crate) fn run_follow_window(o: &CliOptions) -> Res {
             }
         }
 
-        let adv = state.advance(&clock);
-        report_skipped_empty(adv.skipped_empty);
-        for win in adv.windows {
-            if let Some(exit) = emitter.emit_window(
-                win,
-                &filter,
-                o,
-                &eng,
-                &eval_clock,
-                cancel::token(),
-                &mut out,
-            )? {
-                return Ok(exit);
-            }
+        if let Some(exit) = emitter.advance_and_emit(&mut state, &clock, &mut out)? {
+            return Ok(exit);
         }
 
         if !any_activity {
@@ -760,21 +737,7 @@ pub(crate) fn run_follow_window(o: &CliOptions) -> Res {
                         state.push_record(sc)?;
                     }
                 }
-                if let Some(win) = state.flush_final(&clock, o.emit_empty)
-                    && let Some(exit) = emitter.emit_window(
-                        win,
-                        &filter,
-                        o,
-                        &eng,
-                        &eval_clock,
-                        cancel::token(),
-                        &mut out,
-                    )?
-                {
-                    return Ok(exit);
-                }
-                let _ = out.flush_final();
-                return Ok(RunExit::Code(EXIT_OK));
+                return emitter.flush_and_finish(&mut state, &clock, o.emit_empty, &mut out);
             }
             if cancel::is_cancelled() {
                 return flush_on_cancel(&mut state, &mut emitter, &mut out);
@@ -970,22 +933,22 @@ mod tests {
 
     #[test]
     fn binary_window_output_does_not_append_newline() {
-        let out_path =
-            std::env::temp_dir().join(format!("stury-window-cbor-{}.cbor", std::process::id()));
+        let dir = crate::cli::test_util::TempDir::new("window-cbor");
+        let out_path = dir.join("out.cbor");
         let o = CliOptions {
             to: Some(OutputFormat::Format(F::Cbor)),
             output_file: Some(out_path.to_str().unwrap().to_owned()),
             no_window_meta: true,
             ..CliOptions::default()
         };
-        let filter = match compile_query(o.lang, ".", &o) {
+        let filter = match super::super::eval::compile_query(o.lang, ".", &o) {
             Ok(f) => f,
             Err(_) => panic!("compile_query failed"),
         };
         let eng = QueryEngine::new();
         let eval_clock = stury::host::MonotonicClock::new();
         let mut out = OutWriter::for_options(&o).unwrap();
-        let mut emitter = WindowEmitter::new(&o);
+        let mut emitter = WindowEmitter::new(&filter, &o, &eng, &eval_clock);
         let win = EmittedWindow {
             start_wall_ns: 0,
             end_wall_ns: NS_PER_SEC,
@@ -993,14 +956,13 @@ mod tests {
         };
         assert!(
             emitter
-                .emit_window(win, &filter, &o, &eng, &eval_clock, &NeverCancel, &mut out)
+                .emit_window(win, &NeverCancel, &mut out)
                 .unwrap()
                 .is_none()
         );
         let _ = out.flush_final();
         drop(out);
         let bytes = std::fs::read(&out_path).unwrap();
-        let _ = std::fs::remove_file(&out_path);
         // CBOR encoding of `[7]` is `[0x81, 0x07]`; must NOT end with `0x0A`.
         assert_eq!(bytes, b"\x81\x07");
     }

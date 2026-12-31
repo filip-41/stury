@@ -429,6 +429,96 @@ impl CancelToken for AtomicCancelToken {
     }
 }
 
+/// Non-slice [`ReadAt`] test double tracking call counts and bytes read, with optional
+/// fault injection (`set_fail_next` / `with_fail_at`).
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) struct CountingReadAt {
+    data: alloc::vec::Vec<u8>,
+    calls: core::sync::atomic::AtomicUsize,
+    bytes_read: core::sync::atomic::AtomicUsize,
+    ranges: SyncLock<alloc::vec::Vec<(u64, u64)>>,
+    fail_next: AtomicBool,
+    fail_at: core::sync::atomic::AtomicUsize,
+    fail_err: IoError,
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+impl CountingReadAt {
+    pub(crate) fn new(data: alloc::vec::Vec<u8>) -> Self {
+        Self {
+            data,
+            calls: core::sync::atomic::AtomicUsize::new(0),
+            bytes_read: core::sync::atomic::AtomicUsize::new(0),
+            ranges: SyncLock::new(alloc::vec::Vec::new()),
+            fail_next: AtomicBool::new(false),
+            fail_at: core::sync::atomic::AtomicUsize::new(usize::MAX),
+            fail_err: IoError::Other,
+        }
+    }
+
+    pub(crate) fn with_fail_at(data: alloc::vec::Vec<u8>, fail_at: usize, err: IoError) -> Self {
+        let mut s = Self::new(data);
+        s.fail_at = core::sync::atomic::AtomicUsize::new(fail_at);
+        s.fail_err = err;
+        s
+    }
+
+    pub(crate) fn set_fail_next(&self, fail: bool) {
+        self.fail_next.store(fail, Ordering::Release);
+    }
+
+    pub(crate) fn calls(&self) -> usize {
+        self.calls.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn bytes_read(&self) -> usize {
+        self.bytes_read.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn read_overlaps(&self, start: u64, end: u64) -> bool {
+        self.ranges
+            .with(|rs| rs.iter().any(|&(a, b)| a < end && b > start))
+    }
+
+    pub(crate) fn reset(&self) {
+        self.calls.store(0, Ordering::Relaxed);
+        self.bytes_read.store(0, Ordering::Relaxed);
+        self.ranges.with(|r| r.clear());
+        self.fail_next.store(false, Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+impl ReadAt for CountingReadAt {
+    fn len(&self) -> u64 {
+        self.data.len() as u64
+    }
+
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), IoError> {
+        let call = self.calls.fetch_add(1, Ordering::Relaxed);
+        if self.fail_next.swap(false, Ordering::AcqRel)
+            || call >= self.fail_at.load(Ordering::Acquire)
+        {
+            return Err(self.fail_err);
+        }
+        let start = usize::try_from(offset).map_err(|_| IoError::UnexpectedEof)?;
+        let end = start.checked_add(buf.len()).ok_or(IoError::UnexpectedEof)?;
+        buf.copy_from_slice(self.data.get(start..end).ok_or(IoError::UnexpectedEof)?);
+        self.bytes_read.fetch_add(buf.len(), Ordering::Relaxed);
+        if !buf.is_empty() {
+            self.ranges
+                .with(|r| r.push((offset, offset + buf.len() as u64)));
+        }
+        Ok(())
+    }
+
+    fn as_slice(&self) -> Option<&[u8]> {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

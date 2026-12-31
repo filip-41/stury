@@ -210,6 +210,32 @@ fn parse_str_set(obj: Option<&Bound<'_, PyAny>>) -> PyResult<Option<HashSet<Stri
     Ok(Some(set))
 }
 
+fn build_dump_opts(
+    flags: [bool; 7],
+    include: Option<&Bound<'_, PyAny>>,
+    exclude: Option<&Bound<'_, PyAny>>,
+) -> PyResult<dump::DumpOptions> {
+    let [
+        by_alias,
+        exclude_unset,
+        exclude_none,
+        exclude_defaults,
+        json_mode,
+        compact,
+        allow_inf_nan,
+    ] = flags;
+    let mut opts = dump::DumpOptions::default();
+    (
+        opts.by_alias,
+        opts.exclude_unset,
+        opts.exclude_none,
+        opts.exclude_defaults,
+    ) = (by_alias, exclude_unset, exclude_none, exclude_defaults);
+    (opts.json_mode, opts.compact, opts.allow_inf_nan) = (json_mode, compact, allow_inf_nan);
+    (opts.include, opts.exclude) = (parse_str_set(include)?, parse_str_set(exclude)?);
+    Ok(opts)
+}
+
 /// Dumps a `_ModelBase` instance into a Python `dict` (or custom serializer result).
 #[pyfunction]
 #[pyo3(signature = (
@@ -237,16 +263,19 @@ pub fn _dump_model_py(
     include: Option<&Bound<'_, PyAny>>,
     exclude: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<Py<PyAny>> {
-    let mut opts = dump::DumpOptions::default();
-    opts.by_alias = by_alias;
-    opts.exclude_unset = exclude_unset;
-    opts.exclude_none = exclude_none;
-    opts.exclude_defaults = exclude_defaults;
-    opts.json_mode = json_mode;
-    opts.compact = true;
-    opts.allow_inf_nan = allow_inf_nan;
-    opts.include = parse_str_set(include)?;
-    opts.exclude = parse_str_set(exclude)?;
+    let opts = build_dump_opts(
+        [
+            by_alias,
+            exclude_unset,
+            exclude_none,
+            exclude_defaults,
+            json_mode,
+            true,
+            allow_inf_nan,
+        ],
+        include,
+        exclude,
+    )?;
     if model.is_instance_of::<_ModelBase>() {
         Ok(dump::dump_model_to_py(py, model, &opts)?.unbind())
     } else {
@@ -287,16 +316,19 @@ pub fn _dump_model_bytes(
         FormatId::from_name(format),
         Some(FormatId::Json | FormatId::Ndjson | FormatId::Rfc7464)
     );
-    let mut opts = dump::DumpOptions::default();
-    opts.by_alias = by_alias;
-    opts.exclude_unset = exclude_unset;
-    opts.exclude_none = exclude_none;
-    opts.exclude_defaults = exclude_defaults;
-    opts.json_mode = is_json;
-    opts.compact = compact;
-    opts.allow_inf_nan = allow_inf_nan;
-    opts.include = parse_str_set(include)?;
-    opts.exclude = parse_str_set(exclude)?;
+    let opts = build_dump_opts(
+        [
+            by_alias,
+            exclude_unset,
+            exclude_none,
+            exclude_defaults,
+            is_json,
+            compact,
+            allow_inf_nan,
+        ],
+        include,
+        exclude,
+    )?;
     let bytes = dump::dump_to_bytes(py, obj, format, &opts)?;
     Ok(PyBytes::new(py, &bytes).unbind())
 }

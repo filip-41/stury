@@ -1,6 +1,5 @@
+use super::super::tests_nested::{make_list_col, make_struct_col, read_all_rows, write_batches};
 use super::*;
-use crate::formats::parquet::{ParquetReadOptions, ParquetSource};
-use crate::host::OwnedReadAt;
 use crate::io::compress::decompress_snappy;
 use crate::model::columnar::{BufferBacking, BufferBackingList, StringView, TrackedBuf};
 use alloc::sync::Arc;
@@ -156,135 +155,63 @@ fn string_view_outline_13_to_16_staging_single_tail_and_multi_buf() {
     ];
 
     for dict_enc in [false, true] {
-        let mut out = Vec::new();
-        let mut w = ParquetBatchWriter::with_options(ParquetWriteOptions {
-            compression: CompressionCodec::Snappy,
-            dictionary_encoding: dict_enc,
-            ..ParquetWriteOptions::default()
-        })
-        .unwrap();
-        w.begin(&["s"], &[LogicalType::Utf8], &mut out).unwrap();
-        w.write_batch(&b0, &mut out).unwrap();
-        w.write_batch(&b1, &mut out).unwrap();
-        w.finish(&mut out).unwrap();
-
-        let src = ParquetSource::with_options(
-            Arc::new(OwnedReadAt::from_vec(out)),
-            ParquetReadOptions::default(),
-        )
-        .unwrap();
-        let mut got = Vec::new();
-        let mut st = src.new_worker_state();
-        while let Some(mut m) = src.claim_morsel() {
-            let mut batch = VectorBatch::new_with_schema(&[LogicalType::Utf8], 0);
-            while src.next_batch(&mut m, &mut st, &mut batch).unwrap() {
-                for r in 0..batch.len() {
-                    let ScalarValue::Utf8(s) = batch.columns[0].slice_row_typed_scalar(r) else {
-                        panic!("expected Utf8");
-                    };
-                    got.push(s);
-                }
-            }
-        }
+        let out = write_batches(
+            &["s"],
+            &[b0.clone(), b1.clone()],
+            ParquetWriteOptions {
+                compression: CompressionCodec::Snappy,
+                dictionary_encoding: dict_enc,
+                ..ParquetWriteOptions::default()
+            },
+        );
+        let (_, rows) = read_all_rows(out, false);
+        let got: Vec<String> = rows
+            .into_iter()
+            .map(|mut r| match r.remove(0) {
+                ScalarValue::Utf8(s) => s,
+                _ => panic!("expected Utf8"),
+            })
+            .collect();
         assert_eq!(got, expected, "mismatch with dict_enc={dict_enc}");
     }
 }
 
 #[test]
 fn var_dict_abandonment_unmasked_masked_multibatch_and_long_strings() {
-    use crate::formats::parquet::read_parquet_batches;
-    use crate::host::{InlineExecutor, NeverCancel};
-
     let make_sv_col = |vals: &[Option<String>]| -> ColumnVector<'static> {
-        let mut raw = Vec::new();
-        let mut views = Vec::with_capacity(vals.len());
-        let mut bm = ValidityBitmap::all_valid(vals.len());
-        let mut has_null = false;
-        for (i, opt) in vals.iter().enumerate() {
-            match opt {
-                Some(s) => {
-                    let b = s.as_bytes();
-                    if let Some(inl) = StringView::try_new_inline(b) {
-                        views.push(inl);
-                    } else {
-                        let off = raw.len() as u32;
-                        raw.extend_from_slice(b);
-                        views.push(StringView::new_outline(b, 0, off));
-                    }
-                }
-                None => {
-                    views.push(StringView::EMPTY);
-                    bm.set_null(i);
-                    has_null = true;
-                }
-            }
-        }
-        let buffers = if raw.is_empty() {
-            BufferBackingList::Empty
-        } else {
-            BufferBackingList::One(BufferBacking::from_vec(raw))
-        };
-        ColumnVector::with_validity(
-            LogicalType::Utf8,
-            ColumnData::StringView { views, buffers },
-            has_null.then_some(bm),
-        )
+        let refs: Vec<Option<&str>> = vals.iter().map(Option::as_deref).collect();
+        crate::model::columnar::make_utf8_col(&refs)
     };
 
-    // 1. Unmasked + masked abandonment crossing DICT_PROBE_ROWS (256) in single and multi-batch
-    //    with inline (<=12B), outline (13..=16B), and long (>16B and >64B) strings.
     let n = 340usize;
     let uniq_vals: Vec<Option<String>> = (0..n)
         .map(|i| {
             Some(match i % 3 {
-                0 => alloc::format!("k{i:04}"),        // inline <= 12B
-                1 => alloc::format!("outline_{i:06}"), // 14B outline
-                _ => alloc::format!("long_payload_value_{i:08}_tail"), // > 16B outline
+                0 => alloc::format!("k{i:04}"),
+                1 => alloc::format!("outline_{i:06}"),
+                _ => alloc::format!("long_payload_value_{i:08}_tail"),
             })
         })
         .collect();
     let masked_vals: Vec<Option<String>> = (0..n)
-        .map(|i| {
-            if i % 9 == 0 {
-                None
-            } else {
-                Some(alloc::format!("masked_unique_str_{i:05}"))
-            }
-        })
+        .map(|i| (i % 9 != 0).then(|| alloc::format!("masked_unique_str_{i:05}")))
         .collect();
-    // Low-cardinality long strings (> MAX_STAT_BYTES = 64B) staying in VarDict (var_rank = None).
     let long_dict_vals: Vec<Option<String>> = (0..n)
         .map(|i| {
-            if i % 11 == 0 {
-                None
-            } else {
-                let ch = if i % 2 == 0 { 'A' } else { 'B' };
-                Some(core::iter::repeat_n(ch, 80).collect())
-            }
+            (i % 11 != 0)
+                .then(|| core::iter::repeat_n(if i % 2 == 0 { 'A' } else { 'B' }, 80).collect())
         })
         .collect();
 
-    // Nullable struct wrapping high-cardinality + low-cardinality strings (triggers masked
-    // VarDict abandonment inside shred_col_bulk across 64-bit bitmap word boundaries!).
-    let mut st_bm = ValidityBitmap::all_valid(n);
-    for i in 0..n {
-        if i % 13 == 0 || (64..128).contains(&i) {
-            st_bm.set_null(i);
-        }
-    }
-    let st_col = ColumnVector::with_validity(
-        LogicalType::Struct(Arc::from([
-            (Box::from("hi"), LogicalType::Utf8),
-            (Box::from("lo"), LogicalType::Utf8),
-        ])),
-        ColumnData::Struct {
-            fields: vec![
-                (Box::from("hi"), make_sv_col(&uniq_vals)),
-                (Box::from("lo"), make_sv_col(&long_dict_vals)),
-            ],
-            len: n,
-        },
-        Some(st_bm),
+    let st_nulls: Vec<usize> = (0..n)
+        .filter(|i| i % 13 == 0 || (64..128).contains(i))
+        .collect();
+    let st_col = make_struct_col(
+        vec![
+            ("hi", make_sv_col(&uniq_vals)),
+            ("lo", make_sv_col(&long_dict_vals)),
+        ],
+        &st_nulls,
     );
 
     let batch_full = VectorBatch::dense(
@@ -297,8 +224,6 @@ fn var_dict_abandonment_unmasked_masked_multibatch_and_long_strings() {
         n,
         0,
     );
-    // Also test multi-batch crossing row 256 (batch A = 256 rows, batch B = remaining 84 rows)
-    // plus mixing StringView with Constant Utf8.
     let batch_a = VectorBatch::dense(
         vec![
             make_sv_col(&uniq_vals[..256]),
@@ -322,44 +247,18 @@ fn var_dict_abandonment_unmasked_masked_multibatch_and_long_strings() {
         1,
     );
 
-    // Round-trip full batch with page_rows=100 (tests multi-page VarDict + VarBytes stats).
-    let schema: Vec<LogicalType> = batch_full
-        .columns
-        .iter()
-        .map(|c| c.logical_type.clone())
-        .collect();
-    let mut out = Vec::new();
-    let mut w = ParquetBatchWriter::with_options(ParquetWriteOptions {
-        compression: CompressionCodec::Snappy,
-        dictionary_encoding: true,
-        page_rows: 100,
-        row_group_rows: 200, // forces non-64-aligned `start = 200` on second RG!
-        ..ParquetWriteOptions::default()
-    })
-    .unwrap();
-    w.begin(&["u", "m", "l", "st"], &schema, &mut out).unwrap();
-    w.write_batch(&batch_full, &mut out).unwrap();
-    w.finish(&mut out).unwrap();
-
-    let got = read_parquet_batches(
-        Arc::new(OwnedReadAt::from_vec(out)),
-        None,
-        Vec::new(),
-        &InlineExecutor,
-        &NeverCancel,
-    )
-    .unwrap();
-    let mut got_rows = Vec::new();
-    for b in &got {
-        for r in 0..b.len() {
-            got_rows.push(
-                b.columns
-                    .iter()
-                    .map(|c| c.slice_row_typed_scalar(r))
-                    .collect::<Vec<_>>(),
-            );
-        }
-    }
+    let out = write_batches(
+        &["u", "m", "l", "st"],
+        core::slice::from_ref(&batch_full),
+        ParquetWriteOptions {
+            compression: CompressionCodec::Snappy,
+            dictionary_encoding: true,
+            page_rows: 100,
+            row_group_rows: 200,
+            ..ParquetWriteOptions::default()
+        },
+    );
+    let (_, got_rows) = read_all_rows(out, false);
     assert_eq!(got_rows.len(), n);
     for (r, row_vals) in got_rows.iter().enumerate() {
         for (ci, got_v) in row_vals.iter().enumerate() {
@@ -371,158 +270,113 @@ fn var_dict_abandonment_unmasked_masked_multibatch_and_long_strings() {
         }
     }
 
-    // Round-trip multi-batch crossing exact 256 boundary + Constant column.
-    let schema_ab = vec![LogicalType::Utf8, LogicalType::Utf8];
-    let mut out_ab = Vec::new();
-    let mut w_ab = ParquetBatchWriter::with_options(ParquetWriteOptions {
-        compression: CompressionCodec::Snappy,
-        dictionary_encoding: true,
-        ..ParquetWriteOptions::default()
-    })
-    .unwrap();
-    w_ab.begin(&["a", "b"], &schema_ab, &mut out_ab).unwrap();
-    w_ab.write_batch(&batch_a, &mut out_ab).unwrap();
-    w_ab.write_batch(&batch_b, &mut out_ab).unwrap();
-    w_ab.finish(&mut out_ab).unwrap();
-
-    let got_ab = read_parquet_batches(
-        Arc::new(OwnedReadAt::from_vec(out_ab)),
-        None,
-        Vec::new(),
-        &InlineExecutor,
-        &NeverCancel,
-    )
-    .unwrap();
-    let mut row = 0usize;
-    for b in &got_ab {
-        for r in 0..b.len() {
-            let (src_b, src_r) = if row < 256 {
-                (&batch_a, row)
-            } else {
-                (&batch_b, row - 256)
-            };
-            assert_eq!(
-                b.columns[0].slice_row_typed_scalar(r),
-                src_b.columns[0].slice_row_typed_scalar(src_r)
-            );
-            assert_eq!(
-                b.columns[1].slice_row_typed_scalar(r),
-                src_b.columns[1].slice_row_typed_scalar(src_r)
-            );
-            row += 1;
-        }
+    let out_ab = write_batches(
+        &["a", "b"],
+        &[batch_a.clone(), batch_b.clone()],
+        ParquetWriteOptions {
+            compression: CompressionCodec::Snappy,
+            dictionary_encoding: true,
+            ..ParquetWriteOptions::default()
+        },
+    );
+    let (_, got_ab) = read_all_rows(out_ab, false);
+    assert_eq!(got_ab.len(), n);
+    for (row, vals) in got_ab.iter().enumerate() {
+        let (src_b, src_r) = if row < 256 {
+            (&batch_a, row)
+        } else {
+            (&batch_b, row - 256)
+        };
+        assert_eq!(vals[0], src_b.columns[0].slice_row_typed_scalar(src_r));
+        assert_eq!(vals[1], src_b.columns[1].slice_row_typed_scalar(src_r));
     }
-    assert_eq!(row, n);
 }
 
 #[test]
 fn bulk_shred_nested_struct_list_map_multipage_and_all_primitives() {
-    use crate::formats::parquet::read_parquet_batches;
-    use crate::host::{InlineExecutor, NeverCancel};
-
     let n = 200usize;
-    let mut bm = ValidityBitmap::all_valid(n);
-    for i in 0..n {
-        if i % 17 == 0 {
-            bm.set_null(i);
-        }
-    }
-    let bools: Vec<u8> = (0..n).map(|i| u8::from(i % 2 == 0)).collect();
-    let i32s: Vec<i32> = (0..n).map(|i| i as i32 - 50).collect();
-    let i64s: Vec<i64> = (0..n).map(|i| (i as i64) * 1000).collect();
-    let u64s: Vec<u64> = (0..n).map(|i| (i as u64) + 1_000_000).collect();
-    let f64s: Vec<f64> = (0..n).map(|i| (i as f64) * 0.5).collect();
-    let decs: Vec<i128> = (0..n).map(|i| (i as i128) * 123_456_789).collect();
-    let ts_s: Vec<i64> = (0..n).map(|i| 1_700_000_000 + i as i64).collect();
-    let st_col = ColumnVector::with_validity(
-        LogicalType::Struct(Arc::from([
-            (Box::from("b"), LogicalType::Bool),
-            (Box::from("i32"), LogicalType::Int32),
-            (Box::from("i64"), LogicalType::Int64),
-            (Box::from("u64"), LogicalType::UInt64),
-            (Box::from("f64"), LogicalType::Float64),
+    let st_nulls: Vec<usize> = (0..n).filter(|i| i % 17 == 0).collect();
+    let dec_lt = LogicalType::Decimal {
+        precision: 25,
+        scale: 4,
+    };
+    let ts_lt = LogicalType::Timestamp64 {
+        unit: TimeUnit::Second,
+        tz_id: 1,
+    };
+    let st_col = make_struct_col(
+        vec![
             (
-                Box::from("dec"),
-                LogicalType::Decimal {
-                    precision: 25,
-                    scale: 4,
-                },
+                "b",
+                ColumnVector::new(
+                    LogicalType::Bool,
+                    ColumnData::FlatBool((0..n).map(|i| u8::from(i % 2 == 0)).collect()),
+                ),
             ),
             (
-                Box::from("ts"),
-                LogicalType::Timestamp64 {
-                    unit: TimeUnit::Second,
-                    tz_id: 1,
-                },
+                "i32",
+                ColumnVector::new(
+                    LogicalType::Int32,
+                    ColumnData::FlatI32((0..n).map(|i| i as i32 - 50).collect()),
+                ),
             ),
-            (Box::from("nil"), LogicalType::Null),
-        ])),
-        ColumnData::Struct {
-            fields: vec![
-                (
-                    Box::from("b"),
-                    ColumnVector::new(LogicalType::Bool, ColumnData::FlatBool(bools)),
+            (
+                "i64",
+                ColumnVector::new(
+                    LogicalType::Int64,
+                    ColumnData::FlatI64((0..n).map(|i| (i as i64) * 1000).collect()),
                 ),
-                (
-                    Box::from("i32"),
-                    ColumnVector::new(LogicalType::Int32, ColumnData::FlatI32(i32s)),
+            ),
+            (
+                "u64",
+                ColumnVector::new(
+                    LogicalType::UInt64,
+                    ColumnData::FlatU64((0..n).map(|i| (i as u64) + 1_000_000).collect()),
                 ),
-                (
-                    Box::from("i64"),
-                    ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(i64s)),
+            ),
+            (
+                "f64",
+                ColumnVector::new(
+                    LogicalType::Float64,
+                    ColumnData::FlatF64((0..n).map(|i| (i as f64) * 0.5).collect()),
                 ),
-                (
-                    Box::from("u64"),
-                    ColumnVector::new(LogicalType::UInt64, ColumnData::FlatU64(u64s)),
+            ),
+            (
+                "dec",
+                ColumnVector::new(
+                    dec_lt,
+                    ColumnData::FlatI128((0..n).map(|i| (i as i128) * 123_456_789).collect()),
                 ),
-                (
-                    Box::from("f64"),
-                    ColumnVector::new(LogicalType::Float64, ColumnData::FlatF64(f64s)),
+            ),
+            (
+                "ts",
+                ColumnVector::new(
+                    ts_lt,
+                    ColumnData::FlatI64((0..n).map(|i| 1_700_000_000 + i as i64).collect()),
                 ),
-                (
-                    Box::from("dec"),
-                    ColumnVector::new(
-                        LogicalType::Decimal {
-                            precision: 25,
-                            scale: 4,
-                        },
-                        ColumnData::FlatI128(decs),
-                    ),
+            ),
+            (
+                "nil",
+                ColumnVector::new(
+                    LogicalType::Null,
+                    ColumnData::Constant {
+                        value: ScalarValue::Null,
+                        len: n,
+                    },
                 ),
-                (
-                    Box::from("ts"),
-                    ColumnVector::new(
-                        LogicalType::Timestamp64 {
-                            unit: TimeUnit::Second,
-                            tz_id: 1,
-                        },
-                        ColumnData::FlatI64(ts_s),
-                    ),
-                ),
-                (
-                    Box::from("nil"),
-                    ColumnVector::new(
-                        LogicalType::Null,
-                        ColumnData::Constant {
-                            value: ScalarValue::Null,
-                            len: n,
-                        },
-                    ),
-                ),
-            ],
-            len: n,
-        },
-        Some(bm),
+            ),
+        ],
+        &st_nulls,
     );
 
-    // Non-empty List<Utf8> with nullable elements + non-empty Map<Utf8, Int64> with nullable vals.
-    let mut list_offs = vec![0u32];
-    let mut list_views = Vec::new();
-    let mut list_bm = ValidityBitmap::with_capacity(n * 2);
-    let mut map_offs = vec![0u32];
-    let mut map_keys = Vec::new();
-    let mut map_vals = Vec::new();
-    let mut map_vbm = ValidityBitmap::with_capacity(n * 2);
+    let (mut list_offs, mut list_views, mut list_bm) =
+        (vec![0u32], Vec::new(), ValidityBitmap::with_capacity(n * 2));
+    let (mut map_offs, mut map_keys, mut map_vals, mut map_vbm) = (
+        vec![0u32],
+        Vec::new(),
+        Vec::new(),
+        ValidityBitmap::with_capacity(n * 2),
+    );
     for i in 0..n {
         list_views.push(StringView::new_inline(if i % 2 == 0 {
             b"a"
@@ -546,131 +400,97 @@ fn bulk_shred_nested_struct_list_map_multipage_and_all_primitives() {
         }
         map_offs.push(map_keys.len() as u32);
     }
-    let list_col = ColumnVector::new(
-        LogicalType::List(Box::new(LogicalType::Utf8)),
-        ColumnData::List {
-            offsets: list_offs,
-            values: Box::new(ColumnVector::with_validity(
-                LogicalType::Utf8,
-                ColumnData::StringView {
-                    views: list_views,
-                    buffers: BufferBackingList::Empty,
-                },
-                Some(list_bm),
-            )),
-        },
+    let list_col = make_list_col(
+        list_offs,
+        ColumnVector::with_validity(
+            LogicalType::Utf8,
+            ColumnData::StringView {
+                views: list_views,
+                buffers: BufferBackingList::Empty,
+            },
+            Some(list_bm),
+        ),
+        &[],
     );
-    let entry_lt = LogicalType::Struct(Arc::from([
-        (Box::from("key"), LogicalType::Utf8),
-        (Box::from("value"), LogicalType::Int64),
-    ]));
-    let map_len = map_keys.len();
-    let map_col = ColumnVector::new(
-        LogicalType::List(Box::new(entry_lt.clone())),
-        ColumnData::List {
-            offsets: map_offs,
-            values: Box::new(ColumnVector::new(
-                entry_lt,
-                ColumnData::Struct {
-                    fields: vec![
-                        (
-                            Box::from("key"),
-                            ColumnVector::new(
-                                LogicalType::Utf8,
-                                ColumnData::StringView {
-                                    views: map_keys,
-                                    buffers: BufferBackingList::Empty,
-                                },
-                            ),
-                        ),
-                        (
-                            Box::from("value"),
-                            ColumnVector::with_validity(
-                                LogicalType::Int64,
-                                ColumnData::FlatI64(map_vals),
-                                Some(map_vbm),
-                            ),
-                        ),
-                    ],
-                    len: map_len,
-                },
-            )),
-        },
+    let map_col = make_list_col(
+        map_offs,
+        make_struct_col(
+            vec![
+                (
+                    "key",
+                    ColumnVector::new(
+                        LogicalType::Utf8,
+                        ColumnData::StringView {
+                            views: map_keys,
+                            buffers: BufferBackingList::Empty,
+                        },
+                    ),
+                ),
+                (
+                    "value",
+                    ColumnVector::with_validity(
+                        LogicalType::Int64,
+                        ColumnData::FlatI64(map_vals),
+                        Some(map_vbm),
+                    ),
+                ),
+            ],
+            &[],
+        ),
+        &[],
     );
 
     let batch = VectorBatch::dense(vec![st_col, list_col, map_col], n, 0);
-    let schema: Vec<LogicalType> = batch
-        .columns
-        .iter()
-        .map(|c| c.logical_type.clone())
-        .collect();
-
-    // Write with small page_rows=37 to exercise multi-page SWAR rep-level splitting.
-    let mut out = Vec::new();
-    let mut w = ParquetBatchWriter::with_options(ParquetWriteOptions {
-        compression: CompressionCodec::Snappy,
-        map_columns: vec![2],
-        page_rows: 37,
-        row_group_rows: 130,
-        ..ParquetWriteOptions::default()
-    })
-    .unwrap();
-    w.begin(&["st", "lst", "mp"], &schema, &mut out).unwrap();
-    w.write_batch(&batch, &mut out).unwrap();
-    w.finish(&mut out).unwrap();
-
-    let got = read_parquet_batches(
-        Arc::new(OwnedReadAt::from_vec(out)),
-        None,
-        Vec::new(),
-        &InlineExecutor,
-        &NeverCancel,
-    )
-    .unwrap();
-    let mut row = 0usize;
-    for b in &got {
-        for r in 0..b.len() {
-            for ci in 0..3 {
-                let got_v = b.columns[ci].slice_row_typed_scalar(r);
-                let exp_v = batch.columns[ci].slice_row_typed_scalar(row);
-                if ci == 0 {
-                    // Timestamp64(Second) is normalized to Millisecond on Parquet write.
-                    if let (ScalarValue::Struct(gv), ScalarValue::Struct(ev)) = (&got_v, &exp_v) {
-                        assert_eq!(gv.len(), ev.len());
-                        for (fi, ((gn, gval), (en, eval))) in gv.iter().zip(ev.iter()).enumerate() {
-                            assert_eq!(gn, en);
-                            if fi == 6 {
-                                if let (
-                                    ScalarValue::Timestamp64 {
-                                        ticks: gt,
-                                        unit: TimeUnit::Millisecond,
-                                        tz_id: gtz,
-                                    },
-                                    ScalarValue::Timestamp64 {
-                                        ticks: et,
-                                        unit: TimeUnit::Second,
-                                        tz_id: etz,
-                                    },
-                                ) = (gval, eval)
-                                {
-                                    assert_eq!(*gt, *et * 1_000);
-                                    assert_eq!(gtz, etz);
-                                } else {
-                                    panic!("unexpected timestamp field at row {row}: {gval:?}");
-                                }
+    let out = write_batches(
+        &["st", "lst", "mp"],
+        core::slice::from_ref(&batch),
+        ParquetWriteOptions {
+            compression: CompressionCodec::Snappy,
+            map_columns: vec![2],
+            page_rows: 37,
+            row_group_rows: 130,
+            ..ParquetWriteOptions::default()
+        },
+    );
+    let (_, got_rows) = read_all_rows(out, false);
+    assert_eq!(got_rows.len(), n);
+    for (row, vals) in got_rows.iter().enumerate() {
+        for (ci, got_v) in vals.iter().enumerate() {
+            let exp_v = batch.columns[ci].slice_row_typed_scalar(row);
+            if ci == 0 {
+                if let (ScalarValue::Struct(gv), ScalarValue::Struct(ev)) = (got_v, &exp_v) {
+                    assert_eq!(gv.len(), ev.len());
+                    for (fi, ((gn, gval), (en, eval))) in gv.iter().zip(ev.iter()).enumerate() {
+                        assert_eq!(gn, en);
+                        if fi == 6 {
+                            if let (
+                                ScalarValue::Timestamp64 {
+                                    ticks: gt,
+                                    unit: TimeUnit::Millisecond,
+                                    tz_id: gtz,
+                                },
+                                ScalarValue::Timestamp64 {
+                                    ticks: et,
+                                    unit: TimeUnit::Second,
+                                    tz_id: etz,
+                                },
+                            ) = (gval, eval)
+                            {
+                                assert_eq!(*gt, *et * 1_000);
+                                assert_eq!(gtz, etz);
                             } else {
-                                assert_eq!(gval, eval, "struct field {fi} mismatch row {row}");
+                                panic!("unexpected timestamp field at row {row}: {gval:?}");
                             }
+                        } else {
+                            assert_eq!(gval, eval, "struct field {fi} mismatch row {row}");
                         }
-                    } else {
-                        assert_eq!(got_v, exp_v, "null struct mismatch row {row}");
                     }
                 } else {
-                    assert_eq!(got_v, exp_v, "col {ci} mismatch row {row}");
+                    assert_eq!(*got_v, exp_v, "null struct mismatch row {row}");
                 }
+            } else {
+                assert_eq!(*got_v, exp_v, "col {ci} mismatch row {row}");
             }
-            row += 1;
         }
     }
-    assert_eq!(row, n);
 }

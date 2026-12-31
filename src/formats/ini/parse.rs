@@ -18,7 +18,7 @@ use crate::model::cst::tree::{ChildId, CstBuilder, CstTree, NodeId, TokenId, tok
 use crate::model::cst::{FormatId, SyntaxKind as SK, TokenKind as TK};
 use crate::model::facts::{FactKind, FactStyle, TreeFacts};
 use crate::model::format::Duplicates;
-use crate::model::{NodeKind as NK, NodeRole as NR, TreeTape, node_flags};
+use crate::model::{NodeKind as NK, NodeRole as NR, TreeTape};
 
 pub(crate) const FLAG_CONT: u8 = TF::BLOCK_SCALAR;
 type KeyEntry<'a> = (&'a [u8], NodeId);
@@ -95,38 +95,9 @@ pub fn decode_ini_value(raw: &[u8], flags: u8) -> Result<Cow<'_, [u8]>, EE> {
 
 /// Checks whether `b` is a canonical RFC 8259 JSON number (excluding `-0`).
 pub(crate) fn is_ini_number(b: &[u8]) -> Option<u16> {
-    if b.is_empty() || b == b"-0" {
-        return None;
-    }
-    let digs = |p: usize| {
-        b.get(p..)
-            .map_or(0, |r| r.iter().take_while(|c| c.is_ascii_digit()).count())
-    };
-    let mut i = usize::from(b[0] == b'-');
-    match *b.get(i)? {
-        b'0' if b.get(i + 1).is_some_and(u8::is_ascii_digit) => return None,
-        b'0' => i += 1,
-        b'1'..=b'9' => i += digs(i),
-        _ => return None,
-    }
-    let mut fe = false;
-    if b.get(i) == Some(&b'.') {
-        let d = digs(i + 1);
-        (d > 0).then(|| (fe, i) = (true, i + 1 + d))?;
-    }
-    if matches!(b.get(i), Some(b'e' | b'E')) {
-        let s = i + 1 + usize::from(matches!(b.get(i + 1), Some(b'+' | b'-')));
-        let d = digs(s);
-        (d > 0).then(|| (fe, i) = (true, s + d))?;
-    }
-    let fl = if fe {
-        node_flags::HAS_FRAC_OR_EXP
-    } else if b.strip_prefix(b"-").unwrap_or(b).len() <= 18 {
-        node_flags::INT_FAST
-    } else {
-        0
-    };
-    (i == b.len()).then_some(fl)
+    (b != b"-0")
+        .then(|| crate::model::num::classify_strict_json_number(b))
+        .flatten()
 }
 
 /// Parses `src` into a lossless INI [`CstTree`] with default options.

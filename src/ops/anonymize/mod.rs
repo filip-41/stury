@@ -1176,22 +1176,22 @@ impl Anonymizer {
                             })
                             .and_then(|ep| find_entity_in_tape(&inner_tape, ep));
                         let empty_counts = BTreeMap::new();
-                        walk_tape_anon(
-                            self,
-                            &inner_tape,
-                            0,
+                        TapeAnonWalker {
+                            anon: self,
+                            tape: &inner_tape,
                             dups_refuse,
-                            entity_val.as_deref(),
-                            &mut path_buf,
-                            &mut acc,
-                            &mut TapeWalkMode::Cst {
+                            entity_val: entity_val.as_deref(),
+                            path: &mut path_buf,
+                            acc: &mut acc,
+                            mode: TapeWalkMode::Cst {
                                 prov: &inner_prov,
                                 cid_counts: &empty_counts,
                                 fmt: FormatId::Markdown,
                                 edit_steps: &mut edit_steps,
                                 ops: &mut ops,
                             },
-                        )?;
+                        }
+                        .walk(0)?;
                     }
                 }
             }
@@ -1222,22 +1222,22 @@ impl Anonymizer {
                 .per_entity_shift
                 .as_deref()
                 .and_then(|ep| find_entity_in_tape(&tape, ep));
-            walk_tape_anon(
-                self,
-                &tape,
-                0,
+            TapeAnonWalker {
+                anon: self,
+                tape: &tape,
                 dups_refuse,
-                entity_val.as_deref(),
-                &mut path_buf,
-                &mut acc,
-                &mut TapeWalkMode::Cst {
+                entity_val: entity_val.as_deref(),
+                path: &mut path_buf,
+                acc: &mut acc,
+                mode: TapeWalkMode::Cst {
                     prov: &prov,
                     cid_counts: &cid_counts,
                     fmt,
                     edit_steps: &mut edit_steps,
                     ops: &mut ops,
                 },
-            )?;
+            }
+            .walk(0)?;
         }
         // Apply deletions and replacements in reverse document order to keep node IDs stable.
         // Fail closed on any CST edit error so matched sensitive fields are never silently left intact.
@@ -1377,16 +1377,16 @@ impl Anonymizer {
             .and_then(|ep| find_entity_in_tape(&tape, ep));
         let mut out = Vec::with_capacity(record.len());
         let mut path = Vec::new();
-        walk_tape_anon(
-            self,
-            &tape,
-            0,
+        TapeAnonWalker {
+            anon: self,
+            tape: &tape,
             dups_refuse,
-            entity_val.as_deref(),
-            &mut path,
+            entity_val: entity_val.as_deref(),
+            path: &mut path,
             acc,
-            &mut TapeWalkMode::Json { out: &mut out },
-        )?;
+            mode: TapeWalkMode::Json { out: &mut out },
+        }
+        .walk(0)?;
         Ok(out)
     }
 
@@ -1782,394 +1782,360 @@ enum TapeWalkMode<'a> {
     },
 }
 
-#[allow(clippy::too_many_arguments)]
-fn walk_tape_anon(
-    anon: &mut Anonymizer,
-    tape: &TreeTape<'_>,
-    idx: usize,
+struct TapeAnonWalker<'a, 'src> {
+    anon: &'a mut Anonymizer,
+    tape: &'a TreeTape<'src>,
     dups_refuse: bool,
-    entity_val: Option<&str>,
-    path: &mut Vec<String>,
-    acc: &mut ReportAcc,
-    mode: &mut TapeWalkMode<'_>,
-) -> Result<(), AnonymizeError> {
-    let node = tape.nodes()[idx];
-    // Fail-closed rule check for Drop / Redact / Token / Keep across containers and scalars.
-    if let Some(rule) = anon.match_rule(path).cloned() {
-        let pstr = format_rule_path(path);
-        match rule.class {
-            AnonClass::Drop => {
-                if let TapeWalkMode::Cst {
-                    prov,
-                    cid_counts,
-                    fmt,
-                    edit_steps,
-                    ops,
-                } = mode
-                {
-                    if dups_refuse {
-                        check_tape_dups(tape, idx, path)?;
-                    }
-                    let tgt = resolve_cst_target(*fmt, prov, cid_counts, idx, edit_steps, &pstr)?;
-                    acc.record_drop(&pstr);
-                    ops.push((tgt, None));
-                    return Ok(());
-                }
-            }
-            AnonClass::Redact if !matches!(node.kind(), Some(NodeKind::String)) => {
-                if dups_refuse {
-                    check_tape_dups(tape, idx, path)?;
-                }
-                match mode {
-                    TapeWalkMode::Cst {
-                        prov,
-                        cid_counts,
-                        fmt,
-                        edit_steps,
-                        ops,
-                    } => {
-                        let tgt =
-                            resolve_cst_target(*fmt, prov, cid_counts, idx, edit_steps, &pstr)?;
-                        acc.record_transform(&pstr, rule.class.name(), false);
-                        ops.push((tgt, Some(ValueSpec::String(String::from("[REDACTED]")))));
-                    }
-                    TapeWalkMode::Json { out } => {
-                        acc.record_transform(&pstr, rule.class.name(), false);
-                        out.extend_from_slice(b"\"[REDACTED]\"");
-                    }
-                }
-                return Ok(());
-            }
-            AnonClass::Token if matches!(node.kind(), Some(NodeKind::Object | NodeKind::Array)) => {
-                return Err(AnonymizeError::Edit(format!(
-                    "cannot apply token class to container node at '{pstr}' (fail-closed)"
-                )));
-            }
-            AnonClass::Keep => {
-                if dups_refuse {
-                    check_tape_dups(tape, idx, path)?;
-                }
-                if let TapeWalkMode::Json { out } = mode {
-                    emit_raw_tape_json(tape, idx, out);
-                }
-                return Ok(());
-            }
-            _ => {}
+    entity_val: Option<&'a str>,
+    path: &'a mut Vec<String>,
+    acc: &'a mut ReportAcc,
+    mode: TapeWalkMode<'a>,
+}
+
+impl TapeAnonWalker<'_, '_> {
+    #[inline]
+    fn push_json(&mut self, f: impl FnOnce(&mut Vec<u8>)) {
+        if let TapeWalkMode::Json { out } = &mut self.mode {
+            f(out);
         }
     }
-    match node.kind() {
-        Some(NodeKind::Object) => {
-            if let TapeWalkMode::Json { out } = mode {
-                out.push(b'{');
-            }
-            let end = tape.next_sibling(idx);
-            let mut cur = idx + 1;
-            let mut first = true;
-            let mut seen_keys = dups_refuse.then(alloc::collections::BTreeSet::new);
-            while cur < end {
-                let key = tape_str(tape, cur).unwrap_or_default();
-                let val_idx = cur + 1;
-                if let Some(ref mut sk) = seen_keys
-                    && !sk.insert(key.clone())
-                {
-                    path.push(key);
-                    let dup = format_rule_path(path);
-                    path.pop();
-                    return Err(AnonymizeError::DuplicateKey(dup));
-                }
-                path.push(key.clone());
-                match mode {
-                    TapeWalkMode::Cst { edit_steps, .. } => {
-                        edit_steps.push(OwnedEditStep::Key(key));
-                        walk_tape_anon(
-                            anon,
-                            tape,
-                            val_idx,
-                            dups_refuse,
-                            entity_val,
-                            path,
-                            acc,
-                            mode,
-                        )?;
-                        if let TapeWalkMode::Cst { edit_steps, .. } = mode {
-                            edit_steps.pop();
-                        }
-                    }
-                    TapeWalkMode::Json { out } => {
-                        if anon
-                            .match_rule(path)
-                            .is_some_and(|r| r.class == AnonClass::Drop)
-                        {
-                            if dups_refuse {
-                                check_tape_dups(tape, val_idx, path)?;
-                            }
-                            acc.record_drop(&format_rule_path(path));
-                            path.pop();
-                            cur = tape.next_sibling(val_idx);
-                            continue;
-                        }
-                        if !first {
-                            out.push(b',');
-                        }
-                        first = false;
-                        push_json_str(*out, &key);
-                        out.push(b':');
-                        walk_tape_anon(
-                            anon,
-                            tape,
-                            val_idx,
-                            dups_refuse,
-                            entity_val,
-                            path,
-                            acc,
-                            mode,
-                        )?;
-                    }
-                }
-                path.pop();
-                cur = tape.next_sibling(val_idx);
-            }
-            if let TapeWalkMode::Json { out } = mode {
-                out.push(b'}');
-            }
+
+    fn check_cst_target(&self, idx: usize) -> Result<(), AnonymizeError> {
+        if let TapeWalkMode::Cst {
+            prov,
+            cid_counts,
+            fmt,
+            edit_steps,
+            ..
+        } = &self.mode
+        {
+            let pstr = format_rule_path(self.path);
+            resolve_cst_target(*fmt, prov, cid_counts, idx, edit_steps, &pstr)?;
         }
-        Some(NodeKind::Array) => {
-            if let TapeWalkMode::Json { out } = mode {
-                out.push(b'[');
-            }
-            let end = tape.next_sibling(idx);
-            let mut cur = idx + 1;
-            let mut arr_idx = 0usize;
-            let mut first = true;
-            path.push(String::from("*"));
-            while cur < end {
-                match mode {
-                    TapeWalkMode::Cst { edit_steps, .. } => {
-                        edit_steps.push(OwnedEditStep::Index(arr_idx));
-                        walk_tape_anon(anon, tape, cur, dups_refuse, entity_val, path, acc, mode)?;
-                        if let TapeWalkMode::Cst { edit_steps, .. } = mode {
-                            edit_steps.pop();
-                        }
-                    }
-                    TapeWalkMode::Json { out } => {
-                        if anon
-                            .match_rule(path)
-                            .is_some_and(|r| r.class == AnonClass::Drop)
-                        {
-                            if dups_refuse {
-                                check_tape_dups(tape, cur, path)?;
-                            }
-                            acc.record_drop(&format_rule_path(path));
-                            cur = tape.next_sibling(cur);
-                            continue;
-                        }
-                        if !first {
-                            out.push(b',');
-                        }
-                        first = false;
-                        walk_tape_anon(anon, tape, cur, dups_refuse, entity_val, path, acc, mode)?;
-                    }
-                }
-                arr_idx += 1;
-                cur = tape.next_sibling(cur);
-            }
-            path.pop();
-            if let TapeWalkMode::Json { out } = mode {
-                out.push(b']');
-            }
-        }
-        Some(NodeKind::String) => {
-            let rule = anon.match_rule(path).cloned();
-            match mode {
-                TapeWalkMode::Cst {
-                    prov,
-                    cid_counts,
-                    fmt,
-                    edit_steps,
-                    ops,
-                } => {
-                    if let Some(rule) = rule {
-                        let pstr = format_rule_path(path);
-                        let tgt =
-                            resolve_cst_target(*fmt, prov, cid_counts, idx, edit_steps, &pstr)?;
-                        if let Some(s) = tape_str(tape, idx) {
-                            let (rep, na, cl, changed) =
-                                anon.transform_str_with_status(&rule, path, &s, entity_val);
-                            if na {
-                                acc.warned_na_phone = true;
-                            }
-                            if let Some(v) = rep
-                                && changed
-                            {
-                                acc.record_transform(&pstr, rule.class.name(), cl);
-                                ops.push((tgt, Some(ValueSpec::String(v))));
-                            }
-                        }
-                    }
-                }
-                TapeWalkMode::Json { out } => {
-                    let s = tape_str(tape, idx).unwrap_or_default();
-                    if let Some(rule) = rule {
-                        let (rep, na, cl, changed) =
-                            anon.transform_str_with_status(&rule, path, &s, entity_val);
-                        if na {
-                            acc.warned_na_phone = true;
-                        }
-                        if let Some(v) = rep {
-                            if changed {
-                                acc.record_transform(
-                                    &format_rule_path(path),
-                                    rule.class.name(),
-                                    cl,
-                                );
-                            }
-                            push_json_str(*out, &v);
-                        } else {
-                            out.extend_from_slice(b"null");
-                        }
-                    } else {
-                        push_json_str(*out, &s);
-                    }
-                }
-            }
-        }
-        Some(NodeKind::Null | NodeKind::False | NodeKind::True) => {
-            let lit = match node.kind() {
-                Some(NodeKind::True) => "true",
-                Some(NodeKind::False) => "false",
-                _ => "null",
-            };
-            if let Some(rule) = anon.match_rule(path).cloned()
-                && rule.class == AnonClass::Token
-            {
-                let pstr = format_rule_path(path);
-                let tok = anon_token(&anon.key, &anon.scope_for(&rule, path), lit);
-                match mode {
-                    TapeWalkMode::Cst {
-                        prov,
-                        cid_counts,
-                        fmt,
-                        edit_steps,
-                        ops,
-                    } => {
-                        let tgt =
-                            resolve_cst_target(*fmt, prov, cid_counts, idx, edit_steps, &pstr)?;
-                        acc.record_transform(&pstr, rule.class.name(), false);
-                        ops.push((tgt, Some(ValueSpec::String(tok))));
-                    }
-                    TapeWalkMode::Json { out } => {
-                        acc.record_transform(&pstr, rule.class.name(), false);
-                        push_json_str(*out, &tok);
-                    }
-                }
-            } else if let TapeWalkMode::Json { out } = mode {
-                out.extend_from_slice(lit.as_bytes());
-            }
-        }
-        Some(NodeKind::Date32 | NodeKind::Timestamp64) => {
-            if let TapeWalkMode::Cst {
+        Ok(())
+    }
+
+    fn emit_replacement(
+        &mut self,
+        idx: usize,
+        class: &'static str,
+        clamped: bool,
+        spec: ValueSpec,
+        emit_json: impl FnOnce(&mut Vec<u8>),
+    ) -> Result<(), AnonymizeError> {
+        let pstr = format_rule_path(self.path);
+        match &mut self.mode {
+            TapeWalkMode::Cst {
                 prov,
                 cid_counts,
                 fmt,
                 edit_steps,
                 ops,
-            } = mode
-            {
-                if let Some(rule) = anon.match_rule(path).cloned()
-                    && let Some(raw_dt) = tape_scalar_str(tape, idx)
+            } => {
+                let tgt = resolve_cst_target(*fmt, prov, cid_counts, idx, edit_steps, &pstr)?;
+                self.acc.record_transform(&pstr, class, clamped);
+                ops.push((tgt, Some(spec)));
+            }
+            TapeWalkMode::Json { out } => {
+                self.acc.record_transform(&pstr, class, clamped);
+                emit_json(out);
+            }
+        }
+        Ok(())
+    }
+
+    fn walk_child(
+        &mut self,
+        child_idx: usize,
+        step: OwnedEditStep,
+        first: &mut bool,
+    ) -> Result<(), AnonymizeError> {
+        match &mut self.mode {
+            TapeWalkMode::Cst { edit_steps, .. } => {
+                edit_steps.push(step);
+                let res = self.walk(child_idx);
+                if let TapeWalkMode::Cst { edit_steps, .. } = &mut self.mode {
+                    edit_steps.pop();
+                }
+                res
+            }
+            TapeWalkMode::Json { out } => {
+                if self
+                    .anon
+                    .match_rule(self.path)
+                    .is_some_and(|r| r.class == AnonClass::Drop)
                 {
-                    let pstr = format_rule_path(path);
-                    let tgt = resolve_cst_target(*fmt, prov, cid_counts, idx, edit_steps, &pstr)?;
-                    match rule.class {
-                        AnonClass::DateShift { max_days } => {
-                            let shift = anon.date_shift_for(&rule, path, max_days, entity_val);
-                            if let Some((shifted, clamped)) = anon_date_shift(&raw_dt, shift) {
-                                acc.record_transform(&pstr, rule.class.name(), clamped);
-                                let spec = if *fmt == FormatId::Toml {
-                                    ValueSpec::Raw(shifted)
-                                } else {
-                                    ValueSpec::String(shifted)
-                                };
-                                ops.push((tgt, Some(spec)));
-                            }
-                        }
-                        AnonClass::Token => {
-                            let tok = anon_token(&anon.key, &anon.scope_for(&rule, path), &raw_dt);
-                            acc.record_transform(&pstr, rule.class.name(), false);
-                            ops.push((tgt, Some(ValueSpec::String(tok))));
-                        }
-                        _ => {}
+                    if self.dups_refuse {
+                        check_tape_dups(self.tape, child_idx, self.path)?;
                     }
+                    self.acc.record_drop(&format_rule_path(self.path));
+                    return Ok(());
                 }
-            } else if let TapeWalkMode::Json { out } = mode {
-                out.extend_from_slice(b"null");
-            }
-        }
-        Some(NodeKind::Number | NodeKind::Int | NodeKind::Uint | NodeKind::Float) => {
-            let rule = anon.match_rule(path).cloned();
-            let raw_num = tape_scalar_str(tape, idx);
-            let transformed =
-                rule.as_ref()
-                    .zip(raw_num.as_deref())
-                    .and_then(|(r, raw)| match r.class {
-                        AnonClass::NumericBucket { width } => canonicalize_number(raw)
-                            .parse::<f64>()
-                            .ok()
-                            .and_then(|x| anon_numeric_bucket(x, width))
-                            .map(Ok),
-                        AnonClass::NumericJitter { rel } => {
-                            anon_numeric_jitter(&anon.key, &anon.scope_for(r, path), raw, rel)
-                                .map(Ok)
-                        }
-                        AnonClass::Token => Some(Err(anon_token(
-                            &anon.key,
-                            &anon.scope_for(r, path),
-                            &canonicalize_number(raw),
-                        ))),
-                        _ => None,
-                    });
-            match mode {
-                TapeWalkMode::Cst {
-                    prov,
-                    cid_counts,
-                    fmt,
-                    edit_steps,
-                    ops,
-                } => {
-                    if let Some(rule) = rule {
-                        let pstr = format_rule_path(path);
-                        let tgt =
-                            resolve_cst_target(*fmt, prov, cid_counts, idx, edit_steps, &pstr)?;
-                        if let Some(res) = transformed {
-                            let spec = match res {
-                                Ok(v) => float_to_value_spec(v),
-                                Err(tok) => ValueSpec::String(tok),
-                            };
-                            acc.record_transform(&pstr, rule.class.name(), false);
-                            ops.push((tgt, Some(spec)));
-                        }
-                    }
+                if !*first {
+                    out.push(b',');
                 }
-                TapeWalkMode::Json { out } => {
-                    if let (Some(rule), Some(res)) = (rule, transformed) {
-                        acc.record_transform(&format_rule_path(path), rule.class.name(), false);
-                        match res {
-                            Ok(v) => out.extend_from_slice(format_float_clean(v).as_bytes()),
-                            Err(tok) => push_json_str(*out, &tok),
-                        }
-                    } else {
-                        out.extend_from_slice(raw_num.as_deref().unwrap_or("0").as_bytes());
-                    }
+                *first = false;
+                if let OwnedEditStep::Key(k) = &step {
+                    push_json_str(*out, k);
+                    out.push(b':');
                 }
-            }
-        }
-        _ => {
-            if let TapeWalkMode::Json { out } = mode {
-                out.extend_from_slice(b"null");
+                self.walk(child_idx)
             }
         }
     }
-    Ok(())
+
+    fn walk(&mut self, idx: usize) -> Result<(), AnonymizeError> {
+        let node = self.tape.nodes()[idx];
+        // Fail-closed rule check for Drop / Redact / Token / Keep across containers and scalars.
+        if let Some(rule) = self.anon.match_rule(self.path).cloned() {
+            let pstr = format_rule_path(self.path);
+            match rule.class {
+                AnonClass::Drop => {
+                    if let TapeWalkMode::Cst {
+                        prov,
+                        cid_counts,
+                        fmt,
+                        edit_steps,
+                        ops,
+                    } = &mut self.mode
+                    {
+                        if self.dups_refuse {
+                            check_tape_dups(self.tape, idx, self.path)?;
+                        }
+                        let tgt =
+                            resolve_cst_target(*fmt, prov, cid_counts, idx, edit_steps, &pstr)?;
+                        self.acc.record_drop(&pstr);
+                        ops.push((tgt, None));
+                        return Ok(());
+                    }
+                }
+                AnonClass::Redact if !matches!(node.kind(), Some(NodeKind::String)) => {
+                    if self.dups_refuse {
+                        check_tape_dups(self.tape, idx, self.path)?;
+                    }
+                    return self.emit_replacement(
+                        idx,
+                        rule.class.name(),
+                        false,
+                        ValueSpec::String(String::from("[REDACTED]")),
+                        |out| {
+                            out.extend_from_slice(b"\"[REDACTED]\"");
+                        },
+                    );
+                }
+                AnonClass::Token
+                    if matches!(node.kind(), Some(NodeKind::Object | NodeKind::Array)) =>
+                {
+                    return Err(AnonymizeError::Edit(format!(
+                        "cannot apply token class to container node at '{pstr}' (fail-closed)"
+                    )));
+                }
+                AnonClass::Keep => {
+                    if self.dups_refuse {
+                        check_tape_dups(self.tape, idx, self.path)?;
+                    }
+                    let tape = self.tape;
+                    self.push_json(|out| emit_raw_tape_json(tape, idx, out));
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
+        match node.kind() {
+            Some(NodeKind::Object) => {
+                self.push_json(|out| out.push(b'{'));
+                let (end, mut cur, mut first) = (self.tape.next_sibling(idx), idx + 1, true);
+                let mut seen_keys = self.dups_refuse.then(alloc::collections::BTreeSet::new);
+                while cur < end {
+                    let key = tape_str(self.tape, cur).unwrap_or_default();
+                    let val_idx = cur + 1;
+                    if let Some(ref mut sk) = seen_keys
+                        && !sk.insert(key.clone())
+                    {
+                        self.path.push(key);
+                        let dup = format_rule_path(self.path);
+                        self.path.pop();
+                        return Err(AnonymizeError::DuplicateKey(dup));
+                    }
+                    self.path.push(key.clone());
+                    let res = self.walk_child(val_idx, OwnedEditStep::Key(key), &mut first);
+                    self.path.pop();
+                    res?;
+                    cur = self.tape.next_sibling(val_idx);
+                }
+                self.push_json(|out| out.push(b'}'));
+            }
+            Some(NodeKind::Array) => {
+                self.push_json(|out| out.push(b'['));
+                let (end, mut cur, mut arr_idx, mut first) =
+                    (self.tape.next_sibling(idx), idx + 1, 0usize, true);
+                self.path.push(String::from("*"));
+                while cur < end {
+                    let res = self.walk_child(cur, OwnedEditStep::Index(arr_idx), &mut first);
+                    if res.is_err() {
+                        self.path.pop();
+                        return res;
+                    }
+                    arr_idx += 1;
+                    cur = self.tape.next_sibling(cur);
+                }
+                self.path.pop();
+                self.push_json(|out| out.push(b']'));
+            }
+            Some(NodeKind::String) => {
+                let raw = tape_str(self.tape, idx);
+                if let Some(rule) = self.anon.match_rule(self.path).cloned() {
+                    self.check_cst_target(idx)?;
+                    if raw.is_some() || matches!(self.mode, TapeWalkMode::Json { .. }) {
+                        let (rep, na, cl, changed) = self.anon.transform_str_with_status(
+                            &rule,
+                            self.path,
+                            raw.as_deref().unwrap_or(""),
+                            self.entity_val,
+                        );
+                        self.acc.warned_na_phone |= na;
+                        match rep {
+                            Some(v) if changed => self.emit_replacement(
+                                idx,
+                                rule.class.name(),
+                                cl,
+                                ValueSpec::String(v.clone()),
+                                |out| {
+                                    push_json_str(out, &v);
+                                },
+                            )?,
+                            Some(v) => self.push_json(|out| push_json_str(out, &v)),
+                            None => self.push_json(|out| out.extend_from_slice(b"null")),
+                        }
+                    }
+                } else {
+                    self.push_json(|out| push_json_str(out, raw.as_deref().unwrap_or("")));
+                }
+            }
+            Some(NodeKind::Null | NodeKind::False | NodeKind::True) => {
+                let lit = match node.kind() {
+                    Some(NodeKind::True) => "true",
+                    Some(NodeKind::False) => "false",
+                    _ => "null",
+                };
+                if let Some(rule) = self.anon.match_rule(self.path).cloned()
+                    && rule.class == AnonClass::Token
+                {
+                    let tok =
+                        anon_token(&self.anon.key, &self.anon.scope_for(&rule, self.path), lit);
+                    self.emit_replacement(
+                        idx,
+                        rule.class.name(),
+                        false,
+                        ValueSpec::String(tok.clone()),
+                        |out| {
+                            push_json_str(out, &tok);
+                        },
+                    )?;
+                } else {
+                    self.push_json(|out| out.extend_from_slice(lit.as_bytes()));
+                }
+            }
+            Some(NodeKind::Date32 | NodeKind::Timestamp64) => {
+                if let TapeWalkMode::Cst { fmt, .. } = &self.mode {
+                    let fmt = *fmt;
+                    if let Some(rule) = self.anon.match_rule(self.path).cloned()
+                        && let Some(raw_dt) = tape_scalar_str(self.tape, idx)
+                    {
+                        self.check_cst_target(idx)?;
+                        match rule.class {
+                            AnonClass::DateShift { max_days } => {
+                                let shift = self.anon.date_shift_for(
+                                    &rule,
+                                    self.path,
+                                    max_days,
+                                    self.entity_val,
+                                );
+                                if let Some((shifted, clamped)) = anon_date_shift(&raw_dt, shift) {
+                                    let spec = if fmt == FormatId::Toml {
+                                        ValueSpec::Raw(shifted)
+                                    } else {
+                                        ValueSpec::String(shifted)
+                                    };
+                                    self.emit_replacement(
+                                        idx,
+                                        rule.class.name(),
+                                        clamped,
+                                        spec,
+                                        |_| {},
+                                    )?;
+                                }
+                            }
+                            AnonClass::Token => {
+                                let tok = anon_token(
+                                    &self.anon.key,
+                                    &self.anon.scope_for(&rule, self.path),
+                                    &raw_dt,
+                                );
+                                self.emit_replacement(
+                                    idx,
+                                    rule.class.name(),
+                                    false,
+                                    ValueSpec::String(tok),
+                                    |_| {},
+                                )?;
+                            }
+                            _ => {}
+                        }
+                    }
+                } else {
+                    self.push_json(|out| out.extend_from_slice(b"null"));
+                }
+            }
+            Some(NodeKind::Number | NodeKind::Int | NodeKind::Uint | NodeKind::Float) => {
+                let rule = self.anon.match_rule(self.path).cloned();
+                let raw_num = tape_scalar_str(self.tape, idx);
+                let transformed =
+                    rule.as_ref()
+                        .zip(raw_num.as_deref())
+                        .and_then(|(r, raw)| match r.class {
+                            AnonClass::NumericBucket { width } => canonicalize_number(raw)
+                                .parse::<f64>()
+                                .ok()
+                                .and_then(|x| anon_numeric_bucket(x, width))
+                                .map(Ok),
+                            AnonClass::NumericJitter { rel } => anon_numeric_jitter(
+                                &self.anon.key,
+                                &self.anon.scope_for(r, self.path),
+                                raw,
+                                rel,
+                            )
+                            .map(Ok),
+                            AnonClass::Token => Some(Err(anon_token(
+                                &self.anon.key,
+                                &self.anon.scope_for(r, self.path),
+                                &canonicalize_number(raw),
+                            ))),
+                            _ => None,
+                        });
+                if let Some(rule) = rule {
+                    self.check_cst_target(idx)?;
+                    if let Some(res) = transformed {
+                        let (spec, json_txt) = match res {
+                            Ok(v) => (float_to_value_spec(v), Ok(format_float_clean(v))),
+                            Err(tok) => (ValueSpec::String(tok.clone()), Err(tok)),
+                        };
+                        return self.emit_replacement(idx, rule.class.name(), false, spec, |out| {
+                            match &json_txt {
+                                Ok(s) => out.extend_from_slice(s.as_bytes()),
+                                Err(tok) => push_json_str(out, tok),
+                            }
+                        });
+                    }
+                }
+                self.push_json(|out| {
+                    out.extend_from_slice(raw_num.as_deref().unwrap_or("0").as_bytes())
+                });
+            }
+            _ => self.push_json(|out| out.extend_from_slice(b"null")),
+        }
+        Ok(())
+    }
 }
 
 fn float_to_value_spec(v: f64) -> ValueSpec {

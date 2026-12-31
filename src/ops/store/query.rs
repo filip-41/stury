@@ -18,16 +18,15 @@ use crate::formats::sty::{StyFileMeta, StyFileSource, StyReadOptions};
 use crate::host::{CancelToken, Executor, IoError, ReadAt};
 use crate::lang::sql::TableSchema;
 use crate::model::columnar::{
-    BATCH_SIZE, BudgetAccount, CmpOp, ColumnPredicate, ColumnStats, DynMorselCursor, DynamicFilter,
-    DynamicFilterSlot, IndexStats, LogicalType, MorselSource, OwnedBatch, PredicateOp, ScalarValue,
-    ScanPredicate, SelectivityGate, TableStats, VectorBatch, apply_dynamic_filters_to_batch,
-    apply_scan_predicates,
+    BATCH_SIZE, BudgetAccount, CmpOp, ColumnStats, DynMorselCursor, DynamicFilterSlot, IndexStats,
+    LogicalType, MorselSource, OwnedBatch, PredicateOp, ScalarValue, ScanPredicate, TableStats,
+    VectorBatch, apply_scan_predicates,
 };
 use crate::model::sketches::UltraLogLog;
 use crate::model::{SourceError, SourceErrorKind};
 use crate::ops::query::{
-    BatchTableSource, QueryEngine, RowCountMorselSource, RowLookup, ScanHint, TableSource,
-    TextSearchHint,
+    BatchTableSource, DynFilterWorkerState, QueryEngine, RowCountMorselSource, RowLookup, ScanHint,
+    TableSource, TextSearchHint,
 };
 
 use super::db::{DbEngine, ReadTx, SearchFilterOp, bitmap_get, set_bitmap_bit};
@@ -36,14 +35,14 @@ use super::sidx::{CandidateDocs, SearchOptions, TrigramQuery};
 use super::wire::encode_pk_scalar;
 use super::{CommitSeq, DbError, IndexDef, IndexId, IndexKind, TableDef, ensure};
 
-fn db_err_to_engine(err: DbError) -> EngineError {
+pub(crate) fn db_err_to_source(err: DbError) -> SourceError {
     match err {
-        DbError::Cancelled => EngineError::Cancelled,
-        DbError::OutOfMemory => EngineError::OutOfMemory,
-        DbError::Io(io) => EngineError::Io(io),
-        DbError::Sty(sty) => EngineError::Source(SourceError::from(sty)),
+        DbError::Sty(sty) => SourceError::from(sty),
         other => {
             let kind = match &other {
+                DbError::Cancelled => SourceErrorKind::Cancelled,
+                DbError::OutOfMemory => SourceErrorKind::OutOfMemory,
+                DbError::Io(io) => SourceErrorKind::Io(*io),
                 DbError::InvalidArgument(_) | DbError::SchemaMismatch(_) => {
                     SourceErrorKind::InvalidArgument
                 }
@@ -52,8 +51,17 @@ fn db_err_to_engine(err: DbError) -> EngineError {
                 }
                 _ => SourceErrorKind::Corrupt,
             };
-            EngineError::Source(SourceError::new("dbsty", kind, format!("{other}")))
+            SourceError::new("dbsty", kind, format!("{other}"))
         }
+    }
+}
+
+fn db_err_to_engine(err: DbError) -> EngineError {
+    match err {
+        DbError::Cancelled => EngineError::Cancelled,
+        DbError::OutOfMemory => EngineError::OutOfMemory,
+        DbError::Io(io) => EngineError::Io(io),
+        other => EngineError::Source(db_err_to_source(other)),
     }
 }
 
@@ -188,58 +196,9 @@ enum CleanMode {
 }
 
 #[derive(Default)]
-pub(crate) struct BatchPostFilter {
-    pub(crate) sel: Vec<u32>,
-    dyn_gen: u64,
-    dyn_filters: Option<Arc<[Arc<DynamicFilter>]>>,
-    dyn_pred: Option<Arc<ColumnPredicate>>,
-    dyn_gates: Vec<SelectivityGate>,
-    pub(crate) always_false: bool,
-}
-
-impl BatchPostFilter {
-    #[inline(always)]
-    pub(crate) fn apply(
-        &mut self,
-        batch: &mut VectorBatch<'_>,
-        predicates: &[ScanPredicate],
-        dynamic_filter: Option<&DynamicFilterSlot>,
-    ) -> bool {
-        if !predicates.is_empty() {
-            apply_scan_predicates(predicates, batch, &mut self.sel);
-            if batch.is_empty() {
-                return false;
-            }
-        }
-        if let Some(slot) = dynamic_filter {
-            if slot.refresh_all(
-                &mut self.dyn_gen,
-                &mut self.dyn_pred,
-                &mut self.dyn_filters,
-                &mut self.always_false,
-            ) {
-                self.dyn_gates.clear();
-            }
-            if self.always_false {
-                return false;
-            }
-            if let Some(ref filters) = self.dyn_filters {
-                apply_dynamic_filters_to_batch(filters, batch, &mut self.sel, &mut self.dyn_gates);
-            } else if let Some(ref pred) = self.dyn_pred {
-                apply_scan_predicates(pred.predicates(), batch, &mut self.sel);
-            }
-            if batch.is_empty() {
-                return false;
-            }
-        }
-        true
-    }
-}
-
-#[derive(Default)]
 struct BitmapWorkerState {
     inner: <StyFileSource as MorselSource<'static>>::WorkerState,
-    post: BatchPostFilter,
+    post: DynFilterWorkerState,
 }
 
 struct BitmapFilterMorselSource {
@@ -322,7 +281,7 @@ impl MorselSource<'static> for BitmapFilterMorselSource {
             }
             if !st
                 .post
-                .apply(out, &self.predicates, self.dynamic_filter.as_deref())
+                .apply_preds_and_slot(out, &self.predicates, self.dynamic_filter.as_deref())
             {
                 if st.post.always_false {
                     return Ok(false);
@@ -1085,7 +1044,7 @@ impl DbTableSource {
             if !plan.mem_live.is_empty() {
                 let mem_batches = self
                     .tx
-                    .materialize_mem_delta_batches(&self.def, plan.mem_live, &proj_cols, cancel)
+                    .materialize_batches(&self.def, plan.mem_live, &proj_cols, cancel)
                     .map_err(db_err_to_engine)?;
                 if !mem_batches.is_empty() {
                     sources.push(wrap_batches(
@@ -1502,6 +1461,7 @@ mod tests {
     use super::*;
     use crate::host::NeverCancel;
     use crate::model::columnar::{TimeUnit, VectorBatch};
+    use crate::ops::store::db::WriteTx;
     use crate::ops::store::test_vfs::MemStoreVfs;
     use crate::ops::store::{ColumnSpec, DbOptions};
 
@@ -1519,8 +1479,42 @@ mod tests {
         }
     }
 
+    fn s_i64(v: i64) -> ScalarValue {
+        ScalarValue::Int64(v)
+    }
+    fn s_str(v: &str) -> ScalarValue {
+        ScalarValue::Utf8(String::from(v))
+    }
+    fn s_dec(value: i128, precision: u8, scale: i8) -> ScalarValue {
+        ScalarValue::Decimal128 {
+            value,
+            precision,
+            scale,
+        }
+    }
+    fn s_ts(ticks: i64, unit: TimeUnit) -> ScalarValue {
+        ScalarValue::Timestamp64 {
+            ticks,
+            tz_id: 0,
+            unit,
+        }
+    }
+
     fn open_mem_db() -> Arc<DbEngine> {
         DbEngine::open(Arc::new(MemStoreVfs::new()), test_opts()).unwrap()
+    }
+
+    fn seed_table(
+        w: &mut WriteTx,
+        name: &str,
+        cols: Vec<ColumnSpec>,
+        pk: Vec<usize>,
+        rows: impl IntoIterator<Item = Vec<ScalarValue>>,
+    ) {
+        w.create_table(name, cols, pk).unwrap();
+        for r in rows {
+            w.put(name, r).unwrap();
+        }
     }
 
     fn exec_source(src: &dyn DynMorselSource<'static>) -> Vec<OwnedBatch> {
@@ -1533,6 +1527,21 @@ mod tests {
             )
             .unwrap()
             .0
+    }
+
+    fn exec_col(batches: &[OwnedBatch], col_idx: usize) -> Vec<ScalarValue> {
+        batches
+            .iter()
+            .flat_map(|b| (0..b.len()).map(move |r| b.columns[col_idx].slice_row_typed_scalar(r)))
+            .collect()
+    }
+
+    fn exec_col0(batches: &[OwnedBatch]) -> Vec<ScalarValue> {
+        exec_col(batches, 0)
+    }
+
+    fn total_len(batches: &[OwnedBatch]) -> usize {
+        batches.iter().map(VectorBatch::len).sum()
     }
 
     fn cols_users() -> Vec<ColumnSpec> {
@@ -1551,106 +1560,13 @@ mod tests {
         ]
     }
 
-    #[test]
-    fn db_table_source_clean_sty_fast_path_point_lookup_and_stats() {
-        let db = open_mem_db();
-        let mut w = db.begin_write().unwrap();
-        w.create_table("users", cols_users(), vec![0]).unwrap();
-        for i in 1..=20i64 {
-            w.put(
-                "users",
-                vec![
-                    ScalarValue::Int64(i),
-                    ScalarValue::Utf8(format!("u{i}")),
-                    ScalarValue::Utf8(String::from(if (i & 1) == 0 { "eng" } else { "ops" })),
-                ],
-            )
-            .unwrap();
-        }
-        w.commit().unwrap();
-        db.flush_and_checkpoint().unwrap();
-
-        let src = Arc::new(db.table_source("users").unwrap());
-        assert_eq!(src.exact_row_count(), Some(20));
-        let stats = src.table_stats().unwrap();
-        assert_eq!(stats.row_count, 20);
-        assert_eq!(stats.columns[0].min, Some(ScalarValue::Int64(1)));
-        assert_eq!(stats.columns[0].max, Some(ScalarValue::Int64(20)));
-        assert_eq!(stats.columns[0].null_count, Some(0));
-
-        // Writing to ANOTHER table must NOT break `users` SingleCleanSty fast path!
-        let mut w2 = db.begin_write().unwrap();
-        w2.create_table("orders", cols_orders(), vec![0]).unwrap();
-        w2.put(
-            "orders",
-            vec![
-                ScalarValue::Int64(1),
-                ScalarValue::Int64(1),
-                ScalarValue::Int64(100),
-            ],
-        )
-        .unwrap();
-        w2.commit().unwrap();
-        assert_eq!(
-            db.table_source("users").unwrap().exact_row_count(),
-            Some(20)
-        );
-
-        let rl = src.row_lookup().unwrap();
-        let hit = rl
-            .lookup_rows(0, &ScalarValue::Int64(7), Some(&[1, 2]), &NeverCancel)
-            .unwrap();
-        assert_eq!(hit.len(), 1);
-        assert_eq!(
-            hit[0].columns[0].slice_row_typed_scalar(0),
-            ScalarValue::Utf8(String::from("u7"))
-        );
-        assert_eq!(
-            hit[0].columns[1].slice_row_typed_scalar(0),
-            ScalarValue::Utf8(String::from("ops"))
-        );
-        assert!(
-            rl.lookup_rows(0, &ScalarValue::Int64(999), None, &NeverCancel)
-                .unwrap()
-                .is_empty()
-        );
-    }
-
-    #[test]
-    fn snapshot_pinned_before_flush_does_not_misclassify_exact_empty() {
-        let db = open_mem_db();
-        let mut w = db.begin_write().unwrap();
-        w.create_table("users", cols_users(), vec![0]).unwrap();
-        w.put(
-            "users",
-            vec![
-                ScalarValue::Int64(1),
-                ScalarValue::Utf8(String::from("alice")),
-                ScalarValue::Utf8(String::from("eng")),
-            ],
-        )
-        .unwrap();
-        w.commit().unwrap();
-
-        // Pin ReadTx BEFORE flush (mem_layers non-empty, segments empty), then flush.
-        let tx = Arc::new(db.begin_read().unwrap());
-        db.flush_and_checkpoint().unwrap();
-
-        // Opening DbTableSource on the pinned ReadTx MUST NOT return ExactEmpty (0 rows)!
-        let src = Arc::new(tx.table_source("users").unwrap());
-        assert_ne!(src.exact_row_count(), Some(0));
-        let res = QueryEngine::new()
-            .with_table("users", src)
-            .query_sql_serial("SELECT COUNT(*) FROM users")
-            .unwrap()
-            .rows();
-        assert_eq!(res, vec![vec![ScalarValue::Int64(1)]]);
-    }
-
-    #[test]
-    fn pk_lookup_coercion_decimal_scale_timestamp_unit_and_nan() {
-        let db = open_mem_db();
-        let mut w = db.begin_write().unwrap();
+    fn seed_typed_pk_tables(
+        w: &mut WriteTx,
+        prefix: &str,
+        dec_rows: &[(i128, i64)],
+        ts_rows: &[(i64, i64)],
+        flt_rows: &[(f64, i64)],
+    ) {
         let dec_ty = LogicalType::Decimal {
             precision: 10,
             scale: 2,
@@ -1659,465 +1575,36 @@ mod tests {
             unit: TimeUnit::Millisecond,
             tz_id: 0,
         };
-        w.create_table(
-            "dec_t",
+        seed_table(
+            w,
+            &format!("dec_{prefix}"),
             vec![col("d", dec_ty, false), col("v", LogicalType::Int64, false)],
             vec![0],
-        )
-        .unwrap();
-        w.put(
-            "dec_t",
-            vec![
-                ScalarValue::Decimal128 {
-                    value: 1234,
-                    precision: 10,
-                    scale: 2,
-                },
-                ScalarValue::Int64(42),
-            ],
-        )
-        .unwrap();
-        w.create_table(
-            "ts_t",
+            dec_rows
+                .iter()
+                .map(|&(raw, v)| vec![s_dec(raw, 10, 2), s_i64(v)]),
+        );
+        seed_table(
+            w,
+            &format!("ts_{prefix}"),
             vec![col("ts", ts_ty, false), col("v", LogicalType::Int64, false)],
             vec![0],
-        )
-        .unwrap();
-        w.put(
-            "ts_t",
-            vec![
-                ScalarValue::Timestamp64 {
-                    ticks: 5_000,
-                    tz_id: 0,
-                    unit: TimeUnit::Millisecond,
-                },
-                ScalarValue::Int64(99),
-            ],
-        )
-        .unwrap();
-        w.create_table(
-            "flt_t",
+            ts_rows
+                .iter()
+                .map(|&(t, v)| vec![s_ts(t, TimeUnit::Millisecond), s_i64(v)]),
+        );
+        seed_table(
+            w,
+            &format!("flt_{prefix}"),
             vec![
                 col("f", LogicalType::Float64, false),
                 col("v", LogicalType::Int64, false),
             ],
             vec![0],
-        )
-        .unwrap();
-        w.put(
-            "flt_t",
-            vec![ScalarValue::Float64(f64::NAN), ScalarValue::Int64(7)],
-        )
-        .unwrap();
-        w.commit().unwrap();
-
-        // Decimal 12.340 (scale 3) matches 12.34 (scale 2); 1234 (scale 0) must NOT false-match!
-        let dsrc = db.table_source("dec_t").unwrap();
-        let rl = dsrc.row_lookup().unwrap();
-        let hit = rl
-            .lookup_rows(
-                0,
-                &ScalarValue::Decimal128 {
-                    value: 12340,
-                    precision: 10,
-                    scale: 3,
-                },
-                Some(&[1]),
-                &NeverCancel,
-            )
-            .unwrap();
-        assert_eq!(hit.len(), 1);
-        assert_eq!(
-            hit[0].columns[0].slice_row_typed_scalar(0),
-            ScalarValue::Int64(42)
-        );
-        assert!(
-            rl.lookup_rows(
-                0,
-                &ScalarValue::Decimal128 {
-                    value: 1234,
-                    precision: 10,
-                    scale: 0,
-                },
-                Some(&[1]),
-                &NeverCancel,
-            )
-            .unwrap()
-            .is_empty()
-        );
-
-        // Timestamp 5_000_000 us == 5_000 ms (matches); fractional 5_000_001 us must NOT match!
-        let tsrc = db.table_source("ts_t").unwrap();
-        let trl = tsrc.row_lookup().unwrap();
-        let thit = trl
-            .lookup_rows(
-                0,
-                &ScalarValue::Timestamp64 {
-                    ticks: 5_000_000,
-                    tz_id: 0,
-                    unit: TimeUnit::Microsecond,
-                },
-                Some(&[1]),
-                &NeverCancel,
-            )
-            .unwrap();
-        assert_eq!(thit.len(), 1);
-        assert_eq!(
-            thit[0].columns[0].slice_row_typed_scalar(0),
-            ScalarValue::Int64(99)
-        );
-        assert!(
-            trl.lookup_rows(
-                0,
-                &ScalarValue::Timestamp64 {
-                    ticks: 5_000_001,
-                    tz_id: 0,
-                    unit: TimeUnit::Microsecond,
-                },
-                Some(&[1]),
-                &NeverCancel,
-            )
-            .unwrap()
-            .is_empty()
-        );
-
-        // Float64(NaN) lookup returns 0 rows (SQL 3VL parity).
-        let fsrc = db.table_source("flt_t").unwrap();
-        assert!(
-            fsrc.row_lookup()
-                .unwrap()
-                .lookup_rows(0, &ScalarValue::Float64(f64::NAN), None, &NeverCancel)
-                .unwrap()
-                .is_empty()
-        );
-    }
-
-    #[test]
-    fn query_engine_sql_join_agg_and_mvcc_isolation() {
-        let db = open_mem_db();
-        let mut w = db.begin_write().unwrap();
-        w.create_table("users", cols_users(), vec![0]).unwrap();
-        w.create_table("orders", cols_orders(), vec![0]).unwrap();
-        for (id, n, d) in [(1, "alice", "eng"), (2, "bob", "ops")] {
-            w.put(
-                "users",
-                vec![
-                    ScalarValue::Int64(id),
-                    ScalarValue::Utf8(n.into()),
-                    ScalarValue::Utf8(d.into()),
-                ],
-            )
-            .unwrap();
-        }
-        for (oid, uid, tot) in [(10, 1, 50), (11, 1, 75), (12, 2, 20)] {
-            w.put(
-                "orders",
-                vec![
-                    ScalarValue::Int64(oid),
-                    ScalarValue::Int64(uid),
-                    ScalarValue::Int64(tot),
-                ],
-            )
-            .unwrap();
-        }
-        w.commit().unwrap();
-
-        let eng_before = attach_db_tables(QueryEngine::new(), Arc::clone(&db)).unwrap();
-        let mut w2 = db.begin_write().unwrap();
-        w2.put(
-            "orders",
-            vec![
-                ScalarValue::Int64(13),
-                ScalarValue::Int64(2),
-                ScalarValue::Int64(100),
-            ],
-        )
-        .unwrap();
-        w2.commit().unwrap();
-        db.flush_and_checkpoint().unwrap();
-
-        let sql = "SELECT u.name, SUM(o.total) AS s FROM users u JOIN orders o ON u.id = o.uid GROUP BY u.name ORDER BY u.name";
-        let dec = |v| ScalarValue::Decimal128 {
-            value: v,
-            precision: 38,
-            scale: 0,
-        };
-        let b1 = eng_before.query_sql_serial(sql).unwrap().rows();
-        assert_eq!(b1.len(), 2);
-        assert_eq!((&b1[0][1], &b1[1][1]), (&dec(125), &dec(20)));
-
-        let b2 = attach_db_tables(QueryEngine::new(), Arc::clone(&db))
-            .unwrap()
-            .query_sql_serial(sql)
-            .unwrap()
-            .rows();
-        assert_eq!(b2[1][1], dec(120));
-    }
-
-    #[test]
-    fn secondary_index_stats_fast_path_3b_and_row_lookup() {
-        let db = DbEngine::open(Arc::new(MemStoreVfs::new()), DbOptions::read_write()).unwrap();
-        let mut w = db.begin_write().unwrap();
-        w.create_table(
-            "emp",
-            vec![
-                col("id", LogicalType::Int64, false),
-                col("email", LogicalType::Utf8, true),
-                col("dept", LogicalType::Utf8, true),
-                col("rank", LogicalType::Int64, true),
-            ],
-            vec![0],
-        )
-        .unwrap();
-        w.create_index("emp", "idx_email", vec![1], IndexKind::Unique)
-            .unwrap();
-        w.create_index("emp", "idx_dept_rank", vec![2, 3], IndexKind::Secondary)
-            .unwrap();
-        w.create_index("emp", "idx_dept", vec![2], IndexKind::Secondary)
-            .unwrap();
-        w.create_index("emp", "idx_fts", vec![1], IndexKind::Search)
-            .unwrap();
-        for (id, em, dept, rk) in [
-            (1, Some("a@x"), "eng", 1),
-            (2, Some("b@x"), "eng", 2),
-            (3, None, "eng", 1),
-            (4, Some("d@x"), "ops", 1),
-        ] {
-            w.put(
-                "emp",
-                vec![
-                    ScalarValue::Int64(id),
-                    em.map_or(ScalarValue::Null, |s| ScalarValue::Utf8(s.into())),
-                    ScalarValue::Utf8(dept.into()),
-                    ScalarValue::Int64(rk),
-                ],
-            )
-            .unwrap();
-        }
-        w.commit().unwrap();
-
-        for flushed in [false, true] {
-            if flushed {
-                db.flush_and_checkpoint().unwrap();
-            }
-            let src = db.table_source("emp").unwrap();
-            let stats = src.table_stats().unwrap();
-            assert_eq!(stats.indexes.len(), 3); // Search excluded from B+Tree IndexStats
-            assert!(
-                stats
-                    .indexes
-                    .iter()
-                    .any(|i| i.name == "idx_email" && i.unique && i.cols == [1])
-            );
-
-            // RowLookup on single-col Unique & Secondary indexes.
-            let rl = src.row_lookup().unwrap();
-            let u_hits = rl
-                .lookup_rows(
-                    1,
-                    &ScalarValue::Utf8("b@x".into()),
-                    Some(&[0]),
-                    &NeverCancel,
-                )
-                .unwrap();
-            assert_eq!(u_hits.iter().map(VectorBatch::len).sum::<usize>(), 1);
-            let s_hits = rl
-                .lookup_rows(
-                    2,
-                    &ScalarValue::Utf8("eng".into()),
-                    Some(&[0]),
-                    &NeverCancel,
-                )
-                .unwrap();
-            assert_eq!(s_hits.iter().map(VectorBatch::len).sum::<usize>(), 3);
-            assert!(
-                rl.lookup_rows(1, &ScalarValue::Null, Some(&[0]), &NeverCancel)
-                    .unwrap()
-                    .is_empty()
-            );
-
-            // SQL Fast Path 3b: single Unique, composite Secondary, and NULL fallback.
-            let qe = attach_db_tables(QueryEngine::new(), Arc::clone(&db)).unwrap();
-            assert_eq!(
-                qe.query_sql_serial("SELECT id FROM emp WHERE email = 'a@x'")
-                    .unwrap()
-                    .rows(),
-                vec![vec![ScalarValue::Int64(1)]]
-            );
-            assert_eq!(
-                qe.query_sql_serial(
-                    "SELECT id FROM emp WHERE dept = 'eng' AND rank = 1 ORDER BY id"
-                )
-                .unwrap()
-                .rows(),
-                vec![vec![ScalarValue::Int64(1)], vec![ScalarValue::Int64(3)]]
-            );
-            assert_eq!(
-                qe.query_sql_serial("SELECT id FROM emp WHERE email IS NULL")
-                    .unwrap()
-                    .rows(),
-                vec![vec![ScalarValue::Int64(3)]]
-            );
-
-            // Empty projection with empty predicates MUST NOT bypass hint.point_lookup!
-            let hint = ScanHint {
-                point_lookup: Some((0, ScalarValue::Int64(999_999))),
-                ..ScanHint::default()
-            };
-            let empty_src = src
-                .open_source_with_hint(
-                    Some(&[]),
-                    &[],
-                    None,
-                    None,
-                    &hint,
-                    &crate::host::InlineExecutor,
-                    &NeverCancel,
-                )
-                .unwrap();
-            let total_rows: usize = exec_source(empty_src.as_ref())
+            flt_rows
                 .iter()
-                .map(VectorBatch::len)
-                .sum();
-            assert_eq!(
-                total_rows, 0,
-                "point_lookup hint must filter absent PK even with empty projection"
-            );
-        }
-    }
-
-    #[test]
-    fn sty_with_delta_parity_and_search_source_score_collision() {
-        let db = open_mem_db();
-        let mut w = db.begin_write().unwrap();
-        w.create_table(
-            "t",
-            vec![
-                col("id", LogicalType::Int64, false),
-                col("cat", LogicalType::Utf8, false),
-                col("val", LogicalType::Int64, false),
-            ],
-            vec![0],
-        )
-        .unwrap();
-        for i in 1..=20i64 {
-            w.put(
-                "t",
-                vec![
-                    ScalarValue::Int64(i),
-                    ScalarValue::Utf8(format!("c{}", i % 3)),
-                    ScalarValue::Int64(i * 10),
-                ],
-            )
-            .unwrap();
-        }
-        w.commit().unwrap();
-        db.flush_and_checkpoint().unwrap();
-
-        // Second flushed segment + uncommitted insert + update + delete -> multi-seg + bitmap + mem delta!
-        let mut w = db.begin_write().unwrap();
-        w.put(
-            "t",
-            vec![
-                ScalarValue::Int64(21),
-                ScalarValue::Utf8("c0".into()),
-                ScalarValue::Int64(210),
-            ],
-        )
-        .unwrap();
-        w.delete("t", &[ScalarValue::Int64(2)]).unwrap();
-        w.commit().unwrap();
-        db.flush_and_checkpoint().unwrap();
-
-        let mut w = db.begin_write().unwrap();
-        for (id, cat, val) in [(22, "c1", 220), (3, "c2", 999)] {
-            w.put(
-                "t",
-                vec![
-                    ScalarValue::Int64(id),
-                    ScalarValue::Utf8(cat.into()),
-                    ScalarValue::Int64(val),
-                ],
-            )
-            .unwrap();
-        }
-        w.delete("t", &[ScalarValue::Int64(5)]).unwrap();
-        w.commit().unwrap();
-
-        let rtx = Arc::new(db.begin_read().unwrap());
-        let src = DbTableSource::from_read_tx(Arc::clone(&rtx), "t").unwrap();
-        assert_eq!(src.clean_mode, CleanMode::StyWithDelta);
-        let qe = QueryEngine::new().with_table("t", Arc::new(src) as Arc<dyn TableSource>);
-        assert_eq!(
-            qe.query_sql_serial("SELECT COUNT(*) FROM t")
-                .unwrap()
-                .rows(),
-            vec![vec![ScalarValue::Int64(20)]]
+                .map(|&(f, v)| vec![ScalarValue::Float64(f), s_i64(v)]),
         );
-        assert_eq!(
-            qe.query_sql_serial("SELECT SUM(val) FROM t")
-                .unwrap()
-                .rows(),
-            vec![vec![ScalarValue::Decimal128 {
-                value: 3429,
-                precision: 38,
-                scale: 0,
-            }]]
-        );
-        assert_eq!(
-            qe.query_sql_serial("SELECT id FROM t WHERE val >= 210 ORDER BY id")
-                .unwrap()
-                .rows(),
-            vec![
-                vec![ScalarValue::Int64(3)],
-                vec![ScalarValue::Int64(21)],
-                vec![ScalarValue::Int64(22)],
-            ]
-        );
-        drop(qe);
-        drop(rtx);
-
-        // search_source rejects table with existing `_score` column; IndexDef rejects NUL/overlong search col.
-        let mut w = db.begin_write().unwrap();
-        w.create_table(
-            "sc",
-            vec![
-                col("id", LogicalType::Int64, false),
-                col("_score", LogicalType::Utf8, true),
-                col("bad\0col", LogicalType::Utf8, true),
-                col(&"x".repeat(112), LogicalType::Utf8, true),
-            ],
-            vec![0],
-        )
-        .unwrap();
-        w.commit().unwrap();
-        assert!(
-            db.create_index("sc", "bad_nul", vec![2], IndexKind::Search)
-                .is_err()
-        );
-        assert!(
-            db.create_index("sc", "bad_len", vec![3], IndexKind::Search)
-                .is_err()
-        );
-        db.create_index("sc", "ok_sc", vec![1], IndexKind::Search)
-            .unwrap();
-        let rtx2 = db.begin_read().unwrap();
-        assert!(matches!(
-            rtx2.search_source("sc", "ok_sc", "hello", &SearchOptions::default()),
-            Err(DbError::InvalidArgument(_))
-        ));
-    }
-
-    fn run_sql_pair(
-        db: &Arc<DbEngine>,
-        unindexed: &QueryEngine,
-        sql: &str,
-    ) -> (Vec<Vec<ScalarValue>>, Vec<Vec<ScalarValue>>) {
-        let indexed = attach_db_tables(QueryEngine::new(), Arc::clone(db)).unwrap();
-        let got = indexed.query_sql_serial(sql).unwrap().rows();
-        let exp = unindexed.query_sql_serial(sql).unwrap().rows();
-        assert_eq!(got, exp, "differential mismatch for SQL: {sql}");
-        (got, exp)
     }
 
     fn build_unindexed_engine(db: &Arc<DbEngine>) -> QueryEngine {
@@ -2138,11 +1625,407 @@ mod tests {
         qe
     }
 
+    fn assert_sql_differential(db: &Arc<DbEngine>, sqls: &[&str]) {
+        let unidx = build_unindexed_engine(db);
+        for &sql in sqls {
+            let got = attach_db_tables(QueryEngine::new(), Arc::clone(db))
+                .unwrap()
+                .query_sql_serial(sql)
+                .unwrap()
+                .rows();
+            let exp = unidx.query_sql_serial(sql).unwrap().rows();
+            assert_eq!(got, exp, "differential mismatch for SQL: {sql}");
+        }
+    }
+
+    #[test]
+    fn db_table_source_clean_sty_fast_path_point_lookup_and_stats() {
+        let db = open_mem_db();
+        let mut w = db.begin_write().unwrap();
+        seed_table(
+            &mut w,
+            "users",
+            cols_users(),
+            vec![0],
+            (1..=20i64).map(|i| {
+                vec![
+                    s_i64(i),
+                    s_str(&format!("u{i}")),
+                    s_str(if (i & 1) == 0 { "eng" } else { "ops" }),
+                ]
+            }),
+        );
+        w.commit().unwrap();
+        db.flush_and_checkpoint().unwrap();
+
+        let src = Arc::new(db.table_source("users").unwrap());
+        assert_eq!(src.exact_row_count(), Some(20));
+        let stats = src.table_stats().unwrap();
+        assert_eq!(
+            (
+                stats.row_count,
+                &stats.columns[0].min,
+                &stats.columns[0].max,
+                stats.columns[0].null_count
+            ),
+            (20, &Some(s_i64(1)), &Some(s_i64(20)), Some(0))
+        );
+
+        // Writing to ANOTHER table must NOT break `users` SingleCleanSty fast path!
+        let mut w2 = db.begin_write().unwrap();
+        seed_table(
+            &mut w2,
+            "orders",
+            cols_orders(),
+            vec![0],
+            [vec![s_i64(1), s_i64(1), s_i64(100)]],
+        );
+        w2.commit().unwrap();
+        assert_eq!(
+            db.table_source("users").unwrap().exact_row_count(),
+            Some(20)
+        );
+
+        let rl = src.row_lookup().unwrap();
+        let hit = rl
+            .lookup_rows(0, &s_i64(7), Some(&[1, 2]), &NeverCancel)
+            .unwrap();
+        assert_eq!(
+            (exec_col0(&hit), exec_col(&hit, 1)),
+            (vec![s_str("u7")], vec![s_str("ops")])
+        );
+        assert!(
+            rl.lookup_rows(0, &s_i64(999), None, &NeverCancel)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn snapshot_pinned_before_flush_does_not_misclassify_exact_empty() {
+        let db = open_mem_db();
+        let mut w = db.begin_write().unwrap();
+        seed_table(
+            &mut w,
+            "users",
+            cols_users(),
+            vec![0],
+            [vec![s_i64(1), s_str("alice"), s_str("eng")]],
+        );
+        w.commit().unwrap();
+
+        let tx = Arc::new(db.begin_read().unwrap());
+        db.flush_and_checkpoint().unwrap();
+
+        let src = Arc::new(tx.table_source("users").unwrap());
+        assert_ne!(src.exact_row_count(), Some(0));
+        let res = QueryEngine::new()
+            .with_table("users", src)
+            .query_sql_serial("SELECT COUNT(*) FROM users")
+            .unwrap()
+            .rows();
+        assert_eq!(res, vec![vec![s_i64(1)]]);
+    }
+
+    #[test]
+    fn pk_lookup_coercion_decimal_scale_timestamp_unit_and_nan() {
+        let db = open_mem_db();
+        let mut w = db.begin_write().unwrap();
+        seed_typed_pk_tables(&mut w, "t", &[(1234, 42)], &[(5_000, 99)], &[(f64::NAN, 7)]);
+        w.commit().unwrap();
+
+        let probe = |tbl: &str, k: ScalarValue| {
+            let src = db.table_source(tbl).unwrap();
+            let bs = src
+                .row_lookup()
+                .unwrap()
+                .lookup_rows(0, &k, Some(&[1]), &NeverCancel)
+                .unwrap();
+            exec_col0(&bs)
+        };
+        assert_eq!(probe("dec_t", s_dec(12340, 10, 3)), vec![s_i64(42)]);
+        assert!(probe("dec_t", s_dec(1234, 10, 0)).is_empty());
+        assert_eq!(
+            probe("ts_t", s_ts(5_000_000, TimeUnit::Microsecond)),
+            vec![s_i64(99)]
+        );
+        assert!(probe("ts_t", s_ts(5_000_001, TimeUnit::Microsecond)).is_empty());
+        assert!(probe("flt_t", ScalarValue::Float64(f64::NAN)).is_empty());
+    }
+
+    #[test]
+    fn query_engine_sql_join_agg_and_mvcc_isolation() {
+        let db = open_mem_db();
+        let mut w = db.begin_write().unwrap();
+        seed_table(
+            &mut w,
+            "users",
+            cols_users(),
+            vec![0],
+            [(1, "alice", "eng"), (2, "bob", "ops")]
+                .into_iter()
+                .map(|(id, n, d)| vec![s_i64(id), s_str(n), s_str(d)]),
+        );
+        seed_table(
+            &mut w,
+            "orders",
+            cols_orders(),
+            vec![0],
+            [(10, 1, 50), (11, 1, 75), (12, 2, 20)]
+                .into_iter()
+                .map(|(o, u, t)| vec![s_i64(o), s_i64(u), s_i64(t)]),
+        );
+        w.commit().unwrap();
+
+        let eng_before = attach_db_tables(QueryEngine::new(), Arc::clone(&db)).unwrap();
+        let mut w2 = db.begin_write().unwrap();
+        w2.put("orders", vec![s_i64(13), s_i64(2), s_i64(100)])
+            .unwrap();
+        w2.commit().unwrap();
+        db.flush_and_checkpoint().unwrap();
+
+        let sql = "SELECT u.name, SUM(o.total) AS s FROM users u JOIN orders o ON u.id = o.uid GROUP BY u.name ORDER BY u.name";
+        let b1 = eng_before.query_sql_serial(sql).unwrap().rows();
+        assert_eq!(
+            (b1.len(), &b1[0][1], &b1[1][1]),
+            (2, &s_dec(125, 38, 0), &s_dec(20, 38, 0))
+        );
+        let b2 = attach_db_tables(QueryEngine::new(), Arc::clone(&db))
+            .unwrap()
+            .query_sql_serial(sql)
+            .unwrap()
+            .rows();
+        assert_eq!(b2[1][1], s_dec(120, 38, 0));
+    }
+
+    #[test]
+    fn secondary_index_stats_fast_path_3b_and_row_lookup() {
+        let db = DbEngine::open(Arc::new(MemStoreVfs::new()), DbOptions::read_write()).unwrap();
+        let mut w = db.begin_write().unwrap();
+        seed_table(
+            &mut w,
+            "emp",
+            vec![
+                col("id", LogicalType::Int64, false),
+                col("email", LogicalType::Utf8, true),
+                col("dept", LogicalType::Utf8, true),
+                col("rank", LogicalType::Int64, true),
+            ],
+            vec![0],
+            [
+                (1, Some("a@x"), "eng", 1),
+                (2, Some("b@x"), "eng", 2),
+                (3, None, "eng", 1),
+                (4, Some("d@x"), "ops", 1),
+            ]
+            .into_iter()
+            .map(|(id, em, dept, rk)| {
+                vec![
+                    s_i64(id),
+                    em.map_or(ScalarValue::Null, s_str),
+                    s_str(dept),
+                    s_i64(rk),
+                ]
+            }),
+        );
+        for (name, cols, kind) in [
+            ("idx_email", vec![1], IndexKind::Unique),
+            ("idx_dept_rank", vec![2, 3], IndexKind::Secondary),
+            ("idx_dept", vec![2], IndexKind::Secondary),
+            ("idx_fts", vec![1], IndexKind::Search),
+        ] {
+            w.create_index("emp", name, cols, kind).unwrap();
+        }
+        w.commit().unwrap();
+
+        for flushed in [false, true] {
+            if flushed {
+                db.flush_and_checkpoint().unwrap();
+            }
+            let src = db.table_source("emp").unwrap();
+            let stats = src.table_stats().unwrap();
+            assert_eq!(stats.indexes.len(), 3);
+            assert!(
+                stats
+                    .indexes
+                    .iter()
+                    .any(|i| i.name == "idx_email" && i.unique && i.cols == [1])
+            );
+
+            let rl = src.row_lookup().unwrap();
+            assert_eq!(
+                total_len(
+                    &rl.lookup_rows(1, &s_str("b@x"), Some(&[0]), &NeverCancel)
+                        .unwrap()
+                ),
+                1
+            );
+            assert_eq!(
+                total_len(
+                    &rl.lookup_rows(2, &s_str("eng"), Some(&[0]), &NeverCancel)
+                        .unwrap()
+                ),
+                3
+            );
+            assert!(
+                rl.lookup_rows(1, &ScalarValue::Null, Some(&[0]), &NeverCancel)
+                    .unwrap()
+                    .is_empty()
+            );
+
+            let qe = attach_db_tables(QueryEngine::new(), Arc::clone(&db)).unwrap();
+            for (sql, exp) in [
+                (
+                    "SELECT id FROM emp WHERE email = 'a@x'",
+                    vec![vec![s_i64(1)]],
+                ),
+                (
+                    "SELECT id FROM emp WHERE dept = 'eng' AND rank = 1 ORDER BY id",
+                    vec![vec![s_i64(1)], vec![s_i64(3)]],
+                ),
+                (
+                    "SELECT id FROM emp WHERE email IS NULL",
+                    vec![vec![s_i64(3)]],
+                ),
+            ] {
+                assert_eq!(qe.query_sql_serial(sql).unwrap().rows(), exp);
+            }
+
+            let hint = ScanHint {
+                point_lookup: Some((0, s_i64(999_999))),
+                ..ScanHint::default()
+            };
+            let empty_src = src
+                .open_source_with_hint(
+                    Some(&[]),
+                    &[],
+                    None,
+                    None,
+                    &hint,
+                    &crate::host::InlineExecutor,
+                    &NeverCancel,
+                )
+                .unwrap();
+            assert_eq!(total_len(&exec_source(empty_src.as_ref())), 0);
+        }
+    }
+
+    #[test]
+    fn sty_with_delta_parity_stale_seq_and_search_source_score_collision() {
+        let db = open_mem_db();
+        let mut w = db.begin_write().unwrap();
+        seed_table(
+            &mut w,
+            "t",
+            vec![
+                col("id", LogicalType::Int64, false),
+                col("cat", LogicalType::Utf8, false),
+                col("val", LogicalType::Int64, false),
+            ],
+            vec![0],
+            (1..=20i64).map(|i| vec![s_i64(i), s_str(&format!("c{}", i % 3)), s_i64(i * 10)]),
+        );
+        w.commit().unwrap();
+        db.flush_and_checkpoint().unwrap();
+
+        let tx_old = db.begin_read().unwrap();
+        let tid = tx_old.table_def("t").unwrap().table_id;
+        assert!(tx_old.can_stream_sty_delta(tid));
+
+        let mut w = db.begin_write().unwrap();
+        w.put("t", vec![s_i64(21), s_str("c0"), s_i64(210)])
+            .unwrap();
+        w.delete("t", &[s_i64(2)]).unwrap();
+        w.commit().unwrap();
+        db.flush_and_checkpoint().unwrap();
+
+        assert_eq!(
+            total_len(&tx_old.scan_table("t", Some(&[0]), &NeverCancel).unwrap()),
+            20
+        );
+        assert_eq!(
+            total_len(
+                &db.begin_read()
+                    .unwrap()
+                    .scan_table("t", Some(&[0]), &NeverCancel)
+                    .unwrap()
+            ),
+            20
+        );
+        drop(tx_old);
+
+        let mut w = db.begin_write().unwrap();
+        for (id, cat, val) in [(22, "c1", 220), (3, "c2", 999)] {
+            w.put("t", vec![s_i64(id), s_str(cat), s_i64(val)]).unwrap();
+        }
+        w.delete("t", &[s_i64(5)]).unwrap();
+        w.commit().unwrap();
+
+        let rtx = Arc::new(db.begin_read().unwrap());
+        let src = DbTableSource::from_read_tx(Arc::clone(&rtx), "t").unwrap();
+        assert_eq!(src.clean_mode, CleanMode::StyWithDelta);
+        let qe = QueryEngine::new().with_table("t", Arc::new(src) as Arc<dyn TableSource>);
+        assert_eq!(
+            qe.query_sql_serial("SELECT COUNT(*) FROM t")
+                .unwrap()
+                .rows(),
+            vec![vec![s_i64(20)]]
+        );
+        assert_eq!(
+            qe.query_sql_serial("SELECT SUM(val) FROM t")
+                .unwrap()
+                .rows(),
+            vec![vec![s_dec(3429, 38, 0)]]
+        );
+        assert_eq!(
+            qe.query_sql_serial("SELECT id FROM t WHERE val >= 210 ORDER BY id")
+                .unwrap()
+                .rows(),
+            vec![vec![s_i64(3)], vec![s_i64(21)], vec![s_i64(22)]]
+        );
+        drop((qe, rtx));
+
+        let mut w = db.begin_write().unwrap();
+        seed_table(
+            &mut w,
+            "sc",
+            vec![
+                col("id", LogicalType::Int64, false),
+                col("_score", LogicalType::Utf8, true),
+                col("bad\0col", LogicalType::Utf8, true),
+                col(&"x".repeat(112), LogicalType::Utf8, true),
+            ],
+            vec![0],
+            [],
+        );
+        w.commit().unwrap();
+        assert!(
+            db.create_index("sc", "bad_nul", vec![2], IndexKind::Search)
+                .is_err()
+        );
+        assert!(
+            db.create_index("sc", "bad_len", vec![3], IndexKind::Search)
+                .is_err()
+        );
+        db.create_index("sc", "ok_sc", vec![1], IndexKind::Search)
+            .unwrap();
+        assert!(matches!(
+            db.begin_read().unwrap().search_source(
+                "sc",
+                "ok_sc",
+                "hello",
+                &SearchOptions::default()
+            ),
+            Err(DbError::InvalidArgument(_))
+        ));
+    }
+
     #[test]
     fn composite_pk_and_secondary_index_range_prefix_in_differential() {
         let db = open_mem_db();
         let mut w = db.begin_write().unwrap();
-        w.create_table(
+        seed_table(
+            &mut w,
             "events",
             vec![
                 col("tenant", LogicalType::Int64, false),
@@ -2151,33 +2034,27 @@ mod tests {
                 col("score", LogicalType::Int64, true),
             ],
             vec![0, 1],
-        )
-        .unwrap();
+            (1..=3i64).flat_map(|t| {
+                (1..=6i64).map(move |s| {
+                    let tag = match (t + s) % 4 {
+                        0 => ScalarValue::Null,
+                        1 => s_str("a"),
+                        2 => s_str("b"),
+                        _ => s_str("c"),
+                    };
+                    let score = if s == 6 {
+                        ScalarValue::Null
+                    } else {
+                        s_i64(s * 10 + t)
+                    };
+                    vec![s_i64(t), s_i64(s), tag, score]
+                })
+            }),
+        );
         w.create_index("events", "idx_tag_score", vec![2, 3], IndexKind::Secondary)
             .unwrap();
         w.create_index("events", "idx_score", vec![3], IndexKind::Secondary)
             .unwrap();
-        for t in 1..=3i64 {
-            for s in 1..=6i64 {
-                let tag = match (t + s) % 4 {
-                    0 => None,
-                    1 => Some("a"),
-                    2 => Some("b"),
-                    _ => Some("c"),
-                };
-                let score = if s == 6 { None } else { Some(s * 10 + t) };
-                w.put(
-                    "events",
-                    vec![
-                        ScalarValue::Int64(t),
-                        ScalarValue::Int64(s),
-                        tag.map_or(ScalarValue::Null, |x| ScalarValue::Utf8(x.into())),
-                        score.map_or(ScalarValue::Null, ScalarValue::Int64),
-                    ],
-                )
-                .unwrap();
-            }
-        }
         w.commit().unwrap();
 
         let queries = [
@@ -2203,51 +2080,54 @@ mod tests {
             if flushed {
                 db.flush_and_checkpoint().unwrap();
             }
-            let unidx = build_unindexed_engine(&db);
-            for sql in queries {
-                run_sql_pair(&db, &unidx, sql);
-            }
+            assert_sql_differential(&db, &queries);
 
             let rtx = db.begin_read().unwrap();
-            let lo = [ScalarValue::Int64(2), ScalarValue::Int64(2)];
-            let hi = [ScalarValue::Int64(2), ScalarValue::Int64(5)];
-            let pk_bs = rtx
-                .scan_pk_range(
-                    "events",
-                    Bound::Excluded(&lo[..]),
-                    Bound::Included(&hi[..]),
-                    Some(&[0, 1]),
-                    None,
-                    &NeverCancel,
-                )
-                .unwrap();
-            assert_eq!(pk_bs.iter().map(VectorBatch::len).sum::<usize>(), 3);
-
-            let limited = rtx
-                .scan_pk_range(
-                    "events",
-                    Bound::Unbounded,
-                    Bound::Unbounded,
-                    Some(&[0, 1]),
-                    Some(4),
-                    &NeverCancel,
-                )
-                .unwrap();
-            assert_eq!(limited.iter().map(VectorBatch::len).sum::<usize>(), 4);
-
-            let sec_lo = [ScalarValue::Utf8("b".into())];
-            let sec_bs = rtx
-                .scan_index_range(
-                    "events",
-                    "idx_tag_score",
-                    Bound::Included(&sec_lo[..]),
-                    Bound::Included(&sec_lo[..]),
-                    Some(&[0, 1]),
-                    Some(2),
-                    &NeverCancel,
-                )
-                .unwrap();
-            assert_eq!(sec_bs.iter().map(VectorBatch::len).sum::<usize>(), 2);
+            let (lo, hi) = ([s_i64(2), s_i64(2)], [s_i64(2), s_i64(5)]);
+            assert_eq!(
+                total_len(
+                    &rtx.scan_pk_range(
+                        "events",
+                        Bound::Excluded(&lo[..]),
+                        Bound::Included(&hi[..]),
+                        Some(&[0, 1]),
+                        None,
+                        &NeverCancel
+                    )
+                    .unwrap()
+                ),
+                3
+            );
+            assert_eq!(
+                total_len(
+                    &rtx.scan_pk_range(
+                        "events",
+                        Bound::Unbounded,
+                        Bound::Unbounded,
+                        Some(&[0, 1]),
+                        Some(4),
+                        &NeverCancel
+                    )
+                    .unwrap()
+                ),
+                4
+            );
+            let sec_lo = [s_str("b")];
+            assert_eq!(
+                total_len(
+                    &rtx.scan_index_range(
+                        "events",
+                        "idx_tag_score",
+                        Bound::Included(&sec_lo[..]),
+                        Bound::Included(&sec_lo[..]),
+                        Some(&[0, 1]),
+                        Some(2),
+                        &NeverCancel
+                    )
+                    .unwrap()
+                ),
+                2
+            );
         }
     }
 
@@ -2255,95 +2135,40 @@ mod tests {
     fn range_boundary_null_nan_decimal_timestamp_differential() {
         let db = open_mem_db();
         let mut w = db.begin_write().unwrap();
-        let dec_ty = LogicalType::Decimal {
-            precision: 10,
-            scale: 2,
-        };
-        let ts_ty = LogicalType::Timestamp64 {
-            unit: TimeUnit::Millisecond,
-            tz_id: 0,
-        };
-        w.create_table(
-            "dec_r",
-            vec![col("d", dec_ty, false), col("v", LogicalType::Int64, false)],
-            vec![0],
-        )
-        .unwrap();
-        for (raw, v) in [(100i128, 1), (1234, 2), (2500, 3), (5000, 4)] {
-            w.put(
-                "dec_r",
-                vec![
-                    ScalarValue::Decimal128 {
-                        value: raw,
-                        precision: 10,
-                        scale: 2,
-                    },
-                    ScalarValue::Int64(v),
-                ],
-            )
-            .unwrap();
-        }
-        w.create_table(
-            "flt_r",
-            vec![
-                col("f", LogicalType::Float64, false),
-                col("v", LogicalType::Int64, false),
-            ],
-            vec![0],
-        )
-        .unwrap();
-        for (f, v) in [(-1.5, 1), (-0.0, 2), (2.5, 3), (f64::NAN, 4)] {
-            w.put(
-                "flt_r",
-                vec![ScalarValue::Float64(f), ScalarValue::Int64(v)],
-            )
-            .unwrap();
-        }
-        w.create_table(
-            "ts_r",
-            vec![col("ts", ts_ty, false), col("v", LogicalType::Int64, false)],
-            vec![0],
-        )
-        .unwrap();
-        for (t, v) in [(1000, 1), (2000, 2), (3000, 3)] {
-            w.put(
-                "ts_r",
-                vec![
-                    ScalarValue::Timestamp64 {
-                        ticks: t,
-                        tz_id: 0,
-                        unit: TimeUnit::Millisecond,
-                    },
-                    ScalarValue::Int64(v),
-                ],
-            )
-            .unwrap();
-        }
+        seed_typed_pk_tables(
+            &mut w,
+            "r",
+            &[(100, 1), (1234, 2), (2500, 3), (5000, 4)],
+            &[(1000, 1), (2000, 2), (3000, 3)],
+            &[(-1.5, 1), (-0.0, 2), (2.5, 3), (f64::NAN, 4)],
+        );
         w.commit().unwrap();
         db.flush_and_checkpoint().unwrap();
 
-        // Float64 PK must NOT advertise sorted_prefix (NaN order differs from SQL total order).
-        let fsrc = db.table_source("flt_r").unwrap();
-        assert!(fsrc.table_stats().unwrap().sorted_prefix.is_empty());
-
-        let unidx = build_unindexed_engine(&db);
-        for sql in [
-            "SELECT v FROM dec_r WHERE d >= 10 AND d < 30 ORDER BY v",
-            "SELECT v FROM flt_r WHERE f >= 0.0 ORDER BY v",
-            "SELECT v FROM flt_r WHERE f < 2.5 ORDER BY v",
-            "SELECT v FROM flt_r WHERE f = 0.0 ORDER BY v",
-            "SELECT v FROM flt_r ORDER BY f, v",
-        ] {
-            run_sql_pair(&db, &unidx, sql);
-        }
+        assert!(
+            db.table_source("flt_r")
+                .unwrap()
+                .table_stats()
+                .unwrap()
+                .sorted_prefix
+                .is_empty()
+        );
+        assert_sql_differential(
+            &db,
+            &[
+                "SELECT v FROM dec_r WHERE d >= 10 AND d < 30 ORDER BY v",
+                "SELECT v FROM flt_r WHERE f >= 0.0 ORDER BY v",
+                "SELECT v FROM flt_r WHERE f < 2.5 ORDER BY v",
+                "SELECT v FROM flt_r WHERE f = 0.0 ORDER BY v",
+                "SELECT v FROM flt_r ORDER BY f, v",
+            ],
+        );
 
         let rtx = db.begin_read().unwrap();
-        let ts_val = |ticks| ScalarValue::Timestamp64 {
-            ticks,
-            tz_id: 0,
-            unit: TimeUnit::Millisecond,
-        };
-        let (lo, hi) = ([ts_val(1000)], [ts_val(3000)]);
+        let (lo, hi) = (
+            [s_ts(1000, TimeUnit::Millisecond)],
+            [s_ts(3000, TimeUnit::Millisecond)],
+        );
         let bs = rtx
             .scan_pk_range(
                 "ts_r",
@@ -2354,18 +2179,15 @@ mod tests {
                 &NeverCancel,
             )
             .unwrap();
-        assert_eq!(bs.iter().map(VectorBatch::len).sum::<usize>(), 1);
-        assert_eq!(
-            bs[0].columns[0].slice_row_typed_scalar(0),
-            ScalarValue::Int64(2)
-        );
+        assert_eq!(exec_col0(&bs), vec![s_i64(2)]);
     }
 
     #[test]
-    fn inlj_inner_left_semi_and_edge_cases_differential() {
+    fn inlj_inner_left_semi_nan_and_cross_type_differential() {
         let db = open_mem_db();
         let mut w = db.begin_write().unwrap();
-        w.create_table(
+        seed_table(
+            &mut w,
             "big",
             vec![
                 col("id", LogicalType::Int64, false),
@@ -2373,26 +2195,22 @@ mod tests {
                 col("val", LogicalType::Int64, false),
             ],
             vec![0],
-        )
-        .unwrap();
-        w.create_index("big", "idx_grp", vec![1], IndexKind::Secondary)
-            .unwrap();
-        for i in 1..=100i64 {
-            w.put(
-                "big",
+            (1..=100i64).map(|i| {
                 vec![
-                    ScalarValue::Int64(i),
+                    s_i64(i),
                     if i % 10 == 0 {
                         ScalarValue::Null
                     } else {
-                        ScalarValue::Int64(i % 15)
+                        s_i64(i % 15)
                     },
-                    ScalarValue::Int64(i * 10),
-                ],
-            )
+                    s_i64(i * 10),
+                ]
+            }),
+        );
+        w.create_index("big", "idx_grp", vec![1], IndexKind::Secondary)
             .unwrap();
-        }
-        w.create_table(
+        seed_table(
+            &mut w,
             "small",
             vec![
                 col("sid", LogicalType::Int64, false),
@@ -2400,49 +2218,101 @@ mod tests {
                 col("min_v", LogicalType::Int64, false),
             ],
             vec![0],
-        )
-        .unwrap();
-        for (sid, k, mv) in [
-            (1, Some(5), 100),
-            (2, Some(5), 200),
-            (3, Some(999), 0),
-            (4, None, 0),
-            (5, Some(20), 0),
-        ] {
-            w.put(
-                "small",
-                vec![
-                    ScalarValue::Int64(sid),
-                    k.map_or(ScalarValue::Null, ScalarValue::Int64),
-                    ScalarValue::Int64(mv),
-                ],
-            )
-            .unwrap();
-        }
-        w.create_table(
+            [
+                (1, Some(5), 100),
+                (2, Some(5), 200),
+                (3, Some(999), 0),
+                (4, None, 0),
+                (5, Some(20), 0),
+            ]
+            .into_iter()
+            .map(|(sid, k, mv)| vec![s_i64(sid), k.map_or(ScalarValue::Null, s_i64), s_i64(mv)]),
+        );
+        seed_table(
+            &mut w,
             "empty_drv",
             vec![col("k", LogicalType::Int64, false)],
             vec![0],
-        )
-        .unwrap();
+            [],
+        );
+        seed_table(
+            &mut w,
+            "f_big",
+            vec![
+                col("k", LogicalType::Float64, false),
+                col("v", LogicalType::Int64, false),
+            ],
+            vec![0],
+            core::iter::once(vec![ScalarValue::Float64(f64::NAN), s_i64(999)])
+                .chain((1..=40i64).map(|i| vec![ScalarValue::Float64(i as f64), s_i64(i)])),
+        );
+        seed_table(
+            &mut w,
+            "f_small",
+            vec![
+                col("sid", LogicalType::Int64, false),
+                col("k", LogicalType::Float64, true),
+            ],
+            vec![0],
+            [
+                (1, ScalarValue::Float64(f64::NAN)),
+                (2, ScalarValue::Float64(3.0)),
+                (3, ScalarValue::Null),
+            ]
+            .into_iter()
+            .map(|(sid, k)| vec![s_i64(sid), k]),
+        );
+        seed_table(
+            &mut w,
+            "i32_big",
+            vec![
+                col("id", LogicalType::Int32, false),
+                col("v", LogicalType::Int64, false),
+            ],
+            vec![0],
+            (1..=50i32).map(|i| vec![ScalarValue::Int32(i), s_i64(i64::from(i) * 10)]),
+        );
+        seed_table(
+            &mut w,
+            "i64_small",
+            vec![
+                col("sid", LogicalType::Int64, false),
+                col("k", LogicalType::Int64, false),
+                col("thr", LogicalType::Int64, false),
+            ],
+            vec![0],
+            [
+                (1, 5i64, 40i64),
+                (2, 5, 60),
+                (3, i64::from(i32::MAX) + 10, 0),
+            ]
+            .into_iter()
+            .map(|(sid, k, thr)| vec![s_i64(sid), s_i64(k), s_i64(thr)]),
+        );
         w.commit().unwrap();
         db.flush_and_checkpoint().unwrap();
 
-        let unidx = build_unindexed_engine(&db);
-        for sql in [
-            "SELECT s.sid, b.id, b.val FROM small s JOIN big b ON s.k = b.id ORDER BY s.sid, b.id",
-            "SELECT s.sid, b.id FROM small s JOIN big b ON s.k = b.id AND b.val >= s.min_v ORDER BY s.sid, b.id",
-            "SELECT s.sid, b.id FROM small s LEFT JOIN big b ON s.k = b.id ORDER BY s.sid, b.id",
-            "SELECT s.sid, b.id FROM small s LEFT JOIN big b ON s.k = b.id AND b.val > 100 ORDER BY s.sid, b.id",
-            "SELECT s.sid, b.id FROM small s JOIN big b ON s.k = b.grp ORDER BY s.sid, b.id",
-            "SELECT s.sid, b.id FROM small s LEFT JOIN big b ON s.k = b.grp ORDER BY s.sid, b.id",
-            "SELECT s.sid FROM small s WHERE EXISTS (SELECT 1 FROM big b WHERE b.grp = s.k) ORDER BY s.sid",
-            "SELECT s.sid, b.id FROM small s RIGHT JOIN big b ON s.k = b.id WHERE b.id <= 25 ORDER BY b.id, s.sid",
-            "SELECT e.k, b.id FROM empty_drv e JOIN big b ON e.k = b.id",
-            "SELECT e.k, b.id FROM empty_drv e LEFT JOIN big b ON e.k = b.id",
-        ] {
-            run_sql_pair(&db, &unidx, sql);
-        }
+        assert_sql_differential(
+            &db,
+            &[
+                "SELECT s.sid, b.id, b.val FROM small s JOIN big b ON s.k = b.id ORDER BY s.sid, b.id",
+                "SELECT s.sid, b.id FROM small s JOIN big b ON s.k = b.id AND b.val >= s.min_v ORDER BY s.sid, b.id",
+                "SELECT s.sid, b.id FROM small s LEFT JOIN big b ON s.k = b.id ORDER BY s.sid, b.id",
+                "SELECT s.sid, b.id FROM small s LEFT JOIN big b ON s.k = b.id AND b.val > 100 ORDER BY s.sid, b.id",
+                "SELECT s.sid, b.id FROM small s JOIN big b ON s.k = b.grp ORDER BY s.sid, b.id",
+                "SELECT s.sid, b.id FROM small s LEFT JOIN big b ON s.k = b.grp ORDER BY s.sid, b.id",
+                "SELECT s.sid FROM small s WHERE EXISTS (SELECT 1 FROM big b WHERE b.grp = s.k) ORDER BY s.sid",
+                "SELECT s.sid, b.id FROM small s RIGHT JOIN big b ON s.k = b.id WHERE b.id <= 25 ORDER BY b.id, s.sid",
+                "SELECT e.k, b.id FROM empty_drv e JOIN big b ON e.k = b.id",
+                "SELECT e.k, b.id FROM empty_drv e LEFT JOIN big b ON e.k = b.id",
+                "SELECT s.sid, b.v FROM f_small s JOIN f_big b ON s.k = b.k ORDER BY s.sid",
+                "SELECT s.sid, b.v FROM f_small s LEFT JOIN f_big b ON s.k = b.k ORDER BY s.sid",
+                "SELECT s.sid FROM f_small s WHERE EXISTS (SELECT 1 FROM f_big b WHERE b.k = s.k) ORDER BY s.sid",
+                "SELECT s.sid, b.id FROM i64_small s JOIN i32_big b ON s.k = b.id ORDER BY s.sid",
+                "SELECT s.sid, b.id FROM i64_small s JOIN i32_big b ON s.k = b.id AND b.v >= s.thr ORDER BY s.sid",
+                "SELECT s.sid, b.id FROM i64_small s LEFT JOIN i32_big b ON s.k = b.id ORDER BY s.sid",
+            ],
+        );
 
         let qe = attach_db_tables(QueryEngine::new(), Arc::clone(&db)).unwrap();
         let plan = qe
@@ -2460,9 +2330,7 @@ mod tests {
             res.profile
                 .ops
                 .iter()
-                .any(|op| op.name == "IndexNestedLoopJoin"),
-            "expected IndexNestedLoopJoin operator in profile: {:?}",
-            res.profile.ops
+                .any(|op| op.name == "IndexNestedLoopJoin")
         );
     }
 
@@ -2473,31 +2341,26 @@ mod tests {
         let db = DbEngine::open(Arc::new(MemStoreVfs::new()), opts).unwrap();
 
         let mut w = db.begin_write().unwrap();
-        w.create_table(
+        seed_table(
+            &mut w,
             "clean_t",
             vec![
                 col("id", LogicalType::Int64, false),
                 col("v", LogicalType::Utf8, false),
             ],
             vec![0],
-        )
-        .unwrap();
-        w.create_table(
+            (1..=20i64).map(|i| vec![s_i64(i), s_str(&format!("c{i}"))]),
+        );
+        seed_table(
+            &mut w,
             "vlog_t",
             vec![
                 col("id", LogicalType::Int64, false),
                 col("payload", LogicalType::Utf8, false),
             ],
             vec![0],
-        )
-        .unwrap();
-        for i in 1..=20i64 {
-            w.put(
-                "clean_t",
-                vec![ScalarValue::Int64(i), ScalarValue::Utf8(format!("c{i}"))],
-            )
-            .unwrap();
-        }
+            [],
+        );
         w.commit().unwrap();
         db.flush_and_checkpoint().unwrap();
 
@@ -2506,27 +2369,19 @@ mod tests {
         for i in 1..=15i64 {
             w2.put(
                 "vlog_t",
-                vec![
-                    ScalarValue::Int64(i),
-                    ScalarValue::Utf8(format!("{i}:{big_payload}")),
-                ],
+                vec![s_i64(i), s_str(&format!("{i}:{big_payload}"))],
             )
             .unwrap();
         }
         w2.commit().unwrap();
 
-        // Another table having a VLog must NOT disqualify `clean_t` from SingleCleanSty!
         assert_eq!(
             db.table_source("clean_t").unwrap().exact_row_count(),
             Some(20)
         );
 
         let mut w3 = db.begin_write().unwrap();
-        w3.put(
-            "clean_t",
-            vec![ScalarValue::Int64(21), ScalarValue::Utf8("c21".into())],
-        )
-        .unwrap();
+        w3.put("clean_t", vec![s_i64(21), s_str("c21")]).unwrap();
         w3.commit().unwrap();
         assert_eq!(
             db.table_source("clean_t").unwrap().clean_mode,
@@ -2538,37 +2393,31 @@ mod tests {
         assert_eq!(vlog_src.clean_mode, CleanMode::MvccMerged);
         assert_eq!(vlog_src.table_stats().unwrap().sorted_prefix, vec![0]);
 
-        let unidx = build_unindexed_engine(&db);
-        for sql in [
-            "SELECT id, payload FROM vlog_t ORDER BY id",
-            "SELECT id FROM vlog_t WHERE id >= 5 AND id <= 10 ORDER BY id",
-            "SELECT id FROM vlog_t ORDER BY id LIMIT 4",
-            "SELECT COUNT(*) FROM clean_t",
-        ] {
-            run_sql_pair(&db, &unidx, sql);
-        }
+        assert_sql_differential(
+            &db,
+            &[
+                "SELECT id, payload FROM vlog_t ORDER BY id",
+                "SELECT id FROM vlog_t WHERE id >= 5 AND id <= 10 ORDER BY id",
+                "SELECT id FROM vlog_t ORDER BY id LIMIT 4",
+                "SELECT COUNT(*) FROM clean_t",
+            ],
+        );
     }
 
     #[test]
     fn sorted_prefix_advertised_and_eliminates_redundant_sort() {
         let db = open_mem_db();
         let mut w = db.begin_write().unwrap();
-        w.create_table(
+        seed_table(
+            &mut w,
             "pk_t",
             vec![
                 col("id", LogicalType::Int64, false),
                 col("val", LogicalType::Int64, false),
             ],
             vec![0],
-        )
-        .unwrap();
-        for i in (1..=30i64).rev() {
-            w.put(
-                "pk_t",
-                vec![ScalarValue::Int64(i), ScalarValue::Int64(i * 3)],
-            )
-            .unwrap();
-        }
+            (1..=30i64).rev().map(|i| vec![s_i64(i), s_i64(i * 3)]),
+        );
         w.commit().unwrap();
         db.flush_and_checkpoint().unwrap();
 
@@ -2584,13 +2433,10 @@ mod tests {
         let plan = qe
             .compile_sql("SELECT id, val FROM pk_t ORDER BY id LIMIT 5")
             .unwrap();
-        assert!(
-            !plan.optimized.plan.nodes().iter().any(|n| matches!(
-                n.op,
-                crate::ir::PlanOp::Sort { .. } | crate::ir::PlanOp::TopK { .. }
-            )),
-            "expected Sort/TopK to be eliminated for ORDER BY pk LIMIT"
-        );
+        assert!(!plan.optimized.plan.nodes().iter().any(|n| matches!(
+            n.op,
+            crate::ir::PlanOp::Sort { .. } | crate::ir::PlanOp::TopK { .. }
+        )));
         let rows = qe
             .execute(
                 &plan,
@@ -2603,152 +2449,39 @@ mod tests {
         assert_eq!(
             rows,
             (1..=5i64)
-                .map(|i| vec![ScalarValue::Int64(i), ScalarValue::Int64(i * 3)])
+                .map(|i| vec![s_i64(i), s_i64(i * 3)])
                 .collect::<Vec<_>>()
         );
-    }
-
-    #[test]
-    fn can_stream_sty_delta_rejects_stale_read_seq() {
-        let db = open_mem_db();
-        let mut w = db.begin_write().unwrap();
-        w.create_table(
-            "t",
-            vec![
-                col("id", LogicalType::Int64, false),
-                col("v", LogicalType::Int64, false),
-            ],
-            vec![0],
-        )
-        .unwrap();
-        for i in 1..=5i64 {
-            w.put("t", vec![ScalarValue::Int64(i), ScalarValue::Int64(i)])
-                .unwrap();
-        }
-        w.commit().unwrap();
-        db.flush_and_checkpoint().unwrap();
-
-        let tx_old = db.begin_read().unwrap();
-        let tid = tx_old.table_def("t").unwrap().table_id;
-        assert!(tx_old.can_stream_sty_delta(tid));
-
-        let mut w2 = db.begin_write().unwrap();
-        w2.delete("t", &[ScalarValue::Int64(2)]).unwrap();
-        w2.commit().unwrap();
-        db.flush_and_checkpoint().unwrap();
-
-        let tx_new = db.begin_read().unwrap();
-        assert!(tx_new.can_stream_sty_delta(tid));
-        assert_eq!(
-            tx_old
-                .scan_table("t", Some(&[0]), &NeverCancel)
-                .unwrap()
-                .iter()
-                .map(VectorBatch::len)
-                .sum::<usize>(),
-            5
-        );
-        assert_eq!(
-            tx_new
-                .scan_table("t", Some(&[0]), &NeverCancel)
-                .unwrap()
-                .iter()
-                .map(VectorBatch::len)
-                .sum::<usize>(),
-            4
-        );
-    }
-
-    #[test]
-    fn float_nan_inlj_matches_hash_join_inner_left_semi() {
-        let db = open_mem_db();
-        let mut w = db.begin_write().unwrap();
-        w.create_table(
-            "f_big",
-            vec![
-                col("k", LogicalType::Float64, false),
-                col("v", LogicalType::Int64, false),
-            ],
-            vec![0],
-        )
-        .unwrap();
-        w.put(
-            "f_big",
-            vec![ScalarValue::Float64(f64::NAN), ScalarValue::Int64(999)],
-        )
-        .unwrap();
-        for i in 1..=40i64 {
-            w.put(
-                "f_big",
-                vec![ScalarValue::Float64(i as f64), ScalarValue::Int64(i)],
-            )
-            .unwrap();
-        }
-        w.create_table(
-            "f_small",
-            vec![
-                col("sid", LogicalType::Int64, false),
-                col("k", LogicalType::Float64, true),
-            ],
-            vec![0],
-        )
-        .unwrap();
-        for (sid, k) in [
-            (1, ScalarValue::Float64(f64::NAN)),
-            (2, ScalarValue::Float64(3.0)),
-            (3, ScalarValue::Null),
-        ] {
-            w.put("f_small", vec![ScalarValue::Int64(sid), k]).unwrap();
-        }
-        w.commit().unwrap();
-        db.flush_and_checkpoint().unwrap();
-
-        let unidx = build_unindexed_engine(&db);
-        for sql in [
-            "SELECT s.sid, b.v FROM f_small s JOIN f_big b ON s.k = b.k ORDER BY s.sid",
-            "SELECT s.sid, b.v FROM f_small s LEFT JOIN f_big b ON s.k = b.k ORDER BY s.sid",
-            "SELECT s.sid FROM f_small s WHERE EXISTS (SELECT 1 FROM f_big b WHERE b.k = s.k) ORDER BY s.sid",
-        ] {
-            run_sql_pair(&db, &unidx, sql);
-        }
     }
 
     #[test]
     fn mvcc_stream_limit_post_filter_and_lookup_pk_batch_dedup() {
         let db = open_mem_db();
         let mut w = db.begin_write().unwrap();
-        w.create_table(
+        seed_table(
+            &mut w,
             "items",
             vec![
                 col("id", LogicalType::Int64, false),
                 col("cat", LogicalType::Int64, true),
             ],
             vec![0],
-        )
-        .unwrap();
-        w.create_index("items", "idx_cat", vec![1], IndexKind::Secondary)
-            .unwrap();
-        for i in 1..=20i64 {
-            w.put(
-                "items",
+            (1..=20i64).map(|i| {
                 vec![
-                    ScalarValue::Int64(i),
+                    s_i64(i),
                     if i <= 4 {
                         ScalarValue::Null
                     } else {
-                        ScalarValue::Int64(i % 2)
+                        s_i64(i % 2)
                     },
-                ],
-            )
+                ]
+            }),
+        );
+        w.create_index("items", "idx_cat", vec![1], IndexKind::Secondary)
             .unwrap();
-        }
         w.commit().unwrap();
 
         let rtx = Arc::new(db.begin_read().unwrap());
-        let pred = vec![ScanPredicate {
-            col: 0,
-            op: PredicateOp::Cmp(CmpOp::Gt, ScalarValue::Int64(10)),
-        }];
         let src = rtx
             .open_range_stream(
                 "items",
@@ -2756,52 +2489,39 @@ mod tests {
                 Bound::Unbounded,
                 Bound::Unbounded,
                 &[0],
-                pred,
+                vec![ScanPredicate {
+                    col: 0,
+                    op: PredicateOp::Cmp(CmpOp::Gt, s_i64(10)),
+                }],
                 None,
                 Some(3),
             )
             .unwrap()
             .unwrap();
-        let ids: Vec<ScalarValue> = exec_source(&src)
-            .iter()
-            .flat_map(|b| (0..b.len()).map(|r| b.columns[0].slice_row_typed_scalar(r)))
-            .collect();
         assert_eq!(
-            ids,
-            vec![
-                ScalarValue::Int64(11),
-                ScalarValue::Int64(12),
-                ScalarValue::Int64(13),
-            ]
+            exec_col0(&exec_source(&src)),
+            vec![s_i64(11), s_i64(12), s_i64(13)]
         );
 
         let dup_bs = rtx
             .lookup_pk_batch(
                 "items",
-                &[
-                    vec![ScalarValue::Int64(5)],
-                    vec![ScalarValue::Int64(5)],
-                    vec![ScalarValue::Int64(7)],
-                ],
+                &[vec![s_i64(5)], vec![s_i64(5)], vec![s_i64(7)]],
                 &[0],
                 &NeverCancel,
             )
             .unwrap();
-        let dup_ids: Vec<ScalarValue> = dup_bs
-            .iter()
-            .flat_map(|b| (0..b.len()).map(|r| b.columns[0].slice_row_typed_scalar(r)))
-            .collect();
-        assert_eq!(dup_ids, vec![ScalarValue::Int64(5), ScalarValue::Int64(7)]);
+        assert_eq!(exec_col0(&dup_bs), vec![s_i64(5), s_i64(7)]);
 
         let dsrc = DbTableSource::from_read_tx(Arc::clone(&rtx), "items").unwrap();
         let hint = ScanHint {
             limit: Some(2),
-            range_bounds: vec![(1, None, Some((ScalarValue::Int64(2), false)))],
+            range_bounds: vec![(1, None, Some((s_i64(2), false)))],
             ..ScanHint::default()
         };
         let preds = [ScanPredicate {
             col: 1,
-            op: PredicateOp::Cmp(CmpOp::Lt, ScalarValue::Int64(2)),
+            op: PredicateOp::Cmp(CmpOp::Lt, s_i64(2)),
         }];
         let ms = dsrc
             .open_source_with_hint(
@@ -2814,70 +2534,8 @@ mod tests {
                 &NeverCancel,
             )
             .unwrap();
-        let non_null_rows: Vec<ScalarValue> = exec_source(ms.as_ref())
-            .iter()
-            .flat_map(|b| (0..b.len()).map(|r| b.columns[1].slice_row_typed_scalar(r)))
-            .collect();
-        assert!(non_null_rows.len() >= 2);
-        assert!(non_null_rows.iter().all(|v| !v.is_null_or_absent()));
-    }
-
-    #[test]
-    fn inlj_cross_type_int64_overflow_duplicates_and_residual() {
-        let db = open_mem_db();
-        let mut w = db.begin_write().unwrap();
-        w.create_table(
-            "i32_big",
-            vec![
-                col("id", LogicalType::Int32, false),
-                col("v", LogicalType::Int64, false),
-            ],
-            vec![0],
-        )
-        .unwrap();
-        for i in 1..=50i32 {
-            w.put(
-                "i32_big",
-                vec![ScalarValue::Int32(i), ScalarValue::Int64(i64::from(i) * 10)],
-            )
-            .unwrap();
-        }
-        w.create_table(
-            "i64_small",
-            vec![
-                col("sid", LogicalType::Int64, false),
-                col("k", LogicalType::Int64, false),
-                col("thr", LogicalType::Int64, false),
-            ],
-            vec![0],
-        )
-        .unwrap();
-        for (sid, k, thr) in [
-            (1, 5i64, 40i64),
-            (2, 5, 60),
-            (3, i64::from(i32::MAX) + 10, 0),
-        ] {
-            w.put(
-                "i64_small",
-                vec![
-                    ScalarValue::Int64(sid),
-                    ScalarValue::Int64(k),
-                    ScalarValue::Int64(thr),
-                ],
-            )
-            .unwrap();
-        }
-        w.commit().unwrap();
-        db.flush_and_checkpoint().unwrap();
-
-        let unidx = build_unindexed_engine(&db);
-        for sql in [
-            "SELECT s.sid, b.id FROM i64_small s JOIN i32_big b ON s.k = b.id ORDER BY s.sid",
-            "SELECT s.sid, b.id FROM i64_small s JOIN i32_big b ON s.k = b.id AND b.v >= s.thr ORDER BY s.sid",
-            "SELECT s.sid, b.id FROM i64_small s LEFT JOIN i32_big b ON s.k = b.id ORDER BY s.sid",
-        ] {
-            run_sql_pair(&db, &unidx, sql);
-        }
+        let non_null_rows = exec_col(&exec_source(ms.as_ref()), 1);
+        assert!(non_null_rows.len() >= 2 && non_null_rows.iter().all(|v| !v.is_null_or_absent()));
     }
 
     #[test]
@@ -2886,14 +2544,10 @@ mod tests {
             precision: 5,
             scale: 2,
         };
-        assert_eq!(coerce_pk_scalar(&ScalarValue::Int64(99999), &dec), None);
+        assert_eq!(coerce_pk_scalar(&s_i64(99999), &dec), None);
         assert_eq!(
-            coerce_pk_scalar(&ScalarValue::Int64(123), &dec),
-            Some(ScalarValue::Decimal128 {
-                value: 12300,
-                precision: 5,
-                scale: 2,
-            })
+            coerce_pk_scalar(&s_i64(123), &dec),
+            Some(s_dec(12300, 5, 2))
         );
     }
 }

@@ -5,7 +5,10 @@
 use alloc::vec::Vec;
 
 use super::LogfmtMode;
-use super::parse::{QuotedDialect, QuotedSpan, decode_quoted_common, validate_utf8_ascii};
+use super::parse::{
+    EmitFlow, QuotedDialect, QuotedSpan, ValRef, close_obj, decode_quoted_common, emit_val_cb,
+    is_hws, validate_utf8_ascii,
+};
 use crate::kern::ClampedTier;
 use crate::kern::logfmt::{BlockCarry, classify_block_64, classify_tail_64};
 use crate::kern::write::find_json_escape_utf8;
@@ -120,23 +123,6 @@ pub(super) fn sniff_log_format(
     sniff_log_format_with_bom(input, mode, allow_comments, true)
 }
 
-#[derive(Clone, Copy)]
-enum ClfSpan {
-    Null,
-    Raw {
-        lo: usize,
-        len: usize,
-        kind: NodeKind,
-        flags: u16,
-    },
-    Decoded {
-        start: usize,
-        len: usize,
-        kind: NodeKind,
-        flags: u16,
-    },
-}
-
 const MONTH_NAMES: [&[u8; 3]; 12] = [
     b"Jan", b"Feb", b"Mar", b"Apr", b"May", b"Jun", b"Jul", b"Aug", b"Sep", b"Oct", b"Nov", b"Dec",
 ];
@@ -162,11 +148,6 @@ pub fn is_clf_timestamp(s: &[u8]) -> bool {
         && s[20] == b' '
         && matches!(s[21], b'+' | b'-')
         && digits(22..26)
-}
-
-#[inline]
-fn is_hws(b: u8) -> bool {
-    matches!(b, b' ' | b'\t')
 }
 
 #[inline]
@@ -366,10 +347,10 @@ fn parse_clf_token(
     s: usize,
     e: usize,
     as_uint: bool,
-) -> Result<ClfSpan, ParseError> {
+) -> Result<ValRef, ParseError> {
     let tok = &line[s..e];
     if tok == b"-" {
-        return Ok(ClfSpan::Null);
+        return Ok(ValRef::Null);
     }
     if tok.len() > MAX_SCALAR_LEN {
         return Err(ParseError::new(
@@ -394,7 +375,7 @@ fn parse_clf_token(
             validate_utf8_ascii(tok).map_err(|k| ParseError::new(base_off + s, k))?,
         )
     };
-    Ok(ClfSpan::Raw {
+    Ok(ValRef::Raw {
         lo: s,
         len: tok.len(),
         kind,
@@ -402,11 +383,11 @@ fn parse_clf_token(
     })
 }
 
-fn split_request_spans(line: &[u8], scratch: &[u8], req_span: ClfSpan) -> [ClfSpan; 3] {
+fn split_request_spans(line: &[u8], scratch: &[u8], req_span: ValRef) -> [ValRef; 3] {
     let (buf, base, len, is_raw) = match req_span {
-        ClfSpan::Raw { lo, len, .. } => (line, lo, len, true),
-        ClfSpan::Decoded { start, len, .. } => (scratch, start, len, false),
-        ClfSpan::Null => return [ClfSpan::Null; 3],
+        ValRef::Raw { lo, len, .. } => (line, lo, len, true),
+        ValRef::Decoded { start, len, .. } => (scratch, start, len, false),
+        ValRef::Null | ValRef::Bool(_) => return [ValRef::Null; 3],
     };
     let req = &buf[base..base + len];
     let (m_opt, p_opt, pr_opt) = if req.is_empty() || req == b"-" {
@@ -429,14 +410,14 @@ fn split_request_spans(line: &[u8], scratch: &[u8], req_span: ClfSpan) -> [ClfSp
         Some(s) => {
             let flags = u16::from(crate::kern::utf8::is_all_ascii(s)) * node_flags::PURE_ASCII;
             if is_raw {
-                ClfSpan::Raw {
+                ValRef::Raw {
                     lo: off,
                     len: s.len(),
                     kind: NodeKind::String,
                     flags,
                 }
             } else {
-                ClfSpan::Decoded {
+                ValRef::Decoded {
                     start: off,
                     len: s.len(),
                     kind: NodeKind::String,
@@ -444,7 +425,7 @@ fn split_request_spans(line: &[u8], scratch: &[u8], req_span: ClfSpan) -> [ClfSp
                 }
             }
         }
-        None => ClfSpan::Null,
+        None => ValRef::Null,
     };
     let p_off = base + m_opt.map_or(0, |m| m.len() + 1);
     let pr_off = pr_opt.map_or(base, |pr| base + len - pr.len());
@@ -457,7 +438,7 @@ fn decode_clf_quoted(
     base_off: usize,
     start: usize,
     scratch: &mut Vec<u8>,
-) -> Result<(usize, ClfSpan), ParseError> {
+) -> Result<(usize, ValRef), ParseError> {
     if line.get(start) != Some(&b'"') {
         return Err(ParseError::new(
             base_off + start,
@@ -468,13 +449,13 @@ fn decode_clf_quoted(
     Ok((
         next,
         match span {
-            QuotedSpan::Raw { lo, len, flags } => ClfSpan::Raw {
+            QuotedSpan::Raw { lo, len, flags } => ValRef::Raw {
                 lo,
                 len,
                 kind: NodeKind::String,
                 flags,
             },
-            QuotedSpan::Decoded { start, len, flags } => ClfSpan::Decoded {
+            QuotedSpan::Decoded { start, len, flags } => ValRef::Decoded {
                 start,
                 len,
                 kind: NodeKind::String,
@@ -490,15 +471,15 @@ fn decode_optional_quoted(
     base_off: usize,
     start: usize,
     scratch: &mut Vec<u8>,
-) -> Result<(ClfSpan, usize), ParseError> {
+) -> Result<(ValRef, usize), ParseError> {
     scratch.clear();
     let (end, sp) = decode_clf_quoted(line, base_off, start, scratch)?;
     let is_dash = match sp {
-        ClfSpan::Raw { lo, len: 1, .. } => line[lo] == b'-',
-        ClfSpan::Decoded { start, len: 1, .. } => scratch[start] == b'-',
+        ValRef::Raw { lo, len: 1, .. } => line[lo] == b'-',
+        ValRef::Decoded { start, len: 1, .. } => scratch[start] == b'-',
         _ => false,
     };
-    Ok((if is_dash { ClfSpan::Null } else { sp }, end))
+    Ok((if is_dash { ValRef::Null } else { sp }, end))
 }
 
 #[inline]
@@ -519,88 +500,6 @@ fn emit_key<S: DemandSink>(
     );
     *regs = r;
     (key_off, act)
-}
-
-#[allow(clippy::too_many_arguments)]
-#[inline]
-fn emit_val<S: DemandSink>(
-    sink: &mut S,
-    regs: &mut S::Regs,
-    scratch: &[u8],
-    base_off: usize,
-    key_off: usize,
-    field_end: usize,
-    val: ClfSpan,
-) -> Result<EmitFlow, ParseError> {
-    let val_end_off = base_off + field_end;
-    let (r, v_act) = match val {
-        ClfSpan::Null => {
-            sink.on_scalar(*regs, key_off as u64, 0, NodeKind::Null, NodeRole::Value, 0)
-        }
-        ClfSpan::Raw {
-            lo,
-            len,
-            kind,
-            flags,
-        } => sink.on_scalar(
-            *regs,
-            (base_off + lo) as u64,
-            len as u32,
-            kind,
-            NodeRole::Value,
-            flags,
-        ),
-        ClfSpan::Decoded {
-            start,
-            len,
-            kind,
-            flags,
-        } => sink.on_scalar_bytes(
-            *regs,
-            &scratch[start..start + len],
-            kind,
-            NodeRole::Value,
-            flags,
-        ),
-    };
-    *regs = r;
-    match v_act {
-        SinkAction::Continue => Ok(EmitFlow::Continue),
-        SinkAction::SkipSubtree => {
-            debug_assert!(
-                false,
-                "DemandSink returned SkipSubtree from on_scalar(Value)"
-            );
-            Ok(EmitFlow::Continue)
-        }
-        SinkAction::SkipRestOfContainer => Ok(EmitFlow::SkipRest),
-        SinkAction::Stop => Ok(EmitFlow::Stop(val_end_off)),
-        SinkAction::Abort => Err(ParseError::new(key_off, ParseErrorKind::SinkAborted)),
-    }
-}
-
-enum EmitFlow {
-    Continue,
-    SkipRest,
-    Stop(usize),
-}
-
-fn close_clf<S: DemandSink>(
-    sink: &mut S,
-    regs: &mut S::Regs,
-    line_end: usize,
-) -> Result<Option<usize>, ParseError> {
-    let (r, c_act) = sink.on_close(*regs, line_end as u64, NodeKind::Object);
-    *regs = r;
-    match c_act {
-        SinkAction::Continue | SinkAction::SkipRestOfContainer => Ok(None),
-        SinkAction::SkipSubtree => {
-            debug_assert!(false, "DemandSink returned SkipSubtree from on_close");
-            Ok(None)
-        }
-        SinkAction::Stop => Ok(Some(line_end)),
-        SinkAction::Abort => Err(ParseError::new(line_end, ParseErrorKind::SinkAborted)),
-    }
 }
 
 /// Core CLF parser shared by both streaming emission and `SkipSubtree` validation (passing
@@ -639,7 +538,7 @@ fn parse_clf_inner<S: DemandSink>(
                     SinkAction::Continue => {
                         let (val, field_end) = $parse_val?;
                         check_limit!(base_off + $start);
-                        match emit_val(sink, regs, scratch, base_off, key_off, field_end, val)? {
+                        match emit_val_cb(base_off, key_off, field_end, val, scratch, sink, regs)? {
                             EmitFlow::Continue => {}
                             EmitFlow::SkipRest => skip_rest = true,
                             EmitFlow::Stop(off) => return Ok(Some(off)),
@@ -686,7 +585,7 @@ fn parse_clf_inner<S: DemandSink>(
         ts_open,
         sc.validate_ts(base_off).map(|(s, e)| {
             (
-                ClfSpan::Raw {
+                ValRef::Raw {
                     lo: s,
                     len: e - s,
                     kind: NodeKind::String,
@@ -749,7 +648,7 @@ fn parse_clf_inner<S: DemandSink>(
     }
     let _ = skip_rest;
 
-    close_clf(sink, regs, line_end)
+    close_obj(sink, regs, line_end)
 }
 
 /// Parses a single Apache/Nginx CLF or Combined log line incrementally into a [`DemandSink`].

@@ -416,41 +416,23 @@ impl<'a> Binder<'a> {
                 };
                 Ok((subq_expr(&mut self.plan, k, pid, oc), LogicalType::Bool))
             }
-            ExprKind::Embed(lang, body, None) => {
-                let pid = self.plan.add_named_node(
-                    self.dialect(),
+            ExprKind::Embed(lang, body, target) => {
+                let kind = match target {
+                    Some(t) => SubqueryKind::RowEmbed {
+                        target: self.bind_expr(t, scope)?.0,
+                    },
+                    None => SubqueryKind::Scalar,
+                };
+                let pid = self.add(
                     PlanOp::Embed {
                         input: None,
                         lang: lang.clone(),
                         body: body.clone(),
                     },
-                    vec![LogicalType::Variant],
-                    vec![String::from("embed")],
+                    &Scope::from_bare(&[("embed", LogicalType::Variant)]),
                 );
                 Ok((
-                    subq_expr(&mut self.plan, SubqueryKind::Scalar, pid, Vec::new()),
-                    LogicalType::Variant,
-                ))
-            }
-            ExprKind::Embed(lang, body, Some(target)) => {
-                let (target_eid, _) = self.bind_expr(target, scope)?;
-                let pid = self.plan.add_named_node(
-                    self.dialect(),
-                    PlanOp::Embed {
-                        input: None,
-                        lang: lang.clone(),
-                        body: body.clone(),
-                    },
-                    vec![LogicalType::Variant],
-                    vec![String::from("embed")],
-                );
-                Ok((
-                    subq_expr(
-                        &mut self.plan,
-                        SubqueryKind::RowEmbed { target: target_eid },
-                        pid,
-                        Vec::new(),
-                    ),
+                    subq_expr(&mut self.plan, kind, pid, Vec::new()),
                     LogicalType::Variant,
                 ))
             }
@@ -669,8 +651,27 @@ pub(super) enum ConstVal {
     Interval(FrameInterval),
 }
 
-pub(super) fn eval_const_expr(e: &SqlExpr, ctx: &str) -> Result<ConstVal, SqlError> {
+fn parse_const_temporal(
+    s: &str,
+    ty: &LogicalType,
+    off: usize,
+    suffix: &str,
+    ctx: &str,
+) -> Result<ScalarValue, SqlError> {
     use crate::model::columnar::parse_num::{parse_date32_ymd, parse_timestamp64_iso8601};
+    let b = s.trim().as_bytes();
+    match *ty {
+        LogicalType::Date32 => parse_date32_ymd(b)
+            .map(ScalarValue::Date32)
+            .ok_or_else(|| sem(off, format!("invalid DATE{suffix} in {ctx}"))),
+        LogicalType::Timestamp64 { unit, tz_id } => parse_timestamp64_iso8601(b, unit, false)
+            .map(|ticks| ScalarValue::Timestamp64 { ticks, tz_id, unit })
+            .ok_or_else(|| sem(off, format!("invalid TIMESTAMP{suffix} in {ctx}"))),
+        _ => unreachable!(),
+    }
+}
+
+pub(super) fn eval_const_expr(e: &SqlExpr, ctx: &str) -> Result<ConstVal, SqlError> {
     match &e.kind {
         ExprKind::Lit(v) => Ok(ConstVal::Scalar(v.clone())),
         ExprKind::Interval(iv) => Ok(ConstVal::Interval(*iv)),
@@ -703,18 +704,11 @@ pub(super) fn eval_const_expr(e: &SqlExpr, ctx: &str) -> Result<ConstVal, SqlErr
                 scale,
             })),
             ConstVal::Interval(iv) => {
-                let neg = |v: i64| {
-                    v.checked_neg()
-                        .ok_or_else(|| sem(e.offset, format!("{ctx}: interval overflow")))
-                };
+                let ovf = || sem(e.offset, format!("{ctx}: interval overflow"));
                 Ok(ConstVal::Interval(FrameInterval::new(
-                    iv.months
-                        .checked_neg()
-                        .ok_or_else(|| sem(e.offset, format!("{ctx}: interval overflow")))?,
-                    iv.days
-                        .checked_neg()
-                        .ok_or_else(|| sem(e.offset, format!("{ctx}: interval overflow")))?,
-                    neg(iv.nanos)?,
+                    iv.months.checked_neg().ok_or_else(ovf)?,
+                    iv.days.checked_neg().ok_or_else(ovf)?,
+                    iv.nanos.checked_neg().ok_or_else(ovf)?,
                 )))
             }
             _ => Err(sem(
@@ -728,20 +722,8 @@ pub(super) fn eval_const_expr(e: &SqlExpr, ctx: &str) -> Result<ConstVal, SqlErr
             };
             let out = match (v, ty) {
                 (ScalarValue::Null, _) => ScalarValue::Null,
-                (ScalarValue::Utf8(s), LogicalType::Date32) => ScalarValue::Date32(
-                    parse_date32_ymd(s.trim().as_bytes())
-                        .ok_or_else(|| sem(e.offset, format!("invalid DATE literal in {ctx}")))?,
-                ),
-                (ScalarValue::Utf8(s), LogicalType::Timestamp64 { unit, tz_id }) => {
-                    let ticks = parse_timestamp64_iso8601(s.trim().as_bytes(), *unit, false)
-                        .ok_or_else(|| {
-                            sem(e.offset, format!("invalid TIMESTAMP literal in {ctx}"))
-                        })?;
-                    ScalarValue::Timestamp64 {
-                        ticks,
-                        tz_id: *tz_id,
-                        unit: *unit,
-                    }
+                (ScalarValue::Utf8(s), LogicalType::Date32 | LogicalType::Timestamp64 { .. }) => {
+                    parse_const_temporal(&s, ty, e.offset, " literal", ctx)?
                 }
                 (ScalarValue::Int64(i), LogicalType::Float64) => ScalarValue::Float64(i as f64),
                 (ScalarValue::Int32(i), LogicalType::Float64) => ScalarValue::Float64(f64::from(i)),
@@ -754,23 +736,18 @@ pub(super) fn eval_const_expr(e: &SqlExpr, ctx: &str) -> Result<ConstVal, SqlErr
         }
         ExprKind::Call { name, args, .. } if args.len() == 1 => {
             if let ExprKind::Lit(ScalarValue::Utf8(s)) = &args[0].kind {
-                if name.eq_ignore_ascii_case("date") {
-                    let d = parse_date32_ymd(s.trim().as_bytes())
-                        .ok_or_else(|| sem(e.offset, format!("invalid DATE in {ctx}")))?;
-                    return Ok(ConstVal::Scalar(ScalarValue::Date32(d)));
-                }
-                if name.eq_ignore_ascii_case("timestamp") {
-                    let ticks = parse_timestamp64_iso8601(
-                        s.trim().as_bytes(),
-                        TimeUnit::Microsecond,
-                        false,
-                    )
-                    .ok_or_else(|| sem(e.offset, format!("invalid TIMESTAMP in {ctx}")))?;
-                    return Ok(ConstVal::Scalar(ScalarValue::Timestamp64 {
-                        ticks,
-                        tz_id: 0,
+                let ty = if name.eq_ignore_ascii_case("date") {
+                    Some(LogicalType::Date32)
+                } else if name.eq_ignore_ascii_case("timestamp") {
+                    Some(LogicalType::Timestamp64 {
                         unit: TimeUnit::Microsecond,
-                    }));
+                        tz_id: 0,
+                    })
+                } else {
+                    None
+                };
+                if let Some(ty) = ty {
+                    return parse_const_temporal(s, &ty, e.offset, "", ctx).map(ConstVal::Scalar);
                 }
             }
             Err(sem(e.offset, format!("{ctx} must be constant literals")))

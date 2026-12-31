@@ -977,21 +977,6 @@ fn scan_ascii_shufti_clamped(
     scan_ascii_shufti_scalar(src, lo_lut, hi_lut)
 }
 
-#[allow(dead_code)]
-#[inline]
-#[must_use]
-fn scan_ascii_shufti_with_tier(
-    src: &[u8],
-    lo_lut: &[u8; 16],
-    hi_lut: &[u8; 16],
-    tier: IsaTier,
-) -> usize {
-    if src.len() < 16 {
-        return scan_ascii_shufti_scalar(src, lo_lut, hi_lut);
-    }
-    scan_ascii_shufti_clamped(src, lo_lut, hi_lut, tier.clamp_supported())
-}
-
 /// Scans the leading prefix of `src` matching the Shufti nibble LUTs `(lo_lut, hi_lut)` using the
 /// highest CPU-supported [`IsaTier`].
 #[allow(dead_code)]
@@ -1151,14 +1136,19 @@ mod tests {
             }
         }
 
+        let scan = |s: &[u8], tier: IsaTier| {
+            if s.len() < 16 {
+                scan_ascii_shufti_scalar(s, &lo_lut, &hi_lut)
+            } else {
+                scan_ascii_shufti_clamped(s, &lo_lut, &hi_lut, tier.clamp_supported())
+            }
+        };
+
         // Verify single-byte classification across all 256 byte values.
         for b in 0u8..=255 {
             let want = usize::from(pred(b));
             for tier in IsaTier::ALL.into_iter().filter(|t| t.is_supported()) {
-                assert_eq!(
-                    scan_ascii_shufti_with_tier(&[b], &lo_lut, &hi_lut, tier),
-                    want
-                );
+                assert_eq!(scan(&[b], tier), want);
             }
         }
 
@@ -1170,10 +1160,7 @@ mod tests {
         for &len in lens.iter() {
             let mut buf = vec![b'a'; len];
             for tier in IsaTier::ALL.into_iter().filter(|t| t.is_supported()) {
-                assert_eq!(
-                    scan_ascii_shufti_with_tier(&buf, &lo_lut, &hi_lut, tier),
-                    len
-                );
+                assert_eq!(scan(&buf, tier), len);
             }
             for &stop_byte in &[b' ', b':', 0x00, 0x7F, 0x80, 0xC3, 0xFF] {
                 #[cfg(miri)]
@@ -1187,7 +1174,7 @@ mod tests {
                     buf[stop_pos] = stop_byte;
                     for tier in IsaTier::ALL.into_iter().filter(|t| t.is_supported()) {
                         assert_eq!(
-                            scan_ascii_shufti_with_tier(&buf, &lo_lut, &hi_lut, tier),
+                            scan(&buf, tier),
                             stop_pos,
                             "tier={tier:?} len={len} stop_pos={stop_pos} stop_byte={stop_byte:#x}"
                         );

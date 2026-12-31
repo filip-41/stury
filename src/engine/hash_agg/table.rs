@@ -2169,7 +2169,55 @@ impl LocalTable {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::test_util::{
+        batch_of, col_f64, col_i32, col_i64, make_outline_utf8_col, make_outline_utf8_col_val,
+    };
     use crate::model::columnar::DictKeys;
+    use alloc::collections::BTreeMap;
+    use alloc::string::String;
+
+    fn mk_dict_batch(
+        keys: DictKeys,
+        values: Arc<ColumnVector<'static>>,
+        bm: Option<ValidityBitmap>,
+        vals: Vec<i64>,
+        seq: u64,
+    ) -> OwnedBatch {
+        let len = vals.len();
+        VectorBatch::dense(
+            vec![
+                ColumnVector::with_validity(
+                    LogicalType::Utf8,
+                    ColumnData::Dictionary { keys, values },
+                    bm,
+                ),
+                col_i64(vals),
+            ],
+            len,
+            seq,
+        )
+    }
+
+    fn collect_utf8_sum_map(out: &[OwnedBatch]) -> BTreeMap<Option<String>, i64> {
+        let mut by_key = BTreeMap::new();
+        for b in out {
+            for r in 0..b.len() {
+                let k = match b.columns[0].slice_row_scalar(r) {
+                    ScalarValue::Utf8(s) => Some(s),
+                    ScalarValue::Null => None,
+                    other => panic!("unexpected key {other:?}"),
+                };
+                let v = match b.columns[1].slice_row_scalar(r) {
+                    ScalarValue::Int64(x) => x,
+                    ScalarValue::Int128(x) => x as i64,
+                    ScalarValue::Decimal128 { value, .. } => value as i64,
+                    other => panic!("unexpected sum {other:?}"),
+                };
+                by_key.insert(k, v);
+            }
+        }
+        by_key
+    }
 
     #[test]
     fn string_agg_table_mlp_over_4096_slots_and_large_dict_cache() {
@@ -2183,48 +2231,29 @@ mod tests {
                 .unwrap();
         let mut gids = Vec::new();
 
-        // Insert 3,200 distinct keys natively (exceeds 4,096 slot threshold -> engages 3-stage MLP!)
-        // mixing inline (<= 12 B), short outline (13..=16 B), long outline (> 16 B), and NULL.
         let n_keys = if cfg!(miri) { 64usize } else { 3_200usize };
-        let mut arena = Vec::new();
-        let mut views = Vec::new();
-        let mut vals = Vec::new();
+        let (mut strs, mut vals) = (
+            Vec::with_capacity(2 * (n_keys + 1)),
+            Vec::with_capacity(2 * (n_keys + 1)),
+        );
         let mut bm = ValidityBitmap::all_valid(2 * (n_keys + 1));
         for pass in 0..2usize {
             for k in 0..n_keys {
-                let s = match k % 3 {
+                strs.push(match k % 3 {
                     0 => alloc::format!("k{k:05}"),
                     1 => alloc::format!("mid_key_{k:06}"),
                     _ => alloc::format!("long_outline_group_key_{k:06}"),
-                };
-                if let Some(sv) = StringView::try_new_inline(s.as_bytes()) {
-                    views.push(sv);
-                } else {
-                    let off = arena.len() as u32;
-                    arena.extend_from_slice(s.as_bytes());
-                    views.push(StringView::new_outline(s.as_bytes(), 0, off));
-                }
+                });
                 vals.push((k + 1 + pass) as i64);
             }
-            bm.set_null(views.len());
-            views.push(StringView::EMPTY);
+            bm.set_null(strs.len());
+            strs.push(String::new());
             vals.push(10);
         }
-        let n = views.len();
-        let batch = VectorBatch::dense(
-            vec![
-                ColumnVector::with_validity(
-                    LogicalType::Utf8,
-                    ColumnData::StringView {
-                        views,
-                        buffers: BufferBackingList::One(BufferBacking::from_vec(arena)),
-                    },
-                    Some(bm),
-                ),
-                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vals)),
-            ],
+        let n = strs.len();
+        let batch = batch_of(
+            vec![make_outline_utf8_col_val(&strs, Some(bm)), col_i64(vals)],
             n,
-            0,
         );
         t1.consume_batch_with_hashes(&batch, None, &mut gids)
             .unwrap();
@@ -2235,20 +2264,10 @@ mod tests {
         t2.merge_partial_batch(&partial, &mut gids).unwrap();
         assert_eq!(t2.num_groups(), n_keys + 1);
 
-        // Exercise reusable dict_cache with 4,096 dictionary entries natively (> old 2,048 stack limit).
         let (dict_chunks, chunk_rows): (u16, usize) = if cfg!(miri) { (1, 128) } else { (2, 2048) };
         let dict_n = (dict_chunks as usize) * chunk_rows;
-        let mut d_views = Vec::with_capacity(dict_n);
-        for i in 0..dict_n {
-            let s = alloc::format!("d{i:05}");
-            d_views.push(StringView::new_inline(s.as_bytes()));
-        }
-        let dict_vals = Arc::new(ColumnVector::new(
-            LogicalType::Utf8,
-            ColumnData::StringView {
-                views: d_views,
-                buffers: BufferBackingList::Empty,
-            },
+        let dict_vals = Arc::new(make_outline_utf8_col(
+            (0..dict_n).map(|i| alloc::format!("d{i:05}")),
         ));
         let dict_schema = [
             LogicalType::Dict {
@@ -2264,7 +2283,7 @@ mod tests {
             let keys: Vec<u16> = (0..chunk_rows as u16)
                 .map(|i| chunk * (chunk_rows as u16) + i)
                 .collect();
-            let db = VectorBatch::dense(
+            let db = batch_of(
                 vec![
                     ColumnVector::new(
                         dict_schema[0].clone(),
@@ -2273,10 +2292,9 @@ mod tests {
                             values: Arc::clone(&dict_vals),
                         },
                     ),
-                    ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![1; chunk_rows])),
+                    col_i64(vec![1; chunk_rows]),
                 ],
                 chunk_rows,
-                0,
             );
             td.consume_batch_with_hashes(&db, None, &mut gids).unwrap();
         }
@@ -2290,18 +2308,13 @@ mod tests {
             check_arena_cap(MAX_OUTLINE_ARENA_BYTES - 16, 16),
             Ok((MAX_OUTLINE_ARENA_BYTES - 16) as u32)
         );
-        assert_eq!(
-            check_arena_cap(MAX_OUTLINE_ARENA_BYTES, 1),
-            Err(EngineError::OutOfMemory)
-        );
-        assert_eq!(
-            check_arena_cap(MAX_OUTLINE_ARENA_BYTES - 4, 16),
-            Err(EngineError::OutOfMemory)
-        );
-        assert_eq!(
-            check_arena_cap(usize::MAX, 1),
-            Err(EngineError::OutOfMemory)
-        );
+        for (used, add) in [
+            (MAX_OUTLINE_ARENA_BYTES, 1),
+            (MAX_OUTLINE_ARENA_BYTES - 4, 16),
+            (usize::MAX, 1),
+        ] {
+            assert_eq!(check_arena_cap(used, add), Err(EngineError::OutOfMemory));
+        }
     }
 
     #[test]
@@ -2310,11 +2323,12 @@ mod tests {
         let ops = [AggOp::CountStar, AggOp::Sum(1)];
         let n_keys = if cfg!(miri) { 64usize } else { 3_200usize };
 
-        // 1. All-valid StringView batch (both unhashed and pre-hashed).
-        let mut arena = Vec::new();
-        let mut views = Vec::with_capacity(n_keys * 2);
-        let mut vals = Vec::with_capacity(n_keys * 2);
-        let mut hashes = Vec::with_capacity(n_keys * 2);
+        let (mut arena, mut views, mut vals, mut hashes) = (
+            Vec::new(),
+            Vec::with_capacity(n_keys * 2),
+            Vec::with_capacity(n_keys * 2),
+            Vec::with_capacity(n_keys * 2),
+        );
         for _ in 0..2 {
             for k in 0..n_keys {
                 let s = if k % 2 == 0 {
@@ -2336,7 +2350,7 @@ mod tests {
                 hashes.push(h);
             }
         }
-        let all_valid_batch = VectorBatch::dense(
+        let all_valid_batch = batch_of(
             vec![
                 ColumnVector::new(
                     LogicalType::Utf8,
@@ -2345,17 +2359,16 @@ mod tests {
                         buffers: BufferBackingList::One(BufferBacking::from_vec(arena.clone())),
                     },
                 ),
-                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vals.clone())),
+                col_i64(vals.clone()),
             ],
             views.len(),
-            0,
         );
-        let mut t_plain =
+        let (mut t_plain, mut t_pre) = (
             StringAggTable::with_capacity(0, LogicalType::Utf8, &ops, &input_schema, 77, 256)
-                .unwrap();
-        let mut t_pre =
+                .unwrap(),
             StringAggTable::with_capacity(0, LogicalType::Utf8, &ops, &input_schema, 77, 256)
-                .unwrap();
+                .unwrap(),
+        );
         let mut gids = Vec::new();
         t_plain
             .consume_batch_with_hashes(&all_valid_batch, None, &mut gids)
@@ -2363,10 +2376,8 @@ mod tests {
         t_pre
             .consume_batch_with_hashes(&all_valid_batch, Some(&hashes), &mut gids)
             .unwrap();
-        assert_eq!(t_plain.num_groups(), n_keys);
-        assert_eq!(t_pre.num_groups(), n_keys);
+        assert_eq!((t_plain.num_groups(), t_pre.num_groups()), (n_keys, n_keys));
 
-        // 2. Nullable StringView batch with pre_hashes = Some(...) exercising any_null path.
         let mut bm = ValidityBitmap::all_valid(views.len());
         let mut null_rows = 0usize;
         for i in (0..views.len()).step_by(17) {
@@ -2374,7 +2385,7 @@ mod tests {
             hashes[i] = hash_null_key(77);
             null_rows += 1;
         }
-        let nullable_batch = VectorBatch::dense(
+        let nullable_batch = batch_of(
             vec![
                 ColumnVector::with_validity(
                     LogicalType::Utf8,
@@ -2384,26 +2395,27 @@ mod tests {
                     },
                     Some(bm),
                 ),
-                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vals)),
+                col_i64(vals),
             ],
             hashes.len(),
-            0,
         );
-        let mut t_null_a =
+        let (mut t_null_a, mut t_null_b) = (
             StringAggTable::with_capacity(0, LogicalType::Utf8, &ops, &input_schema, 77, 256)
-                .unwrap();
-        let mut t_null_b =
+                .unwrap(),
             StringAggTable::with_capacity(0, LogicalType::Utf8, &ops, &input_schema, 77, 256)
-                .unwrap();
+                .unwrap(),
+        );
         t_null_a
             .consume_batch_with_hashes(&nullable_batch, None, &mut gids)
             .unwrap();
         t_null_b
             .consume_batch_with_hashes(&nullable_batch, Some(&hashes), &mut gids)
             .unwrap();
-        assert_eq!(t_null_a.num_groups(), t_null_b.num_groups());
-        assert!(t_null_a.null_group.is_some());
-        assert!(null_rows > 0);
+        assert!(
+            t_null_a.num_groups() == t_null_b.num_groups()
+                && t_null_a.null_group.is_some()
+                && null_rows > 0
+        );
     }
 
     #[test]
@@ -2411,25 +2423,20 @@ mod tests {
         let schema = [LogicalType::Int64, LogicalType::Int32, LogicalType::Float64];
         let ops = [AggOp::Sum(2)];
         let n = if cfg!(miri) { 64usize } else { 512usize };
-        let k0: Vec<i64> = (0..n).map(|i| (i % 7) as i64).collect();
-        let k1: Vec<i32> = (0..n).map(|i| (i % 11) as i32).collect();
-        let vals: Vec<f64> = (0..n).map(|i| (i % 5) as f64 + 1.0).collect();
-        let batch = VectorBatch::dense(
+        let batch = batch_of(
             vec![
-                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(k0)),
-                ColumnVector::new(LogicalType::Int32, ColumnData::FlatI32(k1)),
-                ColumnVector::new(LogicalType::Float64, ColumnData::FlatF64(vals)),
+                col_i64((0..n).map(|i| (i % 7) as i64).collect()),
+                col_i32((0..n).map(|i| (i % 11) as i32).collect()),
+                col_f64((0..n).map(|i| (i % 5) as f64 + 1.0).collect()),
             ],
             n,
-            0,
         );
         let mut t1 = GeneralAggTable::with_capacity(&[0, 1], &schema, &ops, 37, 256).unwrap();
         let mut t2 = GeneralAggTable::with_capacity(&[0, 1], &schema, &ops, 37, 256).unwrap();
         let mut gids = Vec::new();
         t1.consume_batch_with_hashes(&batch, None, &mut gids)
             .unwrap();
-        // Force generic path on t2 via selection vector so hashes & groups are compared against fast path.
-        let mut sel_batch = batch.clone();
+        let mut sel_batch = batch;
         sel_batch.sel = Some((0..n as u32).collect());
         t2.consume_batch_with_hashes(&sel_batch, None, &mut gids)
             .unwrap();
@@ -2443,191 +2450,74 @@ mod tests {
     fn string_agg_table_cross_batch_dict_cache_switch_and_nullable_dict() {
         let schema = [LogicalType::Utf8, LogicalType::Int64];
         let ops = [AggOp::Sum(1)];
-        let d1 = ColumnVector::seal_dict_arc(
-            ColumnVector::try_from_scalars(
-                LogicalType::Utf8,
-                &[
-                    ScalarValue::Utf8("eng".into()),
-                    ScalarValue::Utf8("ops".into()),
-                ],
-            )
-            .unwrap(),
-        );
-        // Second dictionary swaps code meanings to catch any stale cross-batch cache reuse.
-        let d2 = ColumnVector::seal_dict_arc(
-            ColumnVector::try_from_scalars(
-                LogicalType::Utf8,
-                &[
-                    ScalarValue::Utf8("sales".into()),
-                    ScalarValue::Utf8("eng".into()),
-                ],
-            )
-            .unwrap(),
-        );
+        let d1 = ColumnVector::seal_dict_arc(make_outline_utf8_col(["eng", "ops"]));
+        let d2 = ColumnVector::seal_dict_arc(make_outline_utf8_col(["sales", "eng"]));
         let mut bm = ValidityBitmap::all_valid(3);
         bm.set_null(1);
-        let b1 = VectorBatch::dense(
-            vec![
-                ColumnVector::new(
-                    LogicalType::Utf8,
-                    ColumnData::Dictionary {
-                        keys: DictKeys::U16(vec![0, 1, 0]),
-                        values: Arc::clone(&d1),
-                    },
-                ),
-                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![10, 20, 30])),
-            ],
-            3,
+        let b1 = mk_dict_batch(
+            DictKeys::U16(vec![0, 1, 0]),
+            Arc::clone(&d1),
+            None,
+            vec![10, 20, 30],
             0,
         );
-        let b2 = VectorBatch::dense(
-            vec![
-                ColumnVector::with_validity(
-                    LogicalType::Utf8,
-                    ColumnData::Dictionary {
-                        keys: DictKeys::U16(vec![1, 0, 0]),
-                        values: Arc::clone(&d1),
-                    },
-                    Some(bm),
-                ),
-                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![5, 7, 11])),
-            ],
-            3,
+        let b2 = mk_dict_batch(
+            DictKeys::U16(vec![1, 0, 0]),
+            d1,
+            Some(bm),
+            vec![5, 7, 11],
             1,
         );
-        let b3 = VectorBatch::dense(
-            vec![
-                ColumnVector::new(
-                    LogicalType::Utf8,
-                    ColumnData::Dictionary {
-                        keys: DictKeys::U16(vec![0, 1]),
-                        values: Arc::clone(&d2),
-                    },
-                ),
-                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![100, 2])),
-            ],
-            2,
-            2,
-        );
+        let b3 = mk_dict_batch(DictKeys::U16(vec![0, 1]), d2, None, vec![100, 2], 2);
+
         let mut tbl =
             StringAggTable::with_capacity(0, LogicalType::Utf8, &ops, &schema, 55, 16).unwrap();
         let mut gids = Vec::new();
         for b in [&b1, &b2, &b3] {
             tbl.consume_batch_with_hashes(b, None, &mut gids).unwrap();
         }
-        assert_eq!(tbl.num_groups(), 4); // eng, ops, sales, NULL
-        let out = tbl
-            .into_batches(&[LogicalType::Utf8, LogicalType::Int64])
-            .unwrap();
-        let mut by_key = alloc::collections::BTreeMap::new();
-        for b in &out {
-            for r in 0..b.len() {
-                let k = match b.columns[0].slice_row_scalar(r) {
-                    ScalarValue::Utf8(s) => Some(s),
-                    ScalarValue::Null => None,
-                    other => panic!("unexpected key {other:?}"),
-                };
-                let v = match b.columns[1].slice_row_scalar(r) {
-                    ScalarValue::Int64(x) => x,
-                    ScalarValue::Int128(x) => x as i64,
-                    ScalarValue::Decimal128 { value, .. } => value as i64,
-                    other => panic!("unexpected sum {other:?}"),
-                };
-                by_key.insert(k, v);
-            }
-        }
-        // eng: 10 + 30 + 11 + 2 = 53; ops: 20 + 5 = 25; sales: 100; NULL: 7.
+        assert_eq!(tbl.num_groups(), 4);
+        let by_key = collect_utf8_sum_map(&tbl.into_batches(&schema).unwrap());
         assert_eq!(by_key.get(&Some("eng".into())), Some(&53));
         assert_eq!(by_key.get(&Some("ops".into())), Some(&25));
         assert_eq!(by_key.get(&Some("sales".into())), Some(&100));
         assert_eq!(by_key.get(&None), Some(&7));
 
-        // Filtered (`sel.is_some()`) batches reuse cross-batch dict cache across dense, nullable,
-        // and switched dictionaries.
-        let mut f1 = b1.clone();
-        f1.sel = Some(vec![0, 2]); // eng(10), eng(30)
-        let mut f2 = b2.clone();
-        f2.sel = Some(vec![0, 1]); // ops(5), NULL(7)
-        let mut f3 = b3.clone();
-        f3.sel = Some(vec![1]); // eng(2)
+        let (mut f1, mut f2, mut f3) = (b1, b2, b3);
+        f1.sel = Some(vec![0, 2]);
+        f2.sel = Some(vec![0, 1]);
+        f3.sel = Some(vec![1]);
         let mut ftbl =
             StringAggTable::with_capacity(0, LogicalType::Utf8, &ops, &schema, 55, 16).unwrap();
         for b in [&f1, &f2, &f3] {
             ftbl.consume_batch_with_hashes(b, None, &mut gids).unwrap();
         }
-        assert_eq!(ftbl.num_groups(), 3); // eng, ops, NULL
-        let fout = ftbl
-            .into_batches(&[LogicalType::Utf8, LogicalType::Int64])
-            .unwrap();
-        let mut fby = alloc::collections::BTreeMap::new();
-        for b in &fout {
-            for r in 0..b.len() {
-                let k = match b.columns[0].slice_row_scalar(r) {
-                    ScalarValue::Utf8(s) => Some(s),
-                    ScalarValue::Null => None,
-                    other => panic!("unexpected key {other:?}"),
-                };
-                let v = match b.columns[1].slice_row_scalar(r) {
-                    ScalarValue::Int64(x) => x,
-                    ScalarValue::Int128(x) => x as i64,
-                    ScalarValue::Decimal128 { value, .. } => value as i64,
-                    other => panic!("unexpected sum {other:?}"),
-                };
-                fby.insert(k, v);
-            }
-        }
+        assert_eq!(ftbl.num_groups(), 3);
+        let fby = collect_utf8_sum_map(&ftbl.into_batches(&schema).unwrap());
         assert_eq!(fby.get(&Some("eng".into())), Some(&42));
         assert_eq!(fby.get(&Some("ops".into())), Some(&5));
         assert_eq!(fby.get(&None), Some(&7));
 
-        // Large U32 dictionary (`> 2048` entries) exercising `track = true`, touched-overflow
-        // sequential eviction, and tight `dict_max_card` fallback.
         if !cfg!(miri) {
             let n_big = 3_000usize;
-            let big_d1 = ColumnVector::seal_dict_arc(
-                ColumnVector::try_from_scalars(
-                    LogicalType::Utf8,
-                    &(0..n_big)
-                        .map(|i| ScalarValue::Utf8(alloc::format!("g_{:02}", i % 10)))
-                        .collect::<Vec<_>>(),
-                )
-                .unwrap(),
-            );
-            let big_d2 = ColumnVector::seal_dict_arc(
-                ColumnVector::try_from_scalars(
-                    LogicalType::Utf8,
-                    &(0..n_big)
-                        .map(|i| ScalarValue::Utf8(alloc::format!("g_{:02}", (i + 3) % 10)))
-                        .collect::<Vec<_>>(),
-                )
-                .unwrap(),
-            );
-            let bb1 = VectorBatch::dense(
-                vec![
-                    ColumnVector::new(
-                        LogicalType::Utf8,
-                        ColumnData::Dictionary {
-                            keys: DictKeys::U32((0..1_000u32).collect()),
-                            values: big_d1,
-                        },
-                    ),
-                    ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![1; 1_000])),
-                ],
-                1_000,
+            let big_d1 = ColumnVector::seal_dict_arc(make_outline_utf8_col(
+                (0..n_big).map(|i| alloc::format!("g_{:02}", i % 10)),
+            ));
+            let big_d2 = ColumnVector::seal_dict_arc(make_outline_utf8_col(
+                (0..n_big).map(|i| alloc::format!("g_{:02}", (i + 3) % 10)),
+            ));
+            let bb1 = mk_dict_batch(
+                DictKeys::U32((0..1_000u32).collect()),
+                big_d1,
+                None,
+                vec![1; 1_000],
                 0,
             );
-            let bb2 = VectorBatch::dense(
-                vec![
-                    ColumnVector::new(
-                        LogicalType::Utf8,
-                        ColumnData::Dictionary {
-                            keys: DictKeys::U32((0..1_000u32).collect()),
-                            values: big_d2,
-                        },
-                    ),
-                    ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![2; 1_000])),
-                ],
-                1_000,
+            let bb2 = mk_dict_batch(
+                DictKeys::U32((0..1_000u32).collect()),
+                big_d2,
+                None,
+                vec![2; 1_000],
                 1,
             );
             let mut btbl =
@@ -2644,8 +2534,7 @@ mod tests {
             tight
                 .consume_batch_with_hashes(&bb1, None, &mut gids)
                 .unwrap();
-            assert!(tight.dict_cache.is_empty());
-            assert_eq!(tight.num_groups(), 10);
+            assert!(tight.dict_cache.is_empty() && tight.num_groups() == 10);
         }
     }
 }

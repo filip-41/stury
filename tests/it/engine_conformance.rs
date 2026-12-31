@@ -15,26 +15,25 @@
 
 use std::sync::Arc;
 
+use crate::common::columnar::{col_i64, col_utf8_opt, collect_rows, collect_rows_sorted};
 use crate::common::mocks::{TempFileGuard, duckdb_bin, run_duckdb_null};
 use crate::common::parquet_fixture::build_indexed_i64_parquet;
 
-use stury::engine::{EngineConfig, PipelineGraph, Sink};
-use stury::formats::csv::{CsvOptions, CsvSource, sniff_csv};
+use stury::engine::{BatchSliceSource, EngineConfig, PipelineGraph, Sink};
+use stury::formats::csv::{CsvOptions, CsvSchema, CsvSource, sniff_csv};
 use stury::formats::parquet::{ParquetMorselSource, ParquetReadOptions, ParquetSource};
 use stury::host::{
     Executor, FileReadAt, InlineExecutor, MonotonicClock, NeverCancel, ReadAt, ThreadPoolExecutor,
 };
 use stury::ir::{
-    AggOp, AggregateSpec, BinaryOp, ColId, EvalDialect, ExprArena, FrameBound, FrameKind, SortKey,
-    UnaryOp, WindowFrame, WindowOp, WindowSpec,
+    AggOp, AggregateSpec, BinaryOp, ColId, EvalDialect, ExprArena, ExprId, FrameBound, FrameKind,
+    SortKey, UnaryOp, WindowFrame, WindowOp, WindowSpec,
 };
-use stury::model::columnar::{OwnedBatch, ScalarValue};
+use stury::model::columnar::{LogicalType, OwnedBatch, ScalarValue, ScanPredicate};
 
 fn run_duckdb(sql: &str) -> String {
     run_duckdb_null(sql, "__NULL__")
 }
-
-use crate::common::columnar::collect_rows;
 
 fn assert_f64_close(got: f64, want: f64, ctx: &str) {
     let diff = (got - want).abs();
@@ -45,27 +44,14 @@ fn assert_f64_close(got: f64, want: f64, ctx: &str) {
     );
 }
 
-fn parse_opt_i64(s: &str) -> Option<i64> {
+fn parse_opt<T: core::str::FromStr>(s: &str) -> Option<T>
+where
+    T::Err: core::fmt::Debug,
+{
     if s == "__NULL__" || s.is_empty() {
         None
     } else {
-        Some(s.parse().expect("parse i64"))
-    }
-}
-
-fn parse_opt_i128(s: &str) -> Option<i128> {
-    if s == "__NULL__" || s.is_empty() {
-        None
-    } else {
-        Some(s.parse().expect("parse i128"))
-    }
-}
-
-fn parse_opt_f64(s: &str) -> Option<f64> {
-    if s == "__NULL__" || s.is_empty() {
-        None
-    } else {
-        Some(s.parse().expect("parse f64"))
+        Some(s.parse().expect("parse scalar"))
     }
 }
 
@@ -75,6 +61,93 @@ fn parse_opt_str(s: &str) -> Option<String> {
     } else {
         Some(s.to_owned())
     }
+}
+
+fn build_id_range_or_filter(
+    lo: i64,
+    hi: i64,
+    grp_eq: i64,
+) -> (ExprArena, Vec<ScanPredicate>, Option<ExprId>) {
+    let mut arena = ExprArena::new();
+    let (c0, c1, c2) = (
+        arena.col(ColId(0)),
+        arena.col(ColId(1)),
+        arena.col(ColId(2)),
+    );
+    let l_lo = arena.lit_expr(ScalarValue::Int64(lo));
+    let l_hi = arena.lit_expr(ScalarValue::Int64(hi));
+    let l_grp = arena.lit_expr(ScalarValue::Int64(grp_eq));
+    let ge = arena.binary(BinaryOp::Ge, c0, l_lo);
+    let lt = arena.binary(BinaryOp::Lt, c0, l_hi);
+    let id_range = arena.binary(BinaryOp::And, ge, lt);
+    let not_null = arena.unary(UnaryOp::IsNotNull, c2);
+    let eq_grp = arena.binary(BinaryOp::Eq, c1, l_grp);
+    let or_rhs = arena.binary(BinaryOp::Or, not_null, eq_grp);
+    let filter = arena.binary(BinaryOp::And, id_range, or_rhs);
+    let (pushed, residual) = arena.extract_scan_predicates_arena(filter, None, EvalDialect::Sql3vl);
+    (arena, pushed, residual)
+}
+
+fn exec_parquet(
+    pipe: &PipelineGraph,
+    path: &std::path::Path,
+    pushed: Vec<ScanPredicate>,
+    exec: &dyn Executor,
+    clock: &MonotonicClock,
+) -> (Vec<OwnedBatch>, stury::engine::QueryProfile) {
+    let reader: Arc<dyn ReadAt> = Arc::new(FileReadAt::open(path).unwrap());
+    let src = ParquetMorselSource::new(ParquetSource::new(reader, None, pushed, None).unwrap());
+    pipe.execute(&src, exec, &NeverCancel, clock).unwrap()
+}
+
+fn exec_csv(
+    pipe: &PipelineGraph,
+    csv_bytes: &[u8],
+    csv_schema: &CsvSchema,
+    chunk_size: Option<usize>,
+    pushed: Vec<ScanPredicate>,
+    exec: &dyn Executor,
+    clock: &MonotonicClock,
+) -> Vec<OwnedBatch> {
+    let mut opts = CsvOptions::default();
+    if let Some(cs) = chunk_size {
+        opts.chunk_size = cs;
+    }
+    let src = CsvSource::new(
+        csv_bytes,
+        csv_schema.clone(),
+        opts,
+        None,
+        pushed,
+        exec,
+        &NeverCancel,
+    )
+    .unwrap();
+    pipe.execute(&src, exec, &NeverCancel, clock).unwrap().0
+}
+
+fn assert_1t_4t_batch_slice_parity(
+    pipe: &PipelineGraph,
+    schema: &[LogicalType],
+    batches: &[OwnedBatch],
+    pool4: &ThreadPoolExecutor,
+    clock: &MonotonicClock,
+    sort_rows: bool,
+    label: &str,
+) -> Vec<Vec<ScalarValue>> {
+    let s1 = BatchSliceSource::new(schema.to_vec(), batches);
+    let (o1, _) = pipe
+        .execute(&s1, &InlineExecutor, &NeverCancel, clock)
+        .unwrap();
+    let s4 = BatchSliceSource::new(schema.to_vec(), batches);
+    let (o4, _) = pipe.execute(&s4, pool4, &NeverCancel, clock).unwrap();
+    let (r1, r4) = if sort_rows {
+        (collect_rows_sorted(&o1), collect_rows_sorted(&o4))
+    } else {
+        (collect_rows(&o1), collect_rows(&o4))
+    };
+    assert_eq!(r1, r4, "{label} 1t vs 4t parity");
+    r1
 }
 
 #[test]
@@ -101,24 +174,7 @@ fn q1_filtered_ungrouped_agg_csv_and_parquet_matches_duckdb() {
 
     // Filter: id >= 5000 AND id < 17500 AND (val IS NOT NULL OR grp = 3)
     // Top-level id predicates push down to CsvSource/ParquetSource; OR stays residual!
-    let mut arena = ExprArena::new();
-    let (c0, c1, c2) = (
-        arena.col(ColId(0)),
-        arena.col(ColId(1)),
-        arena.col(ColId(2)),
-    );
-    let l5k = arena.lit_expr(ScalarValue::Int64(5000));
-    let l17k = arena.lit_expr(ScalarValue::Int64(17500));
-    let l3 = arena.lit_expr(ScalarValue::Int64(3));
-    let ge5k = arena.binary(BinaryOp::Ge, c0, l5k);
-    let lt17k = arena.binary(BinaryOp::Lt, c0, l17k);
-    let id_range = arena.binary(BinaryOp::And, ge5k, lt17k);
-    let not_null = arena.unary(UnaryOp::IsNotNull, c2);
-    let eq3 = arena.binary(BinaryOp::Eq, c1, l3);
-    let or_rhs = arena.binary(BinaryOp::Or, not_null, eq3);
-    let filter_expr = arena.binary(BinaryOp::And, id_range, or_rhs);
-    let (pushed, residual) =
-        arena.extract_scan_predicates_arena(filter_expr, None, EvalDialect::Sql3vl);
+    let (arena, pushed, residual) = build_id_range_or_filter(5000, 17500, 3);
     assert_eq!(pushed.len(), 2);
     assert!(residual.is_some());
 
@@ -184,11 +240,7 @@ fn q1_filtered_ungrouped_agg_csv_and_parquet_matches_duckdb() {
         ("pq-1t", &InlineExecutor as &dyn Executor),
         ("pq-4t", &pool4 as &dyn Executor),
     ] {
-        let reader: Arc<dyn ReadAt> = Arc::new(FileReadAt::open(pq_tmp.path()).unwrap());
-        let src = ParquetMorselSource::new(
-            ParquetSource::new(reader, None, pushed.clone(), None).unwrap(),
-        );
-        let (batches, prof) = pipe.execute(&src, exec, &NeverCancel, &clock).unwrap();
+        let (batches, prof) = exec_parquet(&pipe, pq_tmp.path(), pushed.clone(), exec, &clock);
         assert!(!prof.format_explain_analyze().is_empty());
         let rows = collect_rows(&batches);
         check_result(&rows, label);
@@ -204,23 +256,16 @@ fn q1_filtered_ungrouped_agg_csv_and_parquet_matches_duckdb() {
         ("csv-1t", &InlineExecutor as &dyn Executor),
         ("csv-4t", &pool4 as &dyn Executor),
     ] {
-        let opts = CsvOptions {
-            chunk_size: 32 * 1024,
-            ..CsvOptions::default()
-        };
-        let src = CsvSource::new(
+        let batches = exec_csv(
+            &pipe,
             &csv_bytes,
-            csv_schema.clone(),
-            opts,
-            None,
+            &csv_schema,
+            Some(32 * 1024),
             pushed.clone(),
             exec,
-            &NeverCancel,
-        )
-        .unwrap();
-        let (batches, _) = pipe.execute(&src, exec, &NeverCancel, &clock).unwrap();
-        let rows = collect_rows(&batches);
-        check_result(&rows, label);
+            &clock,
+        );
+        check_result(&collect_rows(&batches), label);
     }
 }
 
@@ -265,7 +310,7 @@ fn q2_low_cardinality_group_by_nulls_and_string_view_csv_and_parquet() {
             p[1].parse::<i64>().unwrap(),
             p[2].parse::<i64>().unwrap(),
             p[3].parse::<i128>().unwrap(),
-            parse_opt_f64(p[4]),
+            parse_opt::<f64>(p[4]),
             p[5].parse::<i64>().unwrap(),
             p[6].parse::<i64>().unwrap(),
         ));
@@ -341,10 +386,7 @@ fn q2_low_cardinality_group_by_nulls_and_string_view_csv_and_parquet() {
         ("q2-pq-1t", &InlineExecutor as &dyn Executor),
         ("q2-pq-4t", &pool4 as &dyn Executor),
     ] {
-        let reader: Arc<dyn ReadAt> = Arc::new(FileReadAt::open(pq_tmp.path()).unwrap());
-        let src =
-            ParquetMorselSource::new(ParquetSource::new(reader, None, Vec::new(), None).unwrap());
-        let (batches, _) = pipe.execute(&src, exec, &NeverCancel, &clock).unwrap();
+        let (batches, _) = exec_parquet(&pipe, pq_tmp.path(), Vec::new(), exec, &clock);
         verify(&batches, label);
     }
 
@@ -352,21 +394,15 @@ fn q2_low_cardinality_group_by_nulls_and_string_view_csv_and_parquet() {
         ("q2-csv-1t", &InlineExecutor as &dyn Executor),
         ("q2-csv-4t", &pool4 as &dyn Executor),
     ] {
-        let opts = CsvOptions {
-            chunk_size: 32 * 1024,
-            ..CsvOptions::default()
-        };
-        let src = CsvSource::new(
+        let batches = exec_csv(
+            &pipe,
             &csv_bytes,
-            csv_schema.clone(),
-            opts,
-            None,
+            &csv_schema,
+            Some(32 * 1024),
             Vec::new(),
             exec,
-            &NeverCancel,
-        )
-        .unwrap();
-        let (batches, _) = pipe.execute(&src, exec, &NeverCancel, &clock).unwrap();
+            &clock,
+        );
         verify(&batches, label);
     }
 }
@@ -504,33 +540,17 @@ fn q3_high_cardinality_partitioned_int64_and_string_view_csv_and_parquet() {
         (true, &pool4 as &dyn Executor),
     ] {
         let batches = if is_csv {
-            let opts = CsvOptions {
-                chunk_size: 128 * 1024,
-                ..CsvOptions::default()
-            };
-            let src = CsvSource::new(
+            exec_csv(
+                &pipe_int,
                 &csv_bytes,
-                csv_schema.clone(),
-                opts,
-                None,
+                &csv_schema,
+                Some(128 * 1024),
                 Vec::new(),
                 exec,
-                &NeverCancel,
+                &clock,
             )
-            .unwrap();
-            pipe_int
-                .execute(&src, exec, &NeverCancel, &clock)
-                .unwrap()
-                .0
         } else {
-            let reader: Arc<dyn ReadAt> = Arc::new(FileReadAt::open(pq_tmp.path()).unwrap());
-            let src = ParquetMorselSource::new(
-                ParquetSource::new(reader, None, Vec::new(), None).unwrap(),
-            );
-            pipe_int
-                .execute(&src, exec, &NeverCancel, &clock)
-                .unwrap()
-                .0
+            exec_parquet(&pipe_int, pq_tmp.path(), Vec::new(), exec, &clock).0
         };
         let rows = summarize_int(&batches);
         assert_eq!(rows.len() as i128, p_int[0]);
@@ -553,33 +573,17 @@ fn q3_high_cardinality_partitioned_int64_and_string_view_csv_and_parquet() {
         (true, &pool4 as &dyn Executor),
     ] {
         let batches = if is_csv {
-            let opts = CsvOptions {
-                chunk_size: 128 * 1024,
-                ..CsvOptions::default()
-            };
-            let src = CsvSource::new(
+            exec_csv(
+                &pipe_str,
                 &csv_bytes,
-                csv_schema.clone(),
-                opts,
-                None,
+                &csv_schema,
+                Some(128 * 1024),
                 Vec::new(),
                 exec,
-                &NeverCancel,
+                &clock,
             )
-            .unwrap();
-            pipe_str
-                .execute(&src, exec, &NeverCancel, &clock)
-                .unwrap()
-                .0
         } else {
-            let reader: Arc<dyn ReadAt> = Arc::new(FileReadAt::open(pq_tmp.path()).unwrap());
-            let src = ParquetMorselSource::new(
-                ParquetSource::new(reader, None, Vec::new(), None).unwrap(),
-            );
-            pipe_str
-                .execute(&src, exec, &NeverCancel, &clock)
-                .unwrap()
-                .0
+            exec_parquet(&pipe_str, pq_tmp.path(), Vec::new(), exec, &clock).0
         };
         let rows = summarize_str(&batches);
         assert_eq!(rows.len() as i128, p_str[0]);
@@ -678,29 +682,17 @@ fn q4_sliding_window_rows_range_and_single_partition_parallel_parity() {
         ("q4-rows-csv-4t", true, &pool4 as &dyn Executor),
     ] {
         let batches = if is_csv {
-            let src = CsvSource::new(
+            exec_csv(
+                &pipe_rows,
                 &csv_bytes,
-                csv_schema.clone(),
-                CsvOptions::default(),
+                &csv_schema,
                 None,
                 Vec::new(),
                 exec,
-                &NeverCancel,
+                &clock,
             )
-            .unwrap();
-            pipe_rows
-                .execute(&src, exec, &NeverCancel, &clock)
-                .unwrap()
-                .0
         } else {
-            let reader: Arc<dyn ReadAt> = Arc::new(FileReadAt::open(pq_tmp.path()).unwrap());
-            let src = ParquetMorselSource::new(
-                ParquetSource::new(reader, None, Vec::new(), None).unwrap(),
-            );
-            pipe_rows
-                .execute(&src, exec, &NeverCancel, &clock)
-                .unwrap()
-                .0
+            exec_parquet(&pipe_rows, pq_tmp.path(), Vec::new(), exec, &clock).0
         };
 
         let mut got = collect_rows(&batches);
@@ -737,7 +729,7 @@ fn q4_sliding_window_rows_range_and_single_partition_parallel_parity() {
                 "{label} dense {i}"
             );
             for (col_i, duck_i) in [(7, 6), (8, 7), (9, 8), (10, 9), (11, 10), (12, 11)] {
-                match (&g[col_i], parse_opt_f64(w[duck_i])) {
+                match (&g[col_i], parse_opt::<f64>(w[duck_i])) {
                     (ScalarValue::Null, None) => {}
                     (ScalarValue::Float64(gv), Some(wv)) => {
                         assert_f64_close(*gv, wv, &format!("{label} row={i} col={col_i}"));
@@ -778,11 +770,7 @@ fn q4_sliding_window_rows_range_and_single_partition_parallel_parity() {
         ],
     );
     let pipe_range = PipelineGraph::new().with_sink(Sink::Window(spec_range));
-    let reader: Arc<dyn ReadAt> = Arc::new(FileReadAt::open(pq_tmp.path()).unwrap());
-    let src = ParquetMorselSource::new(ParquetSource::new(reader, None, Vec::new(), None).unwrap());
-    let (range_batches, _) = pipe_range
-        .execute(&src, &pool4, &NeverCancel, &clock)
-        .unwrap();
+    let (range_batches, _) = exec_parquet(&pipe_range, pq_tmp.path(), Vec::new(), &pool4, &clock);
     let mut range_got = collect_rows(&range_batches);
     range_got.sort_by_key(|r| {
         let ScalarValue::Int64(p) = r[0] else {
@@ -812,12 +800,12 @@ fn q4_sliding_window_rows_range_and_single_partition_parallel_parity() {
         );
         assert_eq!(
             g[6],
-            parse_opt_i128(w[4]).map_or(ScalarValue::Null, ScalarValue::Int128),
+            parse_opt::<i128>(w[4]).map_or(ScalarValue::Null, ScalarValue::Int128),
             "range sum {i}"
         );
         assert_eq!(
             g[7],
-            ScalarValue::Int64(parse_opt_i64(w[5]).unwrap()),
+            ScalarValue::Int64(parse_opt::<i64>(w[5]).unwrap()),
             "range count {i}"
         );
     }
@@ -866,16 +854,8 @@ fn q4_sliding_window_rows_range_and_single_partition_parallel_parity() {
             ],
         );
         let pipe = PipelineGraph::new().with_sink(Sink::Window(spec_single));
-
-        let r1: Arc<dyn ReadAt> = Arc::new(FileReadAt::open(big_pq.path()).unwrap());
-        let s1 = ParquetMorselSource::new(ParquetSource::new(r1, None, Vec::new(), None).unwrap());
-        let (b1, _) = pipe
-            .execute(&s1, &InlineExecutor, &NeverCancel, &clock)
-            .unwrap();
-
-        let r4: Arc<dyn ReadAt> = Arc::new(FileReadAt::open(big_pq.path()).unwrap());
-        let s4 = ParquetMorselSource::new(ParquetSource::new(r4, None, Vec::new(), None).unwrap());
-        let (b4, _) = pipe.execute(&s4, &pool4, &NeverCancel, &clock).unwrap();
+        let (b1, _) = exec_parquet(&pipe, big_pq.path(), Vec::new(), &InlineExecutor, &clock);
+        let (b4, _) = exec_parquet(&pipe, big_pq.path(), Vec::new(), &pool4, &clock);
 
         let rows1 = collect_rows(&b1);
         let rows4 = collect_rows(&b4);
@@ -955,7 +935,7 @@ fn q5_parquet_page_index_pushdown_residual_filter_and_topk() {
         let p: Vec<&str> = line.split(',').collect();
         want.push(vec![
             ScalarValue::Int64(p[0].parse().unwrap()),
-            parse_opt_i64(p[1]).map_or(ScalarValue::Null, ScalarValue::Int64),
+            parse_opt::<i64>(p[1]).map_or(ScalarValue::Null, ScalarValue::Int64),
             ScalarValue::Int64(p[2].parse().unwrap()),
             ScalarValue::Utf8(p[3].to_owned()),
         ]);
@@ -1149,23 +1129,7 @@ fn pure_rust_csv_read_at_filtered_ungrouped_agg_1t_vs_4t() {
         }
     }
 
-    let mut arena = ExprArena::new();
-    let (c0, c1, c2) = (
-        arena.col(ColId(0)),
-        arena.col(ColId(1)),
-        arena.col(ColId(2)),
-    );
-    let l2k = arena.lit_expr(ScalarValue::Int64(2000));
-    let l6500 = arena.lit_expr(ScalarValue::Int64(6500));
-    let l3 = arena.lit_expr(ScalarValue::Int64(3));
-    let ge2k = arena.binary(BinaryOp::Ge, c0, l2k);
-    let lt6500 = arena.binary(BinaryOp::Lt, c0, l6500);
-    let id_range = arena.binary(BinaryOp::And, ge2k, lt6500);
-    let not_null = arena.unary(UnaryOp::IsNotNull, c2);
-    let eq3 = arena.binary(BinaryOp::Eq, c1, l3);
-    let or_rhs = arena.binary(BinaryOp::Or, not_null, eq3);
-    let filter = arena.binary(BinaryOp::And, id_range, or_rhs);
-    let (pushed, residual) = arena.extract_scan_predicates_arena(filter, None, EvalDialect::Sql3vl);
+    let (arena, pushed, residual) = build_id_range_or_filter(2000, 6500, 3);
     assert_eq!(pushed.len(), 2);
     assert!(residual.is_some());
 
@@ -1228,7 +1192,6 @@ fn pure_rust_csv_read_at_filtered_ungrouped_agg_1t_vs_4t() {
 
 #[test]
 fn pure_rust_batch_slice_group_by_low_and_high_card_1t_vs_4t() {
-    use stury::engine::BatchSliceSource;
     use stury::model::columnar::{
         BufferBacking, ColumnData, LogicalType, StringView, ValidityBitmap, VectorBatch,
     };
@@ -1307,27 +1270,15 @@ fn pure_rust_batch_slice_group_by_low_and_high_card_1t_vs_4t() {
             aggs: vec![AggOp::CountStar, AggOp::Sum(3)],
             grouping_sets: Vec::new(),
         }));
-        let src1 = BatchSliceSource::new(schema.clone(), &batches);
-        let (o1, _) = pipe
-            .execute(&src1, &InlineExecutor, &NeverCancel, &clock)
-            .unwrap();
-        let src4 = BatchSliceSource::new(schema.clone(), &batches);
-        let (o4, _) = pipe.execute(&src4, &pool4, &NeverCancel, &clock).unwrap();
-
-        let mut r1 = collect_rows(&o1);
-        let mut r4 = collect_rows(&o4);
-        assert_eq!(r1.len(), expected_groups, "{label} 1t group count");
-        assert_eq!(r4.len(), expected_groups, "{label} 4t group count");
-        r1.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
-        r4.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
-        assert_eq!(r1, r4, "{label} 1t vs 4t parity");
+        let r1 =
+            assert_1t_4t_batch_slice_parity(&pipe, &schema, &batches, &pool4, &clock, true, label);
+        assert_eq!(r1.len(), expected_groups, "{label} group count");
     }
 }
 
 #[test]
 fn pure_rust_batch_slice_windows_rows_range_and_single_partition_parallel() {
-    use stury::engine::BatchSliceSource;
-    use stury::model::columnar::{ColumnData, LogicalType, VectorBatch};
+    use stury::model::columnar::{ColumnData, VectorBatch};
 
     let pool4 = ThreadPoolExecutor::new(4);
     let clock = MonotonicClock::new();
@@ -1375,17 +1326,15 @@ fn pure_rust_batch_slice_windows_rows_range_and_single_partition_parallel() {
             ],
         );
         let pipe = PipelineGraph::new().with_sink(Sink::Window(spec));
-        let s1 = BatchSliceSource::new(schema.clone(), std::slice::from_ref(&batch));
-        let (o1, _) = pipe
-            .execute(&s1, &InlineExecutor, &NeverCancel, &clock)
-            .unwrap();
-        let s4 = BatchSliceSource::new(schema.clone(), std::slice::from_ref(&batch));
-        let (o4, _) = pipe.execute(&s4, &pool4, &NeverCancel, &clock).unwrap();
-        let mut r1 = collect_rows(&o1);
-        let mut r4 = collect_rows(&o4);
-        r1.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
-        r4.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
-        assert_eq!(r1, r4);
+        let _ = assert_1t_4t_batch_slice_parity(
+            &pipe,
+            &schema,
+            std::slice::from_ref(&batch),
+            &pool4,
+            &clock,
+            true,
+            "multi-part window",
+        );
     }
 
     // 2. Single-partition parallel (>= 16,384 rows) vs serial exact parity.
@@ -1412,16 +1361,16 @@ fn pure_rust_batch_slice_windows_rows_range_and_single_partition_parallel() {
         vec![WindowOp::RowNumber, WindowOp::Sum(1), WindowOp::Max(1)],
     );
     let sp_pipe = PipelineGraph::new().with_sink(Sink::Window(sp_spec));
-    let sp1 = BatchSliceSource::new(sp_schema.clone(), std::slice::from_ref(&sp));
-    let (b1, _) = sp_pipe
-        .execute(&sp1, &InlineExecutor, &NeverCancel, &clock)
-        .unwrap();
-    let sp4 = BatchSliceSource::new(sp_schema, std::slice::from_ref(&sp));
-    let (b4, _) = sp_pipe.execute(&sp4, &pool4, &NeverCancel, &clock).unwrap();
-    let r1 = collect_rows(&b1);
-    let r4 = collect_rows(&b4);
+    let r1 = assert_1t_4t_batch_slice_parity(
+        &sp_pipe,
+        &sp_schema,
+        std::slice::from_ref(&sp),
+        &pool4,
+        &clock,
+        false,
+        "single-part window",
+    );
     assert_eq!(r1.len(), n);
-    assert_eq!(r1, r4);
 }
 
 #[test]
@@ -1588,9 +1537,7 @@ fn high_card_string_view_radix_hash_agg_widths_and_spill_parity() {
         let pipe = PipelineGraph::with_config(cfg).with_sink(Sink::HashAggregate(spec.clone()));
         let src = BatchSliceSource::new(schema.clone(), &batches);
         let (out, prof) = pipe.execute(&src, exec, &NeverCancel, &clock).unwrap();
-        let mut rows = collect_rows(&out);
-        rows.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
-        (rows, prof)
+        (collect_rows_sorted(&out), prof)
     };
 
     let (r1, _) = run(EngineConfig::default(), &InlineExecutor);
@@ -1987,21 +1934,8 @@ fn cast_struct_and_list_to_variant_preserves_nested_fields_and_metadata() {
     };
 
     // 1. Struct column (row 0 valid with all fields, row 1 null struct, row 2 valid with null field).
-    let id_col = ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![10, 20, 30]));
-    let mut name_bm = ValidityBitmap::all_valid(3);
-    name_bm.set_null(2);
-    let name_col = ColumnVector::with_validity(
-        LogicalType::Utf8,
-        ColumnData::StringView {
-            views: vec![
-                StringView::try_new_inline(b"alice").unwrap(),
-                StringView::try_new_inline(b"bob").unwrap(),
-                StringView::EMPTY,
-            ],
-            buffers: BufferBackingList::Empty,
-        },
-        Some(name_bm),
-    );
+    let id_col = col_i64(vec![10, 20, 30]);
+    let name_col = col_utf8_opt(&[Some("alice"), Some("bob"), None]);
     let mut struct_bm = ValidityBitmap::all_valid(3);
     struct_bm.set_null(1);
     let struct_ty = LogicalType::Struct(
@@ -2024,10 +1958,7 @@ fn cast_struct_and_list_to_variant_preserves_nested_fields_and_metadata() {
     let elem_struct = ColumnVector::new(
         LogicalType::Struct(vec![("k".into(), LogicalType::Int64)].into()),
         ColumnData::Struct {
-            fields: vec![(
-                "k".into(),
-                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![1, 2, 3])),
-            )],
+            fields: vec![("k".into(), col_i64(vec![1, 2, 3]))],
             len: 3,
         },
     );
@@ -2172,18 +2103,9 @@ fn cast_struct_and_list_to_variant_preserves_nested_fields_and_metadata() {
 fn unary_neg_constant_variant_null_yields_null() {
     use stury::engine::eval_expr_arena;
     use stury::ir::EvalDialect;
-    use stury::model::columnar::{
-        ColumnData, ColumnVector, LogicalType, VARIANT_EMPTY_METADATA, VectorBatch,
-    };
+    use stury::model::columnar::{LogicalType, VARIANT_EMPTY_METADATA, VectorBatch};
 
-    let batch = VectorBatch::dense(
-        vec![ColumnVector::new(
-            LogicalType::Int64,
-            ColumnData::FlatI64(vec![1, 2, 3]),
-        )],
-        3,
-        0,
-    );
+    let batch = VectorBatch::dense(vec![col_i64(vec![1, 2, 3])], 3, 0);
     let framed_null = ScalarValue::variant(&VARIANT_EMPTY_METADATA, &[0x00]);
     let mut a = ExprArena::new();
     let c0 = a.col(ColId(0));

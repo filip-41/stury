@@ -7,82 +7,12 @@
 use super::TimeUnit;
 use crate::model::decimal::POW10_F64_EXACT as POW10_F64;
 
-/// Parses 8 ASCII decimal digits into `0..=99_999_999` using branchless SWAR arithmetic.
-#[inline(always)]
-fn parse_8_digits_swar(chunk: [u8; 8]) -> Option<u64> {
-    let v = u64::from_le_bytes(chunk);
-    let hi_err = (v & 0xF0F0_F0F0_F0F0_F0F0) ^ 0x3030_3030_3030_3030;
-    let lo = v & 0x0F0F_0F0F_0F0F_0F0F;
-    // Each byte of `lo` is in `0..=15`, so `+ 6` never carries across lanes; bit 4 is set iff > 9.
-    let gt9_err = (lo + 0x0606_0606_0606_0606) & 0x1010_1010_1010_1010;
-    if (hi_err | gt9_err) != 0 {
-        return None;
-    }
-    let v2 = ((lo & 0x00FF_00FF_00FF_00FF) * 10) + ((lo >> 8) & 0x00FF_00FF_00FF_00FF);
-    let v4 = ((v2 & 0x0000_FFFF_0000_FFFF) * 100) + ((v2 >> 16) & 0x0000_FFFF_0000_FFFF);
-    Some(((v4 & 0x0000_0000_FFFF_FFFF) * 10_000) + (v4 >> 32))
-}
-
 /// Parses an ASCII signed 64-bit decimal integer with exact overflow checking (including
 /// [`i64::MIN`]). Rejects empty slices, whitespace, and non-digit bytes.
 #[inline(always)]
 #[must_use]
 pub(crate) fn parse_i64_fast(bytes: &[u8]) -> Option<i64> {
-    if bytes.is_empty() {
-        return None;
-    }
-    let (neg, digits) = match bytes[0] {
-        b'-' => (true, &bytes[1..]),
-        b'+' => (false, &bytes[1..]),
-        _ => (false, bytes),
-    };
-    if digits.is_empty() {
-        return None;
-    }
-
-    let acc: u64 = if digits.len() <= 18 {
-        // <= 18 decimal digits cannot overflow `u64` or `i64::MAX` (max 999_999_999_999_999_999).
-        let mut val = 0u64;
-        let mut rest = digits;
-        while rest.len() >= 8 {
-            let chunk: [u8; 8] = [
-                rest[0], rest[1], rest[2], rest[3], rest[4], rest[5], rest[6], rest[7],
-            ];
-            val = val * 100_000_000 + parse_8_digits_swar(chunk)?;
-            rest = &rest[8..];
-        }
-        for &b in rest {
-            let d = b.wrapping_sub(b'0');
-            if d > 9 {
-                return None;
-            }
-            val = val * 10 + u64::from(d);
-        }
-        val
-    } else {
-        let mut val = 0u64;
-        for &b in digits {
-            let d = b.wrapping_sub(b'0');
-            if d > 9 {
-                return None;
-            }
-            val = val.checked_mul(10)?.checked_add(u64::from(d))?;
-        }
-        val
-    };
-
-    if neg {
-        const NEG_LIMIT: u64 = (i64::MAX as u64) + 1;
-        if acc <= NEG_LIMIT {
-            Some(0u64.wrapping_sub(acc) as i64)
-        } else {
-            None
-        }
-    } else if acc <= i64::MAX as u64 {
-        Some(acc as i64)
-    } else {
-        None
-    }
+    crate::model::num::parse_i64_swar::<true>(bytes)
 }
 
 /// Parses an ASCII IEEE-754 `f64` with a fast exact path for `<= 15`-digit mantissas and small

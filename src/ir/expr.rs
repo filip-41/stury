@@ -1898,83 +1898,59 @@ mod tests {
     #[test]
     fn extract_splits_all_pushable_forms_and_preserves_residuals() {
         let mut a = ExprArena::new();
-        let (c0, c1, c2, c3, c4, c5) = (
-            a.col(ColId(0)),
-            a.col(ColId(1)),
-            a.col(ColId(2)),
-            a.col(ColId(3)),
-            a.col(ColId(4)),
-            a.col(ColId(5)),
+        let [c0, c1, c2, c3, c4, c5] = [0, 1, 2, 3, 4, 5].map(|i| a.col(ColId(i)));
+        let (l10, l5) = (
+            a.lit_expr(ScalarValue::Int64(10)),
+            a.lit_expr(ScalarValue::Int64(5)),
         );
-        let l10 = a.lit_expr(ScalarValue::Int64(10));
-        let l5 = a.lit_expr(ScalarValue::Int64(5));
-        let f1 = a.lit_expr(ScalarValue::Float64(1.0));
-        let f9 = a.lit_expr(ScalarValue::Float64(9.0));
-        let sa = a.lit_expr(ScalarValue::Utf8(String::from("a")));
-        let sb = a.lit_expr(ScalarValue::Utf8(String::from("b")));
-        let p0 = a.binary(BinaryOp::Ge, c0, l10);
-        let p1 = a.binary(BinaryOp::Lt, l5, c1);
-        let p2 = a.between(c2, f1, f9, true, false);
-        let p3 = a.in_list(c3, &[sa, sb]);
-        let p4 = a.unary(UnaryOp::IsNotNull, c4);
-        let p5 = a.unary(UnaryOp::IsNull, c5);
+        let (f1, f9) = (
+            a.lit_expr(ScalarValue::Float64(1.0)),
+            a.lit_expr(ScalarValue::Float64(9.0)),
+        );
+        let (sa, sb) = (
+            a.lit_expr(ScalarValue::Utf8("a".into())),
+            a.lit_expr(ScalarValue::Utf8("b".into())),
+        );
         let res_gt = a.binary(BinaryOp::Gt, c0, c1);
-        let e = [p1, p2, p3, p4, p5, res_gt]
-            .into_iter()
-            .fold(p0, |acc, rhs| a.binary(BinaryOp::And, acc, rhs));
+        let e = [
+            a.binary(BinaryOp::Ge, c0, l10),
+            a.binary(BinaryOp::Lt, l5, c1),
+            a.between(c2, f1, f9, true, false),
+            a.in_list(c3, &[sa, sb]),
+            a.unary(UnaryOp::IsNotNull, c4),
+            a.unary(UnaryOp::IsNull, c5),
+            res_gt,
+        ]
+        .into_iter()
+        .reduce(|acc, rhs| a.binary(BinaryOp::And, acc, rhs))
+        .unwrap();
 
         let (preds, residual) = a.extract_scan_predicates_arena(e, None, EvalDialect::Sql3vl);
-        assert_eq!(preds.len(), 6);
+        let sp = |col, op| ScanPredicate { col, op };
         assert_eq!(
-            preds[0],
-            ScanPredicate {
-                col: 0,
-                op: PredicateOp::Cmp(CmpOp::Ge, ScalarValue::Int64(10)),
-            }
-        );
-        // Flipped: 5 < col1 => col1 > 5
-        assert_eq!(
-            preds[1],
-            ScanPredicate {
-                col: 1,
-                op: PredicateOp::Cmp(CmpOp::Gt, ScalarValue::Int64(5)),
-            }
-        );
-        assert_eq!(
-            preds[2],
-            ScanPredicate {
-                col: 2,
-                op: PredicateOp::Between {
-                    lo: ScalarValue::Float64(1.0),
-                    hi: ScalarValue::Float64(9.0),
-                    lo_inclusive: true,
-                    hi_inclusive: false,
-                },
-            }
-        );
-        assert_eq!(
-            preds[3],
-            ScanPredicate {
-                col: 3,
-                op: PredicateOp::InList(vec![
-                    ScalarValue::Utf8(String::from("a")),
-                    ScalarValue::Utf8(String::from("b")),
-                ]),
-            }
-        );
-        assert_eq!(
-            preds[4],
-            ScanPredicate {
-                col: 4,
-                op: PredicateOp::IsNotNull,
-            }
-        );
-        assert_eq!(
-            preds[5],
-            ScanPredicate {
-                col: 5,
-                op: PredicateOp::IsNull,
-            }
+            preds,
+            vec![
+                sp(0, PredicateOp::Cmp(CmpOp::Ge, ScalarValue::Int64(10))),
+                sp(1, PredicateOp::Cmp(CmpOp::Gt, ScalarValue::Int64(5))), // Flipped: 5 < col1
+                sp(
+                    2,
+                    PredicateOp::Between {
+                        lo: ScalarValue::Float64(1.0),
+                        hi: ScalarValue::Float64(9.0),
+                        lo_inclusive: true,
+                        hi_inclusive: false,
+                    }
+                ),
+                sp(
+                    3,
+                    PredicateOp::InList(vec![
+                        ScalarValue::Utf8("a".into()),
+                        ScalarValue::Utf8("b".into()),
+                    ])
+                ),
+                sp(4, PredicateOp::IsNotNull),
+                sp(5, PredicateOp::IsNull),
+            ]
         );
         assert_eq!(residual, Some(res_gt));
     }

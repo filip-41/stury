@@ -290,26 +290,20 @@ pub(super) fn compile_streaming_selector(
         .map(lower_complex_plan)
         .collect::<Result<Vec<_>, _>>()?;
     let mut tag_filter = TagFilter::default();
-    let mut needs_ancestor_attrs = false;
     let mut ancestor_attr_names = BTreeSet::new();
     for sel in &selectors {
         let last = sel.0.len() - 1;
         tag_filter.insert_node_test(&sel.0[last].1.elem);
         for (_, c) in &sel.0[..last] {
             for pred in &c.preds {
-                collect_pred_attrs(pred, &mut ancestor_attr_names);
+                collect_pred_attrs(pred, false, &mut ancestor_attr_names);
             }
         }
         for pred in &sel.0[last].1.preds {
-            collect_ancestor_pred_attrs(pred, &mut ancestor_attr_names);
-        }
-        if !needs_ancestor_attrs {
-            needs_ancestor_attrs = sel.0[..last]
-                .iter()
-                .any(|(_, c)| c.preds.iter().any(pred_needs_any_attr))
-                || sel.0[last].1.preds.iter().any(pred_needs_ancestor_attr);
+            collect_pred_attrs(pred, true, &mut ancestor_attr_names);
         }
     }
+    let needs_ancestor_attrs = !ancestor_attr_names.is_empty();
     Ok(StreamingSelectorList {
         selectors,
         tag_filter,
@@ -318,18 +312,18 @@ pub(super) fn compile_streaming_selector(
     })
 }
 
-fn collect_pred_attrs(pred: &CompiledPred, out: &mut BTreeSet<Box<str>>) {
+fn collect_pred_attrs(pred: &CompiledPred, ancestor_only: bool, out: &mut BTreeSet<Box<str>>) {
     match pred {
-        CompiledPred::Class(_) => {
+        CompiledPred::Class(_) if !ancestor_only => {
             out.insert(Box::from("class"));
         }
-        CompiledPred::Id(_) => {
+        CompiledPred::Id(_) if !ancestor_only => {
             out.insert(Box::from("id"));
         }
-        CompiledPred::AttrMatch { local, .. } => {
+        CompiledPred::AttrMatch { local, .. } if !ancestor_only => {
             out.insert(local.to_ascii_lowercase().into_boxed_str());
         }
-        CompiledPred::Pseudo(CompiledPseudo::Checked) => {
+        CompiledPred::Pseudo(CompiledPseudo::Checked) if !ancestor_only => {
             out.insert(Box::from("checked"));
             out.insert(Box::from("selected"));
             out.insert(Box::from("type"));
@@ -340,70 +334,16 @@ fn collect_pred_attrs(pred: &CompiledPred, out: &mut BTreeSet<Box<str>>) {
         CompiledPred::Ancestors(parts) => {
             for (_, c) in parts {
                 for p in &c.preds {
-                    collect_pred_attrs(p, out);
+                    collect_pred_attrs(p, false, out);
                 }
             }
         }
-        CompiledPred::Not(inner) => collect_pred_attrs(inner, out),
+        CompiledPred::Not(inner) => collect_pred_attrs(inner, ancestor_only, out),
         CompiledPred::And(a, b) | CompiledPred::Or(a, b) => {
-            collect_pred_attrs(a, out);
-            collect_pred_attrs(b, out);
+            collect_pred_attrs(a, ancestor_only, out);
+            collect_pred_attrs(b, ancestor_only, out);
         }
         _ => {}
-    }
-}
-
-fn collect_ancestor_pred_attrs(pred: &CompiledPred, out: &mut BTreeSet<Box<str>>) {
-    match pred {
-        CompiledPred::Pseudo(CompiledPseudo::Disabled | CompiledPseudo::Enabled) => {
-            out.insert(Box::from("disabled"));
-        }
-        CompiledPred::Ancestors(parts) => {
-            for (_, c) in parts {
-                for p in &c.preds {
-                    collect_pred_attrs(p, out);
-                }
-            }
-        }
-        CompiledPred::Not(inner) => collect_ancestor_pred_attrs(inner, out),
-        CompiledPred::And(a, b) | CompiledPred::Or(a, b) => {
-            collect_ancestor_pred_attrs(a, out);
-            collect_ancestor_pred_attrs(b, out);
-        }
-        _ => {}
-    }
-}
-
-fn pred_needs_any_attr(pred: &CompiledPred) -> bool {
-    match pred {
-        CompiledPred::Class(_)
-        | CompiledPred::Id(_)
-        | CompiledPred::AttrMatch { .. }
-        | CompiledPred::Pseudo(
-            CompiledPseudo::Checked | CompiledPseudo::Disabled | CompiledPseudo::Enabled,
-        ) => true,
-        CompiledPred::Ancestors(parts) => parts
-            .iter()
-            .any(|(_, c)| c.preds.iter().any(pred_needs_any_attr)),
-        CompiledPred::Not(inner) => pred_needs_any_attr(inner),
-        CompiledPred::And(a, b) | CompiledPred::Or(a, b) => {
-            pred_needs_any_attr(a) || pred_needs_any_attr(b)
-        }
-        _ => false,
-    }
-}
-
-fn pred_needs_ancestor_attr(pred: &CompiledPred) -> bool {
-    match pred {
-        CompiledPred::Pseudo(CompiledPseudo::Disabled | CompiledPseudo::Enabled) => true,
-        CompiledPred::Ancestors(parts) => parts
-            .iter()
-            .any(|(_, c)| c.preds.iter().any(pred_needs_any_attr)),
-        CompiledPred::Not(inner) => pred_needs_ancestor_attr(inner),
-        CompiledPred::And(a, b) | CompiledPred::Or(a, b) => {
-            pred_needs_ancestor_attr(a) || pred_needs_ancestor_attr(b)
-        }
-        _ => false,
     }
 }
 

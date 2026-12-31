@@ -193,6 +193,16 @@ impl RelScope {
             _ => None,
         }
     }
+    fn push_col(&mut self, name: String, ty: LogicalType, bind: bool) -> usize {
+        let idx = self.total_cols;
+        if bind {
+            self.direct_cols.insert(name.clone(), idx);
+        }
+        self.total_cols += 1;
+        self.col_types.push(ty);
+        self.col_names.push(name);
+        idx
+    }
     fn add_right(&mut self, alias: String, sc: SqTableSchema) {
         let off = self.total_cols;
         self.total_cols += sc.columns.len();
@@ -210,6 +220,26 @@ impl PlanLowerer<'_> {
             sc.col_types.clone(),
             sc.col_names.clone(),
         )
+    }
+
+    fn add_filter(&mut self, input: PlanId, predicate: ExprId, sc: &RelScope) -> PlanId {
+        self.add(PlanOp::Filter { input, predicate }, sc)
+    }
+
+    fn append_col(
+        &mut self,
+        input: PlanId,
+        sc: &mut RelScope,
+        name: String,
+        ty: LogicalType,
+        eid: ExprId,
+    ) -> PlanId {
+        let mut exprs: Vec<ExprId> = (0..sc.total_cols)
+            .map(|c| self.plan.exprs_mut().col(ColId(c as u32)))
+            .collect();
+        exprs.push(eid);
+        sc.push_col(name, ty, true);
+        self.add(PlanOp::Project { input, exprs }, sc)
     }
 
     fn scan_node(&mut self, source: ScanSourceId, sc: &RelScope) -> PlanId {
@@ -288,13 +318,7 @@ impl PlanLowerer<'_> {
     ) -> Option<PlanId> {
         if let Some(hw) = &fb.header_where {
             let pred = lower_expr_into(self.plan.exprs_mut(), hw, &scope, &self.const_lets, None)?;
-            cur = self.add(
-                PlanOp::Filter {
-                    input: cur,
-                    predicate: pred,
-                },
-                &scope,
-            );
+            cur = self.add_filter(cur, pred, &scope);
         }
 
         for cl in &fb.clauses {
@@ -308,13 +332,7 @@ impl PlanLowerer<'_> {
                         &self.const_lets,
                         Some(&wmap),
                     )?;
-                    cur = self.add(
-                        PlanOp::Filter {
-                            input: ncur,
-                            predicate: pred,
-                        },
-                        &nsc,
-                    );
+                    cur = self.add_filter(ncur, pred, &nsc);
                     scope = nsc;
                 }
                 ForClause::Let { pat, value, .. } => {
@@ -328,7 +346,6 @@ impl PlanLowerer<'_> {
                     {
                         nsc.direct_cols.insert(lname.clone(), wcol);
                         cur = ncur;
-                        scope = nsc;
                     } else {
                         let eid = lower_expr_into(
                             self.plan.exprs_mut(),
@@ -337,22 +354,14 @@ impl PlanLowerer<'_> {
                             &self.const_lets,
                             Some(&wmap),
                         )?;
-                        let mut exprs: Vec<ExprId> = (0..nsc.total_cols)
-                            .map(|c| self.plan.exprs_mut().col(ColId(c as u32)))
-                            .collect();
                         let ty = self
                             .plan
                             .exprs()
                             .infer_expr_type(eid, &nsc.col_types, EvalDialect::Sq)
                             .ty;
-                        exprs.push(eid);
-                        nsc.direct_cols.insert(lname.clone(), nsc.total_cols);
-                        nsc.total_cols += 1;
-                        nsc.col_types.push(ty);
-                        nsc.col_names.push(lname.clone());
-                        cur = self.add(PlanOp::Project { input: ncur, exprs }, &nsc);
-                        scope = nsc;
+                        cur = self.append_col(ncur, &mut nsc, lname.clone(), ty, eid);
                     }
+                    scope = nsc;
                 }
                 ForClause::Join {
                     kind,
@@ -399,27 +408,25 @@ impl PlanLowerer<'_> {
             }
         }
 
+        let wmap = if let ForTerminal::Yield(yexpr) = &fb.terminal {
+            let (ncur, nsc, wm) = self.extract_and_lower_windows(yexpr, cur, &scope)?;
+            (cur, scope) = (ncur, nsc);
+            Some(wm)
+        } else {
+            None
+        };
+        cur = self.lower_order_limit_offset(
+            cur,
+            &scope,
+            &fb.order_by,
+            fb.limit.as_ref(),
+            fb.offset.as_ref(),
+            |s, e| lower_expr_into(s.plan.exprs_mut(), e, &scope, &s.const_lets, wmap.as_ref()),
+        )?;
+
         match &fb.terminal {
-            ForTerminal::Group(gb) => {
-                cur = self.lower_order_limit_offset(
-                    cur,
-                    &scope,
-                    &fb.order_by,
-                    fb.limit.as_ref(),
-                    fb.offset.as_ref(),
-                    |s, e| lower_expr_into(s.plan.exprs_mut(), e, &scope, &s.const_lets, None),
-                )?;
-                self.lower_group_over_input(gb, cur, &scope)
-            }
+            ForTerminal::Group(gb) => self.lower_group_over_input(gb, cur, &scope),
             ForTerminal::For(inner) => {
-                cur = self.lower_order_limit_offset(
-                    cur,
-                    &scope,
-                    &fb.order_by,
-                    fb.limit.as_ref(),
-                    fb.offset.as_ref(),
-                    |s, e| lower_expr_into(s.plan.exprs_mut(), e, &scope, &s.const_lets, None),
-                )?;
                 let PatternKind::Bind(ref elem_alias) = inner.pat.kind else {
                     return self.decline("destructuring-pattern");
                 };
@@ -435,11 +442,7 @@ impl PlanLowerer<'_> {
                     Some(LogicalType::Variant) => LogicalType::Variant,
                     _ => return self.decline("nested-for"),
                 };
-                let new_col = scope.total_cols;
-                scope.direct_cols.insert(elem_alias.clone(), new_col);
-                scope.total_cols += 1;
-                scope.col_types.push(elem_ty);
-                scope.col_names.push(elem_alias.clone());
+                scope.push_col(elem_alias.clone(), elem_ty, true);
                 cur = self.add(
                     PlanOp::Unnest {
                         input: cur,
@@ -451,22 +454,9 @@ impl PlanLowerer<'_> {
                 );
                 self.lower_for_body(inner, cur, scope)
             }
-            ForTerminal::Yield(yexpr) => {
-                let (cur, cur_sc, wmap) = self.extract_and_lower_windows(yexpr, cur, &scope)?;
-                let cur = self.lower_order_limit_offset(
-                    cur,
-                    &cur_sc,
-                    &fb.order_by,
-                    fb.limit.as_ref(),
-                    fb.offset.as_ref(),
-                    |s, e| {
-                        lower_expr_into(s.plan.exprs_mut(), e, &cur_sc, &s.const_lets, Some(&wmap))
-                    },
-                )?;
-                self.lower_yield_project(yexpr, cur, |s, e| {
-                    lower_expr_into(s.plan.exprs_mut(), e, &cur_sc, &s.const_lets, Some(&wmap))
-                })
-            }
+            ForTerminal::Yield(yexpr) => self.lower_yield_project(yexpr, cur, |s, e| {
+                lower_expr_into(s.plan.exprs_mut(), e, &scope, &s.const_lets, wmap.as_ref())
+            }),
         }
     }
 
@@ -545,11 +535,9 @@ impl PlanLowerer<'_> {
             rows_name: &gb.into_name,
             nested_alias,
             pre_scope: scope,
-            key_count: gcols.len(),
             aggs: Vec::new(),
             types: Vec::new(),
             names: Vec::new(),
-            exprs: Vec::new(),
         };
         if let Some(hw) = &gb.header_where {
             agg.collect(hw)?;
@@ -566,13 +554,14 @@ impl PlanLowerer<'_> {
         }
         agg.collect(&gb.yield_expr)?;
 
+        let key_count = gcols.len();
         let mut out_types: Vec<LogicalType> = gcols
             .iter()
             .map(|&c| pre_types.get(c).cloned().unwrap_or(LogicalType::Variant))
             .collect();
         let mut out_names = aliases.clone();
         out_types.extend(agg.types);
-        out_names.extend(agg.names);
+        out_names.extend(agg.names.iter().cloned());
 
         let spec = match mode {
             1 => AggregateSpec::rollup(gcols, agg.aggs),
@@ -587,12 +576,17 @@ impl PlanLowerer<'_> {
             }
             _ => AggregateSpec::new(gcols, agg.aggs),
         };
-        let mut direct_cols: BTreeMap<String, usize> = aliases
+        let direct_cols: BTreeMap<String, usize> = aliases
             .into_iter()
             .enumerate()
-            .map(|(i, a)| (a, i))
+            .chain(
+                agg.names
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, n)| (key_count + i, n)),
+            )
+            .map(|(i, n)| (n, i))
             .collect();
-        direct_cols.extend(agg.exprs);
         let mut post = RelScope {
             bindings: Vec::new(),
             total_cols: out_types.len(),
@@ -608,25 +602,13 @@ impl PlanLowerer<'_> {
         };
         if let Some(cond) = &gb.header_where {
             let predicate = lower_post(self, &post, cond)?;
-            cur = self.add(
-                PlanOp::Filter {
-                    input: cur,
-                    predicate,
-                },
-                &post,
-            );
+            cur = self.add_filter(cur, predicate, &post);
         }
         for cl in &gb.clauses {
             match cl {
                 ForClause::Where { cond, .. } => {
                     let predicate = lower_post(self, &post, cond)?;
-                    cur = self.add(
-                        PlanOp::Filter {
-                            input: cur,
-                            predicate,
-                        },
-                        &post,
-                    );
+                    cur = self.add_filter(cur, predicate, &post);
                 }
                 ForClause::Let { pat, value, .. } => {
                     let PatternKind::Bind(ref lname) = pat.kind else {
@@ -636,15 +618,7 @@ impl PlanLowerer<'_> {
                         return None;
                     }
                     let eid = lower_post(self, &post, value)?;
-                    let mut exprs: Vec<ExprId> = (0..post.total_cols)
-                        .map(|c| self.plan.exprs_mut().col(ColId(c as u32)))
-                        .collect();
-                    exprs.push(eid);
-                    post.direct_cols.insert(lname.clone(), post.total_cols);
-                    post.total_cols += 1;
-                    post.col_types.push(LogicalType::Variant);
-                    post.col_names.push(lname.clone());
-                    cur = self.add(PlanOp::Project { input: cur, exprs }, &post);
+                    cur = self.append_col(cur, &mut post, lname.clone(), LogicalType::Variant, eid);
                 }
                 ForClause::Join { .. } => return None,
             }
@@ -753,10 +727,8 @@ impl PlanLowerer<'_> {
                 }
             };
             let frame = w.frame.unwrap_or_default();
-            let out_col = cur_sc.total_cols;
-            cur_sc.total_cols += 1;
-            cur_sc.col_types.push(out_ty);
-            cur_sc.col_names.push(alloc::format!("win_{out_col}"));
+            let out_col =
+                cur_sc.push_col(alloc::format!("win_{}", cur_sc.total_cols), out_ty, false);
             let spec = WindowSpec::new(part_cols, ord_keys, frame, vec![wop]);
             input = self.add(PlanOp::Window { input, spec }, &cur_sc);
             map.insert(span_start, out_col);
@@ -1187,7 +1159,7 @@ fn rewrite_group_aggs(
         pre_scope: &RelScope,
         post_scope: &RelScope,
     ) {
-        if let Some(sig) = recognize_group_agg_sig(e, rows_name, nested_alias, pre_scope)
+        if let Some((sig, _, _)) = recognize_group_agg(e, rows_name, nested_alias, pre_scope)
             && post_scope.direct_cols.contains_key(&sig)
         {
             e.kind = ExprKind::Ident(sig);
@@ -1202,20 +1174,20 @@ fn rewrite_group_aggs(
     out
 }
 
-fn recognize_group_agg_sig(
+fn recognize_group_agg(
     e: &Expr,
     rows_name: &str,
     nested_alias: Option<&str>,
     pre_scope: &RelScope,
-) -> Option<String> {
+) -> Option<(String, AggOp, LogicalType)> {
     let ExprKind::Call { callee, args } = &e.kind else {
         return None;
     };
     let ExprKind::Ident(fname) = &callee.kind else {
         return None;
     };
-    let (op, _) = parse_group_agg_op(fname, args, rows_name, nested_alias, pre_scope)?;
-    Some(alloc::format!("__agg_{fname}_{op:?}"))
+    let (op, ty) = parse_group_agg_op(fname, args, rows_name, nested_alias, pre_scope)?;
+    Some((alloc::format!("__agg_{fname}_{op:?}"), op, ty))
 }
 
 fn parse_group_agg_op(
@@ -1325,39 +1297,26 @@ struct AggCollector<'a> {
     rows_name: &'a str,
     nested_alias: Option<&'a str>,
     pre_scope: &'a RelScope,
-    key_count: usize,
     aggs: Vec<AggOp>,
     types: Vec<LogicalType>,
     names: Vec<String>,
-    exprs: Vec<(String, usize)>,
 }
 
 impl AggCollector<'_> {
     fn collect(&mut self, e: &Expr) -> Option<()> {
+        if let Some((sig, op, ty)) =
+            recognize_group_agg(e, self.rows_name, self.nested_alias, self.pre_scope)
+        {
+            if !self.names.contains(&sig) {
+                self.aggs.push(op);
+                self.types.push(ty);
+                self.names.push(sig);
+            }
+            return Some(());
+        }
         match &e.kind {
             ExprKind::Ident(n) if n == self.rows_name => None,
-            ExprKind::Call { callee, args } => {
-                if let ExprKind::Ident(fname) = &callee.kind
-                    && let Some((op, ty)) = parse_group_agg_op(
-                        fname,
-                        args,
-                        self.rows_name,
-                        self.nested_alias,
-                        self.pre_scope,
-                    )
-                {
-                    let sig = alloc::format!("__agg_{fname}_{op:?}");
-                    if !self.exprs.iter().any(|(s, _)| s == &sig) {
-                        let out_col = self.key_count + self.aggs.len();
-                        self.aggs.push(op);
-                        self.types.push(ty);
-                        self.names.push(sig.clone());
-                        self.exprs.push((sig, out_col));
-                    }
-                    return Some(());
-                }
-                args.iter().try_for_each(|a| self.collect(a))
-            }
+            ExprKind::Call { args, .. } => args.iter().try_for_each(|a| self.collect(a)),
             ExprKind::Object(items) => items.iter().try_for_each(|it| match it {
                 ObjectItem::KeyVal { value, .. } => self.collect(value),
                 _ => None,

@@ -15,8 +15,8 @@ use core::cmp::Ordering;
 use crate::host::{ReadAt, SyncLock};
 use crate::io::checksum::{compute_masked_crc, crc32c, xxh64_seed0};
 use crate::model::columnar::Sbbf256;
-use crate::model::columnar::encoding::{pack32_u32, read_uleb128, unpack32_u32, write_uleb128};
-use crate::model::wire::{pad_to_align, verify_masked_crc};
+use crate::model::columnar::encoding::{pack32_u32, read_uleb128, unpack32_u32};
+use crate::model::wire::{pad_to_align, verify_masked_crc, write_uleb128};
 
 use super::DbError;
 use super::wire::{push_le, vec_zeroed};
@@ -312,26 +312,6 @@ pub(crate) struct SidxBuildSpec {
     pub(crate) index_id: u32,
     pub(crate) field_names: Vec<String>,
 }
-impl SidxBuildSpec {
-    #[must_use]
-    pub(crate) fn standard(
-        seg: u64,
-        sty: u64,
-        min: u64,
-        max: u64,
-        idx: u32,
-        fields: Vec<String>,
-    ) -> Self {
-        Self {
-            segment_id: seg,
-            bound_sty_id: sty,
-            min_seq: min,
-            max_seq: max,
-            index_id: idx,
-            field_names: fields,
-        }
-    }
-}
 
 pub(crate) struct SidxWriter;
 impl SidxWriter {
@@ -406,8 +386,8 @@ impl SidxWriter {
                 let tf_sum: u64 = list.iter().map(|&(_, tf)| u64::from(tf)).sum();
                 let avg = ((u128::from(tf_sum) * 256) / u128::from(df)).min(65535) as u16;
                 tail.clear();
-                write_uleb128(u64::from(df), &mut tail);
-                write_uleb128(off, &mut tail);
+                write_uleb128(&mut tail, u64::from(df));
+                write_uleb128(&mut tail, off);
                 push_le!(tail, avg);
                 let used = term_dict.len() % 256;
                 let sh0 = kb
@@ -575,9 +555,9 @@ fn encode_postings(
     out.extend_from_slice(&blks);
     for i in full * 128..len {
         let (d, tf) = at(i);
-        write_uleb128(u64::from(prev.map_or(d, |p| d - p - 1)), out);
+        write_uleb128(out, u64::from(prev.map_or(d, |p| d - p - 1)));
         if has_tf {
-            write_uleb128(u64::from(tf.saturating_sub(1)), out);
+            write_uleb128(out, u64::from(tf.saturating_sub(1)));
         }
         prev = Some(d);
     }
@@ -851,7 +831,8 @@ impl SidxReader {
         let dc = self.header.doc_count;
         let read_tri = |df, off: u32, flt: Option<&[u32]>| -> SidxRes<CandidateDocs> {
             chk(off as usize >= plen, "tri in norms")?;
-            let list = decode_postings(p, off as usize, df, dc, false, flt)?;
+            let mut list = Vec::new();
+            decode_postings_into(p, off as usize, df, dc, false, flt, &mut list)?;
             Ok(Cd::Docs(list.into_iter().map(|(x, _)| x).collect()))
         };
         match q {
@@ -1471,20 +1452,6 @@ fn decode_postings_into(
         }
     }
     Ok(())
-}
-
-#[cfg(any(feature = "query-core", test))]
-fn decode_postings(
-    p: &[u8],
-    rel_off: usize,
-    df: u32,
-    dc: u32,
-    has_tf: bool,
-    flt: Option<&[u32]>,
-) -> SidxRes<Vec<(u32, u32)>> {
-    let mut out = Vec::new();
-    decode_postings_into(p, rel_off, df, dc, has_tf, flt, &mut out)?;
-    Ok(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -2268,10 +2235,61 @@ mod tests {
         SidxReader::open(ra, seg_id, sty_id)
     }
 
+    fn build_sidx<D: AsRef<[S]>, S: AsRef<str>>(
+        seg: u64,
+        sty: u64,
+        max_seq: u64,
+        idx: u32,
+        fields: &[&str],
+        docs: &[D],
+    ) -> (Vec<u8>, SidxReader) {
+        let spec = SidxBuildSpec {
+            segment_id: seg,
+            bound_sty_id: sty,
+            min_seq: 1,
+            max_seq,
+            index_id: idx,
+            field_names: fields.iter().map(|&s| String::from(s)).collect(),
+        };
+        let bytes = SidxWriter::write_to_vec(&spec, docs).unwrap();
+        let reader = open_bytes(bytes.clone(), Some(seg), Some(sty)).unwrap();
+        (bytes, reader)
+    }
+
+    fn avg_lens(r: &SidxReader) -> Vec<f64> {
+        r.avg_dl_x16()
+            .unwrap()
+            .into_iter()
+            .map(|v| f64::from(v) / 16.0)
+            .collect()
+    }
+
     fn cands_vec(c: CandidateDocs) -> Vec<u32> {
         match c {
             CandidateDocs::All(n) => (0..n).collect(),
             CandidateDocs::Docs(v) => v,
+        }
+    }
+
+    fn eval_delta_keys(delta: &MemSearchDelta, n: usize, q: &TrigramQuery) -> BTreeSet<usize> {
+        match delta.eval_trigram(q) {
+            MemTrigramResult::All => (0..n).collect(),
+            MemTrigramResult::Keys(ks) => ks.into_iter().map(|k| k[0] as usize).collect(),
+        }
+    }
+
+    #[cfg(feature = "query-core")]
+    fn assert_regex_zero_fn(corpus: &[&str], delta: &MemSearchDelta, pats: &[&str]) {
+        use regex_automata::nfa::thompson::pikevm::PikeVM;
+        for &pat in pats {
+            let vm = PikeVM::new(pat).unwrap();
+            let mut cache = vm.create_cache();
+            let cands = eval_delta_keys(delta, corpus.len(), &TrigramQuery::from_regex(pat));
+            for (i, &doc) in corpus.iter().enumerate() {
+                if vm.is_match(&mut cache, doc) {
+                    assert!(cands.contains(&i), "regex FN: pat={pat} doc={doc}");
+                }
+            }
         }
     }
 
@@ -2295,17 +2313,18 @@ mod tests {
                     vec![s]
                 })
                 .collect();
-            let spec = SidxBuildSpec::standard(10, 20, 1, 100, 7, vec![String::from("body")]);
+            let (buf, _) = build_sidx(10, 20, 100, 7, &["body"], &docs);
             let vfs = MemStoreVfs::new();
             let f = vfs.create_file("SRCH-000000000000000a.sidx").unwrap();
-            let buf = SidxWriter::write_to_vec(&spec, &docs).unwrap();
             f.write_all_at(0, &buf).unwrap();
             let ro = vfs.open_read_only("SRCH-000000000000000a.sidx").unwrap();
             assert_eq!(ro.len(), buf.len() as u64);
             let reader = SidxReader::open(Arc::from(ro), Some(10), Some(20)).unwrap();
             reader.verify().unwrap();
-            assert_eq!(reader.header().doc_count, n as u32);
-            assert_eq!(reader.field_count().unwrap(), 1);
+            assert_eq!(
+                (reader.header().doc_count, reader.field_count().unwrap()),
+                (n as u32, 1)
+            );
             if n > 0 {
                 let mut sums = [0.0f64; 1];
                 reader.sum_doc_lens(core::iter::once(0), &mut sums).unwrap();
@@ -2318,13 +2337,13 @@ mod tests {
                     n
                 );
                 let exp_rare: Vec<u32> = (0..n as u32).filter(|d| d % 17 == 0).collect();
+                let exp_and: Vec<u32> = (0..n as u32)
+                    .filter(|d| d % 3 == 0 && d % 17 == 0)
+                    .collect();
                 assert_eq!(
                     reader.eval_col_fulltext_and("raretoken", None).unwrap(),
                     exp_rare
                 );
-                let exp_and: Vec<u32> = (0..n as u32)
-                    .filter(|d| d % 3 == 0 && d % 17 == 0)
-                    .collect();
                 assert_eq!(
                     reader
                         .eval_col_fulltext_and("ALPHABETA raretoken", None)
@@ -2369,9 +2388,7 @@ mod tests {
                 [s]
             })
             .collect();
-        let spec = SidxBuildSpec::standard(42, 99, 5, 50, 3, vec![String::from("txt")]);
-        let bytes = SidxWriter::write_to_vec(&spec, &docs).unwrap();
-        let reader = open_bytes(bytes, Some(42), Some(99)).unwrap();
+        let (_, reader) = build_sidx(42, 99, 50, 3, &["txt"], &docs);
         reader.verify().unwrap();
 
         assert!(matches!(
@@ -2401,8 +2418,8 @@ mod tests {
             (0..n).filter(|&i| is_dense(i)).count()
         );
         let postings = reader.load(2, reader.trailer.postings, "postings").unwrap();
-        let full_blocks = entry.doc_freq as usize / 128;
-        let first_blk_tag = postings[entry.postings_rel_off as usize + full_blocks * 8] as i8;
+        let first_blk_tag =
+            postings[entry.postings_rel_off as usize + (entry.doc_freq as usize / 128) * 8] as i8;
         assert!(
             first_blk_tag < 0,
             "expected dense bitset block tag < 0, got {first_blk_tag}"
@@ -2416,16 +2433,7 @@ mod tests {
             ["storage overview", "rust rust rust database notes"],
             ["rust database engine", "general overview of storage"],
         ];
-        let spec = SidxBuildSpec::standard(
-            1,
-            2,
-            1,
-            3,
-            1,
-            vec![String::from("title"), String::from("body")],
-        );
-        let bytes = SidxWriter::write_to_vec(&spec, &docs).unwrap();
-        let reader = open_bytes(bytes, Some(1), Some(2)).unwrap();
+        let (_, reader) = build_sidx(1, 2, 3, 1, &["title", "body"], &docs);
         reader.verify().unwrap();
         assert_eq!(reader.field_count().unwrap(), 2);
 
@@ -2434,22 +2442,17 @@ mod tests {
             .collect_bm25f_candidates(&tokens, &["title", "body"], true)
             .unwrap();
         assert_eq!(dfs, vec![3, 3]);
-        let avg_lens: Vec<f64> = reader
-            .avg_dl_x16()
-            .unwrap()
-            .into_iter()
-            .map(|v| f64::from(v) / 16.0)
-            .collect();
         let opts = SearchOptions {
             field_weights: vec![5.0, 1.0],
             require_all_terms: true,
             ..SearchOptions::default()
         };
-        let hits = bm25f_merge_hits(3, &dfs, &avg_lens, cands, &opts);
-        assert_eq!(hits.len(), 3);
-        assert_eq!((hits[0].key, hits[1].key, hits[2].key), (0, 2, 1));
-        assert!((hits[0].score - hits[1].score).abs() < 1e-12);
-        assert!(hits[0].score > hits[2].score);
+        let hits = bm25f_merge_hits(3, &dfs, &avg_lens(&reader), cands, &opts);
+        assert_eq!(
+            (hits.len(), hits[0].key, hits[1].key, hits[2].key),
+            (3, 0, 2, 1)
+        );
+        assert!((hits[0].score - hits[1].score).abs() < 1e-12 && hits[0].score > hits[2].score);
     }
 
     #[test]
@@ -2457,11 +2460,8 @@ mod tests {
         let docs: Vec<[String; 1]> = (0..160)
             .map(|i| [format!("alpha{i} bravo charlie delta{}", i % 7)])
             .collect();
-        let spec = SidxBuildSpec::standard(77, 88, 1, 10, 5, vec![String::from("c")]);
-        let clean = SidxWriter::write_to_vec(&spec, &docs).unwrap();
-        let trl = open_bytes(clean.clone(), Some(77), Some(88))
-            .unwrap()
-            .trailer;
+        let (clean, r0) = build_sidx(77, 88, 10, 5, &["c"], &docs);
+        let trl = r0.trailer;
 
         assert!(matches!(
             open_bytes(clean.clone(), Some(78), Some(88)),
@@ -2486,7 +2486,7 @@ mod tests {
                 Err(Corrupt(_) | ChecksumMismatch(_)) => {}
                 Ok(r) => assert!(
                     matches!(r.verify(), Err(Corrupt(_) | ChecksumMismatch(_))),
-                    "bit flip at {off} escaped verify()"
+                    "bit flip at {off} escaped"
                 ),
                 Err(other) => panic!("unexpected err at {off}: {other:?}"),
             }
@@ -2514,14 +2514,9 @@ mod tests {
         for (i, &s) in corpus.iter().enumerate() {
             delta.upsert_doc(vec![i as u8], &[s]);
         }
-        let eval_keys = |q: &TrigramQuery| -> BTreeSet<usize> {
-            match delta.eval_trigram(q) {
-                MemTrigramResult::All => (0..corpus.len()).collect(),
-                MemTrigramResult::Keys(ks) => ks.into_iter().map(|k| k[0] as usize).collect(),
-            }
-        };
+        let hits = |q: &TrigramQuery| eval_delta_keys(&delta, corpus.len(), q);
 
-        assert!(eval_keys(&TrigramQuery::from_like_mode("%World%", None, false)).contains(&0));
+        assert!(hits(&TrigramQuery::from_like_mode("%World%", None, false)).contains(&0));
         for (pat, ci) in [
             ("%World%", false),
             ("%world%", true),
@@ -2532,7 +2527,7 @@ mod tests {
             ("%a\\_b\\%c%", false),
         ] {
             let esc = pat.contains('\\').then_some('\\');
-            let cands = eval_keys(&TrigramQuery::from_like_mode(pat, esc, ci));
+            let cands = hits(&TrigramQuery::from_like_mode(pat, esc, ci));
             for (i, &doc) in corpus.iter().enumerate() {
                 let matched = if ci {
                     doc.to_lowercase()
@@ -2547,34 +2542,34 @@ mod tests {
                 }
             }
         }
-        assert!(eval_keys(&TrigramQuery::from_contains("timeout")).contains(&1));
-        assert!(!eval_keys(&TrigramQuery::from_contains("timeout")).contains(&0));
+        let t_hits = hits(&TrigramQuery::from_contains("timeout"));
+        assert!(t_hits.contains(&1) && !t_hits.contains(&0));
 
         assert_eq!(
-            eval_keys(&TrigramQuery::from_regex("(ERROR|WARN):.*(timeout|retry)")),
+            hits(&TrigramQuery::from_regex("(ERROR|WARN):.*(timeout|retry)")),
             BTreeSet::from([1, 2])
         );
         assert_eq!(
-            eval_keys(&TrigramQuery::from_regex("[ab]cde")),
+            hits(&TrigramQuery::from_regex("[ab]cde")),
             BTreeSet::from([8])
         );
         assert_eq!(
-            eval_keys(&TrigramQuery::from_regex("(?i)hello.*world")),
+            hits(&TrigramQuery::from_regex("(?i)hello.*world")),
             BTreeSet::from([0])
         );
         assert_eq!(
-            eval_keys(&TrigramQuery::from_regex("(foo|bar)baz")),
+            hits(&TrigramQuery::from_regex("(foo|bar)baz")),
             BTreeSet::from([3, 4])
         );
-        assert_eq!(TrigramQuery::from_regex("a*"), TrigramQuery::All);
-        assert_eq!(TrigramQuery::from_regex("foo|a"), TrigramQuery::All);
-        assert_eq!(TrigramQuery::from_regex("(?x) foo bar "), TrigramQuery::All);
-        assert_eq!(TrigramQuery::from_regex("(?=foo)bar"), TrigramQuery::All);
+        for pat in ["a*", "foo|a", "(?x) foo bar ", "(?=foo)bar"] {
+            assert_eq!(TrigramQuery::from_regex(pat), TrigramQuery::All);
+        }
 
         #[cfg(feature = "query-core")]
-        {
-            use regex_automata::nfa::thompson::pikevm::PikeVM;
-            for pat in [
+        assert_regex_zero_fn(
+            &corpus,
+            &delta,
+            &[
                 "ERROR|WARN",
                 "(?i)über.*naïve",
                 "^Hello.*2026$",
@@ -2584,23 +2579,12 @@ mod tests {
                 "\\w+\\s+timeout",
                 "baz(qux|123)",
                 "(?:retry|attempt)\\s+[0-9]",
-            ] {
-                let vm = PikeVM::new(pat).unwrap();
-                let mut cache = vm.create_cache();
-                let cands = eval_keys(&TrigramQuery::from_regex(pat));
-                for (i, &doc) in corpus.iter().enumerate() {
-                    if vm.is_match(&mut cache, doc) {
-                        assert!(cands.contains(&i), "regex FN: pat={pat} doc={doc}");
-                    }
-                }
-            }
-        }
+            ],
+        );
     }
 
     #[test]
     fn adversarial_zero_fn_and_wire_hardening_regressions() {
-        // Unicode case-fold, multi-char escapes, nested/escaped classes,
-        // group-scoped (?-i), and case-insensitive LIKE ESCAPE.
         let docs = [
             "Kelvin",
             "baİ",
@@ -2617,32 +2601,32 @@ mod tests {
         for (i, &s) in docs.iter().enumerate() {
             d.upsert_doc(vec![i as u8], &[s]);
         }
-        let hits = |q: &TrigramQuery| -> BTreeSet<usize> {
-            match d.eval_trigram(q) {
-                MemTrigramResult::All => (0..docs.len()).collect(),
-                MemTrigramResult::Keys(ks) => ks.into_iter().map(|k| k[0] as usize).collect(),
-            }
-        };
-        assert!(hits(&TrigramQuery::from_like_mode("%kelvin%", None, true)).contains(&0));
-        assert!(hits(&TrigramQuery::from_like_mode("%bai%", None, true)).contains(&1));
-        assert!(hits(&TrigramQuery::from_like_mode("xyzA%", Some('a'), true)).contains(&8));
-        assert!(hits(&TrigramQuery::from_regex("(?i)kelvin")).contains(&0));
-        assert!(hits(&TrigramQuery::from_regex("(?i)stop")).contains(&2));
-        assert!(hits(&TrigramQuery::from_regex("(?i)[a-z]top")).contains(&2));
-        assert!(hits(&TrigramQuery::from_regex(r"\x41bcd")).contains(&3));
-        assert!(hits(&TrigramQuery::from_regex(r"\pLfoo")).contains(&4));
-        assert!(hits(&TrigramQuery::from_regex(r"\b{start}foo")).contains(&5));
-        assert!(hits(&TrigramQuery::from_regex(r"\Qa{3}\E")).contains(&6));
-        assert!(hits(&TrigramQuery::from_regex(r"(?i)\Q(?-i)\Eüber")).contains(&9));
-        assert!(hits(&TrigramQuery::from_regex("[[:alpha:]]foo")).contains(&4));
-        assert!(hits(&TrigramQuery::from_regex(r"[a-z&&[^c]]foo")).contains(&4));
-        assert!(hits(&TrigramQuery::from_regex(r"[\n-z]foo")).contains(&4));
-        assert!(hits(&TrigramQuery::from_regex("(?i)((?-i)a)über")).contains(&7));
-        assert!(hits(&TrigramQuery::from_regex("(?i)(?:(?-i)a)über")).contains(&7));
+        let hits = |q: &TrigramQuery| eval_delta_keys(&d, docs.len(), q);
+        for (q, exp) in [
+            (TrigramQuery::from_like_mode("%kelvin%", None, true), 0),
+            (TrigramQuery::from_like_mode("%bai%", None, true), 1),
+            (TrigramQuery::from_like_mode("xyzA%", Some('a'), true), 8),
+            (TrigramQuery::from_regex("(?i)kelvin"), 0),
+            (TrigramQuery::from_regex("(?i)stop"), 2),
+            (TrigramQuery::from_regex("(?i)[a-z]top"), 2),
+            (TrigramQuery::from_regex(r"\x41bcd"), 3),
+            (TrigramQuery::from_regex(r"\pLfoo"), 4),
+            (TrigramQuery::from_regex(r"\b{start}foo"), 5),
+            (TrigramQuery::from_regex(r"\Qa{3}\E"), 6),
+            (TrigramQuery::from_regex(r"(?i)\Q(?-i)\Eüber"), 9),
+            (TrigramQuery::from_regex("[[:alpha:]]foo"), 4),
+            (TrigramQuery::from_regex(r"[a-z&&[^c]]foo"), 4),
+            (TrigramQuery::from_regex(r"[\n-z]foo"), 4),
+            (TrigramQuery::from_regex("(?i)((?-i)a)über"), 7),
+            (TrigramQuery::from_regex("(?i)(?:(?-i)a)über"), 7),
+        ] {
+            assert!(hits(&q).contains(&exp));
+        }
         #[cfg(feature = "query-core")]
-        {
-            use regex_automata::nfa::thompson::pikevm::PikeVM;
-            for pat in [
+        assert_regex_zero_fn(
+            &docs,
+            &d,
+            &[
                 "(?i)kelvin",
                 "(?i)stop",
                 "(?i)[a-z]top",
@@ -2654,66 +2638,47 @@ mod tests {
                 r"[\n-z]foo",
                 "(?i)((?-i)a)über",
                 "(?i)(?:(?-i)a)über",
-            ] {
-                let vm = PikeVM::new(pat).unwrap();
-                let mut cache = vm.create_cache();
-                let cands = hits(&TrigramQuery::from_regex(pat));
-                for (i, &doc) in docs.iter().enumerate() {
-                    if vm.is_match(&mut cache, doc) {
-                        assert!(
-                            cands.contains(&i),
-                            "adversarial regex FN: pat={pat} doc={doc}"
-                        );
-                    }
-                }
-            }
-        }
+            ],
+        );
 
-        // OOM amplification bomb in decode_postings rejected before allocating.
         let mut bomb_post = vec![0u8; 64];
         for b in 0..8usize {
             bomb_post[b * 8..b * 8 + 4].copy_from_slice(&((b as u32) * 128 + 127).to_le_bytes());
         }
+        let mut scratch = Vec::new();
         assert!(matches!(
-            decode_postings(&bomb_post, 0, 1024, u32::MAX, false, None),
+            decode_postings_into(&bomb_post, 0, 1024, u32::MAX, false, None, &mut scratch),
             Err(Corrupt(_))
         ));
-
-        // All-zero 256B term_dict block rejected by verify().
         assert!(matches!(
             scan_term_block(&[0u8; 256], true, |_, _| Ok(true)),
             Err(Corrupt(_))
         ));
 
-        // Non-quantifier `{...}` containing `|` must fall back to `All`.
-        assert_eq!(TrigramQuery::from_regex("abcd{x|y}ef"), TrigramQuery::All);
-        assert_eq!(TrigramQuery::from_regex("abcd{x|y}"), TrigramQuery::All);
-        assert_eq!(
-            TrigramQuery::from_regex("abcd{1,2x|y}ef"),
-            TrigramQuery::All
-        );
-        assert_eq!(TrigramQuery::from_regex("abcd{,2}"), TrigramQuery::All);
+        for pat in ["abcd{x|y}ef", "abcd{x|y}", "abcd{1,2x|y}ef", "abcd{,2}"] {
+            assert_eq!(TrigramQuery::from_regex(pat), TrigramQuery::All);
+        }
         assert_ne!(TrigramQuery::from_regex("abcd{2,3}"), TrigramQuery::All);
 
-        // Huge `field_weights` overflowing to `+inf` must not produce NaN.
-        let inf_hits = bm25f_merge_hits(
-            2,
-            &[1],
-            &[3.0],
+        let one_doc = || {
             vec![Bm25fDocInput {
                 key: 1u32,
                 field_lens: vec![3.0],
                 term_field_tfs: vec![(0, 0, 2)],
-            }],
+            }]
+        };
+        let inf_hits = bm25f_merge_hits(
+            2,
+            &[1],
+            &[3.0],
+            one_doc(),
             &SearchOptions {
                 field_weights: vec![f64::MAX],
                 ..SearchOptions::default()
             },
         );
-        assert_eq!(inf_hits.len(), 1);
-        assert!(inf_hits[0].score.is_finite() && inf_hits[0].score > 0.0);
+        assert!(inf_hits.len() == 1 && inf_hits[0].score.is_finite() && inf_hits[0].score > 0.0);
 
-        // field_count == 0 in norms and unknown mode flag rejected.
         let mut bad_hdr = SearchSegmentHeader {
             mode_flags: 1 << 2,
             segment_id: 1,
@@ -2730,9 +2695,8 @@ mod tests {
             Err(Corrupt(_))
         ));
         bad_hdr.mode_flags = MODE_HAS_TERMS;
-        let zero_norms = vec![0u8; 64];
         let mut craft = bad_hdr.encode().to_vec();
-        let sp = append_section(&mut craft, &zero_norms).unwrap();
+        let sp = append_section(&mut craft, &[0u8; 64]).unwrap();
         let trl = SearchSegmentTrailer {
             sbbf: SectionSpan::default(),
             term_dict: SectionSpan::default(),
@@ -2741,32 +2705,29 @@ mod tests {
             total_file_bytes: (craft.len() + 64) as u64,
         };
         craft.extend_from_slice(&trl.encode());
-        let r = open_bytes(craft, Some(1), Some(1)).unwrap();
-        assert!(matches!(r.field_count(), Err(Corrupt(_))));
+        assert!(matches!(
+            open_bytes(craft, Some(1), Some(1)).unwrap().field_count(),
+            Err(Corrupt(_))
+        ));
 
-        // df > N and NaN options still emit matches with positive score.
-        let cands = vec![Bm25fDocInput {
-            key: 1u32,
-            field_lens: vec![3.0],
-            term_field_tfs: vec![(0, 0, 2)],
-        }];
-        let opts = SearchOptions {
-            k1: f64::NAN,
-            b: f64::NAN,
-            ..SearchOptions::default()
-        };
-        let hits_bm = bm25f_merge_hits(2, &[5], &[3.0], cands, &opts);
-        assert_eq!(hits_bm.len(), 1);
-        assert!(hits_bm[0].score > 0.0);
+        let hits_bm = bm25f_merge_hits(
+            2,
+            &[5],
+            &[3.0],
+            one_doc(),
+            &SearchOptions {
+                k1: f64::NAN,
+                b: f64::NAN,
+                ..SearchOptions::default()
+            },
+        );
+        assert!(hits_bm.len() == 1 && hits_bm[0].score > 0.0);
 
-        // >128B token streaming guard drops overlong token without buffering it.
         let mut big = "a".repeat(20_000);
         big.push_str(" ok");
         let mut toks = Vec::new();
         tokenize_utf8(&big, &mut toks);
         assert_eq!(toks, vec![String::from("ok")]);
-
-        // All(0) intersect Docs(...) is All(0).
         assert_eq!(
             CandidateDocs::All(0).intersect(CandidateDocs::Docs(vec![1, 2])),
             CandidateDocs::All(0)
@@ -2778,8 +2739,7 @@ mod tests {
         let mut d = MemSearchDelta::new(2);
         d.upsert_doc(b"k1".to_vec(), &["rust engine", "fast storage"]);
         d.upsert_doc(b"k2".to_vec(), &["python script", "slow storage"]);
-        assert!(d.contains_doc(b"k1"));
-        assert_eq!((d.term_df("storage"), d.term_df("rust")), (2, 1));
+        assert!(d.contains_doc(b"k1") && (d.term_df("storage"), d.term_df("rust")) == (2, 1));
 
         d.upsert_doc(b"k1".to_vec(), &["zig compiler", "fast binary"]);
         assert_eq!(
@@ -2795,13 +2755,10 @@ mod tests {
             MemTrigramResult::Keys(BTreeSet::from([b"k1".to_vec()]))
         );
 
-        assert!(d.remove_doc(b"k2"));
-        assert!(!d.remove_doc(b"k2"));
-        assert!(!d.contains_doc(b"k2"));
+        assert!(d.remove_doc(b"k2") && !d.remove_doc(b"k2") && !d.contains_doc(b"k2"));
         assert_eq!(d.field_len_sums(), &[2, 2]);
         let hits = d.eval_terms(&[String::from("zig"), String::from("binary")], true);
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].key, b"k1");
+        assert_eq!((hits.len(), hits[0].key.as_slice()), (1, &b"k1"[..]));
     }
 
     #[test]
@@ -2810,36 +2767,28 @@ mod tests {
             ["rust", "rust"],
             ["rust alpha beta gamma", "rust delta epsilon zeta"],
         ];
-        let spec = SidxBuildSpec::standard(
-            1,
-            2,
-            1,
-            2,
-            1,
-            vec![String::from("title"), String::from("body")],
-        );
-        let seg_bytes = SidxWriter::write_to_vec(&spec, &docs).unwrap();
-        let seg = open_bytes(seg_bytes, Some(1), Some(2)).unwrap();
+        let (_, seg) = build_sidx(1, 2, 2, 1, &["title", "body"], &docs);
+        let (toks, fields) = (vec![String::from("rust")], ["title", "body"]);
 
-        let toks = vec![String::from("rust")];
-        let fields = ["title", "body"];
-
-        // Empty `field_b` matches `self.b` identically.
         let base_opts = SearchOptions {
             b: 0.75,
             field_weights: vec![3.0, 1.0],
             field_b: Vec::new(),
             ..SearchOptions::default()
         };
-        let explicit_same_b = SearchOptions {
-            field_b: vec![0.75, 0.75],
-            ..base_opts.clone()
-        };
-        let h_base = seg.search_bm25f(&toks, &fields, &base_opts).unwrap();
-        let h_same = seg.search_bm25f(&toks, &fields, &explicit_same_b).unwrap();
-        assert_eq!(h_base, h_same);
+        assert_eq!(
+            seg.search_bm25f(&toks, &fields, &base_opts).unwrap(),
+            seg.search_bm25f(
+                &toks,
+                &fields,
+                &SearchOptions {
+                    field_b: vec![0.75, 0.75],
+                    ..base_opts.clone()
+                }
+            )
+            .unwrap()
+        );
 
-        // `b_f = 0.0` removes length penalty so equal-tf docs tie regardless of field length.
         let zero_b = SearchOptions {
             k1: 1.25,
             field_weights: vec![4.0, 1.0],
@@ -2847,13 +2796,8 @@ mod tests {
             ..SearchOptions::default()
         };
         let h_zero = seg.search_bm25f(&toks, &fields, &zero_b).unwrap();
-        assert_eq!(h_zero.len(), 2);
-        assert!(
-            (h_zero[0].score - h_zero[1].score).abs() < 1e-12,
-            "expected identical scores with b_f=0.0: {h_zero:?}"
-        );
+        assert!(h_zero.len() == 2 && (h_zero[0].score - h_zero[1].score).abs() < 1e-12);
 
-        // Parity between `search_bm25f` and `collect_bm25f_candidates` + `bm25f_merge_hits`.
         let mixed_b = SearchOptions {
             k1: 1.25,
             field_weights: vec![3.5, 1.0],
@@ -2862,22 +2806,10 @@ mod tests {
         };
         let h_fast = seg.search_bm25f(&toks, &fields, &mixed_b).unwrap();
         let (dfs, cands) = seg.collect_bm25f_candidates(&toks, &fields, false).unwrap();
-        let avg_lens: Vec<f64> = seg
-            .avg_dl_x16()
-            .unwrap()
-            .into_iter()
-            .map(|v| f64::from(v) / 16.0)
-            .collect();
-        let h_merge = bm25f_merge_hits(2, &dfs, &avg_lens, cands, &mixed_b);
+        let h_merge = bm25f_merge_hits(2, &dfs, &avg_lens(&seg), cands, &mixed_b);
         assert_eq!(h_fast.len(), h_merge.len());
         for (a, b) in h_fast.iter().zip(&h_merge) {
-            assert_eq!(a.key, b.key);
-            assert!(
-                (a.score - b.score).abs() < 1e-9,
-                "score mismatch: fast={} merge={}",
-                a.score,
-                b.score
-            );
+            assert!(a.key == b.key && (a.score - b.score).abs() < 1e-9);
         }
     }
 }

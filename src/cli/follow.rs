@@ -36,6 +36,44 @@ pub(super) enum FollowMode {
     RawLines,
 }
 
+impl FollowMode {
+    pub(super) fn from_options(o: &CliOptions, path: Option<&str>) -> Self {
+        if o.raw_input {
+            Self::RawLines
+        } else if o.seq
+            || o.from == Some(F::Rfc7464)
+            || (o.from.is_none()
+                && path.is_some()
+                && detect_format_from_path(path) == Some(F::Rfc7464))
+        {
+            Self::Rfc7464
+        } else {
+            Self::Ndjson
+        }
+    }
+}
+
+pub(super) fn compile_follow_query(o: &CliOptions) -> Result<CompiledQuery, E> {
+    let (flt, _) = resolve_filter(o)?;
+    compile_query(o.lang, &flt, o).map_err(|e| match e {
+        EvalError::Compile(m, off) => E::compile(
+            format!("stury: {} error: {m}", o.lang.name()),
+            Some(&flt),
+            off,
+        ),
+        EvalError::Runtime(m) => E::runtime(format!("stury: {m}")),
+        EvalError::Cancelled => cancel::cancelled_error(),
+    })
+}
+
+pub(super) fn build_streaming_write_opts(o: &CliOptions) -> (F, stury::model::write::WriteOptions) {
+    let (out_fmt, mut wo) = build_write_options(o);
+    if matches!(out_fmt, F::Json) && o.explicit_indent.is_none() && !o.tab {
+        wo.compact = true;
+    }
+    (out_fmt, wo)
+}
+
 #[cfg(unix)]
 fn file_id_of(meta: &fs::Metadata) -> (u64, u64) {
     use std::os::unix::fs::MetadataExt;
@@ -180,16 +218,7 @@ impl TrackedFile {
             file.seek(SeekFrom::End(0))
                 .map_err(|e| E::usage(format!("stury: {path}: {e}")))?
         };
-        let mode = if o.raw_input {
-            FollowMode::RawLines
-        } else if o.seq
-            || o.from == Some(F::Rfc7464)
-            || (o.from.is_none() && detect_format_from_path(Some(path)) == Some(F::Rfc7464))
-        {
-            FollowMode::Rfc7464
-        } else {
-            FollowMode::Ndjson
-        };
+        let mode = FollowMode::from_options(o, Some(path));
         Ok(Self {
             path: path.to_owned(),
             file,
@@ -389,16 +418,7 @@ pub(crate) fn run_follow(o: &CliOptions) -> Res {
     if o.every_ns.is_some() {
         return super::follow_window::run_follow_window(o);
     }
-    let (flt, _) = resolve_filter(o)?;
-    let filter: CompiledQuery = compile_query(o.lang, &flt, o).map_err(|e| match e {
-        EvalError::Compile(m, off) => E::compile(
-            format!("stury: {} error: {m}", o.lang.name()),
-            Some(&flt),
-            off,
-        ),
-        EvalError::Runtime(m) => E::runtime(format!("stury: {m}")),
-        EvalError::Cancelled => cancel::cancelled_error(),
-    })?;
+    let filter = compile_follow_query(o)?;
     let mut tracked: Vec<TrackedFile> = o
         .files
         .iter()
@@ -408,10 +428,7 @@ pub(crate) fn run_follow(o: &CliOptions) -> Res {
     let max_carry = o.max_memory.unwrap_or(DEFAULT_MAX_CARRY_BYTES);
     let mut tmp = vec![0u8; max_carry.clamp(1, 65_536)];
 
-    let (out_fmt, mut wo) = build_write_options(o);
-    if matches!(out_fmt, F::Json) && o.explicit_indent.is_none() && !o.tab {
-        wo.compact = true;
-    }
+    let (out_fmt, wo) = build_streaming_write_opts(o);
     let (mut out, eng, clock, mut events_emitted, mut csv_header) = (
         OutWriter::for_options(o)?,
         QueryEngine::new(),
@@ -491,12 +508,11 @@ pub(crate) fn run_follow(o: &CliOptions) -> Res {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use stury::host::os_seed;
+    use crate::cli::test_util::TempDir;
 
     #[test]
     fn emit_follow_value_emits_csv_header_once() {
-        let dir = std::env::temp_dir().join(format!("stury-follow-csv-{:016x}", os_seed()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = TempDir::new("follow-csv");
         let out_path = dir.join("out.csv");
         let o = CliOptions {
             to: Some(OutputFormat::Format(F::Csv)),
@@ -538,7 +554,5 @@ mod tests {
         let csv = std::fs::read_to_string(&out_path).unwrap();
         let lines: Vec<&str> = csv.lines().collect();
         assert_eq!(lines, vec!["a,b", "1,x", "2,y"], "csv={csv:?}");
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

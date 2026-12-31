@@ -46,6 +46,9 @@ macro_rules! define_jq_enum {
         define_jq_enum! { $(#[$meta])* pub enum $name { $($(#[$vm])* $var = $val),* } }
 
         impl $name {
+            /// All canonical jq format names (without leading `@`).
+            pub(crate) const ALL_NAMES: &'static [&'static str] = &[$($s),*];
+
             /// Resolves a jq format name (without leading `@`).
             #[must_use]
             pub fn from_name(name: &str) -> Option<Self> {
@@ -133,7 +136,6 @@ pub(crate) struct SqPatternSpec {
 }
 
 /// Compact typed structural pattern node (`~p{ ... }`) stored in [`SqSpecs::struct_pats`].
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum SqStructPat {
     Any,
@@ -146,7 +148,6 @@ pub(crate) enum SqStructPat {
     Or(Vec<u32>),
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub(crate) enum SqPrimType {
@@ -161,7 +162,6 @@ pub(crate) enum SqPrimType {
     DateTime,
 }
 
-#[allow(dead_code)]
 impl SqPrimType {
     #[inline]
     pub(crate) const fn name(self) -> &'static str {
@@ -170,9 +170,24 @@ impl SqPrimType {
         ];
         NAMES[self as usize]
     }
+
+    #[inline]
+    pub(crate) fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "bool" => Self::Bool,
+            "int" => Self::Int,
+            "float" => Self::Float,
+            "number" => Self::Number,
+            "string" => Self::String,
+            "bytes" => Self::Bytes,
+            "date" => Self::Date,
+            "time" => Self::Time,
+            "datetime" => Self::DateTime,
+            _ => return None,
+        })
+    }
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SqTypeSpec {
     Any,
@@ -188,7 +203,6 @@ pub(crate) enum SqTypeSpec {
 pub(crate) type SqSortDir = (bool, Option<bool>);
 pub(crate) type SqGroupSpec = (Vec<String>, Vec<Vec<usize>>);
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SqWindowSpec {
     pub(crate) func: String,
@@ -197,7 +211,6 @@ pub(crate) struct SqWindowSpec {
     pub(crate) frame: Option<WindowFrame>,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SqFastMsgPart {
     Lit(String),
@@ -215,7 +228,6 @@ pub(crate) type SqFastCheckRule = (
 pub(crate) type SqFastCheckSpec = (Vec<String>, Vec<SqFastCheckRule>);
 
 /// Compact typed `sq` compiler metadata tables attached to [`JqProgram`].
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Default)]
 pub(crate) struct SqSpecs {
     pub(crate) struct_pats: Vec<SqStructPat>,
@@ -228,7 +240,6 @@ pub(crate) struct SqSpecs {
     pub(crate) fast_checks: Vec<SqFastCheckSpec>,
 }
 
-#[allow(dead_code)]
 impl SqSpecs {
     #[inline]
     pub(crate) fn is_empty(&self) -> bool {
@@ -259,8 +270,6 @@ pub(crate) struct JqFuncMeta {
     pub num_locals: u16,
     /// Number of accumulator slots reserved in `acc_heap` per activation.
     pub num_accs: u16,
-    /// Lexical parent hop count from the call site (unused for thunks).
-    pub capture_depth: u16,
 }
 
 /// jq-compatible process exit code classification (`0..=5`, plus explicit `halt_error(n)`).

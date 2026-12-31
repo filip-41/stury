@@ -4,12 +4,13 @@
 #![allow(dead_code)]
 
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use stury::host::{CancelToken, IoError, OwnedReadAt, ReadAt};
+use stury::host::{IoError, OwnedReadAt, ReadAt};
 #[cfg(feature = "__columnar")]
 use stury::model::columnar::BudgetAccount;
 use stury::model::{DemandSink, NodeKind, NodeRole, SinkAction};
@@ -34,8 +35,16 @@ impl TempDir {
         &self.0
     }
 
+    pub fn root_s(&self) -> String {
+        self.0.to_str().expect("utf8 temp dir").to_owned()
+    }
+
     pub fn path(&self, rel: &str) -> PathBuf {
         self.0.join(rel)
+    }
+
+    pub fn path_s(&self, rel: &str) -> String {
+        self.path(rel).to_str().expect("utf8 temp path").to_owned()
     }
 
     pub fn mkdir(&self, rel: &str) -> PathBuf {
@@ -51,6 +60,13 @@ impl TempDir {
         }
         fs::write(&p, data.as_ref()).expect("write fixture");
         p
+    }
+
+    pub fn write_s(&self, rel: &str, data: impl AsRef<[u8]>) -> String {
+        self.write(rel, data)
+            .to_str()
+            .expect("utf8 temp path")
+            .to_owned()
     }
 }
 
@@ -132,6 +148,54 @@ pub fn run_duckdb(sql: &str) -> String {
 
 pub fn run_duckdb_null(sql: &str, null_value: &str) -> String {
     run_duckdb_csv(sql, Some(null_value))
+}
+
+// ---------------------------------------------------------------------------
+// Reference Odin `stury` Binary Oracle (`STURY_ODIN_BIN`)
+// ---------------------------------------------------------------------------
+
+pub fn run_ref_stury(args: &[&str], input: &[u8]) -> Option<Vec<u8>> {
+    let bin = std::env::var_os("STURY_ODIN_BIN")?;
+    if !Path::new(&bin).exists() {
+        return None;
+    }
+    let mut child = Command::new(&bin)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn reference stury");
+    child.stdin.as_mut().unwrap().write_all(input).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "reference stury {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Some(out.stdout)
+}
+
+pub fn run_ref_stury_json(fmt: &str, input: &str) -> Option<String> {
+    let bin = std::env::var_os("STURY_ODIN_BIN")?;
+    if !Path::new(&bin).exists() {
+        return None;
+    }
+    let mut child = Command::new(&bin)
+        .args(["--from", fmt, "-c"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .ok()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(input.as_bytes()).ok()?;
+    }
+    let out = child.wait_with_output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(String::from_utf8(out.stdout).ok()?.trim_end().to_owned())
 }
 
 // ---------------------------------------------------------------------------
@@ -358,10 +422,5 @@ impl DemandSink for NoopDemandSink {
     }
 }
 
-pub struct FlagCancel(pub AtomicBool);
-
-impl CancelToken for FlagCancel {
-    fn is_cancelled(&self) -> bool {
-        self.0.load(Ordering::Relaxed)
-    }
-}
+#[allow(unused_imports)]
+pub use crate::common::FlagCancel;

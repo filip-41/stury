@@ -1017,6 +1017,50 @@ mod stream_facade_tests {
         }
     }
 
+    fn val_chunked(data: &[u8], step: usize, fmt: FormatId, max_bytes: usize) -> Result<(), Error> {
+        validate_stream(&mut ChunkedReader { data, step }, fmt, max_bytes)
+    }
+
+    fn conv_chunked(
+        data: &[u8],
+        step: usize,
+        from: FormatId,
+        to: FormatId,
+        wo: &WriteOptions,
+        max_bytes: usize,
+    ) -> Vec<u8> {
+        let mut out = Vec::new();
+        convert_stream(
+            &mut ChunkedReader { data, step },
+            from,
+            &mut out,
+            to,
+            wo,
+            max_bytes,
+        )
+        .unwrap();
+        out
+    }
+
+    fn fmt_chunked(
+        data: &[u8],
+        step: usize,
+        fmt: FormatId,
+        wo: &WriteOptions,
+        max_bytes: usize,
+    ) -> Vec<u8> {
+        let mut out = Vec::new();
+        format_stream(
+            &mut ChunkedReader { data, step },
+            fmt,
+            &mut out,
+            wo,
+            max_bytes,
+        )
+        .unwrap();
+        out
+    }
+
     #[test]
     fn validate_stream_ndjson_csv_json_and_limits() {
         let mut ndjson = Vec::new();
@@ -1025,32 +1069,21 @@ mod stream_facade_tests {
                 alloc::format!("{{\"id\":{i},\"name\":\"user_{i}\"}}\n").as_bytes(),
             );
         }
-        // Stream size (~1 KiB) far exceeds max_bytes (128 B): validates in bounded RAM!
         assert!(ndjson.len() > 512);
-        let mut r = ChunkedReader {
-            data: &ndjson,
-            step: 13,
-        };
-        validate_stream(&mut r, FormatId::Ndjson, 128).unwrap();
+        val_chunked(&ndjson, 13, FormatId::Ndjson, 128).unwrap();
 
-        // Single record longer than max_bytes fails with LimitExceeded.
         let long_line = b"{\"payload\":\"0123456789abcdef0123456789abcdef\"}\n";
-        let mut r_long = ChunkedReader {
-            data: long_line,
-            step: 7,
-        };
-        let err = validate_stream(&mut r_long, FormatId::Ndjson, 16).unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::LimitExceeded);
+        assert_eq!(
+            val_chunked(long_line, 7, FormatId::Ndjson, 16)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::LimitExceeded
+        );
 
-        // Syntax error on later chunk preserves exact stream byte offset.
         let mut bad_nd = b"{\"a\":1}\n{\"a\":2}\n{\"a\":3}\n".to_vec();
         let bad_off = bad_nd.len();
         bad_nd.extend_from_slice(b"{bad}\n");
-        let mut r_bad = ChunkedReader {
-            data: &bad_nd,
-            step: 5,
-        };
-        let err = validate_stream(&mut r_bad, FormatId::Ndjson, 16).unwrap_err();
+        let err = val_chunked(&bad_nd, 5, FormatId::Ndjson, 16).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::Syntax);
         assert!(
             err.offset().is_some_and(|o| o >= bad_off as u64),
@@ -1058,46 +1091,28 @@ mod stream_facade_tests {
             err.offset()
         );
 
-        // CSV with embedded quoted newlines across tiny chunks and small max_bytes.
         let mut csv = b"id,note\n".to_vec();
         for i in 0..25 {
             csv.extend_from_slice(alloc::format!("{i},\"line1\nline2_{i}\"\n").as_bytes());
         }
         assert!(csv.len() > 300);
-        let mut r_csv = ChunkedReader {
-            data: &csv,
-            step: 11,
-        };
-        validate_stream(&mut r_csv, FormatId::Csv, 96).unwrap();
+        val_chunked(&csv, 11, FormatId::Csv, 96).unwrap();
 
-        // Single-doc JSON respects max_bytes cap.
         let json = br#"{"a":1,"b":[1,2,3]}"#;
-        let mut r_ok = ChunkedReader {
-            data: json,
-            step: 4,
-        };
-        validate_stream(&mut r_ok, FormatId::Json, 64).unwrap();
-        let mut r_over = ChunkedReader {
-            data: json,
-            step: 4,
-        };
-        let err = validate_stream(&mut r_over, FormatId::Json, 8).unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::LimitExceeded);
+        val_chunked(json, 4, FormatId::Json, 64).unwrap();
+        assert_eq!(
+            val_chunked(json, 4, FormatId::Json, 8).unwrap_err().kind(),
+            ErrorKind::LimitExceeded
+        );
 
-        // Transparent LZ4-compressed NDJSON stream validation.
         let mut lz4 = Vec::new();
         crate::io::compress::compress_lz4_frame(&ndjson, &mut lz4).unwrap();
-        let mut r_lz4 = ChunkedReader {
-            data: &lz4,
-            step: 17,
-        };
-        validate_stream(&mut r_lz4, FormatId::Ndjson, 128).unwrap();
+        val_chunked(&lz4, 17, FormatId::Ndjson, 128).unwrap();
     }
 
     #[test]
     fn convert_stream_ndjson_to_csv_and_csv_to_ndjson_chunked() {
-        let mut ndjson = Vec::new();
-        let mut expected_csv = b"id,name\n".to_vec();
+        let (mut ndjson, mut expected_csv) = (Vec::new(), b"id,name\n".to_vec());
         for i in 0..30 {
             ndjson
                 .extend_from_slice(alloc::format!("{{\"id\":{i},\"name\":\"u{i}\"}}\n").as_bytes());
@@ -1105,101 +1120,50 @@ mod stream_facade_tests {
         }
         assert!(ndjson.len() > 400);
 
-        // Streaming NDJSON -> CSV with max_bytes = 128 (< total stream size).
-        let mut r_nd = ChunkedReader {
-            data: &ndjson,
-            step: 19,
-        };
-        let mut csv_out = Vec::new();
-        convert_stream(
-            &mut r_nd,
-            FormatId::Ndjson,
-            &mut csv_out,
-            FormatId::Csv,
-            &WriteOptions::default(),
-            128,
-        )
-        .unwrap();
+        let def = WriteOptions::default();
+        let csv_out = conv_chunked(&ndjson, 19, FormatId::Ndjson, FormatId::Csv, &def, 128);
         assert_eq!(csv_out, expected_csv);
+        assert_eq!(
+            conv_chunked(&csv_out, 17, FormatId::Csv, FormatId::Ndjson, &def, 128),
+            ndjson
+        );
 
-        // Streaming CSV -> NDJSON with max_bytes = 128 (< total stream size).
-        let mut r_csv = ChunkedReader {
-            data: &csv_out,
-            step: 17,
+        let compact = WriteOptions {
+            compact: true,
+            ..def
         };
-        let mut nd_out = Vec::new();
-        convert_stream(
-            &mut r_csv,
-            FormatId::Csv,
-            &mut nd_out,
+        let arr_out = conv_chunked(
+            b"{\"k\":1}\n{\"k\":2}\n{\"k\":3}\n",
+            5,
             FormatId::Ndjson,
-            &WriteOptions::default(),
-            128,
-        )
-        .unwrap();
-        assert_eq!(nd_out, ndjson);
-
-        // Streaming NDJSON -> JSON array (compact) across chunks.
-        let short_nd = b"{\"k\":1}\n{\"k\":2}\n{\"k\":3}\n";
-        let mut r_arr = ChunkedReader {
-            data: short_nd,
-            step: 5,
-        };
-        let mut arr_out = Vec::new();
-        convert_stream(
-            &mut r_arr,
-            FormatId::Ndjson,
-            &mut arr_out,
             FormatId::Json,
-            &WriteOptions {
-                compact: true,
-                ..WriteOptions::default()
-            },
+            &compact,
             16,
-        )
-        .unwrap();
+        );
         assert_eq!(arr_out, b"[{\"k\":1},{\"k\":2},{\"k\":3}]\n");
     }
 
     #[test]
     fn format_stream_json_ndjson_and_std_io_wrappers() {
-        let mut r_nd = ChunkedReader {
-            data: b"{ \"b\": 2, \"a\": 1 }\n{ \"b\": 4, \"a\": 3 }\n",
-            step: 7,
+        let cs = WriteOptions {
+            compact: true,
+            sort_keys: true,
+            ..WriteOptions::default()
         };
-        let mut out_nd = Vec::new();
-        format_stream(
-            &mut r_nd,
-            FormatId::Ndjson,
-            &mut out_nd,
-            &WriteOptions {
-                compact: true,
-                sort_keys: true,
-                ..WriteOptions::default()
-            },
-            64,
-        )
-        .unwrap();
-        assert_eq!(out_nd, b"{\"a\":1,\"b\":2}\n{\"a\":3,\"b\":4}\n");
-
-        let mut r_json = ChunkedReader {
-            data: br#"{"b":2,"a":1}"#,
-            step: 3,
-        };
-        let mut out_json = Vec::new();
-        format_stream(
-            &mut r_json,
-            FormatId::Json,
-            &mut out_json,
-            &WriteOptions {
-                compact: true,
-                sort_keys: true,
-                ..WriteOptions::default()
-            },
-            64,
-        )
-        .unwrap();
-        assert_eq!(out_json, b"{\"a\":1,\"b\":2}\n");
+        assert_eq!(
+            fmt_chunked(
+                b"{ \"b\": 2, \"a\": 1 }\n{ \"b\": 4, \"a\": 3 }\n",
+                7,
+                FormatId::Ndjson,
+                &cs,
+                64
+            ),
+            b"{\"a\":1,\"b\":2}\n{\"a\":3,\"b\":4}\n"
+        );
+        assert_eq!(
+            fmt_chunked(br#"{"b":2,"a":1}"#, 3, FormatId::Json, &cs, 64),
+            b"{\"a\":1,\"b\":2}\n"
+        );
 
         #[cfg(feature = "std")]
         {
@@ -1222,11 +1186,7 @@ mod stream_facade_tests {
                 &br#"{"z":9,"a":1}"#[..],
                 FormatId::Json,
                 &mut formatted,
-                &WriteOptions {
-                    compact: true,
-                    sort_keys: true,
-                    ..WriteOptions::default()
-                },
+                &cs,
                 64,
             )
             .unwrap();
@@ -1252,34 +1212,23 @@ mod tests {
     use super::*;
     use alloc::vec;
 
+    fn conv(data: &[u8], from: FormatId, to: FormatId) -> Vec<u8> {
+        convert(data, from, to, &WriteOptions::default()).unwrap()
+    }
+
     #[test]
     fn facade_sniff_validate_convert_diff_edit() {
         let json = br#"{"name":"ada","score":42}"#;
         assert_eq!(sniff(json).format, Some(FormatId::Json));
         validate(json, FormatId::Json).unwrap();
 
-        let toml = convert(
-            json,
-            FormatId::Json,
-            FormatId::Toml,
-            &WriteOptions::default(),
-        )
-        .unwrap();
+        let toml = conv(json, FormatId::Json, FormatId::Toml);
         validate(&toml, FormatId::Toml).unwrap();
-        let cbor = convert(
-            &toml,
-            FormatId::Toml,
-            FormatId::Cbor,
-            &WriteOptions::default(),
-        )
-        .unwrap();
-        let mp = convert(
-            &cbor,
+        let mp = conv(
+            &conv(&toml, FormatId::Toml, FormatId::Cbor),
             FormatId::Cbor,
             FormatId::MsgPack,
-            &WriteOptions::default(),
-        )
-        .unwrap();
+        );
         let back = convert(
             &mp,
             FormatId::MsgPack,
@@ -1294,90 +1243,48 @@ mod tests {
         assert_eq!(back, b"{\"name\":\"ada\",\"score\":42}\n");
 
         let ndjson = b"{\"k\":1}\n{\"k\":2}\n{\"k\":3}\n";
-        let cbor_seq = convert(
-            ndjson,
-            FormatId::Ndjson,
-            FormatId::Cbor,
-            &WriteOptions::default(),
-        )
-        .unwrap();
-        let mp_seq = convert(
-            &cbor_seq,
+        let mp_seq = conv(
+            &conv(ndjson, FormatId::Ndjson, FormatId::Cbor),
             FormatId::Cbor,
             FormatId::MsgPack,
-            &WriteOptions::default(),
-        )
-        .unwrap();
-        assert_eq!(
-            convert(
-                &mp_seq,
-                FormatId::MsgPack,
-                FormatId::Ndjson,
-                &WriteOptions::default()
-            )
-            .unwrap(),
-            ndjson
         );
-        let nd_pq = convert(
-            ndjson,
-            FormatId::Ndjson,
+        assert_eq!(conv(&mp_seq, FormatId::MsgPack, FormatId::Ndjson), ndjson);
+        validate(
+            &conv(ndjson, FormatId::Ndjson, FormatId::Parquet),
             FormatId::Parquet,
-            &WriteOptions::default(),
         )
         .unwrap();
-        validate(&nd_pq, FormatId::Parquet).unwrap();
 
         let csv = b"id,name\n1,alice\n2,bob\n";
-        let pq = convert(
-            csv,
-            FormatId::Csv,
-            FormatId::Parquet,
-            &WriteOptions::default(),
-        )
-        .unwrap();
-        let arrow = convert(
-            &pq,
+        let arrow = conv(
+            &conv(csv, FormatId::Csv, FormatId::Parquet),
             FormatId::Parquet,
             FormatId::ArrowIpc,
-            &WriteOptions::default(),
-        )
-        .unwrap();
-        let xlsx = convert(
-            &arrow,
-            FormatId::ArrowIpc,
-            FormatId::Xlsx,
-            &WriteOptions::default(),
-        )
-        .unwrap();
+        );
         assert_eq!(
-            convert(
-                &xlsx,
+            conv(
+                &conv(&arrow, FormatId::ArrowIpc, FormatId::Xlsx),
                 FormatId::Xlsx,
-                FormatId::Csv,
-                &WriteOptions::default()
-            )
-            .unwrap(),
+                FormatId::Csv
+            ),
             csv
         );
 
-        let pq2 = convert(
-            br#"[{"id":1,"name":"alice"},{"id":2,"name":"bob"}]"#,
-            FormatId::Json,
+        validate(
+            &conv(
+                br#"[{"id":1,"name":"alice"},{"id":2,"name":"bob"}]"#,
+                FormatId::Json,
+                FormatId::Parquet,
+            ),
             FormatId::Parquet,
-            &WriteOptions::default(),
         )
         .unwrap();
-        validate(&pq2, FormatId::Parquet).unwrap();
-        let cbor_rows =
-            convert(csv, FormatId::Csv, FormatId::Cbor, &WriteOptions::default()).unwrap();
         assert_eq!(
-            convert(
-                &cbor_rows,
+            conv(
+                &conv(csv, FormatId::Csv, FormatId::Cbor),
                 FormatId::Cbor,
-                FormatId::Ndjson,
-                &WriteOptions::default()
-            )
-            .unwrap(),
+                FormatId::Ndjson
+            ),
             b"{\"id\":1,\"name\":\"alice\"}\n{\"id\":2,\"name\":\"bob\"}\n"
         );
 
@@ -1388,8 +1295,7 @@ mod tests {
             &DiffOptions::default(),
         )
         .unwrap();
-        assert_eq!(d.len(), 1);
-        assert!(d.to_json_patch().unwrap().contains("\"replace\""));
+        assert!(d.len() == 1 && d.to_json_patch().unwrap().contains("\"replace\""));
 
         let mut sess = edit(br#"{"a": 1}"#, FormatId::Json).unwrap();
         sess.set(EditTarget::Path(&[EditStep::Key("a")]), ValueSpec::Int(9))
@@ -1400,72 +1306,77 @@ mod tests {
         );
 
         let err = validate(b"{bad", FormatId::Json).unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::Syntax);
-        assert_eq!(err.format(), Some(FormatId::Json));
-        assert!(err.offset().is_some());
-        assert!(core::error::Error::source(&err).is_some());
+        assert_eq!(
+            (err.kind(), err.format()),
+            (ErrorKind::Syntax, Some(FormatId::Json))
+        );
+        assert!(err.offset().is_some() && core::error::Error::source(&err).is_some());
     }
 
     #[test]
     fn facade_diff_formats_merge_patch_and_csv_error_offset() {
+        let def_d = DiffOptions::default();
         let d_jy = diff_formats(
             br#"{"a":1,"b":"hi"}"#,
             FormatId::Json,
             b"a: 1\nb: bye\n",
             FormatId::Yaml,
-            &DiffOptions::default(),
+            &def_d,
         )
         .unwrap();
-        assert_eq!(d_jy.len(), 1);
-        assert!(d_jy.to_json_patch().unwrap().contains("\"replace\""));
-
-        let d_jt = diff_formats(
-            br#"{"k":10}"#,
-            FormatId::Json,
-            b"k = 10\n",
-            FormatId::Toml,
-            &DiffOptions::default(),
-        )
-        .unwrap();
-        assert!(d_jt.is_empty());
-
-        let d_nd = diff_formats(
-            b"{\"id\":1}\n{\"id\":2}\n",
-            FormatId::Ndjson,
-            b"{\"id\":1}\n{\"id\":3}\n",
-            FormatId::Ndjson,
-            &DiffOptions::default(),
-        )
-        .unwrap();
-        assert_eq!(d_nd.len(), 1);
-
-        let d_csv = diff_formats(
-            b"id,name\n1,ada\n",
-            FormatId::Csv,
-            b"id,name\n1,grace\n",
-            FormatId::Csv,
-            &DiffOptions::default(),
-        )
-        .unwrap();
-        assert_eq!(d_csv.len(), 1);
+        assert!(d_jy.len() == 1 && d_jy.to_json_patch().unwrap().contains("\"replace\""));
+        assert!(
+            diff_formats(
+                br#"{"k":10}"#,
+                FormatId::Json,
+                b"k = 10\n",
+                FormatId::Toml,
+                &def_d
+            )
+            .unwrap()
+            .is_empty()
+        );
+        assert_eq!(
+            diff_formats(
+                b"{\"id\":1}\n{\"id\":2}\n",
+                FormatId::Ndjson,
+                b"{\"id\":1}\n{\"id\":3}\n",
+                FormatId::Ndjson,
+                &def_d
+            )
+            .unwrap()
+            .len(),
+            1
+        );
+        assert_eq!(
+            diff_formats(
+                b"id,name\n1,ada\n",
+                FormatId::Csv,
+                b"id,name\n1,grace\n",
+                FormatId::Csv,
+                &def_d
+            )
+            .unwrap()
+            .len(),
+            1
+        );
 
         let base = b"// cfg\n{\n  \"a\": 1,\n  \"b\": 2\n}\n";
-        let ours = b"// cfg\n{\n  \"a\": 10,\n  \"b\": 2\n}\n";
-        let theirs = b"// cfg\n{\n  \"a\": 1,\n  \"b\": 20\n}\n";
-        let merged = merge(
+        let MergeResult::Clean(mbytes) = merge(
             base,
-            ours,
-            theirs,
+            b"// cfg\n{\n  \"a\": 10,\n  \"b\": 2\n}\n",
+            b"// cfg\n{\n  \"a\": 1,\n  \"b\": 20\n}\n",
             FormatId::Jsonc,
             &MergeOptions::default(),
         )
-        .unwrap();
-        let MergeResult::Clean(mbytes) = merged else {
+        .unwrap() else {
             panic!("expected clean merge");
         };
         let ms = core::str::from_utf8(&mbytes).unwrap();
-        assert!(ms.contains("// cfg"), "{ms}");
-        assert!(ms.contains("\"a\": 10") && ms.contains("\"b\": 20"), "{ms}");
+        assert!(
+            ms.contains("// cfg") && ms.contains("\"a\": 10") && ms.contains("\"b\": 20"),
+            "{ms}"
+        );
 
         let ops = vec![DiffOp::Replace {
             path: "/b".into(),
@@ -1476,15 +1387,20 @@ mod tests {
         let ps = core::str::from_utf8(&patched.bytes).unwrap();
         assert!(ps.contains("// cfg") && ps.contains("\"b\": 99"), "{ps}");
 
-        let perr: Error = PatchError::DepthExceeded.into();
-        assert_eq!(perr.kind(), ErrorKind::LimitExceeded);
-        let merr: Error = MergeError::DepthExceeded.into();
-        assert_eq!(merr.kind(), ErrorKind::LimitExceeded);
+        assert_eq!(
+            Error::from(PatchError::DepthExceeded).kind(),
+            ErrorKind::LimitExceeded
+        );
+        assert_eq!(
+            Error::from(MergeError::DepthExceeded).kind(),
+            ErrorKind::LimitExceeded
+        );
 
         let csv_err = validate(b"a,b\n\"unclosed,1\n", FormatId::Csv).unwrap_err();
-        assert_eq!(csv_err.kind(), ErrorKind::Syntax);
-        assert_eq!(csv_err.format(), Some(FormatId::Csv));
-        assert_eq!(csv_err.offset(), Some(4));
+        assert_eq!(
+            (csv_err.kind(), csv_err.format(), csv_err.offset()),
+            (ErrorKind::Syntax, Some(FormatId::Csv), Some(4))
+        );
     }
 
     #[test]
@@ -1494,35 +1410,35 @@ mod tests {
             ..WriteOptions::default()
         };
         let ndjson = b"{\"k\":1}\n{\"k\":2}\n{\"k\":3}\n";
-        let arr = convert(ndjson, FormatId::Ndjson, FormatId::Json, &compact).unwrap();
-        assert_eq!(arr, b"[{\"k\":1},{\"k\":2},{\"k\":3}]\n");
+        for (src, fmt, want) in [
+            (
+                ndjson.as_slice(),
+                FormatId::Ndjson,
+                b"[{\"k\":1},{\"k\":2},{\"k\":3}]\n".as_slice(),
+            ),
+            (
+                b"---\na: 1\n---\na: 2\n",
+                FormatId::Yaml,
+                b"[{\"a\":1},{\"a\":2}]\n",
+            ),
+            (
+                b"  \n\x1e{\"n\":1}\n\x1e{\"n\":2}\n",
+                FormatId::Rfc7464,
+                b"[{\"n\":1},{\"n\":2}]\n",
+            ),
+        ] {
+            assert_eq!(convert(src, fmt, FormatId::Json, &compact).unwrap(), want);
+        }
 
-        let pretty = convert(
-            ndjson,
-            FormatId::Ndjson,
-            FormatId::Json,
-            &WriteOptions::default(),
-        )
-        .unwrap();
+        let pretty = conv(ndjson, FormatId::Ndjson, FormatId::Json);
         validate(&pretty, FormatId::Json).unwrap();
         assert!(pretty.starts_with(b"[\n  {\n"));
 
-        let yaml_multi = b"---\na: 1\n---\na: 2\n";
-        let y_arr = convert(yaml_multi, FormatId::Yaml, FormatId::Json, &compact).unwrap();
-        assert_eq!(y_arr, b"[{\"a\":1},{\"a\":2}]\n");
-
-        let rfc = b"  \n\x1e{\"n\":1}\n\x1e{\"n\":2}\n";
-        let r_arr = convert(rfc, FormatId::Rfc7464, FormatId::Json, &compact).unwrap();
-        assert_eq!(r_arr, b"[{\"n\":1},{\"n\":2}]\n");
-
-        let jsonc = b"// header\n{\"a\": 1, /* mid */ \"b\": 2}\n";
-        let jc_fmt = convert(
-            jsonc,
+        let jc_fmt = conv(
+            b"// header\n{\"a\": 1, /* mid */ \"b\": 2}\n",
             FormatId::Jsonc,
             FormatId::Jsonc,
-            &WriteOptions::default(),
-        )
-        .unwrap();
+        );
         let jc_s = core::str::from_utf8(&jc_fmt).unwrap();
         assert!(
             jc_s.contains("// header") && jc_s.contains("/* mid */"),
@@ -1530,8 +1446,12 @@ mod tests {
         );
         validate(&jc_fmt, FormatId::Jsonc).unwrap();
 
-        let json5 = b"// cfg\n{a: 'hi', b: 0x10,}\n";
-        let j5_fmt = format(json5, FormatId::Json5, &WriteOptions::default()).unwrap();
+        let j5_fmt = format(
+            b"// cfg\n{a: 'hi', b: 0x10,}\n",
+            FormatId::Json5,
+            &WriteOptions::default(),
+        )
+        .unwrap();
         let j5_s = core::str::from_utf8(&j5_fmt).unwrap();
         assert!(j5_s.contains("// cfg") && j5_s.contains("'hi'"), "{j5_s}");
         validate(&j5_fmt, FormatId::Json5).unwrap();
@@ -1540,27 +1460,41 @@ mod tests {
     #[test]
     fn facade_symmetry_validate_options_edit_encoded_strict_facts_and_dotenv_expand() {
         let deep_yaml = b"a:\n  b:\n    c: 1\n";
-        let ro_ok = ReadOptions {
-            max_depth: Some(3),
-            ..Default::default()
-        };
-        let ro_bad = ReadOptions {
-            max_depth: Some(2),
-            ..Default::default()
-        };
-        validate_with_options(deep_yaml, FormatId::Yaml, &ro_ok).unwrap();
-        assert!(validate_with_options(deep_yaml, FormatId::Yaml, &ro_bad).is_err());
+        validate_with_options(
+            deep_yaml,
+            FormatId::Yaml,
+            &ReadOptions {
+                max_depth: Some(3),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            validate_with_options(
+                deep_yaml,
+                FormatId::Yaml,
+                &ReadOptions {
+                    max_depth: Some(2),
+                    ..Default::default()
+                }
+            )
+            .is_err()
+        );
 
-        let utf8_bom = b"\xEF\xBB\xBF{\"a\": 1}";
-        let mut s_bom = edit(utf8_bom, FormatId::Json).unwrap();
+        let mut s_bom = edit(b"\xEF\xBB\xBF{\"a\": 1}", FormatId::Json).unwrap();
         s_bom
             .set(EditTarget::Path(&[EditStep::Key("a")]), ValueSpec::Int(2))
             .unwrap();
         let res_bom = s_bom.commit(EditOptions::default()).unwrap();
-        assert_eq!(res_bom.bytes, b"{\"a\": 2}");
         assert_eq!(
-            res_bom.render_original_encoding(),
-            b"\xEF\xBB\xBF{\"a\": 2}"
+            (
+                res_bom.bytes.as_slice(),
+                res_bom.render_original_encoding().as_slice()
+            ),
+            (
+                b"{\"a\": 2}".as_slice(),
+                b"\xEF\xBB\xBF{\"a\": 2}".as_slice()
+            )
         );
 
         let enc = crate::model::cst::source::SourceEncoding::Utf16Le { has_bom: true };
@@ -1579,20 +1513,18 @@ mod tests {
         let err = convert(b"# hello\na: 1\n", FormatId::Yaml, FormatId::Json, &refuse).unwrap_err();
         assert!(err.message().contains("comment"), "{}", err.message());
 
-        let env_ro = ReadOptions {
-            dotenv_expand: true,
-            ..Default::default()
-        };
-        let compact = WriteOptions {
-            compact: true,
-            ..Default::default()
-        };
         let env_json = convert_with_read_options(
             b"BASE=/opt\nDIR=$BASE/bin\n",
             FormatId::Dotenv,
             FormatId::Json,
-            &env_ro,
-            &compact,
+            &ReadOptions {
+                dotenv_expand: true,
+                ..Default::default()
+            },
+            &WriteOptions {
+                compact: true,
+                ..Default::default()
+            },
         )
         .unwrap();
         assert_eq!(env_json, b"{\"BASE\":\"/opt\",\"DIR\":\"/opt/bin\"}\n");
@@ -1615,8 +1547,7 @@ mod error_conversion_tests {
     {
         let shown = alloc::format!("{err}");
         let out = Error::from(err);
-        assert_eq!(out.kind(), kind);
-        assert_eq!(out.message(), shown);
+        assert_eq!((out.kind(), out.message()), (kind, shown.as_str()));
         let src = out.source().expect("source preserved");
         assert_eq!(alloc::format!("{src}"), shown);
         assert!(src.downcast_ref::<E>().is_some());
@@ -1641,8 +1572,9 @@ mod error_conversion_tests {
     fn sty_error_converts() {
         use crate::formats::sty::StyError;
         let e = check(StyError::ChecksumMismatch("page"), ErrorKind::Syntax);
-        assert_eq!(e.format(), Some(FormatId::Sty));
-        assert!(alloc::format!("{e}").starts_with("sty error: "));
+        assert!(
+            e.format() == Some(FormatId::Sty) && alloc::format!("{e}").starts_with("sty error: ")
+        );
         check(StyError::OutOfMemory, ErrorKind::LimitExceeded);
         check(StyError::InvalidArgument("x"), ErrorKind::InvalidOption);
         check(
@@ -1682,8 +1614,14 @@ mod error_conversion_tests {
             message: "bad".into(),
         };
         assert_eq!(check(syntax, ErrorKind::Syntax).offset(), Some(7));
-        let unresolved = SchemaError::UnresolvedRef { uri: "#/x".into() };
-        assert_eq!(check(unresolved, ErrorKind::Schema).offset(), None);
+        assert_eq!(
+            check(
+                SchemaError::UnresolvedRef { uri: "#/x".into() },
+                ErrorKind::Schema
+            )
+            .offset(),
+            None
+        );
         check(SchemaError::OutOfMemory, ErrorKind::LimitExceeded);
     }
 
@@ -1710,7 +1648,6 @@ mod error_conversion_tests {
         use crate::model::typed_model::{DumpOptions, SturyModel, tape_to_compact_json};
         use stury_derive::{SturyDecode, SturyEncode, SturyModel};
 
-        // 1. Enum variant validation + crate path with literal `::stury::` in pattern & rename.
         #[derive(Debug, PartialEq, SturyDecode, SturyEncode, SturyModel)]
         #[stury(crate = "crate")]
         enum Action {
@@ -1725,27 +1662,32 @@ mod error_conversion_tests {
             key: String::from("::stury::abc"),
         };
         assert!(ok_a.validate_model().is_ok());
-        let encoded_a = String::from_utf8(to_json_vec(&ok_a)).unwrap();
         assert!(
-            encoded_a.contains("\"::stury::key\""),
-            "crate path must not corrupt string literal: {encoded_a}"
+            String::from_utf8(to_json_vec(&ok_a))
+                .unwrap()
+                .contains("\"::stury::key\"")
         );
-        let bad_a = Action::Named {
-            key: String::from("x"),
-        };
-        assert!(bad_a.validate_model().is_err());
-        assert!(Action::Range(5).validate_model().is_err());
-        assert!(Action::Range(15).validate_model().is_ok());
+        assert!(
+            Action::Named {
+                key: String::from("x")
+            }
+            .validate_model()
+            .is_err()
+        );
+        assert!(
+            Action::Range(5).validate_model().is_err()
+                && Action::Range(15).validate_model().is_ok()
+        );
 
-        // 2. Tuple struct `#[stury(redact)]` redacts in `to_dump_tape`.
         #[derive(Debug, PartialEq, SturyEncode, SturyModel)]
         #[stury(crate = "crate")]
         struct PairSecret(String, #[stury(redact)] String);
         let ps = PairSecret(String::from("pub"), String::from("topsecret"));
-        let dumped_ps = tape_to_compact_json(&ps.to_dump_tape(&DumpOptions::default()).unwrap());
-        assert_eq!(dumped_ps, r#"["pub","[REDACTED]"]"#);
+        assert_eq!(
+            tape_to_compact_json(&ps.to_dump_tape(&DumpOptions::default()).unwrap()),
+            r#"["pub","[REDACTED]"]"#
+        );
 
-        // 3. Bare `#[stury(default)]` excludes non-zero custom Default::default() in `to_dump_tape`.
         #[derive(Debug, PartialEq, SturyEncode)]
         #[stury(crate = "crate")]
         struct CustomPort(u16);
@@ -1769,10 +1711,11 @@ mod error_conversion_tests {
             exclude_defaults: true,
             ..DumpOptions::default()
         };
-        let dumped_cfg = tape_to_compact_json(&cfg.to_dump_tape(&opts).unwrap());
-        assert_eq!(dumped_cfg, r#"{"name":"api"}"#);
+        assert_eq!(
+            tape_to_compact_json(&cfg.to_dump_tape(&opts).unwrap()),
+            r#"{"name":"api"}"#
+        );
 
-        // 4. Internally-tagged newtype variant enforces inner `deny_unknown_fields` regardless of key order.
         #[derive(Debug, PartialEq, SturyDecode)]
         #[stury(crate = "crate", deny_unknown_fields)]
         struct StrictInner {

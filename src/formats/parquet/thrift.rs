@@ -3,7 +3,8 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::model::columnar::encoding::{write_uleb128, write_zigzag_i64};
+use crate::model::columnar::encoding::write_zigzag_i64;
+use crate::model::wire::write_uleb128;
 
 use super::ParquetError;
 
@@ -393,7 +394,7 @@ impl Cw {
         self.fi(fid, CT_I64, v);
     }
     pub(crate) fn bin(&mut self, b: &[u8]) {
-        write_uleb128(b.len() as u64, &mut self.0);
+        write_uleb128(&mut self.0, b.len() as u64);
         self.0.extend_from_slice(b);
     }
     pub(crate) fn fbin(&mut self, fid: i16, b: &[u8]) {
@@ -405,7 +406,7 @@ impl Cw {
         self.0
             .push((if n < 15 { (n as u8) << 4 } else { 0xF0 }) | ct);
         if n >= 15 {
-            write_uleb128(n as u64, &mut self.0);
+            write_uleb128(&mut self.0, n as u64);
         }
     }
     pub(crate) fn elem(&mut self, f: impl FnOnce(&mut Self)) {
@@ -969,7 +970,7 @@ mod tests {
     #[test]
     fn pre_allocation_bomb_rejected() {
         let mut buf = vec![(2 << 4) | CT_LIST, (0x0F << 4) | CT_STRUCT];
-        write_uleb128(1_000_000_000, &mut buf);
+        write_uleb128(&mut buf, 1_000_000_000);
         buf.push(0);
         assert!(matches!(
             CompactReader::new(&buf).read_file_metadata(),
@@ -977,7 +978,7 @@ mod tests {
         ));
 
         let mut sbuf = vec![(1 << 4) | CT_BINARY];
-        write_uleb128(500_000_000, &mut sbuf);
+        write_uleb128(&mut sbuf, 500_000_000);
         assert!(matches!(
             CompactReader::new(&sbuf).read_page_header(),
             Err(ParquetError::Corrupt(_))

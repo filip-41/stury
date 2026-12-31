@@ -230,25 +230,12 @@ pub(crate) fn run_outline(o: &CliOptions, cfg: Option<&ProjectConfig>) -> Res {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cli::test_util::TempDir;
     use std::fs;
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    fn tmp_dir(tag: &str) -> std::path::PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let dir = std::env::temp_dir().join(format!(
-            "stury_outline_cli_{tag}_{}_{}",
-            std::process::id(),
-            nanos
-        ));
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    }
 
     #[test]
     fn outline_cli_handles_json_ndjson_csv_parquet_and_budgets() {
-        let dir = tmp_dir("formats");
+        let dir = TempDir::new("outline_formats");
         let jpath = dir.join("doc.json");
         let ndpath = dir.join("events.ndjson");
         let cpath = dir.join("users.csv");
@@ -312,13 +299,11 @@ mod tests {
             out_pq.contains("parquet") && out_pq.contains("team") && out_pq.contains("2 rows"),
             "{out_pq}"
         );
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn outline_dbsty_escapes_special_paths_and_enforces_valid_json_budget() {
-        let dir = tmp_dir("dbsty");
+        let dir = TempDir::new("outline_dbsty");
         #[cfg(not(windows))]
         let db_dir = dir.join("q\"uote\\db.dbsty");
         #[cfg(windows)]
@@ -370,7 +355,5 @@ mod tests {
             assert!(out.len() <= budget, "len {} > {budget}: {out}", out.len());
             stury::formats::json::validate(out.as_bytes()).expect("valid multi-table dbsty JSON");
         }
-
-        let _ = fs::remove_dir_all(&dir);
     }
 }

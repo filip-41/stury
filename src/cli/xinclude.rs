@@ -711,21 +711,11 @@ fn expand_doc(
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
-
     use super::*;
 
     #[test]
     fn backslash_absolute_href_is_forbidden_and_does_not_trigger_fallback() {
-        let dir = std::env::temp_dir().join(format!(
-            "stury_xi_bs_{}_{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir_all(&dir).unwrap();
+        let dir = crate::cli::test_util::TempDir::new("xi_bs");
         let src = br#"<root xmlns:xi="http://www.w3.org/2001/XInclude"><xi:include href="\etc\passwd"><xi:fallback>fb</xi:fallback></xi:include></root>"#;
         let o = CliOptions {
             xinclude: true,
@@ -734,6 +724,5 @@ mod tests {
         };
         let err = maybe_expand_xinclude(src.to_vec(), None, FormatId::Xml, &o).unwrap_err();
         assert!(err.message.contains("forbidden"), "got: {}", err.message);
-        let _ = fs::remove_dir_all(&dir);
     }
 }

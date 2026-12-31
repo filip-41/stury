@@ -645,12 +645,6 @@ pub(crate) fn write_f32_json_bytes<S: AsciiSink>(f: f32, out: &mut S) {
     super::dtoa::write_f32_json(f, out);
 }
 
-/// Formats an IEEE-754 `f64` in canonical JSON/jq notation (`null` for non-finite values).
-#[cfg(test)]
-fn format_f64_json(f: f64, out: &mut String) {
-    write_f64_json_bytes(f, out);
-}
-
 /// Encodes `input` bytes using lowercase hexadecimal into `out`.
 #[allow(dead_code)]
 pub(crate) fn encode_hex_lower_sink<S: AsciiSink>(input: &[u8], out: &mut S) {
@@ -1186,16 +1180,6 @@ pub(crate) fn for_each_obj_pair<E>(
 }
 
 #[allow(dead_code)]
-pub(crate) fn collect_obj_pairs(tape: &TreeTape<'_>, obj_idx: usize) -> Vec<(usize, usize)> {
-    let mut pairs = Vec::new();
-    let _ = for_each_obj_pair::<core::convert::Infallible>(tape, obj_idx, |ki, vi| {
-        pairs.push((ki, vi));
-        Ok(())
-    });
-    pairs
-}
-
-#[allow(dead_code)]
 pub(crate) fn collect_obj_pairs_sorted(
     tape: &TreeTape<'_>,
     obj_idx: usize,
@@ -1203,7 +1187,11 @@ pub(crate) fn collect_obj_pairs_sorted(
     s1: &mut Vec<u8>,
     s2: &mut Vec<u8>,
 ) -> Vec<(usize, usize)> {
-    let mut pairs = collect_obj_pairs(tape, obj_idx);
+    let mut pairs = Vec::new();
+    let _ = for_each_obj_pair::<core::convert::Infallible>(tape, obj_idx, |ki, vi| {
+        pairs.push((ki, vi));
+        Ok(())
+    });
     if sort_keys {
         let nodes = tape.nodes();
         pairs.sort_unstable_by(|&(ka, _), &(kb, _)| {
@@ -3734,6 +3722,12 @@ mod tests {
         }
     }
 
+    fn ref_json_exp(exp_str: String) -> String {
+        let (m, e) = exp_str.split_once('e').unwrap();
+        let sign = if e.starts_with('-') { "" } else { "+" };
+        alloc::format!("{m}e{sign}{e}")
+    }
+
     #[test]
     fn float_formatting_parity_json_and_display() {
         let cases = [
@@ -3775,28 +3769,21 @@ mod tests {
                 String::from("null")
             } else if f == 0.0 {
                 String::from("0")
+            } else if f.abs() < 9_007_199_254_740_992.0 && (f as i64) as f64 == f {
+                alloc::format!("{}", f as i64)
+            } else if !(1e-4..1e21).contains(&f.abs()) {
+                ref_json_exp(alloc::format!("{f:e}"))
             } else {
-                let abs = f.abs();
-                if abs < 9_007_199_254_740_992.0 && (f as i64) as f64 == f {
-                    alloc::format!("{}", f as i64)
-                } else if !(1e-4..1e21).contains(&abs) {
-                    let s = alloc::format!("{f:e}");
-                    let (m, e) = s.split_once('e').unwrap();
-                    let sign = if e.starts_with('-') { "" } else { "+" };
-                    alloc::format!("{m}e{sign}{e}")
-                } else {
-                    alloc::format!("{f}")
-                }
+                alloc::format!("{f}")
             };
-            let mut got_s = String::new();
-            format_f64_json(f, &mut got_s);
-            assert_eq!(got_s, want_json, "format_f64_json mismatch for {f:?}");
-            let mut got_b = Vec::new();
+            let (mut got_s, mut got_b) = (String::new(), Vec::new());
+            write_f64_json_bytes(f, &mut got_s);
             write_f64_json_bytes(f, &mut got_b);
+            assert_eq!(got_s, want_json, "f64 String mismatch for {f:?}");
             assert_eq!(
                 core::str::from_utf8(&got_b).unwrap(),
                 want_json,
-                "write_f64_json_bytes mismatch for {f:?}"
+                "f64 Vec mismatch for {f:?}"
             );
             if f.is_finite() {
                 got_b.clear();
@@ -3838,16 +3825,12 @@ mod tests {
         ];
         let mut got = String::new();
         for f in cases {
-            let abs = f.abs();
             let want = if !f.is_finite() {
                 String::from("null")
             } else if f == 0.0 {
                 String::from("0")
-            } else if !(1e-4..1e21).contains(&abs) {
-                let s = alloc::format!("{f:e}");
-                let (m, e) = s.split_once('e').unwrap();
-                let sign = if e.starts_with('-') { "" } else { "+" };
-                alloc::format!("{m}e{sign}{e}")
+            } else if !(1e-4..1e21).contains(&f.abs()) {
+                ref_json_exp(alloc::format!("{f:e}"))
             } else {
                 alloc::format!("{f}")
             };

@@ -625,20 +625,6 @@ impl RowBlockStore {
         Ok(id)
     }
 
-    /// Appends the specified physical `phys_rows` of `batch`, returning the first [`RowId`].
-    #[cfg(test)]
-    pub(crate) fn append_rows(
-        &mut self,
-        batch: &VectorBatch<'_>,
-        phys_rows: &[u32],
-    ) -> Result<RowId, EngineError> {
-        let first = RowId(u32::try_from(self.len).map_err(|_| EngineError::Overflow)?);
-        for &r in phys_rows {
-            self.append_row(batch, r as usize)?;
-        }
-        Ok(first)
-    }
-
     /// Appends every active row of `batch`, returning the first [`RowId`].
     #[cfg(test)]
     pub(crate) fn append_batch(&mut self, batch: &VectorBatch<'_>) -> Result<RowId, EngineError> {
@@ -1288,70 +1274,6 @@ impl RowBlockStore {
                     == Ordering::Equal
             }
         }
-    }
-
-    /// Compares two stored rows `a` and `b` on `keys` under `cmp_mode` with zero heap allocations
-    /// for primitive, string, and variant keys.
-    #[cfg(test)]
-    #[inline]
-    #[must_use]
-    pub(crate) fn cmp_rows(
-        &self,
-        a: RowId,
-        b: RowId,
-        keys: &[SortKey],
-        cmp_mode: CmpMode,
-    ) -> Ordering {
-        let (ra, rb) = (self.row_slice(a), self.row_slice(b));
-        for k in keys {
-            let c = k.col;
-            let ord = super::sort::cmp_nulls(
-                RowLayout::get_state(ra, c) != 0,
-                RowLayout::get_state(rb, c) != 0,
-                k,
-                cmp_mode,
-            )
-            .unwrap_or_else(|| {
-                let off = self.layout.offsets[c];
-                let raw = match self.layout.slots[c] {
-                    SlotKind::NullOnly => Ordering::Equal,
-                    SlotKind::Bool => ra[off].cmp(&rb[off]),
-                    SlotKind::I32 => i32::from_le_bytes(read_le(ra, off))
-                        .cmp(&i32::from_le_bytes(read_le(rb, off))),
-                    SlotKind::I64 => i64::from_le_bytes(read_le(ra, off))
-                        .cmp(&i64::from_le_bytes(read_le(rb, off))),
-                    SlotKind::U64 => u64::from_le_bytes(read_le(ra, off))
-                        .cmp(&u64::from_le_bytes(read_le(rb, off))),
-                    SlotKind::I128 => i128::from_le_bytes(read_le(ra, off))
-                        .cmp(&i128::from_le_bytes(read_le(rb, off))),
-                    SlotKind::F64 => {
-                        let fa = crate::model::columnar::hash::f64_to_sortable_u64(
-                            f64::from_le_bytes(read_le(ra, off)),
-                        );
-                        let fb = crate::model::columnar::hash::f64_to_sortable_u64(
-                            f64::from_le_bytes(read_le(rb, off)),
-                        );
-                        fa.cmp(&fb)
-                    }
-                    SlotKind::VarBytes => self
-                        .heap_slice(&read_sv(ra, off))
-                        .cmp(self.heap_slice(&read_sv(rb, off))),
-                    SlotKind::VarVariant => self
-                        .decode_variant_at(ra, a, c)
-                        .cmp_jq_total(&self.decode_variant_at(rb, b, c)),
-                    SlotKind::VarNested => {
-                        let sa = self.read_nested_scalar(ra, c).unwrap_or(ScalarValue::Null);
-                        let sb = self.read_nested_scalar(rb, c).unwrap_or(ScalarValue::Null);
-                        super::eval_ops::cmp_scalars(&sa, &sb, &SortKey::asc(0), cmp_mode)
-                    }
-                };
-                if k.descending { raw.reverse() } else { raw }
-            });
-            if ord != Ordering::Equal {
-                return ord;
-            }
-        }
-        Ordering::Equal
     }
 
     /// Scans stored rows `start..end` for an `I32`/`I64` column `c`, hoisting `SlotKind`,

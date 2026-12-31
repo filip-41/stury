@@ -1011,30 +1011,39 @@ pub(crate) fn scalar_to_string(v: &ScalarValue) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::test_util::{col_f64, col_u64};
     use crate::model::columnar::DictKeys;
 
     fn row_i64(col: &ColumnVector<'_>, row: usize) -> Option<i64> {
         view_i64(col.row_view(row)?)
     }
 
+    fn mk_dict8(values: ColumnVector<'static>) -> ColumnVector<'static> {
+        ColumnVector::new(
+            LogicalType::Dict {
+                key_bits: 8,
+                value_type: Box::new(values.logical_type.clone()),
+            },
+            ColumnData::Dictionary {
+                keys: DictKeys::from_u32_vec(alloc::vec![0, 1], 2),
+                values: alloc::sync::Arc::new(values),
+            },
+        )
+    }
+
     #[test]
     fn row_i64_rejects_non_finite_and_handles_dict_f64_u64() {
-        let f64_col = ColumnVector::new(
-            LogicalType::Float64,
-            ColumnData::FlatF64(alloc::vec![
-                f64::NAN,
-                f64::INFINITY,
-                f64::NEG_INFINITY,
-                1e30,
-                42.0
-            ]),
+        let f64_col = col_f64(alloc::vec![
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            1e30,
+            42.0
+        ]);
+        assert_eq!(
+            (0..5).map(|i| row_i64(&f64_col, i)).collect::<Vec<_>>(),
+            [None, None, None, None, Some(42)]
         );
-        assert_eq!(row_i64(&f64_col, 0), None);
-        assert_eq!(row_i64(&f64_col, 1), None);
-        assert_eq!(row_i64(&f64_col, 2), None);
-        assert_eq!(row_i64(&f64_col, 3), None);
-        assert_eq!(row_i64(&f64_col, 4), Some(42));
-
         let const_nan = ColumnVector::new(
             LogicalType::Float64,
             ColumnData::Constant {
@@ -1044,37 +1053,17 @@ mod tests {
         );
         assert_eq!(row_i64(&const_nan, 0), None);
 
-        let dict_f64 = ColumnVector::new(
-            LogicalType::Dict {
-                key_bits: 8,
-                value_type: Box::new(LogicalType::Float64),
-            },
-            ColumnData::Dictionary {
-                keys: DictKeys::from_u32_vec(alloc::vec![0, 1], 2),
-                values: alloc::sync::Arc::new(ColumnVector::new(
-                    LogicalType::Float64,
-                    ColumnData::FlatF64(alloc::vec![7.0, f64::NAN]),
-                )),
-            },
+        let dict_f64 = mk_dict8(col_f64(alloc::vec![7.0, f64::NAN]));
+        assert_eq!(
+            (row_i64(&dict_f64, 0), row_i64(&dict_f64, 1)),
+            (Some(7), None)
         );
-        assert_eq!(row_i64(&dict_f64, 0), Some(7));
-        assert_eq!(row_i64(&dict_f64, 1), None);
 
-        let dict_u64 = ColumnVector::new(
-            LogicalType::Dict {
-                key_bits: 8,
-                value_type: Box::new(LogicalType::UInt64),
-            },
-            ColumnData::Dictionary {
-                keys: DictKeys::from_u32_vec(alloc::vec![0, 1], 2),
-                values: alloc::sync::Arc::new(ColumnVector::new(
-                    LogicalType::UInt64,
-                    ColumnData::FlatU64(alloc::vec![99, u64::MAX]),
-                )),
-            },
+        let dict_u64 = mk_dict8(col_u64(alloc::vec![99, u64::MAX]));
+        assert_eq!(
+            (row_i64(&dict_u64, 0), row_i64(&dict_u64, 1)),
+            (Some(99), None)
         );
-        assert_eq!(row_i64(&dict_u64, 0), Some(99));
-        assert_eq!(row_i64(&dict_u64, 1), None);
     }
 
     #[test]
@@ -1085,30 +1074,20 @@ mod tests {
         assert_eq!(rescale_decimal128_checked(123, 40, -10), Some(0));
         assert_eq!(format_decimal128_str(0, -2), "0");
 
-        assert_eq!(
-            scalar_to_string(&ScalarValue::Decimal128 {
-                value: 5,
-                precision: 10,
-                scale: -2,
-            }),
-            "500"
-        );
-        assert_eq!(
-            scalar_to_string(&ScalarValue::Decimal128 {
-                value: -5,
-                precision: 10,
-                scale: -2,
-            }),
-            "-500"
-        );
-        assert_eq!(
-            scalar_to_string(&ScalarValue::Decimal128 {
-                value: 123,
-                precision: 38,
-                scale: 40,
-            }),
-            "0.0000000000000000000000000000000000000123"
-        );
+        for (value, precision, scale, want) in [
+            (5, 10, -2, "500"),
+            (-5, 10, -2, "-500"),
+            (123, 38, 40, "0.0000000000000000000000000000000000000123"),
+        ] {
+            assert_eq!(
+                scalar_to_string(&ScalarValue::Decimal128 {
+                    value,
+                    precision,
+                    scale
+                }),
+                want
+            );
+        }
     }
 
     fn assert_scalar_matches_col(
@@ -1130,8 +1109,7 @@ mod tests {
             arg_errors: &[],
             intervals,
         };
-        let mut pol = ErrorPolicy::FailFast;
-        let col_res = dispatch_builtin(builtin, &cols, &ctx, &mut pol).map(|c| {
+        let col_res = dispatch_builtin(builtin, &cols, &ctx, &mut ErrorPolicy::FailFast).map(|c| {
             if c.is_absent(0) {
                 ScalarValue::Absent
             } else if !c.is_valid(0) {
@@ -1143,14 +1121,13 @@ mod tests {
         match (scalar_res, col_res) {
             (Ok(ScalarValue::Float64(a)), Ok(ScalarValue::Float64(b)))
                 if a.is_nan() && b.is_nan() => {}
-            (Ok(a), Ok(b)) => assert_eq!(
-                a, b,
-                "mismatch for {builtin:?} ({dialect:?}) on {args:?}: scalar={a:?} col={b:?}"
-            ),
+            (Ok(a), Ok(b)) => {
+                assert_eq!(a, b, "mismatch for {builtin:?} ({dialect:?}) on {args:?}")
+            }
             (Err(a), Err(b)) => assert_eq!(
                 alloc::format!("{a}"),
                 alloc::format!("{b}"),
-                "error mismatch for {builtin:?} ({dialect:?}) on {args:?}"
+                "error mismatch for {builtin:?}"
             ),
             (s, c) => panic!(
                 "result mismatch for {builtin:?} ({dialect:?}) on {args:?}: scalar={s:?} col={c:?}"
@@ -1164,7 +1141,7 @@ mod tests {
         use ScalarValue as S;
         let s = |x: &str| S::Utf8(String::from(x));
 
-        let string_cases: &[(BuiltinId, &[ScalarValue])] = &[
+        let cases: &[(BuiltinId, &[ScalarValue])] = &[
             (B::StrLen, &[s("héllo🦀")]),
             (B::StrLen, &[S::Binary(alloc::vec![0xff, 0x00, 0x01])]),
             (B::OctetLen, &[s("héllo🦀")]),
@@ -1199,14 +1176,6 @@ mod tests {
             (B::ILike, &[s("Hello"), s("h%O")]),
             (B::SimilarTo, &[s("abbb"), s("ab+")]),
             (B::Search, &[s("Rust 2026 fast"), s("FAST rust")]),
-        ];
-        for &(b, args) in string_cases {
-            for d in [EvalDialect::Sql3vl, EvalDialect::Jq2vl, EvalDialect::Sq] {
-                assert_scalar_matches_col(b, args, d, &[]);
-            }
-        }
-
-        let math_cases: &[(BuiltinId, &[ScalarValue])] = &[
             (B::Abs, &[S::Int32(-7)]),
             (B::Abs, &[S::Int64(-99)]),
             (B::Abs, &[S::Int64(i64::MIN)]),
@@ -1264,7 +1233,7 @@ mod tests {
             (B::Y1, &[S::Float64(1.0)]),
             (B::Yn, &[S::Int64(2), S::Float64(1.5)]),
         ];
-        for &(b, args) in math_cases {
+        for &(b, args) in cases {
             for d in [EvalDialect::Sql3vl, EvalDialect::Jq2vl, EvalDialect::Sq] {
                 assert_scalar_matches_col(b, args, d, &[]);
             }
@@ -1278,14 +1247,13 @@ mod tests {
         let s = |x: &str| S::Utf8(String::from(x));
         let d0 = S::Date32(19_723); // 2024-01-01
         let ts0 = S::Timestamp64 {
-            ticks: 1_704_110_400_000_000, // 2024-01-01 12:00:00 UTC
+            ticks: 1_704_110_400_000_000,
             tz_id: 0,
             unit: crate::model::columnar::TimeUnit::Microsecond,
         };
 
         type BuiltinTestCase<'a> = (BuiltinId, &'a [ScalarValue], &'a [Option<FrameInterval>]);
         let cases: &[BuiltinTestCase<'_>] = &[
-            // Date / time
             (B::ParseDate, &[s("2024-02-29")], &[]),
             (B::ParseTimestamp, &[s("2024-02-29T12:34:56.125Z")], &[]),
             (B::Strftime, &[ts0.clone(), s("%Y-%m-%d %H:%M:%S")], &[]),
@@ -1337,7 +1305,6 @@ mod tests {
             (B::TimeBucket, &[s("1 h"), d0.clone()], &[]),
             (B::TimeBucket, &[s("0 hours 1 day"), d0.clone()], &[]),
             (B::TimeBucket, &[s("1 day"), d0.clone(), ts0.clone()], &[]),
-            // Encoding & crypto
             (B::ToHex, &[s("stury")], &[]),
             (B::ToHex, &[S::Int64(255)], &[]),
             (B::FromHex, &[s("7374757279")], &[]),
@@ -1356,7 +1323,6 @@ mod tests {
             (B::Sha256, &[s("abc")], &[]),
             (B::Md5, &[s("abc")], &[]),
             (B::Fnv1a64, &[s("abc")], &[]),
-            // General / semi-structured / JSON-like Variant & containers
             (B::Coalesce, &[S::Null, S::Absent, s("ok"), s("later")], &[]),
             (B::IfNull, &[S::Null, S::Int64(9)], &[]),
             (B::NullIf, &[S::Int64(5), S::Int64(5)], &[]),
@@ -1380,7 +1346,6 @@ mod tests {
                 &[S::Int64(3), S::Null, S::Int64(9), S::Int64(1)],
                 &[],
             ),
-            // Strict null/absent propagation across all dialects
             (B::Lower, &[S::Null], &[]),
             (B::Lower, &[S::Absent], &[]),
             (B::Sha256, &[S::Absent], &[]),
@@ -1392,10 +1357,11 @@ mod tests {
             }
         }
 
-        // Verify pure net & stats leaf kernels remain intact.
         let url = net::parse_url("https://user@example.com:8443/v1?a=1#frag").unwrap();
-        assert_eq!(url.host.as_deref(), Some("example.com"));
-        assert_eq!(url.port, Some(8443));
+        assert_eq!(
+            (url.host.as_deref(), url.port),
+            (Some("example.com"), Some(8443))
+        );
         assert_eq!(net::ip_in_cidr("10.1.2.3", "10.0.0.0/8"), Ok(true));
         assert_eq!(stats::median(&[1.0, 5.0, 3.0]), Some(3.0));
     }
@@ -1410,34 +1376,20 @@ mod tests {
         ]);
         let framed: Vec<Vec<u8>> = (0..4)
             .map(|i| {
-                let meta = vc.meta_for_row(i);
-                let raw = vc.raw_value(i);
-                let mut buf = Vec::with_capacity(4 + meta.len() + raw.len());
-                buf.extend_from_slice(&(meta.len() as u32).to_le_bytes());
-                buf.extend_from_slice(meta);
-                buf.extend_from_slice(raw);
+                let mut buf = Vec::new();
+                crate::model::columnar::frame_variant_into(
+                    vc.meta_for_row(i),
+                    vc.raw_value(i),
+                    &mut buf,
+                );
                 buf
             })
             .collect();
-        let args = [
-            ValueView::Variant(&framed[0]),
-            ValueView::Variant(&framed[1]),
-            ValueView::Variant(&framed[2]),
-            ValueView::Variant(&framed[3]),
-        ];
-        let res =
-            eval_scalar_builtin_view(BuiltinId::Under, &args, EvalDialect::Sql3vl, &[]).unwrap();
-        assert_eq!(res, ScalarValue::Bool(true));
-
-        let bad_args = [
-            ValueView::Variant(&framed[2]),
-            ValueView::Variant(&framed[3]),
-            ValueView::Variant(&framed[0]),
-            ValueView::Variant(&framed[1]),
-        ];
-        let res_false =
-            eval_scalar_builtin_view(BuiltinId::Under, &bad_args, EvalDialect::Sql3vl, &[])
-                .unwrap();
-        assert_eq!(res_false, ScalarValue::Bool(false));
+        let eval_under = |idx: [usize; 4]| {
+            let args = idx.map(|i| ValueView::Variant(&framed[i]));
+            eval_scalar_builtin_view(BuiltinId::Under, &args, EvalDialect::Sql3vl, &[]).unwrap()
+        };
+        assert_eq!(eval_under([0, 1, 2, 3]), ScalarValue::Bool(true));
+        assert_eq!(eval_under([2, 3, 0, 1]), ScalarValue::Bool(false));
     }
 }

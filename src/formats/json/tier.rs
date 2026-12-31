@@ -316,7 +316,35 @@ impl_parser_tier!(
 impl_parser_tier!(Wasm128Tier, WasmSimd128);
 
 macro_rules! dispatch_parser_tier {
-    ($tier:expr, $method:ident ( $($arg:expr),* $(,)? )) => {{
+    (@x86 full, $tier:ident, $method:ident ( $($arg:expr),* )) => {
+        match $tier {
+            crate::kern::IsaTier::X86V4 => {
+                // SAFETY: `clamp_supported()` verified AVX-512 support on this CPU.
+                return unsafe { crate::formats::json::tier::X86V4Tier::$method($($arg),*) };
+            }
+            crate::kern::IsaTier::X86V3 => {
+                // SAFETY: `clamp_supported()` verified AVX2 support on this CPU.
+                return unsafe { crate::formats::json::tier::X86V3Tier::$method($($arg),*) };
+            }
+            crate::kern::IsaTier::X86V2 => {
+                // SAFETY: `clamp_supported()` verified SSE4.2 + POPCNT support on this CPU.
+                return unsafe { crate::formats::json::tier::X86V2Tier::$method($($arg),*) };
+            }
+            _ => {}
+        }
+    };
+    (@x86 cold, $tier:ident, $method:ident ( $($arg:expr),* )) => {
+        if matches!(
+            $tier,
+            crate::kern::IsaTier::X86V4
+                | crate::kern::IsaTier::X86V3
+                | crate::kern::IsaTier::X86V2
+        ) {
+            // SAFETY: `clamp_supported()` verified at least SSE4.2 + POPCNT support on this CPU.
+            return unsafe { crate::formats::json::tier::X86V2Tier::$method($($arg),*) };
+        }
+    };
+    (@dispatch $x86:ident, $tier:expr, $method:ident ( $($arg:expr),* $(,)? )) => {{
         #[cfg(all(
             target_arch = "aarch64",
             target_feature = "neon",
@@ -351,21 +379,7 @@ macro_rules! dispatch_parser_tier {
                 return unsafe { crate::formats::json::tier::NeonTier::$method($($arg),*) };
             }
             #[cfg(target_arch = "x86_64")]
-            match tier {
-                crate::kern::IsaTier::X86V4 => {
-                    // SAFETY: `clamp_supported()` verified AVX-512 support on this CPU.
-                    return unsafe { crate::formats::json::tier::X86V4Tier::$method($($arg),*) };
-                }
-                crate::kern::IsaTier::X86V3 => {
-                    // SAFETY: `clamp_supported()` verified AVX2 support on this CPU.
-                    return unsafe { crate::formats::json::tier::X86V3Tier::$method($($arg),*) };
-                }
-                crate::kern::IsaTier::X86V2 => {
-                    // SAFETY: `clamp_supported()` verified SSE4.2 + POPCNT support on this CPU.
-                    return unsafe { crate::formats::json::tier::X86V2Tier::$method($($arg),*) };
-                }
-                _ => {}
-            }
+            crate::formats::json::tier::dispatch_parser_tier!(@x86 $x86, tier, $method($($arg),*));
             #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
             if tier == crate::kern::IsaTier::WasmSimd128 {
                 // SAFETY: Compiled with `-C target-feature=+simd128`.
@@ -376,65 +390,17 @@ macro_rules! dispatch_parser_tier {
             unsafe { crate::formats::json::tier::PortableTier::$method($($arg),*) }
         }
     }};
+    ($tier:expr, $method:ident ( $($arg:expr),* $(,)? )) => {
+        crate::formats::json::tier::dispatch_parser_tier!(@dispatch full, $tier, $method($($arg),*))
+    };
 }
 
 /// Dispatches cold/allocating JSON sinks, capping x86-64 monomorphizations at `X86V2Tier`
 /// (SSE4.2 + POPCNT) instead of instantiating separate AVX2/AVX-512 parser copies.
 macro_rules! dispatch_parser_tier_cold {
-    ($tier:expr, $method:ident ( $($arg:expr),* $(,)? )) => {{
-        #[cfg(all(
-            target_arch = "aarch64",
-            target_feature = "neon",
-            not(test),
-            not(miri)
-        ))]
-        {
-            let _ = $tier;
-            // SAFETY: `target_feature = "neon"` is enabled at compile time on this aarch64 build.
-            unsafe { crate::formats::json::tier::NeonTier::$method($($arg),*) }
-        }
-        #[cfg(all(
-            target_arch = "wasm32",
-            target_feature = "simd128",
-            not(test),
-            not(miri)
-        ))]
-        {
-            let _ = $tier;
-            // SAFETY: `target_feature = "simd128"` is enabled at compile time on this wasm32 build.
-            unsafe { crate::formats::json::tier::Wasm128Tier::$method($($arg),*) }
-        }
-        #[cfg(not(any(
-            all(target_arch = "aarch64", target_feature = "neon", not(test), not(miri)),
-            all(target_arch = "wasm32", target_feature = "simd128", not(test), not(miri))
-        )))]
-        {
-            let tier = $tier.clamp_supported();
-            #[cfg(target_arch = "aarch64")]
-            if tier == crate::kern::IsaTier::Arm64Neon {
-                // SAFETY: `clamp_supported()` verified NEON is supported on this CPU.
-                return unsafe { crate::formats::json::tier::NeonTier::$method($($arg),*) };
-            }
-            #[cfg(target_arch = "x86_64")]
-            if matches!(
-                tier,
-                crate::kern::IsaTier::X86V4
-                    | crate::kern::IsaTier::X86V3
-                    | crate::kern::IsaTier::X86V2
-            ) {
-                // SAFETY: `clamp_supported()` verified at least SSE4.2 + POPCNT support on this CPU.
-                return unsafe { crate::formats::json::tier::X86V2Tier::$method($($arg),*) };
-            }
-            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-            if tier == crate::kern::IsaTier::WasmSimd128 {
-                // SAFETY: Compiled with `-C target-feature=+simd128`.
-                return unsafe { crate::formats::json::tier::Wasm128Tier::$method($($arg),*) };
-            }
-            let _ = tier;
-            // SAFETY: `PortableTier` requires no ISA extensions.
-            unsafe { crate::formats::json::tier::PortableTier::$method($($arg),*) }
-        }
-    }};
+    ($tier:expr, $method:ident ( $($arg:expr),* $(,)? )) => {
+        crate::formats::json::tier::dispatch_parser_tier!(@dispatch cold, $tier, $method($($arg),*))
+    };
 }
 
 pub(super) use dispatch_parser_tier;

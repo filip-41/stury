@@ -1948,8 +1948,6 @@ pub fn write_ods_batches_with_options(
 }
 
 const STREAM_ROW_FLUSH_BYTES: usize = 32 * 1024;
-#[cfg(test)]
-const STREAM_XLSX_RELS: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>"#;
 
 fn map_zip_write_err(e: ZipError) -> WriteError {
     match e {
@@ -2347,28 +2345,17 @@ mod tests {
         assert!(err.contains("Sales") && err.contains("Summary"), "{err}");
 
         // Verify XLSX Time (numFmtId=21 -> HH:MM:SS) and Elapsed ([h]:mm:ss) formatting.
-        let mut zw = ZipWriter::new();
-        zw.add_deflated("[Content_Types].xml", &{
-            let mut ct = CT_XLSX_HEAD.to_vec();
-            wf!(&mut ct, r#"<Override PartName="/xl/worksheets/sheet1.xml" ContentType="{CT_SS}.worksheet+xml"/></Types>"#);
-            ct
-        }).unwrap();
-        zw.add_deflated("_rels/.rels", ROOT_RELS_XML).unwrap();
-        zw.add_deflated(
-            "xl/workbook.xml",
+        let time_xlsx = super::super::tests::build_raw_xlsx(
             br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="T" sheetId="1" r:id="rId1"/></sheets></workbook>"#,
-        ).unwrap();
-        zw.add_deflated("xl/_rels/workbook.xml.rels", STREAM_XLSX_RELS)
-            .unwrap();
-        zw.add_deflated(
-            "xl/styles.xml",
-            br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><numFmts count="1"><numFmt numFmtId="164" formatCode="[h]:mm:ss"/></numFmts><cellXfs count="3"><xf numFmtId="0"/><xf numFmtId="21" applyNumberFormat="1"/><xf numFmtId="164" applyNumberFormat="1"/></cellXfs></styleSheet>"#,
-        ).unwrap();
-        zw.add_deflated(
-            "xl/worksheets/sheet1.xml",
-            br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" s="1"><v>0.5</v></c><c r="B1" s="2"><v>1.5</v></c></row></sheetData></worksheet>"#,
-        ).unwrap();
-        let time_xlsx = zw.finish().unwrap();
+            br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>"#,
+            Some(
+                br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><numFmts count="1"><numFmt numFmtId="164" formatCode="[h]:mm:ss"/></numFmts><cellXfs count="3"><xf numFmtId="0"/><xf numFmtId="21" applyNumberFormat="1"/><xf numFmtId="164" applyNumberFormat="1"/></cellXfs></styleSheet>"#,
+            ),
+            &[(
+                "xl/worksheets/sheet1.xml",
+                br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" s="1"><v>0.5</v></c><c r="B1" s="2"><v>1.5</v></c></row></sheetData></worksheet>"#,
+            )],
+        );
         let tr = SheetReader::open(&time_xlsx).unwrap();
         let parsed = tr.read_workbook(&SheetReadOptions::default()).unwrap();
         assert_eq!(
@@ -2660,33 +2647,15 @@ mod tests {
         );
 
         // 3. Shared formula follower edit materializes master + all followers.
-        let mut sh_zw = ZipWriter::with_capacity(2048);
-        sh_zw
-            .add_deflated(
-                "[Content_Types].xml",
-                br#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>"#,
-            )
-            .unwrap();
-        sh_zw
-            .add_deflated(
-                "_rels/.rels",
-                br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#,
-            )
-            .unwrap();
-        sh_zw
-            .add_deflated(
-                "xl/_rels/workbook.xml.rels",
-                br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#,
-            )
-            .unwrap();
-        sh_zw.add_deflated("xl/workbook.xml", wb_xml).unwrap();
-        sh_zw
-            .add_deflated(
+        let sh_xlsx = super::super::tests::build_raw_xlsx(
+            wb_xml,
+            br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#,
+            None,
+            &[(
                 "xl/worksheets/sheet1.xml",
                 br#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1"><v>10</v></c><c r="B1"><f t="shared" ref="B1:B3" si="0">A1*2</f><v>20</v></c></row><row r="2"><c r="A2"><v>20</v></c><c r="B2"><f t="shared" si="0"/><v>40</v></c></row><row r="3"><c r="A3"><v>30</v></c><c r="B3"><f t="shared" si="0"/><v>60</v></c></row></sheetData></worksheet>"#,
-            )
-            .unwrap();
-        let sh_xlsx = sh_zw.finish().unwrap();
+            )],
+        );
 
         // Edit follower B2 (NOT master B1): B1, B2, and B3 must all remain intact and materialized.
         let patched_sh = patch_xlsx(

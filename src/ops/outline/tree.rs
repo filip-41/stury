@@ -360,20 +360,10 @@ pub fn outline_tape(format: &str, tape: &TreeTape<'_>, opts: &OutlineOptions) ->
     let nodes = tape.nodes();
     let Some(root_idx) = find_doc_root(tape) else {
         return OutlineReport {
-            format: String::from(format),
-            kind: OutlineKind::Tree,
             byte_len: Some(tape.src().len() as u64),
             record_count: Some(0),
-            record_count_partial: false,
-            sampled_rows: None,
             root_type: Some(String::from("empty")),
-            column_count: None,
-            entries: Vec::new(),
-            columns: Vec::new(),
-            omitted: 0,
-            truncated: false,
-            #[cfg(feature = "fmt-markdown")]
-            md_outline: None,
+            ..OutlineReport::empty(format, OutlineKind::Tree)
         };
     };
     let budget = opts.effective_budget_bytes();
@@ -671,20 +661,13 @@ pub fn outline_tape(format: &str, tape: &TreeTape<'_>, opts: &OutlineOptions) ->
     }
 
     OutlineReport {
-        format: String::from(format),
-        kind: OutlineKind::Tree,
         byte_len: Some(tape.src().len() as u64),
         record_count: Some(1),
-        record_count_partial: false,
-        sampled_rows: None,
         root_type: Some(root_kind),
-        column_count: None,
         entries,
-        columns: Vec::new(),
         omitted,
         truncated,
-        #[cfg(feature = "fmt-markdown")]
-        md_outline: None,
+        ..OutlineReport::empty(format, OutlineKind::Tree)
     }
 }
 
@@ -853,20 +836,12 @@ impl StreamMerger {
             }
         }
         OutlineReport {
-            format: String::from(format),
-            kind: OutlineKind::Stream,
-            byte_len: None,
             record_count: Some(doc_count),
-            record_count_partial: false,
-            sampled_rows: None,
             root_type: Some(root_type),
-            column_count: None,
             entries,
-            columns: Vec::new(),
             omitted: omitted_fields,
             truncated: truncated || omitted_fields > 0,
-            #[cfg(feature = "fmt-markdown")]
-            md_outline: None,
+            ..OutlineReport::empty(format, OutlineKind::Stream)
         }
     }
 }

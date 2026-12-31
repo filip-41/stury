@@ -1079,14 +1079,35 @@ impl LspState {
         )
     }
 
-    fn handle_document_symbol(&mut self, id: SV, params: Option<&SV>) -> String {
-        let Some(uri) = param_doc_uri(params) else {
-            return rpc_err(id, RPC_INVALID_PARAMS, "Missing textDocument.uri");
-        };
-        let uri_owned = uri.to_owned();
-        if self.docs.get(&uri_owned).is_none_or(|d| d.too_large) {
-            return rpc_ok(id, SV::List(Vec::new()));
+    fn doc_for_uri_or_empty(
+        &self,
+        id: &SV,
+        params: Option<&SV>,
+        missing_params_msg: Option<&str>,
+    ) -> Result<String, String> {
+        if let Some(msg) = missing_params_msg
+            && params.is_none()
+        {
+            return Err(rpc_err(id.clone(), RPC_INVALID_PARAMS, msg));
         }
+        let Some(uri) = param_doc_uri(params) else {
+            return Err(rpc_err(
+                id.clone(),
+                RPC_INVALID_PARAMS,
+                "Missing textDocument.uri",
+            ));
+        };
+        if self.docs.get(uri).is_none_or(|d| d.too_large) {
+            return Err(rpc_ok(id.clone(), SV::List(Vec::new())));
+        }
+        Ok(uri.to_owned())
+    }
+
+    fn handle_document_symbol(&mut self, id: SV, params: Option<&SV>) -> String {
+        let uri_owned = match self.doc_for_uri_or_empty(&id, params, None) {
+            Ok(u) => u,
+            Err(r) => return r,
+        };
         self.ensure_parsed_cache(&uri_owned);
         let doc = &self.docs[&uri_owned];
         let enc = self.pos_encoding;
@@ -1163,18 +1184,12 @@ impl LspState {
         if !self.formatting_enabled {
             return rpc_ok(id, SV::List(Vec::new()));
         }
-        let Some(p) = params else {
-            return rpc_err(id, RPC_INVALID_PARAMS, "Missing formatting params");
+        let uri = match self.doc_for_uri_or_empty(&id, params, Some("Missing formatting params")) {
+            Ok(u) => u,
+            Err(r) => return r,
         };
-        let Some(uri) = s_get(p, "textDocument").and_then(|td| s_str(td, "uri")) else {
-            return rpc_err(id, RPC_INVALID_PARAMS, "Missing textDocument.uri");
-        };
-        let Some(doc) = self.docs.get(uri) else {
-            return rpc_ok(id, SV::List(Vec::new()));
-        };
-        if doc.too_large {
-            return rpc_ok(id, SV::List(Vec::new()));
-        }
+        let p = params.expect("checked above");
+        let doc = &self.docs[&uri];
         let opts = s_get(p, "options");
         let tab_size = opts
             .and_then(|o| s_i64(o, "tabSize"))
@@ -1218,16 +1233,12 @@ impl LspState {
     }
 
     fn handle_code_action(&mut self, id: SV, params: Option<&SV>) -> String {
-        let Some(p) = params else {
-            return rpc_err(id, RPC_INVALID_PARAMS, "Missing codeAction params");
-        };
-        let Some(uri) = param_doc_uri(Some(p)) else {
-            return rpc_err(id, RPC_INVALID_PARAMS, "Missing textDocument.uri");
-        };
-        let uri_owned = uri.to_owned();
-        if self.docs.get(&uri_owned).is_none_or(|d| d.too_large) {
-            return rpc_ok(id, SV::List(Vec::new()));
-        }
+        let uri_owned =
+            match self.doc_for_uri_or_empty(&id, params, Some("Missing codeAction params")) {
+                Ok(u) => u,
+                Err(r) => return r,
+            };
+        let p = params.expect("checked above");
         self.ensure_parsed_cache(&uri_owned);
         let doc = &self.docs[&uri_owned];
         let enc = self.pos_encoding;

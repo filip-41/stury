@@ -11,7 +11,7 @@ use alloc::string::String;
 use alloc::{vec, vec::Vec};
 
 use crate::model::cst::editor::TapeProvenance;
-use crate::model::cst::helpers::{CstTapeProjector, LINEAR_NAME_LIMIT, NameIndex};
+use crate::model::cst::helpers::{AdaptiveNameIndex, CstTapeProjector};
 use crate::model::cst::layout::EditError;
 use crate::model::cst::tree::{ChildId, CstTree, NodeId, TokenId};
 use crate::model::cst::{CstLimitError, SyntaxKind as SK, TokenKind as TK};
@@ -34,34 +34,19 @@ enum BodySlot {
 #[derive(Default)]
 struct SlotMap {
     entries: Vec<(String, BodySlot)>,
-    index: Option<NameIndex>,
+    index: AdaptiveNameIndex,
 }
 
 impl SlotMap {
     fn find(&self, key: &str) -> Option<usize> {
-        match &self.index {
-            Some(ni) => ni
-                .find(key.as_bytes(), |i| self.entries[i as usize].0.as_bytes())
-                .map(|i| i as usize),
-            None => self.entries.iter().position(|(k, _)| k == key),
-        }
+        self.index.find(self.entries.len(), key.as_bytes(), |i| {
+            self.entries[i].0.as_bytes()
+        })
     }
     fn push(&mut self, key: String, slot: BodySlot) {
-        let ei = self.entries.len() as u32;
         self.entries.push((key, slot));
-        if let Some(ni) = &mut self.index {
-            if self.entries.len() * 2 > ni.len() {
-                *ni = NameIndex::build(0, self.entries.len(), |i| {
-                    self.entries[i as usize].0.as_bytes()
-                });
-            } else {
-                ni.insert_slot(ei, self.entries[ei as usize].0.as_bytes());
-            }
-        } else if self.entries.len() > LINEAR_NAME_LIMIT {
-            self.index = Some(NameIndex::build(0, self.entries.len(), |i| {
-                self.entries[i as usize].0.as_bytes()
-            }));
-        }
+        self.index
+            .record(self.entries.len(), |i| self.entries[i].0.as_bytes());
     }
 }
 

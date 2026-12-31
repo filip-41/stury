@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use libfuzzer_sys::fuzz_target;
 use stury::host::{IoError, NeverCancel, ReadAt, StoreFile, StoreLock, StoreVfs, WriteAt};
+use stury::io::checksum::{Crc32c, crc32c, mask_crc32c};
 use stury::model::columnar::{LogicalType, ScalarValue};
 use stury::ops::query::{QueryEngine, TableSource};
 use stury::ops::store::{
@@ -16,46 +17,8 @@ const MAX_FUZZ_INPUT: usize = 65_536;
 const MAX_VFS_TOTAL_BYTES: usize = 512 * 1024;
 const MAX_SINGLE_FILE_BYTES: usize = 128 * 1024;
 
-// ============================================================================
-// Pure-Rust Castagnoli CRC32C + RocksDB Masking (for CRC-forging wire fuzzing)
-// ============================================================================
-
-const fn crc32c_table() -> [u32; 256] {
-    let mut table = [0u32; 256];
-    let mut i = 0usize;
-    while i < 256 {
-        let mut crc = i as u32;
-        let mut j = 0;
-        while j < 8 {
-            if (crc & 1) != 0 {
-                crc = (crc >> 1) ^ 0x82F6_3B78;
-            } else {
-                crc >>= 1;
-            }
-            j += 1;
-        }
-        table[i] = crc;
-        i += 1;
-    }
-    table
-}
-
-const CRC32C_TABLE: [u32; 256] = crc32c_table();
-
-fn crc32c_update(mut crc: u32, data: &[u8]) -> u32 {
-    for &b in data {
-        crc = CRC32C_TABLE[((crc ^ u32::from(b)) & 0xFF) as usize] ^ (crc >> 8);
-    }
-    crc
-}
-
-#[inline]
-fn mask_crc32c(crc: u32) -> u32 {
-    crc.rotate_right(15).wrapping_add(0xA282_EAD8)
-}
-
 fn masked_crc32c(data: &[u8]) -> u32 {
-    mask_crc32c(!crc32c_update(0xFFFF_FFFF, data))
+    mask_crc32c(crc32c(data))
 }
 
 fn rd_u16(buf: &[u8], off: usize) -> usize {
@@ -83,8 +46,10 @@ fn recompute_page_crc(page: &mut [u8]) {
     if page.len() < 64 {
         return;
     }
-    let crc = crc32c_update(crc32c_update(0xFFFF_FFFF, &page[..60]), &page[64..]);
-    wr_u32(page, 60, mask_crc32c(!crc));
+    let mut h = Crc32c::new();
+    h.update(&page[..60]);
+    h.update(&page[64..]);
+    wr_u32(page, 60, mask_crc32c(h.finalize()));
 }
 
 // ============================================================================

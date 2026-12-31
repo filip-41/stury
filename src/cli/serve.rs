@@ -51,8 +51,8 @@ use super::completions::{HELP_FORMATS, HELP_LANGUAGES};
 use super::diag::{CliError as E, EXIT_OK, format_unified_diff};
 use super::edit::{
     EditVerifyConfig, StagedEdit, apply_edit_script_to_session, compile_verify_query,
-    format_sheet_summary, is_dot_edit_script, patch_sheet_with_diff_ops, patch_sheet_with_script,
-    verify_and_commit_atomic,
+    edit_dirty_and_summaries, is_dot_edit_script, patch_sheet_with_diff_ops,
+    patch_sheet_with_script, verify_and_commit_atomic,
 };
 use super::eval::{
     CompiledQuery, EvalError, QueryInput, compile_query, decode_doc_bytes,
@@ -335,24 +335,6 @@ fn parse_req_lang(p: &SV, field: &str, default_lang: QueryLang) -> Result<QueryL
 
 fn req_str_param<'a>(p: &'a SV, k: &str) -> Result<&'a str, OpError> {
     s_str(p, k).ok_or_else(|| OpError::invalid(format!("missing required string field '{k}'")))
-}
-
-fn edit_dirty_and_summaries(
-    raw: &[u8],
-    out: &[u8],
-    fmt: F,
-) -> (bool, Option<String>, Option<String>) {
-    if matches!(fmt, F::Xlsx | F::Ods) {
-        let old_s = format_sheet_summary(raw);
-        let new_s = format_sheet_summary(out);
-        let dirty = match (&old_s, &new_s) {
-            (Some(a), Some(b)) => a != b,
-            _ => out != raw,
-        };
-        (dirty, old_s, new_s)
-    } else {
-        (out != raw, None, None)
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

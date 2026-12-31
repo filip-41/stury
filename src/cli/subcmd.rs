@@ -23,7 +23,7 @@ use super::config::{ProjectConfig, resolve_opt_for_file};
 use super::diag::{CliError as E, EXIT_FALSE_OR_DIRTY, EXIT_OK, format_unified_diff};
 use super::highlight::maybe_highlight_output;
 use super::input::{
-    Res, emit_bytes, has_sheet_read_opts, has_xml_opts, input_files, jopts, map_write_err,
+    Obj, Res, emit_bytes, has_sheet_read_opts, has_xml_opts, input_files, jopts, map_write_err,
     parse_custom_doc_scalar, read_opts_from_cli, scan_table_to_scalar_rows, source_err_to_cli, ss,
     su, table_source_from_input,
 };
@@ -49,64 +49,72 @@ use super::xinclude::maybe_expand_xinclude;
 struct SharedWrite<W>(Arc<Mutex<W>>);
 
 #[cfg(all(feature = "fmt-binary", feature = "fmt-json"))]
-fn for_each_ndjson_rec<'a>(
-    chunk: &'a [u8],
-    mut f: impl FnMut(&'a [u8]) -> Result<(), stury::model::SourceError>,
-) -> Result<(), stury::model::SourceError> {
-    let mut pos = 0usize;
-    while pos < chunk.len() {
-        let e = memchr::memchr(b'\n', &chunk[pos..]).map_or(chunk.len(), |i| pos + i);
-        let rec = chunk[pos..e].strip_suffix(b"\r").unwrap_or(&chunk[pos..e]);
-        if !rec
-            .iter()
-            .all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
-        {
-            f(rec)?;
+fn encode_json_to_bin<'a, S: stury::model::DemandSink, E: Into<stury::model::SourceError>>(
+    body: &'a [u8],
+    is_ndjson: bool,
+    jopts: stury::formats::json::ParseOptions,
+    mut sink: S,
+    mut reset: impl FnMut(&mut S, &'a [u8]),
+    finish: impl FnOnce(S) -> Result<Vec<u8>, E>,
+) -> Result<Vec<u8>, stury::model::SourceError> {
+    if is_ndjson {
+        let mut pos = 0usize;
+        while pos < body.len() {
+            let e = memchr::memchr(b'\n', &body[pos..]).map_or(body.len(), |i| pos + i);
+            let rec = body[pos..e].strip_suffix(b"\r").unwrap_or(&body[pos..e]);
+            if !rec
+                .iter()
+                .all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+            {
+                reset(&mut sink, rec);
+                stury::formats::json::parse_with_options(rec, &mut sink, jopts)?;
+            }
+            pos = e + usize::from(e < body.len());
         }
-        pos = e + usize::from(e < chunk.len());
+    } else {
+        stury::formats::json::parse_with_options(body, &mut sink, jopts)?;
     }
-    Ok(())
+    finish(sink).map_err(Into::into)
 }
 
 #[cfg(all(feature = "fmt-binary", feature = "fmt-json"))]
-fn encode_ndjson_chunk_to_bin(
-    chunk: &[u8],
+fn encode_bin_from_json(
+    body: &[u8],
     out_f: F,
+    is_ndjson: bool,
     jopts: stury::formats::json::ParseOptions,
     sort_keys: bool,
 ) -> Result<Vec<u8>, stury::model::SourceError> {
     use stury::formats::cbor::{CborEncodeSink, CborWriteOptions};
-    use stury::formats::json::parse_with_options;
     use stury::formats::msgpack::{MsgPackEncodeSink, MsgPackWriteOptions};
 
+    let init: &[u8] = if is_ndjson { &[] } else { body };
     if out_f == F::Cbor {
-        let mut sink = CborEncodeSink::new(
-            &[],
-            CborWriteOptions {
-                deterministic: sort_keys,
-                ..Default::default()
-            },
-        );
-        for_each_ndjson_rec(chunk, |rec| {
-            sink.reset_for_next(rec);
-            parse_with_options(rec, &mut sink, jopts)?;
-            Ok(())
-        })?;
-        Ok(sink.finish()?)
+        let opts = CborWriteOptions {
+            deterministic: sort_keys,
+            ..Default::default()
+        };
+        encode_json_to_bin(
+            body,
+            is_ndjson,
+            jopts,
+            CborEncodeSink::new(init, opts),
+            CborEncodeSink::reset_for_next,
+            CborEncodeSink::finish,
+        )
     } else {
-        let mut sink = MsgPackEncodeSink::new(
-            &[],
-            MsgPackWriteOptions {
-                sort_keys,
-                ..Default::default()
-            },
-        );
-        for_each_ndjson_rec(chunk, |rec| {
-            sink.reset_for_next(rec);
-            parse_with_options(rec, &mut sink, jopts)?;
-            Ok(())
-        })?;
-        Ok(sink.finish()?)
+        let opts = MsgPackWriteOptions {
+            sort_keys,
+            ..Default::default()
+        };
+        encode_json_to_bin(
+            body,
+            is_ndjson,
+            jopts,
+            MsgPackEncodeSink::new(init, opts),
+            MsgPackEncodeSink::reset_for_next,
+            MsgPackEncodeSink::finish,
+        )
     }
 }
 
@@ -157,33 +165,13 @@ fn try_fast_binary_ndjson_fmt(
         if let Some(d) = o.max_depth {
             jopts.max_depth = d;
         }
-        if in_f == F::Json {
-            let body = raw.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(raw);
-            if out_f == F::Cbor {
-                let mut sink = stury::formats::cbor::CborEncodeSink::new(
-                    body,
-                    stury::formats::cbor::CborWriteOptions {
-                        deterministic: wo.sort_keys,
-                        ..Default::default()
-                    },
-                );
-                stury::formats::json::parse_with_options(body, &mut sink, jopts)?;
-                return Ok(Some(sink.finish()?));
-            }
-            let mut sink = stury::formats::msgpack::MsgPackEncodeSink::new(
-                body,
-                stury::formats::msgpack::MsgPackWriteOptions {
-                    sort_keys: wo.sort_keys,
-                    ..Default::default()
-                },
-            );
-            stury::formats::json::parse_with_options(body, &mut sink, jopts)?;
-            return Ok(Some(sink.finish()?));
-        }
         let body = raw.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(raw);
+        if in_f == F::Json {
+            return encode_bin_from_json(body, out_f, false, jopts, wo.sort_keys).map(Some);
+        }
         let w = exec.parallelism();
         if w <= 1 || body.len() < 64 * 1024 {
-            return encode_ndjson_chunk_to_bin(body, out_f, jopts, wo.sort_keys).map(Some);
+            return encode_bin_from_json(body, out_f, true, jopts, wo.sort_keys).map(Some);
         }
         let tgt = (body.len() / (w * 2)).clamp(32 * 1024, 512 * 1024);
         let (mut chunks, mut start) = (Vec::new(), 0usize);
@@ -203,7 +191,7 @@ fn try_fast_binary_ndjson_fmt(
             exec.run_parallel(wave.len(), &|wid, active| {
                 for tid in (wid..wave.len()).step_by(active.max(1)) {
                     let (s, e) = wave[tid];
-                    let res = encode_ndjson_chunk_to_bin(&body[s..e], out_f, jopts, wo.sort_keys);
+                    let res = encode_bin_from_json(&body[s..e], out_f, true, jopts, wo.sort_keys);
                     *slots[tid].lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
                 }
             });
@@ -709,56 +697,49 @@ fn diff_ops_to_json(ops: &[DiffOp], left: &LeftLookup, redact: &[String]) -> Str
         .iter()
         .enumerate()
         .map(|(i, op)| match op {
-            DiffOp::Add { path, value } => ScalarValue::Struct(vec![
-                (Box::from("op"), ScalarValue::Utf8("add".into())),
-                (Box::from("path"), ScalarValue::Utf8(path.clone())),
-                (Box::from("value"), value.to_scalar()),
-            ]),
+            DiffOp::Add { path, value } => Obj::new()
+                .s("op", "add")
+                .s("path", path.as_str())
+                .f("value", value.to_scalar())
+                .build(),
             DiffOp::Remove { path } => {
-                let mut fs = vec![
-                    (Box::from("op"), ScalarValue::Utf8("remove".into())),
-                    (Box::from("path"), ScalarValue::Utf8(path.clone())),
-                ];
+                let mut o = Obj::new().s("op", "remove").s("path", path.as_str());
                 if let Some(old) = left.get(i, path) {
                     let old_val = if any_pointer_matches(path, redact) {
                         ScalarValue::Utf8(REDACTED.to_owned())
                     } else {
                         old.to_scalar()
                     };
-                    fs.push((Box::from("old_value"), old_val));
+                    o = o.f("old_value", old_val);
                 }
-                ScalarValue::Struct(fs)
+                o.build()
             }
             DiffOp::Replace {
                 path,
                 old_value,
                 value,
             } => {
-                let mut fs = vec![
-                    (Box::from("op"), ScalarValue::Utf8("replace".into())),
-                    (Box::from("path"), ScalarValue::Utf8(path.clone())),
-                ];
+                let mut o = Obj::new().s("op", "replace").s("path", path.as_str());
                 if let Some(old) = old_value {
-                    fs.push((Box::from("old_value"), old.to_scalar()));
+                    o = o.f("old_value", old.to_scalar());
                 }
-                fs.push((Box::from("value"), value.to_scalar()));
-                ScalarValue::Struct(fs)
+                o.f("value", value.to_scalar()).build()
             }
-            DiffOp::Move { from, path } => ScalarValue::Struct(vec![
-                (Box::from("op"), ScalarValue::Utf8("move".into())),
-                (Box::from("from"), ScalarValue::Utf8(from.clone())),
-                (Box::from("path"), ScalarValue::Utf8(path.clone())),
-            ]),
-            DiffOp::Copy { from, path } => ScalarValue::Struct(vec![
-                (Box::from("op"), ScalarValue::Utf8("copy".into())),
-                (Box::from("from"), ScalarValue::Utf8(from.clone())),
-                (Box::from("path"), ScalarValue::Utf8(path.clone())),
-            ]),
-            DiffOp::Test { path, value } => ScalarValue::Struct(vec![
-                (Box::from("op"), ScalarValue::Utf8("test".into())),
-                (Box::from("path"), ScalarValue::Utf8(path.clone())),
-                (Box::from("value"), value.to_scalar()),
-            ]),
+            DiffOp::Move { from, path } => Obj::new()
+                .s("op", "move")
+                .s("from", from.as_str())
+                .s("path", path.as_str())
+                .build(),
+            DiffOp::Copy { from, path } => Obj::new()
+                .s("op", "copy")
+                .s("from", from.as_str())
+                .s("path", path.as_str())
+                .build(),
+            DiffOp::Test { path, value } => Obj::new()
+                .s("op", "test")
+                .s("path", path.as_str())
+                .f("value", value.to_scalar())
+                .build(),
         })
         .collect();
     format!("{}\n", compact_json_scalar(&ScalarValue::List(items)))

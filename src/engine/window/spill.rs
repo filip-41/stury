@@ -367,30 +367,55 @@ impl SpillCtx<'_, '_> {
 }
 
 #[cfg(test)]
+pub(super) fn rn_spec() -> WindowSpec {
+    WindowSpec::new(
+        vec![0],
+        vec![crate::ir::SortKey::asc(1)],
+        crate::ir::WindowFrame {
+            kind: crate::ir::FrameKind::Rows,
+            start: crate::ir::FrameBound::UnboundedPreceding,
+            end: crate::ir::FrameBound::CurrentRow,
+            exclude: crate::ir::FrameExclude::NoOthers,
+        },
+        vec![crate::ir::WindowOp::RowNumber],
+    )
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn mk_sctx<'a, 's>(
+    schema: &'a [LogicalType],
+    in_w: usize,
+    out_w: usize,
+    spec: &'a WindowSpec,
+    budget: &'a BudgetPool,
+    spilled_counter: Option<&'a AtomicU64>,
+    cancel: &'a dyn CancelToken,
+    sink: &'a SyncLock<LockedSeqSink<'s>>,
+) -> SpillCtx<'a, 's> {
+    SpillCtx {
+        schema,
+        in_w,
+        out_w,
+        spec,
+        cmp_mode: CmpMode::Sql3vl,
+        budget,
+        spilled_counter,
+        cancel,
+        sink,
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::engine::pipeline::CollectBatchSink;
     use crate::engine::test_util::{CancelAfterN, i64_pair_batch, total_rows};
     use crate::host::{MemSpillIo, NeverCancel, SpillIo};
-    use crate::ir::{FrameBound, FrameKind, SortKey, WindowFrame, WindowOp};
     use alloc::sync::Arc;
     use core::sync::atomic::Ordering as AtomicOrdering;
 
-    const SCHEMA_2I64: [LogicalType; 2] = [LogicalType::Int64, LogicalType::Int64];
-
-    fn rn_spec() -> WindowSpec {
-        WindowSpec::new(
-            vec![0],
-            vec![SortKey::asc(1)],
-            WindowFrame {
-                kind: FrameKind::Rows,
-                start: FrameBound::UnboundedPreceding,
-                end: FrameBound::CurrentRow,
-                exclude: crate::ir::FrameExclude::NoOthers,
-            },
-            vec![WindowOp::RowNumber],
-        )
-    }
+    const S2: [LogicalType; 2] = [LogicalType::Int64, LogicalType::Int64];
 
     fn mk_mod_batch(offset: i64, len: usize, modulus: i64) -> OwnedBatch {
         i64_pair_batch(
@@ -399,35 +424,12 @@ mod tests {
         )
     }
 
-    fn mk_sctx<'a, 's>(
-        spec: &'a WindowSpec,
-        budget: &'a BudgetPool,
-        in_w: usize,
-        out_w: usize,
-        spilled_counter: Option<&'a AtomicU64>,
-        cancel: &'a dyn CancelToken,
-        sink: &'a SyncLock<LockedSeqSink<'s>>,
-    ) -> SpillCtx<'a, 's> {
-        SpillCtx {
-            schema: &SCHEMA_2I64,
-            in_w,
-            out_w,
-            spec,
-            cmp_mode: CmpMode::Sql3vl,
-            budget,
-            spilled_counter,
-            cancel,
-            sink,
-        }
-    }
-
     #[test]
     fn eval_checked_mid_repartition_cancel_after_slice_one() {
         if cfg!(miri) {
             return;
         }
-        let total = 3 * BATCH_SIZE;
-        let spec = rn_spec();
+        let (total, spec) = (3 * BATCH_SIZE, rn_spec());
         let batch = i64_pair_batch(
             (0..total).map(|i| (i % 4) as i64).collect(),
             (0..total).map(|i| (total - i) as i64).collect(),
@@ -441,11 +443,18 @@ mod tests {
         let spilled = AtomicU64::new(0);
         let mut res = budget.register_reservation(0);
         res.set_usage(bb).unwrap();
-
-        let cancel = CancelAfterN::new(1);
-        let mut sink = CollectBatchSink::new();
+        let (cancel, mut sink) = (CancelAfterN::new(1), CollectBatchSink::new());
         let locked = SyncLock::new(LockedSeqSink::new(&mut sink));
-        let sctx = mk_sctx(&spec, &budget, 16, 24, Some(&spilled), &cancel, &locked);
+        let sctx = mk_sctx(
+            &S2,
+            16,
+            24,
+            &spec,
+            &budget,
+            Some(&spilled),
+            &cancel,
+            &locked,
+        );
         let err = sctx
             .eval_checked(
                 batch,
@@ -457,10 +466,11 @@ mod tests {
                 &mut BucketScratch::default(),
             )
             .unwrap_err();
-        assert_eq!(err, EngineError::Cancelled);
-        assert_eq!(cancel.calls.load(AtomicOrdering::Relaxed), 2);
-        assert!(spilled.load(AtomicOrdering::Relaxed) > 0);
-        assert!(sink.batches().is_empty());
+        assert_eq!(
+            (err, cancel.calls.load(AtomicOrdering::Relaxed)),
+            (EngineError::Cancelled, 2)
+        );
+        assert!(spilled.load(AtomicOrdering::Relaxed) > 0 && sink.batches().is_empty());
         assert!(budget.peak() <= limit);
         assert_eq!((budget.used(), spill.spill_bytes()), (0, 0));
     }
@@ -472,7 +482,7 @@ mod tests {
         let budget = BudgetPool::new(128 * 1024, Some(Arc::clone(&spill) as _));
         let mut sink = CollectBatchSink::new();
         let locked = SyncLock::new(LockedSeqSink::new(&mut sink));
-        let sctx = mk_sctx(&spec, &budget, 16, 24, None, &NeverCancel, &locked);
+        let sctx = mk_sctx(&S2, 16, 24, &spec, &budget, None, &NeverCancel, &locked);
 
         sctx.eval_checked(
             i64_pair_batch(Vec::new(), Vec::new()),
@@ -504,8 +514,10 @@ mod tests {
             Ok(_) => panic!("expected Cancelled"),
             Err(e) => e,
         };
-        assert_eq!(err, EngineError::Cancelled);
-        assert_eq!(cancel.calls.load(AtomicOrdering::Relaxed), 2);
+        assert_eq!(
+            (err, cancel.calls.load(AtomicOrdering::Relaxed)),
+            (EngineError::Cancelled, 2)
+        );
         let _ = locked.into_inner();
         assert!(sink.batches().is_empty());
         drop(res);
@@ -525,7 +537,7 @@ mod tests {
                         can_repart: bool| {
             let mut sink = CollectBatchSink::new();
             let locked = SyncLock::new(LockedSeqSink::new(&mut sink));
-            let sctx = mk_sctx(&spec, budget, w.0, w.1, None, &NeverCancel, &locked);
+            let sctx = mk_sctx(&S2, w.0, w.1, &spec, budget, None, &NeverCancel, &locked);
             sctx.eval_batches(
                 batches,
                 Some(held),
@@ -599,7 +611,7 @@ mod tests {
                 tight_held,
                 256,
                 0x9abc,
-                false,
+                false
             ),
             256
         );

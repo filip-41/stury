@@ -224,6 +224,26 @@ pub struct OutlineReport {
 }
 
 impl OutlineReport {
+    /// Creates an empty report with all optional metadata cleared and `entries`/`columns` empty.
+    pub(crate) fn empty(format: &str, kind: OutlineKind) -> Self {
+        Self {
+            format: String::from(format),
+            kind,
+            byte_len: None,
+            record_count: None,
+            record_count_partial: false,
+            sampled_rows: None,
+            root_type: None,
+            column_count: None,
+            entries: Vec::new(),
+            columns: Vec::new(),
+            omitted: 0,
+            truncated: false,
+            #[cfg(feature = "fmt-markdown")]
+            md_outline: None,
+        }
+    }
+
     /// Renders this report as concise agent-readable text obeying `opts.effective_budget_bytes()`.
     #[must_use]
     pub fn render_text(&self, opts: &OutlineOptions) -> String {
@@ -522,6 +542,23 @@ fn try_outline_table_fast(
     outline_table_read_at_inner(ra, format, read_opts, opts, true)
 }
 
+#[cfg(any(feature = "query-core", feature = "__columnar"))]
+const fn is_tabular_outline_format(format: FormatId) -> bool {
+    matches!(
+        format,
+        FormatId::Csv
+            | FormatId::Tsv
+            | FormatId::Parquet
+            | FormatId::Orc
+            | FormatId::ArrowIpc
+            | FormatId::Avro
+            | FormatId::Sty
+            | FormatId::Sqlite
+            | FormatId::Xlsx
+            | FormatId::Ods
+    )
+}
+
 /// Computes an outline directly from raw bytes in the given `format`.
 ///
 /// Columnar-only formats (`Parquet`, `ArrowIpc`, `Sty`, `Csv`, `Tsv`, `Xlsx`, `Ods`) are summarized
@@ -540,40 +577,14 @@ pub fn outline_bytes(
     }
     #[cfg(feature = "query-core")]
     if flags.contains(CapFlags::READ_TABLE)
-        && matches!(
-            format,
-            FormatId::Csv
-                | FormatId::Tsv
-                | FormatId::Parquet
-                | FormatId::Orc
-                | FormatId::ArrowIpc
-                | FormatId::Avro
-                | FormatId::Sty
-                | FormatId::Sqlite
-                | FormatId::Xlsx
-                | FormatId::Ods
-        )
+        && is_tabular_outline_format(format)
         && let Some(res) = try_outline_table_fast(bytes, format, read_opts, opts)
     {
         return res;
     }
 
     #[cfg(all(feature = "__columnar", not(feature = "query-core")))]
-    if flags.contains(CapFlags::READ_TABLE)
-        && matches!(
-            format,
-            FormatId::Csv
-                | FormatId::Tsv
-                | FormatId::Parquet
-                | FormatId::Orc
-                | FormatId::ArrowIpc
-                | FormatId::Avro
-                | FormatId::Sty
-                | FormatId::Sqlite
-                | FormatId::Xlsx
-                | FormatId::Ods
-        )
-    {
+    if flags.contains(CapFlags::READ_TABLE) && is_tabular_outline_format(format) {
         let tbl = crate::formats::dispatch::read_table_batches(
             bytes,
             format,
@@ -634,25 +645,18 @@ pub fn outline_bytes(
         return Ok(rep);
     }
 
-    let mut rep = first_report.unwrap_or_else(|| OutlineReport {
-        format: String::from(format.name()),
-        kind: if flags.contains(CapFlags::MULTI_DOC) {
+    let mut rep = first_report.unwrap_or_else(|| {
+        let kind = if flags.contains(CapFlags::MULTI_DOC) {
             OutlineKind::Stream
         } else {
             OutlineKind::Tree
-        },
-        byte_len: Some(bytes.len() as u64),
-        record_count: Some(0),
-        record_count_partial: false,
-        sampled_rows: None,
-        root_type: Some(String::from("empty")),
-        column_count: None,
-        entries: Vec::new(),
-        columns: Vec::new(),
-        omitted: 0,
-        truncated: false,
-        #[cfg(feature = "fmt-markdown")]
-        md_outline: None,
+        };
+        OutlineReport {
+            byte_len: Some(bytes.len() as u64),
+            record_count: Some(0),
+            root_type: Some(String::from("empty")),
+            ..OutlineReport::empty(format.name(), kind)
+        }
     });
     rep.byte_len = Some(bytes.len() as u64);
     if flags.contains(CapFlags::MULTI_DOC) {
@@ -667,6 +671,52 @@ mod tests {
     use super::*;
     #[cfg(feature = "fmt-json")]
     use crate::formats::json;
+
+    #[cfg(any(
+        feature = "fmt-yaml",
+        feature = "fmt-json",
+        feature = "fmt-csv",
+        feature = "fmt-xml",
+        feature = "fmt-html"
+    ))]
+    fn out_bytes(bytes: &[u8], fmt: FormatId, opts: &OutlineOptions) -> OutlineReport {
+        outline_bytes(bytes, fmt, &ReadOptions::default(), opts).unwrap()
+    }
+
+    #[cfg(all(feature = "query-core", feature = "fmt-csv"))]
+    fn check_csv_prefix(
+        input: &[u8],
+        fmt: FormatId,
+        ro: &ReadOptions,
+        opts: &OutlineOptions,
+        want_partial: bool,
+        want_slice: &[u8],
+    ) {
+        let (slice, partial) = csv_prefix_slice(input, fmt, ro, opts);
+        assert_eq!(
+            partial,
+            want_partial,
+            "input={:?}",
+            core::str::from_utf8(input)
+        );
+        assert_eq!(slice, want_slice);
+    }
+
+    fn build_doc_tape(
+        emit: impl FnOnce(
+            &mut crate::model::TapeSink<'static>,
+            &mut <crate::model::TapeSink<'static> as crate::model::DemandSink>::Regs,
+        ),
+    ) -> crate::model::TreeTape<'static> {
+        use crate::model::{DemandSink, NodeKind, NodeRole, TapeSink};
+        let mut sink = TapeSink::with_capacity(b"", 64);
+        let mut regs = sink.init_regs();
+        (regs, _) = sink.on_open(regs, 0, NodeKind::Document, NodeRole::Value);
+        emit(&mut sink, &mut regs);
+        (regs, _) = sink.on_close(regs, 0, NodeKind::Document);
+        sink.finish_regs(regs);
+        sink.finish(0).unwrap()
+    }
 
     #[cfg(feature = "fmt-json")]
     #[test]
@@ -688,13 +738,12 @@ mod tests {
                 ..Default::default()
             };
             let rep = outline_tape("json", &tape, &opts);
-            let txt = rep.render_text(&opts);
+            let (txt, js) = (rep.render_text(&opts), rep.render_json(&opts));
             assert!(
                 txt.len() <= budget,
                 "text len {} > budget {budget}:\n{txt}",
                 txt.len()
             );
-            let js = rep.render_json(&opts);
             assert!(
                 js.len() <= budget,
                 "json len {} > budget {budget}:\n{js}",
@@ -709,56 +758,37 @@ mod tests {
     fn copyable_paths_all_styles_and_special_keys() {
         let src = br#"{"a.b":[1,{"c/d~e":42}],"with space":"x","0lead":true,"q\"k":2,"b[0]":3}"#;
         let tape = json::build(src).unwrap();
-
-        let jq = outline_tape(
-            "json",
-            &tape,
-            &OutlineOptions {
-                path_style: PathStyle::Jq,
-                ..Default::default()
-            },
-        );
-        assert!(jq.entries.iter().any(|e| e.path == ".\"a.b\""), "{jq:?}");
-        // Array element 1 (NOT 0!) is the object {"c/d~e": 42}.
-        assert!(
-            jq.entries.iter().any(|e| e.path == ".\"a.b\"[1].\"c/d~e\""),
-            "{jq:?}"
-        );
-        assert!(
-            jq.entries.iter().any(|e| e.path == ".\"with space\""),
-            "{jq:?}"
-        );
-        assert!(jq.entries.iter().any(|e| e.path == ".\"0lead\""), "{jq:?}");
-        assert!(jq.entries.iter().any(|e| e.path == ".\"q\\\"k\""), "{jq:?}");
-        assert!(jq.entries.iter().any(|e| e.path == ".\"b[0]\""), "{jq:?}");
-
-        let sq = outline_tape(
-            "json",
-            &tape,
-            &OutlineOptions {
-                path_style: PathStyle::Sq,
-                ..Default::default()
-            },
-        );
-        assert!(
-            sq.entries
-                .iter()
-                .any(|e| e.path == "input.\"a.b\"[1].\"c/d~e\""),
-            "{sq:?}"
-        );
-
-        let ptr = outline_tape(
-            "json",
-            &tape,
-            &OutlineOptions {
-                path_style: PathStyle::JsonPointer,
-                ..Default::default()
-            },
-        );
-        assert!(
-            ptr.entries.iter().any(|e| e.path == "/a.b/1/c~1d~0e"),
-            "{ptr:?}"
-        );
+        let cases: &[(PathStyle, &[&str])] = &[
+            (
+                PathStyle::Jq,
+                &[
+                    ".\"a.b\"",
+                    ".\"a.b\"[1].\"c/d~e\"",
+                    ".\"with space\"",
+                    ".\"0lead\"",
+                    ".\"q\\\"k\"",
+                    ".\"b[0]\"",
+                ],
+            ),
+            (PathStyle::Sq, &["input.\"a.b\"[1].\"c/d~e\""]),
+            (PathStyle::JsonPointer, &["/a.b/1/c~1d~0e"]),
+        ];
+        for &(style, expected) in cases {
+            let rep = outline_tape(
+                "json",
+                &tape,
+                &OutlineOptions {
+                    path_style: style,
+                    ..Default::default()
+                },
+            );
+            for &path in expected {
+                assert!(
+                    rep.entries.iter().any(|e| e.path == path),
+                    "missing {path} in {rep:?}"
+                );
+            }
+        }
     }
 
     #[cfg(feature = "fmt-json")]
@@ -771,10 +801,8 @@ mod tests {
                 ..Default::default()
             };
             let rep = outline_tape("json", &tape, &opts);
-            let txt = rep.render_text(&opts);
-            assert!(txt.len() <= budget, "text len {} > {budget}", txt.len());
-            let js = rep.render_json(&opts);
-            assert!(js.len() <= budget, "json len {} > {budget}", js.len());
+            let (txt, js) = (rep.render_text(&opts), rep.render_json(&opts));
+            assert!(txt.len() <= budget && js.len() <= budget);
             if budget >= 2 {
                 json::validate(js.as_bytes()).expect("valid json for budget >= 2");
             }
@@ -785,11 +813,14 @@ mod tests {
     #[test]
     fn scalar_only_array_truncation_marks_truncated() {
         let tape = json::build(br#"[1,2,3,4,5,6]"#).unwrap();
-        let opts = OutlineOptions {
-            sample_values: 2,
-            ..Default::default()
-        };
-        let rep = outline_tape("json", &tape, &opts);
+        let rep = outline_tape(
+            "json",
+            &tape,
+            &OutlineOptions {
+                sample_values: 2,
+                ..Default::default()
+            },
+        );
         assert!(rep.truncated, "{rep:?}");
         assert_eq!(rep.entries[0].omitted_children, 4);
     }
@@ -812,11 +843,11 @@ mod tests {
             budget_bytes: 1024,
             ..Default::default()
         };
-        let rep = outline_bytes(yaml, FormatId::Yaml, &ReadOptions::default(), &opts).unwrap();
-        let txt = rep.render_text(&opts);
-        assert!(txt.contains("yaml"), "{txt}");
-        assert!(txt.contains(".service"), "{txt}");
-        assert!(txt.len() <= 1024);
+        let txt = out_bytes(yaml, FormatId::Yaml, &opts).render_text(&opts);
+        assert!(
+            txt.contains("yaml") && txt.contains(".service") && txt.len() <= 1024,
+            "{txt}"
+        );
     }
 
     #[cfg(feature = "fmt-json")]
@@ -824,10 +855,11 @@ mod tests {
     fn ndjson_stream_outline_merges_fields_and_bounds_docs() {
         let nd = b"{\"id\":1,\"name\":\"ada\"}\n{\"id\":2,\"name\":\"bob\",\"extra\":true}\n";
         let opts = OutlineOptions::default();
-        let rep = outline_bytes(nd, FormatId::Ndjson, &ReadOptions::default(), &opts).unwrap();
-        assert_eq!(rep.kind, OutlineKind::Stream);
-        assert_eq!(rep.record_count, Some(2));
-        assert!(!rep.record_count_partial);
+        let rep = out_bytes(nd, FormatId::Ndjson, &opts);
+        assert_eq!(
+            (rep.kind, rep.record_count, rep.record_count_partial),
+            (OutlineKind::Stream, Some(2), false)
+        );
         assert!(rep.entries.iter().any(|e| e.path == ".extra"), "{rep:?}");
 
         let mut many = String::new();
@@ -835,16 +867,11 @@ mod tests {
             use core::fmt::Write as _;
             let _ = writeln!(many, "{{\"i\":{i}}}");
         }
-        let rep2 = outline_bytes(
-            many.as_bytes(),
-            FormatId::Ndjson,
-            &ReadOptions::default(),
-            &opts,
-        )
-        .unwrap();
-        assert_eq!(rep2.record_count, Some(64));
-        assert!(rep2.record_count_partial);
-        assert!(rep2.truncated);
+        let rep2 = out_bytes(many.as_bytes(), FormatId::Ndjson, &opts);
+        assert_eq!(
+            (rep2.record_count, rep2.record_count_partial, rep2.truncated),
+            (Some(64), true, true)
+        );
     }
 
     #[cfg(all(feature = "fmt-csv", feature = "fmt-json"))]
@@ -856,15 +883,16 @@ mod tests {
             sample_values: 2,
             ..Default::default()
         };
-        let rep = outline_bytes(csv, FormatId::Csv, &ReadOptions::default(), &opts).unwrap();
-        assert_eq!(rep.kind, OutlineKind::Table);
-        assert_eq!(rep.record_count, Some(3));
-        assert_eq!(rep.column_count, Some(3));
-        let txt = rep.render_text(&opts);
-        assert!(txt.contains("name"), "{txt}");
-        assert!(txt.contains("null="), "{txt}");
-        assert!(txt.len() <= 512, "{txt}");
-        let js = rep.render_json(&opts);
+        let rep = out_bytes(csv, FormatId::Csv, &opts);
+        assert_eq!(
+            (rep.kind, rep.record_count, rep.column_count),
+            (OutlineKind::Table, Some(3), Some(3))
+        );
+        let (txt, js) = (rep.render_text(&opts), rep.render_json(&opts));
+        assert!(
+            txt.contains("name") && txt.contains("null=") && txt.len() <= 512,
+            "{txt}"
+        );
         json::validate(js.as_bytes()).expect("valid csv outline json");
         assert!(js.len() <= 512, "{js}");
     }
@@ -873,80 +901,64 @@ mod tests {
     #[test]
     fn markdown_multi_root_single_root_and_empty_document_outlines() {
         use crate::formats::markdown::parse_markdown;
+        let md_rep = |src: &[u8], opts: &OutlineOptions| {
+            let (tape, _) = parse_markdown(src).unwrap();
+            outline_tape("markdown", &tape, opts)
+        };
+        let def = OutlineOptions::default();
 
-        let multi = b"---\ntitle: Demo\n---\n\n# Alpha\nBody A\n\n# Beta\nBody B\n";
-        let (tape_multi, _) = parse_markdown(multi).unwrap();
-        let rep = outline_tape("markdown", &tape_multi, &OutlineOptions::default());
+        let rep = md_rep(
+            b"---\ntitle: Demo\n---\n\n# Alpha\nBody A\n\n# Beta\nBody B\n",
+            &def,
+        );
         assert_eq!(rep.root_type.as_deref(), Some("document"));
-        assert!(
-            rep.entries.iter().any(|e| e.path == ".frontmatter"),
-            "{rep:?}"
-        );
-        assert!(
-            rep.entries.iter().any(|e| e.path == ".section[0]"),
-            "{rep:?}"
-        );
-        assert!(
-            rep.entries.iter().any(|e| e.path == ".section[1]"),
-            "{rep:?}"
-        );
+        for p in [".frontmatter", ".section[0]", ".section[1]"] {
+            assert!(
+                rep.entries.iter().any(|e| e.path == p),
+                "missing {p} in {rep:?}"
+            );
+        }
 
-        let single = b"# Only\nBody\n";
-        let (tape_single, _) = parse_markdown(single).unwrap();
-        let rep_single = outline_tape("markdown", &tape_single, &OutlineOptions::default());
+        let rep_single = md_rep(b"# Only\nBody\n", &def);
         assert_eq!(rep_single.root_type.as_deref(), Some("element"));
         assert!(
             rep_single
                 .entries
                 .first()
-                .is_some_and(|e| e.value_type == "element<section>"),
-            "{rep_single:?}"
+                .is_some_and(|e| e.value_type == "element<section>")
         );
 
-        let (tape_empty, _) = parse_markdown(b"<!-- comment only -->\n").unwrap();
-        let rep_empty = outline_tape("markdown", &tape_empty, &OutlineOptions::default());
+        let rep_empty = md_rep(b"<!-- comment only -->\n", &def);
         assert_eq!(rep_empty.root_type.as_deref(), Some("empty"));
-        assert!(rep_empty.entries.is_empty(), "{rep_empty:?}");
+        assert!(rep_empty.entries.is_empty());
 
         // Text-only raw-HTML `NodeKind::Document` stays rooted at `document` with text preview.
-        let (tape_raw_html, _) = parse_markdown(b"<div>hello</div>\n").unwrap();
-        let rep_raw = outline_tape("markdown", &tape_raw_html, &OutlineOptions::default());
+        let rep_raw = md_rep(b"<div>hello</div>\n", &def);
+        assert_eq!(rep_raw.root_type.as_deref(), Some("document"));
+        assert_eq!(rep_raw.entries.len(), 1);
         assert_eq!(
-            rep_raw.root_type.as_deref(),
-            Some("document"),
-            "{rep_raw:?}"
+            (
+                rep_raw.entries[0].value_type.as_str(),
+                rep_raw.entries[0].count
+            ),
+            ("document", Some(0))
         );
-        assert_eq!(rep_raw.entries.len(), 1, "{rep_raw:?}");
-        assert_eq!(rep_raw.entries[0].value_type, "document");
-        assert_eq!(rep_raw.entries[0].count, Some(0));
         assert_eq!(
             rep_raw.entries[0].preview.as_deref(),
-            Some("\"<div>hello</div>\""),
-            "{rep_raw:?}"
+            Some("\"<div>hello</div>\"")
         );
 
         // Multi-root `Document` respects tight byte budgets in both text and JSON renderers.
-        let big_multi = b"---\ntitle: Demo\n---\n\n# One\nBody 1\n\n# Two\nBody 2\n\n# Three\nBody 3\n\n# Four\nBody 4\n\n# Five\nBody 5\n";
-        let (tape_big, _) = parse_markdown(big_multi).unwrap();
+        let big = b"---\ntitle: Demo\n---\n\n# One\nBody 1\n\n# Two\nBody 2\n\n# Three\nBody 3\n\n# Four\nBody 4\n\n# Five\nBody 5\n";
         let tight = OutlineOptions {
             budget_bytes: 200,
             ..Default::default()
         };
-        let rep_tight = outline_tape("markdown", &tape_big, &tight);
+        let rep_tight = md_rep(big, &tight);
         assert_eq!(rep_tight.root_type.as_deref(), Some("document"));
-        let txt = rep_tight.render_text(&tight);
-        assert!(
-            txt.len() <= 200,
-            "text exceeded budget: len={} {txt:?}",
-            txt.len()
-        );
-        assert!(txt.contains("document"), "{txt}");
-        let js = rep_tight.render_json(&tight);
-        assert!(
-            js.len() <= 200,
-            "json exceeded budget: len={} {js:?}",
-            js.len()
-        );
+        let (txt, js) = (rep_tight.render_text(&tight), rep_tight.render_json(&tight));
+        assert!(txt.len() <= 200 && txt.contains("document"), "{txt:?}");
+        assert!(js.len() <= 200, "{js:?}");
         #[cfg(feature = "fmt-json")]
         json::validate(js.as_bytes()).expect("valid tight multi-root outline json");
     }
@@ -965,33 +977,43 @@ mod tests {
             ..Default::default()
         };
         let rep = outline_bytes(csv_comments, FormatId::Csv, &read_opts, &opts).unwrap();
-        assert_eq!(rep.column_count, Some(2));
-        assert_eq!(rep.columns[0].name, "id");
-        assert_eq!(rep.columns[1].name, "desc");
-        assert_eq!(rep.sampled_rows, Some(2));
-        if cfg!(feature = "query-core") {
-            assert_eq!(rep.record_count, Some(2));
-            assert!(rep.record_count_partial, "{rep:?}");
-        } else {
-            assert_eq!(rep.record_count, Some(4));
-            assert!(!rep.record_count_partial, "{rep:?}");
-        }
-
+        assert_eq!(
+            (
+                rep.column_count,
+                rep.columns[0].name.as_str(),
+                rep.columns[1].name.as_str(),
+                rep.sampled_rows
+            ),
+            (Some(2), "id", "desc", Some(2))
+        );
+        assert_eq!(
+            (rep.record_count, rep.record_count_partial),
+            if cfg!(feature = "query-core") {
+                (Some(2), true)
+            } else {
+                (Some(4), false)
+            }
+        );
         #[cfg(feature = "query-core")]
-        {
-            let (slice, partial) = csv_prefix_slice(csv_comments, FormatId::Csv, &read_opts, &opts);
-            assert!(!partial);
-            assert_eq!(slice, csv_comments);
-        }
+        check_csv_prefix(
+            csv_comments,
+            FormatId::Csv,
+            &read_opts,
+            &opts,
+            false,
+            csv_comments,
+        );
 
         let csv_midquote = b"id,label\n1,6\" pipe\n2,ok\n3,ok\n4,ok\n";
         #[cfg(feature = "query-core")]
-        {
-            let (prefix, partial) =
-                csv_prefix_slice(csv_midquote, FormatId::Csv, &ReadOptions::default(), &opts);
-            assert!(partial);
-            assert_eq!(prefix, b"id,label\n1,6\" pipe\n2,ok\n3,ok\n");
-        }
+        check_csv_prefix(
+            csv_midquote,
+            FormatId::Csv,
+            &ReadOptions::default(),
+            &opts,
+            true,
+            b"id,label\n1,6\" pipe\n2,ok\n3,ok\n",
+        );
         assert!(
             outline_bytes(csv_midquote, FormatId::Csv, &ReadOptions::default(), &opts).is_err()
         );
@@ -1004,33 +1026,41 @@ mod tests {
             max_sample_rows: 1,
             ..Default::default()
         };
-
         let semi = b"id;note\n1;\"line1\nline2\"\n2;\"ok\"\n3;\"extra\"\n";
-        #[cfg(feature = "query-core")]
-        {
-            let (slice, partial) =
-                csv_prefix_slice(semi, FormatId::Csv, &ReadOptions::default(), &opts);
-            assert!(!partial);
-            assert_eq!(slice, semi);
-        }
-        let semi_rep = outline_bytes(semi, FormatId::Csv, &ReadOptions::default(), &opts).unwrap();
-        assert_eq!(semi_rep.column_count, Some(2));
-        assert_eq!(semi_rep.columns[0].name, "id");
-        assert_eq!(semi_rep.columns[1].name, "note");
-
         let bom_hdr = b"\xEF\xBB\xBF\"h1\nline2\",h2\n1,a\n2,b\n3,c\n4,d\n";
         #[cfg(feature = "query-core")]
         {
-            let (slice, partial) =
-                csv_prefix_slice(bom_hdr, FormatId::Csv, &ReadOptions::default(), &opts);
-            assert!(partial);
-            assert_eq!(slice, b"\xEF\xBB\xBF\"h1\nline2\",h2\n1,a\n2,b\n");
+            check_csv_prefix(
+                semi,
+                FormatId::Csv,
+                &ReadOptions::default(),
+                &opts,
+                false,
+                semi,
+            );
+            check_csv_prefix(
+                bom_hdr,
+                FormatId::Csv,
+                &ReadOptions::default(),
+                &opts,
+                true,
+                b"\xEF\xBB\xBF\"h1\nline2\",h2\n1,a\n2,b\n",
+            );
         }
-        let bom_rep =
-            outline_bytes(bom_hdr, FormatId::Csv, &ReadOptions::default(), &opts).unwrap();
-        assert_eq!(bom_rep.column_count, Some(2));
-        assert_eq!(bom_rep.columns[0].name, "h1\nline2");
-        assert_eq!(bom_rep.columns[1].name, "h2");
+        for (input, c0, c1) in [
+            (semi.as_slice(), "id", "note"),
+            (bom_hdr.as_slice(), "h1\nline2", "h2"),
+        ] {
+            let rep = out_bytes(input, FormatId::Csv, &opts);
+            assert_eq!(
+                (
+                    rep.column_count,
+                    rep.columns[0].name.as_str(),
+                    rep.columns[1].name.as_str()
+                ),
+                (Some(2), c0, c1)
+            );
+        }
     }
 
     #[cfg(feature = "fmt-csv")]
@@ -1040,73 +1070,85 @@ mod tests {
             max_sample_rows: 1,
             ..Default::default()
         };
-
-        let leading = b"\n\n\nid,name\n1,a\n";
-        let interleaved = b"id,val\n\n\n1,42\n";
-        let trailing = b"id,name\n1,a\n\n\n";
+        let (leading, interleaved, trailing) = (
+            b"\n\n\nid,name\n1,a\n",
+            b"id,val\n\n\n1,42\n",
+            b"id,name\n1,a\n\n\n",
+        );
 
         #[cfg(feature = "query-core")]
         {
+            let def_ro = ReadOptions::default();
             for input in [
                 leading.as_slice(),
                 interleaved.as_slice(),
                 trailing.as_slice(),
             ] {
-                let (slice, partial) =
-                    csv_prefix_slice(input, FormatId::Csv, &ReadOptions::default(), &opts);
-                assert!(!partial, "input={:?}", core::str::from_utf8(input));
-                assert_eq!(slice, input);
+                check_csv_prefix(input, FormatId::Csv, &def_ro, &opts, false, input);
             }
             let zero_opts = OutlineOptions {
                 max_sample_rows: 0,
                 ..Default::default()
             };
-            let (tr_slice, tr_partial) =
-                csv_prefix_slice(trailing, FormatId::Csv, &ReadOptions::default(), &zero_opts);
-            assert!(!tr_partial);
-            assert_eq!(tr_slice, trailing);
+            check_csv_prefix(
+                trailing,
+                FormatId::Csv,
+                &def_ro,
+                &zero_opts,
+                false,
+                trailing,
+            );
 
             let multi = b"id,name\n1,a\n2,b\n";
-            let (m_slice, m_partial) =
-                csv_prefix_slice(multi, FormatId::Csv, &ReadOptions::default(), &zero_opts);
-            assert!(m_partial);
-            assert_eq!(m_slice, b"id,name\n1,a\n");
-            let m_rep =
-                outline_bytes(multi, FormatId::Csv, &ReadOptions::default(), &zero_opts).unwrap();
-            assert!(m_rep.record_count_partial);
-            assert_eq!(m_rep.sampled_rows, m_rep.record_count);
-            assert!(m_rep.truncated);
-            assert_eq!(m_rep.columns[0].name, "id");
-            assert_eq!(m_rep.columns[1].name, "name");
+            check_csv_prefix(
+                multi,
+                FormatId::Csv,
+                &def_ro,
+                &zero_opts,
+                true,
+                b"id,name\n1,a\n",
+            );
+            let m_rep = out_bytes(multi, FormatId::Csv, &zero_opts);
+            assert!(
+                m_rep.record_count_partial
+                    && m_rep.truncated
+                    && m_rep.sampled_rows == m_rep.record_count
+            );
+            assert_eq!(
+                (
+                    m_rep.columns[0].name.as_str(),
+                    m_rep.columns[1].name.as_str()
+                ),
+                ("id", "name")
+            );
 
             // Auto-delim bailout when a multiline quoted header exceeds the prefix-scan window.
-            let mut late_semi = String::from("\"");
-            late_semi.push_str(&"a".repeat(5000));
-            late_semi.push_str("\";\"h2\"\n1;2\n3;4\n5;6\n");
-            let (ls_slice, ls_partial) = csv_prefix_slice(
+            let late_semi = alloc::format!("\"{}\";\"h2\"\n1;2\n3;4\n5;6\n", "a".repeat(5000));
+            check_csv_prefix(
                 late_semi.as_bytes(),
                 FormatId::Csv,
-                &ReadOptions::default(),
+                &def_ro,
                 &opts,
+                false,
+                late_semi.as_bytes(),
             );
-            assert!(!ls_partial);
-            assert_eq!(ls_slice, late_semi.as_bytes());
         }
 
-        let lead_rep =
-            outline_bytes(leading, FormatId::Csv, &ReadOptions::default(), &opts).unwrap();
-        assert_eq!(lead_rep.columns[0].name, "id");
-        assert_eq!(lead_rep.columns[1].name, "name");
-        assert_eq!(lead_rep.record_count, Some(1));
-
-        let inter_rep =
-            outline_bytes(interleaved, FormatId::Csv, &ReadOptions::default(), &opts).unwrap();
-        assert_eq!(inter_rep.columns[0].name, "id");
-        assert_eq!(inter_rep.columns[1].name, "val");
-        assert_eq!(inter_rep.record_count, Some(1));
-
-        // Trailing blank lines after data rows are not truncated by `csv_prefix_slice`; the
-        // strict CSV reader rejects the trailing empty rows as a column-count mismatch.
+        for (input, c1) in [
+            (leading.as_slice(), "name"),
+            (interleaved.as_slice(), "val"),
+        ] {
+            let rep = out_bytes(input, FormatId::Csv, &opts);
+            assert_eq!(
+                (
+                    rep.columns[0].name.as_str(),
+                    rep.columns[1].name.as_str(),
+                    rep.record_count
+                ),
+                ("id", c1, Some(1))
+            );
+        }
+        // Trailing blank lines after data rows are not truncated by `csv_prefix_slice`; strict CSV rejects them.
         assert!(outline_bytes(trailing, FormatId::Csv, &ReadOptions::default(), &opts).is_err());
     }
 
@@ -1120,142 +1162,101 @@ mod tests {
         let csv = b"id,name\n1,a\n2,b\n3,c\n4,d\n";
         let tsv = b"id\tnote\n1\t\"line1\nline2;a|b\"\n2\tok\n3\textra\n";
 
-        // Bailout when `quote == delim` (explicit or format-default).
-        for (bytes, format, read_opts) in [
-            (
-                csv.as_slice(),
-                FormatId::Csv,
-                ReadOptions {
-                    delimiter: Some(b'"'),
-                    ..Default::default()
-                },
-            ),
-            (
-                csv.as_slice(),
-                FormatId::Csv,
-                ReadOptions {
-                    csv_quote: Some(b','),
-                    ..Default::default()
-                },
-            ),
-            (
-                csv.as_slice(),
-                FormatId::Csv,
-                ReadOptions {
-                    delimiter: Some(b'|'),
-                    csv_quote: Some(b'|'),
-                    ..Default::default()
-                },
-            ),
-            (
-                tsv.as_slice(),
-                FormatId::Tsv,
-                ReadOptions {
-                    csv_quote: Some(b'\t'),
-                    ..Default::default()
-                },
-            ),
+        // Bailout when `quote == delim` or either is `\n`/`\r`.
+        for (bytes, format, delim, quote) in [
+            (csv.as_slice(), FormatId::Csv, Some(b'"'), None),
+            (csv.as_slice(), FormatId::Csv, None, Some(b',')),
+            (csv.as_slice(), FormatId::Csv, Some(b'|'), Some(b'|')),
+            (tsv.as_slice(), FormatId::Tsv, None, Some(b'\t')),
+            (csv.as_slice(), FormatId::Csv, None, Some(b'\n')),
+            (csv.as_slice(), FormatId::Csv, None, Some(b'\r')),
+            (csv.as_slice(), FormatId::Csv, Some(b'\n'), None),
+            (csv.as_slice(), FormatId::Csv, Some(b'\r'), None),
         ] {
-            let (slice, partial) = csv_prefix_slice(bytes, format, &read_opts, &opts);
-            assert!(!partial, "expected bailout for quote == delim ({format:?})");
-            assert_eq!(slice, bytes);
-        }
-
-        // Bailout on `\n`/`\r` quote or delimiter bytes.
-        for b in *b"\n\r" {
-            let quote_opts = ReadOptions {
-                csv_quote: Some(b),
+            let ro = ReadOptions {
+                delimiter: delim,
+                csv_quote: quote,
                 ..Default::default()
             };
-            let (q_slice, q_partial) = csv_prefix_slice(csv, FormatId::Csv, &quote_opts, &opts);
-            assert!(!q_partial, "expected bailout for quote={b:?}");
-            assert_eq!(q_slice, csv);
-
-            let delim_opts = ReadOptions {
-                delimiter: Some(b),
-                ..Default::default()
-            };
-            let (d_slice, d_partial) = csv_prefix_slice(csv, FormatId::Csv, &delim_opts, &opts);
-            assert!(!d_partial, "expected bailout for delimiter={b:?}");
-            assert_eq!(d_slice, csv);
+            check_csv_prefix(bytes, format, &ro, &opts, false, bytes);
         }
 
         // `FormatId::Tsv` defaults to `\t` without CSV auto-delimiter bailout on `;`/`|`/`\t`.
-        let (tsv_slice, tsv_partial) =
-            csv_prefix_slice(tsv, FormatId::Tsv, &ReadOptions::default(), &opts);
-        assert!(tsv_partial);
-        assert_eq!(tsv_slice, b"id\tnote\n1\t\"line1\nline2;a|b\"\n2\tok\n");
-
-        let rep = outline_bytes(tsv, FormatId::Tsv, &ReadOptions::default(), &opts).unwrap();
-        assert_eq!(rep.column_count, Some(2));
-        assert_eq!(rep.columns[0].name, "id");
-        assert_eq!(rep.columns[1].name, "note");
-        assert!(rep.record_count_partial);
-        assert_eq!(rep.sampled_rows, Some(1));
-        assert!(rep.truncated);
-
+        let def_ro = ReadOptions::default();
+        check_csv_prefix(
+            tsv,
+            FormatId::Tsv,
+            &def_ro,
+            &opts,
+            true,
+            b"id\tnote\n1\t\"line1\nline2;a|b\"\n2\tok\n",
+        );
+        let rep = out_bytes(tsv, FormatId::Tsv, &opts);
+        assert_eq!(
+            (
+                rep.column_count,
+                rep.columns[0].name.as_str(),
+                rep.columns[1].name.as_str(),
+                rep.record_count_partial,
+                rep.sampled_rows,
+                rep.truncated
+            ),
+            (Some(2), "id", "note", true, Some(1), true)
+        );
         // Short TSV fitting within `need_lines` is not marked partial.
         let short_tsv = b"id\tnote\n1\ta\n2\tb\n";
-        let (short_slice, short_partial) =
-            csv_prefix_slice(short_tsv, FormatId::Tsv, &ReadOptions::default(), &opts);
-        assert!(!short_partial);
-        assert_eq!(short_slice, short_tsv);
+        check_csv_prefix(short_tsv, FormatId::Tsv, &def_ro, &opts, false, short_tsv);
     }
 
     #[cfg(feature = "fmt-xml")]
     #[test]
     fn xml_single_element_document_root_type_is_element() {
+        let opts = OutlineOptions::default();
         for xml in [
             b"<root><a>1</a></root>".as_slice(),
             b"<!-- hdr --><root><a>1</a></root>".as_slice(),
             b"<?xml version=\"1.0\"?><?pi data?><!-- hdr --><root><a>1</a></root>".as_slice(),
         ] {
-            let rep = outline_bytes(
-                xml,
-                FormatId::Xml,
-                &ReadOptions::default(),
-                &OutlineOptions::default(),
-            )
-            .unwrap();
-            assert_eq!(rep.root_type.as_deref(), Some("element"));
-            assert_eq!(rep.entries[0].value_type, "element<root>");
+            let rep = out_bytes(xml, FormatId::Xml, &opts);
+            assert_eq!(
+                (rep.root_type.as_deref(), rep.entries[0].value_type.as_str()),
+                (Some("element"), "element<root>")
+            );
         }
     }
 
     #[cfg(feature = "fmt-html")]
     #[test]
     fn html5_doctype_single_element_document_unwraps_to_element() {
-        let html = b"<!DOCTYPE html><html><body><p>hi</p></body></html>";
-        let rep = outline_bytes(
-            html,
+        let rep = out_bytes(
+            b"<!DOCTYPE html><html><body><p>hi</p></body></html>",
             FormatId::Html,
-            &ReadOptions::default(),
             &OutlineOptions::default(),
-        )
-        .unwrap();
-        assert_eq!(rep.root_type.as_deref(), Some("element"));
-        assert_eq!(rep.entries[0].value_type, "element<html>");
+        );
+        assert_eq!(
+            (rep.root_type.as_deref(), rep.entries[0].value_type.as_str()),
+            (Some("element"), "element<html>")
+        );
     }
 
     #[test]
     fn multi_child_document_stays_document_and_truncates() {
-        use crate::model::{DemandSink, NodeKind, NodeRole, TapeSink};
-
-        let mut sink = TapeSink::with_capacity(b"", 64);
-        let mut regs = sink.init_regs();
-        (regs, _) = sink.on_open(regs, 0, NodeKind::Document, NodeRole::Value);
-        for i in 0..20 {
-            let name = alloc::format!("e{i}");
-            (regs, _) = sink.on_open(regs, 0, NodeKind::Element, NodeRole::Value);
-            (regs, _) =
-                sink.on_scalar_bytes(regs, name.as_bytes(), NodeKind::String, NodeRole::Key, 0);
-            (regs, _) = sink.on_scalar_bytes(regs, b"x", NodeKind::Text, NodeRole::Value, 0);
-            (regs, _) = sink.on_close(regs, 0, NodeKind::Element);
-        }
-        (regs, _) = sink.on_close(regs, 0, NodeKind::Document);
-        sink.finish_regs(regs);
-        let tape = sink.finish(0).unwrap();
-
+        use crate::model::{DemandSink, NodeKind, NodeRole};
+        let tape = build_doc_tape(|sink, regs| {
+            for i in 0..20 {
+                let name = alloc::format!("e{i}");
+                (*regs, _) = sink.on_open(*regs, 0, NodeKind::Element, NodeRole::Value);
+                (*regs, _) = sink.on_scalar_bytes(
+                    *regs,
+                    name.as_bytes(),
+                    NodeKind::String,
+                    NodeRole::Key,
+                    0,
+                );
+                (*regs, _) = sink.on_scalar_bytes(*regs, b"x", NodeKind::Text, NodeRole::Value, 0);
+                (*regs, _) = sink.on_close(*regs, 0, NodeKind::Element);
+            }
+        });
         let d0 = outline_tape(
             "markdown",
             &tape,
@@ -1264,13 +1265,18 @@ mod tests {
                 ..Default::default()
             },
         );
-        assert_eq!(d0.root_type.as_deref(), Some("document"));
-        assert_eq!(d0.entries.len(), 1);
-        assert_eq!(d0.entries[0].value_type, "document");
-        assert_eq!(d0.entries[0].count, Some(20));
-        assert_eq!(d0.entries[0].omitted_children, 20);
-        assert_eq!(d0.omitted, 20);
-        assert!(d0.truncated);
+        assert_eq!(
+            (
+                d0.root_type.as_deref(),
+                d0.entries.len(),
+                d0.entries[0].value_type.as_str(),
+                d0.entries[0].count,
+                d0.entries[0].omitted_children,
+                d0.omitted,
+                d0.truncated
+            ),
+            (Some("document"), 1, "document", Some(20), 20, 20, true)
+        );
 
         // With tiny budget, max_entries == 16 so at most 15 children are pushed before capping.
         let capped = outline_tape(
@@ -1281,47 +1287,52 @@ mod tests {
                 ..Default::default()
             },
         );
-        assert_eq!(capped.root_type.as_deref(), Some("document"));
-        assert_eq!(capped.entries[0].value_type, "document");
+        assert_eq!(
+            (
+                capped.root_type.as_deref(),
+                capped.entries[0].value_type.as_str(),
+                capped.omitted,
+                capped.truncated
+            ),
+            (
+                Some("document"),
+                "document",
+                capped.entries[0].omitted_children,
+                true
+            )
+        );
         assert!(capped.entries[0].omitted_children > 0);
-        assert_eq!(capped.omitted, capped.entries[0].omitted_children);
-        assert!(capped.truncated);
     }
 
     #[cfg(feature = "fmt-json")]
     #[test]
     fn stream_merger_duplicate_keys_cap_count_and_collect_mixed_types_and_root_samples() {
-        let nd = b"{\"a\":1,\"a\":\"two\",\"a\":true}\n{\"a\":null}\n";
-        let rep = outline_bytes(
-            nd,
+        let opts = OutlineOptions::default();
+        let rep = out_bytes(
+            b"{\"a\":1,\"a\":\"two\",\"a\":true}\n{\"a\":null}\n",
             FormatId::Ndjson,
-            &ReadOptions::default(),
-            &OutlineOptions::default(),
-        )
-        .unwrap();
+            &opts,
+        );
         let entry_a = rep.entries.iter().find(|e| e.path == ".a").unwrap();
-        assert_eq!(entry_a.count, Some(2));
-        assert_eq!(entry_a.value_type, "number|string|bool|null");
-        assert!(entry_a.samples.contains(&String::from("1")));
-        assert!(entry_a.samples.contains(&String::from("\"two\"")));
-        assert!(entry_a.samples.contains(&String::from("true")));
+        assert_eq!(
+            (entry_a.count, entry_a.value_type.as_str()),
+            (Some(2), "number|string|bool|null")
+        );
+        for s in ["1", "\"two\"", "true"] {
+            assert!(entry_a.samples.iter().any(|x| x == s));
+        }
 
-        let scalars = b"1\n\"hi\"\n1\ntrue\n";
-        let srep = outline_bytes(
-            scalars,
-            FormatId::Ndjson,
-            &ReadOptions::default(),
-            &OutlineOptions::default(),
-        )
-        .unwrap();
-        assert_eq!(srep.root_type.as_deref(), Some("number|string|bool"));
-        assert_eq!(srep.record_count, Some(4));
+        let srep = out_bytes(b"1\n\"hi\"\n1\ntrue\n", FormatId::Ndjson, &opts);
+        assert_eq!(
+            (srep.root_type.as_deref(), srep.record_count),
+            (Some("number|string|bool"), Some(4))
+        );
         assert_eq!(
             srep.entries[0].samples,
             alloc::vec![
                 String::from("1"),
                 String::from("\"hi\""),
-                String::from("true"),
+                String::from("true")
             ]
         );
     }
@@ -1344,116 +1355,89 @@ mod tests {
         }
         doc.push('}');
         let nd = alloc::format!("{doc}\n{doc}\n{doc}\n");
-        let rep = outline_bytes(
-            nd.as_bytes(),
-            FormatId::Ndjson,
-            &ReadOptions::default(),
-            &opts,
-        )
-        .unwrap();
+        let rep = out_bytes(nd.as_bytes(), FormatId::Ndjson, &opts);
         assert!(rep.truncated);
-        // Exactly `max_fields` omitted keys tracked + 1 overflow sentinel (not 3).
         assert_eq!(rep.omitted, (max_fields + 1) as u64);
     }
 
     #[test]
     fn document_mixed_text_and_pi_pair_stay_consistent() {
-        use crate::model::{DemandSink, NodeKind, NodeRole, TapeSink};
-
+        use crate::model::{DemandSink, NodeKind, NodeRole};
         let make_mixed = || {
-            let mut sink = TapeSink::with_capacity(b"", 16);
-            let mut regs = sink.init_regs();
-            (regs, _) = sink.on_open(regs, 0, NodeKind::Document, NodeRole::Value);
-            (regs, _) = sink.on_scalar_bytes(regs, b"hello", NodeKind::Text, NodeRole::Value, 0);
-            (regs, _) = sink.on_open(regs, 0, NodeKind::Element, NodeRole::Value);
-            (regs, _) = sink.on_scalar_bytes(regs, b"p", NodeKind::String, NodeRole::Key, 0);
-            (regs, _) = sink.on_scalar_bytes(regs, b"world", NodeKind::Text, NodeRole::Value, 0);
-            (regs, _) = sink.on_close(regs, 0, NodeKind::Element);
-            (regs, _) = sink.on_close(regs, 0, NodeKind::Document);
-            sink.finish_regs(regs);
-            sink.finish(0).unwrap()
+            build_doc_tape(|sink, regs| {
+                (*regs, _) =
+                    sink.on_scalar_bytes(*regs, b"hello", NodeKind::Text, NodeRole::Value, 0);
+                (*regs, _) = sink.on_open(*regs, 0, NodeKind::Element, NodeRole::Value);
+                (*regs, _) = sink.on_scalar_bytes(*regs, b"p", NodeKind::String, NodeRole::Key, 0);
+                (*regs, _) =
+                    sink.on_scalar_bytes(*regs, b"world", NodeKind::Text, NodeRole::Value, 0);
+                (*regs, _) = sink.on_close(*regs, 0, NodeKind::Element);
+            })
         };
-
         let mixed = make_mixed();
         let rep = outline_tape("xml", &mixed, &OutlineOptions::default());
-        assert_eq!(rep.root_type.as_deref(), Some("document"));
-        assert_eq!(rep.entries[0].value_type, "document");
-        assert_eq!(rep.entries[0].count, Some(2));
-        assert!(
-            rep.entries.iter().any(|e| {
-                e.value_type == "string"
-                    && e.preview.as_deref().is_some_and(|p| p.contains("hello"))
-            }),
-            "expected text child preserved: {:?}",
-            rep.entries
+        assert_eq!(
+            (
+                rep.root_type.as_deref(),
+                rep.entries[0].value_type.as_str(),
+                rep.entries[0].count
+            ),
+            (Some("document"), "document", Some(2))
         );
+        assert!(rep.entries.iter().any(|e| e.value_type == "string"
+            && e.preview.as_deref().is_some_and(|p| p.contains("hello"))));
 
         let stream_rep = outline_tapes("xml", &[mixed, make_mixed()], &OutlineOptions::default());
         assert_eq!(stream_rep.root_type.as_deref(), Some("document"));
 
-        // Key+PI pair followed by two elements: count is 3 (not 4), and first child is `pi`.
-        let mut sink = TapeSink::with_capacity(b"", 16);
-        let mut regs = sink.init_regs();
-        (regs, _) = sink.on_open(regs, 0, NodeKind::Document, NodeRole::Value);
-        (regs, _) = sink.on_scalar_bytes(regs, b"pi", NodeKind::String, NodeRole::Key, 0);
-        (regs, _) = sink.on_scalar_bytes(regs, b"data", NodeKind::Pi, NodeRole::Value, 0);
-        for tag in [b"a".as_slice(), b"b".as_slice()] {
-            (regs, _) = sink.on_open(regs, 0, NodeKind::Element, NodeRole::Value);
-            (regs, _) = sink.on_scalar_bytes(regs, tag, NodeKind::String, NodeRole::Key, 0);
-            (regs, _) = sink.on_close(regs, 0, NodeKind::Element);
-        }
-        (regs, _) = sink.on_close(regs, 0, NodeKind::Document);
-        sink.finish_regs(regs);
-        let pi_tape = sink.finish(0).unwrap();
-
+        let pi_tape = build_doc_tape(|sink, regs| {
+            (*regs, _) = sink.on_scalar_bytes(*regs, b"pi", NodeKind::String, NodeRole::Key, 0);
+            (*regs, _) = sink.on_scalar_bytes(*regs, b"data", NodeKind::Pi, NodeRole::Value, 0);
+            for tag in [b"a".as_slice(), b"b".as_slice()] {
+                (*regs, _) = sink.on_open(*regs, 0, NodeKind::Element, NodeRole::Value);
+                (*regs, _) = sink.on_scalar_bytes(*regs, tag, NodeKind::String, NodeRole::Key, 0);
+                (*regs, _) = sink.on_close(*regs, 0, NodeKind::Element);
+            }
+        });
         let pi_rep = outline_tape("xml", &pi_tape, &OutlineOptions::default());
-        assert_eq!(pi_rep.root_type.as_deref(), Some("document"));
-        assert_eq!(pi_rep.entries[0].count, Some(3));
-        assert_eq!(pi_rep.entries[1].value_type, "pi");
-        assert_eq!(pi_rep.entries[2].value_type, "element<a>");
-        assert_eq!(pi_rep.entries[3].value_type, "element<b>");
+        assert_eq!(
+            (pi_rep.root_type.as_deref(), pi_rep.entries[0].count),
+            (Some("document"), Some(3))
+        );
+        assert_eq!(
+            (
+                pi_rep.entries[1].value_type.as_str(),
+                pi_rep.entries[2].value_type.as_str(),
+                pi_rep.entries[3].value_type.as_str()
+            ),
+            ("pi", "element<a>", "element<b>")
+        );
     }
 
     #[test]
     fn render_text_with_meta_emits_truncated_marker_when_empty_under_tight_budget() {
-        let rep = OutlineReport {
-            format: String::from("json"),
-            kind: OutlineKind::Tree,
+        let mut rep = OutlineReport {
             byte_len: Some(123_456),
             record_count: Some(1),
-            record_count_partial: false,
-            sampled_rows: None,
             root_type: Some(String::from("object")),
-            column_count: None,
-            entries: Vec::new(),
-            columns: Vec::new(),
-            omitted: 0,
-            truncated: false,
-            #[cfg(feature = "fmt-markdown")]
-            md_outline: None,
+            ..OutlineReport::empty("json", OutlineKind::Tree)
         };
         assert!(rep.entries.is_empty() && rep.omitted == 0);
+        assert_eq!(
+            render::render_text_with_meta(&rep, 16),
+            (String::from("... truncated"), true)
+        );
+        assert_eq!(
+            render::render_text_with_meta(&rep, 5),
+            (String::from("..."), true)
+        );
 
-        // Header is `"json (123456 B, object)"` (23 bytes); tight budget 16 fits `"... truncated"` (13 bytes).
-        let (out, trunc) = render::render_text_with_meta(&rep, 16);
-        assert_eq!(out, "... truncated");
-        assert!(trunc);
-
-        // Ultra-tight budget smaller than `"... truncated"` falls back to truncated ellipsis.
-        let (tiny, tiny_trunc) = render::render_text_with_meta(&rep, 5);
-        assert_eq!(tiny, "...");
-        assert!(tiny_trunc);
-
-        // When `rep.truncated` is already true with `entries.is_empty() && rep.omitted == 0`,
-        // a fitting budget appends `"... truncated"` after the header, and a tight budget emits it alone.
-        let mut trunc_rep = rep;
-        trunc_rep.truncated = true;
-        let (full, full_trunc) = render::render_text_with_meta(&trunc_rep, 128);
-        assert!(full.ends_with("\n... truncated"), "{full:?}");
-        assert!(full_trunc);
-
-        let (tight, tight_trunc) = render::render_text_with_meta(&trunc_rep, 16);
-        assert_eq!(tight, "... truncated");
-        assert!(tight_trunc);
+        rep.truncated = true;
+        let (full, full_trunc) = render::render_text_with_meta(&rep, 128);
+        assert!(full.ends_with("\n... truncated") && full_trunc, "{full:?}");
+        assert_eq!(
+            render::render_text_with_meta(&rep, 16),
+            (String::from("... truncated"), true)
+        );
     }
 }

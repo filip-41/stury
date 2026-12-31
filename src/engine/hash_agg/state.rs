@@ -1707,6 +1707,21 @@ impl GroupAggStates {
                 c_pos += 1;
             }};
         }
+        macro_rules! merge_bytes_col {
+            (|$g:ident, $b:ident| $op:expr) => {{
+                let col = &cols[c_pos];
+                for (i, &gid) in group_ids.iter().enumerate() {
+                    let p = sel.map_or(i, |s| s[i] as usize);
+                    if !col_row_is_null(col, p)
+                        && let Some($b) = extract_bytes(col, p)
+                    {
+                        let $g = gid as usize;
+                        $op;
+                    }
+                }
+                c_pos += 1;
+            }};
+        }
         for agg_col in &mut self.cols {
             match agg_col {
                 GroupAggCol::Count(dst) => merge_i64_col!(dst, |a, b| *a += b),
@@ -1752,44 +1767,19 @@ impl GroupAggStates {
                 GroupAggCol::StringAgg(dst)
                 | GroupAggCol::ArrayAgg(dst)
                 | GroupAggCol::ExactQuantileDisc(dst, _) => {
-                    let col = &cols[c_pos];
-                    for (i, &gid) in group_ids.iter().enumerate() {
-                        let p = sel.map_or(i, |s| s[i] as usize);
-                        if !col_row_is_null(col, p)
-                            && let Some(b) = extract_bytes(col, p)
-                        {
-                            dst[gid as usize].extend_from_slice(b);
-                        }
-                    }
-                    c_pos += 1;
+                    merge_bytes_col!(|g, b| dst[g].extend_from_slice(b));
                 }
                 GroupAggCol::ArgMinMax(dst, is_max) => {
-                    let col = &cols[c_pos];
-                    for (i, &gid) in group_ids.iter().enumerate() {
-                        let p = sel.map_or(i, |s| s[i] as usize);
-                        if !col_row_is_null(col, p)
-                            && let Some(b) = extract_bytes(col, p)
-                            && let Some(w) = decode_arg_win(b)
-                        {
-                            update_arg_slot(&mut dst[gid as usize], w, *is_max);
-                        }
-                    }
-                    c_pos += 1;
+                    merge_bytes_col!(|g, b| if let Some(w) = decode_arg_win(b) {
+                        update_arg_slot(&mut dst[g], w, *is_max);
+                    });
                 }
                 GroupAggCol::AnyValue(dst) => {
-                    let col = &cols[c_pos];
-                    for (i, &gid) in group_ids.iter().enumerate() {
-                        let p = sel.map_or(i, |s| s[i] as usize);
-                        let g = gid as usize;
-                        if dst[g].is_none()
-                            && !col_row_is_null(col, p)
-                            && let Some(b) = extract_bytes(col, p)
-                            && let Ok(sc) = decode_scalar_slice(b)
-                        {
-                            dst[g] = Some(sc);
-                        }
-                    }
-                    c_pos += 1;
+                    merge_bytes_col!(|g, b| if dst[g].is_none()
+                        && let Ok(sc) = decode_scalar_slice(b)
+                    {
+                        dst[g] = Some(sc);
+                    });
                 }
                 GroupAggCol::BoolAgg(dst, is_or) => {
                     let col = &cols[c_pos];
@@ -1845,20 +1835,12 @@ impl GroupAggStates {
                     c_pos += 3;
                 }
                 GroupAggCol::ExactQuantileCont(dst, _) => {
-                    let col = &cols[c_pos];
-                    for (i, &gid) in group_ids.iter().enumerate() {
-                        let p = sel.map_or(i, |s| s[i] as usize);
-                        if !col_row_is_null(col, p)
-                            && let Some(b) = extract_bytes(col, p)
-                        {
-                            let g = gid as usize;
-                            dst[g].reserve(b.len() / 8);
-                            for &ch in b.as_chunks::<8>().0 {
-                                dst[g].push(f64::from_bits(u64::from_le_bytes(ch)));
-                            }
+                    merge_bytes_col!(|g, b| {
+                        dst[g].reserve(b.len() / 8);
+                        for &ch in b.as_chunks::<8>().0 {
+                            dst[g].push(f64::from_bits(u64::from_le_bytes(ch)));
                         }
-                    }
-                    c_pos += 1;
+                    });
                 }
             }
         }

@@ -333,17 +333,65 @@ fn can_coerce_logical_type(src: &LogicalType, dst: &LogicalType) -> bool {
 }
 
 #[cfg(feature = "__columnar")]
+#[inline]
+fn stream_err(
+    kind: crate::model::SourceErrorKind,
+    msg: impl Into<alloc::string::String>,
+) -> crate::model::SourceError {
+    crate::model::SourceError::new("stream", kind, msg)
+}
+
+#[cfg(feature = "__columnar")]
+fn build_identity_dict_keys(
+    key_bits: u8,
+    raw_len: usize,
+) -> Result<DictKeys, crate::model::SourceError> {
+    let narrow = key_bits <= 16;
+    let fits = if narrow {
+        raw_len <= usize::from(u16::MAX) + 1
+    } else {
+        u32::try_from(raw_len.saturating_sub(1)).is_ok()
+    };
+    if !fits {
+        return Err(stream_err(
+            crate::model::SourceErrorKind::TypeMismatch,
+            if narrow {
+                "batch too large to encode into pinned 16-bit dictionary schema"
+            } else {
+                "batch too large to encode into pinned 32-bit dictionary schema"
+            },
+        ));
+    }
+    Ok(if narrow {
+        DictKeys::U16((0..raw_len).map(|i| i as u16).collect())
+    } else {
+        DictKeys::U32((0..raw_len).map(|i| i as u32).collect())
+    })
+}
+
+#[cfg(feature = "__columnar")]
 #[allow(dead_code)]
 pub(crate) fn coerce_column_for_stream(
     col: ColumnVector<'_>,
     target: &LogicalType,
     raw_len: usize,
 ) -> Result<ColumnVector<'static>, crate::model::SourceError> {
-    use crate::model::{SourceError, SourceErrorKind};
+    use crate::model::SourceErrorKind::{OutOfMemory, TypeMismatch};
     if col.logical_type == *target {
         return Ok(col.into_owned());
     }
     let abs = col.absent().cloned().map(Box::new);
+    let wrap_dict_col = |keys, values, val, abs| {
+        ColumnVector::with_validity_and_absent(
+            target.clone(),
+            ColumnData::Dictionary {
+                keys,
+                values: Arc::new(values),
+            },
+            val,
+            abs,
+        )
+    };
     if let LogicalType::Dict {
         key_bits,
         value_type,
@@ -352,18 +400,15 @@ pub(crate) fn coerce_column_for_stream(
         let val = col.validity().cloned();
         if col.logical_type.unwrap_dict() == &LogicalType::Null {
             let empty_vals = ColumnVector::try_from_scalars((**value_type).clone(), &[])
-                .ok_or_else(|| SourceError::new("stream", SourceErrorKind::OutOfMemory, "OOM"))?;
+                .ok_or_else(|| stream_err(OutOfMemory, "OOM"))?;
             let keys = if *key_bits <= 16 {
                 DictKeys::U16(alloc::vec![0u16; raw_len])
             } else {
                 DictKeys::U32(alloc::vec![0u32; raw_len])
             };
-            return Ok(ColumnVector::with_validity_and_absent(
-                target.clone(),
-                ColumnData::Dictionary {
-                    keys,
-                    values: Arc::new(empty_vals),
-                },
+            return Ok(wrap_dict_col(
+                keys,
+                empty_vals,
                 (raw_len > 0).then(|| ValidityBitmap::all_null(raw_len)),
                 abs,
             ));
@@ -380,64 +425,36 @@ pub(crate) fn coerce_column_for_stream(
                 (false, DictKeys::U16(v)) => {
                     DictKeys::U32(v.iter().map(|&k| u32::from(k)).collect())
                 }
-                (true, DictKeys::U32(v)) => {
-                    let mut out = Vec::with_capacity(v.len());
-                    for (r, &k) in v.iter().enumerate() {
-                        if val.as_ref().is_some_and(|bm| !bm.is_valid(r)) {
-                            out.push(0);
-                        } else {
-                            out.push(u16::try_from(k).map_err(|_| {
-                                SourceError::new(
-                                    "stream",
-                                    SourceErrorKind::TypeMismatch,
-                                    "dictionary key overflows pinned 16-bit dictionary schema",
-                                )
-                            })?);
-                        }
-                    }
-                    DictKeys::U16(out)
-                }
+                (true, DictKeys::U32(v)) => DictKeys::U16(
+                    v.iter()
+                        .enumerate()
+                        .map(|(r, &k)| {
+                            if val.as_ref().is_some_and(|bm| !bm.is_valid(r)) {
+                                Ok(0)
+                            } else {
+                                u16::try_from(k).map_err(|_| {
+                                    stream_err(
+                                        TypeMismatch,
+                                        "dictionary key overflows pinned 16-bit dictionary schema",
+                                    )
+                                })
+                            }
+                        })
+                        .collect::<Result<Vec<_>, _>>()?,
+                ),
             };
-            return Ok(ColumnVector::with_validity_and_absent(
-                target.clone(),
-                ColumnData::Dictionary {
-                    keys: new_keys,
-                    values: Arc::new(coerced_vals),
-                },
-                val,
-                abs,
-            ));
+            return Ok(wrap_dict_col(new_keys, coerced_vals, val, abs));
         }
         let coerced_flat = coerce_column_for_stream(col, value_type, raw_len)?;
-        let flat_val = coerced_flat.validity().cloned();
-        let flat_abs = coerced_flat.absent().cloned().map(Box::new);
-        let keys = if *key_bits <= 16 {
-            if raw_len > usize::from(u16::MAX) + 1 {
-                return Err(SourceError::new(
-                    "stream",
-                    SourceErrorKind::TypeMismatch,
-                    "batch too large to encode into pinned 16-bit dictionary schema",
-                ));
-            }
-            DictKeys::U16((0..raw_len).map(|i| i as u16).collect())
-        } else {
-            if u32::try_from(raw_len.saturating_sub(1)).is_err() {
-                return Err(SourceError::new(
-                    "stream",
-                    SourceErrorKind::TypeMismatch,
-                    "batch too large to encode into pinned 32-bit dictionary schema",
-                ));
-            }
-            DictKeys::U32((0..raw_len).map(|i| i as u32).collect())
-        };
-        return Ok(ColumnVector::with_validity_and_absent(
-            target.clone(),
-            ColumnData::Dictionary {
-                keys,
-                values: Arc::new(coerced_flat),
-            },
-            flat_val,
-            flat_abs,
+        let (fv, fa) = (
+            coerced_flat.validity().cloned(),
+            coerced_flat.absent().cloned().map(Box::new),
+        );
+        return Ok(wrap_dict_col(
+            build_identity_dict_keys(*key_bits, raw_len)?,
+            coerced_flat,
+            fv,
+            fa,
         ));
     }
     if col.logical_type.unwrap_dict() == &LogicalType::Null {
@@ -452,38 +469,35 @@ pub(crate) fn coerce_column_for_stream(
         ));
     }
     let val = col.validity().cloned();
-    macro_rules! widen_flat {
-        ($lt:expr, $var:ident, $v:expr, $cast:expr) => {
-            return Ok(ColumnVector::with_validity_and_absent(
-                $lt,
-                ColumnData::$var($v.iter().map($cast).collect()),
-                val,
-                abs,
-            ))
-        };
-    }
-    match (target, &col.logical_type, &col.data) {
-        (LogicalType::Int64, LogicalType::Int32, ColumnData::FlatI32(v)) => {
-            widen_flat!(LogicalType::Int64, FlatI64, v, |&x| i64::from(x));
-        }
-        (LogicalType::Float64, LogicalType::Int32, ColumnData::FlatI32(v)) => {
-            widen_flat!(LogicalType::Float64, FlatF64, v, |&x| f64::from(x));
-        }
+    let widened = match (target, &col.logical_type, &col.data) {
+        (LogicalType::Int64, LogicalType::Int32, ColumnData::FlatI32(v)) => Some(
+            ColumnData::FlatI64(v.iter().map(|&x| i64::from(x)).collect()),
+        ),
+        (LogicalType::Float64, LogicalType::Int32, ColumnData::FlatI32(v)) => Some(
+            ColumnData::FlatF64(v.iter().map(|&x| f64::from(x)).collect()),
+        ),
         (LogicalType::Float64, LogicalType::Int64, ColumnData::FlatI64(v)) => {
-            widen_flat!(LogicalType::Float64, FlatF64, v, |&x| x as f64);
+            Some(ColumnData::FlatF64(v.iter().map(|&x| x as f64).collect()))
         }
         (LogicalType::Float64, LogicalType::UInt64, ColumnData::FlatU64(v)) => {
-            widen_flat!(LogicalType::Float64, FlatF64, v, |&x| x as f64);
+            Some(ColumnData::FlatF64(v.iter().map(|&x| x as f64).collect()))
         }
-        _ => {}
+        _ => None,
+    };
+    if let Some(data) = widened {
+        return Ok(ColumnVector::with_validity_and_absent(
+            target.clone(),
+            data,
+            val,
+            abs,
+        ));
     }
     let vals: Vec<ScalarValue> = (0..raw_len)
         .map(|r| coerce_scalar_to_type(target, col.slice_row_typed_scalar(r)))
         .collect();
     ColumnVector::try_from_scalars(target.clone(), &vals).ok_or_else(|| {
-        SourceError::new(
-            "stream",
-            SourceErrorKind::OutOfMemory,
+        stream_err(
+            OutOfMemory,
             "out of memory coercing column to fixed stream schema",
         )
     })
@@ -764,221 +778,210 @@ impl BudgetAccount for TestBudget {
     }
 }
 
+/// Builds a UTF-8 `StringView` [`ColumnVector`] from optional strings and explicit absent rows.
+#[cfg(all(test, feature = "__columnar"))]
+#[allow(dead_code)]
+pub(crate) fn make_utf8_col_with_absent(
+    vals: &[Option<&str>],
+    absent_rows: &[usize],
+) -> ColumnVector<'static> {
+    let mut raw = Vec::new();
+    let mut views = Vec::with_capacity(vals.len());
+    let mut bm = ValidityBitmap::all_valid(vals.len());
+    let mut has_null = false;
+    for (i, opt) in vals.iter().enumerate() {
+        match opt {
+            Some(s) => {
+                let b = s.as_bytes();
+                views.push(StringView::try_new_inline(b).unwrap_or_else(|| {
+                    let off = raw.len() as u32;
+                    raw.extend_from_slice(b);
+                    StringView::new_outline(b, 0, off)
+                }));
+            }
+            None => {
+                views.push(StringView::EMPTY);
+                bm.set_null(i);
+                has_null = true;
+            }
+        }
+    }
+    let abs = (!absent_rows.is_empty()).then(|| {
+        let mut abm = ValidityBitmap::all_null(vals.len());
+        for &r in absent_rows {
+            abm.set_valid(r);
+            bm.set_null(r);
+            has_null = true;
+        }
+        Box::new(abm)
+    });
+    let mut buffers = BufferBackingList::Empty;
+    if !raw.is_empty() {
+        buffers.push(BufferBacking::from_vec(raw));
+    }
+    ColumnVector::with_validity_and_absent(
+        LogicalType::Utf8,
+        ColumnData::StringView { views, buffers },
+        has_null.then_some(bm),
+        abs,
+    )
+}
+
+/// Builds a UTF-8 `StringView` [`ColumnVector`] from optional strings.
+#[cfg(all(test, feature = "__columnar"))]
+#[allow(dead_code)]
+pub(crate) fn make_utf8_col(vals: &[Option<&str>]) -> ColumnVector<'static> {
+    make_utf8_col_with_absent(vals, &[])
+}
+
 #[cfg(all(test, feature = "__columnar"))]
 mod tests {
     use super::*;
 
     #[test]
     fn stream_schema_policies_align_and_reject_as_specified() {
+        use StreamSchemaPolicy as P;
+        let wrap = |c: ColumnVector<'static>, seq: u64| {
+            let n = c.len();
+            VectorBatch::dense(alloc::vec![c], n, seq)
+        };
         let mk_i32 = |xs: &[i32]| {
-            VectorBatch::dense(
-                alloc::vec![ColumnVector::new(
-                    LogicalType::Int32,
-                    ColumnData::FlatI32(xs.to_vec()),
-                )],
-                xs.len(),
+            wrap(
+                ColumnVector::new(LogicalType::Int32, ColumnData::FlatI32(xs.to_vec())),
                 1,
             )
         };
         let mk_utf8 = |xs: &[&str]| {
-            let vals: Vec<ScalarValue> =
-                xs.iter().map(|s| ScalarValue::Utf8((*s).into())).collect();
-            VectorBatch::dense(
-                alloc::vec![ColumnVector::try_from_scalars(LogicalType::Utf8, &vals).unwrap()],
-                xs.len(),
-                2,
-            )
+            let opts: Vec<Option<&str>> = xs.iter().copied().map(Some).collect();
+            wrap(make_utf8_col(&opts), 2)
         };
         let mk_null = |n: usize| {
-            VectorBatch::dense(
-                alloc::vec![ColumnVector::with_validity(
+            wrap(
+                ColumnVector::with_validity(
                     LogicalType::Null,
                     ColumnData::Constant {
                         value: ScalarValue::Null,
                         len: n,
                     },
                     Some(ValidityBitmap::all_null(n)),
-                )],
-                n,
+                ),
                 3,
             )
         };
+        let check_align =
+            |b: VectorBatch<'_>, target: &[LogicalType], pol: P, row: usize, want: ScalarValue| {
+                let out = align_batch_to_schema(b, target, pol).unwrap();
+                assert_eq!(out.columns[0].logical_type, target[0]);
+                assert_eq!(out.columns[0].slice_row_typed_scalar(row), want);
+                out
+            };
 
         let plan = [LogicalType::Int64];
 
         // 1. PinFromPlan: compatible widening (Int32 -> Int64, Null -> Int64) succeeds; Utf8 fails.
-        let pinned =
-            resolve_stream_schema(&plan, None, false, StreamSchemaPolicy::PinFromPlan).unwrap();
+        let pinned = resolve_stream_schema(&plan, None, false, P::PinFromPlan).unwrap();
         assert_eq!(pinned, alloc::vec![LogicalType::Int64]);
-        let widened =
-            align_batch_to_schema(mk_i32(&[10, -20]), &pinned, StreamSchemaPolicy::PinFromPlan)
-                .unwrap();
-        assert_eq!(widened.columns[0].logical_type, LogicalType::Int64);
-        assert_eq!(
-            widened.columns[0].slice_row_typed_scalar(1),
-            ScalarValue::Int64(-20)
+        check_align(
+            mk_i32(&[10, -20]),
+            &pinned,
+            P::PinFromPlan,
+            1,
+            ScalarValue::Int64(-20),
         );
-        let null_aligned =
-            align_batch_to_schema(mk_null(2), &pinned, StreamSchemaPolicy::PinFromPlan).unwrap();
-        assert_eq!(null_aligned.columns[0].logical_type, LogicalType::Int64);
+        let null_aligned = check_align(mk_null(2), &pinned, P::PinFromPlan, 0, ScalarValue::Null);
         assert!(!null_aligned.columns[0].is_valid(0));
-        assert!(
-            align_batch_to_schema(mk_utf8(&["oops"]), &pinned, StreamSchemaPolicy::PinFromPlan)
-                .is_err()
-        );
+        assert!(align_batch_to_schema(mk_utf8(&["oops"]), &pinned, P::PinFromPlan).is_err());
 
         // 2. PinFromFirstBatch: pins from first batch (even overriding plan's narrower Int32).
-        let first_f64 = VectorBatch::dense(
-            alloc::vec![ColumnVector::new(
+        let first_f64 = wrap(
+            ColumnVector::new(
                 LogicalType::Float64,
                 ColumnData::FlatF64(alloc::vec![1.5, 2.5]),
-            )],
-            2,
+            ),
             0,
         );
         let from_first = resolve_stream_schema(
             &[LogicalType::Int32],
             Some(&first_f64),
             true,
-            StreamSchemaPolicy::PinFromFirstBatch,
+            P::PinFromFirstBatch,
         )
         .unwrap();
         assert_eq!(from_first, alloc::vec![LogicalType::Float64]);
-        let coerced = align_batch_to_schema(
+        check_align(
             mk_i32(&[3, 4]),
             &from_first,
-            StreamSchemaPolicy::PinFromFirstBatch,
-        )
-        .unwrap();
-        assert_eq!(coerced.columns[0].logical_type, LogicalType::Float64);
-        assert_eq!(
-            coerced.columns[0].slice_row_typed_scalar(0),
-            ScalarValue::Float64(3.0)
+            P::PinFromFirstBatch,
+            0,
+            ScalarValue::Float64(3.0),
         );
         assert!(
-            align_batch_to_schema(
-                mk_utf8(&["drift"]),
-                &from_first,
-                StreamSchemaPolicy::PinFromFirstBatch
-            )
-            .is_err()
+            align_batch_to_schema(mk_utf8(&["drift"]), &from_first, P::PinFromFirstBatch).is_err()
         );
 
-        // 3. PromoteToVariant: drifting source pins Variant upfront; non-drifting keeps compatible
-        // types and promotes incompatible first-batch columns; aligning an incompatible batch to a
-        // non-Variant pinned schema MUST error rather than violating the fixed stream schema.
-        let var_schema = resolve_stream_schema(
-            &plan,
-            Some(&mk_i32(&[1])),
-            true,
-            StreamSchemaPolicy::PromoteToVariant,
-        )
-        .unwrap();
+        // 3. PromoteToVariant: drifting pins Variant upfront; non-drifting keeps compatible types
+        // and promotes incompatible first-batch columns; aligning incompatible batch to non-Variant errors.
+        let var_schema =
+            resolve_stream_schema(&plan, Some(&mk_i32(&[1])), true, P::PromoteToVariant).unwrap();
         assert_eq!(var_schema, alloc::vec![LogicalType::Variant]);
-        let v_batch = align_batch_to_schema(
-            mk_utf8(&["hello"]),
-            &var_schema,
-            StreamSchemaPolicy::PromoteToVariant,
-        )
-        .unwrap();
+        let v_batch =
+            align_batch_to_schema(mk_utf8(&["hello"]), &var_schema, P::PromoteToVariant).unwrap();
         assert_eq!(v_batch.columns[0].logical_type, LogicalType::Variant);
-        let non_drift_compat = resolve_stream_schema(
-            &plan,
-            Some(&mk_i32(&[1])),
-            false,
-            StreamSchemaPolicy::PromoteToVariant,
-        )
-        .unwrap();
-        assert_eq!(non_drift_compat, alloc::vec![LogicalType::Int64]);
-        let non_drift_incompat = resolve_stream_schema(
-            &plan,
-            Some(&mk_utf8(&["hello"])),
-            false,
-            StreamSchemaPolicy::PromoteToVariant,
-        )
-        .unwrap();
-        assert_eq!(non_drift_incompat, alloc::vec![LogicalType::Variant]);
-        assert!(
-            align_batch_to_schema(
-                mk_utf8(&["drift"]),
-                &plan,
-                StreamSchemaPolicy::PromoteToVariant,
-            )
-            .is_err()
+        assert_eq!(
+            resolve_stream_schema(&plan, Some(&mk_i32(&[1])), false, P::PromoteToVariant).unwrap(),
+            alloc::vec![LogicalType::Int64]
         );
+        assert_eq!(
+            resolve_stream_schema(
+                &plan,
+                Some(&mk_utf8(&["hello"])),
+                false,
+                P::PromoteToVariant
+            )
+            .unwrap(),
+            alloc::vec![LogicalType::Variant]
+        );
+        assert!(align_batch_to_schema(mk_utf8(&["drift"]), &plan, P::PromoteToVariant).is_err());
 
         // 3b. Pinned Dict<16, Utf8> accepts Dict<32, Utf8> and plain Utf8 batches.
-        let dict16_target = [LogicalType::Dict {
-            key_bits: 16,
+        let dict_ty = |bits| LogicalType::Dict {
+            key_bits: bits,
             value_type: Box::new(LogicalType::Utf8),
-        }];
-        let dict32_batch = VectorBatch::dense(
-            alloc::vec![ColumnVector::new(
-                LogicalType::Dict {
-                    key_bits: 32,
-                    value_type: Box::new(LogicalType::Utf8),
-                },
+        };
+        let dict16_target = [dict_ty(16)];
+        let dict32_batch = wrap(
+            ColumnVector::new(
+                dict_ty(32),
                 ColumnData::Dictionary {
                     keys: DictKeys::U32(alloc::vec![0, 1]),
-                    values: Arc::new(
-                        ColumnVector::try_from_scalars(
-                            LogicalType::Utf8,
-                            &[ScalarValue::Utf8("a".into()), ScalarValue::Utf8("b".into()),],
-                        )
-                        .unwrap()
-                    ),
+                    values: Arc::new(make_utf8_col(&[Some("a"), Some("b")])),
                 },
-            )],
-            2,
+            ),
             4,
         );
-        let d16_from_d32 = align_batch_to_schema(
+        check_align(
             dict32_batch,
             &dict16_target,
-            StreamSchemaPolicy::PinFromPlan,
-        )
-        .unwrap();
-        assert_eq!(d16_from_d32.columns[0].logical_type, dict16_target[0]);
-        assert_eq!(
-            d16_from_d32.columns[0].slice_row_typed_scalar(1),
-            ScalarValue::Utf8("b".into())
+            P::PinFromPlan,
+            1,
+            ScalarValue::Utf8("b".into()),
         );
-        let d16_from_utf8 = align_batch_to_schema(
+        check_align(
             mk_utf8(&["x", "y"]),
             &dict16_target,
-            StreamSchemaPolicy::PinFromPlan,
-        )
-        .unwrap();
-        assert_eq!(d16_from_utf8.columns[0].logical_type, dict16_target[0]);
-        assert_eq!(
-            d16_from_utf8.columns[0].slice_row_typed_scalar(0),
-            ScalarValue::Utf8("x".into())
+            P::PinFromPlan,
+            0,
+            ScalarValue::Utf8("x".into()),
         );
 
         // 4. StrictError: exact match passes; any type or column-count difference fails.
-        assert!(
-            resolve_stream_schema(
-                &plan,
-                Some(&mk_i32(&[1])),
-                false,
-                StreamSchemaPolicy::StrictError
-            )
-            .is_err()
-        );
-        assert!(
-            align_batch_to_schema(mk_i32(&[1]), &plan, StreamSchemaPolicy::StrictError).is_err()
-        );
-        let exact = VectorBatch::dense(
-            alloc::vec![ColumnVector::new(
-                LogicalType::Int64,
-                ColumnData::FlatI64(alloc::vec![7]),
-            )],
-            1,
+        assert!(resolve_stream_schema(&plan, Some(&mk_i32(&[1])), false, P::StrictError).is_err());
+        assert!(align_batch_to_schema(mk_i32(&[1]), &plan, P::StrictError).is_err());
+        let exact = wrap(
+            ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(alloc::vec![7])),
             0,
         );
-        let strict_ok =
-            align_batch_to_schema(exact, &plan, StreamSchemaPolicy::StrictError).unwrap();
-        assert_eq!(strict_ok.columns[0].logical_type, LogicalType::Int64);
+        check_align(exact, &plan, P::StrictError, 0, ScalarValue::Int64(7));
     }
 
     #[test]

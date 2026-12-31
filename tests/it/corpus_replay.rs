@@ -848,123 +848,36 @@ fn replay_config_and_cst_edit_corpus() {
 
     // Embedded compact regression seeds for TOML, HCL, INI, Dotenv, Properties, and Lua.
     let toml_valid = b"# header\ntitle = \"stury\"\nport = 8080\n[db]\nurl = \"pg://localhost\"\ntags = [\"a\", \"b\"]\n";
-    let toml_invalid = b"a = 1\na = 2\n";
-    assert!(toml::validate_with_spec(toml_valid, TomlSpec::V1_0).is_ok());
-    assert!(toml::validate_with_spec(toml_valid, TomlSpec::V1_1).is_ok());
-    assert!(toml::validate_with_spec(toml_invalid, TomlSpec::V1_0).is_err());
-    let toml_tree = parse_toml_cst_with_limits(
-        SourceBuf::from_utf8(toml_valid.to_vec()).unwrap(),
-        TomlSpec::V1_1,
-        TomlLimits::default(),
-    )
-    .unwrap();
-    assert_eq!(toml_tree.render(), toml_valid);
-    let (toml_tape, toml_facts, _) = project_toml_tape(&toml_tree).unwrap();
-    let mut toml_out = Vec::new();
-    write_toml(
-        &toml_tape,
-        toml_facts.as_ref(),
-        WriteOptions::default(),
-        &mut toml_out,
-    )
-    .unwrap();
-    assert!(toml::validate_with_spec(&toml_out, TomlSpec::V1_1).is_ok());
-
     let hcl_valid = b"# tf\nregion = \"us-east-1\"\nresource \"aws_s3_bucket\" \"logs\" {\n  acl    = \"private\"\n  active = true\n}\n";
-    let hcl_invalid = b"resource \"broken\" { a = \n";
-    assert!(hcl::validate(hcl_valid).is_ok());
-    assert!(hcl::validate(hcl_invalid).is_err());
-    let hcl_tree = parse_hcl_cst_with_limits(
-        SourceBuf::from_utf8(hcl_valid.to_vec()).unwrap(),
-        HclLimits::default(),
-    )
-    .unwrap();
-    assert_eq!(hcl_tree.render(), hcl_valid);
-    let (hcl_tape, hcl_facts, _) = project_hcl_tape(&hcl_tree).unwrap();
-    let mut hcl_out = Vec::new();
-    write_hcl(
-        &hcl_tape,
-        hcl_facts.as_ref(),
-        WriteOptions::default(),
-        &mut hcl_out,
-    )
-    .unwrap();
-    assert!(hcl::validate(&hcl_out).is_ok());
-
     let ini_valid = b"; cfg\n[server]\nhost = 127.0.0.1\nport = 8080\n";
-    let ini_opts = IniOptions::default();
-    assert!(ini::validate_with_options(ini_valid, ini_opts).is_ok());
-    let ini_tree =
-        parse_ini_cst_with_options(SourceBuf::from_utf8(ini_valid.to_vec()).unwrap(), ini_opts)
-            .unwrap();
-    assert_eq!(ini_tree.render(), ini_valid);
-    let (ini_tape, ini_facts, _) = project_ini_tape_with_options(&ini_tree, ini_opts).unwrap();
-    let mut ini_w = IniWriter::new(WriteOptions::default()).unwrap();
-    let mut ini_out = Vec::new();
-    ini_w
-        .write_tree(&ini_tape, ini_facts.as_ref(), &mut ini_out)
-        .unwrap();
-    ini_w.finish(&mut ini_out).unwrap();
-    assert!(ini::validate_with_options(&ini_out, ini_opts).is_ok());
-
     let dotenv_valid = b"# env\nexport HOST=\"localhost\"\nPORT=5432\nEMPTY=\n";
-    let dotenv_opts = DotenvOptions::default();
-    assert!(dotenv::validate_with_options(dotenv_valid, dotenv_opts).is_ok());
-    let dotenv_tree = parse_dotenv_cst_with_options(
-        SourceBuf::from_utf8(dotenv_valid.to_vec()).unwrap(),
-        dotenv_opts,
-    )
-    .unwrap();
-    assert_eq!(dotenv_tree.render(), dotenv_valid);
-    let (dotenv_tape, dotenv_facts, _) =
-        project_dotenv_tape_with_options(&dotenv_tree, dotenv_opts).unwrap();
-    let mut dotenv_w = DotenvWriter::new(WriteOptions::default()).unwrap();
-    let mut dotenv_out = Vec::new();
-    dotenv_w
-        .write_tree(&dotenv_tape, dotenv_facts.as_ref(), &mut dotenv_out)
-        .unwrap();
-    dotenv_w.finish(&mut dotenv_out).unwrap();
-    assert!(dotenv::validate_with_options(&dotenv_out, dotenv_opts).is_ok());
-
     let props_valid = b"! java props\napp.name = stury\napp.port: 9090\nunicode = \\u00E9\n";
-    let props_opts = PropertiesOptions::default();
-    assert!(properties::validate_with_options(props_valid, props_opts).is_ok());
-    let props_tree = parse_properties_cst_with_options(
-        SourceBuf::from_utf8(props_valid.to_vec()).unwrap(),
-        props_opts,
-    )
-    .unwrap();
-    assert_eq!(props_tree.render(), props_valid);
-    let (props_tape, props_facts, _) =
-        project_properties_tape_with_options(&props_tree, props_opts).unwrap();
-    let mut props_w = PropertiesWriter::new(WriteOptions::default()).unwrap();
-    let mut props_out = Vec::new();
-    props_w
-        .write_tree(&props_tape, props_facts.as_ref(), &mut props_out)
-        .unwrap();
-    props_w.finish(&mut props_out).unwrap();
-    assert!(properties::validate_with_options(&props_out, props_opts).is_ok());
-
     let lua_valid =
         b"-- lua config\nreturn {\n  name = \"stury\",\n  port = 4000,\n  list = {1, 2, 3},\n}\n";
-    let lua_invalid = b"return { a = ";
-    let lua_opts = LuaOptions::default();
-    assert!(lua::validate_with_options(lua_valid, lua_opts).is_ok());
-    assert!(lua::validate_with_options(lua_invalid, lua_opts).is_err());
-    let lua_tree =
-        parse_lua_cst_with_options(SourceBuf::from_utf8(lua_valid.to_vec()).unwrap(), lua_opts)
-            .unwrap();
-    assert_eq!(lua_tree.render(), lua_valid);
-    let (lua_tape, lua_facts, _) = project_lua_tape_with_options(&lua_tree, lua_opts).unwrap();
-    let mut lua_w = LuaWriter::new(WriteOptions::default()).unwrap();
-    let mut lua_out = Vec::new();
-    lua_w
-        .write_tree(&lua_tape, lua_facts.as_ref(), &mut lua_out)
-        .unwrap();
-    lua_w.finish(&mut lua_out).unwrap();
-    assert!(lua::validate_with_options(&lua_out, lua_opts).is_ok());
 
-    // CST EditSession commit (`verify: true` + `apply_edits` parity) & atomic rollback across all 6.
+    let (ini_opts, dotenv_opts, props_opts, lua_opts) = (
+        IniOptions::default(),
+        DotenvOptions::default(),
+        PropertiesOptions::default(),
+        LuaOptions::default(),
+    );
+
+    assert!(toml::validate_with_spec(toml_valid, TomlSpec::V1_0).is_ok());
+    assert!(toml::validate_with_spec(b"a = 1\na = 2\n", TomlSpec::V1_0).is_err());
+    assert!(hcl::validate(b"resource \"broken\" { a = \n").is_err());
+    assert!(lua::validate_with_options(b"return { a = ", lua_opts).is_err());
+
+    let write_with = |w: &mut dyn FormatWriter,
+                      tape: &stury::model::TreeTape<'_>,
+                      facts: Option<&stury::model::facts::TreeFacts>|
+     -> Vec<u8> {
+        let mut out = Vec::new();
+        w.write_tree(tape, facts, &mut out).unwrap();
+        w.finish(&mut out).unwrap();
+        out
+    };
+
+    // Round-trip + CST EditSession commit (`verify: true` + `apply_edits` parity) & atomic rollback across all 6.
     let edit_cases: &[(FormatId, &[u8], &[EditStep<'_>])] = &[
         (FormatId::Toml, toml_valid, &[EditStep::Key("port")]),
         (FormatId::Hcl, hcl_valid, &[EditStep::Key("region")]),
@@ -982,6 +895,72 @@ fn replay_config_and_cst_edit_corpus() {
         (FormatId::Lua, lua_valid, &[EditStep::Key("port")]),
     ];
     for &(fmt, raw, path) in edit_cases {
+        let src = SourceBuf::from_utf8(raw.to_vec()).unwrap();
+        let wopts = WriteOptions::default();
+        match fmt {
+            FormatId::Toml => {
+                assert!(toml::validate_with_spec(raw, TomlSpec::V1_1).is_ok());
+                let t =
+                    parse_toml_cst_with_limits(src, TomlSpec::V1_1, TomlLimits::default()).unwrap();
+                assert_eq!(t.render(), raw);
+                let (tape, facts, _) = project_toml_tape(&t).unwrap();
+                let mut out = Vec::new();
+                write_toml(&tape, facts.as_ref(), wopts, &mut out).unwrap();
+                assert!(toml::validate_with_spec(&out, TomlSpec::V1_1).is_ok());
+            }
+            FormatId::Hcl => {
+                assert!(hcl::validate(raw).is_ok());
+                let t = parse_hcl_cst_with_limits(src, HclLimits::default()).unwrap();
+                assert_eq!(t.render(), raw);
+                let (tape, facts, _) = project_hcl_tape(&t).unwrap();
+                let mut out = Vec::new();
+                write_hcl(&tape, facts.as_ref(), wopts, &mut out).unwrap();
+                assert!(hcl::validate(&out).is_ok());
+            }
+            FormatId::Ini => {
+                assert!(ini::validate_with_options(raw, ini_opts).is_ok());
+                let t = parse_ini_cst_with_options(src, ini_opts).unwrap();
+                assert_eq!(t.render(), raw);
+                let (tape, facts, _) = project_ini_tape_with_options(&t, ini_opts).unwrap();
+                let out = write_with(&mut IniWriter::new(wopts).unwrap(), &tape, facts.as_ref());
+                assert!(ini::validate_with_options(&out, ini_opts).is_ok());
+            }
+            FormatId::Dotenv => {
+                assert!(dotenv::validate_with_options(raw, dotenv_opts).is_ok());
+                let t = parse_dotenv_cst_with_options(src, dotenv_opts).unwrap();
+                assert_eq!(t.render(), raw);
+                let (tape, facts, _) = project_dotenv_tape_with_options(&t, dotenv_opts).unwrap();
+                let out = write_with(
+                    &mut DotenvWriter::new(wopts).unwrap(),
+                    &tape,
+                    facts.as_ref(),
+                );
+                assert!(dotenv::validate_with_options(&out, dotenv_opts).is_ok());
+            }
+            FormatId::Properties => {
+                assert!(properties::validate_with_options(raw, props_opts).is_ok());
+                let t = parse_properties_cst_with_options(src, props_opts).unwrap();
+                assert_eq!(t.render(), raw);
+                let (tape, facts, _) =
+                    project_properties_tape_with_options(&t, props_opts).unwrap();
+                let out = write_with(
+                    &mut PropertiesWriter::new(wopts).unwrap(),
+                    &tape,
+                    facts.as_ref(),
+                );
+                assert!(properties::validate_with_options(&out, props_opts).is_ok());
+            }
+            FormatId::Lua => {
+                assert!(lua::validate_with_options(raw, lua_opts).is_ok());
+                let t = parse_lua_cst_with_options(src, lua_opts).unwrap();
+                assert_eq!(t.render(), raw);
+                let (tape, facts, _) = project_lua_tape_with_options(&t, lua_opts).unwrap();
+                let out = write_with(&mut LuaWriter::new(wopts).unwrap(), &tape, facts.as_ref());
+                assert!(lua::validate_with_options(&out, lua_opts).is_ok());
+            }
+            _ => unreachable!(),
+        }
+
         let mut s = EditSession::parse(raw, fmt).unwrap();
         let pre = s.tree().render();
         assert_eq!(pre, raw, "CST Law 1 mismatch for {fmt:?}");
@@ -1097,62 +1076,55 @@ fn replay_xml_yaml_writers_and_cst_edit_corpus() {
     use stury::formats::yaml::write::YamlWriter;
     use stury::model::write::{FormatWriter, WriteOptions};
 
-    let xml_seed = b"<?xml version=\"1.0\"?><!-- hdr --><root xmlns:p=\"http://ex.test/p\"><p:item id=\"1\">hi</p:item><![CDATA[raw]]></root>";
-    let xml_tree = parse_xml_cst(SourceBuf::from_utf8(xml_seed.to_vec()).unwrap()).unwrap();
-    assert_eq!(xml_tree.render(), xml_seed);
-    let (xml_tape, xml_facts, _) = project_xml_tape(&xml_tree).unwrap();
-    let mut xml_w = XmlWriter::new(WriteOptions::default()).unwrap();
-    let mut xml_out = Vec::new();
-    xml_w
-        .write_tree(&xml_tape, xml_facts.as_ref(), &mut xml_out)
-        .unwrap();
-    xml_w.finish(&mut xml_out).unwrap();
-    assert!(parse_xml_cst(SourceBuf::from_utf8(xml_out).unwrap()).is_ok());
+    let cases: &[(FormatId, &[u8], &[EditStep<'_>], &str)] = &[
+        (
+            FormatId::Xml,
+            b"<?xml version=\"1.0\"?><!-- hdr --><root xmlns:p=\"http://ex.test/p\"><p:item id=\"1\">hi</p:item><![CDATA[raw]]></root>",
+            &[EditStep::Key("root"), EditStep::Key("p:item")],
+            "updated",
+        ),
+        (
+            FormatId::Yaml,
+            b"# cfg\nbase: &b\n  k: 1\nchild:\n  <<: *b\n  name: stury\nitems: [1, 2]\n",
+            &[EditStep::Key("child"), EditStep::Key("name")],
+            "stury",
+        ),
+    ];
+    for &(fmt, seed, path, new_val) in cases {
+        let src = SourceBuf::from_utf8(seed.to_vec()).unwrap();
+        let mut out = Vec::new();
+        if fmt == FormatId::Xml {
+            let tree = parse_xml_cst(src).unwrap();
+            assert_eq!(tree.render(), seed);
+            let (tape, facts, _) = project_xml_tape(&tree).unwrap();
+            let mut w = XmlWriter::new(WriteOptions::default()).unwrap();
+            w.write_tree(&tape, facts.as_ref(), &mut out).unwrap();
+            w.finish(&mut out).unwrap();
+            assert!(parse_xml_cst(SourceBuf::from_utf8(out).unwrap()).is_ok());
+        } else {
+            let tree = parse_yaml_cst(src).unwrap();
+            assert_eq!(tree.render(), seed);
+            let (tape, facts, _) = project_yaml_tape(&tree).unwrap();
+            let mut w = YamlWriter::new(WriteOptions::default()).unwrap();
+            w.write_tree(&tape, facts.as_ref(), &mut out).unwrap();
+            w.finish(&mut out).unwrap();
+            assert!(parse_yaml_cst(SourceBuf::from_utf8(out).unwrap()).is_ok());
+        }
 
-    let mut xml_s = EditSession::parse(xml_seed, FormatId::Xml).unwrap();
-    xml_s
-        .apply_batch(&[BatchEditOp::Set {
-            path: &[EditStep::Key("root"), EditStep::Key("p:item")],
-            value: ValueSpec::String(String::from("updated")),
+        let mut s = EditSession::parse(seed, fmt).unwrap();
+        s.apply_batch(&[BatchEditOp::Set {
+            path,
+            value: ValueSpec::String(new_val.into()),
         }])
         .unwrap();
-    let xml_commit = xml_s
-        .commit(EditOptions {
-            verify: true,
-            ..EditOptions::default()
-        })
-        .unwrap();
-    assert_eq!(apply_edits(xml_seed, &xml_commit.edits), xml_commit.bytes);
-
-    let yaml_seed = b"# cfg\nbase: &b\n  k: 1\nchild:\n  <<: *b\n  name: stury\nitems: [1, 2]\n";
-    let yaml_tree = parse_yaml_cst(SourceBuf::from_utf8(yaml_seed.to_vec()).unwrap()).unwrap();
-    assert_eq!(yaml_tree.render(), yaml_seed);
-    let (yaml_tape, yaml_facts, _) = project_yaml_tape(&yaml_tree).unwrap();
-    let mut yaml_w = YamlWriter::new(WriteOptions::default()).unwrap();
-    let mut yaml_out = Vec::new();
-    yaml_w
-        .write_tree(&yaml_tape, yaml_facts.as_ref(), &mut yaml_out)
-        .unwrap();
-    yaml_w.finish(&mut yaml_out).unwrap();
-    assert!(parse_yaml_cst(SourceBuf::from_utf8(yaml_out).unwrap()).is_ok());
-
-    let mut yaml_s = EditSession::parse(yaml_seed, FormatId::Yaml).unwrap();
-    yaml_s
-        .apply_batch(&[BatchEditOp::Set {
-            path: &[EditStep::Key("child"), EditStep::Key("name")],
-            value: ValueSpec::String(String::from("stury")),
-        }])
-        .unwrap();
-    let yaml_commit = yaml_s
-        .commit(EditOptions {
-            verify: true,
-            ..EditOptions::default()
-        })
-        .unwrap();
-    assert_eq!(
-        apply_edits(yaml_seed, &yaml_commit.edits),
-        yaml_commit.bytes
-    );
+        let commit = s
+            .commit(EditOptions {
+                verify: true,
+                ..EditOptions::default()
+            })
+            .unwrap();
+        assert_eq!(apply_edits(seed, &commit.edits), commit.bytes);
+    }
 
     for (name, bytes) in optional_fuzz_corpus_seeds("cst_roundtrip_and_edit", 64) {
         if let Ok(src) = SourceBuf::from_utf8(bytes.clone()) {
@@ -1169,6 +1141,7 @@ fn replay_xml_yaml_writers_and_cst_edit_corpus() {
 #[cfg(all(feature = "fmt-binary", feature = "fmt-arrow"))]
 #[test]
 fn replay_binary_and_arrow_corpus() {
+    use crate::common::columnar::{col_f64, col_i64, col_utf8_opt};
     use stury::formats::arrow::{
         ArrowReadOptions, ArrowWriteOptions, read_arrow_file, read_arrow_stream, write_arrow_file,
         write_arrow_stream,
@@ -1176,10 +1149,19 @@ fn replay_binary_and_arrow_corpus() {
     use stury::formats::cbor::{self, CborWriteOptions, CborWriter};
     use stury::formats::msgpack::{self, MsgPackWriteOptions, MsgPackWriter};
     use stury::host::ByteRead;
-    use stury::model::columnar::{
-        BufferBackingList, ColumnData, ColumnVector, StringView, ValidityBitmap,
-    };
     use stury::model::write::FormatWriter;
+
+    let encode_cbor_det = |doc: &cbor::CborDocument<'_>| -> Vec<u8> {
+        let mut w = CborWriter::new(CborWriteOptions {
+            deterministic: true,
+            legacy_length_first_keys: false,
+            max_depth: 64,
+        });
+        let mut out = Vec::new();
+        w.write_tree(&doc.tape, Some(&doc.facts), &mut out).unwrap();
+        w.finish(&mut out).unwrap();
+        out
+    };
 
     // 1. CBOR valid & malformed seeds.
     let cbor_seeds: &[&[u8]] = &[
@@ -1195,27 +1177,9 @@ fn replay_binary_and_arrow_corpus() {
         let p = cbor::parse(seed);
         assert_eq!(v.is_ok(), p.is_ok(), "CBOR validate/parse mismatch #{idx}");
         if let Ok(doc) = p {
-            let docs = cbor::parse_stream(seed).unwrap();
-            assert_eq!(docs.len(), 1);
-            let mut w = CborWriter::new(CborWriteOptions {
-                deterministic: true,
-                legacy_length_first_keys: false,
-                max_depth: 64,
-            });
-            let mut out1 = Vec::new();
-            w.write_tree(&doc.tape, Some(&doc.facts), &mut out1)
-                .unwrap();
-            w.finish(&mut out1).unwrap();
-            let doc2 = cbor::parse(&out1).unwrap();
-            let mut w2 = CborWriter::new(CborWriteOptions {
-                deterministic: true,
-                legacy_length_first_keys: false,
-                max_depth: 64,
-            });
-            let mut out2 = Vec::new();
-            w2.write_tree(&doc2.tape, Some(&doc2.facts), &mut out2)
-                .unwrap();
-            w2.finish(&mut out2).unwrap();
+            assert_eq!(cbor::parse_stream(seed).unwrap().len(), 1);
+            let out1 = encode_cbor_det(&doc);
+            let out2 = encode_cbor_det(&cbor::parse(&out1).unwrap());
             assert_eq!(out1, out2, "CBOR deterministic idempotency failed #{idx}");
         }
     }
@@ -1238,8 +1202,7 @@ fn replay_binary_and_arrow_corpus() {
             "MsgPack validate/parse mismatch #{idx}"
         );
         if let Ok(doc) = p {
-            let docs = msgpack::parse_stream(seed).unwrap();
-            assert_eq!(docs.len(), 1);
+            assert_eq!(msgpack::parse_stream(seed).unwrap().len(), 1);
             let mut w = MsgPackWriter::new(MsgPackWriteOptions::default());
             let mut out = Vec::new();
             w.write_tree(&doc.tape, Some(&doc.facts), &mut out).unwrap();
@@ -1251,26 +1214,15 @@ fn replay_binary_and_arrow_corpus() {
     // 3. Arrow IPC File + Stream round-trip + malformed magic rejection.
     let names = ["id", "name", "score"];
     let schema = [LogicalType::Int64, LogicalType::Utf8, LogicalType::Float64];
-    let id_col = ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![10, 20, 30]));
-    let mut name_val = ValidityBitmap::all_valid(3);
-    name_val.set_null(1);
-    let name_col = ColumnVector::with_validity(
-        LogicalType::Utf8,
-        ColumnData::StringView {
-            views: vec![
-                StringView::new_inline(b"alpha"),
-                StringView::new_inline(b""),
-                StringView::new_inline(b"gamma"),
-            ],
-            buffers: BufferBackingList::new(),
-        },
-        Some(name_val),
+    let batch = VectorBatch::dense(
+        vec![
+            col_i64(vec![10, 20, 30]),
+            col_utf8_opt(&[Some("alpha"), None, Some("gamma")]),
+            col_f64(vec![1.5, -2.25, 0.0]),
+        ],
+        3,
+        0,
     );
-    let score_col = ColumnVector::new(
-        LogicalType::Float64,
-        ColumnData::FlatF64(vec![1.5, -2.25, 0.0]),
-    );
-    let batch = VectorBatch::dense(vec![id_col, name_col, score_col], 3, 0);
 
     let arrow_file = write_arrow_file(
         &names,
@@ -1374,27 +1326,26 @@ fn replay_sheet_xlsx_ods_xls_corpus() {
         limits,
     };
 
-    // XLSX round-trip + formula recalc + surgical patch.
-    let xlsx_bytes = write_xlsx_workbook(&make_wb(SheetFormat::Xlsx)).unwrap();
-    let xlsx_rd = SheetReader::open_with_limits(&xlsx_bytes, limits).unwrap();
-    assert_eq!(xlsx_rd.format(), SheetFormat::Xlsx);
-    let mut xlsx_wb = xlsx_rd.read_workbook(&SheetReadOptions::default()).unwrap();
-    recalculate_workbook(&mut xlsx_wb, None, &limits).unwrap();
-    let _ = xlsx_rd.read_batches(&SheetReadOptions::default()).unwrap();
-    let _ = xlsx_rd.to_tree_tape(&SheetReadOptions::default()).unwrap();
-    let xlsx_patched = patch_xlsx(&xlsx_bytes, &edits, &patch_opts).unwrap();
-    assert!(SheetReader::open_with_limits(&xlsx_patched, limits).is_ok());
-
-    // ODS round-trip + formula recalc + surgical patch.
-    let ods_bytes = write_ods_workbook(&make_wb(SheetFormat::Ods)).unwrap();
-    let ods_rd = SheetReader::open_with_limits(&ods_bytes, limits).unwrap();
-    assert_eq!(ods_rd.format(), SheetFormat::Ods);
-    let mut ods_wb = ods_rd.read_workbook(&SheetReadOptions::default()).unwrap();
-    recalculate_workbook(&mut ods_wb, None, &limits).unwrap();
-    let _ = ods_rd.read_batches(&SheetReadOptions::default()).unwrap();
-    let _ = ods_rd.to_tree_tape(&SheetReadOptions::default()).unwrap();
-    let ods_patched = patch_ods(&ods_bytes, &edits, &patch_opts).unwrap();
-    assert!(SheetReader::open_with_limits(&ods_patched, limits).is_ok());
+    // XLSX & ODS round-trip + formula recalc + surgical patch.
+    for fmt in [SheetFormat::Xlsx, SheetFormat::Ods] {
+        let bytes = if fmt == SheetFormat::Xlsx {
+            write_xlsx_workbook(&make_wb(fmt)).unwrap()
+        } else {
+            write_ods_workbook(&make_wb(fmt)).unwrap()
+        };
+        let rd = SheetReader::open_with_limits(&bytes, limits).unwrap();
+        assert_eq!(rd.format(), fmt);
+        let mut wb = rd.read_workbook(&SheetReadOptions::default()).unwrap();
+        recalculate_workbook(&mut wb, None, &limits).unwrap();
+        let _ = rd.read_batches(&SheetReadOptions::default()).unwrap();
+        let _ = rd.to_tree_tape(&SheetReadOptions::default()).unwrap();
+        let patched = if fmt == SheetFormat::Xlsx {
+            patch_xlsx(&bytes, &edits, &patch_opts).unwrap()
+        } else {
+            patch_ods(&bytes, &edits, &patch_opts).unwrap()
+        };
+        assert!(SheetReader::open_with_limits(&patched, limits).is_ok());
+    }
 
     // Legacy XLS (OLE2 CFB header) & truncated ZIP must fail cleanly without panicking.
     let xls_ole2_header: &[u8] = &[

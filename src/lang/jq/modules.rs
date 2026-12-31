@@ -11,7 +11,7 @@ use crate::lang::{
 };
 
 use super::ast::*;
-use super::parse::{const_expr_to_json, parse_program, write_json_escaped};
+use super::parse::{const_expr_to_json, parse_program};
 use super::{JqCompileOptions, JqError, JqErrorKind};
 
 /// Maximum transitive module import nesting depth.
@@ -351,7 +351,7 @@ fn trim_json_obj_inner(json: &str) -> Option<&str> {
 
 fn json_str_lit(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
-    write_json_escaped(s, &mut out);
+    crate::model::write::write_json_escaped_str_sink(s.as_bytes(), false, &mut out);
     out
 }
 
@@ -471,11 +471,11 @@ mod tests {
         ] {
             assert!(
                 validate_module_path(bad, bad, "<test>", 0).is_err(),
-                "validate_module_path should reject {bad:?}"
+                "{bad:?}"
             );
             assert!(
                 crate::lang::validate_module_rel_path(bad).is_err(),
-                "validate_module_rel_path should reject {bad:?}"
+                "{bad:?}"
             );
         }
         assert!(validate_module_path("./foo/bar", "./foo/bar", "<test>", 0).is_ok());
@@ -496,10 +496,7 @@ mod tests {
             r#"import "foo" as w {search: ".//etc"}; w::pwn"#,
             "import \"a\\u0000b\" as w; w::pwn",
         ] {
-            assert!(
-                compile_jq_with_options(src, &opts).is_err(),
-                "compile_jq_with_options should reject {src}"
-            );
+            assert!(compile_jq_with_options(src, &opts).is_err(), "{src}");
         }
         assert!(inspect_module_meta(".//etc/passwd", &opts).is_err());
     }

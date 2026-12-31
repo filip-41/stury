@@ -134,20 +134,14 @@ impl TableAccum {
             ),
         };
         OutlineReport {
-            format: String::from(format),
-            kind: OutlineKind::Table,
-            byte_len: None,
             record_count,
             record_count_partial,
             sampled_rows,
-            root_type: None,
             column_count: Some(ncols as u64),
-            entries: Vec::new(),
             columns,
             omitted: omitted_cols,
             truncated: omitted_cols > 0 || self.hit_row_limit,
-            #[cfg(feature = "fmt-markdown")]
-            md_outline: None,
+            ..OutlineReport::empty(format, OutlineKind::Table)
         }
     }
 }

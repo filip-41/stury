@@ -1820,58 +1820,76 @@ mod tests {
         );
     }
 
-    #[test]
-    fn parquet_large_nullable_dictionary_emits_sealed_u16_dict_across_row_groups() {
+    fn write_utf8_dict_parquet(
+        total_rows: usize,
+        row_group_rows: usize,
+        page_rows: Option<usize>,
+        with_i64: bool,
+        mut key_at: impl FnMut(usize) -> ScalarValue,
+    ) -> Vec<u8> {
         use crate::formats::parquet::{CompressionCodec, ParquetBatchWriter, ParquetWriteOptions};
         use crate::model::columnar::ColumnVector;
         use crate::model::write::FormatBatchWriter;
-        let n_distinct = if cfg!(miri) { 32usize } else { 1_500usize };
-        let rg_rows = n_distinct * 3;
-        let total_rows = rg_rows * 2;
-        let mut buf = Vec::new();
-        let mut writer = ParquetBatchWriter::with_options(ParquetWriteOptions {
+
+        let mut opts = ParquetWriteOptions {
             compression: CompressionCodec::Uncompressed,
-            row_group_rows: rg_rows,
+            row_group_rows,
             dictionary_encoding: true,
             ..ParquetWriteOptions::default()
-        })
-        .unwrap();
-        writer
-            .begin(
-                &["k", "v"],
-                &[LogicalType::Utf8, LogicalType::Int64],
-                &mut buf,
-            )
-            .unwrap();
-        let mut expected_keys = Vec::with_capacity(total_rows);
-        for chunk_start in (0..total_rows).step_by(BATCH_SIZE) {
-            let len = (total_rows - chunk_start).min(BATCH_SIZE);
-            let mut k_scalars = Vec::with_capacity(len);
-            let mut v_vals = Vec::with_capacity(len);
-            for i in chunk_start..chunk_start + len {
-                if i % 17 == 0 {
-                    k_scalars.push(ScalarValue::Null);
-                    expected_keys.push(None);
-                } else {
-                    // Repeat each key twice consecutively so the writer's initial dictionary
-                    // probe sees <= 50% distinct keys while still populating all `n_distinct` entries.
-                    let s = alloc::format!("key_{:05}", (i / 2) % n_distinct);
-                    expected_keys.push(Some(s.clone()));
-                    k_scalars.push(ScalarValue::Utf8(s));
-                }
-                v_vals.push(i as i64);
+        };
+        if let Some(pr) = page_rows {
+            opts.page_rows = pr;
+        }
+        let mut buf = Vec::new();
+        let mut writer = ParquetBatchWriter::with_options(opts).unwrap();
+        if with_i64 {
+            writer
+                .begin(
+                    &["k", "v"],
+                    &[LogicalType::Utf8, LogicalType::Int64],
+                    &mut buf,
+                )
+                .unwrap();
+        } else {
+            writer
+                .begin(&["k"], &[LogicalType::Utf8], &mut buf)
+                .unwrap();
+        }
+        for start in (0..total_rows).step_by(BATCH_SIZE) {
+            let len = (total_rows - start).min(BATCH_SIZE);
+            let k_scalars: Vec<ScalarValue> = (start..start + len).map(&mut key_at).collect();
+            let mut cols =
+                vec![ColumnVector::try_from_scalars(LogicalType::Utf8, &k_scalars).unwrap()];
+            if with_i64 {
+                let v_vals: Vec<i64> = (start..start + len).map(|i| i as i64).collect();
+                cols.push(ColumnVector::new(
+                    LogicalType::Int64,
+                    ColumnData::FlatI64(v_vals),
+                ));
             }
-            let batch = VectorBatch::dense(
-                vec![
-                    ColumnVector::try_from_scalars(LogicalType::Utf8, &k_scalars).unwrap(),
-                    ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(v_vals)),
-                ],
-                len,
-                (chunk_start / BATCH_SIZE) as u64,
-            );
+            let batch = VectorBatch::dense(cols, len, (start / BATCH_SIZE) as u64);
             writer.write_batch(&batch, &mut buf).unwrap();
         }
         writer.finish(&mut buf).unwrap();
+        buf
+    }
+
+    #[test]
+    fn parquet_large_nullable_dictionary_emits_sealed_u16_dict_across_row_groups() {
+        let n_distinct = if cfg!(miri) { 32usize } else { 1_500usize };
+        let rg_rows = n_distinct * 3;
+        let total_rows = rg_rows * 2;
+        let mut expected_keys = Vec::with_capacity(total_rows);
+        let buf = write_utf8_dict_parquet(total_rows, rg_rows, None, true, |i| {
+            if i % 17 == 0 {
+                expected_keys.push(None);
+                ScalarValue::Null
+            } else {
+                let s = alloc::format!("key_{:05}", (i / 2) % n_distinct);
+                expected_keys.push(Some(s.clone()));
+                ScalarValue::Utf8(s)
+            }
+        });
 
         let reader: Arc<dyn ReadAt> = Arc::new(OwnedReadAt::from_vec(buf));
         let src = ParquetSource::new(reader, None, Vec::new(), None).unwrap();
@@ -1924,46 +1942,17 @@ mod tests {
 
     #[test]
     fn parquet_sub_morsels_share_dict_arc_and_large_dict_emits_u32() {
-        use crate::formats::parquet::{CompressionCodec, ParquetBatchWriter, ParquetWriteOptions};
         use crate::model::columnar::{ColumnVector, DictKeys};
-        use crate::model::write::FormatBatchWriter;
 
         if cfg!(miri) {
             return;
         }
-        // 1. Single large row group with non-aligned `page_rows = 3_000` split into sub-morsels:
-        //    - Every batch stays `Dictionary` across page boundaries (zero StringView thrashing).
-        //    - All sub-morsels share ONE canonical `Arc::ptr_eq` dictionary and `DictTag`.
-        //    - Every decoded scalar value matches ground truth.
-        //    - `RgSharedDicts` releases TrackedBuf budget reservations once all morsels drop
-        //      (even while `ParquetSource` is still alive!).
+        // 1. Single large row group with non-aligned `page_rows = 3_000` split into sub-morsels.
         let total_rows = 160_000usize;
         let n_distinct = 128usize;
-        let mut buf = Vec::new();
-        let mut writer = ParquetBatchWriter::with_options(ParquetWriteOptions {
-            compression: CompressionCodec::Uncompressed,
-            row_group_rows: total_rows,
-            page_rows: 3_000,
-            dictionary_encoding: true,
-            ..ParquetWriteOptions::default()
-        })
-        .unwrap();
-        writer
-            .begin(&["k"], &[LogicalType::Utf8], &mut buf)
-            .unwrap();
-        for start in (0..total_rows).step_by(BATCH_SIZE) {
-            let len = (total_rows - start).min(BATCH_SIZE);
-            let scalars: Vec<ScalarValue> = (start..start + len)
-                .map(|i| ScalarValue::Utf8(alloc::format!("sub_long_prefix_{:04}", i % n_distinct)))
-                .collect();
-            let b = VectorBatch::dense(
-                vec![ColumnVector::try_from_scalars(LogicalType::Utf8, &scalars).unwrap()],
-                len,
-                (start / BATCH_SIZE) as u64,
-            );
-            writer.write_batch(&b, &mut buf).unwrap();
-        }
-        writer.finish(&mut buf).unwrap();
+        let buf = write_utf8_dict_parquet(total_rows, total_rows, Some(3_000), false, |i| {
+            ScalarValue::Utf8(alloc::format!("sub_long_prefix_{:04}", i % n_distinct))
+        });
 
         let budget_acct = crate::model::columnar::TestBudget::unlimited();
         let reader: Arc<dyn ReadAt> = Arc::new(OwnedReadAt::from_vec(buf));
@@ -2004,8 +1993,6 @@ mod tests {
         }
         assert!(morsel_count >= 2, "expected sub-morsel splitting");
         assert_eq!(decoded, total_rows);
-        // Drop local batch & test Arc ref; `RgSharedDicts` must have cleared its slots so
-        // TrackedBuf budget returns to 0 while `src` is still alive!
         drop(first_vals_arc);
         drop(batch);
         assert_eq!(
@@ -2015,42 +2002,19 @@ mod tests {
         );
         drop(src);
 
-        // 2. Nullable dictionary with > 65_536 entries (`66_000`) and >= 4× reuse (`264_000` rows)
-        //    emits zero-copy `DictKeys::U32` with sealed DictTag and exact scalar parity.
+        // 2. Nullable dictionary with > 65_536 entries (`66_000`) and >= 4× reuse (`264_000` rows).
         let n_u32 = 66_000usize;
         let u32_rows = n_u32 * 4;
-        let mut buf2 = Vec::new();
-        let mut w2 = ParquetBatchWriter::with_options(ParquetWriteOptions {
-            compression: CompressionCodec::Uncompressed,
-            row_group_rows: u32_rows,
-            page_rows: 30_000,
-            dictionary_encoding: true,
-            ..ParquetWriteOptions::default()
-        })
-        .unwrap();
-        w2.begin(&["k"], &[LogicalType::Utf8], &mut buf2).unwrap();
         let vals_u32: Vec<ScalarValue> = (0..n_u32)
             .map(|i| ScalarValue::Utf8(alloc::format!("k{i:06}")))
             .collect();
-        for start in (0..u32_rows).step_by(BATCH_SIZE) {
-            let len = (u32_rows - start).min(BATCH_SIZE);
-            let scalars: Vec<ScalarValue> = (start..start + len)
-                .map(|i| {
-                    if i.is_multiple_of(37) {
-                        ScalarValue::Null
-                    } else {
-                        vals_u32[(i / 4) % n_u32].clone()
-                    }
-                })
-                .collect();
-            let b = VectorBatch::dense(
-                vec![ColumnVector::try_from_scalars(LogicalType::Utf8, &scalars).unwrap()],
-                len,
-                (start / BATCH_SIZE) as u64,
-            );
-            w2.write_batch(&b, &mut buf2).unwrap();
-        }
-        w2.finish(&mut buf2).unwrap();
+        let buf2 = write_utf8_dict_parquet(u32_rows, u32_rows, Some(30_000), false, |i| {
+            if i.is_multiple_of(37) {
+                ScalarValue::Null
+            } else {
+                vals_u32[(i / 4) % n_u32].clone()
+            }
+        });
 
         let r2: Arc<dyn ReadAt> = Arc::new(OwnedReadAt::from_vec(buf2));
         let src2 = ParquetSource::new(r2, None, Vec::new(), None).unwrap();

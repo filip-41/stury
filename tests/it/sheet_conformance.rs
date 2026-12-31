@@ -89,16 +89,44 @@ fn ods_xml(table_name: &str, body: &str) -> String {
     )
 }
 
+fn open_sheet(bytes: &[u8]) -> SheetReader<'_> {
+    SheetReader::open(bytes).unwrap()
+}
+
+fn open_with_limits(bytes: &[u8], limits: SheetLimits) -> SheetReader<'_> {
+    SheetReader::open_with_limits(bytes, limits).unwrap()
+}
+
+fn cs(s: impl Into<String>) -> CellData {
+    CellData::value(CellValue::Str(s.into()))
+}
+
+fn ci(v: i64) -> CellData {
+    CellData::value(CellValue::Int(v))
+}
+
+fn cf(v: f64) -> CellData {
+    CellData::value(CellValue::Float(v))
+}
+
+fn cb(v: bool) -> CellData {
+    CellData::value(CellValue::Bool(v))
+}
+
+fn push_row(sh: &mut SheetData, r: u32, cells: impl IntoIterator<Item = CellData>) {
+    for (c, cell) in cells.into_iter().enumerate() {
+        sh.set(r, c as u32, cell);
+    }
+}
+
 fn read_wb(bytes: &[u8]) -> WorkbookData {
-    SheetReader::open(bytes)
-        .unwrap()
+    open_sheet(bytes)
         .read_workbook(&SheetReadOptions::default())
         .unwrap()
 }
 
 fn read_wb_eval(bytes: &[u8]) -> WorkbookData {
-    SheetReader::open(bytes)
-        .unwrap()
+    open_sheet(bytes)
         .read_workbook(&SheetReadOptions {
             evaluate_formulas: true,
             ..Default::default()
@@ -153,44 +181,51 @@ fn clear_a1(sheet: SheetTarget, a1: &str) -> CellEdit {
 
 fn sample_workbook(format: SheetFormat, date_1904: bool) -> WorkbookData {
     let mut s1 = SheetData::new("Sales");
-    s1.set(0, 0, CellData::value(CellValue::Str("item".into())));
-    s1.set(0, 1, CellData::value(CellValue::Str("qty".into())));
-    s1.set(0, 2, CellData::value(CellValue::Str("price".into())));
-    s1.set(0, 3, CellData::value(CellValue::Str("active".into())));
-    s1.set(0, 4, CellData::value(CellValue::Str("sold_on".into())));
-    s1.set(0, 5, CellData::value(CellValue::Str("ts".into())));
+    push_row(
+        &mut s1,
+        0,
+        ["item", "qty", "price", "active", "sold_on", "ts"].map(cs),
+    );
 
     let d1 = days_from_civil(2025, 7, 4) as i32;
     let d2 = days_from_civil(2026, 1, 15) as i32;
     let ts1 = i64::from(d1) * 86_400_000_000 + (12 * 3600 + 30 * 60) * 1_000_000;
     let ts2 = i64::from(d2) * 86_400_000_000 + (8 * 3600 + 15 * 60 + 45) * 1_000_000;
 
-    s1.set(
+    push_row(
+        &mut s1,
         1,
-        0,
-        CellData::value(CellValue::Str("Widget Alpha Long Name".into())),
+        [
+            cs("Widget Alpha Long Name"),
+            ci(10),
+            cf(19.5),
+            cb(true),
+            CellData::value(CellValue::Date(d1)),
+            CellData::value(CellValue::Timestamp(ts1)),
+        ],
     );
-    s1.set(1, 1, CellData::value(CellValue::Int(10)));
-    s1.set(1, 2, CellData::value(CellValue::Float(19.5)));
-    s1.set(1, 3, CellData::value(CellValue::Bool(true)));
-    s1.set(1, 4, CellData::value(CellValue::Date(d1)));
-    s1.set(1, 5, CellData::value(CellValue::Timestamp(ts1)));
-
-    s1.set(2, 0, CellData::value(CellValue::Str("Gadget".into())));
-    s1.set(2, 1, CellData::value(CellValue::Int(25)));
-    s1.set(2, 2, CellData::value(CellValue::Float(4.25)));
-    s1.set(2, 3, CellData::value(CellValue::Bool(false)));
-    s1.set(2, 4, CellData::value(CellValue::Date(d2)));
-    s1.set(2, 5, CellData::value(CellValue::Timestamp(ts2)));
+    push_row(
+        &mut s1,
+        2,
+        [
+            cs("Gadget"),
+            ci(25),
+            cf(4.25),
+            cb(false),
+            CellData::value(CellValue::Date(d2)),
+            CellData::value(CellValue::Timestamp(ts2)),
+        ],
+    );
 
     let mut s2 = SheetData::new("Summary");
-    s2.set(0, 0, CellData::value(CellValue::Str("metric".into())));
-    s2.set(0, 1, CellData::value(CellValue::Str("total".into())));
-    s2.set(1, 0, CellData::value(CellValue::Str("units".into())));
-    s2.set(
+    push_row(&mut s2, 0, [cs("metric"), cs("total")]);
+    push_row(
+        &mut s2,
         1,
-        1,
-        CellData::formula("SUM(Sales!B2:B3)", CellValue::Int(35)),
+        [
+            cs("units"),
+            CellData::formula("SUM(Sales!B2:B3)", CellValue::Int(35)),
+        ],
     );
 
     WorkbookData {
@@ -730,27 +765,13 @@ fn formula_engine_core_functions_dag_recalc_and_cycle_detection() {
     let mut wb = WorkbookData::new(SheetFormat::Xlsx);
     let mut s1 = SheetData::new("Data");
     // Column A: keys, Column B: values, Column C: categories
-    s1.set(0, 0, CellData::value(CellValue::Str("apple".into())));
-    s1.set(0, 1, CellData::value(CellValue::Int(10)));
-    s1.set(0, 2, CellData::value(CellValue::Str("fruit".into())));
-
-    s1.set(1, 0, CellData::value(CellValue::Str("carrot".into())));
-    s1.set(1, 1, CellData::value(CellValue::Int(20)));
-    s1.set(1, 2, CellData::value(CellValue::Str("veg".into())));
-
-    s1.set(2, 0, CellData::value(CellValue::Str("banana".into())));
-    s1.set(2, 1, CellData::value(CellValue::Int(30)));
-    s1.set(2, 2, CellData::value(CellValue::Str("fruit".into())));
-
-    s1.set(
-        3,
-        0,
-        CellData::value(CellValue::Str("  hello   world  ".into())),
-    );
-    s1.set(3, 1, CellData::value(CellValue::Float(12.345)));
+    push_row(&mut s1, 0, [cs("apple"), ci(10), cs("fruit")]);
+    push_row(&mut s1, 1, [cs("carrot"), ci(20), cs("veg")]);
+    push_row(&mut s1, 2, [cs("banana"), ci(30), cs("fruit")]);
+    push_row(&mut s1, 3, [cs("  hello   world  "), cf(12.345)]);
 
     let mut s2 = SheetData::new("My Sheet");
-    s2.set(0, 0, CellData::value(CellValue::Int(100)));
+    s2.set(0, 0, ci(100));
 
     wb.sheets.push(s1);
     wb.sheets.push(s2);
@@ -815,12 +836,18 @@ fn formula_engine_core_functions_dag_recalc_and_cycle_detection() {
     // Dependency DAG topological dirty-cell recalculation across sheets!
     let mut dag_wb = WorkbookData::new(SheetFormat::Xlsx);
     let mut sh0 = SheetData::new("Inputs");
-    sh0.set(0, 0, CellData::value(CellValue::Int(5)));
-    sh0.set(0, 1, CellData::formula("A1 * 2", CellValue::Int(0)));
-    sh0.set(0, 2, CellData::formula("B1 + 7", CellValue::Int(0)));
-    sh0.set(0, 3, CellData::formula("E1 + 1", CellValue::Int(0)));
-    sh0.set(0, 4, CellData::formula("D1 + 1", CellValue::Int(0)));
-    sh0.set(0, 5, CellData::formula("D1 * 2", CellValue::Int(0)));
+    push_row(
+        &mut sh0,
+        0,
+        [
+            ci(5),
+            CellData::formula("A1 * 2", CellValue::Int(0)),
+            CellData::formula("B1 + 7", CellValue::Int(0)),
+            CellData::formula("E1 + 1", CellValue::Int(0)),
+            CellData::formula("D1 + 1", CellValue::Int(0)),
+            CellData::formula("D1 * 2", CellValue::Int(0)),
+        ],
+    );
     let mut sh1 = SheetData::new("Out");
     sh1.set(0, 0, CellData::formula("Inputs!C1 * 10", CellValue::Int(0)));
     dag_wb.sheets.push(sh0);
@@ -839,7 +866,7 @@ fn formula_engine_core_functions_dag_recalc_and_cycle_detection() {
     assert_eq!(report.cycles.len(), 3);
 
     // Dirty-only recalculation: mutate Inputs!A1 = 12, only dependents B1, C1, Out!A1 recalc!
-    dag_wb.sheets[0].set(0, 0, CellData::value(CellValue::Int(12)));
+    dag_wb.sheets[0].set(0, 0, ci(12));
     let dirty_rep = recalculate_workbook(
         &mut dag_wb,
         Some(&[(0, CellCoord::new(0, 0))]),
@@ -1042,8 +1069,7 @@ fn surgical_ooxml_writeback_preserves_untouched_entries_and_sanitizes_calc_chain
     assert!(patched_s1_xml.contains(r#"<drawing r:id="rIdChart"/>"#));
 
     // 4. Re-read WITHOUT re-evaluating formulas: cached values in XML are already exact!
-    let reader = SheetReader::open(&patched_bytes).unwrap();
-    let read_wb = reader
+    let read_wb = open_sheet(&patched_bytes)
         .read_workbook(&SheetReadOptions {
             evaluate_formulas: false,
             ..Default::default()
@@ -1105,8 +1131,7 @@ fn surgical_ods_writeback_preserves_untouched_entries_and_recalculates() {
         orig_pic_raw.as_slice()
     );
 
-    let r = SheetReader::open(&patched).unwrap();
-    let read_wb = r
+    let read_wb = open_sheet(&patched)
         .read_workbook(&SheetReadOptions {
             evaluate_formulas: false,
             ..Default::default()
@@ -1125,9 +1150,10 @@ fn surgical_ods_writeback_preserves_untouched_entries_and_recalculates() {
         &PatchOptions::default(),
     )
     .unwrap();
-    let r2 = SheetReader::open(&patched2).unwrap();
-    let wb2 = r2.read_workbook(&SheetReadOptions::default()).unwrap();
-    assert_eq!(wb2.sheets[1].value_at(1, 1), &CellValue::Int(100));
+    assert_eq!(
+        read_wb_eval(&patched2).sheets[1].value_at(1, 1),
+        &CellValue::Int(100)
+    );
 }
 
 #[test]
@@ -1154,7 +1180,7 @@ fn a1_coordinates_and_error_source_delegation() {
     // SheetTableSource projection + BTreeMap ordering check.
     let wb = sample_workbook(SheetFormat::Xlsx, false);
     let bytes = write_xlsx_workbook(&wb).unwrap();
-    let reader = SheetReader::open(&bytes).unwrap();
+    let reader = open_sheet(&bytes);
     let ts = reader
         .to_table_source(&SheetReadOptions {
             sheet: SheetSelector::Name("Sales".into()),
@@ -1215,7 +1241,7 @@ fn sheet_table_source_integrates_with_sql_query_engine() {
 
     let wb = sample_workbook(SheetFormat::Xlsx, false);
     let bytes = write_xlsx_workbook(&wb).unwrap();
-    let reader = SheetReader::open(&bytes).unwrap();
+    let reader = open_sheet(&bytes);
     let ts = reader
         .to_table_source(&SheetReadOptions::default())
         .unwrap();
@@ -1320,11 +1346,11 @@ fn formula_deep_nesting_and_long_chains_bounded_without_stack_overflow() {
 fn sparse_far_corner_cells_enforce_max_dense_cells_budget() {
     let mut wb = WorkbookData::new(SheetFormat::Xlsx);
     let mut sh = SheetData::new("Sparse");
-    sh.set(1_048_575, 16_383, CellData::value(CellValue::Int(7)));
+    sh.set(1_048_575, 16_383, ci(7));
     wb.sheets.push(sh);
     let xlsx = write_xlsx_workbook(&wb).unwrap();
 
-    let r = SheetReader::open(&xlsx).unwrap();
+    let r = open_sheet(&xlsx);
     assert_eq!(
         read_wb(&xlsx).sheets[0].value_at(1_048_575, 16_383),
         &CellValue::Int(7)
@@ -1345,7 +1371,7 @@ fn sparse_far_corner_cells_enforce_max_dense_cells_budget() {
         )
         .as_bytes(),
     );
-    let ro = SheetReader::open(&ods).unwrap();
+    let ro = open_sheet(&ods);
     assert!(matches!(
         ro.read_batches(&SheetReadOptions::default()),
         Err(SheetError::LimitExceeded(_))
@@ -1471,10 +1497,10 @@ fn zip_forged_large_deflate_header_fails_fast_without_prealloc_and_charges_budge
 fn full_sheet_sparse_range_evaluation_and_interval_dag_recalculation() {
     let mut wb = WorkbookData::new(SheetFormat::Xlsx);
     let mut sh = SheetData::new("Big");
-    sh.set(0, 0, CellData::value(CellValue::Int(10))); // A1
-    sh.set(4, 0, CellData::value(CellValue::Int(25))); // A5
-    sh.set(99_999, 0, CellData::value(CellValue::Int(5))); // A100000
-    sh.set(4, 1, CellData::value(CellValue::Int(100))); // B5
+    sh.set(0, 0, ci(10)); // A1
+    sh.set(4, 0, ci(25)); // A5
+    sh.set(99_999, 0, ci(5)); // A100000
+    sh.set(4, 1, ci(100)); // B5
     sh.set(
         0,
         2,
@@ -1504,7 +1530,7 @@ fn full_sheet_sparse_range_evaluation_and_interval_dag_recalculation() {
     assert_eq!(wb.sheets[0].value_at(200, 3), &CellValue::Int(35));
 
     // Dirty recalc when A5 changes from 25 -> 125 must find C1 and all D2:D201 via interval DAG!
-    wb.sheets[0].set(4, 0, CellData::value(CellValue::Int(125)));
+    wb.sheets[0].set(4, 0, ci(125));
     let rep = recalculate_workbook(
         &mut wb,
         Some(&[(0, CellCoord::new(4, 0))]),
@@ -1518,7 +1544,7 @@ fn full_sheet_sparse_range_evaluation_and_interval_dag_recalculation() {
     // Range depending on another formula cell inside the range respects topological ordering.
     let mut wb2 = WorkbookData::new(SheetFormat::Xlsx);
     let mut sh2 = SheetData::new("Order");
-    sh2.set(0, 0, CellData::value(CellValue::Int(3))); // A1 = 3
+    sh2.set(0, 0, ci(3)); // A1 = 3
     sh2.set(1, 0, CellData::formula("A1 * 10", CellValue::Int(0))); // A2 = 30
     sh2.set(0, 1, CellData::formula("SUM(A1:A50000)", CellValue::Int(0))); // B1 = 33
     wb2.sheets.push(sh2);
@@ -1661,8 +1687,8 @@ fn xlsx_patch_preserves_namespace_prefixes_across_worksheet_sst_and_workbook() {
 fn ods_formula_serialization_emits_valid_openformula_syntax() {
     let mut wb = WorkbookData::new(SheetFormat::Ods);
     let mut s1 = SheetData::new("Sales");
-    s1.set(0, 0, CellData::value(CellValue::Int(10)));
-    s1.set(1, 0, CellData::value(CellValue::Int(20)));
+    s1.set(0, 0, ci(10));
+    s1.set(1, 0, ci(20));
     s1.set(2, 0, CellData::formula("SUM(A1:A2, 5)", CellValue::Int(35)));
     let mut s2 = SheetData::new("Summary");
     s2.set(
@@ -1723,13 +1749,7 @@ fn formula_utf8_literals_and_quoted_sheet_names_survive_normalization_and_shifti
         ],
     );
 
-    let wb = SheetReader::open(&bytes)
-        .unwrap()
-        .read_workbook(&SheetReadOptions {
-            evaluate_formulas: true,
-            ..Default::default()
-        })
-        .unwrap();
+    let wb = read_wb_eval(&bytes);
     assert_eq!(
         wb.sheets[1].value_at(0, 0),
         &CellValue::Str("café:10".into())
@@ -1758,16 +1778,16 @@ fn countif_and_sumif_strict_criteria_typing_wildcards_and_range_resizing() {
     let mut wb = WorkbookData::new(SheetFormat::Xlsx);
     let mut sh = SheetData::new("Criteria");
     // A1:A5 has mixed types: Int(20), Str("hello"), Bool(true), Empty(row 3), Int(5)
-    sh.set(0, 0, CellData::value(CellValue::Int(20)));
-    sh.set(1, 0, CellData::value(CellValue::Str("apple".into())));
-    sh.set(2, 0, CellData::value(CellValue::Bool(true)));
+    sh.set(0, 0, ci(20));
+    sh.set(1, 0, cs("apple"));
+    sh.set(2, 0, cb(true));
     // (3, 0) intentionally Empty
-    sh.set(4, 0, CellData::value(CellValue::Int(5)));
-    sh.set(5, 0, CellData::value(CellValue::Str("a*b?".into())));
+    sh.set(4, 0, ci(5));
+    sh.set(5, 0, cs("a*b?"));
 
     // B1:B6 weights for SUMIF auto-resizing test
     for (r, v) in [(0, 100), (1, 200), (2, 300), (3, 400), (4, 500), (5, 600)] {
-        sh.set(r, 1, CellData::value(CellValue::Int(v)));
+        sh.set(r, 1, ci(v));
     }
     wb.sheets.push(sh);
 
@@ -1842,11 +1862,7 @@ fn ods_patch_handles_case_insensitive_entries_and_preserves_columns_and_rows() {
     );
 
     // Verify covered-table-cell hides its child <text:p> on read.
-    let wb0 = SheetReader::open(&orig)
-        .unwrap()
-        .read_workbook(&SheetReadOptions::default())
-        .unwrap();
-    assert_eq!(wb0.sheets[0].value_at(0, 1), &CellValue::Empty);
+    assert_eq!(read_wb(&orig).sheets[0].value_at(0, 1), &CellValue::Empty);
 
     // Patch middle row (row index 2) of the 3-row repeated block -> splits cleanly and preserves
     // `<table:table-column>`, untouched row 0 (`ro_keep`), and untouched `ro_rep` rows!
@@ -1869,10 +1885,7 @@ fn ods_patch_handles_case_insensitive_entries_and_preserves_columns_and_rows() {
     assert!(xml.contains(r#"table:style-name="ro_keep""#));
     assert!(xml.contains(r#"table:style-name="ro_rep""#));
 
-    let wb1 = SheetReader::open(&patched)
-        .unwrap()
-        .read_workbook(&SheetReadOptions::default())
-        .unwrap();
+    let wb1 = read_wb(&patched);
     assert_eq!(wb1.sheets[0].value_at(0, 0), &CellValue::Int(10));
     assert_eq!(wb1.sheets[0].value_at(1, 0), &CellValue::Int(1));
     assert_eq!(wb1.sheets[0].value_at(2, 0), &CellValue::Int(99));
@@ -1919,11 +1932,7 @@ fn archive_read_limits_single_pass_patch_xml_wellformedness_and_edge_cases() {
     let mut wb = WorkbookData::new(SheetFormat::Xlsx);
     let mut sh = SheetData::new("Tight");
     for r in 0..80u32 {
-        sh.set(
-            r,
-            0,
-            CellData::value(CellValue::Str(format!("row_{r:04}_payload"))),
-        );
+        sh.set(r, 0, cs(format!("row_{r:04}_payload")));
     }
     wb.sheets.push(sh);
     let xlsx = write_xlsx_workbook(&wb).unwrap();
@@ -1931,25 +1940,18 @@ fn archive_read_limits_single_pass_patch_xml_wellformedness_and_edge_cases() {
     let arc = ZipArchive::open(&xlsx, &SheetLimits::default()).unwrap();
     let total_uncomp: usize = arc.entries().iter().map(|e| e.uncomp_size as usize).sum();
     // Budget smaller than uncompressed size fails read_workbook.
-    let r = SheetReader::open(&xlsx).unwrap();
     assert!(matches!(
-        r.read_workbook(&SheetReadOptions {
-            limits: SheetLimits {
-                max_uncompressed_bytes: total_uncomp / 2,
-                ..Default::default()
-            },
-            ..Default::default()
-        }),
+        read_wb_max_bytes(&xlsx, total_uncomp / 2),
         Err(SheetError::LimitExceeded(_))
     ));
     // Budget equal to 1x total_uncomp + 128 succeeds for single-pass patch_xlsx!
     let patched = patch_xlsx(
         &xlsx,
-        &[CellEdit::SetValue {
-            sheet: SheetTarget::Index(0),
-            coord: CellCoord::new(0, 1),
-            value: CellValue::Int(42),
-        }],
+        &[edit_val(
+            SheetTarget::Index(0),
+            CellCoord::new(0, 1),
+            CellValue::Int(42),
+        )],
         &PatchOptions {
             limits: SheetLimits {
                 max_uncompressed_bytes: total_uncomp + 128,
@@ -1960,12 +1962,7 @@ fn archive_read_limits_single_pass_patch_xml_wellformedness_and_edge_cases() {
     )
     .expect("single-pass patch_xlsx must fit 1x uncompressed budget");
     assert_eq!(
-        SheetReader::open(&patched)
-            .unwrap()
-            .read_workbook(&SheetReadOptions::default())
-            .unwrap()
-            .sheets[0]
-            .value_at(0, 1),
+        read_wb(&patched).sheets[0].value_at(0, 1),
         &CellValue::Int(42)
     );
 
@@ -2017,13 +2014,7 @@ fn archive_read_limits_single_pass_patch_xml_wellformedness_and_edge_cases() {
 </sheetData></worksheet>"#,
         &[],
     );
-    let edge_wb = SheetReader::open(&edge_xlsx)
-        .unwrap()
-        .read_workbook(&SheetReadOptions {
-            evaluate_formulas: true,
-            ..Default::default()
-        })
-        .unwrap();
+    let edge_wb = read_wb_eval(&edge_xlsx);
     assert_eq!(
         edge_wb.sheets[0].value_at(0, 0),
         &CellValue::Str("\u{1F600} _x+041_".into())
@@ -2039,14 +2030,10 @@ fn archive_read_limits_single_pass_patch_xml_wellformedness_and_edge_cases() {
     // Control byte round-trip through write_xlsx_workbook -> SheetReader.
     let mut ctrl_wb = WorkbookData::new(SheetFormat::Xlsx);
     let mut csh = SheetData::new("Ctrl");
-    csh.set(0, 0, CellData::value(CellValue::Str("a\x00\x07b".into())));
-    csh.set(0, 1, CellData::value(CellValue::Float(f64::NAN)));
+    push_row(&mut csh, 0, [cs("a\x00\x07b"), cf(f64::NAN)]);
     ctrl_wb.sheets.push(csh);
     let ctrl_bytes = write_xlsx_workbook(&ctrl_wb).unwrap();
-    let ctrl_re = SheetReader::open(&ctrl_bytes)
-        .unwrap()
-        .read_workbook(&SheetReadOptions::default())
-        .unwrap();
+    let ctrl_re = read_wb(&ctrl_bytes);
     assert_eq!(
         ctrl_re.sheets[0].value_at(0, 0),
         &CellValue::Str("a\x00\x07b".into())
@@ -2061,13 +2048,10 @@ fn archive_read_limits_single_pass_patch_xml_wellformedness_and_edge_cases() {
     //    COUNT with errors/scalars, MID with >u32::MAX start.
     let mut fwb = WorkbookData::new(SheetFormat::Xlsx);
     let mut fsh = SheetData::new("Sem");
-    fsh.set(0, 0, CellData::value(CellValue::Str("Header".into())));
-    fsh.set(0, 1, CellData::value(CellValue::Str("Label".into())));
-    fsh.set(1, 0, CellData::value(CellValue::Int(10)));
-    fsh.set(1, 1, CellData::value(CellValue::Str("ten".into())));
+    push_row(&mut fsh, 0, [cs("Header"), cs("Label")]);
+    push_row(&mut fsh, 1, [ci(10), cs("ten")]);
     // row 2 intentionally empty
-    fsh.set(3, 0, CellData::value(CellValue::Int(30)));
-    fsh.set(3, 1, CellData::value(CellValue::Str("thirty".into())));
+    push_row(&mut fsh, 3, [ci(30), cs("thirty")]);
     fwb.sheets.push(fsh);
 
     let ev = |f: &str| eval_expr(&parse_formula(f, 64).unwrap(), &fwb, 0);
@@ -2128,10 +2112,8 @@ fn non_finite_numeric_cells_and_nan_lookup_indices_return_errors_without_panicki
     // 3. Direct in-memory WorkbookData with non-finite floats must never panic in formulas.
     let mut mem_wb = WorkbookData::new(SheetFormat::Xlsx);
     let mut sh = SheetData::new("Mem");
-    sh.set(0, 0, CellData::value(CellValue::Int(1)));
-    sh.set(1, 0, CellData::value(CellValue::Int(2)));
-    sh.set(0, 1, CellData::value(CellValue::Float(f64::NAN)));
-    sh.set(1, 1, CellData::value(CellValue::Float(f64::INFINITY)));
+    push_row(&mut sh, 0, [ci(1), cf(f64::NAN)]);
+    push_row(&mut sh, 1, [ci(2), cf(f64::INFINITY)]);
     mem_wb.sheets.push(sh);
 
     let ev = |f: &str| eval_expr(&parse_formula(f, 64).unwrap(), &mem_wb, 0);
@@ -2162,9 +2144,9 @@ fn sumif_and_cell_ref_parsing_guard_against_row_col_overflow() {
     // 2. Formula text with out-of-range sum_range evaluates cleanly without panic.
     let mut wb = WorkbookData::new(SheetFormat::Xlsx);
     let mut sh = SheetData::new("S");
-    sh.set(0, 0, CellData::value(CellValue::Int(1)));
-    sh.set(1, 0, CellData::value(CellValue::Int(1)));
-    sh.set(2, 0, CellData::value(CellValue::Int(1)));
+    for r in 0..3u32 {
+        sh.set(r, 0, ci(1));
+    }
     wb.sheets.push(sh);
 
     let parsed = parse_formula(r#"=SUMIF(A1:A3, ">0", A4294967295)"#, 64).unwrap();
@@ -2212,7 +2194,7 @@ fn formula_string_concatenation_enforces_output_length_cap() {
     // 1. Exponential `&` doubling chain across 31 cells must cap cleanly with #VALUE! (no OOM).
     let mut wb = WorkbookData::new(SheetFormat::Xlsx);
     let mut sh = SheetData::new("Bomb");
-    sh.set(0, 0, CellData::value(CellValue::Str("0123456789".into())));
+    sh.set(0, 0, cs("0123456789"));
     for r in 1..31u32 {
         let prev = format_a1(CellCoord::new(r - 1, 0));
         sh.set(
@@ -2355,11 +2337,17 @@ fn ods_patch_preserves_header_rows_row_groups_and_trailing_elements() {
 fn scientific_notation_literals_preserved_in_ods_openformula_and_shared_formula_shifts() {
     let mut wb = WorkbookData::new(SheetFormat::Ods);
     let mut sh = SheetData::new("Sci");
-    sh.set(0, 0, CellData::value(CellValue::Int(3)));
-    sh.set(1, 4, CellData::value(CellValue::Int(7)));
-    sh.set(0, 1, CellData::formula("A1*1e5", CellValue::Empty));
-    sh.set(0, 2, CellData::formula("A1+2.5E-5", CellValue::Empty));
-    sh.set(0, 3, CellData::formula(".5e2+E2", CellValue::Empty));
+    push_row(
+        &mut sh,
+        0,
+        [
+            ci(3),
+            CellData::formula("A1*1e5", CellValue::Empty),
+            CellData::formula("A1+2.5E-5", CellValue::Empty),
+            CellData::formula(".5e2+E2", CellValue::Empty),
+        ],
+    );
+    sh.set(1, 4, ci(7));
     wb.sheets.push(sh);
 
     let ods_bytes = write_ods_workbook(&wb).unwrap();
@@ -2482,7 +2470,7 @@ fn xlsx_streaming_batches_multi_batch_inline_outline_and_headerless_parity() {
 
     for has_header in [true, false] {
         let xlsx = build_dense(has_header, 2500);
-        let reader = SheetReader::open(&xlsx).unwrap();
+        let reader = open_sheet(&xlsx);
         let opts = SheetReadOptions {
             has_header,
             ..Default::default()
@@ -2529,7 +2517,7 @@ fn xlsx_streaming_fallback_edges_and_xml_validation_parity() {
     ] {
         let xlsx = minimal_xlsx_with_parts(bad, None);
         assert!(matches!(
-            SheetReader::open(&xlsx).unwrap().read_batches(&SheetReadOptions::default()),
+            open_sheet(&xlsx).read_batches(&SheetReadOptions::default()),
             Err(SheetError::InvalidXml(_))
         ));
     }
@@ -2546,7 +2534,7 @@ fn xlsx_streaming_security_limits_and_crc_enforced() {
         max_dense_cells: 10_000,
         ..Default::default()
     };
-    let reader = SheetReader::open_with_limits(&far_xlsx, tight).unwrap();
+    let reader = open_with_limits(&far_xlsx, tight);
     assert!(matches!(
         reader.read_batches(&SheetReadOptions {
             limits: tight,
@@ -2574,7 +2562,7 @@ fn xlsx_streaming_security_limits_and_crc_enforced() {
         max_uncompressed_bytes: 64 * 1024,
         ..Default::default()
     };
-    let reader = SheetReader::open_with_limits(&bomb_xlsx, mem_lim).unwrap();
+    let reader = open_with_limits(&bomb_xlsx, mem_lim);
     assert!(matches!(
         reader.read_batches(&SheetReadOptions {
             limits: mem_lim,
@@ -2608,7 +2596,7 @@ fn xlsx_streaming_security_limits_and_crc_enforced() {
     assert_eq!(&good_xlsx[cd_crc_pos..cd_crc_pos + 4], &crc_bytes);
     good_xlsx[cd_crc_pos] ^= 0xFF;
 
-    let reader = SheetReader::open(&good_xlsx).unwrap();
+    let reader = open_sheet(&good_xlsx);
     assert!(matches!(
         reader.read_batches(&SheetReadOptions::default()),
         Err(SheetError::InvalidZip(_))
@@ -2631,10 +2619,12 @@ fn minimal_xlsx_with_styles(
 }
 
 fn assert_batches_match_ref(xlsx: &[u8], opts: &SheetReadOptions) {
-    let r1 = SheetReader::open_with_limits(xlsx, opts.limits).unwrap();
-    let (s_schema, s_batches) = r1.read_batches(opts).unwrap();
-    let r2 = SheetReader::open_with_limits(xlsx, opts.limits).unwrap();
-    let ref_sheet = r2.read_sheet(opts).unwrap();
+    let (s_schema, s_batches) = open_with_limits(xlsx, opts.limits)
+        .read_batches(opts)
+        .unwrap();
+    let ref_sheet = open_with_limits(xlsx, opts.limits)
+        .read_sheet(opts)
+        .unwrap();
     let (r_schema, r_batches) =
         stury::formats::sheet::sheet_to_batches(&ref_sheet, opts.has_header, &opts.limits).unwrap();
     assert_eq!(s_schema, r_schema);
@@ -2661,7 +2651,7 @@ fn xlsx_streaming_style_spacing_prefixed_attrs_and_malformed_xml_parity() {
         let xlsx = minimal_xlsx_with_styles(ws.as_bytes(), Some(sst.as_bytes()), styles);
         let opts = SheetReadOptions::default();
         assert_batches_match_ref(&xlsx, &opts);
-        let (sch, _) = SheetReader::open(&xlsx).unwrap().read_batches(&opts).unwrap();
+        let (sch, _) = open_sheet(&xlsx).read_batches(&opts).unwrap();
         assert_eq!(sch.columns[0].logical_type, want_ty);
     }
 
@@ -2674,7 +2664,7 @@ fn xlsx_streaming_style_spacing_prefixed_attrs_and_malformed_xml_parity() {
     ] {
         let xlsx = minimal_xlsx_with_parts(bad, None);
         assert!(matches!(
-            SheetReader::open(&xlsx).unwrap().read_batches(&SheetReadOptions::default()),
+            open_sheet(&xlsx).read_batches(&SheetReadOptions::default()),
             Err(SheetError::InvalidXml(_))
         ));
     }
@@ -2709,10 +2699,7 @@ fn xlsx_streaming_empty_trailing_coords_neg_zero_and_second_sheetdata_parity() {
         ..Default::default()
     };
     assert_batches_match_ref(&neg_zero, &opts_nohdr);
-    let (_, batches) = SheetReader::open(&neg_zero)
-        .unwrap()
-        .read_batches(&opts_nohdr)
-        .unwrap();
+    let (_, batches) = open_sheet(&neg_zero).read_batches(&opts_nohdr).unwrap();
     match &batches[0].columns[0].data {
         ColumnData::FlatF64(v) => {
             assert_eq!(v[1].to_bits(), 0.0f64.to_bits());
@@ -2732,10 +2719,7 @@ fn xlsx_streaming_empty_trailing_coords_neg_zero_and_second_sheetdata_parity() {
     assert!(xml.len() > 65_536);
     let multi_sd = minimal_xlsx_with_parts(xml.as_bytes(), None);
     assert_batches_match_ref(&multi_sd, &opts_nohdr);
-    let (_, sd_batches) = SheetReader::open(&multi_sd)
-        .unwrap()
-        .read_batches(&opts_nohdr)
-        .unwrap();
+    let (_, sd_batches) = open_sheet(&multi_sd).read_batches(&opts_nohdr).unwrap();
     assert_eq!(sd_batches.iter().map(VectorBatch::len).sum::<usize>(), 1501);
 }
 
@@ -2768,7 +2752,7 @@ fn xlsx_streaming_early_stop_budget_monotonicity_carry_cap_and_store_size_check(
         max_uncompressed_bytes: 3_600_000,
         ..Default::default()
     };
-    let r_early = SheetReader::open_with_limits(&early_xlsx, lim_early).unwrap();
+    let r_early = open_with_limits(&early_xlsx, lim_early);
     let (_, b_early) = r_early
         .read_batches(&SheetReadOptions {
             has_header: false,
@@ -2794,7 +2778,7 @@ fn xlsx_streaming_early_stop_budget_monotonicity_carry_cap_and_store_size_check(
         max_uncompressed_bytes: 2_600_000,
         ..Default::default()
     };
-    let r_late = SheetReader::open_with_limits(&late_xlsx, lim_late).unwrap();
+    let r_late = open_with_limits(&late_xlsx, lim_late);
     let err_late = r_late
         .read_batches(&SheetReadOptions {
             has_header: false,
@@ -2874,8 +2858,8 @@ fn sheet_dos_caps_sparse_tape_formula_fuel_xml_attrs_and_ods_overflow() {
     // 1. Sparse sheet (`A1` = 64 KiB header, `A1048576` = 1) rejected by tree-tape byte cap.
     let mut wb = WorkbookData::new(SheetFormat::Xlsx);
     let mut sh = SheetData::new("Sparse");
-    sh.set(0, 0, CellData::value(CellValue::Str("H".repeat(64 * 1024))));
-    sh.set(1_048_575, 0, CellData::value(CellValue::Int(1)));
+    sh.set(0, 0, cs("H".repeat(64 * 1024)));
+    sh.set(1_048_575, 0, ci(1));
     wb.sheets.push(sh);
     let err = workbook_to_tree_tape(&wb, true, &SheetLimits::default()).unwrap_err();
     assert!(matches!(err, SheetError::LimitExceeded(_)));
@@ -2920,7 +2904,7 @@ fn sheet_dos_caps_sparse_tape_formula_fuel_xml_attrs_and_ods_overflow() {
     let mut wb_fuel = WorkbookData::new(SheetFormat::Xlsx);
     let mut sf = SheetData::new("Fuel");
     for r in 0..5_000u32 {
-        sf.set(r, 0, CellData::value(CellValue::Int(1)));
+        sf.set(r, 0, ci(1));
     }
     for r in 0..500u32 {
         sf.set(r, 1, CellData::formula("SUM(A1:A5000)", CellValue::Empty));
@@ -2941,9 +2925,7 @@ fn sheet_dos_caps_sparse_tape_formula_fuel_xml_attrs_and_ods_overflow() {
         None,
     );
     assert!(matches!(
-        SheetReader::open(&xlsx_wide)
-            .unwrap()
-            .read_workbook(&SheetReadOptions::default()),
+        open_sheet(&xlsx_wide).read_workbook(&SheetReadOptions::default()),
         Err(SheetError::LimitExceeded(_))
     ));
 
@@ -2970,7 +2952,7 @@ fn sheet_formula_sparse_column_range_scan_charges_fuel_for_skipped_columns() {
     let mut sh = SheetData::new("SparseCol");
     // Populate 5,000 values in column B while leaving column A completely empty.
     for r in 0..5_000u32 {
-        sh.set(r, 1, CellData::value(CellValue::Int(1)));
+        sh.set(r, 1, ci(1));
     }
     // 500 formulas scanning empty A1:A5000 visit 500 * 5,000 = 2.5M BTree entries in column B
     // (exceeding the 2M step fuel limit even though 0 cells match column A).
@@ -3004,6 +2986,7 @@ fn sheet_formula_dag_range_scan_bounds_non_matching_target_cells() {
 
 #[test]
 fn sheet_batch_writer_scales_decimals_and_preserves_complex_and_constant_types() {
+    use crate::common::columnar::{col_const, col_i64, col_utf8};
     use stury::formats::sheet::SheetBatchWriter;
     use stury::model::columnar::{
         BufferBacking, BufferBackingList, ColumnData, ColumnVector, LogicalType, ScalarValue,
@@ -3021,9 +3004,6 @@ fn sheet_batch_writer_scales_decimals_and_preserves_complex_and_constant_types()
         vec![StringView::try_from_slice(&vraw, 0, 0).unwrap()],
         vbufs,
     );
-    let mut sbufs = BufferBackingList::new();
-    let _ = sbufs.push(BufferBacking::from_vec(b"v".to_vec()));
-    let sv = StringView::try_from_slice(b"v", 0, 0).unwrap();
 
     let schema = vec![
         LogicalType::Decimal {
@@ -3056,54 +3036,28 @@ fn sheet_batch_writer_scales_decimals_and_preserves_complex_and_constant_types()
             ColumnVector::new(schema[0].clone(), ColumnData::FlatI32(vec![12_345])),
             ColumnVector::new(schema[1].clone(), ColumnData::FlatI64(vec![5])),
             ColumnVector::new(schema[2].clone(), ColumnData::FlatI128(vec![-98_765])),
-            ColumnVector::new(
+            col_const(
                 schema[3].clone(),
-                ColumnData::Constant {
-                    value: ScalarValue::Decimal128 {
-                        value: 4_250,
-                        precision: 10,
-                        scale: 2,
-                    },
-                    len: 1,
+                ScalarValue::Decimal128 {
+                    value: 4_250,
+                    precision: 10,
+                    scale: 2,
                 },
+                1,
             ),
-            ColumnVector::new(
-                schema[4].clone(),
-                ColumnData::Constant {
-                    value: ScalarValue::UInt64(9_001),
-                    len: 1,
-                },
-            ),
-            ColumnVector::new(
-                schema[5].clone(),
-                ColumnData::Constant {
-                    value: ScalarValue::Int128(-77),
-                    len: 1,
-                },
-            ),
+            col_const(schema[4].clone(), ScalarValue::UInt64(9_001), 1),
+            col_const(schema[5].clone(), ScalarValue::Int128(-77), 1),
             ColumnVector::new(
                 schema[6].clone(),
                 ColumnData::List {
                     offsets: vec![0, 2],
-                    values: Box::new(ColumnVector::new(
-                        LogicalType::Int64,
-                        ColumnData::FlatI64(vec![1, 2]),
-                    )),
+                    values: Box::new(col_i64(vec![1, 2])),
                 },
             ),
             ColumnVector::new(
                 schema[7].clone(),
                 ColumnData::Struct {
-                    fields: vec![(
-                        "k".into(),
-                        ColumnVector::new(
-                            LogicalType::Utf8,
-                            ColumnData::StringView {
-                                views: vec![sv],
-                                buffers: sbufs,
-                            },
-                        ),
-                    )],
+                    fields: vec![("k".into(), col_utf8(&["v"]))],
                     len: 1,
                 },
             ),
@@ -3123,10 +3077,7 @@ fn sheet_batch_writer_scales_decimals_and_preserves_complex_and_constant_types()
         w.write_batch(&batch, &mut bytes).unwrap();
         w.finish(&mut bytes).unwrap();
 
-        let wb = SheetReader::open(&bytes)
-            .unwrap()
-            .read_workbook(&SheetReadOptions::default())
-            .unwrap();
+        let wb = read_wb(&bytes);
         let sh = &wb.sheets[0];
         assert_eq!(sh.value_at(1, 0), &CellValue::Float(123.45), "fmt={fmt:?}");
         assert_eq!(sh.value_at(1, 1), &CellValue::Int(500), "fmt={fmt:?}");

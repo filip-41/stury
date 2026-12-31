@@ -141,43 +141,11 @@ pub(crate) fn check_rfc7464_cut_number(
     })
 }
 
-#[inline]
-fn slice_contains_needle(haystack: &[u8], needle: &[u8], tier: IsaTier) -> bool {
-    if needle.is_empty() {
-        return true;
-    }
-    if needle.len() > haystack.len() {
-        return false;
-    }
-    let (first, limit, mut pos) = (needle[0], haystack.len() - needle.len() + 1, 0usize);
-    while pos < limit {
-        let Some(rel) = memchr_delim_with_tier(&haystack[pos..limit], first, tier) else {
-            return false;
-        };
-        let at = pos + rel;
-        if haystack[at..at + needle.len()] == *needle {
-            return true;
-        }
-        pos = at + 1;
-    }
-    false
-}
-
-#[inline]
-fn prefilter_should_skip(rec: &[u8], prefilter: PrefilterMode<'_>, tier: IsaTier) -> bool {
-    let PrefilterMode::RelaxedSkip { needles } = prefilter else {
-        return false;
-    };
-    !needles.is_empty()
-        && memchr_delim_with_tier(rec, b'\\', tier).is_none()
-        && !needles.iter().any(|n| slice_contains_needle(rec, n, tier))
-}
-
-#[cfg(feature = "__columnar")]
-#[inline]
-unsafe fn slice_contains_needle_kernel<K: crate::kern::json::JsonKernel>(
+#[inline(always)]
+fn slice_contains_needle_with(
     haystack: &[u8],
     needle: &[u8],
+    memchr_fn: impl Fn(&[u8], u8) -> Option<usize>,
 ) -> bool {
     if needle.is_empty() {
         return true;
@@ -187,8 +155,7 @@ unsafe fn slice_contains_needle_kernel<K: crate::kern::json::JsonKernel>(
     }
     let (first, limit, mut pos) = (needle[0], haystack.len() - needle.len() + 1, 0usize);
     while pos < limit {
-        // SAFETY: Caller verified `K`'s ISA features.
-        let Some(rel) = (unsafe { K::memchr_delim(&haystack[pos..limit], first) }) else {
+        let Some(rel) = memchr_fn(&haystack[pos..limit], first) else {
             return false;
         };
         let at = pos + rel;
@@ -198,6 +165,29 @@ unsafe fn slice_contains_needle_kernel<K: crate::kern::json::JsonKernel>(
         pos = at + 1;
     }
     false
+}
+
+#[inline(always)]
+fn prefilter_should_skip_with(
+    rec: &[u8],
+    prefilter: PrefilterMode<'_>,
+    memchr_fn: impl Fn(&[u8], u8) -> Option<usize>,
+) -> bool {
+    let PrefilterMode::RelaxedSkip { needles } = prefilter else {
+        return false;
+    };
+    !needles.is_empty()
+        && memchr_fn(rec, b'\\').is_none()
+        && !needles
+            .iter()
+            .any(|n| slice_contains_needle_with(rec, n, &memchr_fn))
+}
+
+#[inline]
+fn prefilter_should_skip(rec: &[u8], prefilter: PrefilterMode<'_>, tier: IsaTier) -> bool {
+    prefilter_should_skip_with(rec, prefilter, |buf, b| {
+        memchr_delim_with_tier(buf, b, tier)
+    })
 }
 
 #[cfg(feature = "__columnar")]
@@ -206,15 +196,8 @@ pub(crate) unsafe fn prefilter_should_skip_kernel<K: crate::kern::json::JsonKern
     rec: &[u8],
     prefilter: PrefilterMode<'_>,
 ) -> bool {
-    let PrefilterMode::RelaxedSkip { needles } = prefilter else {
-        return false;
-    };
     // SAFETY: Caller verified `K`'s ISA features.
-    !needles.is_empty()
-        && unsafe { K::memchr_delim(rec, b'\\') }.is_none()
-        && !needles
-            .iter()
-            .any(|n| unsafe { slice_contains_needle_kernel::<K>(rec, n) })
+    prefilter_should_skip_with(rec, prefilter, |buf, b| unsafe { K::memchr_delim(buf, b) })
 }
 
 #[inline]

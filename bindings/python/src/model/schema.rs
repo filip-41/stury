@@ -256,6 +256,33 @@ impl<'a> SchemaEmitter<'a> {
         }
     }
 
+    fn emit_bounds(
+        out: &mut String,
+        min_key: &str,
+        max_key: &str,
+        min_len: Option<usize>,
+        max_len: Option<usize>,
+    ) {
+        use std::fmt::Write as _;
+        if let Some(n) = min_len {
+            let _ = write!(out, ",\"{min_key}\":{n}");
+        }
+        if let Some(n) = max_len {
+            let _ = write!(out, ",\"{max_key}\":{n}");
+        }
+    }
+
+    fn emit_enum_list(vals: &[LiteralValue], out: &mut String) {
+        out.push_str("{\"enum\":[");
+        for (i, v) in vals.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            Self::emit_literal(v, out);
+        }
+        out.push_str("]}");
+    }
+
     fn emit_node(&mut self, id: PlanNodeId, out: &mut String) {
         match self.plan.node(id) {
             PlanNode::Any => out.push_str("{}"),
@@ -281,12 +308,13 @@ impl<'a> SchemaEmitter<'a> {
             }
             PlanNode::Str { constraints, .. } => {
                 out.push_str("{\"type\":\"string\"");
-                if let Some(n) = constraints.min_len {
-                    out.push_str(&format!(",\"minLength\":{n}"));
-                }
-                if let Some(n) = constraints.max_len {
-                    out.push_str(&format!(",\"maxLength\":{n}"));
-                }
+                Self::emit_bounds(
+                    out,
+                    "minLength",
+                    "maxLength",
+                    constraints.min_len,
+                    constraints.max_len,
+                );
                 if let Some(ref p) = constraints.pattern_src {
                     out.push_str(",\"pattern\":");
                     write_json_str(p, out);
@@ -299,12 +327,13 @@ impl<'a> SchemaEmitter<'a> {
             }
             PlanNode::Bytes { constraints, .. } => {
                 out.push_str("{\"type\":\"string\",\"format\":\"byte\"");
-                if let Some(n) = constraints.min_len {
-                    out.push_str(&format!(",\"minLength\":{n}"));
-                }
-                if let Some(n) = constraints.max_len {
-                    out.push_str(&format!(",\"maxLength\":{n}"));
-                }
+                Self::emit_bounds(
+                    out,
+                    "minLength",
+                    "maxLength",
+                    constraints.min_len,
+                    constraints.max_len,
+                );
                 out.push('}');
             }
             PlanNode::Date { .. } => out.push_str("{\"type\":\"string\",\"format\":\"date\"}"),
@@ -323,50 +352,38 @@ impl<'a> SchemaEmitter<'a> {
                     Self::emit_literal(&vals[0], out);
                     out.push('}');
                 } else {
-                    out.push_str("{\"enum\":[");
-                    for (i, v) in vals.iter().enumerate() {
-                        if i > 0 {
-                            out.push(',');
-                        }
-                        Self::emit_literal(v, out);
-                    }
-                    out.push_str("]}");
+                    Self::emit_enum_list(vals, out);
                 }
             }
             PlanNode::Enum { values, .. } => {
                 if values.is_empty() {
                     out.push_str("{}");
                 } else {
-                    out.push_str("{\"enum\":[");
-                    for (i, v) in values.iter().enumerate() {
-                        if i > 0 {
-                            out.push(',');
-                        }
-                        Self::emit_literal(v, out);
-                    }
-                    out.push_str("]}");
+                    Self::emit_enum_list(values, out);
                 }
             }
             PlanNode::List { item, constraints } => {
                 out.push_str("{\"type\":\"array\",\"items\":");
                 self.emit_node(*item, out);
-                if let Some(n) = constraints.min_len {
-                    out.push_str(&format!(",\"minItems\":{n}"));
-                }
-                if let Some(n) = constraints.max_len {
-                    out.push_str(&format!(",\"maxItems\":{n}"));
-                }
+                Self::emit_bounds(
+                    out,
+                    "minItems",
+                    "maxItems",
+                    constraints.min_len,
+                    constraints.max_len,
+                );
                 out.push('}');
             }
             PlanNode::Set { item, constraints } | PlanNode::FrozenSet { item, constraints } => {
                 out.push_str("{\"type\":\"array\",\"uniqueItems\":true,\"items\":");
                 self.emit_node(*item, out);
-                if let Some(n) = constraints.min_len {
-                    out.push_str(&format!(",\"minItems\":{n}"));
-                }
-                if let Some(n) = constraints.max_len {
-                    out.push_str(&format!(",\"maxItems\":{n}"));
-                }
+                Self::emit_bounds(
+                    out,
+                    "minItems",
+                    "maxItems",
+                    constraints.min_len,
+                    constraints.max_len,
+                );
                 out.push('}');
             }
             PlanNode::Tuple {
@@ -380,12 +397,13 @@ impl<'a> SchemaEmitter<'a> {
                         out.push_str(",\"items\":");
                         self.emit_node(first, out);
                     }
-                    if let Some(n) = constraints.min_len {
-                        out.push_str(&format!(",\"minItems\":{n}"));
-                    }
-                    if let Some(n) = constraints.max_len {
-                        out.push_str(&format!(",\"maxItems\":{n}"));
-                    }
+                    Self::emit_bounds(
+                        out,
+                        "minItems",
+                        "maxItems",
+                        constraints.min_len,
+                        constraints.max_len,
+                    );
                 } else if items.is_empty() {
                     out.push_str(",\"minItems\":0,\"maxItems\":0");
                 } else {
@@ -406,12 +424,13 @@ impl<'a> SchemaEmitter<'a> {
             } => {
                 out.push_str("{\"type\":\"object\",\"additionalProperties\":");
                 self.emit_node(*value, out);
-                if let Some(n) = constraints.min_len {
-                    out.push_str(&format!(",\"minProperties\":{n}"));
-                }
-                if let Some(n) = constraints.max_len {
-                    out.push_str(&format!(",\"maxProperties\":{n}"));
-                }
+                Self::emit_bounds(
+                    out,
+                    "minProperties",
+                    "maxProperties",
+                    constraints.min_len,
+                    constraints.max_len,
+                );
                 out.push('}');
             }
             PlanNode::Union(arms) => {

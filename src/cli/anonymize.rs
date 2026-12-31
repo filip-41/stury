@@ -14,7 +14,8 @@ use stury::model::format::{CapFlags, FormatId};
 use stury::model::write::{WriteError, write_json_escaped_str};
 use stury::ops::anonymize::{
     AnonMode, AnonRule, AnonymizeError, AnonymizeOptions, AnonymizeReport, Anonymizer,
-    derive_seed_key, format_rule_path, parse_key_spec, parse_rules_toml, rules_from_schema,
+    DetectionFinding, derive_seed_key, format_rule_path, parse_key_spec, parse_rules_toml,
+    rules_from_schema,
 };
 use stury::ops::schema::{EmptyResolver, SchemaLoadOptions};
 
@@ -47,18 +48,7 @@ pub(crate) fn run_anonymize(o: &CliOptions) -> Res {
 
     // Opt-in `--detect-only` does not require a secret key and emits zero raw values.
     if o.anon_detect_only {
-        let findings = if fmt == FormatId::Json {
-            Anonymizer::detect_json(&input_bytes).map_err(map_anon_err)?
-        } else if fmt == FormatId::Ndjson {
-            Anonymizer::detect_line_stream(&input_bytes, false).map_err(map_anon_err)?
-        } else if fmt == FormatId::Rfc7464 {
-            Anonymizer::detect_line_stream(&input_bytes, true).map_err(map_anon_err)?
-        } else {
-            return Err(CliError::usage(format!(
-                "stury: --detect-only supports json, ndjson, or json-seq input (got {})",
-                fmt.name()
-            )));
-        };
+        let findings = detect_pii_bytes(fmt, &input_bytes, "--detect-only")?;
         let mut json = Vec::from(b"{\"findings\":[");
         for (i, f) in findings.iter().enumerate() {
             if i > 0 {
@@ -319,18 +309,7 @@ fn load_rules(
     }
     // Lowest precedence (strictly opt-in): --detect.
     if o.anon_detect {
-        let findings = if fmt == FormatId::Json {
-            Anonymizer::detect_json(input_bytes).map_err(map_anon_err)?
-        } else if fmt == FormatId::Ndjson {
-            Anonymizer::detect_line_stream(input_bytes, false).map_err(map_anon_err)?
-        } else if fmt == FormatId::Rfc7464 {
-            Anonymizer::detect_line_stream(input_bytes, true).map_err(map_anon_err)?
-        } else {
-            return Err(CliError::usage(format!(
-                "stury: --detect supports json, ndjson, or json-seq input (got {})",
-                fmt.name()
-            )));
-        };
+        let findings = detect_pii_bytes(fmt, input_bytes, "--detect")?;
         for f in findings {
             if !rules.iter().any(|r| r.pattern == f.path) {
                 rules.push(AnonRule {
@@ -451,17 +430,31 @@ fn write_report(dest: &str, report: &AnonymizeReport) -> Result<(), CliError> {
         .map_err(|e| CliError::runtime(format!("stury: failed to write report '{dest}': {e}")))
 }
 
+fn detect_pii_bytes(
+    fmt: FormatId,
+    input_bytes: &[u8],
+    flag: &str,
+) -> Result<Vec<DetectionFinding>, CliError> {
+    match fmt {
+        FormatId::Json => Anonymizer::detect_json(input_bytes).map_err(map_anon_err),
+        FormatId::Ndjson => {
+            Anonymizer::detect_line_stream(input_bytes, false).map_err(map_anon_err)
+        }
+        FormatId::Rfc7464 => {
+            Anonymizer::detect_line_stream(input_bytes, true).map_err(map_anon_err)
+        }
+        _ => Err(CliError::usage(format!(
+            "stury: {flag} supports json, ndjson, or json-seq input (got {})",
+            fmt.name()
+        ))),
+    }
+}
+
 fn map_anon_err(e: AnonymizeError) -> CliError {
     match e {
         AnonymizeError::InvalidKey(_)
         | AnonymizeError::InvalidRule(_)
         | AnonymizeError::UnsupportedFormat(_) => CliError::usage(format!("stury: {e}")),
-        AnonymizeError::DuplicateKey(_)
-        | AnonymizeError::Parse(_)
-        | AnonymizeError::Edit(_)
-        | AnonymizeError::BudgetExceeded(_) => {
-            CliError::with_code(EXIT_RUNTIME, format!("stury: {e}"))
-        }
         _ => CliError::with_code(EXIT_RUNTIME, format!("stury: {e}")),
     }
 }

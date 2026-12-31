@@ -3,9 +3,14 @@
 
 use std::sync::Arc;
 
+use crate::common::columnar::{
+    col_bytes_view, col_const, col_dict_u16, col_f64, col_i32, col_i64, col_u64, col_utf8,
+    collect_rows_typed as collect_rows,
+};
 use crate::common::mocks::{TempFileGuard, duckdb_bin, run_duckdb};
 use crate::common::{
-    ascii_write_opts, compact_write_opts, sorted_compact_write_opts, tab_write_opts,
+    ascii_write_opts, compact_write_opts, encode_utf16, encode_utf32, sorted_compact_write_opts,
+    tab_write_opts,
 };
 
 use stury::formats::parquet::write::{ParquetBatchWriter, ParquetWriteOptions};
@@ -17,7 +22,7 @@ use stury::formats::yaml::cst::{
     DuplicateKeyPolicy, QuotingPolicy, parse_yaml_cst, project_yaml_document_tape,
     project_yaml_tape,
 };
-use stury::formats::yaml::write::{FactsPolicy, YamlBatchWriter, YamlWriteOptions, YamlWriter};
+use stury::formats::yaml::write::{FactsPolicy, YamlWriteOptions, YamlWriter};
 use stury::formats::{make_batch_writer, make_tree_writer};
 use stury::host::{ByteRead, FileReadAt, InlineExecutor, NeverCancel, OwnedReadAt, ReadAt};
 use stury::io::stream::{
@@ -26,14 +31,16 @@ use stury::io::stream::{
 };
 use stury::model::NodeKind;
 use stury::model::columnar::{
-    BufferBacking, BufferBackingList, CmpOp, ColumnData, ColumnVector, DictKeys, LogicalType,
-    PredicateOp, ScalarValue, ScanPredicate, StringView, TimeUnit, ValidityBitmap, VariantColumn,
+    BufferBacking, BufferBackingList, CmpOp, ColumnData, ColumnVector, LogicalType, PredicateOp,
+    ScalarValue, ScanPredicate, StringView, TimeUnit, ValidityBitmap, VariantColumn,
     VariantSubtreeEncoder, VectorBatch,
 };
-use stury::model::cst::source::SourceBuf;
-use stury::model::facts::FactMask;
+use stury::model::cst::source::{SourceBuf, SpanRef};
+use stury::model::cst::tree::{CstBuilder, CstTree};
+use stury::model::cst::{SyntaxKind, TokenKind};
+use stury::model::facts::{FactMask, TreeFacts};
 use stury::model::format::FormatId;
-use stury::model::write::{FormatBatchWriter, FormatWriter, WriteError, WriteOptions};
+use stury::model::write::{FormatBatchWriter, FormatWriter, WriteError, WriteOptions, WriteReport};
 
 fn yaml_to_json(src: &str) -> String {
     let cst = parse_yaml_cst(SourceBuf::from_utf8(src.as_bytes().to_vec()).unwrap()).unwrap();
@@ -41,11 +48,29 @@ fn yaml_to_json(src: &str) -> String {
     String::from_utf8(json).unwrap()
 }
 
+fn yaml_parse_project<R>(
+    src: &str,
+    f: impl FnOnce(&stury::model::TreeTape<'_>, Option<&TreeFacts>) -> R,
+) -> R {
+    let cst = parse_yaml_cst(SourceBuf::from_utf8(src.as_bytes().to_vec()).unwrap()).unwrap();
+    let (tape, facts, _) = project_yaml_tape(&cst).unwrap();
+    f(&tape, facts.as_ref())
+}
+
+fn xml_parse_project<R>(
+    src: &[u8],
+    f: impl FnOnce(&stury::model::TreeTape<'_>, Option<&TreeFacts>) -> R,
+) -> R {
+    let cst = parse_xml_cst(SourceBuf::from_utf8(src.to_vec()).unwrap()).unwrap();
+    let (tape, facts, _) = project_xml_tape(&cst).unwrap();
+    f(&tape, facts.as_ref())
+}
+
 fn render_tree(
     fmt: FormatId,
     opts: WriteOptions,
     tape: &stury::model::TreeTape<'_>,
-    facts: Option<&stury::model::facts::TreeFacts>,
+    facts: Option<&TreeFacts>,
 ) -> String {
     let mut out = Vec::new();
     let mut w = make_tree_writer(fmt, opts).unwrap();
@@ -54,7 +79,117 @@ fn render_tree(
     String::from_utf8(out).unwrap()
 }
 
-use crate::common::columnar::collect_rows_typed as collect_rows;
+fn render_yaml_with(
+    opts: YamlWriteOptions,
+    tape: &stury::model::TreeTape<'_>,
+    facts: Option<&TreeFacts>,
+) -> Result<(String, WriteReport), WriteError> {
+    let mut out = Vec::new();
+    let mut w = YamlWriter::with_options(opts)?;
+    let rep = w.write_tree(tape, facts, &mut out)?;
+    w.finish(&mut out)?;
+    Ok((String::from_utf8(out).unwrap(), rep))
+}
+
+fn render_xml_with(
+    opts: XmlWriteOptions,
+    tape: &stury::model::TreeTape<'_>,
+    facts: Option<&TreeFacts>,
+) -> Result<(String, WriteReport), WriteError> {
+    let mut out = Vec::new();
+    let mut w = XmlWriter::with_options(opts)?;
+    let rep = w.write_tree(tape, facts, &mut out)?;
+    w.finish(&mut out)?;
+    Ok((String::from_utf8(out).unwrap(), rep))
+}
+
+fn render_batch(
+    fmt: FormatId,
+    opts: WriteOptions,
+    names: &[&str],
+    schema: &[LogicalType],
+    batch: &VectorBatch<'_>,
+) -> String {
+    let mut out = Vec::new();
+    let mut bw = make_batch_writer(fmt, opts).unwrap();
+    bw.begin(names, schema, &mut out).unwrap();
+    bw.write_batch(batch, &mut out).unwrap();
+    bw.finish(&mut out).unwrap();
+    String::from_utf8(out).unwrap()
+}
+
+fn write_pq_bytes(
+    opts: ParquetWriteOptions,
+    names: &[&str],
+    schema: &[LogicalType],
+    batches: &[&VectorBatch<'_>],
+) -> (Vec<u8>, WriteReport) {
+    let mut out = Vec::new();
+    let mut w = ParquetBatchWriter::with_options(opts).unwrap();
+    w.begin(names, schema, &mut out).unwrap();
+    for b in batches {
+        w.write_batch(b, &mut out).unwrap();
+    }
+    let rep = w.finish(&mut out).unwrap();
+    (out, rep)
+}
+
+fn read_pq_rows(bytes: Vec<u8>) -> Vec<Vec<ScalarValue>> {
+    let reader: Arc<dyn ReadAt> = Arc::new(OwnedReadAt::new(bytes.into()));
+    let batches =
+        read_parquet_batches(reader, None, Vec::new(), &InlineExecutor, &NeverCancel).unwrap();
+    collect_rows(&batches)
+}
+
+fn make_doctype_tree(dt: &[u8], root_tag: &[u8]) -> CstTree {
+    let mut raw = dt.to_vec();
+    let dt_len = raw.len();
+    raw.push(b'<');
+    raw.extend_from_slice(root_tag);
+    raw.extend_from_slice(b"/>");
+    let mut b = CstBuilder::new(FormatId::Xml, SourceBuf::from_utf8(raw).unwrap());
+    b.start_node(SyntaxKind::XML_DOCUMENT, 0, 0).unwrap();
+    b.start_node(SyntaxKind::XML_DOCTYPE, 0, 0).unwrap();
+    b.push_token(
+        TokenKind::DIRECTIVE,
+        0,
+        SpanRef::source(0, dt_len).unwrap(),
+        &[],
+        &[],
+    )
+    .unwrap();
+    b.finish_node().unwrap();
+    b.start_node(SyntaxKind::XML_ELEMENT, 0, 0).unwrap();
+    b.start_node(SyntaxKind::XML_EMPTY_TAG, 0, 0).unwrap();
+    b.push_token(
+        TokenKind::PUNCT,
+        0,
+        SpanRef::source(dt_len, 1).unwrap(),
+        &[],
+        &[],
+    )
+    .unwrap();
+    b.push_token(
+        TokenKind::IDENT,
+        0,
+        SpanRef::source(dt_len + 1, root_tag.len()).unwrap(),
+        &[],
+        &[],
+    )
+    .unwrap();
+    b.push_token(
+        TokenKind::PUNCT,
+        0,
+        SpanRef::source(dt_len + 1 + root_tag.len(), 2).unwrap(),
+        &[],
+        &[],
+    )
+    .unwrap();
+    b.finish_node().unwrap();
+    b.finish_node().unwrap();
+    b.finish_node().unwrap();
+    b.finish().unwrap()
+}
 
 // ============================================================================
 // 1. Streaming YAML 1.2 Writer Conformance
@@ -95,33 +230,22 @@ nested:
     - "true"
     - { k: v }
 "#;
-    let cst = parse_yaml_cst(SourceBuf::from_utf8(input.as_bytes().to_vec()).unwrap()).unwrap();
-    let (tape, facts, _) = project_yaml_tape(&cst).unwrap();
+    yaml_parse_project(input, |tape, facts| {
+        // Block, compact/flow, and sorted-keys flow round-trips via `make_tree_writer`.
+        let rendered_block = render_tree(FormatId::Yaml, WriteOptions::default(), tape, facts);
+        assert_eq!(yaml_to_json(&rendered_block), yaml_to_json(input));
+        assert!(
+            rendered_block.contains("multiline: |"),
+            "expected literal block scalar in:\n{rendered_block}"
+        );
 
-    // Block, compact/flow, and sorted-keys flow round-trips via `make_tree_writer`.
-    let rendered_block = render_tree(
-        FormatId::Yaml,
-        WriteOptions::default(),
-        &tape,
-        facts.as_ref(),
-    );
-    assert_eq!(yaml_to_json(&rendered_block), yaml_to_json(input));
-    assert!(
-        rendered_block.contains("multiline: |"),
-        "expected literal block scalar in:\n{rendered_block}"
-    );
+        let rendered_flow = render_tree(FormatId::Yaml, compact_write_opts(), tape, facts);
+        assert!(!rendered_flow.trim_end().contains('\n'));
+        assert_eq!(yaml_to_json(&rendered_flow), yaml_to_json(input));
 
-    let rendered_flow = render_tree(FormatId::Yaml, compact_write_opts(), &tape, facts.as_ref());
-    assert!(!rendered_flow.trim_end().contains('\n'));
-    assert_eq!(yaml_to_json(&rendered_flow), yaml_to_json(input));
-
-    let rendered_sorted = render_tree(
-        FormatId::Yaml,
-        sorted_compact_write_opts(),
-        &tape,
-        facts.as_ref(),
-    );
-    assert!(rendered_sorted.starts_with("{bool_f: "));
+        let rendered_sorted = render_tree(FormatId::Yaml, sorted_compact_write_opts(), tape, facts);
+        assert!(rendered_sorted.starts_with("{bool_f: "));
+    });
 
     // ASCII escaping (`-a`) round-trip.
     let mut out_ascii = Vec::new();
@@ -143,18 +267,18 @@ nested:
 #[test]
 fn yaml_preserves_comments_tags_anchors_aliases_and_multidoc() {
     let src = "# top comment\nbase: &base_anchor !custom \"hello\"\ncopy: *base_anchor\n# key comment\nnum: 7\n";
-    let cst = parse_yaml_cst(SourceBuf::from_utf8(src.as_bytes().to_vec()).unwrap()).unwrap();
-    let (tape, facts, _) = project_yaml_tape(&cst).unwrap();
-
-    let mut out = Vec::new();
-    let mut w = YamlWriter::with_options(YamlWriteOptions {
-        quoting: QuotingPolicy::Yaml12Strict,
-        ..YamlWriteOptions::default()
-    })
-    .unwrap();
-    let rep = w.write_tree(&tape, facts.as_ref(), &mut out).unwrap();
+    let (rendered, rep) = yaml_parse_project(src, |tape, facts| {
+        render_yaml_with(
+            YamlWriteOptions {
+                quoting: QuotingPolicy::Yaml12Strict,
+                ..YamlWriteOptions::default()
+            },
+            tape,
+            facts,
+        )
+        .unwrap()
+    });
     assert_eq!(rep.dropped_facts, FactMask::NONE);
-    let rendered = String::from_utf8(out).unwrap();
     assert!(rendered.contains("# top comment"), "got:\n{rendered}");
     assert!(rendered.contains("&base_anchor"), "got:\n{rendered}");
     assert!(rendered.contains("!custom"), "got:\n{rendered}");
@@ -165,21 +289,13 @@ fn yaml_preserves_comments_tags_anchors_aliases_and_multidoc() {
     // Multi-document stream (`---` separator).
     let mut multi = Vec::new();
     let mut wm = YamlWriter::new(WriteOptions::default()).unwrap();
-    wm.write_scalar(
-        &ScalarValue::Struct(vec![("doc".into(), ScalarValue::Int64(1))]),
-        &mut multi,
-    )
-    .unwrap();
-    wm.write_scalar(
-        &ScalarValue::Struct(vec![("doc".into(), ScalarValue::Int64(2))]),
-        &mut multi,
-    )
-    .unwrap();
-    wm.write_scalar(
-        &ScalarValue::Struct(vec![("doc".into(), ScalarValue::Int64(3))]),
-        &mut multi,
-    )
-    .unwrap();
+    for doc_i in 1..=3i64 {
+        wm.write_scalar(
+            &ScalarValue::Struct(vec![("doc".into(), ScalarValue::Int64(doc_i))]),
+            &mut multi,
+        )
+        .unwrap();
+    }
     wm.finish(&mut multi).unwrap();
     let multi_str = String::from_utf8(multi).unwrap();
     assert_eq!(multi_str.matches("---\n").count(), 2);
@@ -193,22 +309,20 @@ fn yaml_preserves_comments_tags_anchors_aliases_and_multidoc() {
     // `--facts-policy` check: XML tape carrying XML_ATTR / XML_PI drops facts under `Drop`
     // and errors under `FactsPolicy::Refuse`.
     let (xtape, xfacts) = parse_xml_to_tape(b"<?pi data?><root id=\"1\">hi</root>").unwrap();
-    let mut drop_out = Vec::new();
-    let mut w_drop = YamlWriter::new(WriteOptions::default()).unwrap();
-    let r_drop = w_drop
-        .write_tree(&xtape, xfacts.as_ref(), &mut drop_out)
-        .unwrap();
+    let (_, r_drop) =
+        render_yaml_with(YamlWriteOptions::default(), &xtape, xfacts.as_ref()).unwrap();
     assert!(r_drop.dropped_facts.contains(FactMask::XML_ATTR));
     assert!(r_drop.dropped_facts.contains(FactMask::XML_PI));
 
-    let mut ref_out = Vec::new();
-    let mut w_ref = YamlWriter::with_options(YamlWriteOptions {
-        facts_policy: FactsPolicy::Refuse,
-        ..YamlWriteOptions::default()
-    })
-    .unwrap();
     assert!(matches!(
-        w_ref.write_tree(&xtape, xfacts.as_ref(), &mut ref_out),
+        render_yaml_with(
+            YamlWriteOptions {
+                facts_policy: FactsPolicy::Refuse,
+                ..YamlWriteOptions::default()
+            },
+            &xtape,
+            xfacts.as_ref(),
+        ),
         Err(WriteError::UnsupportedValue(_))
     ));
 }
@@ -216,42 +330,28 @@ fn yaml_preserves_comments_tags_anchors_aliases_and_multidoc() {
 #[test]
 fn yaml_batch_writer_streams_rows() {
     let batch = VectorBatch::dense(
-        vec![
-            ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![10, 20])),
-            ColumnVector::new(
-                LogicalType::Utf8,
-                ColumnData::StringView {
-                    views: vec![
-                        StringView::new_inline(b"true"),
-                        StringView::new_inline(b"hello"),
-                    ],
-                    buffers: BufferBackingList::Empty,
-                },
-            ),
-        ],
+        vec![col_i64(vec![10, 20]), col_utf8(&["true", "hello"])],
         2,
         0,
     );
-    let mut out = Vec::new();
-    let mut bw = make_batch_writer(FormatId::Yaml, WriteOptions::default()).unwrap();
-    bw.begin(
+    let s = render_batch(
+        FormatId::Yaml,
+        WriteOptions::default(),
         &["id", "label"],
         &[LogicalType::Int64, LogicalType::Utf8],
-        &mut out,
-    )
-    .unwrap();
-    bw.write_batch(&batch, &mut out).unwrap();
-    bw.finish(&mut out).unwrap();
-    let s = String::from_utf8(out).unwrap();
+        &batch,
+    );
     assert!(s.contains("id: 10\nlabel: \"true\"\n---\nid: 20\nlabel: hello\n"));
 
-    let mut bw2 = YamlBatchWriter::new(crate::common::compact_write_opts()).unwrap();
-    let mut out2 = Vec::new();
-    bw2.begin(&["id", "label"], &[], &mut out2).unwrap();
-    bw2.write_batch(&batch, &mut out2).unwrap();
-    bw2.finish(&mut out2).unwrap();
+    let s2 = render_batch(
+        FormatId::Yaml,
+        compact_write_opts(),
+        &["id", "label"],
+        &[],
+        &batch,
+    );
     assert_eq!(
-        String::from_utf8(out2).unwrap(),
+        s2,
         "{id: 10, label: \"true\"}\n---\n{id: 20, label: hello}\n"
     );
 }
@@ -306,62 +406,15 @@ fn xml_roundtrip_attrs_namespaces_cdata_pis_doctype_and_comments() {
     assert_eq!(j1, j2);
 
     // Verify DOCTYPE node emission from a TreeTape carrying `NodeKind::Doctype`.
-    use stury::model::cst::source::SpanRef;
-    use stury::model::cst::tree::CstBuilder;
-    use stury::model::cst::{SyntaxKind, TokenKind};
-    let raw_dt = b"<!DOCTYPE html><html/>";
-    let mut b = CstBuilder::new(
-        FormatId::Xml,
-        SourceBuf::from_utf8(raw_dt.to_vec()).unwrap(),
-    );
-    b.start_node(SyntaxKind::XML_DOCUMENT, 0, 0).unwrap();
-    b.start_node(SyntaxKind::XML_DOCTYPE, 0, 0).unwrap();
-    b.push_token(
-        TokenKind::DIRECTIVE,
-        0,
-        SpanRef::source(0, 15).unwrap(),
-        &[],
-        &[],
-    )
-    .unwrap();
-    b.finish_node().unwrap();
-    b.start_node(SyntaxKind::XML_ELEMENT, 0, 0).unwrap();
-    b.start_node(SyntaxKind::XML_EMPTY_TAG, 0, 0).unwrap();
-    b.push_token(
-        TokenKind::PUNCT,
-        0,
-        SpanRef::source(15, 1).unwrap(),
-        &[],
-        &[],
-    )
-    .unwrap();
-    b.push_token(
-        TokenKind::IDENT,
-        0,
-        SpanRef::source(16, 4).unwrap(),
-        &[],
-        &[],
-    )
-    .unwrap();
-    b.push_token(
-        TokenKind::PUNCT,
-        0,
-        SpanRef::source(20, 2).unwrap(),
-        &[],
-        &[],
-    )
-    .unwrap();
-    b.finish_node().unwrap();
-    b.finish_node().unwrap();
-    b.finish_node().unwrap();
-    let dt_tree = b.finish().unwrap();
+    let dt_tree = make_doctype_tree(b"<!DOCTYPE html>", b"html");
     let (dt_tape, dt_facts, _) = project_xml_tape(&dt_tree).unwrap();
-    let mut dt_out = Vec::new();
-    let mut dw = XmlWriter::new(crate::common::compact_write_opts()).unwrap();
-    dw.write_tree(&dt_tape, dt_facts.as_ref(), &mut dt_out)
-        .unwrap();
     assert_eq!(
-        String::from_utf8(dt_out).unwrap(),
+        render_tree(
+            FormatId::Xml,
+            compact_write_opts(),
+            &dt_tape,
+            dt_facts.as_ref()
+        ),
         "<!DOCTYPE html><html/>\n"
     );
 }
@@ -438,23 +491,7 @@ fn xml_refuses_empty_list_and_illegal_control_chars() {
         ..XmlWriteOptions::default()
     })
     .unwrap();
-    let batch = VectorBatch::dense(
-        vec![
-            ColumnVector::new(LogicalType::Int32, ColumnData::FlatI32(vec![1, 2])),
-            ColumnVector::new(
-                LogicalType::Utf8,
-                ColumnData::StringView {
-                    views: vec![
-                        StringView::new_inline(b"a<b"),
-                        StringView::new_inline(b"c&d"),
-                    ],
-                    buffers: BufferBackingList::Empty,
-                },
-            ),
-        ],
-        2,
-        0,
-    );
+    let batch = VectorBatch::dense(vec![col_i32(vec![1, 2]), col_utf8(&["a<b", "c&d"])], 2, 0);
     bw.begin(&["id", "val"], &[], &mut bout).unwrap();
     bw.write_batch(&batch, &mut bout).unwrap();
     bw.finish(&mut bout).unwrap();
@@ -582,19 +619,7 @@ fn build_all_types_batch(start: usize, count: usize) -> VectorBatch<'static> {
     let _ = var_bufs.push(BufferBacking::from_vec(var_buf));
     let var_col = VariantColumn::from_parts(var_meta, var_views, var_bufs);
 
-    let dict_vals = Arc::new(ColumnVector::new(
-        LogicalType::Utf8,
-        ColumnData::StringView {
-            views: vec![
-                StringView::new_inline(b"alpha"),
-                StringView::new_inline(b"beta"),
-                StringView::new_inline(b"gamma"),
-                StringView::new_inline(b"delta"),
-                StringView::new_inline(b"epsilon"),
-            ],
-            buffers: BufferBackingList::Empty,
-        },
-    ));
+    let dict_vals = Arc::new(col_utf8(&["alpha", "beta", "gamma", "delta", "epsilon"]));
 
     VectorBatch::dense(
         vec![
@@ -604,10 +629,10 @@ fn build_all_types_batch(start: usize, count: usize) -> VectorBatch<'static> {
                 ColumnData::FlatI32(i32_vals),
                 Some(null_half.clone()),
             ),
-            ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(i64_vals)),
-            ColumnVector::new(LogicalType::UInt64, ColumnData::FlatU64(u64_vals)),
-            ColumnVector::new(LogicalType::Float64, ColumnData::FlatF64(f32_vals)),
-            ColumnVector::new(LogicalType::Float64, ColumnData::FlatF64(f64_vals)),
+            col_i64(i64_vals),
+            col_u64(u64_vals),
+            col_f64(f32_vals),
+            col_f64(f64_vals),
             ColumnVector::with_validity(
                 LogicalType::Utf8,
                 ColumnData::StringView {
@@ -652,16 +677,7 @@ fn build_all_types_batch(start: usize, count: usize) -> VectorBatch<'static> {
                 },
                 ColumnData::FlatI128(dec128_vals),
             ),
-            ColumnVector::new(
-                LogicalType::Dict {
-                    key_bits: 16,
-                    value_type: Box::new(LogicalType::Utf8),
-                },
-                ColumnData::Dictionary {
-                    keys: DictKeys::U16(dict_keys),
-                    values: dict_vals,
-                },
-            ),
+            col_dict_u16(dict_keys, dict_vals),
             ColumnVector::new(LogicalType::Variant, ColumnData::Variant(Box::new(var_col))),
             ColumnVector::with_validity(
                 LogicalType::Int32,
@@ -702,25 +718,23 @@ fn parquet_all_types_codecs_nulls_multi_rg_dict_and_duckdb_oracle() {
         ("gzip", CompressionCodec::Gzip),
         ("zstd", CompressionCodec::Zstd),
     ] {
-        let mut out = Vec::new();
-        let mut writer = ParquetBatchWriter::with_options(ParquetWriteOptions {
-            row_group_rows: 180,
-            page_rows: 60,
-            compression: codec,
-            dictionary_encoding: true,
-            write_page_index: true,
-            float32_columns: vec![4],
-            ..ParquetWriteOptions::default()
-        })
-        .unwrap();
-
         let b0 = build_all_types_batch(0, 250);
         let b1 = build_all_types_batch(250, 250);
         let schema: Vec<LogicalType> = b0.columns.iter().map(|c| c.logical_type.clone()).collect();
-        writer.begin(&col_names, &schema, &mut out).unwrap();
-        writer.write_batch(&b0, &mut out).unwrap();
-        writer.write_batch(&b1, &mut out).unwrap();
-        let report = writer.finish(&mut out).unwrap();
+        let (out, report) = write_pq_bytes(
+            ParquetWriteOptions {
+                row_group_rows: 180,
+                page_rows: 60,
+                compression: codec,
+                dictionary_encoding: true,
+                write_page_index: true,
+                float32_columns: vec![4],
+                ..ParquetWriteOptions::default()
+            },
+            &col_names,
+            &schema,
+            &[&b0, &b1],
+        );
         assert_eq!(report.bytes_written as usize, out.len());
 
         // 1. Read back with stury ParquetSource.
@@ -878,28 +892,21 @@ fn parquet_page_index_pruning_and_make_batch_writer() {
     // Write 1,000 sorted rows into 1 row group with 10 pages (100 rows/page).
     let n = 1000usize;
     let ids: Vec<i64> = (0..n as i64).collect();
-    let batch = VectorBatch::dense(
-        vec![ColumnVector::new(
-            LogicalType::Int64,
-            ColumnData::FlatI64(ids),
-        )],
-        n,
-        0,
-    );
+    let batch = VectorBatch::dense(vec![col_i64(ids)], n, 0);
 
-    let mut out = Vec::new();
-    let mut w = ParquetBatchWriter::with_options(ParquetWriteOptions {
-        row_group_rows: 1000,
-        page_rows: 100,
-        compression: CompressionCodec::Snappy,
-        dictionary_encoding: false,
-        write_page_index: true,
-        ..ParquetWriteOptions::default()
-    })
-    .unwrap();
-    w.begin(&["id"], &[LogicalType::Int64], &mut out).unwrap();
-    w.write_batch(&batch, &mut out).unwrap();
-    w.finish(&mut out).unwrap();
+    let (out, _) = write_pq_bytes(
+        ParquetWriteOptions {
+            row_group_rows: 1000,
+            page_rows: 100,
+            compression: CompressionCodec::Snappy,
+            dictionary_encoding: false,
+            write_page_index: true,
+            ..ParquetWriteOptions::default()
+        },
+        &["id"],
+        &[LogicalType::Int64],
+        &[&batch],
+    );
 
     // Query with selective predicate `id >= 850 AND id < 860` -> must prune >= 8 of 10 pages!
     let tmp = TempFileGuard::parquet("page_index_prune");
@@ -936,41 +943,12 @@ fn parquet_page_index_pruning_and_make_batch_writer() {
     bw.begin(&["id"], &[LogicalType::Int64], &mut out2).unwrap();
     bw.write_batch(&batch, &mut out2).unwrap();
     bw.finish(&mut out2).unwrap();
-    let r2: Arc<dyn ReadAt> = Arc::new(OwnedReadAt::new(out2.into()));
-    let got2 = read_parquet_batches(r2, None, Vec::new(), &InlineExecutor, &NeverCancel).unwrap();
-    assert_eq!(collect_rows(&got2).len(), 1000);
+    assert_eq!(read_pq_rows(out2).len(), 1000);
 }
 
 // ============================================================================
 // 4. Streaming ChunkTranscoder & TranscodingReader Split-Boundary Conformance
 // ============================================================================
-
-fn encode_utf16(s: &str, be: bool, with_bom: bool) -> Vec<u8> {
-    let mut out = Vec::new();
-    if with_bom {
-        out.extend_from_slice(if be { &[0xFE, 0xFF] } else { &[0xFF, 0xFE] });
-    }
-    for u in s.encode_utf16() {
-        out.extend_from_slice(&if be { u.to_be_bytes() } else { u.to_le_bytes() });
-    }
-    out
-}
-
-fn encode_utf32(s: &str, be: bool, with_bom: bool) -> Vec<u8> {
-    let mut out = Vec::new();
-    if with_bom {
-        out.extend_from_slice(if be {
-            &[0x00, 0x00, 0xFE, 0xFF]
-        } else {
-            &[0xFF, 0xFE, 0x00, 0x00]
-        });
-    }
-    for ch in s.chars() {
-        let u = ch as u32;
-        out.extend_from_slice(&if be { u.to_be_bytes() } else { u.to_le_bytes() });
-    }
-    out
-}
 
 #[test]
 fn chunk_transcoder_all_encodings_and_chunk_sizes_1_to_17() {
@@ -1186,34 +1164,6 @@ fn make_batch(columns: Vec<ColumnVector<'static>>, raw_len: usize) -> VectorBatc
     VectorBatch::dense(columns, raw_len, 0)
 }
 
-fn make_str_col(lt: LogicalType, items: &[Option<&[u8]>]) -> ColumnVector<'static> {
-    let mut raw = Vec::new();
-    let mut views = Vec::with_capacity(items.len());
-    let mut val = ValidityBitmap::all_valid(items.len());
-    let mut has_null = false;
-    for (i, item) in items.iter().enumerate() {
-        if let Some(b) = item {
-            let off = raw.len() as u32;
-            raw.extend_from_slice(b);
-            views.push(StringView::try_from_slice(b, 0, off).unwrap());
-        } else {
-            views.push(StringView::new_inline(b""));
-            val.set_null(i);
-            has_null = true;
-        }
-    }
-    let mut bufs = BufferBackingList::new();
-    let _ = bufs.push(BufferBacking::from_vec(raw));
-    ColumnVector::with_validity(
-        lt,
-        ColumnData::StringView {
-            views,
-            buffers: bufs,
-        },
-        has_null.then_some(val),
-    )
-}
-
 #[test]
 fn parquet_rle_hybrid_non_aligned_prefix_before_run_roundtrips_duckdb() {
     // 14 rows: def_levels = [1,0,1,0,1, 1×9] (prefix len 4 + run len 10 < 8+4)
@@ -1235,31 +1185,23 @@ fn parquet_rle_hybrid_non_aligned_prefix_before_run_roundtrips_duckdb() {
                     ColumnData::FlatI32(int_vals),
                     Some(vb),
                 ),
-                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(dict_vals.clone())),
+                col_i64(dict_vals.clone()),
             ],
             rows,
         );
 
-        let mut pq_bytes = Vec::new();
-        let mut w = ParquetBatchWriter::with_options(ParquetWriteOptions {
-            dictionary_encoding: true,
-            compression: CompressionCodec::Uncompressed,
-            ..ParquetWriteOptions::default()
-        })
-        .unwrap();
-        w.begin(
+        let (pq_bytes, _) = write_pq_bytes(
+            ParquetWriteOptions {
+                dictionary_encoding: true,
+                compression: CompressionCodec::Uncompressed,
+                ..ParquetWriteOptions::default()
+            },
             &["nullable_i", "dict_v"],
             &[LogicalType::Int32, LogicalType::Int64],
-            &mut pq_bytes,
-        )
-        .unwrap();
-        w.write_batch(&batch, &mut pq_bytes).unwrap();
-        w.finish(&mut pq_bytes).unwrap();
+            &[&batch],
+        );
 
-        let reader: Arc<dyn ReadAt> = Arc::new(OwnedReadAt::new(pq_bytes.clone().into()));
-        let batches =
-            read_parquet_batches(reader, None, Vec::new(), &InlineExecutor, &NeverCancel).unwrap();
-        let got = collect_rows(&batches);
+        let got = read_pq_rows(pq_bytes.clone());
         assert_eq!(got.len(), rows);
         for (r, row) in got.iter().enumerate() {
             let want_i = if r == 1 || r == 3 {
@@ -1317,25 +1259,21 @@ fn parquet_all_null_page_inside_dictionary_row_group_reads_in_duckdb() {
             }
         })
         .collect();
-    let batch = make_batch(vec![make_str_col(LogicalType::Utf8, &items)], 30);
+    let batch = make_batch(vec![col_bytes_view(LogicalType::Utf8, &items)], 30);
 
-    let mut pq_bytes = Vec::new();
-    let mut w = ParquetBatchWriter::with_options(ParquetWriteOptions {
-        page_rows: 10,
-        dictionary_encoding: true,
-        compression: CompressionCodec::Snappy,
-        ..ParquetWriteOptions::default()
-    })
-    .unwrap();
-    w.begin(&["s"], &[LogicalType::Utf8], &mut pq_bytes)
-        .unwrap();
-    w.write_batch(&batch, &mut pq_bytes).unwrap();
-    w.finish(&mut pq_bytes).unwrap();
+    let (pq_bytes, _) = write_pq_bytes(
+        ParquetWriteOptions {
+            page_rows: 10,
+            dictionary_encoding: true,
+            compression: CompressionCodec::Snappy,
+            ..ParquetWriteOptions::default()
+        },
+        &["s"],
+        &[LogicalType::Utf8],
+        &[&batch],
+    );
 
-    let reader: Arc<dyn ReadAt> = Arc::new(OwnedReadAt::new(pq_bytes.clone().into()));
-    let batches =
-        read_parquet_batches(reader, None, Vec::new(), &InlineExecutor, &NeverCancel).unwrap();
-    let got = collect_rows(&batches);
+    let got = read_pq_rows(pq_bytes.clone());
     assert_eq!(got.len(), 30);
     for (r, row) in got.iter().enumerate() {
         if (10..20).contains(&r) {
@@ -1382,18 +1320,17 @@ fn parquet_decimal_flat_i128_schema_validation_and_truncated_stats() {
                 },
                 ColumnData::FlatI128(vec![123_456_789_012i128, -987_654_321_098]),
             ),
-            make_str_col(
+            col_bytes_view(
                 LogicalType::Utf8,
                 &[Some(long_a.as_bytes()), Some(long_b.as_bytes())],
             ),
-            make_str_col(LogicalType::Binary, &[Some(&bin_ff), Some(&bin_aa)]),
+            col_bytes_view(LogicalType::Binary, &[Some(&bin_ff), Some(&bin_aa)]),
         ],
         2,
     );
 
-    let mut pq_bytes = Vec::new();
-    let mut w = ParquetBatchWriter::new(WriteOptions::default()).unwrap();
-    w.begin(
+    let (pq_bytes, _) = write_pq_bytes(
+        ParquetWriteOptions::default(),
         &["d32", "d64", "txt", "bin"],
         &[
             LogicalType::Decimal {
@@ -1407,11 +1344,8 @@ fn parquet_decimal_flat_i128_schema_validation_and_truncated_stats() {
             LogicalType::Utf8,
             LogicalType::Binary,
         ],
-        &mut pq_bytes,
-    )
-    .unwrap();
-    w.write_batch(&batch, &mut pq_bytes).unwrap();
-    w.finish(&mut pq_bytes).unwrap();
+        &[&batch],
+    );
 
     let reader: Arc<dyn ReadAt> = Arc::new(OwnedReadAt::new(pq_bytes.clone().into()));
     let src = ParquetSource::new(Arc::clone(&reader), None, Vec::new(), None).unwrap();
@@ -1477,20 +1411,8 @@ fn parquet_decimal_flat_i128_schema_validation_and_truncated_stats() {
     // Cross-batch schema mismatch (Int64 -> Float64) must return Err.
     let mut out = Vec::new();
     let mut mw = ParquetBatchWriter::new(WriteOptions::default()).unwrap();
-    let b_i64 = make_batch(
-        vec![ColumnVector::new(
-            LogicalType::Int64,
-            ColumnData::FlatI64(vec![42i64]),
-        )],
-        1,
-    );
-    let b_f64 = make_batch(
-        vec![ColumnVector::new(
-            LogicalType::Float64,
-            ColumnData::FlatF64(vec![1.5f64]),
-        )],
-        1,
-    );
+    let b_i64 = make_batch(vec![col_i64(vec![42i64])], 1);
+    let b_f64 = make_batch(vec![col_f64(vec![1.5f64])], 1);
     mw.write_batch(&b_i64, &mut out).unwrap();
     assert!(mw.write_batch(&b_f64, &mut out).is_err());
 
@@ -1527,14 +1449,13 @@ fn yaml_block_scalar_root_doc_markers_and_custom_indents() {
             .unwrap();
         w.finish(&mut out).unwrap();
         let rendered = String::from_utf8(out).unwrap();
-        let cst =
-            parse_yaml_cst(SourceBuf::from_utf8(rendered.as_bytes().to_vec()).unwrap()).unwrap();
-        let (tape, _, _) = project_yaml_tape(&cst).unwrap();
-        assert_eq!(
-            tape.to_scalar(0),
-            ScalarValue::Utf8(s.into()),
-            "root scalar mismatch for {s:?}:\n{rendered}"
-        );
+        yaml_parse_project(&rendered, |tape, _| {
+            assert_eq!(
+                tape.to_scalar(0),
+                ScalarValue::Utf8(s.into()),
+                "root scalar mismatch for {s:?}:\n{rendered}"
+            );
+        });
     }
 
     // Custom indentation steps (`indent: 1`, `2`, `4`, `7`) must preserve exact leading spaces.
@@ -1544,12 +1465,9 @@ fn yaml_block_scalar_root_doc_markers_and_custom_indents() {
             ScalarValue::Utf8("  hello\nworld".into()),
         )]);
         let mut out = Vec::new();
-        let mut w = YamlWriter::new({
-            let mut __o = WriteOptions::default();
-            __o.indent = indent;
-            __o
-        })
-        .unwrap();
+        let mut opts = WriteOptions::default();
+        opts.indent = indent;
+        let mut w = YamlWriter::new(opts).unwrap();
         w.write_scalar(&val, &mut out).unwrap();
         w.finish(&mut out).unwrap();
         let rendered = String::from_utf8(out).unwrap();
@@ -1563,13 +1481,8 @@ fn yaml_block_scalar_root_doc_markers_and_custom_indents() {
 
 #[test]
 fn yaml_xml_element_conversion_nested_block_mappings() {
-    let xml = b"<root><a><b>1</b><c>2</c></a></root>";
-    let (tape, _) = parse_xml_to_tape(xml).unwrap();
-    let mut out = Vec::new();
-    let mut w = YamlWriter::new(WriteOptions::default()).unwrap();
-    w.write_tree(&tape, None, &mut out).unwrap();
-    w.finish(&mut out).unwrap();
-    let rendered = String::from_utf8(out).unwrap();
+    let (tape, _) = parse_xml_to_tape(b"<root><a><b>1</b><c>2</c></a></root>").unwrap();
+    let rendered = render_tree(FormatId::Yaml, WriteOptions::default(), &tape, None);
     assert_eq!(
         yaml_to_json(&rendered),
         r#"{"a": {"b": "1", "c": "2"}}"#,
@@ -1577,18 +1490,11 @@ fn yaml_xml_element_conversion_nested_block_mappings() {
     );
 
     // Repeated nested element list with custom indent != 2.
-    let xml_list = b"<root><a><b>1</b><c>2</c></a><a><b>3</b><c>4</c></a></root>";
-    let (tape_list, _) = parse_xml_to_tape(xml_list).unwrap();
-    let mut out_list = Vec::new();
-    let mut w4 = YamlWriter::new({
-        let mut __o = WriteOptions::default();
-        __o.indent = 4;
-        __o
-    })
-    .unwrap();
-    w4.write_tree(&tape_list, None, &mut out_list).unwrap();
-    w4.finish(&mut out_list).unwrap();
-    let rendered_list = String::from_utf8(out_list).unwrap();
+    let (tape_list, _) =
+        parse_xml_to_tape(b"<root><a><b>1</b><c>2</c></a><a><b>3</b><c>4</c></a></root>").unwrap();
+    let mut opts4 = WriteOptions::default();
+    opts4.indent = 4;
+    let rendered_list = render_tree(FormatId::Yaml, opts4, &tape_list, None);
     assert_eq!(
         yaml_to_json(&rendered_list),
         r#"{"a": [{"b": "1", "c": "2"}, {"b": "3", "c": "4"}]}"#,
@@ -1598,7 +1504,7 @@ fn yaml_xml_element_conversion_nested_block_mappings() {
 
 #[test]
 fn yaml_anchor_tag_validation_and_cr_comment_sanitization() {
-    use stury::model::facts::{FactKind, TreeFacts};
+    use stury::model::facts::FactKind;
 
     let tape = stury::formats::json::build(br#"{"a":1}"#).unwrap();
 
@@ -1607,11 +1513,9 @@ fn yaml_anchor_tag_validation_and_cr_comment_sanitization() {
         let mut facts = TreeFacts::new();
         let sp = facts.push_arena(bad_anchor).unwrap();
         facts.push(2, FactKind::YamlAnchor(sp));
-        let mut out = Vec::new();
-        let mut w = YamlWriter::new(WriteOptions::default()).unwrap();
         assert!(
             matches!(
-                w.write_tree(&tape, Some(&facts), &mut out),
+                render_yaml_with(YamlWriteOptions::default(), &tape, Some(&facts)),
                 Err(WriteError::UnsupportedValue(_))
             ),
             "expected anchor rejection for {bad_anchor:?}"
@@ -1621,11 +1525,9 @@ fn yaml_anchor_tag_validation_and_cr_comment_sanitization() {
         let mut facts = TreeFacts::new();
         let sp = facts.push_arena(bad_tag).unwrap();
         facts.push(2, FactKind::YamlTag(sp));
-        let mut out = Vec::new();
-        let mut w = YamlWriter::new(WriteOptions::default()).unwrap();
         assert!(
             matches!(
-                w.write_tree(&tape, Some(&facts), &mut out),
+                render_yaml_with(YamlWriteOptions::default(), &tape, Some(&facts)),
                 Err(WriteError::UnsupportedValue(_))
             ),
             "expected tag rejection for {bad_tag:?}"
@@ -1636,11 +1538,12 @@ fn yaml_anchor_tag_validation_and_cr_comment_sanitization() {
     let mut cfacts = TreeFacts::new();
     let csp = cfacts.push_arena(b"# safe\rinjected: 999").unwrap();
     cfacts.push(0, FactKind::Comment(csp));
-    let mut out = Vec::new();
-    let mut w = YamlWriter::new(WriteOptions::default()).unwrap();
-    w.write_tree(&tape, Some(&cfacts), &mut out).unwrap();
-    w.finish(&mut out).unwrap();
-    let rendered = String::from_utf8(out).unwrap();
+    let rendered = render_tree(
+        FormatId::Yaml,
+        WriteOptions::default(),
+        &tape,
+        Some(&cfacts),
+    );
     assert!(!rendered.contains('\r'), "bare CR leaked:\n{rendered}");
     assert_eq!(yaml_to_json(&rendered), r#"{"a": 1}"#);
 }
@@ -1649,18 +1552,19 @@ fn yaml_anchor_tag_validation_and_cr_comment_sanitization() {
 fn yaml_sort_keys_redefined_anchors_facts_policy_batch_and_complex_keys() {
     // Redefined anchor under `sort_keys: true` must NOT alias the earlier anchor definition.
     let redef = "a: &x 1\nc: &x 2\nb: *x\n";
-    let cst = parse_yaml_cst(SourceBuf::from_utf8(redef.as_bytes().to_vec()).unwrap()).unwrap();
-    let (tape, facts, _) = project_yaml_tape(&cst).unwrap();
-    let mut out = Vec::new();
-    let mut w = YamlWriter::new({
-        let mut __o = WriteOptions::default();
-        __o.sort_keys = true;
-        __o
-    })
-    .unwrap();
-    let rep = w.write_tree(&tape, facts.as_ref(), &mut out).unwrap();
-    w.finish(&mut out).unwrap();
-    let rendered = String::from_utf8(out).unwrap();
+    let (rendered, rep) = yaml_parse_project(redef, |tape, facts| {
+        let mut base = WriteOptions::default();
+        base.sort_keys = true;
+        render_yaml_with(
+            YamlWriteOptions {
+                base,
+                ..YamlWriteOptions::default()
+            },
+            tape,
+            facts,
+        )
+        .unwrap()
+    });
     assert!(rep.dropped_facts.contains(FactMask::YAML_ALIAS));
     assert_eq!(
         yaml_to_json(&rendered),
@@ -1669,59 +1573,51 @@ fn yaml_sort_keys_redefined_anchors_facts_policy_batch_and_complex_keys() {
     );
 
     // Compact mode drops comments -> `dropped_facts` records COMMENT and `FactsPolicy::Refuse` errs.
-    let ccst =
-        parse_yaml_cst(SourceBuf::from_utf8(b"# important comment\na: 1\n".to_vec()).unwrap())
-            .unwrap();
-    let (ctape, cfacts, _) = project_yaml_tape(&ccst).unwrap();
-    let drep = YamlWriter::new(compact_write_opts())
-        .unwrap()
-        .write_tree(&ctape, cfacts.as_ref(), &mut Vec::new())
+    yaml_parse_project("# important comment\na: 1\n", |ctape, cfacts| {
+        let (_, drep) = render_yaml_with(
+            YamlWriteOptions {
+                base: compact_write_opts(),
+                ..YamlWriteOptions::default()
+            },
+            ctape,
+            cfacts,
+        )
         .unwrap();
-    assert!(drep.dropped_facts.contains(FactMask::COMMENT));
+        assert!(drep.dropped_facts.contains(FactMask::COMMENT));
 
-    let mut wr = YamlWriter::with_options(YamlWriteOptions {
-        base: compact_write_opts(),
-        facts_policy: FactsPolicy::Refuse,
-        ..YamlWriteOptions::default()
-    })
-    .unwrap();
-    assert!(
-        wr.write_tree(&ctape, cfacts.as_ref(), &mut Vec::new())
+        assert!(
+            render_yaml_with(
+                YamlWriteOptions {
+                    base: compact_write_opts(),
+                    facts_policy: FactsPolicy::Refuse,
+                    ..YamlWriteOptions::default()
+                },
+                ctape,
+                cfacts,
+            )
             .is_err()
-    );
+        );
+    });
 
     // YamlBatchWriter with Constant(List) and Dictionary(Constant(Struct)) must emit valid block YAML.
-    let const_list = ColumnVector::new(
+    let const_list = col_const(
         LogicalType::List(Box::new(LogicalType::Int64)),
-        ColumnData::Constant {
-            value: ScalarValue::List(vec![ScalarValue::Int64(1), ScalarValue::Int64(2)]),
-            len: 1,
-        },
+        ScalarValue::List(vec![ScalarValue::Int64(1), ScalarValue::Int64(2)]),
+        1,
     );
-    let dict_vals = Arc::new(ColumnVector::new(
+    let dict_vals = Arc::new(col_const(
         LogicalType::Struct(vec![("x".into(), LogicalType::Int64)].into()),
-        ColumnData::Constant {
-            value: ScalarValue::Struct(vec![("x".into(), ScalarValue::Int64(9))]),
-            len: 1,
-        },
+        ScalarValue::Struct(vec![("x".into(), ScalarValue::Int64(9))]),
+        1,
     ));
-    let dict_col = ColumnVector::new(
-        LogicalType::Dict {
-            key_bits: 16,
-            value_type: Box::new(dict_vals.logical_type.clone()),
-        },
-        ColumnData::Dictionary {
-            keys: DictKeys::U16(vec![0u16]),
-            values: dict_vals,
-        },
+    let batch = make_batch(vec![const_list, col_dict_u16(vec![0u16], dict_vals)], 1);
+    let brendered = render_batch(
+        FormatId::Yaml,
+        WriteOptions::default(),
+        &["xs", "obj"],
+        &[],
+        &batch,
     );
-    let batch = make_batch(vec![const_list, dict_col], 1);
-    let mut bout = Vec::new();
-    let mut bw = YamlBatchWriter::new(WriteOptions::default()).unwrap();
-    bw.begin(&["xs", "obj"], &[], &mut bout).unwrap();
-    bw.write_batch(&batch, &mut bout).unwrap();
-    bw.finish(&mut bout).unwrap();
-    let brendered = String::from_utf8(bout).unwrap();
     assert_eq!(
         yaml_to_json(&brendered),
         r#"{"xs": [1, 2], "obj": {"x": 9}}"#,
@@ -1732,11 +1628,7 @@ fn yaml_sort_keys_redefined_anchors_facts_policy_batch_and_complex_keys() {
     let long_key = "k".repeat(1100);
     let long_json = format!(r#"{{"{long_key}": 7}}"#);
     let long_tape = stury::formats::json::build(long_json.as_bytes()).unwrap();
-    let mut lout = Vec::new();
-    let mut lw = YamlWriter::new(WriteOptions::default()).unwrap();
-    lw.write_tree(&long_tape, None, &mut lout).unwrap();
-    lw.finish(&mut lout).unwrap();
-    let lrendered = String::from_utf8(lout).unwrap();
+    let lrendered = render_tree(FormatId::Yaml, WriteOptions::default(), &long_tape, None);
     assert!(
         lrendered.starts_with("? "),
         "expected explicit `? ` key:\n{lrendered}"
@@ -1744,16 +1636,9 @@ fn yaml_sort_keys_redefined_anchors_facts_policy_batch_and_complex_keys() {
     assert_eq!(yaml_to_json(&lrendered), format!(r#"{{"{long_key}": 7}}"#));
 
     // Alias key preserved when anchor precedes key (with space before `:` per YAML 1.2 ns-anchor-char).
-    let alias_key_yaml = "base: &k mykey\n*k : 42\n";
-    let ak_cst =
-        parse_yaml_cst(SourceBuf::from_utf8(alias_key_yaml.as_bytes().to_vec()).unwrap()).unwrap();
-    let (ak_tape, ak_facts, _) = project_yaml_tape(&ak_cst).unwrap();
-    let mut ak_out = Vec::new();
-    let mut akw = YamlWriter::new(WriteOptions::default()).unwrap();
-    akw.write_tree(&ak_tape, ak_facts.as_ref(), &mut ak_out)
-        .unwrap();
-    akw.finish(&mut ak_out).unwrap();
-    let ak_rendered = String::from_utf8(ak_out).unwrap();
+    let ak_rendered = yaml_parse_project("base: &k mykey\n*k : 42\n", |tape, facts| {
+        render_tree(FormatId::Yaml, WriteOptions::default(), tape, facts)
+    });
     assert!(
         ak_rendered.contains("*k :"),
         "expected alias key:\n{ak_rendered}"
@@ -1766,17 +1651,12 @@ fn yaml_sort_keys_redefined_anchors_facts_policy_batch_and_complex_keys() {
 
 #[test]
 fn xml_ncname_validation_root_cardinality_attrs_cdata_space_and_nested_lists() {
-    use stury::model::cst::source::SpanRef;
-    use stury::model::cst::tree::CstBuilder;
-    use stury::model::cst::{SyntaxKind, TokenKind};
-    use stury::model::facts::{FactKind, TreeFacts};
+    use stury::model::facts::FactKind;
 
     // Data mode & options & batch columns must reject prefixed / xmlns: names (require NCName).
     for bad_json in [br#"{"a:b":1}"#.as_slice(), br#"{"xmlns:foo":1}"#] {
         let tape = stury::formats::json::build(bad_json).unwrap();
-        let mut out = Vec::new();
-        let mut w = XmlWriter::new(WriteOptions::default()).unwrap();
-        assert!(w.write_tree(&tape, None, &mut out).is_err());
+        assert!(render_xml_with(XmlWriteOptions::default(), &tape, None).is_err());
     }
     assert!(
         XmlWriter::with_options(XmlWriteOptions {
@@ -1813,10 +1693,8 @@ fn xml_ncname_validation_root_cardinality_attrs_cdata_space_and_nested_lists() {
                 &stury::formats::html::HtmlParseOptions::default(),
             )
             .unwrap();
-            let mut out_h = Vec::new();
-            let mut wh = XmlWriter::new(WriteOptions::default()).unwrap();
             assert!(
-                wh.write_tree(&frag.tape, frag.facts.as_ref(), &mut out_h)
+                render_xml_with(XmlWriteOptions::default(), &frag.tape, frag.facts.as_ref())
                     .is_err(),
                 "expected XML refusal for HTML fragment: {}",
                 String::from_utf8_lossy(html)
@@ -1825,59 +1703,9 @@ fn xml_ncname_validation_root_cardinality_attrs_cdata_space_and_nested_lists() {
     }
 
     // Invalid DOCTYPE injection must be refused.
-    let raw_bad_dt = b"<!DOCTYPE root><injected/><root/>";
-    let mut db = CstBuilder::new(
-        FormatId::Xml,
-        SourceBuf::from_utf8(raw_bad_dt.to_vec()).unwrap(),
-    );
-    db.start_node(SyntaxKind::XML_DOCUMENT, 0, 0).unwrap();
-    db.start_node(SyntaxKind::XML_DOCTYPE, 0, 0).unwrap();
-    db.push_token(
-        TokenKind::DIRECTIVE,
-        0,
-        SpanRef::source(0, 26).unwrap(),
-        &[],
-        &[],
-    )
-    .unwrap();
-    db.finish_node().unwrap();
-    db.start_node(SyntaxKind::XML_ELEMENT, 0, 0).unwrap();
-    db.start_node(SyntaxKind::XML_EMPTY_TAG, 0, 0).unwrap();
-    db.push_token(
-        TokenKind::PUNCT,
-        0,
-        SpanRef::source(26, 1).unwrap(),
-        &[],
-        &[],
-    )
-    .unwrap();
-    db.push_token(
-        TokenKind::IDENT,
-        0,
-        SpanRef::source(27, 4).unwrap(),
-        &[],
-        &[],
-    )
-    .unwrap();
-    db.push_token(
-        TokenKind::PUNCT,
-        0,
-        SpanRef::source(31, 2).unwrap(),
-        &[],
-        &[],
-    )
-    .unwrap();
-    db.finish_node().unwrap();
-    db.finish_node().unwrap();
-    db.finish_node().unwrap();
-    let dtree = db.finish().unwrap();
+    let dtree = make_doctype_tree(b"<!DOCTYPE root><injected/>", b"root");
     let (dtape, dfacts, _) = project_xml_tape(&dtree).unwrap();
-    let mut out_dt = Vec::new();
-    let mut wdt = XmlWriter::new(WriteOptions::default()).unwrap();
-    assert!(
-        wdt.write_tree(&dtape, dfacts.as_ref(), &mut out_dt)
-            .is_err()
-    );
+    assert!(render_xml_with(XmlWriteOptions::default(), &dtape, dfacts.as_ref()).is_err());
 
     // Nested lists `{"m": [[1, 2], [3, 4]]}` must preserve 2D structure, not flatten to 4 `<m>`s.
     let nested_tape = stury::formats::json::build(br#"{"m":[[1,2],[3,4]]}"#).unwrap();
@@ -1913,11 +1741,12 @@ fn xml_ncname_validation_root_cardinality_attrs_cdata_space_and_nested_lists() {
         .unwrap() as u32;
     let sp = cr_facts.push_arena(b"a\rb").unwrap();
     cr_facts.push(text_idx, FactKind::XmlCdata(sp));
-    let mut out_cr = Vec::new();
-    let mut wcr = XmlWriter::new(WriteOptions::default()).unwrap();
-    wcr.write_tree(&cr_tape, Some(&cr_facts), &mut out_cr)
-        .unwrap();
-    let rendered_cr = String::from_utf8(out_cr).unwrap();
+    let rendered_cr = render_tree(
+        FormatId::Xml,
+        WriteOptions::default(),
+        &cr_tape,
+        Some(&cr_facts),
+    );
     assert!(
         !rendered_cr.contains("<![CDATA["),
         "raw CR in CDATA:\n{rendered_cr}"
@@ -1928,15 +1757,12 @@ fn xml_ncname_validation_root_cardinality_attrs_cdata_space_and_nested_lists() {
     );
 
     // `xml:space="preserve"` keeps whitespace-only text nodes in pretty mode.
-    let ws_xml = b"<pre xml:space=\"preserve\">   <b>x</b>   </pre>";
-    let ws_cst = parse_xml_cst(SourceBuf::from_utf8(ws_xml.to_vec()).unwrap()).unwrap();
-    let (ws_tape, ws_facts, _) = project_xml_tape(&ws_cst).unwrap();
-    let mut out_ws = Vec::new();
-    let mut wws = XmlWriter::new(WriteOptions::default()).unwrap();
-    wws.write_tree(&ws_tape, ws_facts.as_ref(), &mut out_ws)
-        .unwrap();
+    let rendered_ws = xml_parse_project(
+        b"<pre xml:space=\"preserve\">   <b>x</b>   </pre>",
+        |tape, facts| render_tree(FormatId::Xml, WriteOptions::default(), tape, facts),
+    );
     assert_eq!(
-        String::from_utf8(out_ws).unwrap().trim(),
+        rendered_ws.trim(),
         "<pre xml:space=\"preserve\">   <b>x</b>   </pre>"
     );
 
@@ -2007,7 +1833,7 @@ fn chunk_transcoder_utf8_maximal_subpart_and_builder_state() {
 
 #[test]
 fn yaml_strict_tag_validation_and_xml_comment_facts_policy() {
-    use stury::model::facts::{FactKind, TreeFacts};
+    use stury::model::facts::FactKind;
 
     let tape = stury::formats::json::build(br#"{"a":1}"#).unwrap();
 
@@ -2033,11 +1859,9 @@ fn yaml_strict_tag_validation_and_xml_comment_facts_policy() {
         let mut facts = TreeFacts::new();
         let sp = facts.push_arena(bad_tag).unwrap();
         facts.push(2, FactKind::YamlTag(sp));
-        let mut out = Vec::new();
-        let mut w = YamlWriter::new(WriteOptions::default()).unwrap();
         assert!(
             matches!(
-                w.write_tree(&tape, Some(&facts), &mut out),
+                render_yaml_with(YamlWriteOptions::default(), &tape, Some(&facts)),
                 Err(WriteError::UnsupportedValue(_))
             ),
             "expected strict YAML 1.2 tag rejection for {:?}",
@@ -2055,11 +1879,7 @@ fn yaml_strict_tag_validation_and_xml_comment_facts_policy() {
         let mut facts = TreeFacts::new();
         let sp = facts.push_arena(good_tag).unwrap();
         facts.push(2, FactKind::YamlTag(sp));
-        let mut out = Vec::new();
-        let mut w = YamlWriter::new(WriteOptions::default()).unwrap();
-        w.write_tree(&tape, Some(&facts), &mut out).unwrap();
-        w.finish(&mut out).unwrap();
-        let rendered = String::from_utf8(out).unwrap();
+        let rendered = render_tree(FormatId::Yaml, WriteOptions::default(), &tape, Some(&facts));
         assert!(
             parse_yaml_cst(SourceBuf::from_utf8(rendered.as_bytes().to_vec()).unwrap()).is_ok(),
             "valid tag {:?} failed to re-parse:\n{rendered}",
@@ -2072,10 +1892,10 @@ fn yaml_strict_tag_validation_and_xml_comment_facts_policy() {
         let mut facts = TreeFacts::new();
         let sp = facts.push_arena(b"!e!foo").unwrap();
         facts.push(2, FactKind::YamlTag(sp));
-        let mut out = Vec::new();
-        let mut w = YamlWriter::new(WriteOptions::default()).unwrap();
-        w.write_tree(&tape, Some(&facts), &mut out).unwrap();
-        assert!(String::from_utf8(out).unwrap().contains("!e!foo"));
+        assert!(
+            render_tree(FormatId::Yaml, WriteOptions::default(), &tape, Some(&facts))
+                .contains("!e!foo")
+        );
     }
 
     // XML comments dropped during XML -> YAML conversion must record FactMask::COMMENT
@@ -2086,26 +1906,24 @@ fn yaml_strict_tag_validation_and_xml_comment_facts_policy() {
         b"<root><!-- inside --><a>1</a></root>",
     ] {
         let (xtape, xfacts) = parse_xml_to_tape(xml).unwrap();
-        let mut drop_out = Vec::new();
-        let mut w_drop = YamlWriter::new(WriteOptions::default()).unwrap();
-        let rep = w_drop
-            .write_tree(&xtape, xfacts.as_ref(), &mut drop_out)
-            .unwrap();
+        let (_, rep) =
+            render_yaml_with(YamlWriteOptions::default(), &xtape, xfacts.as_ref()).unwrap();
         assert!(
             rep.dropped_facts.contains(FactMask::COMMENT),
             "expected COMMENT in dropped_facts for {}",
             String::from_utf8_lossy(xml)
         );
 
-        let mut ref_out = Vec::new();
-        let mut w_ref = YamlWriter::with_options(YamlWriteOptions {
-            facts_policy: FactsPolicy::Refuse,
-            ..YamlWriteOptions::default()
-        })
-        .unwrap();
         assert!(
             matches!(
-                w_ref.write_tree(&xtape, xfacts.as_ref(), &mut ref_out),
+                render_yaml_with(
+                    YamlWriteOptions {
+                        facts_policy: FactsPolicy::Refuse,
+                        ..YamlWriteOptions::default()
+                    },
+                    &xtape,
+                    xfacts.as_ref(),
+                ),
                 Err(WriteError::UnsupportedValue(_))
             ),
             "expected FactsPolicy::Refuse error for {}",
@@ -2120,13 +1938,9 @@ fn yaml_long_alias_key_in_flow_and_long_scalar_batch_keys() {
     // consumed as an anchor character.
     let long_anc = "a".repeat(1030);
     let src = format!("base: &{long_anc} mykey\n? *{long_anc}\n: 42\n");
-    let cst = parse_yaml_cst(SourceBuf::from_utf8(src.as_bytes().to_vec()).unwrap()).unwrap();
-    let (tape, facts, _) = project_yaml_tape(&cst).unwrap();
-    let mut out = Vec::new();
-    let mut w = YamlWriter::new(crate::common::compact_write_opts()).unwrap();
-    w.write_tree(&tape, facts.as_ref(), &mut out).unwrap();
-    w.finish(&mut out).unwrap();
-    let rendered = String::from_utf8(out).unwrap();
+    let rendered = yaml_parse_project(&src, |tape, facts| {
+        render_tree(FormatId::Yaml, compact_write_opts(), tape, facts)
+    });
     assert!(
         rendered.contains(&format!("? *{long_anc} : 42")),
         "missing space before colon for long alias key:\n{rendered}"
@@ -2136,13 +1950,13 @@ fn yaml_long_alias_key_in_flow_and_long_scalar_batch_keys() {
     // Keys > 1024 B in write_scalar and YamlBatchWriter emit explicit `? ` in block and flow modes.
     let long_key = "k".repeat(1100);
     for compact in [false, true] {
+        let opts = if compact {
+            compact_write_opts()
+        } else {
+            WriteOptions::default()
+        };
         let mut sout = Vec::new();
-        let mut sw = YamlWriter::new({
-            let mut __o = WriteOptions::default();
-            __o.compact = compact;
-            __o
-        })
-        .unwrap();
+        let mut sw = YamlWriter::new(opts.clone()).unwrap();
         sw.write_scalar(
             &ScalarValue::Struct(vec![(long_key.clone().into(), ScalarValue::Int64(9))]),
             &mut sout,
@@ -2156,25 +1970,14 @@ fn yaml_long_alias_key_in_flow_and_long_scalar_batch_keys() {
         );
         assert_eq!(yaml_to_json(&srendered), format!(r#"{{"{long_key}": 9}}"#));
 
-        let batch = make_batch(
-            vec![ColumnVector::new(
-                LogicalType::Int64,
-                ColumnData::FlatI64(vec![11]),
-            )],
-            1,
+        let batch = make_batch(vec![col_i64(vec![11])], 1);
+        let brendered = render_batch(
+            FormatId::Yaml,
+            opts,
+            &[long_key.as_str()],
+            &[LogicalType::Int64],
+            &batch,
         );
-        let mut bout = Vec::new();
-        let mut bw = YamlBatchWriter::new({
-            let mut __o = WriteOptions::default();
-            __o.compact = compact;
-            __o
-        })
-        .unwrap();
-        bw.begin(&[long_key.as_str()], &[LogicalType::Int64], &mut bout)
-            .unwrap();
-        bw.write_batch(&batch, &mut bout).unwrap();
-        bw.finish(&mut bout).unwrap();
-        let brendered = String::from_utf8(bout).unwrap();
         assert!(
             brendered.contains("? "),
             "missing `? ` in batch YAML (compact={compact}):\n{brendered}"
@@ -2185,10 +1988,6 @@ fn yaml_long_alias_key_in_flow_and_long_scalar_batch_keys() {
 
 #[test]
 fn xml_unbound_namespace_prefix_and_doctype_internal_subset_comments() {
-    use stury::model::cst::source::SpanRef;
-    use stury::model::cst::tree::CstBuilder;
-    use stury::model::cst::{SyntaxKind, TokenKind};
-
     // Unbound prefixed element tag or attribute (e.g. from HTML fragment) must be refused.
     #[cfg(feature = "fmt-html")]
     {
@@ -2202,11 +2001,9 @@ fn xml_unbound_namespace_prefix_and_doctype_internal_subset_comments() {
                 &stury::formats::html::HtmlParseOptions::default(),
             )
             .unwrap();
-            let mut out = Vec::new();
-            let mut w = XmlWriter::new(WriteOptions::default()).unwrap();
             assert!(
                 matches!(
-                    w.write_tree(&frag.tape, frag.facts.as_ref(), &mut out),
+                    render_xml_with(XmlWriteOptions::default(), &frag.tape, frag.facts.as_ref()),
                     Err(WriteError::UnsupportedValue(_))
                 ),
                 "expected unbound prefix rejection for {}",
@@ -2219,65 +2016,14 @@ fn xml_unbound_namespace_prefix_and_doctype_internal_subset_comments() {
     let valid_ns = b"<root xmlns:ns=\"urn:test\"><ns:item xml:lang=\"en\" ns:k=\"1\"/></root>";
     let (ntape, nfacts) = parse_xml_to_tape(valid_ns).unwrap();
     for pass_facts in [true, false] {
-        let mut out = Vec::new();
-        let mut w = XmlWriter::new(crate::common::compact_write_opts()).unwrap();
-        w.write_tree(
+        let rendered = render_tree(
+            FormatId::Xml,
+            compact_write_opts(),
             &ntape,
             if pass_facts { nfacts.as_ref() } else { None },
-            &mut out,
-        )
-        .unwrap();
-        let rendered = String::from_utf8(out).unwrap();
+        );
         assert!(parse_xml_to_tape(rendered.as_bytes()).is_ok());
     }
-
-    let make_doctype_tree = |dt: &[u8]| {
-        let mut raw = dt.to_vec();
-        let dt_len = raw.len();
-        raw.extend_from_slice(b"<root/>");
-        let mut b = CstBuilder::new(FormatId::Xml, SourceBuf::from_utf8(raw).unwrap());
-        b.start_node(SyntaxKind::XML_DOCUMENT, 0, 0).unwrap();
-        b.start_node(SyntaxKind::XML_DOCTYPE, 0, 0).unwrap();
-        b.push_token(
-            TokenKind::DIRECTIVE,
-            0,
-            SpanRef::source(0, dt_len).unwrap(),
-            &[],
-            &[],
-        )
-        .unwrap();
-        b.finish_node().unwrap();
-        b.start_node(SyntaxKind::XML_ELEMENT, 0, 0).unwrap();
-        b.start_node(SyntaxKind::XML_EMPTY_TAG, 0, 0).unwrap();
-        b.push_token(
-            TokenKind::PUNCT,
-            0,
-            SpanRef::source(dt_len, 1).unwrap(),
-            &[],
-            &[],
-        )
-        .unwrap();
-        b.push_token(
-            TokenKind::IDENT,
-            0,
-            SpanRef::source(dt_len + 1, 4).unwrap(),
-            &[],
-            &[],
-        )
-        .unwrap();
-        b.push_token(
-            TokenKind::PUNCT,
-            0,
-            SpanRef::source(dt_len + 5, 2).unwrap(),
-            &[],
-            &[],
-        )
-        .unwrap();
-        b.finish_node().unwrap();
-        b.finish_node().unwrap();
-        b.finish_node().unwrap();
-        b.finish().unwrap()
-    };
 
     // Valid DOCTYPE internal subsets containing comments/PIs with apostrophes, quotes, or `]`.
     for ok_dt in [
@@ -2285,12 +2031,9 @@ fn xml_unbound_namespace_prefix_and_doctype_internal_subset_comments() {
         b"<!DOCTYPE root [ <!-- ] --> ]>",
         b"<!DOCTYPE root [ <?pi don't ] \"break\"?> ]>",
     ] {
-        let tree = make_doctype_tree(ok_dt);
+        let tree = make_doctype_tree(ok_dt, b"root");
         let (tape, facts, _) = project_xml_tape(&tree).unwrap();
-        let mut out = Vec::new();
-        let mut w = XmlWriter::new(crate::common::compact_write_opts()).unwrap();
-        w.write_tree(&tape, facts.as_ref(), &mut out).unwrap();
-        let rendered = String::from_utf8(out).unwrap();
+        let rendered = render_tree(FormatId::Xml, compact_write_opts(), &tape, facts.as_ref());
         assert_eq!(
             rendered,
             format!("{}<root/>\n", core::str::from_utf8(ok_dt).unwrap())
@@ -2302,11 +2045,9 @@ fn xml_unbound_namespace_prefix_and_doctype_internal_subset_comments() {
         b"<!DOCTYPE root [ <!-- unclosed ]>".as_slice(),
         b"<!DOCTYPE root [ <!-- bad -- comment --> ]>",
     ] {
-        let tree = make_doctype_tree(bad_dt);
+        let tree = make_doctype_tree(bad_dt, b"root");
         let (tape, facts, _) = project_xml_tape(&tree).unwrap();
-        let mut out = Vec::new();
-        let mut w = XmlWriter::new(WriteOptions::default()).unwrap();
-        assert!(w.write_tree(&tape, facts.as_ref(), &mut out).is_err());
+        assert!(render_xml_with(XmlWriteOptions::default(), &tape, facts.as_ref()).is_err());
     }
 }
 
@@ -2315,59 +2056,25 @@ fn parquet_rejects_mismatched_column_payloads_and_duckdb_isnan_stats() {
     // Mismatched column payload variants must return Err instead of silently bit-reinterpreting.
     let bad_cols = vec![
         ColumnVector::new(LogicalType::Float64, ColumnData::FlatU64(vec![42])),
-        ColumnVector::new(
-            LogicalType::Float64,
-            ColumnData::Constant {
-                value: ScalarValue::UInt64(42),
-                len: 1,
-            },
-        ),
-        ColumnVector::new(
-            LogicalType::Int32,
-            ColumnData::Constant {
-                value: ScalarValue::Date32(42),
-                len: 1,
-            },
-        ),
-        ColumnVector::new(
+        col_const(LogicalType::Float64, ScalarValue::UInt64(42), 1),
+        col_const(LogicalType::Int32, ScalarValue::Date32(42), 1),
+        col_const(
             LogicalType::Int64,
-            ColumnData::Constant {
-                value: ScalarValue::Timestamp64 {
-                    ticks: 42,
-                    unit: TimeUnit::Second,
-                    tz_id: 0,
-                },
-                len: 1,
+            ScalarValue::Timestamp64 {
+                ticks: 42,
+                unit: TimeUnit::Second,
+                tz_id: 0,
             },
+            1,
         ),
-        ColumnVector::new(
-            LogicalType::Utf8,
-            ColumnData::Constant {
-                value: ScalarValue::Binary(vec![1, 2, 3]),
-                len: 1,
-            },
-        ),
-        ColumnVector::new(
+        col_const(LogicalType::Utf8, ScalarValue::Binary(vec![1, 2, 3]), 1),
+        col_const(
             LogicalType::Binary,
-            ColumnData::Constant {
-                value: ScalarValue::Utf8(String::from("hi")),
-                len: 1,
-            },
+            ScalarValue::Utf8(String::from("hi")),
+            1,
         ),
-        ColumnVector::new(
-            LogicalType::Utf8,
-            ColumnData::Constant {
-                value: ScalarValue::Variant(vec![0, 0]),
-                len: 1,
-            },
-        ),
-        ColumnVector::new(
-            LogicalType::Variant,
-            ColumnData::Constant {
-                value: ScalarValue::Binary(vec![0, 0]),
-                len: 1,
-            },
-        ),
+        col_const(LogicalType::Utf8, ScalarValue::Variant(vec![0, 0]), 1),
+        col_const(LogicalType::Variant, ScalarValue::Binary(vec![0, 0]), 1),
     ];
     for (i, col) in bad_cols.into_iter().enumerate() {
         let batch = make_batch(vec![col], 1);
@@ -2386,27 +2093,21 @@ fn parquet_rejects_mismatched_column_payloads_and_duckdb_isnan_stats() {
     // so DuckDB `SELECT isnan(f)` never folds to false.
     let batch = make_batch(
         vec![
-            ColumnVector::new(
-                LogicalType::Float64,
-                ColumnData::FlatF64(vec![1.0, f64::NAN, -2.5, f64::NAN]),
-            ),
-            ColumnVector::new(
-                LogicalType::Float64,
-                ColumnData::FlatF64(vec![0.5, f64::NAN, 3.0, -0.0]),
-            ),
+            col_f64(vec![1.0, f64::NAN, -2.5, f64::NAN]),
+            col_f64(vec![0.5, f64::NAN, 3.0, -0.0]),
         ],
         4,
     );
-    let mut out = Vec::new();
-    let mut w = ParquetBatchWriter::with_options(ParquetWriteOptions {
-        float32_columns: vec![1],
-        write_page_index: true,
-        ..ParquetWriteOptions::default()
-    })
-    .unwrap();
-    w.begin(&["f64", "f32"], &[], &mut out).unwrap();
-    w.write_batch(&batch, &mut out).unwrap();
-    w.finish(&mut out).unwrap();
+    let (out, _) = write_pq_bytes(
+        ParquetWriteOptions {
+            float32_columns: vec![1],
+            write_page_index: true,
+            ..ParquetWriteOptions::default()
+        },
+        &["f64", "f32"],
+        &[],
+        &[&batch],
+    );
 
     if duckdb_bin().is_some() {
         let tmp = TempFileGuard::parquet("float_nan_stats");
@@ -2540,8 +2241,6 @@ fn parquet_chunk_builder_multi_rg_roundtrip_and_duckdb_oracle() {
 #[test]
 fn xml_writer_fast_escape_names_and_escaped_keys_parity() {
     use stury::formats::json;
-    use stury::formats::xml::write::{XmlWriteOptions, XmlWriter};
-    use stury::model::write::{FormatWriter, WriteError, WriteOptions};
 
     let input = br#"[
         {"id": 1, "plain": "0123456789abcdef0123456789abcdef", "esc": "0123456789&<>\"'\r\n\t", "uni": "0123456789\u00e9\u65e5", "k\u005fesc": "val\u007f"},
@@ -2550,48 +2249,40 @@ fn xml_writer_fast_escape_names_and_escaped_keys_parity() {
     let tape = json::build(input).expect("json build");
 
     for sort_keys in [false, true] {
-        let mut out = Vec::new();
-        let mut w = XmlWriter::with_options(XmlWriteOptions {
-            base: {
-                let mut __o = WriteOptions::default();
-                __o.sort_keys = sort_keys;
-                __o
+        let mut base = WriteOptions::default();
+        base.sort_keys = sort_keys;
+        let (s, _) = render_xml_with(
+            XmlWriteOptions {
+                base,
+                ..XmlWriteOptions::default()
             },
-            ..XmlWriteOptions::default()
-        })
-        .unwrap();
-        w.write_tree(&tape, None, &mut out).expect("write xml");
-        let s = String::from_utf8(out.clone()).expect("utf8");
+            &tape,
+            None,
+        )
+        .expect("write xml");
         assert!(s.contains("<k_esc>val\x7F</k_esc>"));
         assert!(s.contains("0123456789&amp;&lt;&gt;\"'&#13;\n\t"));
         assert!(s.contains("0123456789\u{00E9}\u{65E5}"));
         assert!(s.contains("<empty/>"));
         assert!(s.contains("<nil/>"));
-        stury::formats::xml::parse_xml_to_tape(&out).expect("written XML is well-formed");
+        parse_xml_to_tape(s.as_bytes()).expect("written XML is well-formed");
     }
 
     // Single-key root object with escaped JSON key unwraps cleanly.
     let single = json::build(br#"{"r\u006fot": {"x": 1}}"#).expect("build");
-    let mut single_out = Vec::new();
-    let mut w = XmlWriter::new(WriteOptions::default()).unwrap();
-    w.write_tree(&single, None, &mut single_out).unwrap();
-    assert!(String::from_utf8(single_out).unwrap().starts_with("<root>"));
+    assert!(
+        render_tree(FormatId::Xml, WriteOptions::default(), &single, None).starts_with("<root>")
+    );
 
-    // Illegal XML 1.0 control character after >=8B ASCII prefix must be rejected.
-    let bad_ctrl = json::build(br#"{"msg": "0123456789\u0001bad"}"#).expect("build");
-    let mut err_out = Vec::new();
-    let mut w = XmlWriter::new(WriteOptions::default()).unwrap();
-    assert!(matches!(
-        w.write_tree(&bad_ctrl, None, &mut err_out),
-        Err(WriteError::UnsupportedValue(_))
-    ));
-
-    // Invalid XML tag name containing `:` in non-QName data mode must be rejected.
-    let bad_key = json::build(br#"{"a:b": 1}"#).expect("build");
-    let mut err_out2 = Vec::new();
-    let mut w = XmlWriter::new(WriteOptions::default()).unwrap();
-    assert!(matches!(
-        w.write_tree(&bad_key, None, &mut err_out2),
-        Err(WriteError::UnsupportedValue(_))
-    ));
+    // Illegal XML 1.0 control character after >=8B ASCII prefix and invalid `:` tag name must be rejected.
+    for bad in [
+        br#"{"msg": "0123456789\u0001bad"}"#.as_slice(),
+        br#"{"a:b": 1}"#,
+    ] {
+        let bad_tape = json::build(bad).expect("build");
+        assert!(matches!(
+            render_xml_with(XmlWriteOptions::default(), &bad_tape, None),
+            Err(WriteError::UnsupportedValue(_))
+        ));
+    }
 }

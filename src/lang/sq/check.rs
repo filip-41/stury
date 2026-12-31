@@ -87,23 +87,23 @@ const BUILTIN_TABLE: &str = "\
 1,1,0,2:facts
 2,2,0,2:fact attr copy_facts";
 
-/// Iterates every builtin name registered in [`BUILTIN_TABLE`].
-pub(crate) fn all_builtin_names() -> impl Iterator<Item = &'static str> {
-    BUILTIN_TABLE
+fn table_names<'a>(table: &'static str) -> impl Iterator<Item = &'a str> {
+    table
         .lines()
         .filter_map(|l| l.split_once(':').map(|(_, ns)| ns))
         .flat_map(|ns| ns.split(' '))
         .filter(|n| !n.is_empty())
 }
 
+/// Iterates every builtin name registered in [`BUILTIN_TABLE`].
+pub(crate) fn all_builtin_names<'a>() -> impl Iterator<Item = &'a str> {
+    table_names(BUILTIN_TABLE)
+}
+
 /// Iterates every `std/*` module builtin name registered in [`STD_TABLE`].
 #[cfg(test)]
-pub(crate) fn all_std_builtin_names() -> impl Iterator<Item = &'static str> {
-    STD_TABLE
-        .lines()
-        .filter_map(|l| l.split_once(':').map(|(_, ns)| ns))
-        .flat_map(|ns| ns.split(' '))
-        .filter(|n| !n.is_empty())
+pub(crate) fn all_std_builtin_names<'a>() -> impl Iterator<Item = &'a str> {
+    table_names(STD_TABLE)
 }
 
 /// Looks up a prelude or `std/*` builtin signature.
@@ -406,6 +406,18 @@ fn list_elem_type(mut ty: &TypeExpr) -> Option<TypeExpr> {
     }
 }
 
+fn add_pat_vars(pat: &Pattern, out: &mut BTreeSet<String>) {
+    for_each_pat_bind(pat, &mut |n| {
+        out.insert(String::from(n));
+    });
+}
+
+fn pat_vars(pat: &Pattern) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    add_pat_vars(pat, &mut out);
+    out
+}
+
 fn qual(a: &Option<String>, n: &str) -> String {
     a.as_ref()
         .map_or_else(|| String::from(n), |x| format!("{x}.{n}"))
@@ -417,6 +429,19 @@ fn elem_ty(ty: Option<TypeExpr>) -> Option<TypeExpr> {
 impl<'a> Checker<'a> {
     fn err(&self, off: usize, msg: impl Into<String>) -> SqError {
         SqError::at(self.src, self.file, off, SqErrorKind::Semantic, msg)
+    }
+    fn with_hint<'c>(
+        &self,
+        off: usize,
+        base: String,
+        needle: &str,
+        cands: impl IntoIterator<Item = &'c str>,
+    ) -> SqError {
+        let msg = match did_you_mean(needle, cands) {
+            Some(s) => format!("{base}; did you mean '{s}'?"),
+            None => base,
+        };
+        self.err(off, msg)
     }
     fn fail_if(&self, bad: bool, off: usize, msg: &str) -> Result<(), SqError> {
         if bad { Err(self.err(off, msg)) } else { Ok(()) }
@@ -580,11 +605,11 @@ impl<'a> Checker<'a> {
                 let Some(first) = alts.first() else {
                     return Ok(());
                 };
-                let fv = collect_pat_vars(first);
+                let fv = pat_vars(first);
                 let m = "'or' pattern alternatives must bind the same set of variable names";
                 alts[1..]
                     .iter()
-                    .try_for_each(|a| self.fail_if(collect_pat_vars(a) != fv, a.span.start, m))?;
+                    .try_for_each(|a| self.fail_if(pat_vars(a) != fv, a.span.start, m))?;
                 self.bind_pattern(first, mk!(VarInfo, cat: base.cat; ty: base.ty; is_regex_frag: None; is_pattern: false; from_outer_join: outer; is_row_scoped: row))
             }
         }
@@ -635,11 +660,8 @@ impl<'a> Checker<'a> {
         if open {
             return Ok(None);
         }
-        let msg = match did_you_mean(field, fields.iter().map(|f| f.name.as_str())) {
-            Some(s) => format!("shape '{sname}' has no field '{field}'; did you mean '{s}'?"),
-            None => format!("shape '{sname}' has no field '{field}'"),
-        };
-        Err(self.err(off, msg))
+        let base = format!("shape '{sname}' has no field '{field}'");
+        Err(self.with_hint(off, base, field, fields.iter().map(|f| f.name.as_str())))
     }
 
     fn check_expr(&mut self, expr: &mut Expr) -> Result<(Category, Option<TypeExpr>), SqError> {
@@ -662,22 +684,16 @@ impl<'a> Checker<'a> {
                         .chain(self.shapes.keys())
                         .any(|k| k.starts_with(&pfx));
                 if !ok {
-                    let mut cands: Vec<&str> = self
+                    let cands = self
                         .scopes
                         .iter()
                         .rev()
                         .flat_map(|sc| sc.keys().map(String::as_str))
                         .chain(self.defs.keys().map(String::as_str))
                         .chain(self.std_aliases.keys().map(String::as_str))
-                        .collect();
-                    for b in all_builtin_names() {
-                        cands.push(b);
-                    }
-                    let msg = match did_you_mean(name, cands) {
-                        Some(s) => format!("undefined identifier '{name}'; did you mean '{s}'?"),
-                        None => format!("undefined identifier '{name}'"),
-                    };
-                    return Err(self.err(off, msg));
+                        .chain(all_builtin_names());
+                    let base = format!("undefined identifier '{name}'");
+                    return Err(self.with_hint(off, base, name, cands));
                 }
                 Ok(val)
             }
@@ -844,13 +860,8 @@ impl<'a> Checker<'a> {
                         .into_iter()
                         .flat_map(|s| s.split(' '))
                         .filter(|s| !s.is_empty());
-                    let msg = match did_you_mean(mn, cands) {
-                        Some(s) => format!(
-                            "module '{sm}' (as '{al}') has no function '{mn}'; did you mean '{s}'?"
-                        ),
-                        None => format!("module '{sm}' (as '{al}') has no function '{mn}'"),
-                    };
-                    return Err(self.err(off, msg));
+                    let base = format!("module '{sm}' (as '{al}') has no function '{mn}'");
+                    return Err(self.with_hint(off, base, mn, cands));
                 }
                 let s = lookup_builtin_sig(mn).unwrap();
                 self.uses_facts |= s.uses_facts;
@@ -872,15 +883,12 @@ impl<'a> Checker<'a> {
                 self.uses_facts |= s.uses_facts;
                 (name, spec) = (Some(n.clone()), bi_sp(s));
             } else {
-                let mut cands: Vec<&str> = self.defs.keys().map(String::as_str).collect();
-                for b in all_builtin_names() {
-                    cands.push(b);
-                }
-                let msg = match did_you_mean(n, cands) {
-                    Some(s) => format!("unknown function '{n}'; did you mean '{s}'?"),
-                    None => format!("unknown function '{n}'"),
-                };
-                return Err(self.err(off, msg));
+                let cands = self
+                    .defs
+                    .keys()
+                    .map(String::as_str)
+                    .chain(all_builtin_names());
+                return Err(self.with_hint(off, format!("unknown function '{n}'"), n, cands));
             }
         }
         if !done {
@@ -929,7 +937,7 @@ impl<'a> Checker<'a> {
                     span,
                 } => {
                     if let Some(set) = rv.as_deref_mut() {
-                        collect_pat_vars_into(pat, set);
+                        add_pat_vars(pat, set);
                     }
                     self.check_let(pat, ty.as_ref(), value, span.start, false)?;
                 }
@@ -955,7 +963,7 @@ impl<'a> Checker<'a> {
                     if semi {
                         self.scopes.push(BTreeMap::new());
                     } else {
-                        collect_pat_vars_into(pat, set);
+                        add_pat_vars(pat, set);
                     }
                     self.bind_val(pat, rel_ty, outer)?;
                     self.sv(on, "join 'on' condition")?;
@@ -973,7 +981,7 @@ impl<'a> Checker<'a> {
         self.check_lim_off(&mut fb.limit, &mut fb.offset)?;
         let prev = core::mem::replace(&mut self.in_row_scope, true);
         let res = self.with_scope(|ck| {
-            let mut rv = collect_pat_vars(&fb.pat);
+            let mut rv = pat_vars(&fb.pat);
             ck.bind_val(&fb.pat, et, false)?;
             ck.sv_opt(fb.header_where.as_mut(), "header 'where' condition")?;
             ck.check_clauses(&mut fb.clauses, Some(&mut rv))?;
@@ -1285,16 +1293,41 @@ fn visit_clauses(
             ForClause::Where { cond, .. } => visit(cond, sh, f),
             ForClause::Let { pat, value, .. } => {
                 visit(value, sh, f);
-                collect_pat_vars_into(pat, sh);
+                add_pat_vars(pat, sh);
             }
             ForClause::Join {
                 pat, source, on, ..
             } => {
                 visit(source, sh, f);
-                collect_pat_vars_into(pat, sh);
+                add_pat_vars(pat, sh);
                 visit(on, sh, f);
             }
         }
+    }
+}
+
+type QueryTailMut<'a> = (
+    &'a mut Option<Expr>,
+    &'a mut [ForClause],
+    &'a mut [OrderKey],
+    &'a mut Option<Expr>,
+    &'a mut Option<Expr>,
+);
+
+fn visit_query_tail(
+    (hw, clauses, order_by, lim, off): QueryTailMut<'_>,
+    sh: &mut BTreeSet<String>,
+    f: &mut impl FnMut(&mut String, &BTreeSet<String>),
+) {
+    if let Some(hw) = hw {
+        visit(hw, sh, f);
+    }
+    visit_clauses(clauses, sh, f);
+    order_by
+        .iter_mut()
+        .for_each(|ok| visit(&mut ok.expr, sh, f));
+    for e in [lim, off].into_iter().flatten() {
+        visit(e, sh, f);
     }
 }
 
@@ -1305,20 +1338,15 @@ fn visit_for(
 ) {
     visit(&mut fb.source, sh, f);
     let mut sh2 = sh.clone();
-    collect_pat_vars_into(&fb.pat, &mut sh2);
-    if let Some(hw) = &mut fb.header_where {
-        visit(hw, &sh2, f);
-    }
-    visit_clauses(&mut fb.clauses, &mut sh2, f);
-    for ok in &mut fb.order_by {
-        visit(&mut ok.expr, &sh2, f);
-    }
-    if let Some(l) = &mut fb.limit {
-        visit(l, &sh2, f);
-    }
-    if let Some(o) = &mut fb.offset {
-        visit(o, &sh2, f);
-    }
+    add_pat_vars(&fb.pat, &mut sh2);
+    let tail = (
+        &mut fb.header_where,
+        fb.clauses.as_mut_slice(),
+        fb.order_by.as_mut_slice(),
+        &mut fb.limit,
+        &mut fb.offset,
+    );
+    visit_query_tail(tail, &mut sh2, f);
     match &mut fb.terminal {
         ForTerminal::Yield(ye) => visit(ye, &sh2, f),
         ForTerminal::For(inner) => visit_for(inner, &sh2, f),
@@ -1334,7 +1362,7 @@ fn visit_group(
     let mut pre = sh.clone();
     if let Some((pat, src)) = &mut gb.source {
         visit(src, sh, f);
-        collect_pat_vars_into(pat, &mut pre);
+        add_pat_vars(pat, &mut pre);
     }
     if let Some(ni) = &mut gb.nested_item {
         visit(ni, &pre, f);
@@ -1354,19 +1382,14 @@ fn visit_group(
     }
     post.insert(gb.into_name.clone());
     post.insert(String::from("grouping"));
-    if let Some(hw) = &mut gb.header_where {
-        visit(hw, &post, f);
-    }
-    visit_clauses(&mut gb.clauses, &mut post, f);
-    for ok in &mut gb.order_by {
-        visit(&mut ok.expr, &post, f);
-    }
-    if let Some(l) = &mut gb.limit {
-        visit(l, &post, f);
-    }
-    if let Some(o) = &mut gb.offset {
-        visit(o, &post, f);
-    }
+    let tail = (
+        &mut gb.header_where,
+        gb.clauses.as_mut_slice(),
+        gb.order_by.as_mut_slice(),
+        &mut gb.limit,
+        &mut gb.offset,
+    );
+    visit_query_tail(tail, &mut post, f);
     visit(&mut gb.yield_expr, &post, f);
 }
 
@@ -1393,7 +1416,7 @@ fn visit_update_items(
         match it {
             UpdateItem::Let { pat, value, .. } => {
                 visit(value, &cur, f);
-                collect_pat_vars_into(pat, &mut cur);
+                add_pat_vars(pat, &mut cur);
             }
             UpdateItem::Where { cond, .. } => visit(cond, &cur, f),
             UpdateItem::For {
@@ -1405,7 +1428,7 @@ fn visit_update_items(
             } => {
                 visit(source, &cur, f);
                 let mut inner = cur.clone();
-                collect_pat_vars_into(pat, &mut inner);
+                add_pat_vars(pat, &mut inner);
                 if let Some(hw) = header_where {
                     visit(hw, &inner, f);
                 }
@@ -1448,7 +1471,7 @@ fn visit(e: &mut Expr, sh: &BTreeSet<String>, f: &mut impl FnMut(&mut String, &B
             visit(&mut m.subject, sh, f);
             for arm in &mut m.arms {
                 let mut sh2 = sh.clone();
-                collect_pat_vars_into(&arm.pat, &mut sh2);
+                add_pat_vars(&arm.pat, &mut sh2);
                 if let Some(g) = &mut arm.guard {
                     visit(g, &sh2, f);
                 }
@@ -1472,34 +1495,29 @@ fn expr_references_any(expr: &mut Expr, names: &BTreeSet<String>) -> bool {
 }
 
 fn qualify_pat_binds(pat: &mut Pattern, ns: &str) {
+    let q = |s: &mut String| {
+        if !s.contains('.') {
+            *s = format!("{ns}.{s}");
+        }
+    };
+    let mut rest_opt = None;
     match &mut pat.kind {
-        PatternKind::Bind(n) if !n.contains('.') => *n = format!("{ns}.{n}"),
+        PatternKind::Bind(n) => q(n),
         PatternKind::Array { items, rest } => {
-            for it in items {
-                qualify_pat_binds(it, ns);
-            }
-            if let Some(Some(r)) = rest
-                && !r.contains('.')
-            {
-                *r = format!("{ns}.{r}");
-            }
+            items.iter_mut().for_each(|it| qualify_pat_binds(it, ns));
+            rest_opt = rest.as_mut().and_then(Option::as_mut);
         }
         PatternKind::Object { fields, rest } => {
-            for (_, p) in fields {
-                qualify_pat_binds(p, ns);
-            }
-            if let Some(Some(r)) = rest
-                && !r.contains('.')
-            {
-                *r = format!("{ns}.{r}");
-            }
+            fields
+                .iter_mut()
+                .for_each(|(_, p)| qualify_pat_binds(p, ns));
+            rest_opt = rest.as_mut().and_then(Option::as_mut);
         }
-        PatternKind::Or(alts) => {
-            for alt in alts {
-                qualify_pat_binds(alt, ns);
-            }
-        }
+        PatternKind::Or(alts) => alts.iter_mut().for_each(|a| qualify_pat_binds(a, ns)),
         _ => {}
+    }
+    if let Some(r) = rest_opt {
+        q(r);
     }
 }
 
@@ -1658,7 +1676,7 @@ fn qualify_module_decls(decls: &mut [Decl], ns: &str) {
         match d {
             Decl::Def(dd) => _ = lvals.insert(dd.name.clone()),
             Decl::Shape(sd) => _ = lshapes.insert(sd.name.clone()),
-            Decl::Let { pat, .. } => collect_pat_vars_into(pat, &mut lvals),
+            Decl::Let { pat, .. } => add_pat_vars(pat, &mut lvals),
             Decl::Import { alias, .. } => _ = laliases.insert(alias.clone()),
             _ => {}
         }

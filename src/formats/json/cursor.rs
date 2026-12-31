@@ -964,16 +964,7 @@ fn scan_dec_digits(s: &[u8], mut p: usize, m: &mut u64, sig: &mut u32) -> Option
 
 #[inline(always)]
 fn parse_8_digits_swar(src: &[u8], pos: usize) -> Option<u64> {
-    let v = u64::from_le_bytes(src.get(pos..pos + 8)?.try_into().ok()?);
-    let lo = v & 0x0F0F_0F0F_0F0F_0F0F;
-    let bad = ((v & 0xF0F0_F0F0_F0F0_F0F0) ^ 0x3030_3030_3030_3030)
-        | ((lo + 0x0606_0606_0606_0606) & 0x1010_1010_1010_1010);
-    if bad != 0 {
-        return None;
-    }
-    let v2 = ((lo & 0x00FF_00FF_00FF_00FF) * 10) + ((lo >> 8) & 0x00FF_00FF_00FF_00FF);
-    let v4 = ((v2 & 0x0000_FFFF_0000_FFFF) * 100) + ((v2 >> 16) & 0x0000_FFFF_0000_FFFF);
-    Some(((v4 & 0x0000_0000_FFFF_FFFF) * 10_000) + (v4 >> 32))
+    crate::model::num::parse_8_digits_swar(src.get(pos..pos + 8)?.try_into().ok()?)
 }
 
 #[inline(always)]
@@ -988,45 +979,15 @@ fn parse_4_digits_swar(src: &[u8], pos: usize) -> Option<u64> {
 }
 
 /// Parses an ASCII unsigned 64-bit decimal integer using SWAR 8-digit blocks.
-#[inline]
+#[inline(always)]
 pub(crate) fn parse_u64_digits(digits: &[u8]) -> Option<u64> {
-    if digits.is_empty() {
-        return None;
-    }
-    let mut val = 0u64;
-    if digits.len() <= 18 {
-        let mut i = 0usize;
-        while i + 8 <= digits.len() {
-            val = val * 100_000_000 + parse_8_digits_swar(digits, i)?;
-            i += 8;
-        }
-        for &b in &digits[i..] {
-            val = val * 10 + u64::from(b.checked_sub(b'0').filter(|&d| d < 10)?);
-        }
-    } else {
-        for &b in digits {
-            val = val
-                .checked_mul(10)?
-                .checked_add(u64::from(b.checked_sub(b'0').filter(|&d| d < 10)?))?;
-        }
-    }
-    Some(val)
+    crate::model::num::parse_u64_digits_swar(digits)
 }
 
 /// Parses an ASCII signed 64-bit decimal integer using SWAR 8-digit blocks.
-#[inline]
+#[inline(always)]
 pub(crate) fn parse_i64_raw(bytes: &[u8]) -> Option<i64> {
-    let (neg, digits) = match bytes.first() {
-        Some(&b'-') => (true, &bytes[1..]),
-        Some(_) => (false, bytes),
-        None => return None,
-    };
-    let acc = parse_u64_digits(digits)?;
-    if neg {
-        (acc <= (i64::MAX as u64) + 1).then_some(0u64.wrapping_sub(acc) as i64)
-    } else {
-        (acc <= i64::MAX as u64).then_some(acc as i64)
-    }
+    crate::model::num::parse_i64_swar::<false>(bytes)
 }
 
 macro_rules! impl_codecs {

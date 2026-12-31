@@ -238,26 +238,7 @@ pub const KNOWN_FORMAT_NAMES: &[&str] = &[
 #[inline]
 #[must_use]
 pub fn is_known_format_name(format: &str) -> bool {
-    matches!(
-        format,
-        "hostname"
-            | "idn-hostname"
-            | "ipv4"
-            | "ipv6"
-            | "date"
-            | "time"
-            | "date-time"
-            | "duration"
-            | "email"
-            | "idn-email"
-            | "uuid"
-            | "uri"
-            | "uri-reference"
-            | "iri"
-            | "iri-reference"
-            | "uri-template"
-            | "json-pointer"
-    )
+    KNOWN_FORMAT_NAMES.contains(&format)
 }
 
 /// Validates `val` against a standard JSON Schema format name (RFC / ISO-8601 / RFC 6901).

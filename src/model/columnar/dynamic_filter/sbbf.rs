@@ -181,11 +181,6 @@ impl Sbbf256 {
     }
 
     #[inline]
-    fn from_blocks_inner(blocks: Vec<[u32; 8]>) -> Self {
-        Self::from_blocks_with_mode(blocks, SbbfMode::Internal)
-    }
-
-    #[inline]
     fn from_blocks_with_mode(blocks: Vec<[u32; 8]>, mode: SbbfMode) -> Self {
         let num_blocks = blocks.len();
         debug_assert!(num_blocks >= 1 && num_blocks.is_power_of_two());
@@ -430,7 +425,7 @@ impl Sbbf256 {
 
         // SAFETY: Every partition `0..num_parts` initialized all `blocks_per_part` elements on `first_tile`.
         unsafe { blocks.set_len(num_blocks) };
-        Self::from_blocks_inner(blocks)
+        Self::from_blocks(blocks)
     }
 
     fn run_parallel_parts(
@@ -485,6 +480,22 @@ impl Sbbf256 {
         );
     }
 
+    #[inline(always)]
+    fn insert_hashes_in_part<'a>(
+        my_blocks: &mut [[u32; 8]],
+        shift: u32,
+        block_base: usize,
+        slices: impl Iterator<Item = &'a [u64]>,
+        insert_block: impl Fn(&mut [u32; 8], u64) + Copy,
+    ) {
+        for hashes in slices {
+            for &h in hashes {
+                let bi = ((h >> shift) as usize) - block_base;
+                insert_block(&mut my_blocks[bi], h);
+            }
+        }
+    }
+
     #[inline]
     fn insert_partition_ranges(
         my_blocks: &mut [[u32; 8]],
@@ -494,29 +505,18 @@ impl Sbbf256 {
         worker_ranges: &[([u32; 65], usize)],
         part: usize,
     ) {
+        let slices = worker_ranges.iter().map(|&(offs, base)| {
+            let s = base + offs[part] as usize;
+            let e = base + offs[part + 1] as usize;
+            &scratch[s..e]
+        });
         #[cfg(all(target_arch = "x86_64", not(miri)))]
         if has_avx2() {
             // SAFETY: Runtime/compile-time `has_avx2()` verified AVX2 support.
-            unsafe {
-                Self::insert_partition_ranges_avx2(
-                    my_blocks,
-                    shift,
-                    block_base,
-                    scratch,
-                    worker_ranges,
-                    part,
-                );
-            }
+            unsafe { Self::insert_hashes_in_part_avx2(my_blocks, shift, block_base, slices) };
             return;
         }
-        for &(offs, base) in worker_ranges {
-            let s = base + offs[part] as usize;
-            let e = base + offs[part + 1] as usize;
-            for &h in &scratch[s..e] {
-                let bi = ((h >> shift) as usize) - block_base;
-                Self::insert_in_block(&mut my_blocks[bi], h);
-            }
-        }
+        Self::insert_hashes_in_part(my_blocks, shift, block_base, slices, Self::insert_in_block);
     }
 
     /// Builds an [`Sbbf256`] in parallel across `exec` workers via disjoint 128 B-aligned radix
@@ -579,7 +579,7 @@ impl Sbbf256 {
                 );
                 // SAFETY: Every partition `0..num_parts` initialized all `blocks_per_part` elements.
                 unsafe { blocks.set_len(num_blocks) };
-                return Self::from_blocks_inner(blocks);
+                return Self::from_blocks(blocks);
             }
         }
         let mut f = Self::with_ndv(total_n);
@@ -602,29 +602,14 @@ impl Sbbf256 {
         s_lo: usize,
         s_hi: usize,
     ) {
+        let slices = (s_lo..s_hi).flat_map(|s| worker_shards.iter().map(move |w| w[s].as_slice()));
         #[cfg(all(target_arch = "x86_64", not(miri)))]
         if has_avx2() {
             // SAFETY: Runtime/compile-time `has_avx2()` verified AVX2 support.
-            unsafe {
-                Self::insert_radix_shards_avx2(
-                    my_blocks,
-                    shift,
-                    block_base,
-                    worker_shards,
-                    s_lo,
-                    s_hi,
-                );
-            }
+            unsafe { Self::insert_hashes_in_part_avx2(my_blocks, shift, block_base, slices) };
             return;
         }
-        for s in s_lo..s_hi {
-            for w in worker_shards {
-                for &h in &w[s] {
-                    let bi = ((h >> shift) as usize) - block_base;
-                    Self::insert_in_block(&mut my_blocks[bi], h);
-                }
-            }
-        }
+        Self::insert_hashes_in_part(my_blocks, shift, block_base, slices, Self::insert_in_block);
     }
 
     #[inline(always)]
@@ -718,44 +703,16 @@ impl Sbbf256 {
 
     #[cfg(all(target_arch = "x86_64", not(miri)))]
     #[target_feature(enable = "avx2")]
-    unsafe fn insert_partition_ranges_avx2(
+    unsafe fn insert_hashes_in_part_avx2<'a>(
         my_blocks: &mut [[u32; 8]],
         shift: u32,
         block_base: usize,
-        scratch: &[u64],
-        worker_ranges: &[([u32; 65], usize)],
-        part: usize,
+        slices: impl Iterator<Item = &'a [u64]>,
     ) {
-        for &(offs, base) in worker_ranges {
-            let s = base + offs[part] as usize;
-            let e = base + offs[part + 1] as usize;
-            for &h in &scratch[s..e] {
-                let bi = ((h >> shift) as usize) - block_base;
-                // SAFETY: `bi < my_blocks.len()` and caller verified AVX2.
-                unsafe { Self::insert_in_block_avx2(&mut my_blocks[bi], h) };
-            }
-        }
-    }
-
-    #[cfg(all(target_arch = "x86_64", not(miri)))]
-    #[target_feature(enable = "avx2")]
-    unsafe fn insert_radix_shards_avx2(
-        my_blocks: &mut [[u32; 8]],
-        shift: u32,
-        block_base: usize,
-        worker_shards: &[Vec<Vec<u64>>],
-        s_lo: usize,
-        s_hi: usize,
-    ) {
-        for s in s_lo..s_hi {
-            for w in worker_shards {
-                for &h in &w[s] {
-                    let bi = ((h >> shift) as usize) - block_base;
-                    // SAFETY: `bi < my_blocks.len()` and caller verified AVX2.
-                    unsafe { Self::insert_in_block_avx2(&mut my_blocks[bi], h) };
-                }
-            }
-        }
+        Self::insert_hashes_in_part(my_blocks, shift, block_base, slices, |b, h| {
+            // SAFETY: Caller verified AVX2.
+            unsafe { Self::insert_in_block_avx2(b, h) };
+        });
     }
 
     #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
@@ -1037,7 +994,7 @@ impl Sbbf256 {
     #[inline]
     #[must_use]
     pub(crate) fn from_blocks(blocks: Vec<[u32; 8]>) -> Self {
-        Self::from_blocks_inner(blocks)
+        Self::from_blocks_with_mode(blocks, SbbfMode::Internal)
     }
 
     /// Returns the number of 256-bit blocks.

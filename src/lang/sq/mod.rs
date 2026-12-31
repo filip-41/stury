@@ -452,33 +452,46 @@ mod tests {
         assert!(opt.static_root_sets().is_none());
     }
 
+    fn opts_with_schemas(tables: &[(&str, &[(&str, LogicalType)])]) -> SqCompileOptions<'static> {
+        SqCompileOptions {
+            table_schemas: tables
+                .iter()
+                .map(|&(name, cols)| {
+                    (
+                        String::from(name),
+                        SqTableSchema::from_pairs(cols.iter().map(|&(k, ref t)| (k, t.clone()))),
+                    )
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    fn has_op(plan: &PlanArena, pred: impl Fn(&PlanOp) -> bool) -> bool {
+        plan.nodes().iter().any(|n| pred(&n.op))
+    }
+
     #[test]
     fn sq_relational_lowering_closes_cliffs() {
-        let mut schemas = BTreeMap::new();
-        schemas.insert(
-            String::from("inputs"),
-            SqTableSchema::from_pairs([
-                ("id", LogicalType::Int64),
-                ("k", LogicalType::Utf8),
-                ("v", LogicalType::Int64),
-                ("msg", LogicalType::Utf8),
-                (
-                    "tags",
-                    LogicalType::List(alloc::boxed::Box::new(LogicalType::Utf8)),
-                ),
-            ]),
-        );
-        schemas.insert(
-            String::from("other"),
-            SqTableSchema::from_pairs([
-                ("id", LogicalType::Int64),
-                ("amount", LogicalType::Float64),
-            ]),
-        );
-        let opts = SqCompileOptions {
-            table_schemas: schemas,
-            ..SqCompileOptions::default()
-        };
+        let opts = opts_with_schemas(&[
+            (
+                "inputs",
+                &[
+                    ("id", LogicalType::Int64),
+                    ("k", LogicalType::Utf8),
+                    ("v", LogicalType::Int64),
+                    ("msg", LogicalType::Utf8),
+                    (
+                        "tags",
+                        LogicalType::List(alloc::boxed::Box::new(LogicalType::Utf8)),
+                    ),
+                ],
+            ),
+            (
+                "other",
+                &[("id", LogicalType::Int64), ("amount", LogicalType::Float64)],
+            ),
+        ]);
 
         // 1. Pure top-level let constants + `in` + `matches(~r/.../)` + `limit/offset` -> TopK+Limit.
         let c1 = compile_sq_with_options(
@@ -498,13 +511,9 @@ mod tests {
         )
         .unwrap();
         let p1 = c1.plan.as_ref().expect("expected columnar plan");
-        assert!(
-            p1.nodes()
-                .iter()
-                .any(|n| matches!(n.op, PlanOp::TopK { limit: 7, .. }))
-        );
-        assert!(p1.nodes().iter().any(|n| matches!(
-            n.op,
+        assert!(has_op(p1, |op| matches!(op, PlanOp::TopK { limit: 7, .. })));
+        assert!(has_op(p1, |op| matches!(
+            op,
             PlanOp::Limit {
                 limit: Some(5),
                 offset: 2,
@@ -519,16 +528,8 @@ mod tests {
         ] {
             let c2 = compile_sq_with_options(q, &opts).unwrap();
             let p2 = c2.plan.as_ref().expect("joined group must stay vectorized");
-            assert!(
-                p2.nodes()
-                    .iter()
-                    .any(|n| matches!(n.op, PlanOp::HashJoin { .. }))
-            );
-            assert!(
-                p2.nodes()
-                    .iter()
-                    .any(|n| matches!(n.op, PlanOp::HashAggregate { .. }))
-            );
+            assert!(has_op(p2, |op| matches!(op, PlanOp::HashJoin { .. })));
+            assert!(has_op(p2, |op| matches!(op, PlanOp::HashAggregate { .. })));
         }
 
         // 3. Post-window `where` stays vectorized.
@@ -538,16 +539,8 @@ mod tests {
         )
         .unwrap();
         let p3 = c3.plan.as_ref().expect("post-window where must lower");
-        assert!(
-            p3.nodes()
-                .iter()
-                .any(|n| matches!(n.op, PlanOp::Window { .. }))
-        );
-        assert!(
-            p3.nodes()
-                .iter()
-                .any(|n| matches!(n.op, PlanOp::Filter { .. }))
-        );
+        assert!(has_op(p3, |op| matches!(op, PlanOp::Window { .. })));
+        assert!(has_op(p3, |op| matches!(op, PlanOp::Filter { .. })));
 
         // 4. List `ForTerminal::For` lowers to `PlanOp::Unnest`.
         let c4 = compile_sq_with_options(
@@ -559,11 +552,7 @@ mod tests {
             .plan
             .as_ref()
             .expect("nested list for must lower to Unnest");
-        assert!(
-            p4.nodes()
-                .iter()
-                .any(|n| matches!(n.op, PlanOp::Unnest { .. }))
-        );
+        assert!(has_op(p4, |op| matches!(op, PlanOp::Unnest { .. })));
     }
 
     #[test]
@@ -572,19 +561,14 @@ mod tests {
         use crate::lang::MapModuleLoader;
         use crate::model::columnar::LogicalType;
 
-        let mut schemas = alloc::collections::BTreeMap::new();
-        schemas.insert(
-            String::from("inputs"),
-            SqTableSchema::from_pairs([
+        let opts = opts_with_schemas(&[(
+            "inputs",
+            &[
                 ("k", LogicalType::Utf8),
                 ("v", LogicalType::Float64),
                 ("s", LogicalType::Utf8),
-            ]),
-        );
-        let opts = SqCompileOptions {
-            table_schemas: schemas,
-            ..Default::default()
-        };
+            ],
+        )]);
 
         // 1. `log(x)` lowers to `BuiltinId::Ln` (NOT `Log10`), `reverse` & 4-arg `replace` decline.
         let c_log = compile_sq_with_options("for r in inputs { yield log(r.v) }", &opts).unwrap();
@@ -597,19 +581,21 @@ mod tests {
                 .any(|n| matches!(n, ExprNode::Call(BuiltinId::Ln, _, _))),
             "sq log(x) must lower to BuiltinId::Ln"
         );
-        let c_rev =
-            compile_sq_with_options("for r in inputs { yield reverse(r.s) }", &opts).unwrap();
-        assert!(c_rev.plan.is_none(), "sq reverse() must stay on JqVm");
-        let c_rep4 = compile_sq_with_options(
+        for q in [
+            "for r in inputs { yield reverse(r.s) }",
             r#"for r in inputs { yield replace(r.s, "a", "b", 1) }"#,
-            &opts,
-        )
-        .unwrap();
-        assert!(c_rep4.plan.is_none(), "4-arg replace() must stay on JqVm");
-        let c_rep3 =
+        ] {
+            assert!(
+                compile_sq_with_options(q, &opts).unwrap().plan.is_none(),
+                "{q}"
+            );
+        }
+        assert!(
             compile_sq_with_options(r#"for r in inputs { yield replace(r.s, "a", "b") }"#, &opts)
-                .unwrap();
-        assert!(c_rep3.plan.is_some(), "3-arg replace() should lower");
+                .unwrap()
+                .plan
+                .is_some()
+        );
 
         // 2. `for ... order by ... limit 2 { group ... }` applies Limit before HashAggregate.
         let c_og = compile_sq_with_options(
@@ -621,16 +607,14 @@ mod tests {
             .plan
             .as_ref()
             .expect("ordered group + compound HAVING/If should lower");
-        assert!(
-            p_og.nodes()
-                .iter()
-                .any(|n| matches!(n.op, PlanOp::TopK { limit: 2, .. } | PlanOp::Limit { .. }))
-        );
-        assert!(
-            p_og.nodes()
-                .iter()
-                .any(|n| matches!(n.op, PlanOp::HashAggregate { .. }))
-        );
+        assert!(has_op(p_og, |op| matches!(
+            op,
+            PlanOp::TopK { limit: 2, .. } | PlanOp::Limit { .. }
+        )));
+        assert!(has_op(p_og, |op| matches!(
+            op,
+            PlanOp::HashAggregate { .. }
+        )));
 
         // 3. `lower_struct_pat` JSON-escapes strings and lowers `Array`/`Or` instead of `Any`.
         let c_pat = compile_sq(r#"matches(input, ~p{ ["a\"b\nc", 1] or [2] })"#).unwrap();
@@ -660,11 +644,16 @@ mod tests {
 
         // 4. Unary prefix depth limit enforced iteratively, empty `~jq(){.}`, `[^]/]` regex,
         //    and `-9223372036854775808` pattern literal.
-        let deep_not = format!("{}true", "not ".repeat(300));
-        let err = compile_sq(&deep_not).unwrap_err();
-        assert_eq!(err.kind, SqErrorKind::Depth);
-        let empty_emb = compile_sq("~jq(){.}").unwrap_err();
-        assert_eq!(empty_emb.kind, SqErrorKind::Syntax);
+        assert_eq!(
+            compile_sq(&format!("{}true", "not ".repeat(300)))
+                .unwrap_err()
+                .kind,
+            SqErrorKind::Depth
+        );
+        assert_eq!(
+            compile_sq("~jq(){.}").unwrap_err().kind,
+            SqErrorKind::Syntax
+        );
         assert!(compile_sq(r#"matches(input, ~r/[^]/]+/)"#).is_ok());
         assert!(compile_sq("match input { -9223372036854775808 -> 1, _ -> 0 }").is_ok());
 
@@ -688,7 +677,6 @@ mod tests {
             &mopts,
         )
         .unwrap();
-        // Scoped `std_aliases`: `m` imported inside `a.sq` must NOT leak into top-level scope.
         assert!(
             compile_sq_with_options("import \"a\" as a\nm.mean([1, 2])", &mopts).is_err(),
             "module-local std alias must not leak to importer"
@@ -740,7 +728,11 @@ mod tests {
             loader: Some(&dloader),
             ..Default::default()
         };
-        let derr = compile_sq_with_options("import \"m0\" as root\nroot.f()", &dopts).unwrap_err();
-        assert_eq!(derr.kind, SqErrorKind::Depth);
+        assert_eq!(
+            compile_sq_with_options("import \"m0\" as root\nroot.f()", &dopts)
+                .unwrap_err()
+                .kind,
+            SqErrorKind::Depth
+        );
     }
 }

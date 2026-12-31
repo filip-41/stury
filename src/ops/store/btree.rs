@@ -277,12 +277,12 @@ impl PageHeader {
                 && c.u64("pid")? == exp_pid,
             "invalid DBPG header",
         )?;
-        let _ = c.bytes(12, "seq_res")?;
+        c.skip(12, "seq_res")?;
         let sc = c.u16("sc")?;
         let _ = c.u16("r2")?;
         let (hfs, hfe) = (c.u16("hfs")?, c.u16("hfe")?);
         let common_prefix = (c.u16("po")?, c.u16("pl")?);
-        let _ = c.bytes(8, "fences")?;
+        c.skip(8, "fences")?;
         let right_most = (c.u64("rmp")?, c.u32("rmc")?);
         if kind == KIND_LEAF || kind == KIND_BRANCH {
             let min_s = PAGE_HEADER_LEN + usize::from(sc) * SLOT_LEN;
@@ -1658,7 +1658,7 @@ fn apply_ops_rec(
                     let mk = if ci < seps.len() {
                         seps[ci].2.clone()
                     } else {
-                        find_max_key(alloc.cache, alloc.ps, ctx.0, child, Some(level - 1))?
+                        find_max_key(alloc.cache, ctx.0, child, Some(level - 1))?
                     };
                     new_ch.push((child.0, child.1, mk));
                 } else {
@@ -1713,15 +1713,13 @@ fn coalesce_leaves(
 }
 
 fn find_max_key(
-    reader: &dyn ReadAt,
-    ps: usize,
+    cache: &IdxPageCache,
     domain: PageDomain,
     mut cur: (PageId, u32),
     mut exp_lvl: Option<u8>,
 ) -> Result<Vec<u8>, DbError> {
-    let mut buf = Vec::new();
     for _ in 0..=MAX_TREE_LEVEL {
-        let hdr = read_verified_page(reader, ps, cur.0, Some(cur.1), &mut buf)?;
+        let (hdr, page) = read_verified_page_cached(cache, cur.0, cur.1)?;
         check_tree_node(&hdr, domain, exp_lvl)?;
         match hdr.kind {
             KIND_BRANCH => {
@@ -1729,12 +1727,12 @@ fn find_max_key(
                 cur = hdr.right_most;
             }
             KIND_LEAF => {
-                let slots = page_slots(&hdr, &buf)?;
+                let slots = page_slots(&hdr, &page)?;
                 let last = slots
                     .last()
                     .ok_or(DbError::CorruptIndex("empty leaf under branch"))?;
-                let (ks, _) = leaf_slot_raw(&buf, last)?;
-                return join_bytes(hdr.common_prefix(&buf)?, ks);
+                let (ks, _) = leaf_slot_raw(&page, last)?;
+                return join_bytes(hdr.common_prefix(&page)?, ks);
             }
             _ => return Err(DbError::CorruptIndex("invalid page kind in max_key")),
         }
@@ -2308,9 +2306,9 @@ mod tests {
     use super::*;
     use crate::host::StoreVfs;
     use crate::model::columnar::ScalarValue;
+    use crate::ops::store::SegmentKind;
     use crate::ops::store::test_vfs::MemStoreVfs;
     use crate::ops::store::wire::{encode_pk_key, encode_pk_scalar, mvcc_key, split_mvcc_key};
-    use crate::ops::store::{SegmentKind, TableId};
 
     fn seek_first_ge(
         reader: &dyn ReadAt,
@@ -2319,16 +2317,17 @@ mod tests {
         root: PagePtr,
         probe: &[u8],
     ) -> Result<Option<KvEntry>, DbError> {
-        let mut st = BTreeRangeState::new(
+        BTreeRangeState::new(
             reader.len(),
             page_size_from_exp(exp)?,
             domain,
             root,
             probe.to_vec(),
             None,
-        );
-        st.next_entry(reader, &mut |_| {})
+        )
+        .next_entry(reader, &mut |_| {})
     }
+
     fn seek_mvcc_in(
         reader: &dyn ReadAt,
         exp: u8,
@@ -2337,26 +2336,29 @@ mod tests {
         user_key: &[u8],
         read_seq: CommitSeq,
     ) -> Result<Option<(CommitSeq, Vec<u8>)>, DbError> {
-        let probe = mvcc_key(user_key, read_seq)?;
-        let Some((fk, val)) = seek_first_ge(reader, exp, domain, root, &probe)? else {
+        let Some((fk, val)) =
+            seek_first_ge(reader, exp, domain, root, &mvcc_key(user_key, read_seq)?)?
+        else {
             return Ok(None);
         };
         let (fuk, fseq) = split_mvcc_key(&fk)?;
         Ok((fuk == user_key && fseq <= read_seq).then_some((fseq, val)))
     }
 
-    impl CowBTreeStore {
-        fn apply_batch(
-            &mut self,
-            roots: CowRoots,
-            alloc_pages: u64,
-            domain: PageDomain,
-            commit_seq: CommitSeq,
-            ops: &[KvOp],
-            gc_horizon: CommitSeq,
-        ) -> Result<(CowRoots, u64, u64), DbError> {
-            self.apply_batches(roots, alloc_pages, commit_seq, &[(domain, ops)], gc_horizon)
-        }
+    fn commit_batch(
+        store: &mut CowBTreeStore,
+        roots: CowRoots,
+        alloc: u64,
+        seq: CommitSeq,
+        ops: &[KvOp],
+        gc_h: CommitSeq,
+    ) -> (CowRoots, u64, u64) {
+        let res = store
+            .apply_batches(roots, alloc, seq, &[(PageDomain::Pk, ops)], gc_h)
+            .unwrap();
+        store.sync_data().unwrap();
+        store.on_superblock_synced();
+        res
     }
 
     fn scan_range_raw_from(
@@ -2393,55 +2395,29 @@ mod tests {
             .and_then(|(k, v)| (k == key).then_some(v)))
     }
 
-    type VisRow = (Vec<u8>, CommitSeq, Vec<u8>);
-
-    fn scan_range_visible_from(
-        reader: &dyn ReadAt,
-        exp: u8,
-        root: PagePtr,
-        table_id: TableId,
-        start_pk: Option<&[u8]>,
-        end_pk: Option<&[u8]>,
-        read_seq: CommitSeq,
-    ) -> Result<Vec<VisRow>, DbError> {
-        let tid = table_id.to_be_bytes();
-        let mut start = tid.to_vec();
-        if let Some(sp) = start_pk {
-            start.extend_from_slice(sp);
-        }
-        let end = end_pk.map_or_else(
-            || prefix_upper_bound(&tid),
-            |ep| Some([&tid[..], ep].concat()),
-        );
-        let (mut out, mut last_uk) = (Vec::new(), None::<Vec<u8>>);
-        for (mk, val) in scan_range_raw_from(reader, exp, root, &start, end.as_deref())? {
-            let (uk, seq) = split_mvcc_key(&mk)?;
-            if seq <= read_seq && last_uk.as_deref() != Some(uk) {
-                let u = uk.to_vec();
-                last_uk = Some(u.clone());
-                out.push((u, seq, val));
-            }
-        }
-        Ok(out)
-    }
-
-    fn make_store(page_size_exp: u8) -> (MemStoreVfs, CowBTreeStore, CowRoots, u64) {
+    fn make_store(
+        page_size_exp: u8,
+    ) -> (
+        MemStoreVfs,
+        Arc<dyn StoreFile>,
+        CowBTreeStore,
+        CowRoots,
+        u64,
+    ) {
         let vfs = MemStoreVfs::new();
         let f: Arc<dyn StoreFile> =
             Arc::from(vfs.create_file(&SegmentKind::Index.file_name(2)).unwrap());
         let r: Arc<dyn ReadAt> = Arc::clone(&f) as Arc<dyn ReadAt>;
         let (store, roots, alloc) =
-            CowBTreeStore::bootstrap_opt_sync(f, r, page_size_exp, true).unwrap();
-        (vfs, store, roots, alloc)
+            CowBTreeStore::bootstrap_opt_sync(Arc::clone(&f), r, page_size_exp, true).unwrap();
+        (vfs, f, store, roots, alloc)
     }
 
     #[test]
     fn btree_splits_merges_prefix_compression_range_bounds_and_zero_leaks() {
-        let (_vfs, mut store, mut roots, mut alloc) = make_store(12);
+        let (_vfs, _f, mut store, roots, alloc) = make_store(12);
         let count: i64 = if cfg!(miri) { 120 } else { 600 };
-
-        let mut batch = Vec::new();
-        for i in 0..count {
+        let enc_row = |i: i64| {
             let mut uk = Vec::new();
             encode_pk_key(
                 7,
@@ -2452,38 +2428,33 @@ mod tests {
                 &mut uk,
             )
             .unwrap();
-            batch.push((mvcc_key(&uk, 1).unwrap(), Some(i.to_le_bytes().to_vec())));
-        }
-
-        let (r1, a1, _) = store
-            .apply_batch(roots, alloc, PageDomain::Pk, 1, &batch, 2)
-            .unwrap();
-        store.sync_data().unwrap();
-        store.on_superblock_synced();
-        (roots, alloc) = (r1, a1);
+            uk
+        };
+        let batch: Vec<KvOp> = (0..count)
+            .map(|i| {
+                (
+                    mvcc_key(&enc_row(i), 1).unwrap(),
+                    Some(i.to_le_bytes().to_vec()),
+                )
+            })
+            .collect();
+        let (roots, alloc, _) = commit_batch(&mut store, roots, alloc, 1, &batch, 2);
 
         let (reach, pend, free) =
             verify_index_file(store.reader.as_ref(), 12, roots, alloc).unwrap();
-        assert_eq!(pend, 0);
-        assert_eq!(reach + free, alloc);
+        assert_eq!((pend, reach + free), (0, alloc));
 
-        let mut uk_mid = Vec::new();
-        encode_pk_key(
-            7,
-            &[
-                ScalarValue::Utf8(alloc::format!(
-                    "shared_tenant_prefix_0001/row_{:05}",
-                    count / 2
-                )),
-                ScalarValue::Int64(count / 2),
-            ],
-            &mut uk_mid,
-        )
-        .unwrap();
-        let mk_mid = mvcc_key(&uk_mid, 1).unwrap();
+        let uk_mid = enc_row(count / 2);
+        let mid_val = (count / 2).to_le_bytes().to_vec();
         assert_eq!(
-            get_exact_from(store.reader.as_ref(), 12, roots.root(1), &mk_mid).unwrap(),
-            Some((count / 2).to_le_bytes().to_vec())
+            get_exact_from(
+                store.reader.as_ref(),
+                12,
+                roots.root(1),
+                &mvcc_key(&uk_mid, 1).unwrap()
+            )
+            .unwrap(),
+            Some(mid_val.clone())
         );
         assert_eq!(
             seek_mvcc_in(
@@ -2495,76 +2466,67 @@ mod tests {
                 1
             )
             .unwrap(),
-            Some((1, (count / 2).to_le_bytes().to_vec()))
+            Some((1, mid_val))
         );
 
-        let mut lo_pk = Vec::new();
-        encode_pk_scalar(
-            &ScalarValue::Utf8(alloc::format!("shared_tenant_prefix_0001/row_{:05}", 10)),
-            &mut lo_pk,
-        )
-        .unwrap();
-        let mut hi_pk = Vec::new();
-        encode_pk_scalar(
-            &ScalarValue::Utf8(alloc::format!("shared_tenant_prefix_0001/row_{:05}", 25)),
-            &mut hi_pk,
-        )
-        .unwrap();
-        let vis = scan_range_visible_from(
+        let tid = 7u32.to_be_bytes();
+        let enc_bound = |i: i64| {
+            let mut b = tid.to_vec();
+            encode_pk_scalar(
+                &ScalarValue::Utf8(alloc::format!("shared_tenant_prefix_0001/row_{i:05}")),
+                &mut b,
+            )
+            .unwrap();
+            b
+        };
+        let (mut vis, mut last_uk) = (0usize, None::<Vec<u8>>);
+        for (mk, _) in scan_range_raw_from(
             store.reader.as_ref(),
             12,
             roots.root(1),
-            7,
-            Some(&lo_pk),
-            Some(&hi_pk),
-            1,
+            &enc_bound(10),
+            Some(&enc_bound(25)),
         )
-        .unwrap();
-        assert_eq!(vis.len(), 15);
-
-        let mut del_ops = Vec::new();
-        for (mk, _) in batch.iter().take((count * 3 / 4) as usize) {
-            del_ops.push((mk.clone(), None));
+        .unwrap()
+        {
+            let (uk, seq) = split_mvcc_key(&mk).unwrap();
+            if seq <= 1 && last_uk.as_deref() != Some(uk) {
+                last_uk = Some(uk.to_vec());
+                vis += 1;
+            }
         }
-        let (r2, a2, _) = store
-            .apply_batch(roots, alloc, PageDomain::Pk, 2, &del_ops, 2)
-            .unwrap();
-        store.sync_data().unwrap();
-        store.on_superblock_synced();
-        let (reach2, pend2, free2) = verify_index_file(store.reader.as_ref(), 12, r2, a2).unwrap();
-        assert!(pend2 > 0);
-        assert_eq!(reach2 + pend2 + free2, a2);
+        assert_eq!(vis, 15);
 
-        let (r3, a3, rec) = store
-            .apply_batch(r2, a2, PageDomain::Pk, 3, &[], 4)
-            .unwrap();
-        store.sync_data().unwrap();
-        store.on_superblock_synced();
+        let del_ops: Vec<KvOp> = batch
+            .iter()
+            .take((count * 3 / 4) as usize)
+            .map(|(mk, _)| (mk.clone(), None))
+            .collect();
+        let (r2, a2, _) = commit_batch(&mut store, roots, alloc, 2, &del_ops, 2);
+        let (reach2, pend2, free2) = verify_index_file(store.reader.as_ref(), 12, r2, a2).unwrap();
+        assert!(pend2 > 0 && reach2 + pend2 + free2 == a2);
+
+        let (r3, a3, rec) = commit_batch(&mut store, r2, a2, 3, &[], 4);
         assert_eq!(rec, pend2);
         let (reach3, pend3, free3) = verify_index_file(store.reader.as_ref(), 12, r3, a3).unwrap();
-        assert_eq!(pend3, 0);
-        assert_eq!(reach3 + free3, a3);
+        assert_eq!((pend3, reach3 + free3), (0, a3));
     }
 
     #[test]
     fn btree_rejects_exponential_dag_bomb_immediately() {
-        let (_vfs, store, mut roots, _alloc) = make_store(12);
-        let ps = store.page_size;
-        let ctx = (PageDomain::Pk, 1);
-        let wf = store.writer.as_ref().unwrap();
-        // Page 2 = leaf, Page 3 = branch pointing 10x to Page 2 (classic DAG diamond!).
+        let (_vfs, f, store, mut roots, _alloc) = make_store(12);
+        let (ps, ctx) = (store.page_size, (PageDomain::Pk, 1));
         let (leaf_pg, leaf_crc) =
             encode_leaf(ps, 2, ctx, &[(b"k0".to_vec(), b"v0".to_vec())]).unwrap();
-        wf.write_all_at(2 * ps as u64, &leaf_pg).unwrap();
+        f.write_all_at(2 * ps as u64, &leaf_pg).unwrap();
         let seps: Vec<BranchSep> = (0..10u8)
             .map(|i| (2u64, leaf_crc, alloc::vec![b'k', b'0' + i]))
             .collect();
         let (br_pg, br_crc) = encode_branch(ps, 3, ctx, 1, &seps, (2, leaf_crc)).unwrap();
-        wf.write_all_at(3 * ps as u64, &br_pg).unwrap();
+        f.write_all_at(3 * ps as u64, &br_pg).unwrap();
         store.reader.note_write_end(4 * ps as u64);
         roots.set_root(1, (3, br_crc));
 
-        // Scanning the DAG MUST fail immediately with CorruptIndex instead of looping exponentially!
         assert!(matches!(
             scan_range_raw_from(store.reader.as_ref(), 12, roots.root(1), &[], None),
             Err(DbError::CorruptIndex(_))
@@ -2573,7 +2535,7 @@ mod tests {
 
     #[test]
     fn btree_apply_batches_multi_domain_and_domain_mismatch_guard() {
-        let (_vfs, mut store, roots, alloc) = make_store(12);
+        let (_vfs, _f, mut store, roots, alloc) = make_store(12);
         let pk_ops = alloc::vec![
             (mvcc_key(b"\0\0\0\x01k1", 1).unwrap(), Some(b"pk1".to_vec())),
             (mvcc_key(b"\0\0\0\x01k2", 1).unwrap(), Some(b"pk2".to_vec())),
@@ -2600,69 +2562,34 @@ mod tests {
         store.sync_data().unwrap();
         store.on_superblock_synced();
 
-        assert_ne!(r1.pages[1], 0);
-        assert_ne!(r1.pages[2], 0);
+        assert!(r1.pages[1] != 0 && r1.pages[2] != 0);
         let (reach, pend, free) = verify_index_file(store.reader.as_ref(), 12, r1, a1).unwrap();
         assert_eq!(reach + pend + free, a1);
 
-        // Correct domain reads succeed; cross-domain probes MUST fail with CorruptIndex.
+        let r = store.reader.as_ref();
         assert_eq!(
-            seek_mvcc_in(
-                store.reader.as_ref(),
-                12,
-                PageDomain::Pk,
-                r1.root(1),
-                b"\0\0\0\x01k1",
-                1
-            )
-            .unwrap(),
+            seek_mvcc_in(r, 12, PageDomain::Pk, r1.root(1), b"\0\0\0\x01k1", 1).unwrap(),
             Some((1, b"pk1".to_vec()))
         );
         assert_eq!(
-            seek_mvcc_in(
-                store.reader.as_ref(),
-                12,
-                PageDomain::SecIdx,
-                r1.root(2),
-                b"\0\0\0\x07s2",
-                1,
-            )
-            .unwrap(),
+            seek_mvcc_in(r, 12, PageDomain::SecIdx, r1.root(2), b"\0\0\0\x07s2", 1).unwrap(),
             Some((1, b"\x01pk2".to_vec()))
         );
         assert!(matches!(
-            seek_mvcc_in(
-                store.reader.as_ref(),
-                12,
-                PageDomain::SecIdx,
-                r1.root(1),
-                b"\0\0\0\x01k1",
-                1
-            ),
+            seek_mvcc_in(r, 12, PageDomain::SecIdx, r1.root(1), b"\0\0\0\x01k1", 1),
             Err(DbError::CorruptIndex(_))
         ));
         assert!(matches!(
-            scan_prefix_in(
-                store.reader.as_ref(),
-                12,
-                PageDomain::Pk,
-                r1.root(2),
-                b"\0\0\0\x07"
-            ),
+            scan_prefix_in(r, 12, PageDomain::Pk, r1.root(2), b"\0\0\0\x07"),
             Err(DbError::CorruptIndex(_))
         ));
     }
 
     #[test]
     fn btree_height_ge3_non_root_branch_shrink_to_single_child_stays_valid() {
-        // Build a height >= 3 tree (root.level >= 2) on 4 KiB pages,
-        // then delete keys from one non-root level-1 branch until it shrinks to 1 leaf
-        // (and then 0 leaves), verifying zero "B+Tree child level mismatch" corruption.
-        let (_vfs, mut store, mut roots, mut alloc) = make_store(12);
+        let (_vfs, _f, mut store, roots, alloc) = make_store(12);
         let n = 1_400usize;
         let mk_key = |i: usize| {
-            // Distinct 160-byte keys + 64-byte values force ~16 leaves per level-1 branch,
-            // guaranteeing root.level >= 2 at ~1,400 entries on 4 KiB pages.
             let mut k = alloc::format!("k{i:06}_").into_bytes();
             k.resize(160, b'x');
             mvcc_key(&k, 1).unwrap()
@@ -2670,12 +2597,7 @@ mod tests {
         let batch: Vec<KvOp> = (0..n)
             .map(|i| (mk_key(i), Some(alloc::vec![(i & 0xFF) as u8; 64])))
             .collect();
-        let (r1, a1, _) = store
-            .apply_batch(roots, alloc, PageDomain::Pk, 1, &batch, 2)
-            .unwrap();
-        store.sync_data().unwrap();
-        store.on_superblock_synced();
-        (roots, alloc) = (r1, a1);
+        let (roots, alloc, _) = commit_batch(&mut store, roots, alloc, 1, &batch, 2);
 
         let mut buf = Vec::new();
         let root_hdr = read_verified_page(
@@ -2688,28 +2610,22 @@ mod tests {
         .unwrap();
         assert!(
             root_hdr.level >= 2,
-            "expected height >= 3 (root.level >= 2), got level {}",
+            "expected height >= 3, got level {}",
             root_hdr.level
         );
         verify_index_file(store.reader.as_ref(), 12, roots, alloc).unwrap();
 
-        // Delete all but 1 key in the first ~120 keys so the leftmost level-1 branch shrinks to 1 leaf
-        // while sibling level-1 branches remain multi-leaf under the level-2 root!
         let del1: Vec<KvOp> = (1..120).map(|i| (mk_key(i), None)).collect();
-        let (r2, a2, _) = store
-            .apply_batch(roots, alloc, PageDomain::Pk, 2, &del1, 3)
-            .unwrap();
-        store.sync_data().unwrap();
-        store.on_superblock_synced();
-        (roots, alloc) = (r2, a2);
+        let (roots, alloc, _) = commit_batch(&mut store, roots, alloc, 2, &del1, 3);
         let (reach, pend, free) =
             verify_index_file(store.reader.as_ref(), 12, roots, alloc).unwrap();
         assert_eq!(reach + pend + free, alloc);
         let scan2 =
             scan_range_raw_from(store.reader.as_ref(), 12, roots.root(1), &[], None).unwrap();
-        assert_eq!(scan2.len(), n - 119);
-        assert_eq!(scan2[0].0, mk_key(0));
-        assert_eq!(scan2[1].0, mk_key(120));
+        assert_eq!(
+            (scan2.len(), &scan2[0].0, &scan2[1].0),
+            (n - 119, &mk_key(0), &mk_key(120))
+        );
         assert!(
             get_exact_from(store.reader.as_ref(), 12, roots.root(1), &mk_key(0))
                 .unwrap()
@@ -2721,27 +2637,17 @@ mod tests {
                 .is_none()
         );
 
-        // Delete key 0 too (emptying that non-root branch to 0 children) and shrink most of the tree!
-        let mut del2: Vec<KvOp> = alloc::vec![(mk_key(0), None)];
-        del2.extend((121..n).map(|i| (mk_key(i), None)));
-        let (r3, a3, _) = store
-            .apply_batch(roots, alloc, PageDomain::Pk, 3, &del2, 4)
-            .unwrap();
-        store.sync_data().unwrap();
-        store.on_superblock_synced();
-        (roots, alloc) = (r3, a3);
+        let del2: Vec<KvOp> = core::iter::once(0)
+            .chain(121..n)
+            .map(|i| (mk_key(i), None))
+            .collect();
+        let (roots, alloc, _) = commit_batch(&mut store, roots, alloc, 3, &del2, 4);
         verify_index_file(store.reader.as_ref(), 12, roots, alloc).unwrap();
         let scan3 =
             scan_range_raw_from(store.reader.as_ref(), 12, roots.root(1), &[], None).unwrap();
-        assert_eq!(scan3.len(), 1);
-        assert_eq!(scan3[0].0, mk_key(120));
+        assert_eq!((scan3.len(), &scan3[0].0), (1, &mk_key(120)));
 
-        // Delete the final key -> empty tree cleanly!
-        let (r4, a4, _) = store
-            .apply_batch(roots, alloc, PageDomain::Pk, 4, &[(mk_key(120), None)], 5)
-            .unwrap();
-        store.sync_data().unwrap();
-        store.on_superblock_synced();
+        let (r4, a4, _) = commit_batch(&mut store, roots, alloc, 4, &[(mk_key(120), None)], 5);
         assert_eq!(r4.pages[1], 0);
         verify_index_file(store.reader.as_ref(), 12, r4, a4).unwrap();
     }
@@ -2764,9 +2670,11 @@ mod tests {
                 self.inner.read_exact_at(off, buf)
             }
         }
-        let reads = Arc::new(AtomicUsize::new(0));
-        let len_calls = Arc::new(AtomicUsize::new(0));
-        let vfs = MemStoreVfs::new();
+        let (reads, len_calls, vfs) = (
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+            MemStoreVfs::new(),
+        );
         let f: Arc<dyn StoreFile> =
             Arc::from(vfs.create_file(&SegmentKind::Index.file_name(2)).unwrap());
         let raw_r: Arc<dyn ReadAt> = Arc::clone(&f) as Arc<dyn ReadAt>;
@@ -2785,36 +2693,39 @@ mod tests {
                 )
             })
             .collect();
-        let (roots, alloc, _) = store
-            .apply_batch(roots, alloc, PageDomain::Pk, 1, &batch, 2)
-            .unwrap();
-        store.sync_data().unwrap();
-        store.on_superblock_synced();
+        let (roots, alloc, _) = commit_batch(&mut store, roots, alloc, 1, &batch, 2);
 
         let cache = store.page_cache();
-        let before = reads.load(Ordering::Relaxed);
-        let len_before = len_calls.load(Ordering::Relaxed);
-        let k = 42u32.to_be_bytes();
+        let (before, len_before, k) = (
+            reads.load(Ordering::Relaxed),
+            len_calls.load(Ordering::Relaxed),
+            42u32.to_be_bytes(),
+        );
         let first = seek_mvcc_cached(&cache, PageDomain::Pk, roots.root(1), &k, 1).unwrap();
         assert_eq!(first, Some((1, vec![42u8; 16])));
         let after_first = reads.load(Ordering::Relaxed);
-        assert!(after_first > before);
-        assert_eq!(len_calls.load(Ordering::Relaxed), len_before);
-        // Repeated lookup hits the verified cache with zero underlying reads or metadata calls.
-        let second = seek_mvcc_cached(&cache, PageDomain::Pk, roots.root(1), &k, 1).unwrap();
-        assert_eq!(second, first);
-        assert_eq!(reads.load(Ordering::Relaxed), after_first);
-        assert_eq!(len_calls.load(Ordering::Relaxed), len_before);
+        assert!(after_first > before && len_calls.load(Ordering::Relaxed) == len_before);
+        assert_eq!(
+            seek_mvcc_cached(&cache, PageDomain::Pk, roots.root(1), &k, 1).unwrap(),
+            first
+        );
+        assert_eq!(
+            (
+                reads.load(Ordering::Relaxed),
+                len_calls.load(Ordering::Relaxed)
+            ),
+            (after_first, len_before)
+        );
 
-        // Overwrite key 42 in a new commit; cached pages rewritten by CoW are invalidated.
         let upd = vec![(mvcc_key(&k, 2).unwrap(), Some(vec![99u8; 16]))];
         let (roots2, alloc2, _) = store
-            .apply_batch(roots, alloc, PageDomain::Pk, 2, &upd, 3)
+            .apply_batches(roots, alloc, 2, &[(PageDomain::Pk, &upd)], 3)
             .unwrap();
-        let updated = seek_mvcc_cached(&cache, PageDomain::Pk, roots2.root(1), &k, 2).unwrap();
-        assert_eq!(updated, Some((2, vec![99u8; 16])));
+        assert_eq!(
+            seek_mvcc_cached(&cache, PageDomain::Pk, roots2.root(1), &k, 2).unwrap(),
+            Some((2, vec![99u8; 16]))
+        );
 
-        // Flip a byte in the root page on disk: uncached `verify_index_file` must catch it.
         let off = roots2.pages[1] * 4096 + 80;
         let mut b = [0u8; 1];
         raw_r.read_exact_at(off, &mut b).unwrap();
@@ -2824,78 +2735,41 @@ mod tests {
 
     #[test]
     fn interp_hot_epoch_parity_across_skewed_prefix_and_multiversion_mvcc() {
-        let vfs = MemStoreVfs::new();
-        let f: Arc<dyn StoreFile> =
-            Arc::from(vfs.create_file(&SegmentKind::Index.file_name(7)).unwrap());
+        let (_vfs, f, mut store, roots, alloc) = make_store(12);
         let raw_r: Arc<dyn ReadAt> = Arc::clone(&f) as Arc<dyn ReadAt>;
-        let (mut store, roots, alloc) =
-            CowBTreeStore::bootstrap_opt_sync(Arc::clone(&f), Arc::clone(&raw_r), 12, true)
-                .unwrap();
 
-        // Build a mixed dataset exercising:
-        // 1. Uniform sequential keys
-        // 2. Heavily skewed cluster + extreme outlier forcing interpolation fallback
-        // 3. Long shared-prefix keys (`h_lo == h_hi` / identical 4-byte suffix hints)
-        // 4. Variable-length prefix-of-another-key byte sequences
-        // 5. Multi-version MVCC runs (40 versions of the same user key -> `pfx.len() > uk.len()`)
-        let mut ops: Vec<KvOp> = Vec::new();
-        let mut probe_keys: Vec<Vec<u8>> = Vec::new();
-
-        // 1. Uniform & skewed integer keys under table 1
+        let (mut ops, mut probe_keys): (Vec<KvOp>, Vec<Vec<u8>>) = (Vec::new(), Vec::new());
+        let mut add = |tid: u32, tail: &[u8], sty: Option<(u64, u32)>| {
+            let mut k = tid.to_be_bytes().to_vec();
+            k.extend_from_slice(tail);
+            if let Some((seg, ord)) = sty {
+                ops.push((
+                    mvcc_key(&k, 1).unwrap(),
+                    Some(LeafValue::encode_sty(seg, ord).unwrap()),
+                ));
+            }
+            probe_keys.push(k);
+        };
         for i in 0u64..400 {
-            let mut k = 1u32.to_be_bytes().to_vec();
-            k.extend_from_slice(&(i * 3).to_be_bytes());
-            ops.push((
-                mvcc_key(&k, 1).unwrap(),
-                Some(LeafValue::encode_sty(10, i as u32).unwrap()),
-            ));
-            probe_keys.push(k);
+            add(1, &(i * 3).to_be_bytes(), Some((10, i as u32)));
         }
-        for outlier in [1_000_000u64, u64::MAX / 2, u64::MAX - 1] {
-            let mut k = 1u32.to_be_bytes().to_vec();
-            k.extend_from_slice(&outlier.to_be_bytes());
-            ops.push((
-                mvcc_key(&k, 1).unwrap(),
-                Some(LeafValue::encode_sty(10, 999).unwrap()),
-            ));
-            probe_keys.push(k);
+        for o in [1_000_000u64, u64::MAX / 2, u64::MAX - 1] {
+            add(1, &o.to_be_bytes(), Some((10, 999)));
         }
-        // Missing keys (below min, between gaps, above max)
-        for miss in [1u64, 2, 5, 500_000, u64::MAX] {
-            let mut k = 1u32.to_be_bytes().to_vec();
-            k.extend_from_slice(&miss.to_be_bytes());
-            probe_keys.push(k);
+        for m in [1u64, 2, 5, 500_000, u64::MAX] {
+            add(1, &m.to_be_bytes(), None);
         }
-
-        // 2. Identical 16-byte prefix keys (identical suffix hints) under table 2
         for i in 0u16..180 {
-            let mut k = 2u32.to_be_bytes().to_vec();
-            k.extend_from_slice(b"shared_prefix_16");
-            k.extend_from_slice(&i.to_be_bytes());
-            ops.push((
-                mvcc_key(&k, 1).unwrap(),
-                Some(LeafValue::encode_sty(20, u32::from(i)).unwrap()),
-            ));
-            probe_keys.push(k);
+            let mut tail = b"shared_prefix_16".to_vec();
+            tail.extend_from_slice(&i.to_be_bytes());
+            add(2, &tail, Some((20, u32::from(i))));
         }
-
-        // 3. Variable-length prefix keys under table 3
         for s in [&b""[..], b"a", b"ab", b"abc", b"abd", b"b"] {
-            let mut k = 3u32.to_be_bytes().to_vec();
-            k.extend_from_slice(s);
-            ops.push((
-                mvcc_key(&k, 1).unwrap(),
-                Some(LeafValue::encode_sty(30, s.len() as u32).unwrap()),
-            ));
-            probe_keys.push(k);
+            add(3, s, Some((30, s.len() as u32)));
         }
-        for miss in [&b"aa"[..], b"abba", b"abce", b"z"] {
-            let mut k = 3u32.to_be_bytes().to_vec();
-            k.extend_from_slice(miss);
-            probe_keys.push(k);
+        for m in [&b"aa"[..], b"abba", b"abce", b"z"] {
+            add(3, m, None);
         }
-
-        // 4. Multi-version MVCC single key under table 4 (40 versions -> spans whole leaf prefix)
         let mut mv_key = 4u32.to_be_bytes().to_vec();
         mv_key.extend_from_slice(b"hot");
         for seq in 1u64..=40 {
@@ -2904,17 +2778,10 @@ mod tests {
                 Some(LeafValue::encode_sty(40, seq as u32).unwrap()),
             ));
         }
-        probe_keys.push(mv_key.clone());
+        probe_keys.push(mv_key);
 
-        let (roots, _, _) = store
-            .apply_batch(roots, alloc, PageDomain::Pk, 40, &ops, 0)
-            .unwrap();
-        store.sync_data().unwrap();
-        store.on_superblock_synced();
-
-        let cache = store.page_cache();
-        let epoch = store.hot_epoch();
-        // Run twice: first populates `IdxHotEpoch`, second hits 100% warm lock-free `IdxHotEpoch`.
+        let (roots, _, _) = commit_batch(&mut store, roots, alloc, 40, &ops, 0);
+        let (cache, epoch) = (store.page_cache(), store.hot_epoch());
         for _pass in 0..2 {
             for k in &probe_keys {
                 for seq in [0u64, 1, 20, 40, 100] {
@@ -2940,31 +2807,19 @@ mod tests {
 
     #[test]
     fn btree_range_cursor_hi_equals_separator_and_corrupt_branch_rejected() {
-        let vfs = MemStoreVfs::new();
-        let f: Arc<dyn StoreFile> =
-            Arc::from(vfs.create_file(&SegmentKind::Index.file_name(9)).unwrap());
+        let (_vfs, f, mut store, roots, alloc) = make_store(12);
         let raw_r: Arc<dyn ReadAt> = Arc::clone(&f) as Arc<dyn ReadAt>;
-        let (mut store, roots, alloc) =
-            CowBTreeStore::bootstrap_opt_sync(Arc::clone(&f), Arc::clone(&raw_r), 12, true)
-                .unwrap();
+        let keys: Vec<Vec<u8>> = (0..400u32)
+            .map(|i| [&i.to_be_bytes()[..], &[0xAA; 16]].concat())
+            .collect();
+        let ops: Vec<KvOp> = keys
+            .iter()
+            .enumerate()
+            .map(|(i, k)| (k.clone(), Some(vec![(i & 0xFF) as u8; 12])))
+            .collect();
+        let (roots, next_alloc, _) = commit_batch(&mut store, roots, alloc, 1, &ops, 0);
 
-        let mut ops: Vec<KvOp> = Vec::new();
-        let mut keys = Vec::new();
-        for i in 0..400u32 {
-            let mut k = i.to_be_bytes().to_vec();
-            k.extend_from_slice(&[0xAA; 16]);
-            ops.push((k.clone(), Some(vec![(i & 0xFF) as u8; 12])));
-            keys.push(k);
-        }
-        let (roots, next_alloc, _) = store
-            .apply_batch(roots, alloc, PageDomain::Pk, 1, &ops, 0)
-            .unwrap();
-        store.sync_data().unwrap();
-        store.on_superblock_synced();
-
-        // Multi-level tree: pull an internal branch separator and verify exact `[lo, sep)` bounds.
-        let ps = page_size_from_exp(12).unwrap();
-        let mut root_buf = Vec::new();
+        let (ps, mut root_buf) = (page_size_from_exp(12).unwrap(), Vec::new());
         let root_ptr = roots.root(PageDomain::Pk.root_index());
         let root_hdr = read_verified_page(
             raw_r.as_ref(),
@@ -2975,10 +2830,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(root_hdr.kind, KIND_BRANCH, "expected multi-level B+Tree");
-        let pfx = root_hdr.common_prefix(&root_buf).unwrap();
-        let ks0 =
-            branch_key_suffix(&root_buf, &page_slots(&root_hdr, &root_buf).unwrap()[0]).unwrap();
-        let sep = join_bytes(pfx, ks0).unwrap();
+        let sep = join_bytes(
+            root_hdr.common_prefix(&root_buf).unwrap(),
+            branch_key_suffix(&root_buf, &page_slots(&root_hdr, &root_buf).unwrap()[0]).unwrap(),
+        )
+        .unwrap();
 
         let mut cur = BTreeRangeCursor::new(
             Arc::clone(&raw_r),
@@ -2994,28 +2850,25 @@ mod tests {
             got.push(k);
         }
         let expected: Vec<Vec<u8>> = keys
-            .iter()
+            .into_iter()
             .filter(|k| k.as_slice() < sep.as_slice())
-            .cloned()
             .collect();
         assert_eq!(got, expected);
         assert!(cur.next_entry().unwrap().is_none());
 
-        // Corrupt branch separator order (`first > last`) must return `Err(CorruptIndex)`.
-        let bad_pid = next_alloc;
         let seps = vec![
             (9u64, 0u32, b"zzzz".to_vec()),
             (10u64, 0u32, b"aaaa".to_vec()),
         ];
         let (bad_page, bad_crc) =
-            encode_branch(ps, bad_pid, (PageDomain::Pk, 1), 1, &seps, (11, 0)).unwrap();
-        f.write_all_at(bad_pid * (ps as u64), &bad_page).unwrap();
+            encode_branch(ps, next_alloc, (PageDomain::Pk, 1), 1, &seps, (11, 0)).unwrap();
+        f.write_all_at(next_alloc * (ps as u64), &bad_page).unwrap();
         f.sync_data().unwrap();
         let mut bad_cur = BTreeRangeCursor::new(
             raw_r,
             12,
             PageDomain::Pk,
-            (bad_pid, bad_crc),
+            (next_alloc, bad_crc),
             b"m".to_vec(),
             Some(b"n".to_vec()),
         )

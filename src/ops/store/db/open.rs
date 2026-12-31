@@ -670,11 +670,7 @@ impl DbEngine {
         let dur_changed =
             !opts.read_only && (rec.strict_dur != (opts.durability == Durability::Immediate));
         if !opts.read_only {
-            let gc_guard = match vfs.try_lock_exclusive(GC_LOCK_FILE_NAME) {
-                Ok(g) => Some(g),
-                Err(IoError::WouldBlock) => None,
-                Err(e) => return Err(DbError::from(e)),
-            };
+            let gc_guard = try_lock_gc_exclusive(vfs.as_ref())?;
             if gc_guard.is_some() {
                 let live_wal_ids: BTreeSet<SegmentId> = rec.wal_ids.iter().copied().collect();
                 let live_files = build_live_file_set(&slot, &rec.catalog, &live_wal_ids, false);
@@ -859,11 +855,7 @@ impl DbEngine {
         let (btree, roots, alloc_pages) =
             CowBTreeStore::bootstrap_opt_sync(idx_f, idx_r, opts.page_size_exp, sync)?;
         let wal = BlockLogWriter::create(vfs.as_ref(), &SegmentKind::Wal.file_name(wid), wid)?;
-        match vfs.try_lock_exclusive(GC_LOCK_FILE_NAME) {
-            Ok(_guard) => {}
-            Err(IoError::WouldBlock) => {}
-            Err(e) => return Err(DbError::from(e)),
-        }
+        let _ = try_lock_gc_exclusive(vfs.as_ref())?;
         if sync {
             wal.sync_data()?;
             vfs.sync_dir()?;

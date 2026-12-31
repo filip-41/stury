@@ -2070,10 +2070,12 @@ mod slice_and_gather_tests {
         ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(v))
     }
 
-    fn gather_charged(
+    fn gather_with<E: Copy>(
         col: &ColumnVector<'static>,
         idx: &[u32],
-    ) -> Result<(ColumnVector<'static>, usize), ()> {
+        oom: E,
+        bad: E,
+    ) -> Result<(ColumnVector<'static>, usize), E> {
         let mut charged = 0usize;
         let out = col.try_gather_indices(
             idx,
@@ -2081,29 +2083,10 @@ mod slice_and_gather_tests {
                 charged += b;
                 Ok(())
             },
-            || (),
+            || oom,
             0,
             8,
-            || (),
-        )?;
-        Ok((out, charged))
-    }
-
-    fn gather_str(
-        col: &ColumnVector<'static>,
-        idx: &[u32],
-    ) -> Result<(ColumnVector<'static>, usize), &'static str> {
-        let mut charged = 0usize;
-        let out = col.try_gather_indices(
-            idx,
-            &mut |b| {
-                charged += b;
-                Ok(())
-            },
-            || "oom",
-            0,
-            8,
-            || "bad",
+            || bad,
         )?;
         Ok((out, charged))
     }
@@ -2160,34 +2143,28 @@ mod slice_and_gather_tests {
     #[test]
     fn slice_range_absent_and_validity_elision() {
         let mut col = i64_col(vec![1, 2, 3, 4]);
-        let mut vbm = ValidityBitmap::all_valid(4);
-        vbm.set_null(0);
-        vbm.set_null(1);
-        let mut abm = ValidityBitmap::all_null(4);
-        abm.set_valid(0);
-        abm.set_valid(1);
+        let (mut vbm, mut abm) = (ValidityBitmap::all_valid(4), ValidityBitmap::all_null(4));
+        for i in [0, 1] {
+            vbm.set_null(i);
+            abm.set_valid(i);
+        }
         col.set_validity_and_absent(Some(vbm), Some(Box::new(abm)));
 
-        // All-absent slice of a non-Constant column MUST keep the absent bitmap.
         let abs_slice = col.slice_range(0, 2);
         assert_eq!(abs_slice.len(), 2);
-        assert!(abs_slice.absent().is_some());
-        assert!(abs_slice.is_absent(0) && abs_slice.is_absent(1));
+        assert!(abs_slice.absent().is_some() && abs_slice.is_absent(0) && abs_slice.is_absent(1));
         assert!(!abs_slice.is_valid(0) && !abs_slice.is_valid(1));
 
-        // Zero-absent, all-valid slice MUST elide both bitmaps.
         let clean_slice = col.slice_range(2, 4);
         assert_eq!(clean_slice.len(), 2);
         assert!(clean_slice.absent().is_none() && clean_slice.validity().is_none());
         assert!(clean_slice.is_valid(0) && !clean_slice.is_absent(1));
 
-        // try_gather_indices preserves absent bitmap and rejects OOB indices.
-        let (gathered, charged) = gather_charged(&col, &[0, 2, 1]).unwrap();
+        let (gathered, charged) = gather_with(&col, &[0, 2, 1], (), ()).unwrap();
         assert!(gathered.is_absent(0) && gathered.is_valid(1) && !gathered.is_absent(1));
         assert!(gathered.is_absent(2) && charged > 0);
-        assert!(gather_charged(&col, &[4]).is_err());
+        assert!(gather_with(&col, &[4], (), ()).is_err());
 
-        // try_gather_indices handles DictKeys::U16 without panicking and preserves absent.
         let mut dcol = ColumnVector::new(
             LogicalType::Dict {
                 key_bits: 16,
@@ -2198,69 +2175,54 @@ mod slice_and_gather_tests {
                 values: Arc::new(i64_col(vec![10, 20])),
             },
         );
-        let mut dabm = ValidityBitmap::all_null(3);
+        let (mut dabm, mut dvbm) = (ValidityBitmap::all_null(3), ValidityBitmap::all_valid(3));
         dabm.set_valid(1);
-        let mut dvbm = ValidityBitmap::all_valid(3);
         dvbm.set_null(1);
         dcol.set_validity_and_absent(Some(dvbm), Some(Box::new(dabm)));
-        let (dg, _) = gather_charged(&dcol, &[1, 0]).unwrap();
-        assert!(matches!(
-            &dg.data,
-            ColumnData::Dictionary { keys: DictKeys::U16(k), .. } if k == &[1, 0]
-        ));
+        let (dg, _) = gather_with(&dcol, &[1, 0], (), ()).unwrap();
+        assert!(
+            matches!(&dg.data, ColumnData::Dictionary { keys: DictKeys::U16(k), .. } if k == &[1, 0])
+        );
         assert!(dg.is_absent(0) && dg.is_valid(1));
 
-        // try_all_null charges before allocating and avoids double-allocating for LogicalType::Null.
-        let (nc, null_charged) = all_null_charged(LogicalType::Null, 10);
-        assert_eq!(null_charged, 8);
+        let (nc, nc_ch) = all_null_charged(LogicalType::Null, 10);
+        assert_eq!(nc_ch, 8);
         assert!(nc.validity().is_some() && !nc.is_valid(0));
-
-        let (nc0, empty_null_charged) = all_null_charged(LogicalType::Null, 0);
-        assert_eq!(empty_null_charged, 0);
-        assert!(nc0.validity().is_none());
-
-        let (ic, int_charged) = all_null_charged(LogicalType::Int64, 10);
-        assert!(int_charged >= 8 + 80);
-        assert!(ic.validity().is_some() && !ic.is_valid(9));
-
-        let (ic0, empty_int_charged) = all_null_charged(LogicalType::Int64, 0);
-        assert_eq!(empty_int_charged, 0);
-        assert!(ic0.validity().is_none());
-
-        let (lc0, empty_list_charged) =
-            all_null_charged(LogicalType::List(Box::new(LogicalType::Int64)), 0);
-        assert_eq!(empty_list_charged, core::mem::size_of::<u32>());
+        let (nc0, nc0_ch) = all_null_charged(LogicalType::Null, 0);
+        assert!(nc0_ch == 0 && nc0.validity().is_none());
+        let (ic, ic_ch) = all_null_charged(LogicalType::Int64, 10);
+        assert!(ic_ch >= 88 && ic.validity().is_some() && !ic.is_valid(9));
+        let (ic0, ic0_ch) = all_null_charged(LogicalType::Int64, 0);
+        assert!(ic0_ch == 0 && ic0.validity().is_none());
+        let (lc0, lc0_ch) = all_null_charged(LogicalType::List(Box::new(LogicalType::Int64)), 0);
+        assert_eq!(lc0_ch, core::mem::size_of::<u32>());
         assert!(lc0.validity().is_none());
-        let ColumnData::List { values, .. } = &lc0.data else {
-            panic!("expected List");
-        };
-        assert!(values.validity().is_none());
+        assert!(
+            matches!(&lc0.data, ColumnData::List { values, .. } if values.validity().is_none())
+        );
     }
 
     #[test]
     fn slice_range_constant_null_and_absent() {
-        // Constant(Null) with a partial absent bitmap: rows [0: null, 1: absent, 2: null, 3: null].
         let cnull = const_null_with_absent(4, 1);
-
-        // Partial-absent slice preserves absent bitmap and keeps all-null validity.
         let partial = cnull.slice_range(0, 3);
         assert_eq!(partial.len(), 3);
         assert!(partial.absent().is_some() && partial.validity().is_some());
         assert!(!partial.is_absent(0) && partial.is_absent(1) && !partial.is_absent(2));
         assert!((0..3).all(|i| !partial.is_valid(i)));
 
-        // Zero-absent slice elides absent bitmap while preserving all-null validity.
         let zero_abs = cnull.slice_range(2, 4);
         assert_eq!(zero_abs.len(), 2);
         assert!(zero_abs.absent().is_none() && zero_abs.validity().is_some());
         assert!((0..2).all(|i| !zero_abs.is_absent(i) && !zero_abs.is_valid(i)));
 
-        // Empty start == end slice elides both bitmaps.
         let empty_null = cnull.slice_range(1, 1);
-        assert_eq!(empty_null.len(), 0);
-        assert!(empty_null.absent().is_none() && empty_null.validity().is_none());
+        assert!(
+            empty_null.is_empty()
+                && empty_null.absent().is_none()
+                && empty_null.validity().is_none()
+        );
 
-        // Constant(Absent) across a non-empty sub-slice and an empty start == end slice.
         let cabsent = const_absent(4);
         let sub_abs = cabsent.slice_range(1, 3);
         assert_eq!(sub_abs.len(), 2);
@@ -2268,15 +2230,16 @@ mod slice_and_gather_tests {
         assert!((0..2).all(|i| sub_abs.is_absent(i) && !sub_abs.is_valid(i)));
 
         let empty_abs = cabsent.slice_range(2, 2);
-        assert_eq!(empty_abs.len(), 0);
-        assert!(empty_abs.absent().is_none() && empty_abs.validity().is_none());
+        assert!(
+            empty_abs.is_empty() && empty_abs.absent().is_none() && empty_abs.validity().is_none()
+        );
     }
 
     #[test]
     fn gather_constant_null_preserves_partial_absent_and_charges() {
         let cnull = const_null_with_absent(3, 1);
-        let (gathered, charged) = gather_charged(&cnull, &[0, 1, 2, 1]).unwrap();
-        assert_eq!(gathered.len(), 4);
+        let (gathered, charged) = gather_with(&cnull, &[0, 1, 2, 1], (), ()).unwrap();
+        assert_eq!((gathered.len(), charged), (4, 16));
         assert!(
             !gathered.is_absent(0)
                 && gathered.is_absent(1)
@@ -2284,34 +2247,28 @@ mod slice_and_gather_tests {
                 && gathered.is_absent(3)
         );
         assert!((0..4).all(|i| !gathered.is_valid(i)));
-        // 8 B for gathered absent bitmap + 8 B for rebuilt validity bitmap.
-        assert_eq!(charged, 16);
 
-        let (g0, empty_charged) = gather_charged(&cnull, &[]).unwrap();
+        let (g0, empty_charged) = gather_with(&cnull, &[], (), ()).unwrap();
         assert_eq!((g0.len(), empty_charged), (0, 0));
 
         let cabsent = const_absent(3);
-        let (ga, abs_charged) = gather_charged(&cabsent, &[0, 1]).unwrap();
+        let (ga, abs_charged) = gather_with(&cabsent, &[0, 1], (), ()).unwrap();
         assert_eq!((ga.len(), abs_charged), (2, 16));
         assert!(ga.is_absent(0) && ga.is_absent(1));
     }
 
     #[test]
     fn gather_indices_list_nested_rebase_corrupt_and_budget() {
-        // Row 0: [10, 20], Row 1: [], Row 2: [30, 40, 50]
         let list = list_i64(vec![0, 2, 2, 5], vec![10, 20, 30, 40, 50]);
-        let (gathered, charged) = gather_str(&list, &[2, 1, 0, 2]).unwrap();
+        let (gathered, charged) = gather_with(&list, &[2, 1, 0, 2], "oom", "bad").unwrap();
         assert!(charged > 0);
-        let ColumnData::List { offsets, values } = &gathered.data else {
-            panic!("expected List");
-        };
-        assert_eq!(offsets, &[0, 3, 3, 5, 8]);
-        let ColumnData::FlatI64(vals) = &values.data else {
-            panic!("expected FlatI64");
-        };
-        assert_eq!(vals, &[30, 40, 50, 10, 20, 30, 40, 50]);
+        assert!(matches!(
+            &gathered.data,
+            ColumnData::List { offsets, values }
+                if offsets == &[0, 3, 3, 5, 8]
+                    && matches!(&values.data, ColumnData::FlatI64(v) if v == &[30, 40, 50, 10, 20, 30, 40, 50])
+        ));
 
-        // Nested List<List<Int64>> gather + offset rebasing: row 0 [[1], [2, 3]], row 1 [[4]].
         let mid = list_i64(vec![0, 1, 3, 4], vec![1, 2, 3, 4]);
         let nested = ColumnVector::new(
             LogicalType::List(Box::new(LogicalType::List(Box::new(LogicalType::Int64)))),
@@ -2320,45 +2277,42 @@ mod slice_and_gather_tests {
                 values: Box::new(mid),
             },
         );
-        let (ng, _) = gather_str(&nested, &[1, 0]).unwrap();
+        let (ng, _) = gather_with(&nested, &[1, 0], "oom", "bad").unwrap();
         let ColumnData::List {
             offsets: outer_off,
             values: mid_out,
         } = &ng.data
         else {
-            panic!("expected outer List");
+            panic!("expected outer List")
         };
         assert_eq!(outer_off, &[0, 1, 3]);
-        let ColumnData::List {
-            offsets: inner_off,
-            values: leaf_out,
-        } = &mid_out.data
-        else {
-            panic!("expected inner List");
-        };
-        assert_eq!(inner_off, &[0, 1, 2, 4]);
-        let ColumnData::FlatI64(leaf_vals) = &leaf_out.data else {
-            panic!("expected FlatI64");
-        };
-        assert_eq!(leaf_vals, &[4, 1, 2, 3]);
+        assert!(matches!(
+            &mid_out.data,
+            ColumnData::List { offsets, values }
+                if offsets == &[0, 1, 2, 4]
+                    && matches!(&values.data, ColumnData::FlatI64(v) if v == &[4, 1, 2, 3])
+        ));
 
-        // Corrupt non-monotonic and OOB offsets rejected.
-        let bad_mono = list_i64(vec![0, 3, 2], vec![1, 2, 3]);
-        assert_eq!(gather_str(&bad_mono, &[1]).unwrap_err(), "bad");
-        let bad_oob = list_i64(vec![0, 5], vec![1, 2]);
-        assert_eq!(gather_str(&bad_oob, &[0]).unwrap_err(), "bad");
+        assert_eq!(
+            gather_with(&list_i64(vec![0, 3, 2], vec![1, 2, 3]), &[1], "oom", "bad").unwrap_err(),
+            "bad"
+        );
+        assert_eq!(
+            gather_with(&list_i64(vec![0, 5], vec![1, 2]), &[0], "oom", "bad").unwrap_err(),
+            "bad"
+        );
 
-        // Budget denial stops gathering cleanly.
         let (mut used, cap) = (0usize, 24usize);
         let err = list
             .try_gather_indices(
                 &[2, 2, 2],
                 &mut |b| {
                     if used + b > cap {
-                        return Err("oom");
+                        Err("oom")
+                    } else {
+                        used += b;
+                        Ok(())
                     }
-                    used += b;
-                    Ok(())
                 },
                 || "oom",
                 0,
@@ -2371,33 +2325,38 @@ mod slice_and_gather_tests {
 
     #[test]
     fn gather_indices_struct_and_variant_per_row_meta() {
-        let fields = vec![
-            (Box::<str>::from("a"), i64_col(vec![10, 20, 30])),
-            (
-                Box::<str>::from("b"),
-                ColumnVector::new(LogicalType::Bool, ColumnData::FlatBool(vec![1, 0, 1])),
-            ),
-        ];
-        let s_lt = LogicalType::Struct(Arc::from(vec![
-            (Box::<str>::from("a"), LogicalType::Int64),
-            (Box::<str>::from("b"), LogicalType::Bool),
-        ]));
-        let scol = ColumnVector::new(s_lt, ColumnData::Struct { fields, len: 3 });
-        let (sg, _) = gather_charged(&scol, &[2, 0]).unwrap();
+        let scol = ColumnVector::new(
+            LogicalType::Struct(Arc::from([
+                (Box::from("a"), LogicalType::Int64),
+                (Box::from("b"), LogicalType::Bool),
+            ])),
+            ColumnData::Struct {
+                fields: vec![
+                    (Box::from("a"), i64_col(vec![10, 20, 30])),
+                    (
+                        Box::from("b"),
+                        ColumnVector::new(LogicalType::Bool, ColumnData::FlatBool(vec![1, 0, 1])),
+                    ),
+                ],
+                len: 3,
+            },
+        );
+        let (sg, _) = gather_with(&scol, &[2, 0], (), ()).unwrap();
         let ColumnData::Struct {
             fields: out_fields,
             len,
         } = &sg.data
         else {
-            panic!("expected Struct");
+            panic!("expected Struct")
         };
         assert_eq!(*len, 2);
         assert!(matches!(&out_fields[0].1.data, ColumnData::FlatI64(v) if v == &[30, 10]));
         assert!(matches!(&out_fields[1].1.data, ColumnData::FlatBool(v) if v == &[1, 1]));
 
-        // Variant with PerRow metadata.
-        let m0: &[u8] = &[0x01, 0x01, 0x00, 0x01, b'x'];
-        let m1: &[u8] = &[0x01, 0x01, 0x00, 0x01, b'y'];
+        let (m0, m1): (&[u8], &[u8]) = (
+            &[0x01, 0x01, 0x00, 0x01, b'x'],
+            &[0x01, 0x01, 0x00, 0x01, b'y'],
+        );
         let mut meta = super::super::variant::VariantMeta::from_shared(m0);
         meta.push_row_meta(1, m1);
         meta.push_row_meta(2, m0);
@@ -2412,67 +2371,65 @@ mod slice_and_gather_tests {
                 BufferBackingList::default(),
             ))),
         );
-        let (vg, _) = gather_charged(&vc, &[1, 2, 0, 1]).unwrap();
+        let (vg, _) = gather_with(&vc, &[1, 2, 0, 1], (), ()).unwrap();
         let ColumnData::Variant(out_vc) = &vg.data else {
-            panic!("expected Variant");
+            panic!("expected Variant")
         };
         assert!(!out_vc.metadata.is_shared());
-        assert_eq!(out_vc.metadata.meta_for_row(0), m1);
-        assert_eq!(out_vc.metadata.meta_for_row(1), m0);
-        assert_eq!(out_vc.metadata.meta_for_row(2), m0);
-        assert_eq!(out_vc.metadata.meta_for_row(3), m1);
+        assert_eq!(
+            [0, 1, 2, 3].map(|r| out_vc.metadata.meta_for_row(r)),
+            [m1, m0, m0, m1]
+        );
         assert_eq!(out_vc.values, vec![v1, v2, v0, v1]);
     }
 
     #[test]
     fn try_all_null_struct_dict_and_variant() {
-        let s_lt = LogicalType::Struct(Arc::from(vec![
-            (Box::<str>::from("x"), LogicalType::Int64),
-            (Box::<str>::from("y"), LogicalType::Utf8),
+        let s_lt = LogicalType::Struct(Arc::from([
+            (Box::from("x"), LogicalType::Int64),
+            (Box::from("y"), LogicalType::Utf8),
         ]));
+        let (s0, s0_ch) = all_null_charged(s_lt.clone(), 0);
+        assert!((s0_ch, s0.len()) == (0, 0) && s0.validity().is_none());
 
-        let (s0, s0_charged) = all_null_charged(s_lt.clone(), 0);
-        assert_eq!((s0_charged, s0.len()), (0, 0));
-        assert!(s0.validity().is_none());
-
-        let (s3, s3_charged) = all_null_charged(s_lt, 3);
-        assert!(s3_charged > 0 && s3.len() == 3 && s3.validity().is_some());
-        assert!((0..3).all(|i| !s3.is_valid(i)));
+        let (s3, s3_ch) = all_null_charged(s_lt, 3);
+        assert!(
+            s3_ch > 0
+                && s3.len() == 3
+                && s3.validity().is_some()
+                && (0..3).all(|i| !s3.is_valid(i))
+        );
         let ColumnData::Struct { fields, len } = &s3.data else {
-            panic!("expected Struct");
+            panic!("expected Struct")
         };
         assert_eq!(*len, 3);
-        for (_, f) in fields {
-            assert!(f.len() == 3 && f.validity().is_some() && !f.is_valid(0));
-        }
+        assert!(
+            fields
+                .iter()
+                .all(|(_, f)| f.len() == 3 && f.validity().is_some() && !f.is_valid(0))
+        );
 
         let d_lt = LogicalType::Dict {
             key_bits: 16,
             value_type: Box::new(LogicalType::Int64),
         };
-        let (dc, d_charged) = all_null_charged(d_lt, 4);
+        let (dc, d_ch) = all_null_charged(d_lt, 4);
         assert_eq!((&dc.logical_type, dc.len()), (&LogicalType::Int64, 4));
-        assert!(d_charged >= 8 + 4 * 8 && dc.validity().is_some() && !dc.is_valid(3));
+        assert!(d_ch >= 40 && dc.validity().is_some() && !dc.is_valid(3));
 
-        let (vc, v_charged) = all_null_charged(LogicalType::Variant, 3);
+        let (vc, v_ch) = all_null_charged(LogicalType::Variant, 3);
         assert_eq!((&vc.logical_type, vc.len()), (&LogicalType::Variant, 3));
-        assert!(v_charged >= 8 + 3 * core::mem::size_of::<StringView>());
+        assert!(v_ch >= 8 + 3 * core::mem::size_of::<StringView>());
         assert!(vc.validity().is_some() && (0..3).all(|i| !vc.is_valid(i)));
-        let ColumnData::Variant(inner_vc) = &vc.data else {
-            panic!("expected Variant");
-        };
-        assert!(
-            inner_vc
-                .values
-                .iter()
-                .all(|v| *v == VariantColumn::null_view())
-        );
+        assert!(matches!(
+            &vc.data,
+            ColumnData::Variant(iv) if iv.values.iter().all(|v| *v == VariantColumn::null_view())
+        ));
     }
 
     #[test]
     fn try_gather_indices_rejects_depth_overflow() {
-        let col = i64_col(vec![1]);
-        let res = col.try_gather_indices(
+        let res = i64_col(vec![1]).try_gather_indices(
             &[0],
             &mut |_| Ok::<(), &str>(()),
             || "oom",
@@ -2498,7 +2455,7 @@ mod slice_and_gather_tests {
         ];
         let col = ColumnVector::try_from_scalars(ty, &scalars).unwrap();
         let ColumnData::Struct { fields, .. } = &col.data else {
-            panic!("expected struct");
+            panic!("expected struct")
         };
         assert_eq!(fields[0].1.slice_row_scalar(0), ScalarValue::Int64(10));
         assert_eq!(fields[1].1.slice_row_scalar(0), ScalarValue::Int64(20));

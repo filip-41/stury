@@ -11,7 +11,7 @@ import re
 import sqlite3
 import tempfile
 import time
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from . import _sql_oracle as sql_oracle
 
@@ -184,6 +184,31 @@ def _run_cli_sql_json(env: Env, args: list[str]) -> tuple[bool, Any]:
         return False, f"invalid json output: {e}"
 
 
+def _run_tlp_check(
+    tag: str, mismatch_kind: str, desc: str, base_sql: str, clause: str, pred: str,
+    runner: Callable[[str], tuple[bool, Any]], artifacts: dict[str, Any],
+    repro: ReproRecorder, res: SuiteResult, *, distinct: bool = False,
+    check_fn: Optional[Callable[[list[Any]], tuple[bool, str]]] = None,
+) -> None:
+    rs = [runner(q) for q in (base_sql, f"{base_sql} {clause} ({pred})", f"{base_sql} {clause} NOT ({pred})", f"{base_sql} {clause} ({pred}) IS NULL")]
+    if not all(ok for ok, _ in rs):
+        rp = repro.save("sql", tag, "sql_error", f"{desc} errs={[x for x in rs if not x[0]]}", artifacts=artifacts)
+        res.note_failure(tag, "sql_error", desc, rp)
+        return
+    parts = [r[1] for r in rs]
+    if check_fn is not None:
+        ok, detail = check_fn(parts)
+    elif distinct:
+        ok, detail = {sql_oracle.row_sort_key(r) for r in parts[0]} == {sql_oracle.row_sort_key(r) for r in (parts[1] + parts[2] + parts[3])}, desc
+    else:
+        ok, detail = _multiset_key(parts[0]) == _multiset_key(parts[1] + parts[2] + parts[3]), desc
+    if not ok:
+        rp = repro.save("sql", tag, mismatch_kind, detail, artifacts=artifacts)
+        res.note_failure(tag, mismatch_kind, desc, rp)
+    else:
+        res.passed += 1
+
+
 def _run_metamorphic(
     env: Env,
     srv: ServeClient,
@@ -200,6 +225,8 @@ def _run_metamorphic(
         rows = _gen_table(rng, rng.randint(4, 14 if extended else 10))
         pred = _gen_simple_pred(rng)
         mode = i % 7
+        rows_art = {"rows.json": json.dumps(rows)}
+        serve_run = lambda q, _rows=rows: _serve_sql(srv, q, _rows)
 
         if mode == 0:  # NoREC
             q_opt = f"SELECT COUNT(*) AS n FROM _ WHERE {pred}"
@@ -207,10 +234,10 @@ def _run_metamorphic(
             ok1, r1 = _serve_sql(srv, q_opt, rows)
             ok2, r2 = _serve_sql(srv, q_ref, rows)
             if not ok1 or not ok2:
-                rp = repro.save("sql", f"norec:{i}", "sql_error", f"q1={q_opt} ({ok1}:{r1}) q2={q_ref} ({ok2}:{r2})", artifacts={"rows.json": json.dumps(rows)})
+                rp = repro.save("sql", f"norec:{i}", "sql_error", f"q1={q_opt} ({ok1}:{r1}) q2={q_ref} ({ok2}:{r2})", artifacts=rows_art)
                 res.note_failure(f"norec:{i}", "sql_error", f"{r1} / {r2}", rp)
             elif r1 != r2:
-                rp = repro.save("sql", f"norec:{i}", "norec_mismatch", f"opt={r1} ref={r2} pred={pred}", artifacts={"rows.json": json.dumps(rows)})
+                rp = repro.save("sql", f"norec:{i}", "norec_mismatch", f"opt={r1} ref={r2} pred={pred}", artifacts=rows_art)
                 res.note_failure(f"norec:{i}", "norec_mismatch", f"opt={r1} ref={r2} pred={pred}", rp)
             else:
                 res.passed += 1
@@ -221,73 +248,27 @@ def _run_metamorphic(
             q = f"SELECT id FROM _ WHERE {rect}"
             ok, out = _serve_sql(srv, q, rows)
             if not ok:
-                rp = repro.save("sql", f"pqs:{i}", "sql_error", f"q={q} err={out}", artifacts={"rows.json": json.dumps(rows)})
+                rp = repro.save("sql", f"pqs:{i}", "sql_error", f"q={q} err={out}", artifacts=rows_art)
                 res.note_failure(f"pqs:{i}", "sql_error", f"{out}", rp)
             elif [r.get("id") for r in out].count(pivot["id"]) != 1:
-                rp = repro.save("sql", f"pqs:{i}", "pqs_pivot_count", f"pivot={pivot} val_3vl={val_3vl} q={q} out={out}", artifacts={"rows.json": json.dumps(rows)})
+                rp = repro.save("sql", f"pqs:{i}", "pqs_pivot_count", f"pivot={pivot} val_3vl={val_3vl} q={q} out={out}", artifacts=rows_art)
                 res.note_failure(f"pqs:{i}", "pqs_pivot_count", f"pivot id={pivot['id']} for {val_3vl}: {pred_sql}", rp)
             else:
                 res.passed += 1
         elif mode == 2:  # TLP Base
-            qs = [
-                "SELECT id, x, dept FROM _",
-                f"SELECT id, x, dept FROM _ WHERE ({pred})",
-                f"SELECT id, x, dept FROM _ WHERE NOT ({pred})",
-                f"SELECT id, x, dept FROM _ WHERE ({pred}) IS NULL",
-            ]
-            rs = [_serve_sql(srv, q, rows) for q in qs]
-            if not all(ok for ok, _ in rs):
-                rp = repro.save("sql", f"tlp_base:{i}", "sql_error", f"pred={pred} errs={[x for x in rs if not x[0]]}", artifacts={"rows.json": json.dumps(rows)})
-                res.note_failure(f"tlp_base:{i}", "sql_error", f"pred={pred}", rp)
-            elif _multiset_key(rs[0][1]) != _multiset_key(rs[1][1] + rs[2][1] + rs[3][1]):
-                rp = repro.save("sql", f"tlp_base:{i}", "tlp_base_mismatch", f"pred={pred}", artifacts={"rows.json": json.dumps(rows)})
-                res.note_failure(f"tlp_base:{i}", "tlp_base_mismatch", f"pred={pred}", rp)
-            else:
-                res.passed += 1
+            _run_tlp_check(f"tlp_base:{i}", "tlp_base_mismatch", f"pred={pred}", "SELECT id, x, dept FROM _", "WHERE", pred, serve_run, rows_art, repro, res)
         elif mode == 3:  # TLP DISTINCT
-            qs = [
-                "SELECT DISTINCT dept, tag FROM _",
-                f"SELECT DISTINCT dept, tag FROM _ WHERE ({pred})",
-                f"SELECT DISTINCT dept, tag FROM _ WHERE NOT ({pred})",
-                f"SELECT DISTINCT dept, tag FROM _ WHERE ({pred}) IS NULL",
-            ]
-            rs = [_serve_sql(srv, q, rows) for q in qs]
-            if not all(ok for ok, _ in rs):
-                rp = repro.save("sql", f"tlp_distinct:{i}", "sql_error", f"pred={pred}", artifacts={"rows.json": json.dumps(rows)})
-                res.note_failure(f"tlp_distinct:{i}", "sql_error", f"pred={pred}", rp)
-            elif {sql_oracle.row_sort_key(r) for r in rs[0][1]} != {sql_oracle.row_sort_key(r) for r in (rs[1][1] + rs[2][1] + rs[3][1])}:
-                rp = repro.save("sql", f"tlp_distinct:{i}", "tlp_distinct_mismatch", f"pred={pred}", artifacts={"rows.json": json.dumps(rows)})
-                res.note_failure(f"tlp_distinct:{i}", "tlp_distinct_mismatch", f"pred={pred}", rp)
-            else:
-                res.passed += 1
+            _run_tlp_check(f"tlp_distinct:{i}", "tlp_distinct_mismatch", f"pred={pred}", "SELECT DISTINCT dept, tag FROM _", "WHERE", pred, serve_run, rows_art, repro, res, distinct=True)
         elif mode == 4:  # TLP GROUP BY / HAVING
             hpred = rng.choice(["COUNT(*) > 1", "SUM(x) >= 0", "MAX(x) > 2", "MIN(y) < 3", "COUNT(x) = 0", "AVG(x) > 1"])
-            qs = [
-                "SELECT dept, COUNT(*) AS c FROM _ GROUP BY dept",
-                f"SELECT dept, COUNT(*) AS c FROM _ GROUP BY dept HAVING ({hpred})",
-                f"SELECT dept, COUNT(*) AS c FROM _ GROUP BY dept HAVING NOT ({hpred})",
-                f"SELECT dept, COUNT(*) AS c FROM _ GROUP BY dept HAVING ({hpred}) IS NULL",
-            ]
-            rs = [_serve_sql(srv, q, rows) for q in qs]
-            if not all(ok for ok, _ in rs):
-                rp = repro.save("sql", f"tlp_having:{i}", "sql_error", f"hpred={hpred}", artifacts={"rows.json": json.dumps(rows)})
-                res.note_failure(f"tlp_having:{i}", "sql_error", f"hpred={hpred}", rp)
-            elif _multiset_key(rs[0][1]) != _multiset_key(rs[1][1] + rs[2][1] + rs[3][1]):
-                rp = repro.save("sql", f"tlp_having:{i}", "tlp_having_mismatch", f"hpred={hpred}", artifacts={"rows.json": json.dumps(rows)})
-                res.note_failure(f"tlp_having:{i}", "tlp_having_mismatch", f"hpred={hpred}", rp)
-            else:
-                res.passed += 1
+            _run_tlp_check(f"tlp_having:{i}", "tlp_having_mismatch", f"hpred={hpred}", "SELECT dept, COUNT(*) AS c FROM _ GROUP BY dept", "HAVING", hpred, serve_run, rows_art, repro, res)
         elif mode == 5:  # TLP Aggregates
             sel = "SELECT COUNT(*) AS c, COUNT(x) AS cx, SUM(x) AS sx, AVG(x) AS ax, MIN(x) AS mnx, MAX(x) AS mxx, COUNT(DISTINCT x) AS cdx FROM _"
-            rs = [_serve_sql(srv, q, rows) for q in (sel, f"{sel} WHERE ({pred})", f"{sel} WHERE NOT ({pred})", f"{sel} WHERE ({pred}) IS NULL")]
-            if not all(ok for ok, _ in rs):
-                rp = repro.save("sql", f"tlp_agg:{i}", "sql_error", f"pred={pred}", artifacts={"rows.json": json.dumps(rows)})
-                res.note_failure(f"tlp_agg:{i}", "sql_error", f"pred={pred}", rp)
-            else:
-                exp = rs[0][1][0]
-                pr = [r[1][0] for r in rs[1:]]
-                got_c = sum(p["c"] for p in pr)
-                got_cx = sum(p["cx"] for p in pr)
+
+            def _check_agg(parts: list[Any]) -> tuple[bool, str]:
+                exp = parts[0][0]
+                pr = [p[0] for p in parts[1:]]
+                got_c, got_cx = sum(p["c"] for p in pr), sum(p["cx"] for p in pr)
                 non_null_sx = [p["sx"] for p in pr if p["sx"] is not None]
                 got_sx = sum(non_null_sx) if non_null_sx else None
                 got_ax = (got_sx / got_cx) if (got_sx is not None and got_cx > 0) else None
@@ -296,11 +277,9 @@ def _run_metamorphic(
                 cd_ok = max(p["cdx"] for p in pr) <= exp["cdx"] <= sum(p["cdx"] for p in pr)
                 exp_cmp = {k: exp[k] for k in ("c", "cx", "sx", "ax", "mnx", "mxx")}
                 got_cmp = {"c": got_c, "cx": got_cx, "sx": got_sx, "ax": got_ax, "mnx": min(non_null_mn) if non_null_mn else None, "mxx": max(non_null_mx) if non_null_mx else None}
-                if not cd_ok or not same_value(exp_cmp, got_cmp, float_tol=1e-9):
-                    rp = repro.save("sql", f"tlp_agg:{i}", "tlp_agg_mismatch", f"exp={exp_cmp} got={got_cmp} cd_ok={cd_ok}", artifacts={"rows.json": json.dumps(rows)})
-                    res.note_failure(f"tlp_agg:{i}", "tlp_agg_mismatch", f"pred={pred}", rp)
-                else:
-                    res.passed += 1
+                return (cd_ok and same_value(exp_cmp, got_cmp, float_tol=1e-9)), f"exp={exp_cmp} got={got_cmp} cd_ok={cd_ok}"
+
+            _run_tlp_check(f"tlp_agg:{i}", "tlp_agg_mismatch", f"pred={pred}", sel, "WHERE", pred, serve_run, rows_art, repro, res, check_fn=_check_agg)
         else:  # mode == 6: TLP JOIN
             aux = _gen_aux_table(rng, rng.randint(3, 6))
             jtype = rng.choice(["INNER JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL OUTER JOIN", "CROSS JOIN", "SEMI JOIN", "ANTI JOIN"])
@@ -319,15 +298,13 @@ def _run_metamorphic(
                 else:
                     base = f"SELECT l.id, r.rid FROM _ l {jtype} rhs r ON l.x = r.k"
                     jp = rng.choice(["l.x > 0", "r.val >= 20", "l.x = r.k", "r.label = 'p'"])
-                out_rs = [_run_cli_sql_json(env, ["--with", f"rhs={ap}", q, mp]) for q in (base, f"{base} WHERE ({jp})", f"{base} WHERE NOT ({jp})", f"{base} WHERE ({jp}) IS NULL")]
-                if not all(ok for ok, _ in out_rs):
-                    rp = repro.save("sql", f"tlp_join:{i}", "sql_error", f"{jtype} {jp}: {out_rs}", artifacts={"main.json": json.dumps(rows), "rhs.json": json.dumps(aux)})
-                    res.note_failure(f"tlp_join:{i}", "sql_error", f"{jtype} {jp}", rp)
-                elif _multiset_key(out_rs[0][1]) != _multiset_key(out_rs[1][1] + out_rs[2][1] + out_rs[3][1]):
-                    rp = repro.save("sql", f"tlp_join:{i}", "tlp_join_mismatch", f"{jtype} {jp}", artifacts={"main.json": json.dumps(rows), "rhs.json": json.dumps(aux)})
-                    res.note_failure(f"tlp_join:{i}", "tlp_join_mismatch", f"{jtype} {jp}", rp)
-                else:
-                    res.passed += 1
+                _run_tlp_check(
+                    f"tlp_join:{i}", "tlp_join_mismatch", f"{jtype} {jp}",
+                    base, "WHERE", jp,
+                    lambda q, _ap=ap, _mp=mp: _run_cli_sql_json(env, ["--with", f"rhs={_ap}", q, _mp]),
+                    {"main.json": json.dumps(rows), "rhs.json": json.dumps(aux)},
+                    repro, res,
+                )
 
 
 def _build_ref_cases(rng: random.Random) -> list[sql_oracle.Case]:

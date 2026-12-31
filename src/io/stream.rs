@@ -961,32 +961,64 @@ mod tests {
         }
     }
 
+    fn encode_u16_pair(units: impl IntoIterator<Item = u16>) -> (Vec<u8>, Vec<u8>) {
+        let (mut le, mut be) = (Vec::new(), Vec::new());
+        for u in units {
+            le.extend_from_slice(&u.to_le_bytes());
+            be.extend_from_slice(&u.to_be_bytes());
+        }
+        (le, be)
+    }
+
+    fn encode_u32_pair(cps: impl IntoIterator<Item = u32>) -> (Vec<u8>, Vec<u8>) {
+        let (mut le, mut be) = (Vec::new(), Vec::new());
+        for cp in cps {
+            le.extend_from_slice(&cp.to_le_bytes());
+            be.extend_from_slice(&cp.to_be_bytes());
+        }
+        (le, be)
+    }
+
+    fn assert_lossy_chunks(
+        enc: TextEncoding,
+        bytes: &[u8],
+        expected: &str,
+        check_reader_err: bool,
+    ) {
+        for &chunk in &[1usize, 3, 7] {
+            assert!(stream_transcode_chunks(enc, false, bytes, chunk).is_err());
+            if check_reader_err {
+                assert_eq!(
+                    reader_transcode_chunks(enc, false, bytes, chunk, chunk),
+                    Err(IoError::Corrupt)
+                );
+            }
+            let lossy = stream_transcode_chunks(enc, true, bytes, chunk).unwrap();
+            assert_eq!(
+                core::str::from_utf8(&lossy).unwrap(),
+                expected,
+                "{enc:?} lossy chunk={chunk}"
+            );
+            let r_lossy = reader_transcode_chunks(enc, true, bytes, chunk, chunk).unwrap();
+            assert_eq!(r_lossy, lossy, "{enc:?} reader lossy chunk={chunk}");
+        }
+    }
+
     #[test]
     fn bomless_and_bom_utf16_utf32_across_chunk_boundaries() {
         // Start with U+00FF (`ÿ`), whose UTF-16LE encoding `FF 00` shares byte 0 with the BOM `FF FE`.
         let sample = "\u{00FF}café € 🚀 𝄞 plain ASCII";
-        let mut u16le = Vec::new();
-        let mut u16be = Vec::new();
-        for u in sample.encode_utf16() {
-            u16le.extend_from_slice(&u.to_le_bytes());
-            u16be.extend_from_slice(&u.to_be_bytes());
-        }
-        let mut u32le = Vec::new();
-        let mut u32be = Vec::new();
-        for ch in sample.chars() {
-            let cp = ch as u32;
-            u32le.extend_from_slice(&cp.to_le_bytes());
-            u32be.extend_from_slice(&cp.to_be_bytes());
-        }
-
-        let mut u16le_bom = vec![0xFF, 0xFE];
-        u16le_bom.extend_from_slice(&u16le);
-        let mut u16be_bom = vec![0xFE, 0xFF];
-        u16be_bom.extend_from_slice(&u16be);
-        let mut u32le_bom = vec![0xFF, 0xFE, 0x00, 0x00];
-        u32le_bom.extend_from_slice(&u32le);
-        let mut u32be_bom = vec![0x00, 0x00, 0xFE, 0xFF];
-        u32be_bom.extend_from_slice(&u32be);
+        let (u16le, u16be) = encode_u16_pair(sample.encode_utf16());
+        let (u32le, u32be) = encode_u32_pair(sample.chars().map(|c| c as u32));
+        let with_bom = |bom: &[u8], body: &[u8]| [bom, body].concat();
+        let (u16le_bom, u16be_bom) = (
+            with_bom(&[0xFF, 0xFE], &u16le),
+            with_bom(&[0xFE, 0xFF], &u16be),
+        );
+        let (u32le_bom, u32be_bom) = (
+            with_bom(&[0xFF, 0xFE, 0x00, 0x00], &u32le),
+            with_bom(&[0x00, 0x00, 0xFE, 0xFF], &u32be),
+        );
 
         let cases: &[(&str, TextEncoding, &[u8])] = &[
             ("utf16le-bomless", TextEncoding::Utf16Le, &u16le),
@@ -998,109 +1030,72 @@ mod tests {
             ("utf32be-bomless", TextEncoding::Utf32Be, &u32be),
             ("utf32be-bom", TextEncoding::Utf32Be, &u32be_bom),
         ];
-
         for &(label, enc, bytes) in cases {
             for &chunk in &[1usize, 3, 7] {
-                let out = stream_transcode_chunks(enc, false, bytes, chunk).unwrap();
-                assert_eq!(out, sample.as_bytes(), "{label} chunk={chunk}");
-                let r_out = reader_transcode_chunks(enc, false, bytes, chunk, chunk).unwrap();
-                assert_eq!(r_out, sample.as_bytes(), "{label} reader chunk={chunk}");
+                assert_eq!(
+                    stream_transcode_chunks(enc, false, bytes, chunk).unwrap(),
+                    sample.as_bytes(),
+                    "{label} chunk={chunk}"
+                );
+                assert_eq!(
+                    reader_transcode_chunks(enc, false, bytes, chunk, chunk).unwrap(),
+                    sample.as_bytes(),
+                    "{label} reader chunk={chunk}"
+                );
             }
         }
     }
 
     #[test]
     fn strict_vs_lossy_utf8_utf16_utf32_and_chunk_boundaries() {
-        // 1. Invalid UTF-8: bad byte, overlong 2-byte, truncated 4-byte at EOF.
-        let bad_utf8 = b"hi\xFF\xC0\xAFok\xF0\x9F";
-        for &chunk in &[1usize, 3, 7] {
-            assert!(stream_transcode_chunks(TextEncoding::Utf8, false, bad_utf8, chunk).is_err());
-            assert_eq!(
-                reader_transcode_chunks(TextEncoding::Utf8, false, bad_utf8, chunk, chunk),
-                Err(IoError::Corrupt)
-            );
-            let lossy = stream_transcode_chunks(TextEncoding::Utf8, true, bad_utf8, chunk).unwrap();
-            assert_eq!(
-                core::str::from_utf8(&lossy).unwrap(),
-                "hi\u{FFFD}\u{FFFD}\u{FFFD}ok\u{FFFD}",
-                "utf8 lossy chunk={chunk}"
-            );
-            let r_lossy =
-                reader_transcode_chunks(TextEncoding::Utf8, true, bad_utf8, chunk, chunk).unwrap();
-            assert_eq!(r_lossy, lossy, "utf8 reader lossy chunk={chunk}");
-        }
+        assert_lossy_chunks(
+            TextEncoding::Utf8,
+            b"hi\xFF\xC0\xAFok\xF0\x9F",
+            "hi\u{FFFD}\u{FFFD}\u{FFFD}ok\u{FFFD}",
+            true,
+        );
 
-        // 2. UTF-16LE/BE lone high surrogate + lone low surrogate + valid pair + trailing odd byte.
-        let units: &[u16] = &[
+        let (mut u16le_bad, mut u16be_bad) = encode_u16_pair([
             b'A' as u16,
-            0xD800, // lone high surrogate followed by ASCII
+            0xD800,
             b'B' as u16,
-            0xDC00, // lone low surrogate
+            0xDC00,
             0xD83D,
-            0xDE80, // valid 🚀
-            0xD801, // dangling high surrogate at EOF
-        ];
-        let mut u16le_bad = Vec::new();
-        let mut u16be_bad = Vec::new();
-        for &u in units {
-            u16le_bad.extend_from_slice(&u.to_le_bytes());
-            u16be_bad.extend_from_slice(&u.to_be_bytes());
-        }
-        // Append one stray byte to also test truncated code unit at EOF.
+            0xDE80,
+            0xD801,
+        ]);
         u16le_bad.push(0x41);
         u16be_bad.push(0x41);
-        let expected_u16_lossy = "A\u{FFFD}B\u{FFFD}\u{1F680}\u{FFFD}\u{FFFD}";
-
         for (enc, bytes) in [
-            (TextEncoding::Utf16Le, u16le_bad.as_slice()),
-            (TextEncoding::Utf16Be, u16be_bad.as_slice()),
+            (TextEncoding::Utf16Le, &u16le_bad),
+            (TextEncoding::Utf16Be, &u16be_bad),
         ] {
-            for &chunk in &[1usize, 3, 7] {
-                assert!(stream_transcode_chunks(enc, false, bytes, chunk).is_err());
-                let lossy = stream_transcode_chunks(enc, true, bytes, chunk).unwrap();
-                assert_eq!(
-                    core::str::from_utf8(&lossy).unwrap(),
-                    expected_u16_lossy,
-                    "{enc:?} lossy chunk={chunk}"
-                );
-                let r_lossy = reader_transcode_chunks(enc, true, bytes, chunk, chunk).unwrap();
-                assert_eq!(r_lossy, lossy, "{enc:?} reader lossy chunk={chunk}");
-            }
+            assert_lossy_chunks(
+                enc,
+                bytes,
+                "A\u{FFFD}B\u{FFFD}\u{1F680}\u{FFFD}\u{FFFD}",
+                false,
+            );
         }
 
-        // 3. UTF-32LE/BE out-of-range & surrogate codepoints + truncated trailing bytes.
-        let cps: &[u32] = &[b'X' as u32, 0xD800, 0x11_0000, 0x1F680, 0xFFFF_FFFF];
-        let mut u32le_bad = Vec::new();
-        let mut u32be_bad = Vec::new();
-        for &cp in cps {
-            u32le_bad.extend_from_slice(&cp.to_le_bytes());
-            u32be_bad.extend_from_slice(&cp.to_be_bytes());
-        }
-        u32le_bad.extend_from_slice(&[0x41, 0x00]); // truncated 2-byte tail
+        let (mut u32le_bad, mut u32be_bad) =
+            encode_u32_pair([b'X' as u32, 0xD800, 0x11_0000, 0x1F680, 0xFFFF_FFFF]);
+        u32le_bad.extend_from_slice(&[0x41, 0x00]);
         u32be_bad.extend_from_slice(&[0x00, 0x00]);
-        let expected_u32_lossy = "X\u{FFFD}\u{FFFD}\u{1F680}\u{FFFD}\u{FFFD}";
-
         for (enc, bytes) in [
-            (TextEncoding::Utf32Le, u32le_bad.as_slice()),
-            (TextEncoding::Utf32Be, u32be_bad.as_slice()),
+            (TextEncoding::Utf32Le, &u32le_bad),
+            (TextEncoding::Utf32Be, &u32be_bad),
         ] {
-            for &chunk in &[1usize, 3, 7] {
-                assert!(stream_transcode_chunks(enc, false, bytes, chunk).is_err());
-                let lossy = stream_transcode_chunks(enc, true, bytes, chunk).unwrap();
-                assert_eq!(
-                    core::str::from_utf8(&lossy).unwrap(),
-                    expected_u32_lossy,
-                    "{enc:?} lossy chunk={chunk}"
-                );
-                let r_lossy = reader_transcode_chunks(enc, true, bytes, chunk, chunk).unwrap();
-                assert_eq!(r_lossy, lossy, "{enc:?} reader lossy chunk={chunk}");
-            }
+            assert_lossy_chunks(
+                enc,
+                bytes,
+                "X\u{FFFD}\u{FFFD}\u{1F680}\u{FFFD}\u{FFFD}",
+                false,
+            );
         }
 
-        // Verify `TranscodingReader::new(...).with_lossy(true)` builder ergonomics.
         let mut r = TranscodingReader::new(&b"ok\xFF!"[..], TextEncoding::Utf8).with_lossy(true);
-        let mut got = Vec::new();
-        let mut tmp = [0u8; 3];
+        let (mut got, mut tmp) = (Vec::new(), [0u8; 3]);
         loop {
             let n = r.read(&mut tmp).unwrap();
             if n == 0 {

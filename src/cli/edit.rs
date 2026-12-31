@@ -917,6 +917,78 @@ fn commit_staged_with(
     Ok(results)
 }
 
+pub(crate) fn edit_dirty_and_summaries(
+    raw: &[u8],
+    out: &[u8],
+    fmt: F,
+) -> (bool, Option<String>, Option<String>) {
+    if matches!(fmt, F::Xlsx | F::Ods) {
+        let old_s = format_sheet_summary(raw);
+        let new_s = format_sheet_summary(out);
+        let dirty = match (&old_s, &new_s) {
+            (Some(a), Some(b)) => a != b,
+            _ => out != raw,
+        };
+        (dirty, old_s, new_s)
+    } else {
+        (out != raw, None, None)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_edit_outcome(
+    o: &CliOptions,
+    fp: Option<&str>,
+    label: &str,
+    target_label: &str,
+    dirty: bool,
+    bytes: &[u8],
+    only_if_dirty_emit: bool,
+    ci: &mut Option<CiSession>,
+    ci_code: &str,
+    out: &mut Option<OutWriter>,
+    make_diff: impl FnOnce() -> String,
+) -> Result<Option<RunExit>, E> {
+    if o.check {
+        if dirty {
+            if let Some(sess) = ci {
+                sess.report.push(CiFinding::error(
+                    ci_code,
+                    target_label,
+                    format!("would modify: {label}"),
+                ));
+            } else {
+                let _ = writeln!(io::stderr().lock(), "would modify: {label}");
+            }
+        }
+        return Ok(None);
+    }
+    if o.diff_preview {
+        if dirty {
+            let udiff = make_diff();
+            return emit_bytes(o, fp, udiff.as_bytes(), out.as_mut().unwrap());
+        }
+        return Ok(None);
+    }
+    if !only_if_dirty_emit || dirty {
+        return emit_bytes(o, fp, bytes, out.as_mut().unwrap());
+    }
+    Ok(None)
+}
+
+fn run_session_edit(
+    raw: &[u8],
+    fmt: F,
+    eo: EditOptions,
+    map_err: impl Fn(EditError) -> E,
+    mutate: impl FnOnce(&mut EditSession) -> Result<(), E>,
+) -> Result<Result<CommitResult, RunExit>, E> {
+    let mut s = EditSession::parse_encoded(raw, None, fmt).map_err(&map_err)?;
+    s.set_edit_anchors(eo.edit_anchors);
+    mutate(&mut s)?;
+    s.commit(eo).map(Ok).map_err(map_err)
+}
+
 pub(crate) fn run_cst_edit_loop(
     o: &CliOptions,
     cfg: Option<&ProjectConfig>,
@@ -1059,17 +1131,7 @@ pub(crate) fn run_cst_edit_loop(
             }
             continue;
         }
-        let (dirty, diff_old, diff_new) = if is_sheet {
-            let old_s = format_sheet_summary(&raw);
-            let new_s = format_sheet_summary(bytes);
-            let changed = match (&old_s, &new_s) {
-                (Some(a), Some(b)) => a != b,
-                _ => bytes != raw.as_slice(),
-            };
-            (changed, old_s, new_s)
-        } else {
-            (bytes != raw.as_slice(), None, None)
-        };
+        let (dirty, diff_old, diff_new) = edit_dirty_and_summaries(&raw, bytes, fmt);
         if use_staged {
             dirty_any |= dirty;
             staged.push(StagedEdit {
@@ -1084,35 +1146,31 @@ pub(crate) fn run_cst_edit_loop(
             });
             continue;
         }
-        if o.check {
-            if dirty {
-                if let Some(ref mut sess) = ci {
-                    sess.report.push(CiFinding::error(
-                        ci_code,
-                        target_label,
-                        format!("would modify: {nm}"),
-                    ));
-                } else {
-                    let _ = writeln!(io::stderr().lock(), "would modify: {nm}");
-                }
-            }
+        if o.check || o.diff_preview {
             dirty_any |= dirty;
-        } else if o.diff_preview {
-            dirty_any |= dirty;
-            if dirty {
-                let udiff = format_diff_pair(
+        }
+        if let Some(ex) = emit_edit_outcome(
+            o,
+            fp,
+            &nm,
+            target_label,
+            dirty,
+            bytes,
+            true,
+            &mut ci,
+            ci_code,
+            &mut out,
+            || {
+                format_diff_pair(
                     &nm,
                     &raw,
                     bytes,
                     diff_old.as_deref(),
                     diff_new.as_deref(),
                     diff_color,
-                );
-                if let Some(ex) = emit_bytes(o, fp, udiff.as_bytes(), out.as_mut().unwrap())? {
-                    return Ok((ex, docs, dirty_any));
-                }
-            }
-        } else if dirty && let Some(ex) = emit_bytes(o, fp, bytes, out.as_mut().unwrap())? {
+                )
+            },
+        )? {
             return Ok((ex, docs, dirty_any));
         }
     }
@@ -1128,29 +1186,19 @@ pub(crate) fn run_cst_edit_loop(
         if !commit_now {
             for item in &staged {
                 let fp = (!item.target_path.is_empty()).then_some(item.target_path.as_str());
-                if o.check {
-                    if item.dirty {
-                        if let Some(ref mut sess) = ci {
-                            sess.report.push(CiFinding::error(
-                                ci_code,
-                                item.label.as_str(),
-                                format!("would modify: {}", item.label),
-                            ));
-                        } else {
-                            let _ = writeln!(io::stderr().lock(), "would modify: {}", item.label);
-                        }
-                    }
-                } else if o.diff_preview {
-                    if item.dirty {
-                        let udiff = format_staged_diff(item, diff_color);
-                        if let Some(ex) =
-                            emit_bytes(o, fp, udiff.as_bytes(), out.as_mut().unwrap())?
-                        {
-                            return Ok((ex, docs, dirty_any));
-                        }
-                    }
-                } else if let Some(ex) = emit_bytes(o, fp, &item.new_bytes, out.as_mut().unwrap())?
-                {
+                if let Some(ex) = emit_edit_outcome(
+                    o,
+                    fp,
+                    &item.label,
+                    item.label.as_str(),
+                    item.dirty,
+                    &item.new_bytes,
+                    false,
+                    &mut ci,
+                    ci_code,
+                    &mut out,
+                    || format_staged_diff(item, diff_color),
+                )? {
                     return Ok((ex, docs, dirty_any));
                 }
             }
@@ -1593,10 +1641,9 @@ pub(crate) fn run_edit_cst_ops(o: &CliOptions, script: &str, cfg: Option<&Projec
         {
             return Ok(Ok(c));
         }
-        let mut s = EditSession::parse_encoded(raw, None, fmt).map_err(ee)?;
-        s.set_edit_anchors(eo.edit_anchors);
-        apply_edit_ops_to_session(&mut s, nm, &ops, o.create)?;
-        s.commit(eo).map(Ok).map_err(ee)
+        run_session_edit(raw, fmt, eo, ee, |s| {
+            apply_edit_ops_to_session(s, nm, &ops, o.create)
+        })
     })?;
     Ok(ex)
 }
@@ -1622,15 +1669,20 @@ pub(crate) fn run_merge_patch(o: &CliOptions, cfg: Option<&ProjectConfig>) -> Re
     )?;
     let patch = DiffValue::from_tape(&tape, 0);
     let (ex, _, _) = run_cst_edit_loop(o, cfg, |nm, raw, fmt, eo| {
-        let mut s = EditSession::parse_encoded(raw, None, fmt).map_err(|e| E::rt_at(nm, e))?;
-        s.set_edit_anchors(eo.edit_anchors);
-        let cur = {
-            let (t, _, _) = s.project_tape().map_err(|e| E::rt_at(nm, e))?;
-            DiffValue::from_tape(&t, 0)
-        };
-        let ops = merge_patch_to_diff_ops(&cur, &patch);
-        apply_patch_to_session(&mut s, &ops).map_err(|e| E::rt_at(nm, e))?;
-        s.commit(eo).map(Ok).map_err(|e| E::rt_at(nm, e))
+        run_session_edit(
+            raw,
+            fmt,
+            eo,
+            |e| E::rt_at(nm, e),
+            |s| {
+                let cur = {
+                    let (t, _, _) = s.project_tape().map_err(|e| E::rt_at(nm, e))?;
+                    DiffValue::from_tape(&t, 0)
+                };
+                let ops = merge_patch_to_diff_ops(&cur, &patch);
+                apply_patch_to_session(s, &ops).map_err(|e| E::rt_at(nm, e))
+            },
+        )
     })?;
     Ok(ex)
 }
@@ -1665,10 +1717,13 @@ pub(crate) fn run_patch(o: &CliOptions, cfg: Option<&ProjectConfig>) -> Res {
             let edits = diff_ops_to_cell_edits(raw, nm, &patch_ops, o.sheet.as_deref())?;
             return patch_sheet_commit(raw, nm, &edits, o.max_memory).map(Ok);
         }
-        let mut s = EditSession::parse_encoded(raw, None, fmt).map_err(|e| E::rt_at(nm, e))?;
-        s.set_edit_anchors(eo.edit_anchors);
-        apply_patch_to_session(&mut s, &patch_ops).map_err(|e| E::rt_at(nm, e))?;
-        s.commit(eo).map(Ok).map_err(|e| E::rt_at(nm, e))
+        run_session_edit(
+            raw,
+            fmt,
+            eo,
+            |e| E::rt_at(nm, e),
+            |s| apply_patch_to_session(s, &patch_ops).map_err(|e| E::rt_at(nm, e)),
+        )
     })?;
     Ok(ex)
 }

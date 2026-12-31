@@ -182,17 +182,23 @@ impl<'a> Parser<'a> {
         if bad { Err(self.err(msg)) } else { Ok(()) }
     }
 
+    fn depth_err(&self, off: usize) -> SqError {
+        SqError::at(
+            self.src,
+            self.file,
+            off,
+            SqErrorKind::Depth,
+            "expression nesting depth limit exceeded",
+        )
+    }
+
     fn with_depth<T>(
         &mut self,
         f: impl FnOnce(&mut Self) -> Result<T, SqError>,
     ) -> Result<T, SqError> {
         self.depth += 1;
         if self.depth > self.max_depth {
-            let (off, m) = (
-                self.peek().span.start,
-                "expression nesting depth limit exceeded",
-            );
-            return Err(SqError::at(self.src, self.file, off, SqErrorKind::Depth, m));
+            return Err(self.depth_err(self.peek().span.start));
         }
         let r = f(self);
         self.depth -= 1;
@@ -242,13 +248,7 @@ impl<'a> Parser<'a> {
     fn sub_expr(&self, src: &str, offset: usize) -> Result<Expr, SqError> {
         let next_depth = self.depth.saturating_add(4);
         if next_depth >= self.max_depth {
-            return Err(SqError::at(
-                self.src,
-                self.file,
-                offset,
-                SqErrorKind::Depth,
-                "expression nesting depth limit exceeded",
-            ));
+            return Err(self.depth_err(offset));
         }
         parse_expr_fragment_at(src, self.file, next_depth, self.max_depth).map_err(|mut e| {
             e.offset += offset;
@@ -486,17 +486,10 @@ impl<'a> Parser<'a> {
                 if self.eat(&T::Dot) {
                     self.req_adj(".")?;
                     mk!(TypeExpr::Named, alias: Some(name), name: self.exp_ident(false)?.0)
+                } else if let Some(p) = P::from_name(&name) {
+                    TypeExpr::Prim(p)
                 } else {
                     match name.as_str() {
-                        "bool" => TypeExpr::Prim(P::Bool),
-                        "int" => TypeExpr::Prim(P::Int),
-                        "float" => TypeExpr::Prim(P::Float),
-                        "number" => TypeExpr::Prim(P::Number),
-                        "string" => TypeExpr::Prim(P::String),
-                        "bytes" => TypeExpr::Prim(P::Bytes),
-                        "date" => TypeExpr::Prim(P::Date),
-                        "time" => TypeExpr::Prim(P::Time),
-                        "datetime" => TypeExpr::Prim(P::DateTime),
                         "any" => TypeExpr::Any,
                         "seq" => TypeExpr::Seq,
                         _ => mk!(TypeExpr::Named, alias: None; name),
@@ -606,13 +599,7 @@ impl<'a> Parser<'a> {
 
     fn check_depth(&self, exceeded: bool) -> Result<(), SqError> {
         if exceeded {
-            Err(SqError::at(
-                self.src,
-                self.file,
-                self.peek().span.start,
-                SqErrorKind::Depth,
-                "expression nesting depth limit exceeded",
-            ))
+            Err(self.depth_err(self.peek().span.start))
         } else {
             Ok(())
         }

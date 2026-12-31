@@ -256,7 +256,7 @@ pub(super) fn check_tape_limits(
 mod tests {
     #[allow(unused_imports)]
     use super::*;
-    use crate::host::{InlineExecutor, NeverCancel};
+    use crate::host::{CancelToken, InlineExecutor, NeverCancel};
     use crate::model::format::CapFlags as C;
     use crate::model::write::WriteOptions;
     use alloc::vec;
@@ -373,25 +373,59 @@ mod tests {
         }
     }
 
+    fn ro_facts() -> ReadOptions {
+        ReadOptions {
+            preserve_facts: true,
+            ..Default::default()
+        }
+    }
+    fn ro_depth(d: usize) -> ReadOptions {
+        ReadOptions {
+            max_depth: Some(d),
+            ..Default::default()
+        }
+    }
+    fn ro_nodes(n: usize) -> ReadOptions {
+        ReadOptions {
+            max_nodes: Some(n),
+            ..Default::default()
+        }
+    }
+    fn tape_err(src: &[u8], fmt: F, opts: &ReadOptions) -> SourceError {
+        with_doc_tape::<(), SourceError>(src, fmt, opts, |_, _| Ok(())).unwrap_err()
+    }
+    fn validate_ro(src: &[u8], fmt: F, opts: &ReadOptions) -> Result<(), SourceError> {
+        validate_bytes(src, fmt, opts, &InlineExecutor, &NeverCancel)
+    }
+    fn stream_convert(
+        src: &[u8],
+        from: F,
+        to: F,
+        chunk: usize,
+        cancel: &dyn CancelToken,
+    ) -> Result<(StreamConvertOutcome, Vec<u8>), StreamConvertError> {
+        let mut out = Vec::new();
+        let outcome = try_convert_stream(
+            &mut &*src,
+            from,
+            &mut out,
+            to,
+            &ReadOptions::default(),
+            &WriteOptions::default(),
+            chunk,
+            &InlineExecutor,
+            cancel,
+        )?;
+        Ok((outcome, out))
+    }
+
     #[test]
     fn toml_preserve_facts_selects_direct_vs_cst() {
         let src = b"# header\nkey = 42\n";
-        let no_f =
-            with_doc_tape::<bool, SourceError>(src, F::Toml, &ReadOptions::default(), |_, f| {
-                Ok(f.is_some())
-            })
-            .unwrap();
-        let with_f = with_doc_tape::<bool, SourceError>(
-            src,
-            F::Toml,
-            &ReadOptions {
-                preserve_facts: true,
-                ..ReadOptions::default()
-            },
-            |_, f| Ok(f.is_some()),
-        )
-        .unwrap();
-        assert!(!no_f && with_f);
+        let has_facts = |ro: &ReadOptions| {
+            with_doc_tape::<bool, SourceError>(src, F::Toml, ro, |_, f| Ok(f.is_some())).unwrap()
+        };
+        assert!(!has_facts(&ReadOptions::default()) && has_facts(&ro_facts()));
     }
 
     #[test]
@@ -402,46 +436,28 @@ mod tests {
             F::Yaml,
             &ReadOptions::default(),
             |t, f| {
-                let v = t.raw_bytes(t.nodes()[2]).unwrap_or(&[]).to_vec();
-                Ok((f.is_some(), v))
+                Ok((
+                    f.is_some(),
+                    t.raw_bytes(t.nodes()[2]).unwrap_or(&[]).to_vec(),
+                ))
             },
         )
         .unwrap();
         assert!(!no_f && val == b"2");
-        let with_f = with_doc_tape::<bool, SourceError>(
-            src,
-            F::Yaml,
-            &ReadOptions {
-                preserve_facts: true,
-                ..ReadOptions::default()
-            },
-            |_, f| Ok(f.is_some()),
-        )
-        .unwrap();
-        assert!(with_f);
+        assert!(
+            with_doc_tape::<bool, SourceError>(src, F::Yaml, &ro_facts(), |_, f| Ok(f.is_some()))
+                .unwrap()
+        );
         let multi = b"---\na: 1\na: 2\n---\nb: 3\nb: 4\n";
-        let mut docs = 0usize;
-        for_each_doc_tape::<SourceError>(multi, F::Yaml, &ReadOptions::default(), |_, _| {
-            docs += 1;
-            Ok(())
-        })
-        .unwrap();
-        assert_eq!(docs, 2);
-        let mut cst_docs = 0usize;
-        for_each_doc_tape::<SourceError>(
-            multi,
-            F::Yaml,
-            &ReadOptions {
-                preserve_facts: true,
-                ..ReadOptions::default()
-            },
-            |_, _| {
-                cst_docs += 1;
+        for ro in [ReadOptions::default(), ro_facts()] {
+            let mut docs = 0usize;
+            for_each_doc_tape::<SourceError>(multi, F::Yaml, &ro, |_, _| {
+                docs += 1;
                 Ok(())
-            },
-        )
-        .unwrap();
-        assert_eq!(cst_docs, 2);
+            })
+            .unwrap();
+            assert_eq!(docs, 2);
+        }
     }
 
     #[test]
@@ -460,36 +476,25 @@ mod tests {
         };
         let xlsx = super::super::sheet::write_xlsx_workbook(&wb).unwrap();
 
-        let ro_cached = ReadOptions {
-            sheet: Some(String::from("Second")),
-            eval_formulas: false,
-            ..Default::default()
-        };
-        let t_cached =
-            read_table_batches(&xlsx, F::Xlsx, &ro_cached, &InlineExecutor, &NeverCancel).unwrap();
-        assert_eq!(t_cached.names, vec!["v"]);
-        assert_eq!(
-            t_cached.batches[0].columns[0].slice_row_typed_scalar(0),
-            crate::model::columnar::ScalarValue::Int64(999)
-        );
-
-        let ro_eval = ReadOptions {
-            sheet: Some(String::from("1")),
-            eval_formulas: true,
-            ..Default::default()
-        };
-        let t_eval =
-            read_table_batches(&xlsx, F::Xlsx, &ro_eval, &InlineExecutor, &NeverCancel).unwrap();
-        assert_eq!(t_eval.names, vec!["v"]);
-        assert_eq!(
-            t_eval.batches[0].columns[0].slice_row_typed_scalar(0),
-            crate::model::columnar::ScalarValue::Int64(5)
-        );
+        for (sheet, eval_formulas, want) in [("Second", false, 999i64), ("1", true, 5)] {
+            let ro = ReadOptions {
+                sheet: Some(String::from(sheet)),
+                eval_formulas,
+                ..Default::default()
+            };
+            let tbl =
+                read_table_batches(&xlsx, F::Xlsx, &ro, &InlineExecutor, &NeverCancel).unwrap();
+            assert_eq!(tbl.names, vec!["v"]);
+            assert_eq!(
+                tbl.batches[0].columns[0].slice_row_typed_scalar(0),
+                crate::model::columnar::ScalarValue::Int64(want)
+            );
+        }
     }
 
     #[test]
     fn legacy_format_aliases_resolve() {
-        for (alias, expected) in vec![
+        for (alias, expected) in [
             ("sty", F::Sty),
             ("styf", F::Sty),
             ("xlsm", F::Xlsx),
@@ -521,84 +526,36 @@ mod tests {
 
     #[test]
     fn format_parity_metadata_limits_offsets_and_rfc7464_streaming() {
-        // YAML default duplicate policy matches ReadOptions/dispatch (Last).
+        let def = ReadOptions::default();
         assert_eq!(
             F::Yaml.caps().default_duplicates,
             crate::model::format::Duplicates::Last
         );
 
-        // HTML max_depth maps to Corrupt (not flattened to OutOfMemory); max_nodes maps to OutOfMemory.
         let deep_html = b"<div><div><div><p>hi</p></div></div></div>";
-        let err_d = with_doc_tape::<(), SourceError>(
-            deep_html,
-            F::Html,
-            &ReadOptions {
-                max_depth: Some(2),
-                ..Default::default()
-            },
-            |_, _| Ok(()),
-        )
-        .unwrap_err();
-        assert_eq!(err_d.kind, K::Corrupt, "html depth error: {err_d:?}");
-        let err_n = with_doc_tape::<(), SourceError>(
-            deep_html,
-            F::Html,
-            &ReadOptions {
-                max_nodes: Some(2),
-                ..Default::default()
-            },
-            |_, _| Ok(()),
-        )
-        .unwrap_err();
-        assert_eq!(err_n.kind, K::OutOfMemory, "html node error: {err_n:?}");
+        assert_eq!(tape_err(deep_html, F::Html, &ro_depth(2)).kind, K::Corrupt);
+        assert_eq!(
+            tape_err(deep_html, F::Html, &ro_nodes(2)).kind,
+            K::OutOfMemory
+        );
 
-        // CBOR & MsgPack tree readers enforce opts.max_depth.
         let nested_json = crate::formats::json::build(br#"[[[1]]]"#).unwrap();
         for bin_fmt in [F::Cbor, F::MsgPack] {
             let mut w = make_tree_writer(bin_fmt, WriteOptions::default()).unwrap();
             let mut bin = Vec::new();
             w.write_tree(&nested_json, None, &mut bin).unwrap();
             w.finish(&mut bin).unwrap();
-            let res = with_doc_tape::<(), SourceError>(
-                &bin,
-                bin_fmt,
-                &ReadOptions {
-                    max_depth: Some(1),
-                    ..Default::default()
-                },
-                |_, _| Ok(()),
-            );
-            assert!(res.is_err(), "{bin_fmt} should reject depth > 1");
+            let _ = tape_err(&bin, bin_fmt, &ro_depth(1));
         }
 
-        // TOML & HCL fast validators stay active and enforce opts.max_depth with byte offsets.
-        let toml_err = validate_bytes(
-            b"a = [[[1]]]\n",
-            F::Toml,
-            &ReadOptions {
-                max_depth: Some(2),
-                ..Default::default()
-            },
-            &InlineExecutor,
-            &NeverCancel,
-        )
-        .unwrap_err();
+        let toml_err = validate_ro(b"a = [[[1]]]\n", F::Toml, &ro_depth(2)).unwrap_err();
         assert!(toml_err.offset > Some(0), "toml offset: {toml_err:?}");
+        let hcl_err = validate_ro(b"a = { b = { c = 1 } }\n", F::Hcl, &ro_depth(1)).unwrap_err();
+        assert!(
+            hcl_err.offset > Some(0) && hcl_err.kind == K::Corrupt,
+            "hcl: {hcl_err:?}"
+        );
 
-        let hcl_err = validate_bytes(
-            b"a = { b = { c = 1 } }\n",
-            F::Hcl,
-            &ReadOptions {
-                max_depth: Some(1),
-                ..Default::default()
-            },
-            &InlineExecutor,
-            &NeverCancel,
-        )
-        .unwrap_err();
-        assert!(hcl_err.offset > Some(0), "hcl offset: {hcl_err:?}");
-
-        // Config formats report byte offsets on parse errors and enforce parse-time max_nodes.
         for (fmt, bad, cap_src) in [
             (
                 F::Ini,
@@ -626,131 +583,63 @@ mod tests {
                 b"return {a=1,b=2,c=3}".as_slice(),
             ),
         ] {
-            let pe =
-                with_doc_tape::<(), SourceError>(bad, fmt, &ReadOptions::default(), |_, _| Ok(()))
-                    .unwrap_err();
-            assert!(
-                pe.offset > Some(0),
-                "{fmt} syntax error should keep byte offset: {pe:?}"
+            let pe = tape_err(bad, fmt, &def);
+            assert!(pe.offset > Some(0), "{fmt} syntax offset: {pe:?}");
+            assert_eq!(
+                tape_err(cap_src, fmt, &ro_nodes(1)).kind,
+                K::OutOfMemory,
+                "{fmt}"
             );
-            let le = with_doc_tape::<(), SourceError>(
-                cap_src,
-                fmt,
-                &ReadOptions {
-                    max_nodes: Some(1),
-                    ..Default::default()
-                },
-                |_, _| Ok(()),
-            )
-            .unwrap_err();
-            assert_eq!(le.kind, K::OutOfMemory, "{fmt} max_nodes error: {le:?}");
         }
+        assert_eq!(
+            tape_err(b"return {\n  a = 1,\n  b = @\n}", F::Lua, &def).offset,
+            Some(24)
+        );
 
-        // RFC 7464 supports both streaming batch conversion and READ_TABLE.
         let rs = b"\x1e{\"id\":1,\"name\":\"a\"}\n\x1e{\"id\":2,\"name\":\"b\"}\n";
-        let tbl = read_table_batches(
-            rs,
-            F::Rfc7464,
-            &ReadOptions::default(),
-            &InlineExecutor,
-            &NeverCancel,
-        )
-        .unwrap();
-        assert_eq!(tbl.names, vec!["id", "name"]);
-        assert_eq!(tbl.batches.iter().map(|b| b.len()).sum::<usize>(), 2);
-
-        let mut csv_out = Vec::new();
-        let outcome = try_convert_stream(
-            &mut rs.as_slice(),
-            F::Rfc7464,
-            &mut csv_out,
-            F::Csv,
-            &ReadOptions::default(),
-            &WriteOptions::default(),
-            usize::MAX,
-            &InlineExecutor,
-            &NeverCancel,
+        let tbl = read_table_batches(rs, F::Rfc7464, &def, &InlineExecutor, &NeverCancel).unwrap();
+        assert_eq!(
+            (
+                tbl.names,
+                tbl.batches.iter().map(|b| b.len()).sum::<usize>()
+            ),
+            (vec![String::from("id"), String::from("name")], 2)
         );
-        assert!(
-            matches!(outcome, Ok(StreamConvertOutcome::Done)),
-            "expected streaming Rfc7464->Csv conversion"
-        );
+        let (outcome, csv_out) =
+            stream_convert(rs, F::Rfc7464, F::Csv, usize::MAX, &NeverCancel).unwrap();
+        assert!(matches!(outcome, StreamConvertOutcome::Done));
         assert_eq!(csv_out, b"id,name\n1,a\n2,b\n");
 
-        // Chunk-2+ drift checks on bounded-RAM streaming NDJSON -> CSV.
-        // 1) `null` in an `Int64` column across later chunks is permitted.
-        let mut null_ok = Vec::new();
+        let mut base_nd = Vec::new();
         for i in 0..8 {
-            null_ok.extend_from_slice(alloc::format!("{{\"id\":{i}}}\n").as_bytes());
+            base_nd.extend_from_slice(alloc::format!("{{\"id\":{i}}}\n").as_bytes());
         }
+        let mut null_ok = base_nd.clone();
         null_ok.extend_from_slice(b"{\"id\":null}\n");
-        let mut null_csv = Vec::new();
-        let null_res = try_convert_stream(
-            &mut null_ok.as_slice(),
-            F::Ndjson,
-            &mut null_csv,
-            F::Csv,
-            &ReadOptions::default(),
-            &WriteOptions::default(),
-            64,
-            &InlineExecutor,
-            &NeverCancel,
-        );
-        assert!(
-            matches!(null_res, Ok(StreamConvertOutcome::Done)),
-            "null in later chunk should succeed"
-        );
-        // 2) New column, incompatible type change, and non-object record must error explicitly.
+        assert!(matches!(
+            stream_convert(&null_ok, F::Ndjson, F::Csv, 64, &NeverCancel),
+            Ok((StreamConvertOutcome::Done, _))
+        ));
         for bad_tail in [
             b"{\"id\":99,\"extra\":1}\n".as_slice(),
             b"{\"id\":\"not-an-int\"}\n".as_slice(),
             b"[1,2,3]\n".as_slice(),
         ] {
-            let mut input = Vec::new();
-            for i in 0..8 {
-                input.extend_from_slice(alloc::format!("{{\"id\":{i}}}\n").as_bytes());
-            }
+            let mut input = base_nd.clone();
             input.extend_from_slice(bad_tail);
-            let mut bad_csv = Vec::new();
-            let bad_res = try_convert_stream(
-                &mut input.as_slice(),
-                F::Ndjson,
-                &mut bad_csv,
-                F::Csv,
-                &ReadOptions::default(),
-                &WriteOptions::default(),
-                64,
-                &InlineExecutor,
-                &NeverCancel,
-            );
             assert!(
                 matches!(
-                    bad_res,
+                    stream_convert(&input, F::Ndjson, F::Csv, 64, &NeverCancel),
                     Err(StreamConvertError::Source(ref e)) if e.kind == K::TypeMismatch
                 ),
                 "expected TypeMismatch for chunk-2+ drift {bad_tail:?}"
             );
         }
+        assert!(matches!(
+            stream_convert(rs, F::Rfc7464, F::Ndjson, usize::MAX, &NeverCancel),
+            Ok((StreamConvertOutcome::Done, _))
+        ));
 
-        // Multi-doc tree targets (e.g. Rfc7464->Ndjson) still stream directly.
-        let mut nd_out = Vec::new();
-        let nd_outcome = try_convert_stream(
-            &mut rs.as_slice(),
-            F::Rfc7464,
-            &mut nd_out,
-            F::Ndjson,
-            &ReadOptions::default(),
-            &WriteOptions::default(),
-            usize::MAX,
-            &InlineExecutor,
-            &NeverCancel,
-        );
-        assert!(
-            matches!(nd_outcome, Ok(StreamConvertOutcome::Done)),
-            "expected streaming Rfc7464->Ndjson conversion"
-        );
-
-        // parse_json_stream_tape decodes escaped strings cleanly (clears NEEDS_DECODE).
         for (sfmt, input) in [
             (
                 F::Ndjson,
@@ -761,9 +650,8 @@ mod tests {
                 b"\x1e{\"s\":\"hello\\nworld\",\"u\":\"caf\\u00e9\"}\n".as_slice(),
             ),
         ] {
-            let tape = parse_json_stream_tape(input, sfmt, &ReadOptions::default()).unwrap();
-            let mut vals = Vec::new();
-            let mut ascii_flags = Vec::new();
+            let tape = parse_json_stream_tape(input, sfmt, &def).unwrap();
+            let (mut vals, mut ascii_flags) = (Vec::new(), Vec::new());
             for &n in tape.nodes() {
                 if n.kind() == Some(crate::model::NodeKind::String)
                     && n.role() == Some(crate::model::NodeRole::Value)
@@ -775,59 +663,32 @@ mod tests {
             }
             assert_eq!(
                 vals,
-                vec![b"hello\nworld".to_vec(), "café".as_bytes().to_vec()],
-                "escaped string decode for {sfmt}"
+                vec![b"hello\nworld".to_vec(), "café".as_bytes().to_vec()]
             );
-            assert_eq!(
-                ascii_flags,
-                vec![true, false],
-                "PURE_ASCII recompute for {sfmt}"
-            );
+            assert_eq!(ascii_flags, vec![true, false]);
         }
-
-        // HCL depth overflow maps to Corrupt (not OutOfMemory).
-        assert_eq!(hcl_err.kind, K::Corrupt, "hcl depth kind: {hcl_err:?}");
-
-        // Lua syntax error points at the offending token byte offset (`@` at byte 23).
-        let lua_bad = b"return {\n  a = 1,\n  b = @\n}";
-        let lua_err =
-            with_doc_tape::<(), SourceError>(lua_bad, F::Lua, &ReadOptions::default(), |_, _| {
-                Ok(())
-            })
-            .unwrap_err();
-        assert_eq!(lua_err.offset, Some(24), "lua error offset: {lua_err:?}");
     }
 
     #[cfg(feature = "fmt-logfmt")]
     #[test]
     fn logfmt_table_batches_has_gt_2p53_via_decimal20_to_float64() {
-        // Int64(>2^53) -> UInt64 (Decimal20) -> Float64 must widen to Variant (never lossy Float64).
-        let seq1 = b"v=9007199254740993\nv=18446744073709551615\nv=1.5\n";
-        let tbl1 = read_table_batches(
-            seq1,
-            F::Logfmt,
-            &ReadOptions::default(),
-            &InlineExecutor,
-            &NeverCancel,
-        )
-        .unwrap();
-        assert_eq!(tbl1.schema[0], LogicalType::Variant);
-        assert_eq!(
-            tbl1.batches[0].columns[0].logical_type,
-            LogicalType::Variant
-        );
-
-        // Reverse order: Float64 -> Int64(>2^53) must also widen to Variant.
-        let seq2 = b"v=1.5\nv=9007199254740993\n";
-        let tbl2 = read_table_batches(
-            seq2,
-            F::Logfmt,
-            &ReadOptions::default(),
-            &InlineExecutor,
-            &NeverCancel,
-        )
-        .unwrap();
-        assert_eq!(tbl2.schema[0], LogicalType::Variant);
+        for seq in [
+            b"v=9007199254740993\nv=18446744073709551615\nv=1.5\n".as_slice(),
+            b"v=1.5\nv=9007199254740993\n".as_slice(),
+        ] {
+            let tbl = read_table_batches(
+                seq,
+                F::Logfmt,
+                &ReadOptions::default(),
+                &InlineExecutor,
+                &NeverCancel,
+            )
+            .unwrap();
+            assert_eq!(
+                (&tbl.schema[0], &tbl.batches[0].columns[0].logical_type),
+                (&LogicalType::Variant, &LogicalType::Variant)
+            );
+        }
     }
 
     #[cfg(all(feature = "fmt-protobuf", feature = "cst"))]
@@ -835,11 +696,7 @@ mod tests {
     fn textproto_preserve_facts_exact_comments_no_duplicates() {
         use crate::model::facts::FactKind;
 
-        let src = b"# first\nitem: 1\n# second\nitem: 2\nsub # pre-brace\n{\n  # inner\n  x: 3\n  # nested footer\n}\n# root footer\n";
-        let ro = ReadOptions {
-            preserve_facts: true,
-            ..Default::default()
-        };
+        let ro = ro_facts();
         let collect_comments = |input: &[u8]| {
             let mut texts: Vec<String> = Vec::new();
             with_doc_tape(input, F::Textproto, &ro, |tape, facts| {
@@ -858,9 +715,9 @@ mod tests {
             .unwrap();
             texts
         };
-        let texts = collect_comments(src);
+        let src = b"# first\nitem: 1\n# second\nitem: 2\nsub # pre-brace\n{\n  # inner\n  x: 3\n  # nested footer\n}\n# root footer\n";
         assert_eq!(
-            texts,
+            collect_comments(src),
             vec![
                 "# root footer",
                 "# first",
@@ -868,32 +725,20 @@ mod tests {
                 "# pre-brace",
                 "# nested footer",
                 "# inner"
-            ],
-            "unexpected comment facts: {texts:?}"
+            ]
         );
-
-        // Inline comment right after opening brace on a non-root object.
-        let open_inline = b"sub { # inline-open\n  x: 1\n}\n";
-        assert_eq!(collect_comments(open_inline), vec!["# inline-open"]);
-
-        // Comment-only file must record its comment exactly once.
+        assert_eq!(
+            collect_comments(b"sub { # inline-open\n  x: 1\n}\n"),
+            vec!["# inline-open"]
+        );
         assert_eq!(collect_comments(b"# only\n"), vec!["# only"]);
-
-        // Textproto CST parse with preserve_facts keeps exact syntax error byte offset.
-        let bad = b"ok: 1\nbad: {\n";
-        let err =
-            with_doc_tape::<(), SourceError>(bad, F::Textproto, &ro, |_, _| Ok(())).unwrap_err();
-        assert!(
-            err.offset > Some(0),
-            "textproto CST error should keep byte offset: {err:?}"
-        );
+        assert!(tape_err(b"ok: 1\nbad: {\n", F::Textproto, &ro).offset > Some(0));
     }
 
     #[test]
     fn dispatch_sheet_header_cbor_msgpack_max_nodes_and_protobuf_depth_leaf() {
         use crate::host::AtomicCancelToken;
 
-        // 1. `opts.csv_header = Some(false)` propagates to `read_table_batches` for XLSX.
         let mut wb =
             crate::formats::sheet::WorkbookData::new(crate::formats::sheet::SheetFormat::Xlsx);
         let mut sh = crate::formats::sheet::SheetData::new("S1");
@@ -911,35 +756,23 @@ mod tests {
         let xlsx = crate::formats::sheet::write_xlsx_workbook(&wb).unwrap();
         let no_hdr = ReadOptions {
             csv_header: Some(false),
-            ..ReadOptions::default()
+            ..Default::default()
         };
         let tbl =
             read_table_batches(&xlsx, F::Xlsx, &no_hdr, &InlineExecutor, &NeverCancel).unwrap();
         assert_eq!(tbl.batches.iter().map(|b| b.len()).sum::<usize>(), 2);
 
-        // 2. `opts.max_nodes` enforced inside CBOR & MsgPack validators without tape allocation.
-        let cap = ReadOptions {
-            max_nodes: Some(3),
-            ..ReadOptions::default()
-        };
-        let cbor_arr = [0x84u8, 1, 2, 3, 4]; // 5 nodes
-        assert_eq!(
-            validate_bytes(&cbor_arr, F::Cbor, &cap, &InlineExecutor, &NeverCancel)
-                .unwrap_err()
-                .kind,
-            K::OutOfMemory
-        );
-        let mp_arr = [0x94u8, 1, 2, 3, 4]; // 5 nodes
-        assert_eq!(
-            validate_bytes(&mp_arr, F::MsgPack, &cap, &InlineExecutor, &NeverCancel)
-                .unwrap_err()
-                .kind,
-            K::OutOfMemory
-        );
+        let cap = ro_nodes(3);
+        for (bytes, fmt) in [
+            ([0x84u8, 1, 2, 3, 4], F::Cbor),
+            ([0x94u8, 1, 2, 3, 4], F::MsgPack),
+        ] {
+            assert_eq!(
+                validate_ro(&bytes, fmt, &cap).unwrap_err().kind,
+                K::OutOfMemory
+            );
+        }
 
-        // 3. Protobuf binary leaf `bytes` at `depth == max_depth` decodes cleanly as bytes.
-        // Outer field 1 (len-delimited msg at depth 1) wrapping field 2 (binary bytes `\x00\xFF`,
-        // whose heuristic probe runs at depth 2 > max_depth = 1).
         let inner = [0x12u8, 0x02, 0x00, 0xFF];
         let mut outer = vec![0x0Au8, inner.len() as u8];
         outer.extend_from_slice(&inner);
@@ -956,23 +789,10 @@ mod tests {
                 .any(|n| n.kind() == Some(crate::model::NodeKind::Bytes))
         );
 
-        // 4. `try_stream_json_records` checks cancellation per chunk.
         let cancelled = AtomicCancelToken::new();
         cancelled.cancel();
-        let mut out = Vec::new();
-        let res = try_convert_stream(
-            &mut b"{\"a\":1}\n".as_slice(),
-            F::Ndjson,
-            &mut out,
-            F::Json,
-            &ReadOptions::default(),
-            &WriteOptions::default(),
-            usize::MAX,
-            &InlineExecutor,
-            &cancelled,
-        );
         assert!(matches!(
-            res,
+            stream_convert(b"{\"a\":1}\n", F::Ndjson, F::Json, usize::MAX, &cancelled),
             Err(StreamConvertError::Source(ref e)) if e.kind == K::Cancelled
         ));
     }

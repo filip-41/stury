@@ -266,6 +266,78 @@ fn run_read_search(
     tx.search(tbl, idx_name, q, &opts).map_err(db_err)
 }
 
+fn tx_get_row_py(
+    py: Python<'_>,
+    table: &str,
+    pk: &Bound<'_, PyAny>,
+    fetch: impl FnOnce(&str, ScalarValue) -> PyResult<Option<(TableDef, Vec<ScalarValue>)>> + Send,
+) -> PyResult<Option<Py<PyAny>>> {
+    let (pk_raw, table_owned) = (py_to_scalar(pk)?, table.to_owned());
+    let res = py.detach(move || fetch(&table_owned, pk_raw))?;
+    res.map(|(def, row)| row_to_pydict(py, &def, &row))
+        .transpose()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn exec_search_py(
+    py: Python<'_>,
+    table: &str,
+    index: &str,
+    query: &str,
+    limit: usize,
+    require_all_terms: bool,
+    k1: f64,
+    b: f64,
+    weights: Option<Vec<f64>>,
+    open_read: impl FnOnce() -> PyResult<Arc<stury::ops::store::ReadTx>> + Send,
+) -> PyResult<Py<PyAny>> {
+    let (tbl, idx_name, q) = (table.to_owned(), index.to_owned(), query.to_owned());
+    let (def, hits) = py.detach(move || {
+        let rtx = open_read()?;
+        let def = rtx
+            .table_def(&tbl)
+            .ok_or_else(|| SturyError::new_err(format!("table `{tbl}` not found")))?;
+        let hits = run_read_search(
+            &rtx,
+            &def,
+            &tbl,
+            &idx_name,
+            &q,
+            limit,
+            require_all_terms,
+            k1,
+            b,
+            weights,
+        )?;
+        Ok::<_, PyErr>((def, hits))
+    })?;
+    search_hits_to_pylist(py, &def, hits)
+}
+
+fn exec_query_arrow_py(
+    py: Python<'_>,
+    sql: &str,
+    params: Option<&Bound<'_, PyDict>>,
+    attach: impl FnOnce(QueryEngine) -> PyResult<QueryEngine> + Send,
+) -> PyResult<RecordBatchStream> {
+    let (bound_params, sql_owned) = (extract_params(params)?, sql.to_owned());
+    py.detach(move || {
+        let qeng = attach(QueryEngine::new())?;
+        compile_stream_with_params(qeng, &sql_owned, bound_params)
+    })
+}
+
+fn exec_query_py(
+    py: Python<'_>,
+    sql: &str,
+    params: Option<&Bound<'_, PyDict>>,
+    attach: impl FnOnce(QueryEngine) -> PyResult<QueryEngine> + Send,
+) -> PyResult<Py<PyAny>> {
+    exec_query_arrow_py(py, sql, params, attach)?
+        .read_all(py)?
+        .to_pylist(py)
+}
+
 /// Embedded `.dbsty/` ACID/MVCC database handle (`Send + Sync`, thread-safe).
 #[pyclass(frozen, module = "stury")]
 pub struct Database {
@@ -423,48 +495,22 @@ pymethods_with_ctx!(exit(self, py, _exc) Database => { self.close(py)?; } {
         b: f64,
         weights: Option<Vec<f64>>,
     ) -> PyResult<Py<PyAny>> {
-        let (eng, tbl, idx_name, q) = (
-            Arc::clone(&self.engine),
-            table.to_owned(),
-            index.to_owned(),
-            query.to_owned(),
-        );
-        let (def, hits) = py.detach(move || {
-            let rtx = eng.begin_read().map_err(db_err)?;
-            let def = rtx
-                .table_def(&tbl)
-                .ok_or_else(|| SturyError::new_err(format!("table `{tbl}` not found")))?;
-            let hits = run_read_search(&rtx, &def, &tbl, &idx_name, &q, limit, require_all_terms, k1, b, weights)?;
-            Ok::<_, PyErr>((def, hits))
-        })?;
-        search_hits_to_pylist(py, &def, hits)
-    }
-
-    #[pyo3(signature = (sql, *, params=None))]
-    fn query_arrow(
-        &self,
-        py: Python<'_>,
-        sql: &str,
-        params: Option<&Bound<'_, PyDict>>,
-    ) -> PyResult<RecordBatchStream> {
-        let bound_params = extract_params(params)?;
-        let (eng, sql_owned) = (Arc::clone(&self.engine), sql.to_owned());
-        py.detach(move || {
-            let qeng = attach_db_tables(QueryEngine::new(), eng).map_err(db_err)?;
-            compile_stream_with_params(qeng, &sql_owned, bound_params)
+        let eng = Arc::clone(&self.engine);
+        exec_search_py(py, table, index, query, limit, require_all_terms, k1, b, weights, move || {
+            Ok(Arc::new(eng.begin_read().map_err(db_err)?))
         })
     }
 
     #[pyo3(signature = (sql, *, params=None))]
-    fn query(
-        &self,
-        py: Python<'_>,
-        sql: &str,
-        params: Option<&Bound<'_, PyDict>>,
-    ) -> PyResult<Py<PyAny>> {
-        self.query_arrow(py, sql, params)?
-            .read_all(py)?
-            .to_pylist(py)
+    fn query_arrow(&self, py: Python<'_>, sql: &str, params: Option<&Bound<'_, PyDict>>) -> PyResult<RecordBatchStream> {
+        let eng = Arc::clone(&self.engine);
+        exec_query_arrow_py(py, sql, params, move |q| attach_db_tables(q, eng).map_err(db_err))
+    }
+
+    #[pyo3(signature = (sql, *, params=None))]
+    fn query(&self, py: Python<'_>, sql: &str, params: Option<&Bound<'_, PyDict>>) -> PyResult<Py<PyAny>> {
+        let eng = Arc::clone(&self.engine);
+        exec_query_py(py, sql, params, move |q| attach_db_tables(q, eng).map_err(db_err))
     }
 
     fn close(&self, py: Python<'_>) -> PyResult<()> {
@@ -523,22 +569,13 @@ pymethods_with_ctx!(closeable ReadTx {
         indexes_to_pylist(py, &indexes, &table_refs, table)
     }
 
-    fn get(
-        &self,
-        py: Python<'_>,
-        table: &str,
-        pk: &Bound<'_, PyAny>,
-    ) -> PyResult<Option<Py<PyAny>>> {
-        let (pk_raw, table_owned) = (py_to_scalar(pk)?, table.to_owned());
-        let res = py.detach(move || {
-            self.with_table(&table_owned, |tx, def| {
-                let row = tx
-                    .get(&table_owned, &decode_pk_scalar(&def, pk_raw).map_err(ffi_err)?)
-                    .map_err(db_err)?;
+    fn get(&self, py: Python<'_>, table: &str, pk: &Bound<'_, PyAny>) -> PyResult<Option<Py<PyAny>>> {
+        tx_get_row_py(py, table, pk, |tbl, pk_raw| {
+            self.with_table(tbl, |tx, def| {
+                let row = tx.get(tbl, &decode_pk_scalar(&def, pk_raw).map_err(ffi_err)?).map_err(db_err)?;
                 Ok(row.map(|r| (def, r)))
             })
-        })?;
-        res.map(|(def, row)| row_to_pydict(py, &def, &row)).transpose()
+        })
     }
 
     fn get_by_index(
@@ -598,42 +635,20 @@ pymethods_with_ctx!(closeable ReadTx {
         b: f64,
         weights: Option<Vec<f64>>,
     ) -> PyResult<Py<PyAny>> {
-        let (tbl, idx_name, q) = (table.to_owned(), index.to_owned(), query.to_owned());
-        let (def, hits) = py.detach(move || {
-            self.with_table(&tbl, |tx, def| {
-                let hits = run_read_search(tx, &def, &tbl, &idx_name, &q, limit, require_all_terms, k1, b, weights)?;
-                Ok((def, hits))
-            })
-        })?;
-        search_hits_to_pylist(py, &def, hits)
-    }
-
-    #[pyo3(signature = (sql, *, params=None))]
-    fn query_arrow(
-        &self,
-        py: Python<'_>,
-        sql: &str,
-        params: Option<&Bound<'_, PyDict>>,
-    ) -> PyResult<RecordBatchStream> {
         let tx = self.clone_arc()?;
-        let bound_params = extract_params(params)?;
-        let sql_owned = sql.to_owned();
-        py.detach(move || {
-            let qeng = attach_read_tx_tables(QueryEngine::new(), tx).map_err(db_err)?;
-            compile_stream_with_params(qeng, &sql_owned, bound_params)
-        })
+        exec_search_py(py, table, index, query, limit, require_all_terms, k1, b, weights, move || Ok(tx))
     }
 
     #[pyo3(signature = (sql, *, params=None))]
-    fn query(
-        &self,
-        py: Python<'_>,
-        sql: &str,
-        params: Option<&Bound<'_, PyDict>>,
-    ) -> PyResult<Py<PyAny>> {
-        self.query_arrow(py, sql, params)?
-            .read_all(py)?
-            .to_pylist(py)
+    fn query_arrow(&self, py: Python<'_>, sql: &str, params: Option<&Bound<'_, PyDict>>) -> PyResult<RecordBatchStream> {
+        let tx = self.clone_arc()?;
+        exec_query_arrow_py(py, sql, params, move |q| attach_read_tx_tables(q, tx).map_err(db_err))
+    }
+
+    #[pyo3(signature = (sql, *, params=None))]
+    fn query(&self, py: Python<'_>, sql: &str, params: Option<&Bound<'_, PyDict>>) -> PyResult<Py<PyAny>> {
+        let tx = self.clone_arc()?;
+        exec_query_py(py, sql, params, move |q| attach_read_tx_tables(q, tx).map_err(db_err))
     }
 });
 
@@ -750,22 +765,13 @@ macro_rules! impl_rw_tx {
                 })
             }
 
-            fn get(
-                &self,
-                py: Python<'_>,
-                table: &str,
-                pk: &Bound<'_, PyAny>,
-            ) -> PyResult<Option<Py<PyAny>>> {
-                let (pk_raw, table_owned) = (py_to_scalar(pk)?, table.to_owned());
-                let res = py.detach(move || {
-                    self.with_table(&table_owned, |tx, def| {
-                        let row = tx
-                            .get(&table_owned, &decode_pk_scalar(&def, pk_raw).map_err(ffi_err)?)
-                            .map_err(db_err)?;
+            fn get(&self, py: Python<'_>, table: &str, pk: &Bound<'_, PyAny>) -> PyResult<Option<Py<PyAny>>> {
+                tx_get_row_py(py, table, pk, |tbl, pk_raw| {
+                    self.with_table(tbl, |tx, def| {
+                        let row = tx.get(tbl, &decode_pk_scalar(&def, pk_raw).map_err(ffi_err)?).map_err(db_err)?;
                         Ok(row.map(|r| (def, r)))
                     })
-                })?;
-                res.map(|(def, row)| row_to_pydict(py, &def, &row)).transpose()
+                })
             }
 
             fn savepoint(&self) -> PyResult<usize> {
@@ -832,24 +838,12 @@ impl_rw_tx!(
         self.with_tx(|tx| Ok(tx.read_seq()))
     }
 
-    fn get_for_update(
-        &self,
-        py: Python<'_>,
-        table: &str,
-        pk: &Bound<'_, PyAny>,
-    ) -> PyResult<Option<Py<PyAny>>> {
-        let (pk_raw, table_owned) = (py_to_scalar(pk)?, table.to_owned());
-        let res = py.detach(move || {
-            self.with_table(&table_owned, |tx, def| {
-                let row = tx
-                    .get_for_update(
-                        &table_owned,
-                        &decode_pk_scalar(&def, pk_raw).map_err(ffi_err)?,
-                    )
-                    .map_err(db_err)?;
+    fn get_for_update(&self, py: Python<'_>, table: &str, pk: &Bound<'_, PyAny>) -> PyResult<Option<Py<PyAny>>> {
+        tx_get_row_py(py, table, pk, |tbl, pk_raw| {
+            self.with_table(tbl, |tx, def| {
+                let row = tx.get_for_update(tbl, &decode_pk_scalar(&def, pk_raw).map_err(ffi_err)?).map_err(db_err)?;
                 Ok(row.map(|r| (def, r)))
             })
-        })?;
-        res.map(|(def, row)| row_to_pydict(py, &def, &row)).transpose()
+        })
     }
 );

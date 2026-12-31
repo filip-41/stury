@@ -26,9 +26,10 @@ use stury::model::{
 
 use super::errors::{ErrorCollector, LocSegment};
 use super::hooks::_CompiledModel;
-use super::input::Exactness;
+use super::input::{Exactness, SeqTarget};
 use super::plan::{FieldPlan, ModelPlan, PlanNode, PlanNodeId, StructPlan, StructPlanId};
 use super::spec::{DuplicateMode, ExtraMode};
+use super::tape::parse_json_number_to_captured;
 use super::validators::{
     CapturedVal, MAX_MODEL_DEPTH, ValCtx, accept_priority, check_decimal_constraints,
     check_num_constraints, check_seq_constraints, check_str_constraints, decimal_from_text,
@@ -69,6 +70,23 @@ enum CaptureTarget {
     SeqElem,
 }
 
+impl CaptureTarget {
+    #[inline]
+    fn for_struct_field(field_idx: usize, priority: u8, alias_group: Option<u32>) -> Self {
+        if let Some(alias_group_idx) = alias_group {
+            Self::AliasPrefix {
+                alias_group_idx,
+                direct_field: Some((field_idx, priority)),
+            }
+        } else {
+            Self::StructField {
+                field_idx,
+                priority,
+            }
+        }
+    }
+}
+
 enum DictEntryValue {
     Ready(Py<PyAny>, Py<PyAny>),
     Deferred(CapturedVal),
@@ -96,12 +114,10 @@ enum Frame {
         deferred_errs: ErrorCollector,
     },
     List {
+        target: SeqTarget,
         item_node: PlanNodeId,
         items: Vec<Py<PyAny>>,
         seen_len: usize,
-        is_set: bool,
-        is_frozenset: bool,
-        is_tuple: bool,
         variadic: bool,
         tuple_items: Box<[PlanNodeId]>,
         constraints: super::spec::SeqConstraints,
@@ -148,6 +164,73 @@ enum CaptureContainer {
         entries: Vec<(String, CapturedVal)>,
         pending_key: Option<String>,
     },
+}
+
+impl Frame {
+    #[inline]
+    fn new_seq(
+        target: SeqTarget,
+        item_node: PlanNodeId,
+        variadic: bool,
+        tuple_items: Box<[PlanNodeId]>,
+        constraints: &super::spec::SeqConstraints,
+    ) -> Self {
+        Self::List {
+            target,
+            item_node,
+            items: Vec::new(),
+            seen_len: 0,
+            variadic,
+            tuple_items,
+            constraints: constraints.clone(),
+            deferred_errs: ErrorCollector::new(),
+        }
+    }
+}
+
+impl CaptureContainer {
+    #[inline]
+    fn for_kind(kind: NodeKind) -> Self {
+        match kind {
+            NodeKind::Array => Self::Array(Vec::new()),
+            _ => Self::Object {
+                entries: Vec::new(),
+                pending_key: None,
+            },
+        }
+    }
+
+    #[inline]
+    fn push_val(&mut self, val: CapturedVal) {
+        match self {
+            Self::Array(arr) => arr.push(val),
+            Self::Object {
+                entries,
+                pending_key,
+            } => {
+                if let Some(k) = pending_key.take() {
+                    entries.push((k, val));
+                }
+            }
+        }
+    }
+}
+
+fn validate_dict_kv<'py>(
+    ctx: &mut ValCtx<'_, 'py>,
+    key_node: PlanNodeId,
+    val_node: PlanNodeId,
+    key: &str,
+    cap: &CapturedVal,
+    eff_strict: bool,
+    ec: &mut ErrorCollector,
+) -> PyResult<Option<(Py<PyAny>, Py<PyAny>)>> {
+    let ko = validate_captured_str_key(ctx, key_node, key, eff_strict, ec)?;
+    let vo = validate_captured(ctx, val_node, cap, eff_strict, ec)?;
+    Ok(match (ko, vo) {
+        (Some(ko), Some(vo)) if ec.is_empty() => Some((ko.unbind(), vo.unbind())),
+        _ => None,
+    })
 }
 
 /// Zero-DOM streaming JSON decoder implementing [`DemandSink`].
@@ -294,14 +377,14 @@ impl<'a, 'py> PyModelSink<'a, 'py> {
                 _ => None,
             },
             Some(Frame::List {
+                target,
                 item_node,
                 seen_len,
                 variadic,
                 tuple_items,
-                is_tuple,
                 ..
             }) => {
-                if *is_tuple && !*variadic {
+                if *target == SeqTarget::Tuple && !*variadic {
                     tuple_items.get(*seen_len).copied()
                 } else {
                     Some(*item_node)
@@ -312,21 +395,93 @@ impl<'a, 'py> PyModelSink<'a, 'py> {
         }
     }
 
+    #[inline(always)]
+    fn with_ctx_scope<R>(
+        &mut self,
+        active: Option<StructPlanId>,
+        depth: usize,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let prev_active = self.ctx.active_struct;
+        let prev_depth = self.ctx.depth;
+        self.ctx.active_struct = active;
+        self.ctx.depth = depth;
+        let res = f(self);
+        self.ctx.active_struct = prev_active;
+        self.ctx.depth = prev_depth;
+        res
+    }
+
+    #[inline]
+    fn push_capture_frame(&mut self, target: CaptureTarget, kind: NodeKind) -> SinkAction {
+        self.frames.push(Frame::Capture {
+            target,
+            stack: vec![CaptureContainer::for_kind(kind)],
+        });
+        SinkAction::Continue
+    }
+
+    #[cold]
+    fn abort_depth_limit(&mut self) -> SinkAction {
+        self.pending_py_err = Some(crate::error::SturyLimitError::new_err(
+            "maximum validation nesting depth exceeded",
+        ));
+        SinkAction::Abort
+    }
+
+    fn finish_dict_entry(&mut self, key: String, val: DictEntryValue) {
+        if let Some(Frame::Dict {
+            dup_mode,
+            entries,
+            key_index,
+            ..
+        }) = self.frames.last_mut()
+        {
+            if let Some(&idx) = key_index.get(&key) {
+                debug_assert_eq!(*dup_mode, DuplicateMode::Last);
+                entries[idx] = (key, val);
+            } else {
+                let idx = entries.len();
+                entries.push((key.clone(), val));
+                key_index.insert(key, idx);
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn validate_str_temporal(
+        &mut self,
+        node: &PlanNode,
+        lo: u64,
+        len: u32,
+        flags: u16,
+        local_ec: &mut ErrorCollector,
+    ) -> Option<Py<PyAny>> {
+        let py = self.ctx.py;
+        let s = Self::decode_str_slice(self.src, lo, len, flags, &mut self.str_scratch).ok()?;
+        let (err_code, res) = match node {
+            PlanNode::Date { .. } => ("date_from_datetime_parsing", parse_date_py(py, s)),
+            PlanNode::DateTime { .. } => ("datetime_from_date_parsing", parse_datetime_py(py, s)),
+            PlanNode::Time { .. } => ("time_parsing", parse_time_py(py, s)),
+            PlanNode::TimeDelta { .. } => ("time_delta_parsing", parse_timedelta_str(py, s)),
+            PlanNode::Uuid { .. } => ("uuid_parsing", parse_uuid_py(py, s)),
+            PlanNode::Path { .. } => ("path_type", parse_path_py(py, s)),
+            _ => unreachable!("validate_str_temporal only called for temporal/path PlanNode"),
+        };
+        Some(match res {
+            Ok(v) => v.unbind(),
+            Err(m) => {
+                local_ec.push(err_code, m, s);
+                py.None()
+            }
+        })
+    }
+
     fn push_capture_val(&mut self, val: CapturedVal) -> SinkAction {
         if let Some(Frame::Capture { stack, .. }) = self.frames.last_mut()
             && let Some(top) = stack.last_mut()
         {
-            match top {
-                CaptureContainer::Array(arr) => arr.push(val),
-                CaptureContainer::Object {
-                    entries,
-                    pending_key,
-                } => {
-                    if let Some(k) = pending_key.take() {
-                        entries.push((k, val));
-                    }
-                }
-            }
+            top.push_val(val);
         }
         SinkAction::Continue
     }
@@ -339,15 +494,10 @@ impl<'a, 'py> PyModelSink<'a, 'py> {
         });
         match target {
             CaptureTarget::Node { node_id } => {
-                let prev_active = self.ctx.active_struct;
-                let prev_depth = self.ctx.depth;
-                self.ctx.active_struct = enclosing_sid;
-                self.ctx.depth = cur_depth;
                 let mut local_ec = ErrorCollector::new();
-                let res =
-                    validate_captured(&mut self.ctx, node_id, &cap, eff_strict, &mut local_ec);
-                self.ctx.active_struct = prev_active;
-                self.ctx.depth = prev_depth;
+                let res = self.with_ctx_scope(enclosing_sid, cur_depth, |s| {
+                    validate_captured(&mut s.ctx, node_id, &cap, eff_strict, &mut local_ec)
+                });
                 match res {
                     Ok(Some(v)) if local_ec.is_empty() => {
                         return self.deliver_value(v.unbind(), None);
@@ -468,121 +618,81 @@ impl<'a, 'py> PyModelSink<'a, 'py> {
                 }
             }
             CaptureTarget::DictEntry { key } => {
-                if let Some(Frame::Dict {
-                    key_node,
-                    val_node,
-                    dup_mode,
-                    defer_last,
-                    entries,
-                    key_index,
-                    ..
-                }) = self.frames.last_mut()
-                {
-                    let (existing_idx, dm, kn, vn, is_deferred) = (
-                        key_index.get(&key).copied(),
-                        *dup_mode,
-                        *key_node,
-                        *val_node,
-                        *defer_last,
-                    );
-                    if existing_idx.is_some() {
-                        debug_assert_eq!(dm, DuplicateMode::Last);
-                    }
-                    if is_deferred {
-                        let entry = (key.clone(), DictEntryValue::Deferred(cap));
-                        if let Some(idx) = existing_idx {
-                            entries[idx] = entry;
-                        } else {
-                            let idx = entries.len();
-                            entries.push(entry);
-                            key_index.insert(key, idx);
-                        }
-                        return SinkAction::Continue;
-                    }
-                    let prev_active = self.ctx.active_struct;
-                    let prev_depth = self.ctx.depth;
-                    self.ctx.active_struct = enclosing_sid;
-                    self.ctx.depth = cur_depth;
-                    let mut local_ec = ErrorCollector::new();
-                    let kv = validate_captured_str_key(
-                        &mut self.ctx,
-                        kn,
-                        &key,
-                        eff_strict,
-                        &mut local_ec,
-                    );
-                    let vv = match kv {
-                        Ok(ko) => {
-                            validate_captured(&mut self.ctx, vn, &cap, eff_strict, &mut local_ec)
-                                .map(|vo| (ko, vo))
-                        }
-                        Err(e) => Err(e),
-                    };
-                    self.ctx.active_struct = prev_active;
-                    self.ctx.depth = prev_depth;
-                    let entry = match vv {
-                        Ok((Some(ko), Some(vo))) if local_ec.is_empty() => {
-                            (key.clone(), DictEntryValue::Ready(ko.unbind(), vo.unbind()))
-                        }
-                        Err(e) => {
-                            self.pending_py_err = Some(e);
-                            return SinkAction::Abort;
-                        }
-                        _ => (key.clone(), DictEntryValue::Error(local_ec)),
-                    };
-                    if let Some(idx) = existing_idx {
-                        entries[idx] = entry;
-                    } else {
-                        let idx = entries.len();
-                        entries.push(entry);
-                        key_index.insert(key, idx);
-                    }
+                let Some((kn, vn, is_deferred)) = (match self.frames.last() {
+                    Some(Frame::Dict {
+                        key_node,
+                        val_node,
+                        defer_last,
+                        ..
+                    }) => Some((*key_node, *val_node, *defer_last)),
+                    _ => None,
+                }) else {
+                    return SinkAction::Continue;
+                };
+                if is_deferred {
+                    self.finish_dict_entry(key, DictEntryValue::Deferred(cap));
+                    return SinkAction::Continue;
                 }
+                let mut local_ec = ErrorCollector::new();
+                let res = self.with_ctx_scope(enclosing_sid, cur_depth, |s| {
+                    validate_dict_kv(&mut s.ctx, kn, vn, &key, &cap, eff_strict, &mut local_ec)
+                });
+                let val = match res {
+                    Ok(Some((ko, vo))) => DictEntryValue::Ready(ko, vo),
+                    Ok(None) => DictEntryValue::Error(local_ec),
+                    Err(e) => {
+                        self.pending_py_err = Some(e);
+                        return SinkAction::Abort;
+                    }
+                };
+                self.finish_dict_entry(key, val);
             }
             CaptureTarget::SeqElem => {
-                if let Some(Frame::List {
-                    item_node,
-                    items,
-                    seen_len,
-                    tuple_items,
-                    is_tuple,
-                    variadic,
-                    deferred_errs,
-                    ..
-                }) = self.frames.last_mut()
-                {
+                let (pos, expected) = {
+                    let Some(Frame::List {
+                        target,
+                        item_node,
+                        seen_len,
+                        tuple_items,
+                        variadic,
+                        ..
+                    }) = self.frames.last_mut()
+                    else {
+                        return SinkAction::Continue;
+                    };
                     let pos = *seen_len;
                     *seen_len += 1;
-                    let expected = if *is_tuple && !*variadic {
-                        tuple_items.get(pos).copied().unwrap_or(*item_node)
+                    let is_fixed_tuple = *target == SeqTarget::Tuple && !*variadic;
+                    if is_fixed_tuple && pos >= tuple_items.len() {
+                        return SinkAction::Continue;
+                    }
+                    let expected = if is_fixed_tuple {
+                        tuple_items[pos]
                     } else {
                         *item_node
                     };
-                    if *is_tuple && !*variadic && pos >= tuple_items.len() {
-                        return SinkAction::Continue;
-                    }
-                    let prev_active = self.ctx.active_struct;
-                    let prev_depth = self.ctx.depth;
-                    self.ctx.active_struct = enclosing_sid;
-                    self.ctx.depth = cur_depth;
-                    let mut local_ec = ErrorCollector::new();
-                    let res =
-                        validate_captured(&mut self.ctx, expected, &cap, eff_strict, &mut local_ec);
-                    self.ctx.active_struct = prev_active;
-                    self.ctx.depth = prev_depth;
-                    match res {
-                        Ok(Some(v)) if local_ec.is_empty() => {
+                    (pos, expected)
+                };
+                let mut local_ec = ErrorCollector::new();
+                let res = self.with_ctx_scope(enclosing_sid, cur_depth, |s| {
+                    validate_captured(&mut s.ctx, expected, &cap, eff_strict, &mut local_ec)
+                });
+                match res {
+                    Ok(Some(v)) if local_ec.is_empty() => {
+                        if let Some(Frame::List { items, .. }) = self.frames.last_mut() {
                             items.push(v.unbind());
                         }
-                        Ok(_) => {
+                    }
+                    Ok(_) => {
+                        if let Some(Frame::List { deferred_errs, .. }) = self.frames.last_mut() {
                             deferred_errs.push_index(pos);
                             deferred_errs.extend_prefixed(local_ec);
                             deferred_errs.pop();
                         }
-                        Err(e) => {
-                            self.pending_py_err = Some(e);
-                            return SinkAction::Abort;
-                        }
+                    }
+                    Err(e) => {
+                        self.pending_py_err = Some(e);
+                        return SinkAction::Abort;
                     }
                 }
             }
@@ -590,12 +700,62 @@ impl<'a, 'py> PyModelSink<'a, 'py> {
         SinkAction::Continue
     }
 
-    fn deliver_value(&mut self, val: Py<PyAny>, errs: Option<ErrorCollector>) -> SinkAction {
-        let enclosing_sid = self.enclosing_struct_id();
-        let cur_depth = self.frames.len();
-        let eff_strict = enclosing_sid.map_or(self.cfg_strict, |sid| {
-            self.ctx.plan.struct_plan(sid).config.strict
-        });
+    fn deliver_value(&mut self, val: Py<PyAny>, mut errs: Option<ErrorCollector>) -> SinkAction {
+        if matches!(self.frames.last(), Some(Frame::Dict { .. })) {
+            let dict_key = match self.frames.last_mut() {
+                Some(Frame::Dict {
+                    key_node,
+                    cur_key,
+                    deferred_errs,
+                    ..
+                }) => {
+                    let kn = *key_node;
+                    match cur_key.take() {
+                        Some(k) => Some((kn, k)),
+                        None => {
+                            if let Some(e) = errs.take() {
+                                deferred_errs.extend_from(e);
+                            }
+                            None
+                        }
+                    }
+                }
+                _ => None,
+            };
+            if let Some((kn, k)) = dict_key {
+                let enclosing_sid = self.enclosing_struct_id();
+                let cur_depth = self.frames.len();
+                let eff_strict = enclosing_sid.map_or(self.cfg_strict, |sid| {
+                    self.ctx.plan.struct_plan(sid).config.strict
+                });
+                let mut k_ec = ErrorCollector::new();
+                let k_res = self.with_ctx_scope(enclosing_sid, cur_depth, |s| {
+                    validate_captured_str_key(&mut s.ctx, kn, &k, eff_strict, &mut k_ec)
+                });
+                let entry_val = match k_res {
+                    Ok(Some(ko)) if k_ec.is_empty() => match errs {
+                        Some(e) if !e.is_empty() => DictEntryValue::Error(e),
+                        _ => DictEntryValue::Ready(ko.unbind(), val),
+                    },
+                    Err(e) => {
+                        self.pending_py_err = Some(e);
+                        return SinkAction::Abort;
+                    }
+                    _ => {
+                        if let Some(e) = errs {
+                            k_ec.extend_from(e);
+                        }
+                        DictEntryValue::Error(k_ec)
+                    }
+                };
+                self.finish_dict_entry(k, entry_val);
+            }
+            return if self.pending_py_err.is_some() {
+                SinkAction::Abort
+            } else {
+                SinkAction::Continue
+            };
+        }
         match self.frames.last_mut() {
             None => {
                 self.root_result = Some(val);
@@ -646,63 +806,7 @@ impl<'a, 'py> PyModelSink<'a, 'py> {
                     items.push(val);
                 }
             }
-            Some(Frame::Dict {
-                key_node,
-                dup_mode,
-                entries,
-                key_index,
-                cur_key,
-                deferred_errs,
-                ..
-            }) => {
-                let (kn, dm) = (*key_node, *dup_mode);
-                if let Some(k) = cur_key.take() {
-                    let existing_idx = key_index.get(&k).copied();
-                    if existing_idx.is_some() {
-                        debug_assert_eq!(dm, DuplicateMode::Last);
-                    }
-                    let prev_active = self.ctx.active_struct;
-                    let prev_depth = self.ctx.depth;
-                    self.ctx.active_struct = enclosing_sid;
-                    self.ctx.depth = cur_depth;
-                    let mut k_ec = ErrorCollector::new();
-                    let k_res =
-                        validate_captured_str_key(&mut self.ctx, kn, &k, eff_strict, &mut k_ec);
-                    self.ctx.active_struct = prev_active;
-                    self.ctx.depth = prev_depth;
-                    let entry = match k_res {
-                        Ok(Some(ko)) if k_ec.is_empty() => {
-                            if let Some(e) = errs
-                                && !e.is_empty()
-                            {
-                                (k.clone(), DictEntryValue::Error(e))
-                            } else {
-                                (k.clone(), DictEntryValue::Ready(ko.unbind(), val))
-                            }
-                        }
-                        Err(e) => {
-                            self.pending_py_err = Some(e);
-                            return SinkAction::Abort;
-                        }
-                        _ => {
-                            if let Some(e) = errs {
-                                k_ec.extend_from(e);
-                            }
-                            (k.clone(), DictEntryValue::Error(k_ec))
-                        }
-                    };
-                    if let Some(idx) = existing_idx {
-                        entries[idx] = entry;
-                    } else {
-                        let idx = entries.len();
-                        entries.push(entry);
-                        key_index.insert(k, idx);
-                    }
-                } else if let Some(e) = errs {
-                    deferred_errs.extend_from(e);
-                }
-            }
-            Some(Frame::Capture { .. }) => {}
+            Some(Frame::Dict { .. } | Frame::Capture { .. }) => {}
         }
         if self.pending_py_err.is_some() {
             SinkAction::Abort
@@ -729,22 +833,7 @@ impl<'a, 'py> PyModelSink<'a, 'py> {
             NodeKind::Number => {
                 let raw = self.raw_slice(lo, len);
                 let txt = std::str::from_utf8(raw).map_err(|_| ())?;
-                if (flags & node_flags::HAS_FRAC_OR_EXP) != 0 {
-                    // Store exact text so Decimal / big int precision is never lost.
-                    CapturedVal::NumText(txt.to_owned())
-                } else if (flags & node_flags::INT_FAST) != 0 {
-                    if let Ok(n) = txt.parse::<i64>() {
-                        CapturedVal::Int(n)
-                    } else {
-                        CapturedVal::NumText(txt.to_owned())
-                    }
-                } else if let Ok(n) = txt.parse::<i64>() {
-                    CapturedVal::Int(n)
-                } else if let Ok(u) = txt.parse::<u64>() {
-                    CapturedVal::Uint(u)
-                } else {
-                    CapturedVal::NumText(txt.to_owned())
-                }
+                parse_json_number_to_captured(txt, flags)
             }
             _ => return Err(()),
         })
@@ -909,17 +998,8 @@ impl<'a, 'py> PyModelSink<'a, 'py> {
                         let Ok(cap) = self.scalar_to_captured(lo, len, kind, flags) else {
                             return SinkAction::Abort;
                         };
-                        let target = if let Some(ag_idx) = alias_group {
-                            CaptureTarget::AliasPrefix {
-                                alias_group_idx: ag_idx,
-                                direct_field: Some((field_idx, priority)),
-                            }
-                        } else {
-                            CaptureTarget::StructField {
-                                field_idx,
-                                priority,
-                            }
-                        };
+                        let target =
+                            CaptureTarget::for_struct_field(field_idx, priority, alias_group);
                         return self.finish_capture_frame(target, cap);
                     }
                     // Restore `cur_key` so normal scalar handling below sees `Field`.
@@ -957,17 +1037,14 @@ impl<'a, 'py> PyModelSink<'a, 'py> {
         }
 
         if self.frames.len() > MAX_MODEL_DEPTH {
-            self.pending_py_err = Some(crate::error::SturyLimitError::new_err(
-                "maximum validation nesting depth exceeded",
-            ));
-            return SinkAction::Abort;
+            return self.abort_depth_limit();
         }
 
         let Some(node_id) = self.peek_expected_node() else {
             // Fixed-length tuple overflow: count trailing element so `on_close` emits `tuple_length`.
             if let Some(Frame::List {
+                target: SeqTarget::Tuple,
                 seen_len,
-                is_tuple: true,
                 variadic: false,
                 ..
             }) = self.frames.last_mut()
@@ -976,6 +1053,13 @@ impl<'a, 'py> PyModelSink<'a, 'py> {
             }
             return SinkAction::Continue;
         };
+
+        if self.needs_capture_for_node(node_id) {
+            let Ok(cap) = self.scalar_to_captured(lo, len, kind, flags) else {
+                return SinkAction::Abort;
+            };
+            return self.finish_capture_frame(CaptureTarget::Node { node_id }, cap);
+        }
 
         // Respect enclosing struct's own `config` flags (strict / str_strip_whitespace / allow_inf_nan).
         let enclosing_sid = self.enclosing_struct_id();
@@ -990,34 +1074,6 @@ impl<'a, 'py> PyModelSink<'a, 'py> {
                 (c.strict, c.str_strip_whitespace, c.allow_inf_nan)
             },
         );
-
-        if self.needs_capture_for_node(node_id) {
-            let Ok(cap) = self.scalar_to_captured(lo, len, kind, flags) else {
-                return SinkAction::Abort;
-            };
-            let prev_active = self.ctx.active_struct;
-            let prev_depth = self.ctx.depth;
-            self.ctx.active_struct = enclosing_sid;
-            self.ctx.depth = self.frames.len();
-            let mut local_ec = ErrorCollector::new();
-            let res =
-                validate_captured(&mut self.ctx, node_id, &cap, eff_cfg_strict, &mut local_ec);
-            self.ctx.active_struct = prev_active;
-            self.ctx.depth = prev_depth;
-            match res {
-                Ok(Some(v)) if local_ec.is_empty() => {
-                    return self.deliver_value(v.unbind(), None);
-                }
-                Ok(_) => {
-                    let py = self.ctx.py;
-                    return self.deliver_value(py.None(), Some(local_ec));
-                }
-                Err(e) => {
-                    self.pending_py_err = Some(e);
-                    return SinkAction::Abort;
-                }
-            }
-        }
 
         // Direct zero-intermediate scalar decoding straight into Python object!
         let py = self.ctx.py;
@@ -1151,96 +1207,29 @@ impl<'a, 'py> PyModelSink<'a, 'py> {
                 );
                 Ok(PyString::new(py, cleaned).into_any().unbind())
             }
-            (PlanNode::Date { .. }, NodeKind::String) => {
-                let Ok(s) = Self::decode_str_slice(self.src, lo, len, flags, &mut self.str_scratch)
+            (
+                node @ (PlanNode::Date { .. }
+                | PlanNode::DateTime { .. }
+                | PlanNode::Time { .. }
+                | PlanNode::TimeDelta { .. }
+                | PlanNode::Uuid { .. }
+                | PlanNode::Path { .. }),
+                NodeKind::String,
+            ) => {
+                let Some(v) = self.validate_str_temporal(node, lo, len, flags, &mut local_ec)
                 else {
                     return SinkAction::Abort;
                 };
-                match parse_date_py(py, s) {
-                    Ok(d) => Ok(d.unbind()),
-                    Err(m) => {
-                        local_ec.push("date_from_datetime_parsing", m, s);
-                        Ok(py.None())
-                    }
-                }
-            }
-            (PlanNode::DateTime { .. }, NodeKind::String) => {
-                let Ok(s) = Self::decode_str_slice(self.src, lo, len, flags, &mut self.str_scratch)
-                else {
-                    return SinkAction::Abort;
-                };
-                match parse_datetime_py(py, s) {
-                    Ok(d) => Ok(d.unbind()),
-                    Err(m) => {
-                        local_ec.push("datetime_from_date_parsing", m, s);
-                        Ok(py.None())
-                    }
-                }
-            }
-            (PlanNode::Time { .. }, NodeKind::String) => {
-                let Ok(s) = Self::decode_str_slice(self.src, lo, len, flags, &mut self.str_scratch)
-                else {
-                    return SinkAction::Abort;
-                };
-                match parse_time_py(py, s) {
-                    Ok(t) => Ok(t.unbind()),
-                    Err(m) => {
-                        local_ec.push("time_parsing", m, s);
-                        Ok(py.None())
-                    }
-                }
-            }
-            (PlanNode::TimeDelta { .. }, NodeKind::String) => {
-                let Ok(s) = Self::decode_str_slice(self.src, lo, len, flags, &mut self.str_scratch)
-                else {
-                    return SinkAction::Abort;
-                };
-                match parse_timedelta_str(py, s) {
-                    Ok(td) => Ok(td.unbind()),
-                    Err(m) => {
-                        local_ec.push("time_delta_parsing", m, s);
-                        Ok(py.None())
-                    }
-                }
-            }
-            (PlanNode::Uuid { .. }, NodeKind::String) => {
-                let Ok(s) = Self::decode_str_slice(self.src, lo, len, flags, &mut self.str_scratch)
-                else {
-                    return SinkAction::Abort;
-                };
-                match parse_uuid_py(py, s) {
-                    Ok(u) => Ok(u.unbind()),
-                    Err(m) => {
-                        local_ec.push("uuid_parsing", m, s);
-                        Ok(py.None())
-                    }
-                }
-            }
-            (PlanNode::Path { .. }, NodeKind::String) => {
-                let Ok(s) = Self::decode_str_slice(self.src, lo, len, flags, &mut self.str_scratch)
-                else {
-                    return SinkAction::Abort;
-                };
-                match parse_path_py(py, s) {
-                    Ok(p) => Ok(p.unbind()),
-                    Err(m) => {
-                        local_ec.push("path_type", m, s);
-                        Ok(py.None())
-                    }
-                }
+                Ok(v)
             }
             _ => {
                 let Ok(cap) = self.scalar_to_captured(lo, len, kind, flags) else {
                     return SinkAction::Abort;
                 };
-                let prev_active = self.ctx.active_struct;
-                let prev_depth = self.ctx.depth;
-                self.ctx.active_struct = enclosing_sid;
-                self.ctx.depth = self.frames.len();
-                let res =
-                    validate_captured(&mut self.ctx, node_id, &cap, eff_cfg_strict, &mut local_ec);
-                self.ctx.active_struct = prev_active;
-                self.ctx.depth = prev_depth;
+                let cur_depth = self.frames.len();
+                let res = self.with_ctx_scope(enclosing_sid, cur_depth, |s| {
+                    validate_captured(&mut s.ctx, node_id, &cap, eff_cfg_strict, &mut local_ec)
+                });
                 match res {
                     Ok(Some(v)) => Ok(v.unbind()),
                     Ok(None) => Ok(py.None()),
@@ -1355,99 +1344,52 @@ impl DemandSink for PyModelSink<'_, '_> {
         let enclosing_depth = self.frames.len().saturating_sub(1);
         if let Some(Frame::Capture { stack, .. }) = self.frames.last_mut() {
             if enclosing_depth + stack.len() > MAX_MODEL_DEPTH + 1 {
-                self.pending_py_err = Some(crate::error::SturyLimitError::new_err(
-                    "maximum validation nesting depth exceeded",
-                ));
-                return ((), SinkAction::Abort);
+                return ((), self.abort_depth_limit());
             }
-            let cont = match kind {
-                NodeKind::Array => CaptureContainer::Array(Vec::new()),
-                _ => CaptureContainer::Object {
-                    entries: Vec::new(),
-                    pending_key: None,
-                },
-            };
-            stack.push(cont);
+            stack.push(CaptureContainer::for_kind(kind));
             return ((), SinkAction::Continue);
         }
 
         // Enforce `MAX_MODEL_DEPTH` before pushing any new container frame (matching the
         // `TreeTape`/`CapturedVal` path's `ctx.depth > MAX_MODEL_DEPTH` check).
         if self.frames.len() > MAX_MODEL_DEPTH {
-            self.pending_py_err = Some(crate::error::SturyLimitError::new_err(
-                "maximum validation nesting depth exceeded",
-            ));
-            return ((), SinkAction::Abort);
+            return ((), self.abort_depth_limit());
         }
 
         // Check if parent struct frame requested CaptureMode for this opening container.
         if let Some(Frame::Struct { sid, cur_key, .. }) = self.frames.last_mut() {
+            let sid = *sid;
             let pending = std::mem::replace(cur_key, PendingKey::None);
             match pending {
                 PendingKey::AliasOnly { alias_group } => {
-                    let cont = match kind {
-                        NodeKind::Array => CaptureContainer::Array(Vec::new()),
-                        _ => CaptureContainer::Object {
-                            entries: Vec::new(),
-                            pending_key: None,
-                        },
-                    };
-                    self.frames.push(Frame::Capture {
-                        target: CaptureTarget::AliasPrefix {
-                            alias_group_idx: alias_group,
-                            direct_field: None,
-                        },
-                        stack: vec![cont],
-                    });
-                    return ((), SinkAction::Continue);
+                    return (
+                        (),
+                        self.push_capture_frame(
+                            CaptureTarget::AliasPrefix {
+                                alias_group_idx: alias_group,
+                                direct_field: None,
+                            },
+                            kind,
+                        ),
+                    );
                 }
                 PendingKey::Extra { key } => {
-                    let cont = match kind {
-                        NodeKind::Array => CaptureContainer::Array(Vec::new()),
-                        _ => CaptureContainer::Object {
-                            entries: Vec::new(),
-                            pending_key: None,
-                        },
-                    };
-                    self.frames.push(Frame::Capture {
-                        target: CaptureTarget::Extra { key },
-                        stack: vec![cont],
-                    });
-                    return ((), SinkAction::Continue);
+                    return (
+                        (),
+                        self.push_capture_frame(CaptureTarget::Extra { key }, kind),
+                    );
                 }
                 PendingKey::Field {
                     field_idx,
                     priority,
                     alias_group,
                 } => {
-                    let sp = self.ctx.plan.struct_plan(*sid);
+                    let sp = self.ctx.plan.struct_plan(sid);
                     let fp = &sp.fields[field_idx];
-                    let must_capture =
-                        self.struct_field_must_capture(sp, fp, priority, alias_group);
-                    if must_capture {
-                        let cont = match kind {
-                            NodeKind::Array => CaptureContainer::Array(Vec::new()),
-                            _ => CaptureContainer::Object {
-                                entries: Vec::new(),
-                                pending_key: None,
-                            },
-                        };
-                        let target = if let Some(ag_idx) = alias_group {
-                            CaptureTarget::AliasPrefix {
-                                alias_group_idx: ag_idx,
-                                direct_field: Some((field_idx, priority)),
-                            }
-                        } else {
-                            CaptureTarget::StructField {
-                                field_idx,
-                                priority,
-                            }
-                        };
-                        self.frames.push(Frame::Capture {
-                            target,
-                            stack: vec![cont],
-                        });
-                        return ((), SinkAction::Continue);
+                    if self.struct_field_must_capture(sp, fp, priority, alias_group) {
+                        let target =
+                            CaptureTarget::for_struct_field(field_idx, priority, alias_group);
+                        return ((), self.push_capture_frame(target, kind));
                     }
                     // Restore `cur_key` so normal container opening below sees `Field`.
                     if let Some(Frame::Struct { cur_key, .. }) = self.frames.last_mut() {
@@ -1469,25 +1411,17 @@ impl DemandSink for PyModelSink<'_, '_> {
         }) = self.frames.last_mut()
         {
             let key = cur_key.take().unwrap_or_default();
-            let cont = match kind {
-                NodeKind::Array => CaptureContainer::Array(Vec::new()),
-                _ => CaptureContainer::Object {
-                    entries: Vec::new(),
-                    pending_key: None,
-                },
-            };
-            self.frames.push(Frame::Capture {
-                target: CaptureTarget::DictEntry { key },
-                stack: vec![cont],
-            });
-            return ((), SinkAction::Continue);
+            return (
+                (),
+                self.push_capture_frame(CaptureTarget::DictEntry { key }, kind),
+            );
         }
 
         let Some(node_id) = self.peek_expected_node() else {
             // Fixed-length tuple container overflow: increment `seen_len` before skipping.
             if let Some(Frame::List {
+                target: SeqTarget::Tuple,
                 seen_len,
-                is_tuple: true,
                 variadic: false,
                 ..
             }) = self.frames.last_mut()
@@ -1501,13 +1435,6 @@ impl DemandSink for PyModelSink<'_, '_> {
         if self.needs_capture_for_node(node_id)
             || matches!(self.ctx.plan.node(node_id), PlanNode::Enum { .. })
         {
-            let cont = match kind {
-                NodeKind::Array => CaptureContainer::Array(Vec::new()),
-                _ => CaptureContainer::Object {
-                    entries: Vec::new(),
-                    pending_key: None,
-                },
-            };
             let target = match self.frames.last_mut() {
                 Some(Frame::Struct { cur_key, .. }) => {
                     match std::mem::replace(cur_key, PendingKey::None) {
@@ -1537,11 +1464,7 @@ impl DemandSink for PyModelSink<'_, '_> {
                     unreachable!("Frame::Capture returned at top of on_open")
                 }
             };
-            self.frames.push(Frame::Capture {
-                target,
-                stack: vec![cont],
-            });
-            return ((), SinkAction::Continue);
+            return ((), self.push_capture_frame(target, kind));
         }
 
         let plan = self.ctx.plan;
@@ -1571,49 +1494,24 @@ impl DemandSink for PyModelSink<'_, '_> {
                 });
                 ((), SinkAction::Continue)
             }
-            (PlanNode::List { item, constraints }, NodeKind::Array) => {
-                self.frames.push(Frame::List {
-                    item_node: *item,
-                    items: Vec::new(),
-                    seen_len: 0,
-                    is_set: false,
-                    is_frozenset: false,
-                    is_tuple: false,
-                    variadic: true,
-                    tuple_items: Box::new([]),
-                    constraints: constraints.clone(),
-                    deferred_errs: ErrorCollector::new(),
-                });
-                ((), SinkAction::Continue)
-            }
-            (PlanNode::Set { item, constraints }, NodeKind::Array) => {
-                self.frames.push(Frame::List {
-                    item_node: *item,
-                    items: Vec::new(),
-                    seen_len: 0,
-                    is_set: true,
-                    is_frozenset: false,
-                    is_tuple: false,
-                    variadic: true,
-                    tuple_items: Box::new([]),
-                    constraints: constraints.clone(),
-                    deferred_errs: ErrorCollector::new(),
-                });
-                ((), SinkAction::Continue)
-            }
-            (PlanNode::FrozenSet { item, constraints }, NodeKind::Array) => {
-                self.frames.push(Frame::List {
-                    item_node: *item,
-                    items: Vec::new(),
-                    seen_len: 0,
-                    is_set: false,
-                    is_frozenset: true,
-                    is_tuple: false,
-                    variadic: true,
-                    tuple_items: Box::new([]),
-                    constraints: constraints.clone(),
-                    deferred_errs: ErrorCollector::new(),
-                });
+            (
+                PlanNode::List { item, constraints }
+                | PlanNode::Set { item, constraints }
+                | PlanNode::FrozenSet { item, constraints },
+                NodeKind::Array,
+            ) => {
+                let target = match plan.node(node_id) {
+                    PlanNode::Set { .. } => SeqTarget::Set,
+                    PlanNode::FrozenSet { .. } => SeqTarget::FrozenSet,
+                    _ => SeqTarget::List,
+                };
+                self.frames.push(Frame::new_seq(
+                    target,
+                    *item,
+                    true,
+                    Box::new([]),
+                    constraints,
+                ));
                 ((), SinkAction::Continue)
             }
             (
@@ -1624,19 +1522,13 @@ impl DemandSink for PyModelSink<'_, '_> {
                 },
                 NodeKind::Array,
             ) => {
-                let first = items.first().copied().unwrap_or(0);
-                self.frames.push(Frame::List {
-                    item_node: first,
-                    items: Vec::new(),
-                    seen_len: 0,
-                    is_set: false,
-                    is_frozenset: false,
-                    is_tuple: true,
-                    variadic: *variadic,
-                    tuple_items: items.clone(),
-                    constraints: constraints.clone(),
-                    deferred_errs: ErrorCollector::new(),
-                });
+                self.frames.push(Frame::new_seq(
+                    SeqTarget::Tuple,
+                    items.first().copied().unwrap_or(0),
+                    *variadic,
+                    items.clone(),
+                    constraints,
+                ));
                 ((), SinkAction::Continue)
             }
             (
@@ -1705,17 +1597,7 @@ impl DemandSink for PyModelSink<'_, '_> {
                     None => CapturedVal::Null,
                 };
                 if let Some(parent) = stack.last_mut() {
-                    match parent {
-                        CaptureContainer::Array(arr) => arr.push(val),
-                        CaptureContainer::Object {
-                            entries,
-                            pending_key,
-                        } => {
-                            if let Some(k) = pending_key.take() {
-                                entries.push((k, val));
-                            }
-                        }
-                    }
+                    parent.push_val(val);
                     self.frames.push(Frame::Capture { target, stack });
                     ((), SinkAction::Continue)
                 } else {
@@ -1830,20 +1712,21 @@ impl DemandSink for PyModelSink<'_, '_> {
                             None => continue,
                         }
                     };
-                    let prev_depth = self.ctx.depth;
-                    self.ctx.depth = self.frames.len() + 1;
+                    let cur_active = self.ctx.active_struct;
+                    let depth = self.frames.len() + 1;
                     frame_ec.push_field(&fp.name);
-                    let res = validate_deferred_field(
-                        &mut self.ctx,
-                        sid,
-                        sp,
-                        fp,
-                        deferred_cap,
-                        model_cls_b,
-                        &mut frame_ec,
-                    );
+                    let res = self.with_ctx_scope(cur_active, depth, |s| {
+                        validate_deferred_field(
+                            &mut s.ctx,
+                            sid,
+                            sp,
+                            fp,
+                            deferred_cap,
+                            model_cls_b,
+                            &mut frame_ec,
+                        )
+                    });
                     frame_ec.pop();
-                    self.ctx.depth = prev_depth;
                     match res {
                         Ok(Some(vo)) => finalized[fi] = Some(vo.unbind()),
                         Ok(None) => {}
@@ -1893,11 +1776,9 @@ impl DemandSink for PyModelSink<'_, '_> {
                 }
             }
             Frame::List {
+                target,
                 items,
                 seen_len,
-                is_set,
-                is_frozenset,
-                is_tuple,
                 variadic,
                 tuple_items,
                 constraints,
@@ -1905,29 +1786,30 @@ impl DemandSink for PyModelSink<'_, '_> {
                 ..
             } => {
                 let actual_len = seen_len.max(items.len());
-                let res: PyResult<(Py<PyAny>, usize)> = (|| {
-                    if is_set {
+                let res: PyResult<(Py<PyAny>, usize)> = (|| match target {
+                    SeqTarget::Set => {
                         let s = PySet::empty(py)?;
                         for it in items {
                             s.add(it)?;
                         }
                         let len = s.len();
                         Ok((s.into_any().unbind(), len))
-                    } else if is_frozenset {
+                    }
+                    SeqTarget::FrozenSet => {
                         let fs = PyFrozenSet::new(py, &items)?;
                         let len = fs.len();
                         Ok((fs.into_any().unbind(), len))
-                    } else if is_tuple {
-                        let t = PyTuple::new(py, &items)?;
-                        Ok((t.into_any().unbind(), actual_len))
-                    } else {
-                        let l = PyList::new(py, &items)?;
-                        Ok((l.into_any().unbind(), actual_len))
+                    }
+                    SeqTarget::Tuple => {
+                        Ok((PyTuple::new(py, &items)?.into_any().unbind(), actual_len))
+                    }
+                    SeqTarget::List => {
+                        Ok((PyList::new(py, &items)?.into_any().unbind(), actual_len))
                     }
                 })();
                 match res {
                     Ok((obj, check_len)) => {
-                        if is_tuple && !variadic {
+                        if target == SeqTarget::Tuple && !variadic {
                             if actual_len != tuple_items.len() {
                                 deferred_errs.push(
                                     "tuple_length",
@@ -1969,61 +1851,29 @@ impl DemandSink for PyModelSink<'_, '_> {
                 let eff_strict = enclosing_sid.map_or(self.cfg_strict, |sid| {
                     self.ctx.plan.struct_plan(sid).config.strict
                 });
-                let prev_active = self.ctx.active_struct;
-                let prev_depth = self.ctx.depth;
-                self.ctx.active_struct = enclosing_sid;
-                self.ctx.depth = self.frames.len() + 1;
-                for (k, val) in entries {
-                    match val {
-                        DictEntryValue::Ready(ko, vo) => {
-                            if let Err(e) = d.set_item(ko, vo) {
-                                self.ctx.active_struct = prev_active;
-                                self.ctx.depth = prev_depth;
-                                self.pending_py_err = Some(e);
-                                return ((), SinkAction::Abort);
+                let depth = self.frames.len() + 1;
+                let res: PyResult<()> = self.with_ctx_scope(enclosing_sid, depth, |s| {
+                    for (k, val) in entries {
+                        match val {
+                            DictEntryValue::Ready(ko, vo) => d.set_item(ko, vo)?,
+                            DictEntryValue::Error(e) => {
+                                deferred_errs.push_field(&k);
+                                deferred_errs.extend_prefixed(e);
+                                deferred_errs.pop();
                             }
-                        }
-                        DictEntryValue::Error(e) => {
-                            deferred_errs.push_field(&k);
-                            deferred_errs.extend_prefixed(e);
-                            deferred_errs.pop();
-                        }
-                        DictEntryValue::Deferred(cap) => {
-                            let mut local_ec = ErrorCollector::new();
-                            let kv = validate_captured_str_key(
-                                &mut self.ctx,
-                                key_node,
-                                &k,
-                                eff_strict,
-                                &mut local_ec,
-                            );
-                            let vv = match kv {
-                                Ok(ko) => validate_captured(
-                                    &mut self.ctx,
+                            DictEntryValue::Deferred(cap) => {
+                                let mut local_ec = ErrorCollector::new();
+                                if let Some((ko, vo)) = validate_dict_kv(
+                                    &mut s.ctx,
+                                    key_node,
                                     val_node,
+                                    &k,
                                     &cap,
                                     eff_strict,
                                     &mut local_ec,
-                                )
-                                .map(|vo| (ko, vo)),
-                                Err(e) => Err(e),
-                            };
-                            match vv {
-                                Ok((Some(ko), Some(vo))) if local_ec.is_empty() => {
-                                    if let Err(e) = d.set_item(ko, vo) {
-                                        self.ctx.active_struct = prev_active;
-                                        self.ctx.depth = prev_depth;
-                                        self.pending_py_err = Some(e);
-                                        return ((), SinkAction::Abort);
-                                    }
-                                }
-                                Err(e) => {
-                                    self.ctx.active_struct = prev_active;
-                                    self.ctx.depth = prev_depth;
-                                    self.pending_py_err = Some(e);
-                                    return ((), SinkAction::Abort);
-                                }
-                                _ => {
+                                )? {
+                                    d.set_item(ko, vo)?;
+                                } else {
                                     deferred_errs.push_field(&k);
                                     deferred_errs.extend_prefixed(local_ec);
                                     deferred_errs.pop();
@@ -2031,9 +1881,12 @@ impl DemandSink for PyModelSink<'_, '_> {
                             }
                         }
                     }
+                    Ok(())
+                });
+                if let Err(e) = res {
+                    self.pending_py_err = Some(e);
+                    return ((), SinkAction::Abort);
                 }
-                self.ctx.active_struct = prev_active;
-                self.ctx.depth = prev_depth;
                 let check_len = if deferred_errs.is_empty() {
                     d.len()
                 } else {

@@ -8,12 +8,9 @@
 //!   reversion, handle detachment (`IoError::Detached`), and clean advisory lock release.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use stury::host::{
-    Clock, IoError, ReadAt, Rng, SplitMix64, StoreFile, StoreLock, StoreVfs, WriteAt,
-};
+use stury::host::{IoError, ReadAt, SplitMix64, StoreFile, StoreLock, StoreVfs, WriteAt};
 
 /// Deterministic PRNG wrapping [`SplitMix64`].
 #[derive(Debug, Clone)]
@@ -52,53 +49,6 @@ impl SimRng {
     }
 }
 
-impl Rng for SimRng {
-    #[inline]
-    fn next_u64(&mut self) -> u64 {
-        Self::next_u64(self)
-    }
-}
-
-/// Deterministic thread-safe [`Clock`] supporting controlled skew injection.
-#[derive(Debug)]
-pub struct SimClock(AtomicU64);
-
-impl SimClock {
-    #[must_use]
-    pub const fn new(initial_ns: u64) -> Self {
-        Self(AtomicU64::new(initial_ns))
-    }
-    pub fn set_now_ns(&self, ns: u64) {
-        self.0.store(ns, Ordering::Release);
-    }
-}
-
-impl Clock for SimClock {
-    #[inline]
-    fn now_ns(&self) -> u64 {
-        self.0.load(Ordering::Acquire)
-    }
-    #[inline]
-    fn wall_ns(&self) -> u64 {
-        self.0.load(Ordering::Acquire)
-    }
-}
-
-/// Physical atomic sector size used to split un-fsynced writes for reordering and torn writes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SectorSize {
-    Bytes512 = 512,
-    Bytes4096 = 4096,
-}
-
-impl SectorSize {
-    #[inline]
-    #[must_use]
-    pub const fn bytes(self) -> u64 {
-        self as u64
-    }
-}
-
 /// Strategy governing how un-fsynced per-inode writes collapse during simulated power loss.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CrashPolicy {
@@ -118,13 +68,6 @@ pub enum CrashTrigger {
     OnWriteOp(u64),
     /// One-shot crash on the `k`-th `sync_data`, `sync_all`, or `sync_dir` operation (1-indexed).
     OnSyncOp(u64),
-}
-
-/// Crash trigger paired with its un-fsynced write collapse policy.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct CrashSchedule {
-    pub trigger: CrashTrigger,
-    pub policy: CrashPolicy,
 }
 
 /// Category of VFS or file operation for fault matching and tracing.
@@ -180,7 +123,7 @@ pub enum InjectedFault {
 /// Targeted or probabilistic I/O fault rule.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FaultRule {
-    pub op_filter: Option<OpKind>,
+    pub op: OpKind,
     pub file_prefix: Option<String>,
     pub when: FaultWhen,
     pub fault: InjectedFault,
@@ -190,7 +133,7 @@ impl FaultRule {
     #[must_use]
     pub const fn next_matching(op: OpKind, count: u32, fault: InjectedFault) -> Self {
         Self {
-            op_filter: Some(op),
+            op,
             file_prefix: None,
             when: FaultWhen::NextMatching { remaining: count },
             fault,
@@ -199,7 +142,7 @@ impl FaultRule {
     #[must_use]
     pub const fn probabilistic(op: OpKind, ppm: u32, fault: InjectedFault) -> Self {
         Self {
-            op_filter: Some(op),
+            op,
             file_prefix: None,
             when: FaultWhen::Probabilistic { ppm },
             fault,
@@ -211,7 +154,7 @@ impl FaultRule {
         self
     }
     fn matches_target(&self, op: OpKind, file: &str) -> bool {
-        self.op_filter.is_none_or(|e| e == op)
+        self.op == op
             && self
                 .file_prefix
                 .as_deref()
@@ -219,40 +162,25 @@ impl FaultRule {
     }
 }
 
-/// Collection of I/O fault rules and optional ENOSPC byte quota.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct FaultSchedule {
-    pub rules: Vec<FaultRule>,
-    pub max_total_bytes: Option<u64>,
-}
-
-impl FaultSchedule {
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-    #[must_use]
-    pub fn with_rule(mut self, rule: FaultRule) -> Self {
-        self.rules.push(rule);
-        self
-    }
-}
-
 /// Complete configuration for [`SimVfs`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FaultConfig {
-    pub sector_size: SectorSize,
-    pub crash: CrashSchedule,
-    pub faults: FaultSchedule,
+    pub sector_size: u64,
+    pub crash_trigger: CrashTrigger,
+    pub crash_policy: CrashPolicy,
+    pub rules: Vec<FaultRule>,
+    pub max_total_bytes: Option<u64>,
     pub trace_enabled: bool,
 }
 
 impl Default for FaultConfig {
     fn default() -> Self {
         Self {
-            sector_size: SectorSize::Bytes512,
-            crash: CrashSchedule::default(),
-            faults: FaultSchedule::default(),
+            sector_size: 512,
+            crash_trigger: CrashTrigger::Never,
+            crash_policy: CrashPolicy::Randomized,
+            rules: Vec::new(),
+            max_total_bytes: None,
             trace_enabled: false,
         }
     }
@@ -260,23 +188,23 @@ impl Default for FaultConfig {
 
 impl FaultConfig {
     #[must_use]
-    pub const fn with_sector_size(mut self, sector_size: SectorSize) -> Self {
+    pub const fn with_sector_size(mut self, sector_size: u64) -> Self {
         self.sector_size = sector_size;
         self
     }
     #[must_use]
     pub const fn with_crash_trigger(mut self, trigger: CrashTrigger) -> Self {
-        self.crash.trigger = trigger;
+        self.crash_trigger = trigger;
         self
     }
     #[must_use]
     pub const fn with_crash_policy(mut self, policy: CrashPolicy) -> Self {
-        self.crash.policy = policy;
+        self.crash_policy = policy;
         self
     }
     #[must_use]
-    pub fn with_fault_schedule(mut self, schedule: FaultSchedule) -> Self {
-        self.faults = schedule;
+    pub fn with_rule(mut self, rule: FaultRule) -> Self {
+        self.rules.push(rule);
         self
     }
 }
@@ -486,19 +414,19 @@ impl SimVfsInner {
     }
 
     fn check_crash_trigger(&mut self, op: OpKind) -> bool {
-        let triggered = match self.config.crash.trigger {
+        let triggered = match self.config.crash_trigger {
             CrashTrigger::Never => false,
             CrashTrigger::OnWriteOp(k) => op.is_write() && self.write_op_total() == k,
             CrashTrigger::OnSyncOp(k) => op.is_sync() && self.sync_op_total() == k,
         };
         if triggered {
-            self.config.crash.trigger = CrashTrigger::Never;
+            self.config.crash_trigger = CrashTrigger::Never;
         }
         triggered
     }
 
     fn evaluate_fault_rule(&mut self, op: OpKind, file: &str) -> Option<InjectedFault> {
-        for rule in &mut self.config.faults.rules {
+        for rule in &mut self.config.rules {
             if !rule.matches_target(op, file) {
                 continue;
             }
@@ -532,7 +460,7 @@ impl SimVfsInner {
     }
 
     fn check_quota(&self, inode_id: u64, new_end: u64) -> Result<(), IoError> {
-        let Some(quota) = self.config.faults.max_total_bytes else {
+        let Some(quota) = self.config.max_total_bytes else {
             return Ok(());
         };
         let old_len = self
@@ -639,19 +567,6 @@ pub struct SimVfs {
     inner: Arc<Mutex<SimVfsInner>>,
 }
 
-impl core::fmt::Debug for SimVfs {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        let g = self.lock_inner();
-        f.debug_struct("SimVfs")
-            .field("seed", &g.seed)
-            .field("epoch", &g.epoch)
-            .field("crash_count", &g.crash_count)
-            .field("durable_files", &g.durable_dir.len())
-            .field("volatile_files", &g.volatile_dir.len())
-            .finish()
-    }
-}
-
 impl SimVfs {
     #[must_use]
     pub fn new(seed: u64) -> Self {
@@ -668,23 +583,22 @@ impl SimVfs {
     }
 
     pub fn simulate_power_loss_with_policy(&self, seed: u64, policy: CrashPolicy) {
-        let mut g = self.lock_inner();
-        g.simulate_power_loss_locked(seed, policy);
+        self.lock_inner().simulate_power_loss_locked(seed, policy);
     }
     pub fn set_fault_config(&self, config: FaultConfig) {
         self.lock_inner().config = config;
     }
     pub fn set_byte_quota(&self, max_total_bytes: Option<u64>) {
-        self.lock_inner().config.faults.max_total_bytes = max_total_bytes;
+        self.lock_inner().config.max_total_bytes = max_total_bytes;
     }
     pub fn push_fault_rule(&self, rule: FaultRule) {
-        self.lock_inner().config.faults.rules.push(rule);
+        self.lock_inner().config.rules.push(rule);
     }
     pub fn clear_faults(&self) {
         let mut g = self.lock_inner();
-        g.config.crash.trigger = CrashTrigger::Never;
-        g.config.faults.rules.clear();
-        g.config.faults.max_total_bytes = None;
+        g.config.crash_trigger = CrashTrigger::Never;
+        g.config.rules.clear();
+        g.config.max_total_bytes = None;
     }
     pub fn set_tracing(&self, enabled: bool) {
         self.lock_inner().config.trace_enabled = enabled;
@@ -806,6 +720,7 @@ impl SimVfs {
             inner: Arc::clone(&self.inner),
             inode_id,
             epoch: g.epoch,
+            lock: LockKind::None,
         })
     }
 
@@ -828,25 +743,23 @@ impl SimVfs {
         {
             return Err(IoError::WouldBlock);
         }
-        let lock_token = if exclusive {
+        let lock = if exclusive {
             let tok = g.next_lock_token;
             g.next_lock_token += 1;
             g.locked_inodes.insert(inode_id, tok);
-            Some(tok)
+            LockKind::Exclusive(tok)
         } else {
             *g.shared_locks.entry(inode_id).or_insert(0) += 1;
-            None
+            LockKind::Shared
         };
         if let Some(inode) = g.inodes.get_mut(&inode_id) {
             inode.open_handles += 1;
         }
-        Ok(Box::new(SimLock {
-            file: SimFile {
-                inner: Arc::clone(&self.inner),
-                inode_id,
-                epoch: g.epoch,
-            },
-            lock_token,
+        Ok(Box::new(SimFile {
+            inner: Arc::clone(&self.inner),
+            inode_id,
+            epoch: g.epoch,
+            lock,
         }))
     }
 }
@@ -875,6 +788,7 @@ impl StoreVfs for SimVfs {
             inner: Arc::clone(&self.inner),
             inode_id,
             epoch: g.epoch,
+            lock: LockKind::None,
         }))
     }
     fn rename(&self, from: &str, to: &str) -> Result<(), IoError> {
@@ -907,7 +821,7 @@ impl StoreVfs for SimVfs {
         let mut g = self.lock_inner();
         g.record_op(OpKind::SyncDir, "");
         if g.check_crash_trigger(OpKind::SyncDir) {
-            let (cseed, policy) = (g.rng.next_u64(), g.config.crash.policy);
+            let (cseed, policy) = (g.rng.next_u64(), g.config.crash_policy);
             g.simulate_power_loss_locked(cseed, policy);
             return Err(IoError::Detached);
         }
@@ -931,12 +845,20 @@ impl StoreVfs for SimVfs {
     }
 }
 
-/// Positional file handle backed by [`SimVfs`]; detaches automatically on power loss.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LockKind {
+    None,
+    Shared,
+    Exclusive(u64),
+}
+
+/// Positional file (and advisory lock) handle backed by [`SimVfs`]; detaches on power loss.
 #[derive(Debug)]
 pub struct SimFile {
     inner: Arc<Mutex<SimVfsInner>>,
     inode_id: u64,
     epoch: u64,
+    lock: LockKind,
 }
 
 impl SimFile {
@@ -951,7 +873,7 @@ impl SimFile {
         let name = g.file_name_for_inode(self.inode_id);
         g.record_op(op, &name);
         if g.check_crash_trigger(op) {
-            let (cseed, policy) = (g.rng.next_u64(), g.config.crash.policy);
+            let (cseed, policy) = (g.rng.next_u64(), g.config.crash_policy);
             g.simulate_power_loss_locked(cseed, policy);
             return Err(IoError::Detached);
         }
@@ -972,10 +894,28 @@ impl SimFile {
     }
 }
 
+impl StoreLock for SimFile {}
+
 impl Drop for SimFile {
     fn drop(&mut self) {
         let mut g = self.lock_inner();
         if self.epoch == g.epoch {
+            match self.lock {
+                LockKind::Exclusive(tok) => {
+                    if g.locked_inodes.get(&self.inode_id) == Some(&tok) {
+                        g.locked_inodes.remove(&self.inode_id);
+                    }
+                }
+                LockKind::Shared => {
+                    if let Some(c) = g.shared_locks.get_mut(&self.inode_id) {
+                        *c = c.saturating_sub(1);
+                        if *c == 0 {
+                            g.shared_locks.remove(&self.inode_id);
+                        }
+                    }
+                }
+                LockKind::None => {}
+            }
             if let Some(inode) = g.inodes.get_mut(&self.inode_id) {
                 inode.open_handles = inode.open_handles.saturating_sub(1);
             }
@@ -1023,14 +963,14 @@ impl WriteAt for SimFile {
         }
         let name = g.file_name_for_inode(self.inode_id);
         g.record_op(OpKind::Write, &name);
-        let sector_size = g.config.sector_size.bytes();
+        let sector_size = g.config.sector_size;
         let req_end = offset
             .checked_add(buf.len() as u64)
             .ok_or(IoError::InvalidInput)?;
         let _ = usize::try_from(req_end).map_err(|_| IoError::OutOfMemory)?;
 
         if g.check_crash_trigger(OpKind::Write) {
-            let (cseed, policy) = (g.rng.next_u64(), g.config.crash.policy);
+            let (cseed, policy) = (g.rng.next_u64(), g.config.crash_policy);
             if let Some(inode) = g.inodes.get_mut(&self.inode_id) {
                 inode.record_sector_writes(offset, buf, sector_size);
             }
@@ -1054,25 +994,6 @@ impl WriteAt for SimFile {
         Inode::apply_write_to_buf(&mut inode.volatile, offset, slice);
         inode.record_sector_writes(offset, slice, sector_size);
         Ok(write_len)
-    }
-
-    fn write_all_at(&self, mut offset: u64, mut buf: &[u8]) -> Result<(), IoError> {
-        if buf.is_empty() {
-            return if self.epoch == self.lock_inner().epoch {
-                Ok(())
-            } else {
-                Err(IoError::Detached)
-            };
-        }
-        while !buf.is_empty() {
-            let n = self.write_at(offset, buf)?;
-            if n == 0 {
-                return Err(IoError::Other);
-            }
-            offset = offset.checked_add(n as u64).ok_or(IoError::InvalidInput)?;
-            buf = &buf[n..];
-        }
-        Ok(())
     }
 }
 
@@ -1098,7 +1019,7 @@ impl StoreFile for SimFile {
         let name = g.file_name_for_inode(self.inode_id);
         g.record_op(OpKind::SetLen, &name);
         if g.check_crash_trigger(OpKind::SetLen) {
-            let (cseed, policy) = (g.rng.next_u64(), g.config.crash.policy);
+            let (cseed, policy) = (g.rng.next_u64(), g.config.crash_policy);
             if let Some(inode) = g.inodes.get_mut(&self.inode_id) {
                 inode.pending_writes.push(PendingOp::SetLen { new_len });
             }
@@ -1117,68 +1038,5 @@ impl StoreFile for SimFile {
     }
     fn sync_all(&self) -> Result<(), IoError> {
         self.sync_file_internal(OpKind::SyncAll)
-    }
-}
-
-/// Advisory lock handle backed by [`SimFile`]; releases on drop unless detached by crash.
-#[derive(Debug)]
-pub struct SimLock {
-    file: SimFile,
-    lock_token: Option<u64>,
-}
-
-impl ReadAt for SimLock {
-    fn len(&self) -> u64 {
-        self.file.len()
-    }
-    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, IoError> {
-        self.file.read_at(offset, buf)
-    }
-    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), IoError> {
-        self.file.read_exact_at(offset, buf)
-    }
-}
-
-impl WriteAt for SimLock {
-    fn write_at(&self, offset: u64, buf: &[u8]) -> Result<usize, IoError> {
-        self.file.write_at(offset, buf)
-    }
-    fn write_all_at(&self, offset: u64, buf: &[u8]) -> Result<(), IoError> {
-        self.file.write_all_at(offset, buf)
-    }
-}
-
-impl StoreFile for SimLock {
-    fn file_len(&self) -> Result<u64, IoError> {
-        self.file.file_len()
-    }
-    fn set_len(&self, new_len: u64) -> Result<(), IoError> {
-        self.file.set_len(new_len)
-    }
-    fn sync_data(&self) -> Result<(), IoError> {
-        self.file.sync_data()
-    }
-    fn sync_all(&self) -> Result<(), IoError> {
-        self.file.sync_all()
-    }
-}
-
-impl StoreLock for SimLock {}
-
-impl Drop for SimLock {
-    fn drop(&mut self) {
-        let mut g = self.file.lock_inner();
-        if self.file.epoch == g.epoch {
-            if let Some(token) = self.lock_token {
-                if g.locked_inodes.get(&self.file.inode_id) == Some(&token) {
-                    g.locked_inodes.remove(&self.file.inode_id);
-                }
-            } else if let Some(count) = g.shared_locks.get_mut(&self.file.inode_id) {
-                *count = count.saturating_sub(1);
-                if *count == 0 {
-                    g.shared_locks.remove(&self.file.inode_id);
-                }
-            }
-        }
     }
 }

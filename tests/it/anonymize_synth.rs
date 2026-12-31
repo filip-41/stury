@@ -1,37 +1,49 @@
 //! Integration tests for `stury anonymize`, `stury synth`, and hardened sketch profiles.
 
 use std::fs;
-use std::path::PathBuf;
-use std::process::{Command, Output};
 
-use crate::common::cli::stury_bin;
+use crate::common::cli::{
+    cli_err, cli_exit_cases, cli_expect_raw, cli_ok, cli_ok_contains, cli_ok_raw, stderr_str,
+    stdout_str,
+};
 use crate::common::mocks::TempDir;
+use stury::model::cst::FormatId;
 use stury::model::sketches::DdSketch;
 use stury::ops::anonymize::{AnonMode, AnonRule, AnonymizeOptions, Anonymizer, derive_tag};
 use stury::ops::schema::{InferOptions, SchemaInferrer};
 use stury::ops::synth::SynthProfile;
 
-fn temp_dir(label: &str) -> PathBuf {
-    let dir = TempDir::new(label);
-    let path = dir.0.clone();
-    std::mem::forget(dir);
-    path
+const TEST_KEY: &[u8] = b"0123456789abcdef0123456789abcdef";
+
+fn mk_anon(rules: &[&str]) -> Anonymizer {
+    Anonymizer::new(
+        TEST_KEY,
+        AnonMode::Pseudonymize,
+        AnonymizeOptions {
+            rules: rules
+                .iter()
+                .map(|r| AnonRule::parse_cli(r).unwrap())
+                .collect(),
+            ..Default::default()
+        },
+    )
+    .unwrap()
 }
 
-fn run_stury(args: &[&str]) -> Output {
-    Command::new(stury_bin()).args(args).output().unwrap()
+fn json_str_val<'a>(json: &'a str, key: &str) -> &'a str {
+    let pat = format!("\"{key}\":\"");
+    json.split(&pat).nth(1).unwrap().split('"').next().unwrap()
 }
 
 #[test]
 fn anonymize_hmac_referential_preservation_and_per_field_isolation() {
-    let key = b"0123456789abcdef0123456789abcdef";
-    let t1 = derive_tag(key, "email", "", b"alice@example.com");
-    let t2 = derive_tag(key, "email", "", b"alice@example.com");
+    let t1 = derive_tag(TEST_KEY, "email", "", b"alice@example.com");
+    let t2 = derive_tag(TEST_KEY, "email", "", b"alice@example.com");
     assert_eq!(t1, t2);
     // Length-prefixed domain separation prevents delimiter collisions.
     assert_ne!(
-        derive_tag(key, "a\0b", "c", b"d"),
-        derive_tag(key, "a", "b\0c", b"d")
+        derive_tag(TEST_KEY, "a\0b", "c", b"d"),
+        derive_tag(TEST_KEY, "a", "b\0c", b"d")
     );
 
     let opts = AnonymizeOptions {
@@ -42,255 +54,177 @@ fn anonymize_hmac_referential_preservation_and_per_field_isolation() {
         per_field: false,
         ..Default::default()
     };
-    let mut anon = Anonymizer::new(key, AnonMode::Pseudonymize, opts.clone()).unwrap();
+    let mut anon = Anonymizer::new(TEST_KEY, AnonMode::Pseudonymize, opts.clone()).unwrap();
     let src = br#"{"primary_email":"alice@secret.org","backup_email":"alice@secret.org"}"#;
     let (out, _) = anon.anonymize_ndjson(src, false).unwrap();
-    let parsed: String = String::from_utf8(out).unwrap();
+    let parsed = String::from_utf8(out).unwrap();
     // Both fields share the same pseudonym when per_field == false.
-    let v1 = parsed
-        .split("\"primary_email\":\"")
-        .nth(1)
-        .unwrap()
-        .split('"')
-        .next()
-        .unwrap();
-    let v2 = parsed
-        .split("\"backup_email\":\"")
-        .nth(1)
-        .unwrap()
-        .split('"')
-        .next()
-        .unwrap();
+    let v1 = json_str_val(&parsed, "primary_email");
+    let v2 = json_str_val(&parsed, "backup_email");
     assert_eq!(v1, v2);
     assert!(v1.ends_with(".invalid"));
 
     let mut opts_pf = opts;
     opts_pf.per_field = true;
-    let mut anon_pf = Anonymizer::new(key, AnonMode::Pseudonymize, opts_pf).unwrap();
+    let mut anon_pf = Anonymizer::new(TEST_KEY, AnonMode::Pseudonymize, opts_pf).unwrap();
     let (out_pf, _) = anon_pf.anonymize_ndjson(src, false).unwrap();
     let parsed_pf = String::from_utf8(out_pf).unwrap();
-    let pv1 = parsed_pf
-        .split("\"primary_email\":\"")
-        .nth(1)
-        .unwrap()
-        .split('"')
-        .next()
-        .unwrap();
-    let pv2 = parsed_pf
-        .split("\"backup_email\":\"")
-        .nth(1)
-        .unwrap()
-        .split('"')
-        .next()
-        .unwrap();
-    assert_ne!(pv1, pv2);
+    assert_ne!(
+        json_str_val(&parsed_pf, "primary_email"),
+        json_str_val(&parsed_pf, "backup_email")
+    );
 }
 
 #[test]
 fn anonymize_preserves_comments_in_jsonc_yaml_and_toml() {
-    let dir = temp_dir("cst_comments");
+    let dir = TempDir::new("cst_comments");
     let key_hex = "hex:0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20";
 
-    // JSONC
-    let jsonc = dir.join("cfg.jsonc");
-    fs::write(
-        &jsonc,
-        "{\n  // operator contact comment\n  \"email\": \"ops@secret.example\"\n}\n",
-    )
-    .unwrap();
-    let res = run_stury(&[
-        "anonymize",
-        "--secret-key",
-        key_hex,
-        "--rule",
-        "email=email",
-        jsonc.to_str().unwrap(),
-    ]);
-    assert!(
-        res.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&res.stderr)
-    );
-    let out = String::from_utf8(res.stdout).unwrap();
-    assert!(out.contains("// operator contact comment"), "{out}");
-    assert!(out.contains(".invalid"), "{out}");
-    assert!(!out.contains("ops@secret.example"), "{out}");
-
-    // YAML
-    let yaml = dir.join("cfg.yaml");
-    fs::write(
-        &yaml,
-        "# keep yaml comment\nuser:\n  email: alice@secret.example # inline note\n",
-    )
-    .unwrap();
-    let res_y = run_stury(&[
-        "anonymize",
-        "--secret-key",
-        key_hex,
-        "--rule",
-        "user.email=email",
-        yaml.to_str().unwrap(),
-    ]);
-    assert!(
-        res_y.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&res_y.stderr)
-    );
-    let out_y = String::from_utf8(res_y.stdout).unwrap();
-    assert!(out_y.contains("# keep yaml comment"), "{out_y}");
-    assert!(out_y.contains("# inline note"), "{out_y}");
-    assert!(!out_y.contains("alice@secret.example"), "{out_y}");
-
-    // TOML
-    let toml = dir.join("cfg.toml");
-    fs::write(
-        &toml,
-        "# keep toml comment\n[owner]\nemail = \"bob@secret.example\"\n",
-    )
-    .unwrap();
-    let res_t = run_stury(&[
-        "anonymize",
-        "--secret-key",
-        key_hex,
-        "--rule",
-        "owner.email=email",
-        toml.to_str().unwrap(),
-    ]);
-    assert!(
-        res_t.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&res_t.stderr)
-    );
-    let out_t = String::from_utf8(res_t.stdout).unwrap();
-    assert!(out_t.contains("# keep toml comment"), "{out_t}");
-    assert!(!out_t.contains("bob@secret.example"), "{out_t}");
-
-    let _ = fs::remove_dir_all(&dir);
+    for (file, body, rule, keeps, hidden) in [
+        (
+            "cfg.jsonc",
+            "{\n  // operator contact comment\n  \"email\": \"ops@secret.example\"\n}\n",
+            "email=email",
+            &["// operator contact comment", ".invalid"][..],
+            "ops@secret.example",
+        ),
+        (
+            "cfg.yaml",
+            "# keep yaml comment\nuser:\n  email: alice@secret.example # inline note\n",
+            "user.email=email",
+            &["# keep yaml comment", "# inline note"][..],
+            "alice@secret.example",
+        ),
+        (
+            "cfg.toml",
+            "# keep toml comment\n[owner]\nemail = \"bob@secret.example\"\n",
+            "owner.email=email",
+            &["# keep toml comment"][..],
+            "bob@secret.example",
+        ),
+    ] {
+        let path = dir.write_s(file, body);
+        let out = cli_ok_contains(
+            &["anonymize", "--secret-key", key_hex, "--rule", rule, &path],
+            None,
+            keeps,
+        );
+        assert!(!out.contains(hidden), "{out}");
+    }
 }
 
 #[test]
 fn anonymize_key_file_size_perms_hex_ws_seed_report_and_emit_map_refusal() {
-    let dir = temp_dir("key_checks");
-    let data = dir.join("in.ndjson");
-    fs::write(&data, "{\"email\":\"secret@corp.example\"}\n").unwrap();
+    let dir = TempDir::new("key_checks");
+    let data = dir.write_s("in.ndjson", "{\"email\":\"secret@corp.example\"}\n");
 
-    // > 4 KiB key file rejected with exit 2.
-    let big_key = dir.join("big.key");
-    fs::write(&big_key, vec![b'a'; 4_097]).unwrap();
-    let r_big = run_stury(&[
-        "anonymize",
-        "--key-file",
-        big_key.to_str().unwrap(),
-        "--rule",
-        "email=email",
-        data.to_str().unwrap(),
+    // > 4 KiB key file and hex: key with internal whitespace rejected with exit 2.
+    let big_key = dir.write_s("big.key", vec![b'a'; 4_097]);
+    let ws_key = dir.write_s("ws.key", "hex:0102 0304");
+    cli_exit_cases(&[
+        (
+            &[
+                "anonymize",
+                "--key-file",
+                &big_key,
+                "--rule",
+                "email=email",
+                &data,
+            ],
+            None,
+            2,
+        ),
+        (
+            &[
+                "anonymize",
+                "--key-file",
+                &ws_key,
+                "--rule",
+                "email=email",
+                &data,
+            ],
+            None,
+            2,
+        ),
+        (&["anonymize", "--seed", "42", "--emit-map", &data], None, 2),
     ]);
-    assert_eq!(r_big.status.code(), Some(2));
-
-    // hex: key with internal whitespace rejected with exit 2.
-    let ws_key = dir.join("ws.key");
-    fs::write(&ws_key, "hex:0102 0304").unwrap();
-    let r_ws = run_stury(&[
-        "anonymize",
-        "--key-file",
-        ws_key.to_str().unwrap(),
-        "--rule",
-        "email=email",
-        data.to_str().unwrap(),
-    ]);
-    assert_eq!(r_ws.status.code(), Some(2));
 
     // World/group-readable key file emits Unix mode warning on stderr.
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let open_key = dir.join("open.key");
-        fs::write(&open_key, "0123456789abcdef0123456789abcdef\n").unwrap();
+        let open_key = dir.write("open.key", "0123456789abcdef0123456789abcdef\n");
         let mut perms = fs::metadata(&open_key).unwrap().permissions();
         perms.set_mode(0o644);
         fs::set_permissions(&open_key, perms).unwrap();
-        let r_perm = run_stury(&[
-            "anonymize",
-            "--key-file",
-            open_key.to_str().unwrap(),
-            "--rule",
-            "email=email",
-            data.to_str().unwrap(),
-        ]);
-        assert!(r_perm.status.success());
-        let stderr = String::from_utf8_lossy(&r_perm.stderr);
+        let out = cli_ok_raw(
+            &[
+                "anonymize",
+                "--key-file",
+                open_key.to_str().unwrap(),
+                "--rule",
+                "email=email",
+                &data,
+            ],
+            None,
+        );
+        let stderr = stderr_str(&out);
         assert!(stderr.contains("chmod 600"), "{stderr}");
     }
 
     // --seed emits mode="seeded-test" in --report-file and never leaks raw PII.
-    let report = dir.join("audit.json");
-    let r_seed = run_stury(&[
-        "anonymize",
-        "--seed",
-        "42",
-        "--rule",
-        "email=email",
-        "--report-file",
-        report.to_str().unwrap(),
-        data.to_str().unwrap(),
-    ]);
-    assert!(r_seed.status.success());
+    let report = dir.path_s("audit.json");
+    cli_ok(
+        &[
+            "anonymize",
+            "--seed",
+            "42",
+            "--rule",
+            "email=email",
+            "--report-file",
+            &report,
+            &data,
+        ],
+        None,
+    );
     let rep_text = fs::read_to_string(&report).unwrap();
     assert!(rep_text.contains("\"mode\":\"seeded-test\""), "{rep_text}");
     assert!(!rep_text.contains("secret@corp.example"), "{rep_text}");
 
-    // --emit-map is refused with exit 2.
-    let r_map = run_stury(&[
-        "anonymize",
-        "--seed",
-        "42",
-        "--emit-map",
-        data.to_str().unwrap(),
-    ]);
-    assert_eq!(r_map.status.code(), Some(2));
-
     // --dups refuse rejects duplicate object keys.
-    let dup_file = dir.join("dups.ndjson");
-    fs::write(&dup_file, "{\"email\":\"a@b.com\",\"email\":\"c@d.com\"}\n").unwrap();
-    let r_dup = run_stury(&[
-        "anonymize",
-        "--seed",
-        "42",
-        "--dups",
-        "refuse",
-        "--rule",
-        "email=email",
-        dup_file.to_str().unwrap(),
-    ]);
-    assert!(!r_dup.status.success());
-
-    let _ = fs::remove_dir_all(&dir);
+    let dup_file = dir.write_s(
+        "dups.ndjson",
+        "{\"email\":\"a@b.com\",\"email\":\"c@d.com\"}\n",
+    );
+    cli_err(
+        &[
+            "anonymize",
+            "--seed",
+            "42",
+            "--dups",
+            "refuse",
+            "--rule",
+            "email=email",
+            &dup_file,
+        ],
+        None,
+    );
 }
 
 #[test]
 fn synth_deterministic_single_vs_multi_thread_and_sketch_privacy() {
-    let dir = temp_dir("synth");
-    let sample = dir.join("sample.ndjson");
-    fs::write(
-        &sample,
+    let dir = TempDir::new("synth");
+    let sample = dir.write_s(
+        "sample.ndjson",
         "{\"id\":1,\"cat\":\"ULTRA_SECRET_CATEGORY\",\"score\":123.45}\n\
          {\"id\":2,\"cat\":\"OTHER_PRIVATE_TAG\",\"score\":678.90}\n",
-    )
-    .unwrap();
+    );
 
     // --emit-sketch omits raw KLL samples and str_top_k categories by default.
-    let sketch = dir.join("profile.stsp");
-    let r_emit = run_stury(&[
-        "synth",
-        "--sample",
-        sample.to_str().unwrap(),
-        "--emit-sketch",
-        sketch.to_str().unwrap(),
-    ]);
-    assert!(
-        r_emit.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&r_emit.stderr)
+    let sketch = dir.path_s("profile.stsp");
+    cli_ok(
+        &["synth", "--sample", &sample, "--emit-sketch", &sketch],
+        None,
     );
     let raw_sketch = fs::read(&sketch).unwrap();
     let raw_lossy = String::from_utf8_lossy(&raw_sketch);
@@ -306,18 +240,20 @@ fn synth_deterministic_single_vs_multi_thread_and_sketch_privacy() {
     );
 
     // Opt-in --include-kll / --include-categories emit stderr warnings.
-    let sketch_full = dir.join("profile_full.stsp");
-    let r_full = run_stury(&[
-        "synth",
-        "--sample",
-        sample.to_str().unwrap(),
-        "--emit-sketch",
-        sketch_full.to_str().unwrap(),
-        "--include-kll",
-        "--include-categories",
-    ]);
-    assert!(r_full.status.success());
-    let stderr_full = String::from_utf8_lossy(&r_full.stderr);
+    let sketch_full = dir.path_s("profile_full.stsp");
+    let r_full = cli_ok_raw(
+        &[
+            "synth",
+            "--sample",
+            &sample,
+            "--emit-sketch",
+            &sketch_full,
+            "--include-kll",
+            "--include-categories",
+        ],
+        None,
+    );
+    let stderr_full = stderr_str(&r_full);
     assert!(stderr_full.contains("--include-kll"), "{stderr_full}");
     assert!(
         stderr_full.contains("--include-categories"),
@@ -325,71 +261,70 @@ fn synth_deterministic_single_vs_multi_thread_and_sketch_privacy() {
     );
 
     // Byte-identical output between --threads 1 and --threads 4 across >1 morsel.
-    let schema = dir.join("schema.json");
-    fs::write(
-        &schema,
+    let schema = dir.write_s(
+        "schema.json",
         r#"{"type":"object","required":["id","code"],"properties":{"id":{"type":"integer","minimum":1,"maximum":10000},"code":{"type":"string","pattern":"[A-Z]{2}-[0-9]{4}"}}}"#,
-    )
-    .unwrap();
-    let r1 = run_stury(&[
-        "synth",
-        "--schema",
-        schema.to_str().unwrap(),
-        "--seed",
-        "777",
-        "--rows",
-        "2500",
-        "--threads",
-        "1",
-    ]);
-    let r4 = run_stury(&[
-        "synth",
-        "--schema",
-        schema.to_str().unwrap(),
-        "--seed",
-        "777",
-        "--rows",
-        "2500",
-        "--threads",
-        "4",
-    ]);
-    assert!(
-        r1.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&r1.stderr)
     );
-    assert!(
-        r4.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&r4.stderr)
+    let r1 = cli_ok_raw(
+        &[
+            "synth",
+            "--schema",
+            &schema,
+            "--seed",
+            "777",
+            "--rows",
+            "2500",
+            "--threads",
+            "1",
+        ],
+        None,
+    );
+    let r4 = cli_ok_raw(
+        &[
+            "synth",
+            "--schema",
+            &schema,
+            "--seed",
+            "777",
+            "--rows",
+            "2500",
+            "--threads",
+            "4",
+        ],
+        None,
     );
     assert_eq!(r1.stdout, r4.stdout);
     assert_eq!(r1.stdout.iter().filter(|&&b| b == b'\n').count(), 2500);
 
     // Amplification caps enforced.
-    let r_cap = run_stury(&[
-        "synth",
-        "--schema",
-        schema.to_str().unwrap(),
-        "--rows",
-        "50",
-        "--max-rows",
-        "10",
+    cli_exit_cases(&[
+        (
+            &[
+                "synth",
+                "--schema",
+                &schema,
+                "--rows",
+                "50",
+                "--max-rows",
+                "10",
+            ],
+            None,
+            2,
+        ),
+        (
+            &[
+                "synth",
+                "--schema",
+                &schema,
+                "--rows",
+                "100",
+                "--max-output-bytes",
+                "128",
+            ],
+            None,
+            5,
+        ),
     ]);
-    assert_eq!(r_cap.status.code(), Some(2));
-
-    let r_bytes = run_stury(&[
-        "synth",
-        "--schema",
-        schema.to_str().unwrap(),
-        "--rows",
-        "100",
-        "--max-output-bytes",
-        "128",
-    ]);
-    assert_eq!(r_bytes.status.code(), Some(5));
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -420,75 +355,46 @@ fn ddsketch_decode_and_synth_profile_reject_adversarial_inputs() {
 
 #[test]
 fn detect_json_csv_rfc4180_ipv6_drop_redact_and_debug_redact() {
-    let dir = temp_dir("detect_redact");
+    let dir = TempDir::new("detect_redact");
 
     // 1. Pretty-printed multi-line JSON works with --detect-only.
-    let pretty = dir.join("pretty.json");
-    fs::write(&pretty, "{\n  \"email\": \"alice@example.org\"\n}\n").unwrap();
-    let r_det = run_stury(&["anonymize", "--detect-only", pretty.to_str().unwrap()]);
-    assert!(
-        r_det.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&r_det.stderr)
+    let pretty = dir.write_s("pretty.json", "{\n  \"email\": \"alice@example.org\"\n}\n");
+    let det_out = cli_ok_contains(
+        &["anonymize", "--detect-only", &pretty],
+        None,
+        &["\"class\":\"email\""],
     );
-    let det_out = String::from_utf8(r_det.stdout).unwrap();
-    assert!(det_out.contains("\"class\":\"email\""), "{det_out}");
     assert!(!det_out.contains("alice@example.org"), "{det_out}");
 
     // 2. RFC 4180 CSV with quoted comma + escaped quotes, plus --dups refuse on dup headers.
-    let csv = dir.join("users.csv");
-    fs::write(
-        &csv,
+    let csv = dir.write_s(
+        "users.csv",
         "name,email,note\n\"Doe, Alice\",alice@secret.org,\"quoted \"\"hi\"\"\"\n",
-    )
-    .unwrap();
-    let r_csv = run_stury(&[
-        "anonymize",
-        "--seed",
-        "7",
-        "--rule",
-        "email=email",
-        csv.to_str().unwrap(),
-    ]);
-    assert!(
-        r_csv.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&r_csv.stderr)
     );
-    let csv_out = String::from_utf8(r_csv.stdout).unwrap();
-    assert!(csv_out.contains("\"Doe, Alice\""), "{csv_out}");
-    assert!(csv_out.contains(".invalid"), "{csv_out}");
+    let csv_out = cli_ok_contains(
+        &["anonymize", "--seed", "7", "--rule", "email=email", &csv],
+        None,
+        &["\"Doe, Alice\"", ".invalid"],
+    );
     assert!(!csv_out.contains("alice@secret.org"), "{csv_out}");
 
-    let dup_csv = dir.join("dup.csv");
-    fs::write(&dup_csv, "email,email\na@b.com,c@d.com\n").unwrap();
-    let r_dup_csv = run_stury(&[
-        "anonymize",
-        "--seed",
-        "7",
-        "--dups",
-        "refuse",
-        "--rule",
-        "email=email",
-        dup_csv.to_str().unwrap(),
-    ]);
-    assert!(!r_dup_csv.status.success());
+    let dup_csv = dir.write_s("dup.csv", "email,email\na@b.com,c@d.com\n");
+    cli_err(
+        &[
+            "anonymize",
+            "--seed",
+            "7",
+            "--dups",
+            "refuse",
+            "--rule",
+            "email=email",
+            &dup_csv,
+        ],
+        None,
+    );
 
     // 3. CST Drop/Redact on object, array, null, bool.
-    let key = b"0123456789abcdef0123456789abcdef";
-    let mut anon = Anonymizer::new(
-        key,
-        AnonMode::Pseudonymize,
-        AnonymizeOptions {
-            rules: vec![
-                AnonRule::parse_cli("meta=redact").unwrap(),
-                AnonRule::parse_cli("flag=redact").unwrap(),
-                AnonRule::parse_cli("secret=drop").unwrap(),
-            ],
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    let mut anon = mk_anon(&["meta=redact", "flag=redact", "secret=drop"]);
     // Debug output redacts key material.
     let dbg = format!("{anon:?}");
     assert!(dbg.contains("<redacted>"), "{dbg}");
@@ -497,7 +403,7 @@ fn detect_json_csv_rfc4180_ipv6_drop_redact_and_debug_redact() {
     let (cst_out, _) = anon
         .anonymize_cst(
             br#"{"meta":{"a":1},"flag":true,"secret":[1,2],"keep":"ok"}"#,
-            stury::model::cst::FormatId::Json,
+            FormatId::Json,
             false,
         )
         .unwrap();
@@ -506,70 +412,35 @@ fn detect_json_csv_rfc4180_ipv6_drop_redact_and_debug_redact() {
     assert!(!cst_str.contains("secret"), "{cst_str}");
     assert!(cst_str.contains("\"keep\":\"ok\""), "{cst_str}");
 
-    // 4. synth rejects unsupported --to format and emits valid 8-group IPv6.
-    let ip_schema = dir.join("ipv6.json");
-    fs::write(
-        &ip_schema,
+    // 4-6. synth rejects unsupported --to, bad subcommand flags, and mutually exclusive sources.
+    let ip_schema = dir.write_s(
+        "ipv6.json",
         r#"{"type":"object","required":["addr"],"properties":{"addr":{"type":"string","format":"ipv6"}}}"#,
-    )
-    .unwrap();
-    let r_bad_to = run_stury(&[
-        "synth",
-        "--schema",
-        ip_schema.to_str().unwrap(),
-        "--to",
-        "yaml",
+    );
+    cli_exit_cases(&[
+        (&["synth", "--schema", &ip_schema, "--to", "yaml"], None, 2),
+        (&["synth", "--rule", "a=email"], None, 2),
+        (&["anonymize", "--rows", "5"], None, 2),
+        (
+            &["synth", "--schema", &ip_schema, "--sketch", &ip_schema],
+            None,
+            2,
+        ),
     ]);
-    assert_eq!(r_bad_to.status.code(), Some(2));
 
-    let r_ip6 = run_stury(&[
-        "synth",
-        "--schema",
-        ip_schema.to_str().unwrap(),
-        "--seed",
-        "9",
-        "--rows",
-        "3",
-    ]);
-    assert!(r_ip6.status.success());
-    let ip6_out = String::from_utf8(r_ip6.stdout).unwrap();
+    let ip6_out = cli_ok(
+        &[
+            "synth", "--schema", &ip_schema, "--seed", "9", "--rows", "3",
+        ],
+        None,
+    );
     for line in ip6_out.lines() {
-        let addr = line
-            .split("\"addr\":\"")
-            .nth(1)
-            .unwrap()
-            .split('"')
-            .next()
-            .unwrap();
+        let addr = json_str_val(line, "addr");
         assert_eq!(addr.split(':').count(), 8, "expected 8 IPv6 groups: {addr}");
     }
 
-    // 5. Subcommand-scoped flag validation rejects --rule on synth and --rows on anonymize.
-    let r_bad_flag1 = run_stury(&["synth", "--rule", "a=email"]);
-    assert_eq!(r_bad_flag1.status.code(), Some(2));
-    let r_bad_flag2 = run_stury(&["anonymize", "--rows", "5"]);
-    assert_eq!(r_bad_flag2.status.code(), Some(2));
-
-    // 6. Mutually exclusive synth sources rejected with exit 2.
-    let r_excl = run_stury(&[
-        "synth",
-        "--schema",
-        ip_schema.to_str().unwrap(),
-        "--sketch",
-        ip_schema.to_str().unwrap(),
-    ]);
-    assert_eq!(r_excl.status.code(), Some(2));
-
     // 7. RFC 7464 json-seq preserves 0x1e RS prefix on read/write.
-    let mut seq_anon = Anonymizer::new(
-        key,
-        AnonMode::Pseudonymize,
-        AnonymizeOptions {
-            rules: vec![AnonRule::parse_cli("email=email").unwrap()],
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    let mut seq_anon = mk_anon(&["email=email"]);
     let (seq_out, seq_rep) = seq_anon
         .anonymize_rfc7464(b"\x1e{\"email\":\"a@secret.org\"}\n", false)
         .unwrap();
@@ -580,15 +451,7 @@ fn detect_json_csv_rfc4180_ipv6_drop_redact_and_debug_redact() {
     assert!(!seq_s.contains("a@secret.org"), "{seq_s}");
 
     // 8. NDJSON array-element Drop omits dropped items and counts them.
-    let mut arr_anon = Anonymizer::new(
-        key,
-        AnonMode::Pseudonymize,
-        AnonymizeOptions {
-            rules: vec![AnonRule::parse_cli("tags.*=drop").unwrap()],
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    let mut arr_anon = mk_anon(&["tags.*=drop"]);
     let (arr_out, arr_rep) = arr_anon
         .anonymize_ndjson(br#"{"tags":["a","b"]}"#, false)
         .unwrap();
@@ -596,15 +459,7 @@ fn detect_json_csv_rfc4180_ipv6_drop_redact_and_debug_redact() {
     assert!(arr_rep.fields.iter().any(|f| f.dropped == 2));
 
     // 9. Fail-closed Token on Object/Array container in both CST and NDJSON.
-    let mut tok_anon = Anonymizer::new(
-        key,
-        AnonMode::Pseudonymize,
-        AnonymizeOptions {
-            rules: vec![AnonRule::parse_cli("obj=token").unwrap()],
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    let mut tok_anon = mk_anon(&["obj=token"]);
     assert!(
         tok_anon
             .anonymize_ndjson(br#"{"obj":{"a":1}}"#, false)
@@ -612,21 +467,14 @@ fn detect_json_csv_rfc4180_ipv6_drop_redact_and_debug_redact() {
     );
     assert!(
         tok_anon
-            .anonymize_cst(
-                br#"{"obj":{"a":1}}"#,
-                stury::model::cst::FormatId::Json,
-                false
-            )
+            .anonymize_cst(br#"{"obj":{"a":1}}"#, FormatId::Json, false)
             .is_err()
     );
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn redact_synth_edge_cases_and_format_guards() {
-    let dir = temp_dir("redact_synth_edges");
-    let key = b"0123456789abcdef0123456789abcdef";
+    let dir = TempDir::new("redact_synth_edges");
 
     // 1. synth pattern range-end escape mapping & rejection.
     let mut rng = stury::host::SplitMix64::new(42);
@@ -643,175 +491,136 @@ fn redact_synth_edge_cases_and_format_guards() {
     assert!(SynthProfile::decode(&enc).is_err());
 
     // 3. synth CSV/TSV nested object/array serialization + union/optional schema headers.
-    let nested_schema = dir.join("nested.json");
-    fs::write(
-        &nested_schema,
+    let nested_schema = dir.write_s(
+        "nested.json",
         r#"{"type":"object","required":["meta"],"properties":{"id":{"type":"integer"},"meta":{"type":"object","required":["tag"],"properties":{"tag":{"const":"v1"}}},"tags":{"type":"array","minItems":1,"maxItems":1,"items":{"const":"x"}}}}"#,
-    )
-    .unwrap();
-    let r_csv = run_stury(&[
-        "synth",
-        "--schema",
-        nested_schema.to_str().unwrap(),
-        "--seed",
-        "11",
-        "--rows",
-        "5",
-        "--to",
-        "csv",
-    ]);
-    assert!(
-        r_csv.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&r_csv.stderr)
     );
-    let csv_out = String::from_utf8(r_csv.stdout).unwrap();
-    let first_line = csv_out.lines().next().unwrap();
-    assert_eq!(first_line, "id,meta,tags", "{csv_out}");
-    assert!(
-        csv_out.contains("\"{\"\"tag\"\":\"\"v1\"\"}\""),
-        "{csv_out}"
+    let csv_out = cli_ok_contains(
+        &[
+            "synth",
+            "--schema",
+            &nested_schema,
+            "--seed",
+            "11",
+            "--rows",
+            "5",
+            "--to",
+            "csv",
+        ],
+        None,
+        &["\"{\"\"tag\"\":\"\"v1\"\"}\""],
     );
+    assert_eq!(csv_out.lines().next().unwrap(), "id,meta,tags", "{csv_out}");
 
-    // 4. --emit-sketch combined with --schema or --sketch rejected with exit 2.
-    let r_es1 = run_stury(&[
-        "synth",
-        "--emit-sketch",
-        dir.join("o.stsp").to_str().unwrap(),
-        "--schema",
-        nested_schema.to_str().unwrap(),
-    ]);
-    assert_eq!(r_es1.status.code(), Some(2));
-    let r_es2 = run_stury(&[
-        "synth",
-        "--emit-sketch",
-        dir.join("o.stsp").to_str().unwrap(),
-        "--sketch",
-        nested_schema.to_str().unwrap(),
-    ]);
-    assert_eq!(r_es2.status.code(), Some(2));
-
-    // 5. Multi-line RFC 7464 splitting & --to ndjson / --to json-seq conversion.
-    let seq_file = dir.join("multi.seq");
-    fs::write(
-        &seq_file,
+    // 4 & 5. --emit-sketch conflicts, multi-line RFC 7464 splitting, and format guards.
+    let o_stsp = dir.path_s("o.stsp");
+    let seq_file = dir.write_s(
+        "multi.seq",
         "\x1e{\n  \"email\": \"alice@secret.org\"\n}\n\x1e{\n  \"email\": \"bob@secret.org\"\n}\n",
-    )
-    .unwrap();
-    let r_seq_nd = run_stury(&[
-        "anonymize",
-        "--seed",
-        "7",
-        "--rule",
-        "email=email",
-        "--to",
-        "ndjson",
-        seq_file.to_str().unwrap(),
+    );
+    let nd_file = dir.write_s("in.ndjson", "{\"email\":\"a@secret.org\"}\n");
+    cli_exit_cases(&[
+        (
+            &[
+                "synth",
+                "--emit-sketch",
+                &o_stsp,
+                "--schema",
+                &nested_schema,
+            ],
+            None,
+            2,
+        ),
+        (
+            &[
+                "synth",
+                "--emit-sketch",
+                &o_stsp,
+                "--sketch",
+                &nested_schema,
+            ],
+            None,
+            2,
+        ),
+        (
+            &["anonymize", "--seed", "7", "--to", "yaml", &nd_file],
+            None,
+            2,
+        ),
+        (&["anonymize", "--seed", "7", &nd_file, &seq_file], None, 2),
     ]);
-    assert!(
-        r_seq_nd.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&r_seq_nd.stderr)
+
+    let r_seq_nd = cli_ok_raw(
+        &[
+            "anonymize",
+            "--seed",
+            "7",
+            "--rule",
+            "email=email",
+            "--to",
+            "ndjson",
+            &seq_file,
+        ],
+        None,
     );
     assert!(!r_seq_nd.stdout.contains(&0x1e));
-    let seq_nd_s = String::from_utf8(r_seq_nd.stdout).unwrap();
+    let seq_nd_s = stdout_str(&r_seq_nd);
     assert_eq!(seq_nd_s.lines().count(), 2, "{seq_nd_s}");
     assert!(!seq_nd_s.contains("secret.org"), "{seq_nd_s}");
 
-    let nd_file = dir.join("in.ndjson");
-    fs::write(&nd_file, "{\"email\":\"a@secret.org\"}\n").unwrap();
-    let r_nd_seq = run_stury(&[
-        "anonymize",
-        "--seed",
-        "7",
-        "--rule",
-        "email=email",
-        "--to",
-        "json-seq",
-        nd_file.to_str().unwrap(),
-    ]);
-    assert!(r_nd_seq.status.success());
+    let r_nd_seq = cli_ok_raw(
+        &[
+            "anonymize",
+            "--seed",
+            "7",
+            "--rule",
+            "email=email",
+            "--to",
+            "json-seq",
+            &nd_file,
+        ],
+        None,
+    );
     assert_eq!(r_nd_seq.stdout.first().copied(), Some(0x1e));
 
-    // Cross-format --to and extra positional file rejected with exit 2.
-    let r_bad_to = run_stury(&[
-        "anonymize",
-        "--seed",
-        "7",
-        "--to",
-        "yaml",
-        nd_file.to_str().unwrap(),
-    ]);
-    assert_eq!(r_bad_to.status.code(), Some(2));
-    let r_extra = run_stury(&[
-        "anonymize",
-        "--seed",
-        "7",
-        nd_file.to_str().unwrap(),
-        seq_file.to_str().unwrap(),
-    ]);
-    assert_eq!(r_extra.status.code(), Some(2));
-
     // 6. salt_tag warning emitted on CSV/TSV.
-    let csv_file = dir.join("s.csv");
-    fs::write(&csv_file, "email\na@secret.org\n").unwrap();
-    let r_salt_csv = run_stury(&[
-        "anonymize",
-        "--seed",
-        "7",
-        "--salt-key",
-        "rot-2026",
-        "--rule",
-        "email=email",
-        csv_file.to_str().unwrap(),
-    ]);
-    assert!(r_salt_csv.status.success());
-    let salt_err = String::from_utf8_lossy(&r_salt_csv.stderr);
+    let csv_file = dir.write_s("s.csv", "email\na@secret.org\n");
+    let r_salt_csv = cli_ok_raw(
+        &[
+            "anonymize",
+            "--seed",
+            "7",
+            "--salt-key",
+            "rot-2026",
+            "--rule",
+            "email=email",
+            &csv_file,
+        ],
+        None,
+    );
+    let salt_err = stderr_str(&r_salt_csv);
     assert!(salt_err.contains("salt tag configured"), "{salt_err}");
 
     // 7. Native TOML Date32 / Timestamp64 date-shift and token.
-    let mut toml_anon = Anonymizer::new(
-        key,
-        AnonMode::Pseudonymize,
-        AnonymizeOptions {
-            rules: vec![
-                AnonRule::parse_cli("d=date-shift:30").unwrap(),
-                AnonRule::parse_cli("ts=token").unwrap(),
-            ],
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    let mut toml_anon = mk_anon(&["d=date-shift:30", "ts=token"]);
     let toml_src = b"d = 2024-05-10\nts = 2024-05-10T12:30:00Z\n";
     let (toml_out, toml_rep) = toml_anon
-        .anonymize_cst(toml_src, stury::model::cst::FormatId::Toml, false)
+        .anonymize_cst(toml_src, FormatId::Toml, false)
         .unwrap();
     let toml_s = String::from_utf8(toml_out).unwrap();
     assert!(!toml_s.contains("2024-05-10T12:30:00Z"), "{toml_s}");
     assert!(toml_s.contains("anon_"), "{toml_s}");
-    assert!(
-        toml_rep
-            .fields
-            .iter()
-            .any(|f| f.path == "d" && f.transformed == 1)
-    );
-    assert!(
-        toml_rep
-            .fields
-            .iter()
-            .any(|f| f.path == "ts" && f.transformed == 1)
-    );
+    for p in ["d", "ts"] {
+        assert!(
+            toml_rep
+                .fields
+                .iter()
+                .any(|f| f.path == p && f.transformed == 1)
+        );
+    }
 
     // 8. --dups refuse still validates duplicate keys inside Keep containers.
-    let mut keep_anon = Anonymizer::new(
-        key,
-        AnonMode::Pseudonymize,
-        AnonymizeOptions {
-            rules: vec![AnonRule::parse_cli("meta=keep").unwrap()],
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    let mut keep_anon = mk_anon(&["meta=keep"]);
     assert!(
         keep_anon
             .anonymize_ndjson(br#"{"meta":{"a":1,"a":2}}"#, true)
@@ -819,35 +628,25 @@ fn redact_synth_edge_cases_and_format_guards() {
     );
     assert!(
         keep_anon
-            .anonymize_cst(
-                br#"{"meta":{"a":1,"a":2}}"#,
-                stury::model::cst::FormatId::Json,
-                true
-            )
+            .anonymize_cst(br#"{"meta":{"a":1,"a":2}}"#, FormatId::Json, true)
             .is_err()
     );
 
     // 9. Nested entity path in find_entity_in_tape (dotted & pointer) gives consistent shift.
-    let mut ent_anon = Anonymizer::new(
-        key,
-        AnonMode::Pseudonymize,
-        AnonymizeOptions {
-            rules: vec![AnonRule::parse_cli("dt=date-shift:100").unwrap()],
-            per_entity_shift: Some(String::from("user.id")),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    let mut ent_anon_ptr = Anonymizer::new(
-        key,
-        AnonMode::Pseudonymize,
-        AnonymizeOptions {
-            rules: vec![AnonRule::parse_cli("dt=date-shift:100").unwrap()],
-            per_entity_shift: Some(String::from("/user/id")),
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    let mk_ent = |path: &str| {
+        Anonymizer::new(
+            TEST_KEY,
+            AnonMode::Pseudonymize,
+            AnonymizeOptions {
+                rules: vec![AnonRule::parse_cli("dt=date-shift:100").unwrap()],
+                per_entity_shift: Some(path.into()),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+    let mut ent_anon = mk_ent("user.id");
+    let mut ent_anon_ptr = mk_ent("/user/id");
     let rec_a = br#"{"user":{"id":"u1"},"dt":"2024-06-01"}"#;
     let rec_b = br#"{"user":{"id":"u2"},"dt":"2024-06-01"}"#;
     let (out_a, _) = ent_anon.anonymize_ndjson(rec_a, false).unwrap();
@@ -864,61 +663,43 @@ fn redact_synth_edge_cases_and_format_guards() {
             .nth(1)
             .unwrap()
     );
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn rfc7464_limits_pointer_dups_toml_pattern_and_rules() {
     use stury::host::SplitMix64;
-    use stury::model::cst::FormatId;
     use stury::ops::anonymize::parse_rules_toml;
     use stury::ops::synth::{
         SynthLimits, SynthOptions, SynthSource, generate_ndjson, generate_pattern,
     };
 
-    let dir = temp_dir("rfc7464_rules");
-    let key = b"0123456789abcdef0123456789abcdef";
+    let dir = TempDir::new("rfc7464_rules");
 
     // 1. Multi-line RFC 7464 --detect-only and --detect.
-    let seq_ml = dir.join("multi.jsonseq");
-    fs::write(
-        &seq_ml,
+    let seq_ml = dir.write_s(
+        "multi.jsonseq",
         "\x1e{\n  \"email\": \"alice@example.org\"\n}\n\x1e{\n  \"email\": \"bob@example.org\"\n}\n",
-    )
-    .unwrap();
-    let r_det_only = run_stury(&[
-        "anonymize",
-        "--from",
-        "json-seq",
-        "--detect-only",
-        seq_ml.to_str().unwrap(),
-    ]);
-    assert!(
-        r_det_only.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&r_det_only.stderr)
     );
-    let det_out = String::from_utf8(r_det_only.stdout).unwrap();
-    assert!(det_out.contains("\"email\""), "{det_out}");
+    let det_out = cli_ok_contains(
+        &["anonymize", "--from", "json-seq", "--detect-only", &seq_ml],
+        None,
+        &["\"email\""],
+    );
     assert!(!det_out.contains("alice@example.org"), "{det_out}");
 
-    let r_det = run_stury(&[
-        "anonymize",
-        "--from",
-        "json-seq",
-        "--seed",
-        "1",
-        "--detect",
-        seq_ml.to_str().unwrap(),
-    ]);
-    assert!(
-        r_det.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&r_det.stderr)
+    let r_det_out = cli_ok_contains(
+        &[
+            "anonymize",
+            "--from",
+            "json-seq",
+            "--seed",
+            "1",
+            "--detect",
+            &seq_ml,
+        ],
+        None,
+        &[".invalid"],
     );
-    let r_det_out = String::from_utf8(r_det.stdout).unwrap();
-    assert!(r_det_out.contains(".invalid"), "{r_det_out}");
     assert!(!r_det_out.contains("alice@example.org"), "{r_det_out}");
 
     // 2. SynthLimits max_array_len = 0, max_string_len = 2, and --to json byte cap.
@@ -943,65 +724,53 @@ fn rfc7464_limits_pointer_dups_toml_pattern_and_rules() {
     let s_txt = String::from_utf8(s_out).unwrap();
     assert!(s_txt.contains("\"arr\":[]"), "{s_txt}");
     for line in s_txt.lines() {
-        let after = line.split("\"s\":\"").nth(1).unwrap();
-        let val = after.split('"').next().unwrap();
+        let val = json_str_val(line, "s");
         assert!(val.len() <= 2, "string exceeded max_string_len=2: {val:?}");
     }
-    let schema_file = dir.join("tiny.schema.json");
-    fs::write(
-        &schema_file,
+    let schema_file = dir.write_s(
+        "tiny.schema.json",
         r#"{"type":"object","properties":{"x":{"type":"integer"}}}"#,
-    )
-    .unwrap();
-    // Empty JSON array output "[]\n" is 3 bytes, so --max-output-bytes 2 must fail.
-    let r_cap = run_stury(&[
-        "synth",
-        "--schema",
-        schema_file.to_str().unwrap(),
-        "--rows",
-        "0",
-        "--to",
-        "json",
-        "--max-output-bytes",
-        "2",
+    );
+    let sample_file = dir.write_s("samp.ndjson", "{\"x\":1}\n");
+    let out_sk = dir.path_s("out.stsp");
+    // Empty JSON array output "[]\n" is 3 bytes, so --max-output-bytes 2 must fail;
+    // extra positional args in synth --emit-sketch and generation mode are rejected with exit 2.
+    cli_exit_cases(&[
+        (
+            &[
+                "synth",
+                "--schema",
+                &schema_file,
+                "--rows",
+                "0",
+                "--to",
+                "json",
+                "--max-output-bytes",
+                "2",
+            ],
+            None,
+            5,
+        ),
+        (
+            &[
+                "synth",
+                "--sample",
+                &sample_file,
+                "--emit-sketch",
+                &out_sk,
+                &sample_file,
+            ],
+            None,
+            2,
+        ),
+        (&["synth", "--schema", &schema_file, &sample_file], None, 2),
     ]);
-    assert!(!r_cap.status.success());
-    assert_eq!(r_cap.status.code(), Some(5));
-
-    // Reject extra positional args in synth --emit-sketch (with --sample) and generation mode.
-    let sample_file = dir.join("samp.ndjson");
-    fs::write(&sample_file, "{\"x\":1}\n").unwrap();
-    let out_sk = dir.join("out.stsp");
-    let r_pos1 = run_stury(&[
-        "synth",
-        "--sample",
-        sample_file.to_str().unwrap(),
-        "--emit-sketch",
-        out_sk.to_str().unwrap(),
-        sample_file.to_str().unwrap(),
-    ]);
-    assert_eq!(r_pos1.status.code(), Some(2));
-    let r_pos2 = run_stury(&[
-        "synth",
-        "--schema",
-        schema_file.to_str().unwrap(),
-        sample_file.to_str().unwrap(),
-    ]);
-    assert_eq!(r_pos2.status.code(), Some(2));
 
     // 3. RFC 6901 ~1 / ~0 pointer unescaping in AnonRule::matches.
     let rule_ptr = AnonRule::parse_cli("/a~1b/c~0d=redact").unwrap();
     assert!(rule_ptr.matches(&[String::from("a/b"), String::from("c~d")]));
     assert!(!rule_ptr.matches(&[String::from("a"), String::from("b")]));
-    let mut ptr_anon = Anonymizer::new(
-        key,
-        AnonMode::Pseudonymize,
-        AnonymizeOptions {
-            rules: vec![rule_ptr],
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    let mut ptr_anon = mk_anon(&["/a~1b/c~0d=redact"]);
     let (ptr_out, _) = ptr_anon
         .anonymize_ndjson(br#"{"a/b":{"c~d":"secret"}}"#, false)
         .unwrap();
@@ -1013,50 +782,14 @@ fn rfc7464_limits_pointer_dups_toml_pattern_and_rules() {
 
     // 4. --dups refuse inside Drop and Redact container rules (NDJSON and CST).
     let dup_payload = br#"{"dropme":{"k":1,"k":2},"ok":true}"#;
-    let mut drop_anon = Anonymizer::new(
-        key,
-        AnonMode::Pseudonymize,
-        AnonymizeOptions {
-            rules: vec![AnonRule::parse_cli("dropme=drop").unwrap()],
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    assert!(drop_anon.anonymize_ndjson(dup_payload, true).is_err());
-    assert!(
-        drop_anon
-            .anonymize_cst(dup_payload, FormatId::Json, true)
-            .is_err()
-    );
-    let mut redact_anon = Anonymizer::new(
-        key,
-        AnonMode::Pseudonymize,
-        AnonymizeOptions {
-            rules: vec![AnonRule::parse_cli("dropme=redact").unwrap()],
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    assert!(redact_anon.anonymize_ndjson(dup_payload, true).is_err());
-    assert!(
-        redact_anon
-            .anonymize_cst(dup_payload, FormatId::Json, true)
-            .is_err()
-    );
+    for rule in ["dropme=drop", "dropme=redact"] {
+        let mut a = mk_anon(&[rule]);
+        assert!(a.anonymize_ndjson(dup_payload, true).is_err());
+        assert!(a.anonymize_cst(dup_payload, FormatId::Json, true).is_err());
+    }
 
     // 5. TOML native date-shift emits unquoted native TOML date/datetime literal.
-    let mut toml_anon = Anonymizer::new(
-        key,
-        AnonMode::Pseudonymize,
-        AnonymizeOptions {
-            rules: vec![
-                AnonRule::parse_cli("d=date-shift:30").unwrap(),
-                AnonRule::parse_cli("ts=date-shift:30").unwrap(),
-            ],
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    let mut toml_anon = mk_anon(&["d=date-shift:30", "ts=date-shift:30"]);
     let (toml_out, _) = toml_anon
         .anonymize_cst(
             b"d = 2024-05-10\nts = 2024-05-10T12:30:00Z\n",
@@ -1074,157 +807,112 @@ fn rfc7464_limits_pointer_dups_toml_pattern_and_rules() {
 
     // 6. Shorthand class ranges rejected consistently on both sides; trailing '-' allowed.
     let mut rng = SplitMix64::new(42);
-    assert!(generate_pattern(r"[\d-9]", &mut rng, 128, 16).is_err());
-    assert!(generate_pattern(r"[\w-z]", &mut rng, 128, 16).is_err());
-    assert!(generate_pattern(r"[\s-z]", &mut rng, 128, 16).is_err());
-    assert!(generate_pattern(r"[a-\s]", &mut rng, 128, 16).is_err());
-    assert!(generate_pattern(r"[a-\d]", &mut rng, 128, 16).is_err());
-    assert!(generate_pattern(r"[a-\w]", &mut rng, 128, 16).is_err());
-    assert!(generate_pattern(r"[\d-]", &mut rng, 128, 16).is_ok());
-    assert!(generate_pattern(r"[\s-]", &mut rng, 128, 16).is_ok());
+    for bad in [
+        r"[\d-9]", r"[\w-z]", r"[\s-z]", r"[a-\s]", r"[a-\d]", r"[a-\w]",
+    ] {
+        assert!(generate_pattern(bad, &mut rng, 128, 16).is_err(), "{bad}");
+    }
+    for ok in [r"[\d-]", r"[\s-]"] {
+        assert!(generate_pattern(ok, &mut rng, 128, 16).is_ok(), "{ok}");
+    }
 
     // 7. parse_rules_toml rejects empty path and trailing junk; handles basic escapes.
-    assert!(parse_rules_toml("[[rule]]\npath = \"\"\nclass = \"redact\"\n").is_err());
-    assert!(parse_rules_toml("[[rule]]\npath = \"a\" + \"b\"\nclass = \"redact\"\n").is_err());
-    assert!(parse_rules_toml("[[rule]]\npath = 'a' extra\nclass = \"redact\"\n").is_err());
+    for bad in [
+        "[[rule]]\npath = \"\"\nclass = \"redact\"\n",
+        "[[rule]]\npath = \"a\" + \"b\"\nclass = \"redact\"\n",
+        "[[rule]]\npath = 'a' extra\nclass = \"redact\"\n",
+    ] {
+        assert!(parse_rules_toml(bad).is_err(), "{bad}");
+    }
     let parsed_rules =
         parse_rules_toml("[[rule]]\npath = \"a\\\"b\\\\c\"\nclass = \"redact\"\n").unwrap();
     assert_eq!(parsed_rules[0].pattern, "a\"b\\c");
 
     // 8. Empty CSV emits salt_tag warning on stderr.
-    let empty_csv = dir.join("empty.csv");
-    fs::write(&empty_csv, "").unwrap();
-    let r_empty = run_stury(&[
-        "anonymize",
-        "--seed",
-        "7",
-        "--salt-key",
-        "rot-2026",
-        empty_csv.to_str().unwrap(),
-    ]);
-    assert!(r_empty.status.success());
-    let empty_err = String::from_utf8_lossy(&r_empty.stderr);
+    let empty_csv = dir.write_s("empty.csv", "");
+    let r_empty = cli_ok_raw(
+        &[
+            "anonymize",
+            "--seed",
+            "7",
+            "--salt-key",
+            "rot-2026",
+            &empty_csv,
+        ],
+        None,
+    );
+    let empty_err = stderr_str(&r_empty);
     assert!(empty_err.contains("salt tag configured"), "{empty_err}");
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn dup_cst_detect_ptr_synth_bounds_privacy_flags_and_strict_params() {
-    use stury::model::cst::FormatId;
     use stury::ops::anonymize::{AnonClass, parse_rules_toml};
     use stury::ops::schema::{EmptyResolver, SchemaLoadOptions, parse_json_schema};
     use stury::ops::synth::{SynthOptions, SynthSource, generate_ndjson};
 
-    let dir = temp_dir("dup_cst_bounds");
-    let key = b"0123456789abcdef0123456789abcdef";
+    let dir = TempDir::new("dup_cst_bounds");
 
     // 1. Duplicate YAML (and INI/Dotenv/Properties) keys in anonymize_cst:
     //    --dups refuse rejects, and non-refuse anonymizes ALL occurrences.
-    let mut dup_anon = Anonymizer::new(
-        key,
-        AnonMode::Pseudonymize,
-        AnonymizeOptions {
-            rules: vec![AnonRule::parse_cli("email=email").unwrap()],
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    let yaml_dup = b"email: first@secret.example\nemail: second@secret.example\n";
-    assert!(
-        dup_anon
-            .anonymize_cst(yaml_dup, FormatId::Yaml, true)
-            .is_err()
-    );
-    let (yaml_out, yaml_rep) = dup_anon
-        .anonymize_cst(yaml_dup, FormatId::Yaml, false)
-        .unwrap();
-    let yaml_s = String::from_utf8(yaml_out).unwrap();
-    assert!(!yaml_s.contains("first@secret.example"), "{yaml_s}");
-    assert!(!yaml_s.contains("second@secret.example"), "{yaml_s}");
-    assert_eq!(yaml_s.matches(".invalid").count(), 2, "{yaml_s}");
-    assert!(
-        yaml_rep
-            .fields
-            .iter()
-            .any(|f| f.path == "email" && f.transformed == 2),
-        "{yaml_rep:?}"
-    );
-
-    let ini_dup = b"email = one@secret.example\nemail = two@secret.example\n";
-    assert!(
-        dup_anon
-            .anonymize_cst(ini_dup, FormatId::Ini, true)
-            .is_err()
-    );
-    let (ini_out, _) = dup_anon
-        .anonymize_cst(ini_dup, FormatId::Ini, false)
-        .unwrap();
-    let ini_s = String::from_utf8(ini_out).unwrap();
-    assert!(!ini_s.contains("one@secret.example"), "{ini_s}");
-    assert!(!ini_s.contains("two@secret.example"), "{ini_s}");
-
-    let env_dup = b"email=one@secret.example\nemail=two@secret.example\n";
-    assert!(
-        dup_anon
-            .anonymize_cst(env_dup, FormatId::Dotenv, true)
-            .is_err()
-    );
-    let (env_out, _) = dup_anon
-        .anonymize_cst(env_dup, FormatId::Dotenv, false)
-        .unwrap();
-    let env_s = String::from_utf8(env_out).unwrap();
-    assert!(!env_s.contains("one@secret.example"), "{env_s}");
-    assert!(!env_s.contains("two@secret.example"), "{env_s}");
-
-    let prop_dup = b"email=one@secret.example\nemail=two@secret.example\n";
-    assert!(
-        dup_anon
-            .anonymize_cst(prop_dup, FormatId::Properties, true)
-            .is_err()
-    );
-    let (prop_out, _) = dup_anon
-        .anonymize_cst(prop_dup, FormatId::Properties, false)
-        .unwrap();
-    let prop_s = String::from_utf8(prop_out).unwrap();
-    assert!(!prop_s.contains("one@secret.example"), "{prop_s}");
-    assert!(!prop_s.contains("two@secret.example"), "{prop_s}");
+    let mut dup_anon = mk_anon(&["email=email"]);
+    for (fmt, payload, check_count) in [
+        (
+            FormatId::Yaml,
+            &b"email: first@secret.example\nemail: second@secret.example\n"[..],
+            true,
+        ),
+        (
+            FormatId::Ini,
+            b"email = one@secret.example\nemail = two@secret.example\n",
+            false,
+        ),
+        (
+            FormatId::Dotenv,
+            b"email=one@secret.example\nemail=two@secret.example\n",
+            false,
+        ),
+        (
+            FormatId::Properties,
+            b"email=one@secret.example\nemail=two@secret.example\n",
+            false,
+        ),
+    ] {
+        assert!(dup_anon.anonymize_cst(payload, fmt, true).is_err());
+        let (out, rep) = dup_anon.anonymize_cst(payload, fmt, false).unwrap();
+        let s = String::from_utf8(out).unwrap();
+        assert!(!s.contains("secret.example"), "{fmt:?}: {s}");
+        if check_count {
+            assert_eq!(s.matches(".invalid").count(), 2, "{s}");
+            assert!(
+                rep.fields
+                    .iter()
+                    .any(|f| f.path == "email" && f.transformed == 2),
+                "{rep:?}"
+            );
+        }
+    }
 
     // 2. --detect handles keys containing '.', '/', and '~' via RFC 6901 pointers.
-    let dotted_file = dir.join("dotted.json");
-    fs::write(
-        &dotted_file,
+    let dotted_file = dir.write_s(
+        "dotted.json",
         r#"{"user.email":"alice@corp.com","example.com/email":"placeholder"}"#,
-    )
-    .unwrap();
-    let r_det = run_stury(&[
-        "anonymize",
-        "--seed",
-        "42",
-        "--detect",
-        dotted_file.to_str().unwrap(),
-    ]);
-    assert!(
-        r_det.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&r_det.stderr)
     );
-    let det_out = String::from_utf8(r_det.stdout).unwrap();
+    let det_out = cli_ok(
+        &["anonymize", "--seed", "42", "--detect", &dotted_file],
+        None,
+    );
     assert!(!det_out.contains("alice@corp.com"), "{det_out}");
     assert!(!det_out.contains("\"placeholder\""), "{det_out}");
     assert_eq!(det_out.matches(".invalid").count(), 2, "{det_out}");
 
     // 3. --detect fails closed with exit 2 on unsupported formats (e.g., CSV).
-    let csv_file = dir.join("pii.csv");
-    fs::write(&csv_file, "email\nalice@corp.com\n").unwrap();
-    let r_det_csv = run_stury(&[
-        "anonymize",
-        "--seed",
-        "42",
-        "--detect",
-        csv_file.to_str().unwrap(),
-    ]);
-    assert_eq!(r_det_csv.status.code(), Some(2));
+    let csv_file = dir.write_s("pii.csv", "email\nalice@corp.com\n");
+    let r_det_csv = cli_expect_raw(
+        &["anonymize", "--seed", "42", "--detect", &csv_file],
+        None,
+        2,
+    );
     assert!(!String::from_utf8_lossy(&r_det_csv.stdout).contains("alice@corp.com"));
 
     // 4. Constraint::Numeric with maximum < 0 and omitted minimum generates values <= maximum.
@@ -1243,8 +931,7 @@ fn dup_cst_detect_ptr_synth_bounds_privacy_flags_and_strict_params() {
         },
     )
     .unwrap();
-    let neg_txt = String::from_utf8(neg_bytes).unwrap();
-    for line in neg_txt.lines() {
+    for line in String::from_utf8(neg_bytes).unwrap().lines() {
         let n: i64 = line
             .split("\"n\":")
             .nth(1)
@@ -1270,41 +957,35 @@ fn dup_cst_detect_ptr_synth_bounds_privacy_flags_and_strict_params() {
     // 5. SynthProfile::decode rejects kll_samples/categories tag=1 when header flag is clear.
     let mut inf = SchemaInferrer::new(InferOptions::default());
     inf.observe_ndjson(br#"{"cat":"secret","v":1.5}"#).unwrap();
-    let mut prof_kll_bytes = SynthProfile::from_inferrer(&inf, false, true).encode();
-    assert!(SynthProfile::decode(&prof_kll_bytes).is_ok());
-    prof_kll_bytes[6] &= !1; // clear includes_kll bit while kll_samples payload remains
-    assert!(SynthProfile::decode(&prof_kll_bytes).is_err());
-
-    let mut prof_cat_bytes = SynthProfile::from_inferrer(&inf, true, false).encode();
-    assert!(SynthProfile::decode(&prof_cat_bytes).is_ok());
-    prof_cat_bytes[6] &= !2; // clear includes_categories bit while categories payload remains
-    assert!(SynthProfile::decode(&prof_cat_bytes).is_err());
+    for (inc_cat, inc_kll, mask) in [(false, true, !1u8), (true, false, !2u8)] {
+        let mut bytes = SynthProfile::from_inferrer(&inf, inc_cat, inc_kll).encode();
+        assert!(SynthProfile::decode(&bytes).is_ok());
+        bytes[6] &= mask;
+        assert!(SynthProfile::decode(&bytes).is_err());
+    }
 
     // 6. AnonClass::parse rejects parameters on parameterless classes; parse_rules_toml rejects unused options.
-    assert!(AnonClass::parse("email:foo").is_err());
-    assert!(AnonClass::parse("redact:123").is_err());
-    assert!(AnonClass::parse("keep:yes").is_err());
-    assert!(AnonClass::parse("token:abc").is_err());
-    assert!(AnonClass::parse("ipv4:24").is_err());
-    assert!(parse_rules_toml("[[rule]]\npath = \"a\"\nclass = \"email\"\nwidth = 10\n").is_err());
-    assert!(parse_rules_toml("[[rule]]\npath = \"a\"\nclass = \"email\"\nrel = 0.1\n").is_err());
-    assert!(
-        parse_rules_toml("[[rule]]\npath = \"a\"\nclass = \"redact\"\nmax_days = 7\n").is_err()
-    );
-    assert!(
-        parse_rules_toml("[[rule]]\npath = \"a\"\nclass = \"email\"\npreserve_prefix = 16\n")
-            .is_err()
-    );
-    assert!(
-        parse_rules_toml("[[rule]]\npath = \"a\"\nclass = \"email\"\nfull_ip_space = true\n")
-            .is_err()
-    );
-    assert!(
-        parse_rules_toml("[[rule]]\npath = \"a\"\nclass = \"email\"\nphone_full_hash = true\n")
-            .is_err()
-    );
-    // Single-quoted literal TOML string rejects unescaped control characters.
-    assert!(parse_rules_toml("[[rule]]\npath = 'a\x01b'\nclass = \"redact\"\n").is_err());
+    for bad in [
+        "email:foo",
+        "redact:123",
+        "keep:yes",
+        "token:abc",
+        "ipv4:24",
+    ] {
+        assert!(AnonClass::parse(bad).is_err(), "{bad}");
+    }
+    for bad_toml in [
+        "[[rule]]\npath = \"a\"\nclass = \"email\"\nwidth = 10\n",
+        "[[rule]]\npath = \"a\"\nclass = \"email\"\nrel = 0.1\n",
+        "[[rule]]\npath = \"a\"\nclass = \"redact\"\nmax_days = 7\n",
+        "[[rule]]\npath = \"a\"\nclass = \"email\"\npreserve_prefix = 16\n",
+        "[[rule]]\npath = \"a\"\nclass = \"email\"\nfull_ip_space = true\n",
+        "[[rule]]\npath = \"a\"\nclass = \"email\"\nphone_full_hash = true\n",
+        // Single-quoted literal TOML string rejects unescaped control characters.
+        "[[rule]]\npath = 'a\x01b'\nclass = \"redact\"\n",
+    ] {
+        assert!(parse_rules_toml(bad_toml).is_err(), "{bad_toml}");
+    }
 
     // 7. RFC 6901 empty-key pointer segments ("/" -> [""], "/a//b" -> ["a", "", "b"]).
     let root_empty = AnonRule::parse_cli("/=redact").unwrap();
@@ -1314,84 +995,56 @@ fn dup_cst_detect_ptr_synth_bounds_privacy_flags_and_strict_params() {
     assert!(mid_empty.matches(&[String::from("a"), String::from(""), String::from("b")]));
     assert!(!mid_empty.matches(&[String::from("a"), String::from("b")]));
 
-    let mut empty_ptr_anon = Anonymizer::new(
-        key,
-        AnonMode::Pseudonymize,
-        AnonymizeOptions {
-            rules: vec![root_empty, mid_empty],
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    let mut empty_ptr_anon = mk_anon(&["/=redact", "/a//b=redact"]);
     let (ep_out, _) = empty_ptr_anon
         .anonymize_ndjson(br#"{"":"s1","a":{"":{"b":"s2"}}}"#, false)
         .unwrap();
     let ep_s = String::from_utf8(ep_out).unwrap();
-    assert!(!ep_s.contains("s1"), "{ep_s}");
-    assert!(!ep_s.contains("s2"), "{ep_s}");
+    assert!(!ep_s.contains("s1") && !ep_s.contains("s2"), "{ep_s}");
     assert_eq!(ep_s.matches("[REDACTED]").count(), 2, "{ep_s}");
 
     // 8. Length-prefixed scope prevents delimiter ambiguity in per-field/salt tags.
-    let mut s_anon1 = Anonymizer::new(
-        key,
-        AnonMode::Pseudonymize,
-        AnonymizeOptions {
-            rules: vec![AnonRule::parse_cli("/*=token").unwrap()],
-            per_field: true,
-            salt_tag: Some(String::from("a|b")),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    let mut s_anon2 = Anonymizer::new(
-        key,
-        AnonMode::Pseudonymize,
-        AnonymizeOptions {
-            rules: vec![AnonRule::parse_cli("/*=token").unwrap()],
-            per_field: true,
-            salt_tag: Some(String::from("a")),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    let (o1, _) = s_anon1.anonymize_ndjson(br#"{"c":"v"}"#, false).unwrap();
-    let (o2, _) = s_anon2.anonymize_ndjson(br#"{"b|c":"v"}"#, false).unwrap();
-    let t1 = String::from_utf8(o1).unwrap();
-    let t2 = String::from_utf8(o2).unwrap();
+    let mk_salt = |salt: &str| {
+        Anonymizer::new(
+            TEST_KEY,
+            AnonMode::Pseudonymize,
+            AnonymizeOptions {
+                rules: vec![AnonRule::parse_cli("/*=token").unwrap()],
+                per_field: true,
+                salt_tag: Some(salt.into()),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+    let (o1, _) = mk_salt("a|b")
+        .anonymize_ndjson(br#"{"c":"v"}"#, false)
+        .unwrap();
+    let (o2, _) = mk_salt("a")
+        .anonymize_ndjson(br#"{"b|c":"v"}"#, false)
+        .unwrap();
+    let (t1, t2) = (
+        String::from_utf8(o1).unwrap(),
+        String::from_utf8(o2).unwrap(),
+    );
     assert_ne!(
         t1.split("anon_").nth(1).unwrap().split('"').next(),
         t2.split("anon_").nth(1).unwrap().split('"').next(),
     );
 
     // 9. anonymize --help documents exit code 130.
-    let r_help = run_stury(&["anonymize", "--help"]);
-    assert!(r_help.status.success());
-    let help_s = String::from_utf8(r_help.stdout).unwrap();
-    assert!(help_s.contains("130"), "{help_s}");
-
-    let _ = fs::remove_dir_all(&dir);
+    cli_ok_contains(&["anonymize", "--help"], None, &["130"]);
 }
 
 #[test]
 fn lua_dups_toml_bool_overrides_zero_exclusive_max_ipv6_and_paths() {
-    use stury::model::cst::FormatId;
     use stury::ops::anonymize::{AnonClass, AnonymizeError, Detector, parse_rules_toml};
     use stury::ops::schema::{EmptyResolver, SchemaLoadOptions, parse_json_schema};
     use stury::ops::synth::{SynthOptions, SynthSource, generate_ndjson};
 
-    let key = b"0123456789abcdef0123456789abcdef";
-
     // 1. Duplicate Lua table keys in anonymize_cst:
     //    --dups refuse rejects, and non-refuse rewrites ALL occurrences.
-    let mut dup_anon = Anonymizer::new(
-        key,
-        AnonMode::Pseudonymize,
-        AnonymizeOptions {
-            rules: vec![AnonRule::parse_cli("email=email").unwrap()],
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    let mut dup_anon = mk_anon(&["email=email"]);
     let lua_dup =
         b"return { email = \"first@secret.example\", email = \"second@secret.example\" }\n";
     assert_eq!(
@@ -1415,14 +1068,14 @@ fn lua_dups_toml_bool_overrides_zero_exclusive_max_ipv6_and_paths() {
 
     // 2. parse_rules_toml tracks full_ip_space / phone_full_hash as Option<bool>
     //    and unquote_toml_str rejects DEL (0x7f).
-    assert!(
-        parse_rules_toml("[[rule]]\npath = \"a\"\nclass = \"email\"\nfull_ip_space = false\n")
-            .is_err()
-    );
-    assert!(
-        parse_rules_toml("[[rule]]\npath = \"a\"\nclass = \"email\"\nphone_full_hash = false\n")
-            .is_err()
-    );
+    for bad in [
+        "[[rule]]\npath = \"a\"\nclass = \"email\"\nfull_ip_space = false\n",
+        "[[rule]]\npath = \"a\"\nclass = \"email\"\nphone_full_hash = false\n",
+        "[[rule]]\npath = 'a\x7fb'\nclass = \"redact\"\n",
+        "[[rule]]\npath = \"a\x7fb\"\nclass = \"redact\"\n",
+    ] {
+        assert!(parse_rules_toml(bad).is_err(), "{bad}");
+    }
     let phone_rules = parse_rules_toml(
         "[[rule]]\npath = \"tel\"\nclass = \"phone-full\"\nphone_full_hash = false\n",
     )
@@ -1438,8 +1091,6 @@ fn lua_dups_toml_bool_overrides_zero_exclusive_max_ipv6_and_paths() {
             full_ip_space: false,
         }
     );
-    assert!(parse_rules_toml("[[rule]]\npath = 'a\x7fb'\nclass = \"redact\"\n").is_err());
-    assert!(parse_rules_toml("[[rule]]\npath = \"a\x7fb\"\nclass = \"redact\"\n").is_err());
 
     // 3. Constraint::Numeric with exclusiveMaximum: 0 and omitted minimum never emits 0 / 0.00.
     let zero_exc_schema = parse_json_schema(
@@ -1457,8 +1108,7 @@ fn lua_dups_toml_bool_overrides_zero_exclusive_max_ipv6_and_paths() {
         },
     )
     .unwrap();
-    let z_txt = String::from_utf8(z_bytes).unwrap();
-    for line in z_txt.lines() {
+    for line in String::from_utf8(z_bytes).unwrap().lines() {
         let n: i64 = line
             .split("\"n\":")
             .nth(1)
@@ -1486,16 +1136,20 @@ fn lua_dups_toml_bool_overrides_zero_exclusive_max_ipv6_and_paths() {
     for bad in ["12:34:56", "09:15:00.123", "1:2:3", ":::"] {
         det.observe_str("t_bad", bad);
     }
-    det.observe_str("bad_time", "12:34:56");
-    det.observe_str("bad_ts", "09:15:00.123");
-    det.observe_str("bad_short", "1:2:3");
-    det.observe_str("bad_triple", ":::");
-    det.observe_str("bad_two_comp", "1:2::3::4");
-    det.observe_str("bad_long_grp", "12345::1");
-    det.observe_str("good_comp", "2001:db8::1");
-    det.observe_str("good_loop", "::1");
-    det.observe_str("good_v4map", "::ffff:192.0.2.1");
-    det.observe_str("good_full", "2001:0db8:0000:0000:0000:0000:0000:0001");
+    for (p, v) in [
+        ("bad_time", "12:34:56"),
+        ("bad_ts", "09:15:00.123"),
+        ("bad_short", "1:2:3"),
+        ("bad_triple", ":::"),
+        ("bad_two_comp", "1:2::3::4"),
+        ("bad_long_grp", "12345::1"),
+        ("good_comp", "2001:db8::1"),
+        ("good_loop", "::1"),
+        ("good_v4map", "::ffff:192.0.2.1"),
+        ("good_full", "2001:0db8:0000:0000:0000:0000:0000:0001"),
+    ] {
+        det.observe_str(p, v);
+    }
     let findings = det.findings();
     for f in &findings {
         assert!(
@@ -1513,15 +1167,7 @@ fn lua_dups_toml_bool_overrides_zero_exclusive_max_ipv6_and_paths() {
     }
 
     // 5. format_rule_path used consistently for FieldReport and DuplicateKey paths.
-    let mut ptr_anon = Anonymizer::new(
-        key,
-        AnonMode::Pseudonymize,
-        AnonymizeOptions {
-            rules: vec![AnonRule::parse_cli("/a.b=email").unwrap()],
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    let mut ptr_anon = mk_anon(&["/a.b=email"]);
     let (_, rep_nd) = ptr_anon
         .anonymize_ndjson(br#"{"a.b":"alice@corp.com"}"#, false)
         .unwrap();
@@ -1546,36 +1192,31 @@ fn lua_dups_toml_bool_overrides_zero_exclusive_max_ipv6_and_paths() {
 
 #[test]
 fn csv_rule_paths_and_entity_pointer() {
-    let dir = temp_dir("csv_rule_paths");
-    let csv = dir.join("data.csv");
-    fs::write(
-        &csv,
+    let dir = TempDir::new("csv_rule_paths");
+    let csv = dir.write_s(
+        "data.csv",
         "user.id,a.b,dt,drop.me\nu1,alice@corp.com,2024-06-01,x\nu2,bob@corp.com,2024-06-01,y\n",
-    )
-    .unwrap();
-    let report = dir.join("report.json");
-    let r = run_stury(&[
-        "anonymize",
-        "--seed",
-        "7",
-        "--per-entity-shift",
-        "/user.id",
-        "--rule",
-        "/a.b=email",
-        "--rule",
-        "dt=date-shift:100",
-        "--rule",
-        "/drop.me=drop",
-        "--report-file",
-        report.to_str().unwrap(),
-        csv.to_str().unwrap(),
-    ]);
-    assert!(
-        r.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&r.stderr)
     );
-    let out = String::from_utf8(r.stdout).unwrap();
+    let report = dir.path_s("report.json");
+    let out = cli_ok(
+        &[
+            "anonymize",
+            "--seed",
+            "7",
+            "--per-entity-shift",
+            "/user.id",
+            "--rule",
+            "/a.b=email",
+            "--rule",
+            "dt=date-shift:100",
+            "--rule",
+            "/drop.me=drop",
+            "--report-file",
+            &report,
+            &csv,
+        ],
+        None,
+    );
     let mut lines = out.lines();
     assert_eq!(lines.next(), Some("user.id,a.b,dt"), "{out}");
     let row1_dt = lines.next().unwrap().split(',').nth(2).unwrap();
@@ -1590,24 +1231,22 @@ fn csv_rule_paths_and_entity_pointer() {
     assert!(rep_text.contains("\"path\":\"/a.b\""), "{rep_text}");
     assert!(rep_text.contains("\"path\":\"/drop.me\""), "{rep_text}");
 
-    let dup_csv = dir.join("dup.csv");
-    fs::write(&dup_csv, "a.b,a.b\nx@y.com,z@w.com\n").unwrap();
-    let r_dup = run_stury(&[
-        "anonymize",
-        "--seed",
-        "7",
-        "--dups",
-        "refuse",
-        "--rule",
-        "/a.b=email",
-        dup_csv.to_str().unwrap(),
-    ]);
-    assert!(!r_dup.status.success());
-    let dup_err = String::from_utf8_lossy(&r_dup.stderr);
+    let dup_csv = dir.write_s("dup.csv", "a.b,a.b\nx@y.com,z@w.com\n");
+    let (_, dup_err) = cli_err(
+        &[
+            "anonymize",
+            "--seed",
+            "7",
+            "--dups",
+            "refuse",
+            "--rule",
+            "/a.b=email",
+            &dup_csv,
+        ],
+        None,
+    );
     assert!(
         dup_err.contains("duplicate key refused at /a.b"),
         "{dup_err}"
     );
-
-    let _ = fs::remove_dir_all(&dir);
 }

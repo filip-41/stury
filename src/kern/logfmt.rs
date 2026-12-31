@@ -86,6 +86,151 @@ struct RawClassMasks {
     has_ctrl: bool,
 }
 
+#[inline(always)]
+fn scan_tail_na_ctrl(bytes: &[u8]) -> (bool, bool) {
+    let mut na_acc = 0u8;
+    let mut ctrl = false;
+    for &b in bytes {
+        na_acc |= b;
+        if (b < 0x20 && b != b'\t' && b != b'\n') || b == 0x7F {
+            ctrl = true;
+        }
+    }
+    (na_acc >= 0x80, ctrl)
+}
+
+#[cfg(all(any(target_arch = "aarch64", target_arch = "x86_64"), not(miri)))]
+struct BatchScanState {
+    initial_in_quote: u64,
+    initial_odd_bs: u64,
+    prev_odd_bs: u64,
+    prev_in_quote: u64,
+    any_in_quote: u64,
+    bad_q_nl_all: u64,
+}
+
+#[cfg(all(any(target_arch = "aarch64", target_arch = "x86_64"), not(miri)))]
+impl BatchScanState {
+    #[inline(always)]
+    const fn new(carry: &BlockCarry) -> Self {
+        Self {
+            initial_in_quote: carry.prev_in_quote,
+            initial_odd_bs: carry.prev_odd_bs,
+            prev_odd_bs: carry.prev_odd_bs,
+            prev_in_quote: carry.prev_in_quote,
+            any_in_quote: 0,
+            bad_q_nl_all: 0,
+        }
+    }
+}
+
+#[cfg(all(any(target_arch = "aarch64", target_arch = "x86_64"), not(miri)))]
+#[inline(always)]
+fn step_fast_block64(
+    st: &mut BatchScanState,
+    masks: (u64, u64, u64, u64, u64),
+    tier: ClampedTier,
+    prefix_xor: impl FnOnce(u64) -> u64,
+) -> FastBlock64 {
+    let (q64, bs64, nl64, ws64, eq64) = masks;
+    let (saved_odd_bs, saved_in_quote) = (st.prev_odd_bs, st.prev_in_quote);
+    let mut unesc_quote = if (bs64 | saved_odd_bs) != 0 {
+        let (escaped, next_odd) = odd_backslash_escape(bs64, saved_odd_bs);
+        st.prev_odd_bs = next_odd;
+        q64 & !escaped
+    } else {
+        q64
+    };
+    let mut in_quote = prefix_xor(unesc_quote) ^ saved_in_quote;
+    let q_nl = in_quote & nl64;
+    if q_nl != 0 {
+        st.bad_q_nl_all |= q_nl;
+        let mut lc = BlockCarry {
+            prev_odd_bs: saved_odd_bs,
+            prev_in_quote: saved_in_quote,
+            non_ascii_acc: 0,
+        };
+        (unesc_quote, in_quote, _) =
+            resolve_quotes_per_line(q64, bs64, nl64, 64, u64::MAX, &mut lc, tier);
+        (st.prev_odd_bs, st.prev_in_quote) = (lc.prev_odd_bs, lc.prev_in_quote);
+    } else {
+        st.prev_in_quote = ((in_quote as i64) >> 63) as u64;
+    }
+    st.any_in_quote |= in_quote;
+    let not_in_q = !in_quote;
+    FastBlock64 {
+        raw_quote: q64,
+        unesc_quote,
+        bs_mask: bs64,
+        unq_ws: ws64 & not_in_q,
+        unq_nl: nl64,
+        unq_eq: eq64 & not_in_q,
+    }
+}
+
+#[cfg(all(any(target_arch = "aarch64", target_arch = "x86_64"), not(miri)))]
+#[inline(always)]
+fn finalize_batch_anom(
+    src: &[u8],
+    blocks: &[FastBlock64],
+    carry: &mut BlockCarry,
+    st: BatchScanState,
+    flags: (bool, bool, bool, bool),
+    validate_crlf: impl FnOnce() -> bool,
+) -> (usize, u64) {
+    let (has_non_ascii, has_ctrl, has_tab, has_cr) = flags;
+    if has_non_ascii {
+        carry.non_ascii_acc |= 0x80;
+    }
+    (carry.prev_odd_bs, carry.prev_in_quote) = (st.prev_odd_bs, st.prev_in_quote);
+    let tab_in_q = (st.any_in_quote != 0) & has_tab;
+    let bad_cr = if has_cr && st.bad_q_nl_all == 0 && !has_ctrl && !tab_in_q {
+        validate_crlf()
+    } else {
+        false
+    };
+    let anom_mask = if has_ctrl | (st.bad_q_nl_all != 0) | bad_cr | tab_in_q {
+        compute_anom_mask_exact(
+            src,
+            blocks.len(),
+            blocks,
+            st.initial_in_quote,
+            st.initial_odd_bs,
+        )
+    } else {
+        0
+    };
+    (blocks.len(), anom_mask)
+}
+
+#[cfg(all(any(target_arch = "aarch64", target_arch = "x86_64"), not(miri)))]
+#[inline(always)]
+fn step_crlf_block(
+    blk: &FastBlock64,
+    in_q: u64,
+    cr64: Option<u64>,
+    prev_cr: &mut u64,
+    prev_in_q: &mut u64,
+) -> bool {
+    if *prev_cr != 0 {
+        if (blk.unq_nl & 1) == 0 {
+            return true;
+        }
+        *prev_cr = 0;
+    }
+    if let Some(cr64) = cr64 {
+        if (cr64 & in_q) != 0 {
+            return true;
+        }
+        if ((cr64 & !(1u64 << 63)) & !(blk.unq_nl >> 1)) != 0 {
+            return true;
+        }
+        *prev_cr = cr64 >> 63;
+    }
+    *prev_in_q = ((in_q as i64) >> 63) as u64;
+    false
+}
+
 /// Branchless 8-instruction odd-length backslash run resolver.
 ///
 /// Returns `(escaped_bits, next_prev_odd_bs)`.
@@ -168,16 +313,7 @@ fn scan_block_64_portable(block: &[u8; 64], valid_lanes: u32) -> RawClassMasks {
     if valid_lanes < 64 {
         let valid_mask = (1u64 << valid_lanes) - 1;
         let start = (valid_lanes as usize) & !7;
-        let mut i = start;
-        while i < valid_lanes as usize {
-            let b = block[i];
-            if b >= 0x80 {
-                non_ascii_acc |= 0x80;
-            } else if (b < 0x20 && b != b'\t' && b != b'\n') || b == 0x7F {
-                ctrl_acc |= 0x80;
-            }
-            i += 1;
-        }
+        let (tail_na, tail_ctrl) = scan_tail_na_ctrl(&block[start..valid_lanes as usize]);
         return RawClassMasks {
             q: q & valid_mask,
             bs: bs & valid_mask,
@@ -185,8 +321,8 @@ fn scan_block_64_portable(block: &[u8; 64], valid_lanes: u32) -> RawClassMasks {
             eq: eq & valid_mask,
             ws: ws & valid_mask,
             tab: tab & valid_mask,
-            non_ascii: non_ascii_acc != 0,
-            has_ctrl: ctrl_acc != 0,
+            non_ascii: (non_ascii_acc != 0) | tail_na,
+            has_ctrl: (ctrl_acc != 0) | tail_ctrl,
         };
     }
 
@@ -310,18 +446,7 @@ mod neon {
             let ctrl = vmaxvq_u8(vorrq_u8(vorrq_u8(bad0, bad1), vorrq_u8(bad2, bad3))) != 0;
             (na, ctrl)
         } else {
-            let mut na_acc = 0u8;
-            let mut ctrl = false;
-            let mut i = 0usize;
-            while i < valid_lanes as usize {
-                let b = block[i];
-                na_acc |= b;
-                if (b < 0x20 && b != b'\t' && b != b'\n') || b == 0x7F {
-                    ctrl = true;
-                }
-                i += 1;
-            }
-            (na_acc >= 0x80, ctrl)
+            super::scan_tail_na_ctrl(&block[..valid_lanes as usize])
         };
 
         RawClassMasks {
@@ -370,12 +495,7 @@ mod neon {
         let mut ctrl_all = vdupq_n_u8(0);
         let mut tab_all = vdupq_n_u8(0);
         let mut cr_all = vdupq_n_u8(0);
-        let mut any_in_quote = 0u64;
-        let mut bad_q_nl_all = 0u64;
-        let initial_in_quote = carry.prev_in_quote;
-        let initial_odd_bs = carry.prev_odd_bs;
-        let mut prev_odd_bs = initial_odd_bs;
-        let mut prev_in_quote = initial_in_quote;
+        let mut st = super::BatchScanState::new(carry);
         let ptr = src.as_ptr();
 
         let mut i = 0usize;
@@ -448,84 +568,27 @@ mod neon {
                 vorrq_u8(vorrq_u8(bad0, bad1), vorrq_u8(bad2, bad3)),
             );
 
-            let saved_odd_bs = prev_odd_bs;
-            let saved_in_quote = prev_in_quote;
-            let mut unesc_quote = if (bs64 | prev_odd_bs) != 0 {
-                let (escaped, next_odd) = super::odd_backslash_escape(bs64, prev_odd_bs);
-                prev_odd_bs = next_odd;
-                q64 & !escaped
-            } else {
-                q64
-            };
-            let mut in_quote = (vmull_p64(unesc_quote, u64::MAX) as u64) ^ prev_in_quote;
-            let q_nl = in_quote & nl64;
-            if q_nl != 0 {
-                bad_q_nl_all |= q_nl;
-                let mut local_carry = super::BlockCarry {
-                    prev_odd_bs: saved_odd_bs,
-                    prev_in_quote: saved_in_quote,
-                    non_ascii_acc: 0,
-                };
-                let (ru, ri, _) = super::resolve_quotes_per_line(
-                    q64,
-                    bs64,
-                    nl64,
-                    64,
-                    u64::MAX,
-                    &mut local_carry,
-                    super::ClampedTier(super::IsaTier::Arm64Neon),
-                );
-                unesc_quote = ru;
-                in_quote = ri;
-                prev_odd_bs = local_carry.prev_odd_bs;
-                prev_in_quote = local_carry.prev_in_quote;
-            } else {
-                prev_in_quote = ((in_quote as i64) >> 63) as u64;
-            }
-            any_in_quote |= in_quote;
-            let not_in_q = !in_quote;
-
-            out[i] = super::FastBlock64 {
-                raw_quote: q64,
-                unesc_quote,
-                bs_mask: bs64,
-                unq_ws: ws64 & not_in_q,
-                unq_nl: nl64,
-                unq_eq: eq64 & not_in_q,
-            };
+            out[i] = super::step_fast_block64(
+                &mut st,
+                (q64, bs64, nl64, ws64, eq64),
+                super::ClampedTier(super::IsaTier::Arm64Neon),
+                // SAFETY: `neon` + `aes` enabled by caller.
+                |u| unsafe { prefix_xor_64_pmull(u) },
+            );
             i += 1;
         }
 
-        if vmaxvq_u8(or_all) >= 0x80 {
-            carry.non_ascii_acc |= 0x80;
-        }
-        carry.prev_odd_bs = prev_odd_bs;
-        carry.prev_in_quote = prev_in_quote;
-        let has_ctrl = vmaxvq_u8(ctrl_all) != 0;
-        let has_tab = vmaxvq_u8(tab_all) != 0;
-        let has_cr = vmaxvq_u8(cr_all) != 0;
-        let bad_cr =
-            if has_cr && bad_q_nl_all == 0 && !has_ctrl && !((any_in_quote != 0) && has_tab) {
-                // SAFETY: `neon` + `aes` guaranteed by caller.
-                unsafe {
-                    validate_batch_crlf_neon(src, max_blocks, &out[..max_blocks], initial_in_quote)
-                }
-            } else {
-                false
-            };
-        let has_anom = has_ctrl | (bad_q_nl_all != 0) | bad_cr | ((any_in_quote != 0) & has_tab);
-        let anom_mask = if has_anom {
-            super::compute_anom_mask_exact(
-                src,
-                max_blocks,
-                &out[..max_blocks],
-                initial_in_quote,
-                initial_odd_bs,
-            )
-        } else {
-            0
-        };
-        (max_blocks, anom_mask)
+        let init_q = st.initial_in_quote;
+        let flags = (
+            vmaxvq_u8(or_all) >= 0x80,
+            vmaxvq_u8(ctrl_all) != 0,
+            vmaxvq_u8(tab_all) != 0,
+            vmaxvq_u8(cr_all) != 0,
+        );
+        super::finalize_batch_anom(src, &out[..max_blocks], carry, st, flags, || {
+            // SAFETY: `neon` + `aes` guaranteed by caller.
+            unsafe { validate_batch_crlf_neon(src, max_blocks, &out[..max_blocks], init_q) }
+        })
     }
 
     /// Validates that every `\r` in a NEON batch occurs outside quotes and is immediately followed
@@ -556,23 +619,14 @@ mod neon {
             let r3 = vceqq_u8(c3, vcr);
             let blk = &blocks[i];
             let in_q = (vmull_p64(blk.unesc_quote, u64::MAX) as u64) ^ prev_in_q;
-            if prev_cr != 0 {
-                if (blk.unq_nl & 1) == 0 {
-                    return true;
-                }
-                prev_cr = 0;
+            let cr64 = if vmaxvq_u8(vorrq_u8(vorrq_u8(r0, r1), vorrq_u8(r2, r3))) != 0 {
+                Some(movemask_64_deinterleaved(r0, r1, r2, r3))
+            } else {
+                None
+            };
+            if super::step_crlf_block(blk, in_q, cr64, &mut prev_cr, &mut prev_in_q) {
+                return true;
             }
-            if vmaxvq_u8(vorrq_u8(vorrq_u8(r0, r1), vorrq_u8(r2, r3))) != 0 {
-                let cr64 = movemask_64_deinterleaved(r0, r1, r2, r3);
-                if (cr64 & in_q) != 0 {
-                    return true;
-                }
-                if ((cr64 & !(1u64 << 63)) & !(blk.unq_nl >> 1)) != 0 {
-                    return true;
-                }
-                prev_cr = cr64 >> 63;
-            }
-            prev_in_q = ((in_q as i64) >> 63) as u64;
             i += 1;
         }
         prev_cr != 0 && src.get(max_blocks * 64) != Some(&b'\n')
@@ -672,18 +726,7 @@ mod x86 {
             let ctrl = _mm256_testz_si256(bad_or, bad_or) == 0;
             (na, ctrl)
         } else {
-            let mut na_acc = 0u8;
-            let mut ctrl = false;
-            let mut i = 0usize;
-            while i < valid_lanes as usize {
-                let b = block[i];
-                na_acc |= b;
-                if (b < 0x20 && b != b'\t' && b != b'\n') || b == 0x7F {
-                    ctrl = true;
-                }
-                i += 1;
-            }
-            (na_acc >= 0x80, ctrl)
+            super::scan_tail_na_ctrl(&block[..valid_lanes as usize])
         };
 
         RawClassMasks {
@@ -731,12 +774,7 @@ mod x86 {
         let mut ctrl_all = _mm256_setzero_si256();
         let mut tab_all = _mm256_setzero_si256();
         let mut cr_all = _mm256_setzero_si256();
-        let mut any_in_quote = 0u64;
-        let mut bad_q_nl_all = 0u64;
-        let initial_in_quote = carry.prev_in_quote;
-        let initial_odd_bs = carry.prev_odd_bs;
-        let mut prev_odd_bs = initial_odd_bs;
-        let mut prev_in_quote = initial_in_quote;
+        let mut st = super::BatchScanState::new(carry);
         let ptr = src.as_ptr();
 
         let mut i = 0usize;
@@ -790,85 +828,27 @@ mod x86 {
             let bad1 = _mm256_or_si256(_mm256_andnot_si256(ok1, lt1), _mm256_cmpeq_epi8(v1, vdel));
             ctrl_all = _mm256_or_si256(ctrl_all, _mm256_or_si256(bad0, bad1));
 
-            let saved_odd_bs = prev_odd_bs;
-            let saved_in_quote = prev_in_quote;
-            let mut unesc_quote = if (bs64 | prev_odd_bs) != 0 {
-                let (escaped, next_odd) = super::odd_backslash_escape(bs64, prev_odd_bs);
-                prev_odd_bs = next_odd;
-                q64 & !escaped
-            } else {
-                q64
-            };
-            // SAFETY: `pclmulqdq` enabled by target feature.
-            let mut in_quote = unsafe { prefix_xor_64_clmul(unesc_quote) } ^ prev_in_quote;
-            let q_nl = in_quote & nl64;
-            if q_nl != 0 {
-                bad_q_nl_all |= q_nl;
-                let mut local_carry = super::BlockCarry {
-                    prev_odd_bs: saved_odd_bs,
-                    prev_in_quote: saved_in_quote,
-                    non_ascii_acc: 0,
-                };
-                let (ru, ri, _) = super::resolve_quotes_per_line(
-                    q64,
-                    bs64,
-                    nl64,
-                    64,
-                    u64::MAX,
-                    &mut local_carry,
-                    super::ClampedTier(super::IsaTier::X86V3),
-                );
-                unesc_quote = ru;
-                in_quote = ri;
-                prev_odd_bs = local_carry.prev_odd_bs;
-                prev_in_quote = local_carry.prev_in_quote;
-            } else {
-                prev_in_quote = ((in_quote as i64) >> 63) as u64;
-            }
-            any_in_quote |= in_quote;
-            let not_in_q = !in_quote;
-
-            out[i] = super::FastBlock64 {
-                raw_quote: q64,
-                unesc_quote,
-                bs_mask: bs64,
-                unq_ws: ws64 & not_in_q,
-                unq_nl: nl64,
-                unq_eq: eq64 & not_in_q,
-            };
+            out[i] = super::step_fast_block64(
+                &mut st,
+                (q64, bs64, nl64, ws64, eq64),
+                super::ClampedTier(super::IsaTier::X86V3),
+                // SAFETY: `pclmulqdq` enabled by target feature.
+                |u| unsafe { prefix_xor_64_clmul(u) },
+            );
             i += 1;
         }
 
-        if _mm256_movemask_epi8(or_all) != 0 {
-            carry.non_ascii_acc |= 0x80;
-        }
-        carry.prev_odd_bs = prev_odd_bs;
-        carry.prev_in_quote = prev_in_quote;
-        let has_ctrl = _mm256_testz_si256(ctrl_all, ctrl_all) == 0;
-        let has_tab = _mm256_testz_si256(tab_all, tab_all) == 0;
-        let has_cr = _mm256_testz_si256(cr_all, cr_all) == 0;
-        let bad_cr =
-            if has_cr && bad_q_nl_all == 0 && !has_ctrl && !((any_in_quote != 0) && has_tab) {
-                // SAFETY: x86-64-v3 (`avx2` + `pclmulqdq`) guaranteed by caller.
-                unsafe {
-                    validate_batch_crlf_avx2(src, max_blocks, &out[..max_blocks], initial_in_quote)
-                }
-            } else {
-                false
-            };
-        let has_anom = has_ctrl | (bad_q_nl_all != 0) | bad_cr | ((any_in_quote != 0) & has_tab);
-        let anom_mask = if has_anom {
-            super::compute_anom_mask_exact(
-                src,
-                max_blocks,
-                &out[..max_blocks],
-                initial_in_quote,
-                initial_odd_bs,
-            )
-        } else {
-            0
-        };
-        (max_blocks, anom_mask)
+        let init_q = st.initial_in_quote;
+        let flags = (
+            _mm256_movemask_epi8(or_all) != 0,
+            _mm256_testz_si256(ctrl_all, ctrl_all) == 0,
+            _mm256_testz_si256(tab_all, tab_all) == 0,
+            _mm256_testz_si256(cr_all, cr_all) == 0,
+        );
+        super::finalize_batch_anom(src, &out[..max_blocks], carry, st, flags, || {
+            // SAFETY: x86-64-v3 (`avx2` + `pclmulqdq`) guaranteed by caller.
+            unsafe { validate_batch_crlf_avx2(src, max_blocks, &out[..max_blocks], init_q) }
+        })
     }
 
     /// Validates that every `\r` in an AVX2 batch occurs outside quotes and is immediately
@@ -904,24 +884,15 @@ mod x86 {
             let blk = &blocks[i];
             // SAFETY: `pclmulqdq` enabled by target feature.
             let in_q = unsafe { prefix_xor_64_clmul(blk.unesc_quote) } ^ prev_in_q;
-            if prev_cr != 0 {
-                if (blk.unq_nl & 1) == 0 {
-                    return true;
-                }
-                prev_cr = 0;
-            }
             let r_or = _mm256_or_si256(r0, r1);
-            if _mm256_testz_si256(r_or, r_or) == 0 {
-                let cr64 = movemask_pair_avx2(r0, r1);
-                if (cr64 & in_q) != 0 {
-                    return true;
-                }
-                if ((cr64 & !(1u64 << 63)) & !(blk.unq_nl >> 1)) != 0 {
-                    return true;
-                }
-                prev_cr = cr64 >> 63;
+            let cr64 = if _mm256_testz_si256(r_or, r_or) == 0 {
+                Some(movemask_pair_avx2(r0, r1))
+            } else {
+                None
+            };
+            if super::step_crlf_block(blk, in_q, cr64, &mut prev_cr, &mut prev_in_q) {
+                return true;
             }
-            prev_in_q = ((in_q as i64) >> 63) as u64;
             i += 1;
         }
         prev_cr != 0 && src.get(max_blocks * 64) != Some(&b'\n')
@@ -1626,218 +1597,103 @@ mod tests {
         assert_ne!(anom2 & 1, 0, "standalone CR must trigger anom");
     }
 
+    fn assert_batch_parity<const N: usize>(buf: &[u8]) -> ([FastBlock64; N], BlockCarry, u64) {
+        let (mut op, mut os) = ([FastBlock64::default(); N], [FastBlock64::default(); N]);
+        let (mut cp, mut cs) = (BlockCarry::default(), BlockCarry::default());
+        let (np, ap) =
+            classify_batch_64_fallback(buf, &mut op, &mut cp, ClampedTier(IsaTier::Portable));
+        let (ns, as_) = classify_batch_64(buf, &mut os, &mut cs, ClampedTier::detect());
+        assert_eq!((np, ns), (N, N));
+        assert_eq!((as_, os, cs), (ap, op, cp));
+        (os, cs, as_)
+    }
+
     #[test]
     fn comment_odd_quote_ending_block_resets_carry_and_flags_next_block_tab() {
-        // Block 0 ends with `# "...\n` (odd quote + newline at byte 63).
         let mut buf = [b' '; 128];
-        buf[0] = b'#';
-        buf[1] = b' ';
-        buf[2] = b'"';
+        buf[0..3].copy_from_slice(b"# \"");
         buf[63] = b'\n';
-        // Block 1 has valid pairs with no trailing newline.
-        let tail = b"a=1 b=2";
-        buf[64..64 + tail.len()].copy_from_slice(tail);
+        buf[64..71].copy_from_slice(b"a=1 b=2");
 
-        let mut out_simd = [FastBlock64::default(); 2];
-        let mut carry_simd = BlockCarry::default();
-        let (n, anom_simd) =
-            classify_batch_64(&buf, &mut out_simd, &mut carry_simd, ClampedTier::detect());
-        assert_eq!(n, 2);
+        let (out_simd, carry_simd, anom_simd) = assert_batch_parity::<2>(&buf);
         assert_eq!(anom_simd, 0b01, "only block 0 should be anomalous");
-        assert_eq!(carry_simd.prev_in_quote, 0);
-        assert_eq!(carry_simd.prev_odd_bs, 0);
+        assert_eq!((carry_simd.prev_in_quote, carry_simd.prev_odd_bs), (0, 0));
         assert_ne!(out_simd[1].unq_eq & (1u64 << 1), 0);
         assert_ne!(out_simd[1].unq_eq & (1u64 << 5), 0);
 
-        // Block 1 has raw tab inside quotes (no trailing newline) -> BOTH blocks must flag.
         let mut buf2 = [b' '; 128];
-        buf2[0] = b'#';
-        buf2[1] = b' ';
-        buf2[2] = b'"';
+        buf2[0..3].copy_from_slice(b"# \"");
         buf2[63] = b'\n';
-        let tab_rec = b"a=\"x\ty\"";
-        buf2[64..64 + tab_rec.len()].copy_from_slice(tab_rec);
-
-        let mut out_p = [FastBlock64::default(); 2];
-        let mut carry_p = BlockCarry::default();
-        let (_, anom_p) = classify_batch_64_fallback(
-            &buf2,
-            &mut out_p,
-            &mut carry_p,
-            ClampedTier(IsaTier::Portable),
-        );
-        assert_eq!(anom_p, 0b11, "portable batch must flag both blocks");
-
-        let mut out_s = [FastBlock64::default(); 2];
-        let mut carry_s = BlockCarry::default();
-        let (_, anom_s) = classify_batch_64(&buf2, &mut out_s, &mut carry_s, ClampedTier::detect());
-        assert_eq!(anom_s, 0b11, "simd batch must flag both blocks");
-        assert_eq!(out_p, out_s);
-        assert_eq!(carry_p, carry_s);
+        buf2[64..71].copy_from_slice(b"a=\"x\ty\"");
+        let (_, _, anom2) = assert_batch_parity::<2>(&buf2);
+        assert_eq!(anom2, 0b11, "both blocks must flag");
     }
 
     #[test]
     fn clean_crlf_across_block_boundary_stays_non_anomalous() {
         let mut buf = [b' '; 128];
         buf[0..3].copy_from_slice(b"a=1");
-        buf[63] = b'\r';
-        buf[64] = b'\n';
-        buf[65..68].copy_from_slice(b"b=2");
-        buf[126] = b'\r';
-        buf[127] = b'\n';
-        let mut out = [FastBlock64::default(); 2];
-        let mut carry = BlockCarry::default();
-        let (n, anom) = classify_batch_64(&buf, &mut out, &mut carry, ClampedTier::detect());
-        assert_eq!(n, 2);
+        buf[63..68].copy_from_slice(b"\r\nb=2");
+        buf[126..128].copy_from_slice(b"\r\n");
+        let (_, _, anom) = assert_batch_parity::<2>(&buf);
         assert_eq!(anom, 0, "clean CRLF across 64 B boundary must stay clean");
     }
 
     #[test]
     fn quote_spanning_block_then_bare_cr_at_127_is_flagged() {
-        // Quote opens in block 0 (`a="...`), closes in block 1, then bare `\r` at byte 127.
-        // Followed by `b=2\n` in block 2.
         let mut buf = [b' '; 192];
         buf[0..3].copy_from_slice(b"a=\"");
         buf[70] = b'"';
         buf[127] = b'\r';
         buf[128..132].copy_from_slice(b"b=2\n");
 
-        let mut out_p = [FastBlock64::default(); 3];
-        let mut carry_p = BlockCarry::default();
-        let (np, anom_p) = classify_batch_64_fallback(
-            &buf,
-            &mut out_p,
-            &mut carry_p,
-            ClampedTier(IsaTier::Portable),
-        );
-        let mut out_s = [FastBlock64::default(); 3];
-        let mut carry_s = BlockCarry::default();
-        let (ns, anom_s) = classify_batch_64(&buf, &mut out_s, &mut carry_s, ClampedTier::detect());
-        assert_eq!(np, 3);
-        assert_eq!(ns, 3);
+        let (_, _, anom3) = assert_batch_parity::<3>(&buf);
         assert_ne!(
-            anom_s & (1 << 1),
+            anom3 & (1 << 1),
             0,
             "bare CR at byte 127 before b=2\\n must flag block 1"
         );
-        assert_eq!(anom_s, anom_p);
-        assert_eq!(out_s, out_p);
-        assert_eq!(carry_s, carry_p);
 
-        // Same 2-block prefix ending at EOF right after bare `\r` at byte 127.
-        let eof_buf = &buf[..128];
-        let mut out_ep = [FastBlock64::default(); 2];
-        let mut carry_ep = BlockCarry::default();
-        let (nep, anom_ep) = classify_batch_64_fallback(
-            eof_buf,
-            &mut out_ep,
-            &mut carry_ep,
-            ClampedTier(IsaTier::Portable),
-        );
-        let mut out_es = [FastBlock64::default(); 2];
-        let mut carry_es = BlockCarry::default();
-        let (nes, anom_es) =
-            classify_batch_64(eof_buf, &mut out_es, &mut carry_es, ClampedTier::detect());
-        assert_eq!(nep, 2);
-        assert_eq!(nes, 2);
+        let (_, _, anom2) = assert_batch_parity::<2>(&buf[..128]);
         assert_ne!(
-            anom_es & (1 << 1),
+            anom2 & (1 << 1),
             0,
             "bare CR at byte 127 before EOF must flag block 1"
         );
-        assert_eq!(anom_es, anom_ep);
-        assert_eq!(out_es, out_ep);
-        assert_eq!(carry_es, carry_ep);
     }
 
     #[test]
     fn batch_parity_bad_quote_nl_then_escaped_cross_block_tab_and_cr_127_cutoff() {
-        // (a) `bad_quote_nl` in block 0, followed by a new quote spanning into block 1 with a
-        // byte-63 backslash (`prev_odd_bs = 1`) escaping byte-64 `"` before a quoted raw `\t`.
         let mut buf = [b' '; 128];
         buf[0..10].copy_from_slice(b"a=\"unterm\n");
         buf[60..64].copy_from_slice(b"k=\"\\");
         buf[64..68].copy_from_slice(b"\"\t\"\n");
+        let (_, _, anom) = assert_batch_parity::<2>(&buf);
+        assert_eq!(anom, 0b11, "both blocks must be flagged");
 
-        let mut out_p = [FastBlock64::default(); 2];
-        let mut carry_p = BlockCarry::default();
-        let (np, anom_p) = classify_batch_64_fallback(
-            &buf,
-            &mut out_p,
-            &mut carry_p,
-            ClampedTier(IsaTier::Portable),
-        );
-        let mut out_s = [FastBlock64::default(); 2];
-        let mut carry_s = BlockCarry::default();
-        let (ns, anom_s) = classify_batch_64(&buf, &mut out_s, &mut carry_s, ClampedTier::detect());
-        assert_eq!(np, 2);
-        assert_eq!(ns, 2);
-        assert_eq!(anom_p, 0b11, "both blocks must be flagged");
-        assert_eq!(anom_s, anom_p);
-        assert_eq!(out_s, out_p);
-        assert_eq!(carry_s, carry_p);
-
-        // (b) `\r` at byte 127 with `out.len() == 2` and `src.len() > 128`: byte 128 = `\n` (clean)
-        // vs non-`\n` (flagged in block 1).
         for (b128, expect_anom) in [(b'\n', 0u64), (b'x', 0b10u64)] {
             let mut cr_buf = [b' '; 192];
             cr_buf[0..3].copy_from_slice(b"a=1");
             cr_buf[64..67].copy_from_slice(b"b=2");
             cr_buf[127] = b'\r';
             cr_buf[128] = b128;
-
-            let mut op = [FastBlock64::default(); 2];
-            let mut cp = BlockCarry::default();
-            let (n_p, a_p) = classify_batch_64_fallback(
-                &cr_buf,
-                &mut op,
-                &mut cp,
-                ClampedTier(IsaTier::Portable),
-            );
-            let mut os = [FastBlock64::default(); 2];
-            let mut cs = BlockCarry::default();
-            let (n_s, a_s) = classify_batch_64(&cr_buf, &mut os, &mut cs, ClampedTier::detect());
-            assert_eq!(n_p, 2);
-            assert_eq!(n_s, 2);
-            assert_eq!(a_p, expect_anom, "b128={b128}");
-            assert_eq!(a_s, a_p, "b128={b128}");
-            assert_eq!(os, op, "b128={b128}");
-            assert_eq!(cs, cp, "b128={b128}");
+            let (_, _, a) = assert_batch_parity::<2>(&cr_buf);
+            assert_eq!(a, expect_anom, "b128={b128}");
         }
     }
 
     #[test]
     fn quoted_cr_at_byte_63_before_closing_quote_at_64_is_flagged() {
-        // Quoted `\r` at byte 63 followed by closing `"` at byte 64 and `\n` at byte 65.
-        // No other control bytes, tabs, or quoted newlines exist, so `validate_batch_crlf_*`
-        // MUST catch this exclusively via `(cr64 & in_q) != 0`.
         let mut buf = [b' '; 128];
         buf[0..3].copy_from_slice(b"k=\"");
         buf[63] = b'\r';
         buf[64] = b'"';
         buf[65] = b'\n';
-
         assert_parity(&buf);
-
-        let mut out_p = [FastBlock64::default(); 2];
-        let mut carry_p = BlockCarry::default();
-        let (np, anom_p) = classify_batch_64_fallback(
-            &buf,
-            &mut out_p,
-            &mut carry_p,
-            ClampedTier(IsaTier::Portable),
-        );
-        let mut out_s = [FastBlock64::default(); 2];
-        let mut carry_s = BlockCarry::default();
-        let (ns, anom_s) = classify_batch_64(&buf, &mut out_s, &mut carry_s, ClampedTier::detect());
-        assert_eq!(np, 2);
-        assert_eq!(ns, 2);
+        let (_, _, anom) = assert_batch_parity::<2>(&buf);
         assert_eq!(
-            anom_p, 0b01,
+            anom, 0b01,
             "quoted CR at byte 63 must flag block 0 and leave block 1 clean"
         );
-        assert_eq!(anom_s, anom_p);
-        assert_eq!(out_s, out_p);
-        assert_eq!(carry_s, carry_p);
     }
 }

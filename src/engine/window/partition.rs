@@ -896,9 +896,10 @@ pub(crate) fn eval_window_partitioned_into_sink(
 
 #[cfg(test)]
 mod tests {
+    use super::super::spill::{mk_sctx, rn_spec};
     use super::*;
     use crate::engine::test_util::{
-        SeqSink, col_i64, i64_pair_batch, make_outline_utf8_col, total_rows,
+        SeqSink, batch_of, col_i64, i64_pair_batch, make_outline_utf8_col, total_rows,
     };
     use crate::host::{InlineExecutor, MemSpillIo, NeverCancel, SpillIo};
     use crate::ir::{FrameBound, FrameKind, SortKey, WindowFrame, WindowOp};
@@ -925,8 +926,10 @@ mod tests {
         )
     }
 
-    fn rn_spec() -> WindowSpec {
-        win_spec(FrameBound::UnboundedPreceding, vec![WindowOp::RowNumber])
+    fn colliding_key(b0: usize) -> i64 {
+        (1i64..100_000)
+            .find(|&k| (hash_i64(k, SEED) >> 56) as usize == b0)
+            .expect("colliding bucket key")
     }
 
     fn extract_win_rows(batches: &[OwnedBatch]) -> Vec<(i64, i64, i64, i128)> {
@@ -977,14 +980,6 @@ mod tests {
         out
     }
 
-    fn flush_even_buckets(col: &mut WindowPartitionCollector, spilled: &AtomicU64) {
-        let mask: [bool; PARTITION_BUCKETS] = core::array::from_fn(|i| i % 2 == 0);
-        col.store
-            .flush_selected_to_spill(Some(&mask), Some(spilled))
-            .unwrap();
-        assert!(spilled.load(AtomicOrdering::Relaxed) > 0);
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn run_part_eval(
         schema: &[LogicalType],
@@ -1004,7 +999,16 @@ mod tests {
         );
         col.push_batch(batch, spilled)?;
         if flush_even {
-            flush_even_buckets(&mut col, spilled.expect("spilled counter"));
+            let mask: [bool; PARTITION_BUCKETS] = core::array::from_fn(|i| i % 2 == 0);
+            col.store
+                .flush_selected_to_spill(Some(&mask), spilled)
+                .unwrap();
+            assert!(
+                spilled
+                    .expect("spilled counter")
+                    .load(AtomicOrdering::Relaxed)
+                    > 0
+            );
         }
         let mut sink = SeqSink::new();
         eval_window_partitioned_into_sink(
@@ -1039,7 +1043,6 @@ mod tests {
             &NeverCancel,
         )
         .unwrap();
-
         let spill = Arc::new(MemSpillIo::new(16 << 20));
         let budget = BudgetPool::new(4 << 20, Some(Arc::clone(&spill) as _));
         let spilled = AtomicU64::new(0);
@@ -1061,10 +1064,7 @@ mod tests {
     #[cfg(feature = "std")]
     #[test]
     fn skewed_heavy_hitter_bucket_streaming_and_bounded_parallel_spill_parity() {
-        let b0 = (hash_i64(0, SEED) >> 56) as usize;
-        let colliding_key = (1i64..100_000)
-            .find(|&k| (hash_i64(k, SEED) >> 56) as usize == b0)
-            .expect("colliding bucket key");
+        let colliding_key = colliding_key((hash_i64(0, SEED) >> 56) as usize);
         let heavy_n = if cfg!(miri) {
             64
         } else {
@@ -1098,14 +1098,14 @@ mod tests {
         );
         let exec = crate::host::ThreadPoolExecutor::new(4);
 
-        // 1. In-memory skewed heavy-hitter with hash-colliding sibling + other buckets.
         let unlim = BudgetPool::new(usize::MAX, None);
         let out =
             run_part_eval(&S2, &batch, &spec, &unlim, None, false, &exec, &NeverCancel).unwrap();
-        assert_eq!(extract_win_rows(&out), ref_rows);
-        assert_eq!(unlim.used(), 0);
+        assert_eq!(
+            (extract_win_rows(&out), unlim.used()),
+            (ref_rows.clone(), 0)
+        );
 
-        // 2. Mixed spill + in-memory buckets under bounded-parallel merge (4 MiB budget).
         let spill = Arc::new(MemSpillIo::new(32 << 20));
         let budget = BudgetPool::new(4 << 20, Some(Arc::clone(&spill) as _));
         let spilled = AtomicU64::new(0);
@@ -1133,14 +1133,13 @@ mod tests {
             SINGLE_PART_PAR_MIN_ROWS + 128
         };
         let payload = vec![b'x'; 2048];
-        let batch = VectorBatch::dense(
+        let batch = batch_of(
             vec![
                 col_i64(vec![0; n]),
                 col_i64((0..n as i64).collect()),
                 make_outline_utf8_col(core::iter::repeat_n(&payload, n)),
             ],
             n,
-            0,
         );
         let spec = WindowSpec::new(
             vec![0],
@@ -1164,25 +1163,18 @@ mod tests {
             &NeverCancel,
         );
         assert!(matches!(res, Err(EngineError::OutOfMemory)), "got: {res:?}");
-        assert!(spilled.load(AtomicOrdering::Relaxed) > 0);
-        assert!(budget.peak() <= limit, "peak {} > {limit}", budget.peak());
+        assert!(spilled.load(AtomicOrdering::Relaxed) > 0 && budget.peak() <= limit);
         assert_eq!((budget.used(), spill.spill_bytes()), (0, 0));
     }
 
     #[test]
     fn multigroup_eval_preserves_future_group_headroom_under_contention() {
-        let b0 = (hash_i64(0, SEED) >> 56) as usize;
-        let (k_small, k_large) = (
-            0i64,
-            (1i64..100_000)
-                .find(|&k| (hash_i64(k, SEED) >> 56) as usize == b0)
-                .expect("colliding bucket key"),
-        );
+        let (k_small, k_large) = (0i64, colliding_key((hash_i64(0, SEED) >> 56) as usize));
         let (small_n, large_n, str_len) = (16usize, if cfg!(miri) { 64 } else { 1_024 }, 256usize);
         let total = small_n + large_n;
         let (s_pay, l_pay) = (vec![b's'; str_len], vec![b'l'; str_len]);
         let spec = rn_spec();
-        let batch = VectorBatch::dense(
+        let batch = batch_of(
             vec![
                 col_i64(
                     core::iter::repeat_n(k_small, small_n)
@@ -1201,7 +1193,6 @@ mod tests {
                 ),
             ],
             total,
-            0,
         );
         let (in_w, out_w) = (32usize, 40usize);
         let bb = estimate_batch_untracked_bytes(&batch);
@@ -1244,23 +1235,28 @@ mod tests {
             batches: Vec::new(),
         };
         let locked_sink = SyncLock::new(LockedSeqSink::new(&mut sink));
-        let sctx = SpillCtx {
-            schema: &S2_STR,
+        let sctx = mk_sctx(
+            &S2_STR,
             in_w,
             out_w,
-            spec: &spec,
-            cmp_mode: CmpMode::Sql3vl,
-            budget: &budget,
-            spilled_counter: None,
-            cancel: &NeverCancel,
-            sink: &locked_sink,
-        };
-        let mut sc = BucketScratch::default();
-        sctx.eval_checked(batch, res, SEED, 0, false, None, &mut sc)
-            .expect("reserved group 1 headroom must survive sibling contention after group 0");
+            &spec,
+            &budget,
+            None,
+            &NeverCancel,
+            &locked_sink,
+        );
+        sctx.eval_checked(
+            batch,
+            res,
+            SEED,
+            0,
+            false,
+            None,
+            &mut BucketScratch::default(),
+        )
+        .expect("reserved group 1 headroom must survive sibling contention after group 0");
         let _ = locked_sink.into_inner();
-        assert!(!sink.stolen.is_empty());
-        assert!(budget.peak() <= limit);
+        assert!(!sink.stolen.is_empty() && budget.peak() <= limit);
 
         let mut want: Vec<_> = (1..=small_n as i64)
             .map(|i| (k_small, i, i))
@@ -1308,10 +1304,9 @@ mod tests {
         }
 
         let spec = rn_spec();
-        let batch = VectorBatch::dense(
+        let batch = batch_of(
             vec![col_i64(pkeys), col_i64(ords), make_outline_utf8_col(strs)],
             total,
-            0,
         );
         let limit = 2 * 1024 * 1024;
         let spill = Arc::new(MemSpillIo::new(32 << 20));
@@ -1355,8 +1350,7 @@ mod tests {
             .collect();
         want.sort_unstable();
         assert_eq!(extract_k_o_rn(&out), want);
-        drop(out);
-        drop(sink);
+        drop((out, sink));
         assert_eq!((budget.used(), spill.spill_bytes()), (0, 0));
     }
 
@@ -1367,7 +1361,10 @@ mod tests {
         let mut sc = BucketScratch::default();
         assert!(group_bucket_rows(&empty, &spec, 0x1234, &mut sc));
 
-        let pool_a = BudgetPool::new(1 << 20, None);
+        let (pool_a, pool_b) = (
+            BudgetPool::new(1 << 20, None),
+            BudgetPool::new(1 << 20, None),
+        );
         let mut empty_res = pool_a.register_default_reservation();
         empty_res.set_usage(256).unwrap();
         let mut empty_sink = SeqSink::new();
@@ -1391,7 +1388,6 @@ mod tests {
             (0, 0, 0)
         );
 
-        let pool_b = BudgetPool::new(1 << 20, None);
         let batch = i64_pair_batch(vec![1, 2, 1, 2], vec![20, 10, 5, 30]);
         let mut col =
             WindowPartitionCollector::new(&S2, &[0], SEED, pool_a.register_default_reservation());
@@ -1408,8 +1404,10 @@ mod tests {
             &mut sink,
         )
         .unwrap();
-        assert_eq!(total_rows(&sink.batches), 4);
-        assert_eq!((pool_a.used(), pool_b.used()), (0, 0));
+        assert_eq!(
+            (total_rows(&sink.batches), pool_a.used(), pool_b.used()),
+            (4, 0, 0)
+        );
     }
 
     #[cfg(feature = "std")]
@@ -1422,8 +1420,9 @@ mod tests {
         let cancel = crate::engine::test_util::OneShotCancel::new(1);
         let err =
             run_part_eval(&S2, &batch, &spec, &budget, None, false, &exec, &cancel).unwrap_err();
-        assert_eq!(err, EngineError::Cancelled);
-        assert!(!cancel.is_cancelled());
-        assert_eq!(budget.used(), 0);
+        assert_eq!(
+            (err, cancel.is_cancelled(), budget.used()),
+            (EngineError::Cancelled, false, 0)
+        );
     }
 }

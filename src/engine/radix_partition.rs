@@ -762,72 +762,73 @@ pub(crate) fn materialize_buckets_owned(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::columnar::TimeUnit;
+    use crate::engine::test_util::{
+        batch_of, col_i32, col_i64, col_u64, i64_batch, make_outline_utf8_col,
+    };
+    use crate::host::{MemSpillIo, SpillIo};
+    use crate::model::columnar::{ScalarValue, TimeUnit};
+    use core::sync::atomic::Ordering;
+
+    fn find_bucket_keys(n: usize, seed: u64) -> Vec<i64> {
+        let shift = 64 - n.trailing_zeros();
+        (0..n)
+            .map(|b| {
+                (0i64..100_000)
+                    .find(|&k| ((hash_i64(k, seed) >> shift) as usize) == b)
+                    .expect("bucket key")
+            })
+            .collect()
+    }
 
     #[test]
     fn radix_partition_hashes_timestamp64_and_scaled_decimal_consistently() {
         let pool = BudgetPool::new(1 << 20, None);
-        let ts_ty = LogicalType::Timestamp64 {
-            unit: TimeUnit::Millisecond,
-            tz_id: 0,
-        };
-        let dec_ty = LogicalType::Decimal {
-            precision: 18,
-            scale: 2,
-        };
-        for ty in [ts_ty, dec_ty] {
+        for ty in [
+            LogicalType::Timestamp64 {
+                unit: TimeUnit::Millisecond,
+                tz_id: 0,
+            },
+            LogicalType::Decimal {
+                precision: 18,
+                scale: 2,
+            },
+        ] {
             let schema = [ty.clone()];
             let mut store_dense =
                 RadixPartitionStore::new(&schema, 16, pool.register_reservation(0));
             let mut store_nullable =
                 RadixPartitionStore::new(&schema, 16, pool.register_reservation(0));
             let vals = vec![100i64, 250, -42, 999_999, 1_234_567];
-            let dense = VectorBatch {
-                columns: vec![ColumnVector::new(
+            let dense = batch_of(
+                vec![ColumnVector::new(
                     ty.clone(),
                     ColumnData::FlatI64(vals.clone()),
                 )],
-                sel: None,
-                raw_len: vals.len(),
-                batch_seq: 0,
-                batch_sub_seq: 0,
-                outlier_mask: None,
-                outlier_rows: None,
-            };
+                vals.len(),
+            );
             let mut with_null = vals.clone();
             with_null.push(0);
             let mut bm = ValidityBitmap::all_valid(with_null.len());
             bm.set_null(vals.len());
-            let nullable = VectorBatch {
-                columns: vec![ColumnVector::with_validity(
+            let mut nullable = batch_of(
+                vec![ColumnVector::with_validity(
                     ty,
                     ColumnData::FlatI64(with_null),
                     Some(bm),
                 )],
-                sel: Some((0..vals.len() as u32).collect()),
-                raw_len: vals.len() + 1,
-                batch_seq: 0,
-                batch_sub_seq: 0,
-                outlier_mask: None,
-                outlier_rows: None,
-            };
+                vals.len() + 1,
+            );
+            nullable.sel = Some((0..vals.len() as u32).collect());
             store_dense
                 .push_batch_by_keys(&dense, &[0], 42, None)
                 .unwrap();
             store_nullable
                 .push_batch_by_keys(&nullable, &[0], 42, None)
                 .unwrap();
-            let counts_dense: Vec<usize> = store_dense
-                .buckets()
-                .iter()
-                .map(RadixBucket::total_rows)
-                .collect();
-            let counts_nullable: Vec<usize> = store_nullable
-                .buckets()
-                .iter()
-                .map(RadixBucket::total_rows)
-                .collect();
-            assert_eq!(counts_dense, counts_nullable);
+            let counts = |s: &RadixPartitionStore| -> Vec<usize> {
+                s.buckets().iter().map(RadixBucket::total_rows).collect()
+            };
+            assert_eq!(counts(&store_dense), counts(&store_nullable));
         }
     }
 
@@ -841,16 +842,9 @@ mod tests {
     #[test]
     fn radix_partition_validates_preconditions() {
         let pool = BudgetPool::new(1 << 20, None);
-        let schema = [LogicalType::Int64];
-        let mut store = RadixPartitionStore::new(&schema, 4, pool.register_reservation(0));
-        let batch = VectorBatch::dense(
-            vec![ColumnVector::new(
-                LogicalType::Int64,
-                ColumnData::FlatI64(vec![1, 2, 3]),
-            )],
-            3,
-            0,
-        );
+        let mut store =
+            RadixPartitionStore::new(&[LogicalType::Int64], 4, pool.register_reservation(0));
+        let batch = i64_batch(vec![1, 2, 3]);
         assert!(matches!(
             store.push_batch_by_keys(&batch, &[], 42, None),
             Err(EngineError::InvalidPlan(_))
@@ -866,14 +860,7 @@ mod tests {
             store.push_batch_with_hashes(&batch, &[1, 2], None),
             Err(EngineError::InvalidPlan(_))
         ));
-        let empty_wrong_cols = VectorBatch::dense(
-            vec![
-                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![])),
-                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![])),
-            ],
-            0,
-            0,
-        );
+        let empty_wrong_cols = batch_of(vec![col_i64(vec![]), col_i64(vec![])], 0);
         assert!(matches!(
             store.push_batch_by_keys(&empty_wrong_cols, &[0], 42, None),
             Err(EngineError::InvalidPlan(_))
@@ -882,10 +869,6 @@ mod tests {
 
     #[test]
     fn radix_bucket_spilled_bytes_accumulates_multi_segment_spills() {
-        use crate::host::{MemSpillIo, SpillIo};
-        use crate::model::columnar::{BufferBacking, BufferBackingList, StringView};
-        use core::sync::atomic::Ordering;
-
         let spill = Arc::new(MemSpillIo::new(16 << 20));
         let pool = BudgetPool::new(4 << 20, Some(Arc::clone(&spill) as _));
         let schema = [LogicalType::Int64, LogicalType::Utf8];
@@ -894,44 +877,17 @@ mod tests {
         let seed = 0x517c_c1b7_2722_0a95u64;
 
         let make_batch = |keys: &[i64], payload_len: usize, tag: u8| {
-            let mut arena = Vec::with_capacity(keys.len() * payload_len);
-            let mut views = Vec::with_capacity(keys.len());
-            for (i, _) in keys.iter().enumerate() {
-                let off = arena.len() as u32;
-                arena.extend(core::iter::repeat_n(
-                    tag.wrapping_add((i % 26) as u8),
-                    payload_len,
-                ));
-                views.push(StringView::new_outline(&arena[off as usize..], 0, off));
-            }
-            VectorBatch::dense(
-                vec![
-                    ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(keys.to_vec())),
-                    ColumnVector::new(
-                        LogicalType::Utf8,
-                        ColumnData::StringView {
-                            views,
-                            buffers: BufferBackingList::One(BufferBacking::from_vec(arena)),
-                        },
-                    ),
-                ],
+            let strs: Vec<Vec<u8>> = (0..keys.len())
+                .map(|i| vec![tag.wrapping_add((i % 26) as u8); payload_len])
+                .collect();
+            batch_of(
+                vec![col_i64(keys.to_vec()), make_outline_utf8_col(strs)],
                 keys.len(),
-                0,
             )
         };
-
-        // Pick one representative key for each of the 4 radix buckets so every bucket is hit.
-        let bucket_keys: Vec<i64> = (0..4usize)
-            .map(|b| {
-                (0i64..100_000)
-                    .find(|&k| ((hash_i64(k, seed) >> 62) as usize) == b)
-                    .expect("bucket key")
-            })
-            .collect();
-
+        let bucket_keys = find_bucket_keys(4, seed);
         for b in store.buckets() {
-            assert!(!b.has_spilled());
-            assert_eq!(b.spilled_bytes(), 0);
+            assert!(!b.has_spilled() && b.spilled_bytes() == 0);
         }
 
         // Segment 1: flush all 4 buckets.
@@ -946,22 +902,26 @@ mod tests {
             .buckets()
             .iter()
             .map(|b| {
-                assert!(b.has_spilled());
-                assert_eq!(b.in_memory_bytes(), 0);
-                assert_eq!(b.spilled_segments.len(), 1);
-                assert!(b.spilled_bytes() > 0);
+                assert!(
+                    b.has_spilled()
+                        && b.in_memory_bytes() == 0
+                        && b.spilled_segments.len() == 1
+                        && b.spilled_bytes() > 0
+                );
                 b.spilled_bytes()
             })
             .collect();
         let sum1: usize = seg1.iter().sum();
-        assert_eq!(sum1, spilled_counter.load(Ordering::Relaxed) as usize);
-        assert_eq!(sum1, spill.spill_bytes() as usize);
+        assert_eq!(
+            (sum1, sum1),
+            (
+                spilled_counter.load(Ordering::Relaxed) as usize,
+                spill.spill_bytes() as usize
+            )
+        );
 
         // Segment 2: flush all 4 buckets again with larger payloads.
-        let mut keys2 = Vec::new();
-        for &k in &bucket_keys {
-            keys2.extend([k, k, k]);
-        }
+        let keys2: Vec<i64> = bucket_keys.iter().flat_map(|&k| [k, k, k]).collect();
         let b2 = make_batch(&keys2, 128, b'A');
         store
             .push_batch_by_keys(&b2, &[0], seed, Some(&spilled_counter))
@@ -974,14 +934,18 @@ mod tests {
             .iter()
             .enumerate()
             .map(|(i, b)| {
-                assert_eq!(b.spilled_segments.len(), 2);
-                assert!(b.spilled_bytes() > seg1[i]);
+                assert!(b.spilled_segments.len() == 2 && b.spilled_bytes() > seg1[i]);
                 b.spilled_bytes()
             })
             .collect();
         let sum2: usize = seg2.iter().sum();
-        assert_eq!(sum2, spilled_counter.load(Ordering::Relaxed) as usize);
-        assert_eq!(sum2, spill.spill_bytes() as usize);
+        assert_eq!(
+            (sum2, sum2),
+            (
+                spilled_counter.load(Ordering::Relaxed) as usize,
+                spill.spill_bytes() as usize
+            )
+        );
 
         // Segment 3: selective flush on buckets 0 and 2 only.
         let b3 = make_batch(&bucket_keys, 96, b'0');
@@ -994,20 +958,28 @@ mod tests {
             .unwrap();
         for (i, b) in store.buckets().iter().enumerate() {
             if mask[i] {
-                assert_eq!(b.spilled_segments.len(), 3);
-                assert_eq!(b.in_memory_bytes(), 0);
-                assert!(b.spilled_bytes() > seg2[i]);
+                assert!(
+                    b.spilled_segments.len() == 3
+                        && b.in_memory_bytes() == 0
+                        && b.spilled_bytes() > seg2[i]
+                );
             } else {
-                assert_eq!(b.spilled_segments.len(), 2);
-                assert!(b.in_memory_bytes() > 0);
-                assert_eq!(b.spilled_bytes(), seg2[i]);
+                assert!(
+                    b.spilled_segments.len() == 2
+                        && b.in_memory_bytes() > 0
+                        && b.spilled_bytes() == seg2[i]
+                );
             }
         }
         let sum3: usize = store.buckets().iter().map(RadixBucket::spilled_bytes).sum();
-        assert_eq!(sum3, spilled_counter.load(Ordering::Relaxed) as usize);
-        assert_eq!(sum3, spill.spill_bytes() as usize);
+        assert_eq!(
+            (sum3, sum3),
+            (
+                spilled_counter.load(Ordering::Relaxed) as usize,
+                spill.spill_bytes() as usize
+            )
+        );
 
-        // Drain every bucket and verify all rows across in-memory + multi-segment spills.
         let (buckets, res) = store.into_parts();
         let mut total_rows = 0usize;
         for b in buckets {
@@ -1019,14 +991,11 @@ mod tests {
         }
         assert_eq!(total_rows, b1.len() + b2.len() + b3.len());
         drop(res);
-        assert_eq!(spill.spill_bytes(), 0);
-        assert_eq!(pool.used(), 0);
+        assert_eq!((spill.spill_bytes(), pool.used()), (0, 0));
     }
 
     #[test]
     fn radix_partition_range_slice_matches_full_batch_dense_and_selected() {
-        use crate::model::columnar::{BufferBacking, BufferBackingList, ScalarValue, StringView};
-
         let pool = BudgetPool::new(4 << 20, None);
         let seed = 0x517c_c1b7_2722_0a95u64;
         let schema = [
@@ -1036,89 +1005,43 @@ mod tests {
             LogicalType::Utf8,
         ];
         let n = 23usize;
-        let mut arena = Vec::new();
-        let mut views = Vec::with_capacity(n);
-        for i in 0..n {
-            let s = if i % 2 == 0 {
-                alloc::format!("s{i}")
-            } else {
-                alloc::format!("long_key_payload_{i:04}_tail")
-            };
-            if let Some(sv) = StringView::try_new_inline(s.as_bytes()) {
-                views.push(sv);
-            } else {
-                let off = arena.len() as u32;
-                arena.extend_from_slice(s.as_bytes());
-                views.push(StringView::new_outline(s.as_bytes(), 0, off));
-            }
-        }
         let cols = vec![
-            ColumnVector::new(
-                LogicalType::Int64,
-                ColumnData::FlatI64((0..n as i64).map(|i| (i * 13) % 7 - 3).collect()),
-            ),
-            ColumnVector::new(
-                LogicalType::UInt64,
-                ColumnData::FlatU64((0..n as u64).map(|i| (i * 17) % 11).collect()),
-            ),
-            ColumnVector::new(
-                LogicalType::Int32,
-                ColumnData::FlatI32((0..n as i32).map(|i| (i * 5) % 9 - 4).collect()),
-            ),
-            ColumnVector::new(
-                LogicalType::Utf8,
-                ColumnData::StringView {
-                    views,
-                    buffers: BufferBackingList::One(BufferBacking::from_vec(arena)),
-                },
-            ),
+            col_i64((0..n as i64).map(|i| (i * 13) % 7 - 3).collect()),
+            col_u64((0..n as u64).map(|i| (i * 17) % 11).collect()),
+            col_i32((0..n as i32).map(|i| (i * 5) % 9 - 4).collect()),
+            make_outline_utf8_col((0..n).map(|i| {
+                if i % 2 == 0 {
+                    alloc::format!("s{i}")
+                } else {
+                    alloc::format!("long_key_payload_{i:04}_tail")
+                }
+            })),
         ];
-        let dense = VectorBatch::dense(cols.clone(), n, 0);
-        let sel_indices: Vec<u32> = (0..n as u32).rev().filter(|x| x % 3 != 1).collect();
-        let selected = VectorBatch {
-            columns: cols,
-            sel: Some(sel_indices),
-            raw_len: n,
-            batch_seq: 0,
-            batch_sub_seq: 0,
-            outlier_mask: None,
-            outlier_rows: None,
-        };
+        let dense = batch_of(cols.clone(), n);
+        let mut selected = batch_of(cols, n);
+        selected.sel = Some((0..n as u32).rev().filter(|x| x % 3 != 1).collect());
 
-        let drain_buckets =
-            |store: RadixPartitionStore| -> Vec<Vec<(i64, u64, i32, alloc::string::String)>> {
-                let (buckets, _res) = store.into_parts();
-                buckets
-                    .into_iter()
-                    .map(|b| {
-                        let mut rows = Vec::new();
-                        b.drain_batches_into(&schema, None, |batch| {
-                            for r in 0..batch.len() {
-                                let ScalarValue::Int64(c0) = batch.columns[0].slice_row_scalar(r)
-                                else {
-                                    panic!("c0");
-                                };
-                                let ScalarValue::UInt64(c1) = batch.columns[1].slice_row_scalar(r)
-                                else {
-                                    panic!("c1");
-                                };
-                                let ScalarValue::Int32(c2) = batch.columns[2].slice_row_scalar(r)
-                                else {
-                                    panic!("c2");
-                                };
-                                let ScalarValue::Utf8(c3) = batch.columns[3].slice_row_scalar(r)
-                                else {
-                                    panic!("c3");
-                                };
-                                rows.push((c0, c1, c2, c3));
-                            }
-                            Ok(())
-                        })
-                        .unwrap();
-                        rows
+        let drain_buckets = |store: RadixPartitionStore| -> Vec<Vec<Vec<ScalarValue>>> {
+            let (buckets, _res) = store.into_parts();
+            buckets
+                .into_iter()
+                .map(|b| {
+                    let mut rows = Vec::new();
+                    b.drain_batches_into(&schema, None, |batch| {
+                        for r in 0..batch.len() {
+                            rows.push(
+                                (0..4)
+                                    .map(|c| batch.columns[c].slice_row_scalar(r))
+                                    .collect(),
+                            );
+                        }
+                        Ok(())
                     })
-                    .collect()
-            };
+                    .unwrap();
+                    rows
+                })
+                .collect()
+        };
 
         for batch in [&dense, &selected] {
             for key_cols in [&[0usize][..], &[1], &[2], &[3], &[0, 3]] {
@@ -1130,7 +1053,6 @@ mod tests {
                 let mut chunked =
                     RadixPartitionStore::new(&schema, 8, pool.register_reservation(0))
                         .with_stored_hashes();
-                // Include empty and clamped ranges to verify boundary handling.
                 chunked
                     .push_batch_range_by_keys(batch, 0..0, key_cols, seed, None)
                     .unwrap();
@@ -1148,7 +1070,6 @@ mod tests {
                         None,
                     )
                     .unwrap();
-
                 assert_eq!(drain_buckets(chunked), drain_buckets(full));
             }
         }
@@ -1160,61 +1081,21 @@ mod tests {
         if cfg!(miri) {
             return;
         }
-        use crate::host::{MemSpillIo, SpillIo};
-        use crate::model::columnar::{BufferBacking, BufferBackingList, ScalarValue, StringView};
-        use core::sync::atomic::Ordering;
-
-        let seed = 0x517c_c1b7_2722_0a95u64;
-        let num_buckets = 4usize;
-        let num_slices = 4usize;
+        let (seed, num_buckets, num_slices) = (0x517c_c1b7_2722_0a95u64, 4usize, 4usize);
         let n = num_slices * BATCH_SIZE;
-        let str_len = 64usize;
         let schema = [LogicalType::Int64, LogicalType::Utf8];
+        let bucket_keys = find_bucket_keys(num_buckets, seed);
 
-        let bucket_keys: Vec<i64> = (0..num_buckets)
-            .map(|b| {
-                (0i64..100_000)
-                    .find(|&k| ((hash_i64(k, seed) >> 62) as usize) == b)
-                    .expect("bucket key")
-            })
+        let keys: Vec<i64> = (0..n).map(|i| bucket_keys[i % num_buckets]).collect();
+        let hashes: Vec<u64> = keys.iter().map(|&k| hash_i64(k, seed)).collect();
+        let strs: Vec<alloc::string::String> = (0..n)
+            .map(|i| alloc::format!("row_{i:06}_{:_>53}", ""))
             .collect();
-
-        let mut keys = Vec::with_capacity(n);
-        let mut hashes = Vec::with_capacity(n);
-        let mut arena = Vec::with_capacity(n * str_len);
-        let mut views = Vec::with_capacity(n);
-        let mut expected_rows = Vec::with_capacity(n);
-        for i in 0..n {
-            let k = bucket_keys[i % num_buckets];
-            keys.push(k);
-            hashes.push(hash_i64(k, seed));
-            let s = alloc::format!("row_{i:06}_{:_>53}", "");
-            debug_assert_eq!(s.len(), str_len);
-            let off = arena.len() as u32;
-            arena.extend_from_slice(s.as_bytes());
-            views.push(StringView::new_outline(s.as_bytes(), 0, off));
-            expected_rows.push((k, s));
-        }
+        let mut expected_rows: Vec<(i64, alloc::string::String)> =
+            keys.iter().copied().zip(strs.iter().cloned()).collect();
         expected_rows.sort_unstable();
+        let batch = batch_of(vec![col_i64(keys), make_outline_utf8_col(&strs)], n);
 
-        let batch = VectorBatch::dense(
-            vec![
-                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(keys)),
-                ColumnVector::new(
-                    LogicalType::Utf8,
-                    ColumnData::StringView {
-                        views,
-                        buffers: BufferBackingList::One(BufferBacking::from_vec(arena)),
-                    },
-                ),
-            ],
-            n,
-            0,
-        );
-
-        // One `BATCH_SIZE` slice is ~176 KiB (192 KiB with stored hashes); `limit = 224 KiB` keeps
-        // every slice below `limit` while crossing 75% pressure (`168 KiB`), forcing incremental
-        // spilling on every `BATCH_SIZE` chunk rather than buffering all 4 slices (~704 KiB).
         let limit = 224 * 1024;
         for mode in 0u8..3 {
             let spill = Arc::new(MemSpillIo::new(32 << 20));
@@ -1223,16 +1104,12 @@ mod tests {
             let mut store =
                 RadixPartitionStore::new(&schema, num_buckets, pool.register_reservation(0));
             match mode {
-                0 => {
-                    store
-                        .push_batch_by_keys(&batch, &[0], seed, Some(&spilled))
-                        .unwrap();
-                }
-                1 => {
-                    store
-                        .push_batch_range_by_keys(&batch, 0..n, &[0], seed, Some(&spilled))
-                        .unwrap();
-                }
+                0 => store
+                    .push_batch_by_keys(&batch, &[0], seed, Some(&spilled))
+                    .unwrap(),
+                1 => store
+                    .push_batch_range_by_keys(&batch, 0..n, &[0], seed, Some(&spilled))
+                    .unwrap(),
                 _ => {
                     store = store.with_stored_hashes();
                     store
@@ -1243,16 +1120,15 @@ mod tests {
 
             assert!(
                 pool.peak() <= limit,
-                "mode={mode}: peak {} exceeded tight chunk limit {limit}",
+                "mode={mode}: peak {} > {limit}",
                 pool.peak()
             );
             let spilled_total = spilled.load(Ordering::Relaxed);
-            assert!(spilled_total > 0);
-            assert_eq!(spilled_total, spill.spill_bytes());
+            assert!(spilled_total > 0 && spilled_total == spill.spill_bytes());
             for (b_idx, bucket) in store.buckets().iter().enumerate() {
                 assert!(
                     bucket.spilled_segments.len() >= num_slices,
-                    "mode={mode} bucket {b_idx}: expected >= {num_slices} incremental spill segments, got {}",
+                    "mode={mode} bucket {b_idx}: got {} segments",
                     bucket.spilled_segments.len()
                 );
             }
@@ -1263,13 +1139,14 @@ mod tests {
                 bucket
                     .drain_batches_into(&schema, None, |b| {
                         for r in 0..b.len() {
-                            let ScalarValue::Int64(k) = b.columns[0].slice_row_scalar(r) else {
-                                panic!("k");
-                            };
-                            let ScalarValue::Utf8(s) = b.columns[1].slice_row_scalar(r) else {
-                                panic!("s");
-                            };
-                            got.push((k, s));
+                            if let (ScalarValue::Int64(k), ScalarValue::Utf8(s)) = (
+                                b.columns[0].slice_row_scalar(r),
+                                b.columns[1].slice_row_scalar(r),
+                            ) {
+                                got.push((k, s));
+                            } else {
+                                panic!("unexpected row");
+                            }
                         }
                         Ok(())
                     })
@@ -1278,8 +1155,7 @@ mod tests {
             got.sort_unstable();
             assert_eq!(got, expected_rows);
             drop(res);
-            assert_eq!(pool.used(), 0);
-            assert_eq!(spill.spill_bytes(), 0);
+            assert_eq!((pool.used(), spill.spill_bytes()), (0, 0));
         }
     }
 }

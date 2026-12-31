@@ -3,11 +3,10 @@
 #![forbid(unsafe_code)]
 
 use alloc::boxed::Box;
-use alloc::collections::BTreeSet;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-pub(crate) use crate::ir::{EmbedMode, FrameBound, JoinKind, WindowFrame};
+pub(crate) use crate::ir::{EmbedMode, FrameBound, JoinKind, SqPrimType as PrimType, WindowFrame};
 
 /// Byte span `(start, end)` in the source file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -131,20 +130,6 @@ pub(crate) enum TypeExpr {
     InlineObj { fields: Vec<ShapeField>, open: bool },
     Nullable(Box<TypeExpr>),
     Union(Vec<TypeExpr>),
-}
-
-/// Primitive scalar type keywords in `sq`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) enum PrimType {
-    Bool,
-    Int,
-    Float,
-    Number,
-    String,
-    Bytes,
-    Date,
-    Time,
-    DateTime,
 }
 
 /// Literal scalar value in the AST.
@@ -622,195 +607,122 @@ pub(crate) enum ExprKind {
 
 impl Drop for Expr {
     fn drop(&mut self) {
+        let is_leaf = |k: &ExprKind| {
+            matches!(
+                k,
+                ExprKind::Lit(_) | ExprKind::Ident(_) | ExprKind::PatternLit(_)
+            )
+        };
+        if is_leaf(&self.kind) {
+            return;
+        }
         let mut stack = Vec::new();
-        let push_expr = |stack: &mut Vec<Expr>, e: Expr| {
-            if !matches!(e.kind, ExprKind::Lit(_) | ExprKind::Ident(_)) {
-                stack.push(e);
+        let push = |st: &mut Vec<Expr>, e: Expr| {
+            if !is_leaf(&e.kind) {
+                st.push(e);
             }
         };
-        let drain_kind = |kind: ExprKind, stack: &mut Vec<Expr>| match kind {
-            ExprKind::Lit(_) | ExprKind::Ident(_) | ExprKind::PatternLit(_) => {}
-            ExprKind::FStr(parts) => {
-                for p in parts {
-                    if let FStrPart::Expr(e) = p {
-                        push_expr(stack, e);
+        let drain_tail = |st: &mut Vec<Expr>,
+                          hw: Option<Expr>,
+                          clauses: Vec<ForClause>,
+                          order_by: Vec<OrderKey>,
+                          lim: Option<Expr>,
+                          off: Option<Expr>| {
+            for e in [hw, lim, off].into_iter().flatten() {
+                push(st, e);
+            }
+            for cl in clauses {
+                match cl {
+                    ForClause::Let { value: e, .. } | ForClause::Where { cond: e, .. } => {
+                        push(st, e);
+                    }
+                    ForClause::Join { source, on, .. } => {
+                        push(st, source);
+                        push(st, on);
                     }
                 }
             }
-            ExprKind::Array(items) => {
-                for it in items {
-                    match it {
-                        ArrayItem::Elem(e) | ArrayItem::Spread(e) => push_expr(stack, e),
-                    }
-                }
-            }
-            ExprKind::Object(items) => {
-                for it in items {
-                    match it {
-                        ObjectItem::KeyVal { value, .. } | ObjectItem::Spread(value) => {
-                            push_expr(stack, value);
-                        }
-                        ObjectItem::Computed { key, value } => {
-                            push_expr(stack, key);
-                            push_expr(stack, value);
-                        }
-                    }
-                }
-            }
-            ExprKind::Unary { expr, .. }
-            | ExprKind::Field { base: expr, .. }
-            | ExprKind::ProjectAll(expr)
-            | ExprKind::FactStep { base: expr, .. }
-            | ExprKind::Lambda { body: expr, .. } => push_expr(stack, *expr),
-            ExprKind::Binary { lhs, rhs, .. }
-            | ExprKind::Index {
-                base: lhs,
-                index: rhs,
-                ..
-            } => {
-                push_expr(stack, *lhs);
-                push_expr(stack, *rhs);
-            }
-            ExprKind::Slice { base, lo, hi, .. } => {
-                push_expr(stack, *base);
-                if let Some(e) = lo {
-                    push_expr(stack, *e);
-                }
-                if let Some(e) = hi {
-                    push_expr(stack, *e);
-                }
-            }
-            ExprKind::If { branches, else_br } => {
-                for (c, b) in branches {
-                    push_expr(stack, c);
-                    push_expr(stack, b);
-                }
-                if let Some(e) = else_br {
-                    push_expr(stack, *e);
-                }
-            }
-            ExprKind::WithFacts { base, entries } => {
-                push_expr(stack, *base);
-                for ent in entries {
-                    push_expr(stack, ent.value);
-                }
-            }
-            ExprKind::Call { callee, args } => {
-                push_expr(stack, *callee);
-                for a in args {
-                    push_expr(stack, a);
-                }
-            }
-            ExprKind::Embed(em) => {
-                if let Some(t) = em.target {
-                    push_expr(stack, *t);
-                }
-            }
-            ExprKind::Window(w) => {
-                for a in w.args {
-                    push_expr(stack, a);
-                }
-                for p in w.partition_by {
-                    push_expr(stack, p);
-                }
-                for ok in w.order_by {
-                    push_expr(stack, ok.expr);
-                }
-            }
-            ExprKind::For(fb) => {
-                push_expr(stack, fb.source);
-                if let Some(w) = fb.header_where {
-                    push_expr(stack, w);
-                }
-                for cl in fb.clauses {
-                    match cl {
-                        ForClause::Let { value, .. } => push_expr(stack, value),
-                        ForClause::Where { cond, .. } => push_expr(stack, cond),
-                        ForClause::Join { source, on, .. } => {
-                            push_expr(stack, source);
-                            push_expr(stack, on);
-                        }
-                    }
-                }
-                for ok in fb.order_by {
-                    push_expr(stack, ok.expr);
-                }
-                if let Some(l) = fb.limit {
-                    push_expr(stack, l);
-                }
-                if let Some(o) = fb.offset {
-                    push_expr(stack, o);
-                }
-                match fb.terminal {
-                    ForTerminal::Yield(e) => push_expr(stack, e),
-                    ForTerminal::For(inner) => {
-                        push_expr(stack, Expr::new(ExprKind::For(inner), Span::new(0, 0)))
-                    }
-                    ForTerminal::Group(gb) => {
-                        push_expr(stack, Expr::new(ExprKind::Group(gb), Span::new(0, 0)))
-                    }
-                }
-            }
-            ExprKind::Group(gb) => {
-                if let Some((_, src)) = gb.source {
-                    push_expr(stack, src);
-                }
-                if let Some(ni) = gb.nested_item {
-                    push_expr(stack, ni);
-                }
-                match gb.by {
-                    GroupByMode::Plain(ks)
-                    | GroupByMode::Rollup(ks)
-                    | GroupByMode::Cube(ks)
-                    | GroupByMode::GroupingSets { keys: ks, .. } => {
-                        for k in ks {
-                            push_expr(stack, k.expr);
-                        }
-                    }
-                }
-                if let Some(hw) = gb.header_where {
-                    push_expr(stack, hw);
-                }
-                for cl in gb.clauses {
-                    match cl {
-                        ForClause::Let { value, .. } => push_expr(stack, value),
-                        ForClause::Where { cond, .. } => push_expr(stack, cond),
-                        ForClause::Join { source, on, .. } => {
-                            push_expr(stack, source);
-                            push_expr(stack, on);
-                        }
-                    }
-                }
-                for ok in gb.order_by {
-                    push_expr(stack, ok.expr);
-                }
-                if let Some(l) = gb.limit {
-                    push_expr(stack, l);
-                }
-                if let Some(o) = gb.offset {
-                    push_expr(stack, o);
-                }
-                push_expr(stack, gb.yield_expr);
-            }
-            ExprKind::Match(m) => {
-                push_expr(stack, m.subject);
-                for arm in m.arms {
-                    if let Some(g) = arm.guard {
-                        push_expr(stack, g);
-                    }
-                    push_expr(stack, arm.body);
-                }
-            }
-            ExprKind::DocUpdate { target, items } => {
-                push_expr(stack, *target);
-                drop(items);
+            for ok in order_by {
+                push(st, ok.expr);
             }
         };
-        let first = core::mem::replace(&mut self.kind, ExprKind::Lit(Literal::Null));
-        drain_kind(first, &mut stack);
+        let drain_expr = |cur: &mut Expr, st: &mut Vec<Expr>| {
+            cur.for_each_child_mut(&mut |ch| {
+                if !is_leaf(&ch.kind) {
+                    st.push(core::mem::replace(
+                        ch,
+                        Expr::new(ExprKind::Lit(Literal::Null), Span::default()),
+                    ));
+                }
+            });
+            match core::mem::replace(&mut cur.kind, ExprKind::Lit(Literal::Null)) {
+                ExprKind::Lambda { body, .. } => push(st, *body),
+                ExprKind::For(fb) => {
+                    push(st, fb.source);
+                    drain_tail(
+                        st,
+                        fb.header_where,
+                        fb.clauses,
+                        fb.order_by,
+                        fb.limit,
+                        fb.offset,
+                    );
+                    match fb.terminal {
+                        ForTerminal::Yield(e) => push(st, e),
+                        ForTerminal::For(i) => {
+                            push(st, Expr::new(ExprKind::For(i), Span::default()))
+                        }
+                        ForTerminal::Group(g) => {
+                            push(st, Expr::new(ExprKind::Group(g), Span::default()))
+                        }
+                    }
+                }
+                ExprKind::Group(gb) => {
+                    for e in [gb.source.map(|(_, s)| s), gb.nested_item]
+                        .into_iter()
+                        .flatten()
+                    {
+                        push(st, e);
+                    }
+                    match gb.by {
+                        GroupByMode::Plain(ks)
+                        | GroupByMode::Rollup(ks)
+                        | GroupByMode::Cube(ks)
+                        | GroupByMode::GroupingSets { keys: ks, .. } => {
+                            for k in ks {
+                                push(st, k.expr);
+                            }
+                        }
+                    }
+                    drain_tail(
+                        st,
+                        gb.header_where,
+                        gb.clauses,
+                        gb.order_by,
+                        gb.limit,
+                        gb.offset,
+                    );
+                    push(st, gb.yield_expr);
+                }
+                ExprKind::Match(m) => {
+                    push(st, m.subject);
+                    for arm in m.arms {
+                        if let Some(g) = arm.guard {
+                            push(st, g);
+                        }
+                        push(st, arm.body);
+                    }
+                }
+                ExprKind::DocUpdate { target, items } => {
+                    push(st, *target);
+                    drop(items);
+                }
+                _ => {}
+            }
+        };
+        drain_expr(self, &mut stack);
         while let Some(mut cur) = stack.pop() {
-            let k = core::mem::replace(&mut cur.kind, ExprKind::Lit(Literal::Null));
-            drain_kind(k, &mut stack);
+            drain_expr(&mut cur, &mut stack);
         }
     }
 }
@@ -937,54 +849,41 @@ pub(crate) enum CheckItem {
 // Shared pattern-binding extraction helpers (used by both `check` and `lower_vm`)
 // ---------------------------------------------------------------------------
 
-pub(crate) fn collect_pat_vars(pat: &Pattern) -> BTreeSet<String> {
-    let mut out = Vec::new();
-    collect_pat_names(pat, &mut out);
-    out.into_iter().collect()
-}
-
-pub(crate) fn collect_pat_vars_into(pat: &Pattern, out: &mut BTreeSet<String>) {
-    let mut names = Vec::new();
-    collect_pat_names(pat, &mut names);
-    out.extend(names);
-}
-
-pub(crate) fn collect_pat_names(pat: &Pattern, out: &mut Vec<String>) {
-    let push = |out: &mut Vec<String>, n: &str| {
-        if !out.iter().any(|x| x == n) {
-            out.push(String::from(n));
-        }
-    };
+pub(crate) fn for_each_pat_bind(pat: &Pattern, f: &mut impl FnMut(&str)) {
     match &pat.kind {
-        PatternKind::Bind(n) => push(out, n),
+        PatternKind::Bind(n) => f(n),
         PatternKind::PatLit(pl) => {
             for n in extract_pat_lit_binds(pl) {
-                push(out, &n);
+                f(&n);
             }
         }
         PatternKind::Array { items, rest } => {
-            for it in items {
-                collect_pat_names(it, out);
-            }
+            items.iter().for_each(|it| for_each_pat_bind(it, f));
             if let Some(Some(r)) = rest {
-                push(out, r);
+                f(r);
             }
         }
         PatternKind::Object { fields, rest } => {
-            for (_, p) in fields {
-                collect_pat_names(p, out);
-            }
+            fields.iter().for_each(|(_, p)| for_each_pat_bind(p, f));
             if let Some(Some(r)) = rest {
-                push(out, r);
+                f(r);
             }
         }
         PatternKind::Or(alts) => {
             if let Some(first) = alts.first() {
-                collect_pat_names(first, out);
+                for_each_pat_bind(first, f);
             }
         }
         _ => {}
     }
+}
+
+pub(crate) fn collect_pat_names(pat: &Pattern, out: &mut Vec<String>) {
+    for_each_pat_bind(pat, &mut |n| {
+        if !out.iter().any(|x| x == n) {
+            out.push(String::from(n));
+        }
+    });
 }
 
 pub(crate) fn extract_pat_lit_binds(pl: &PatternLit) -> Vec<String> {

@@ -773,6 +773,24 @@ fn expand_validity(
     Ok((!out.all_are_valid()).then_some(out))
 }
 
+fn expand_slice_runs<T: Copy>(
+    src: &[T],
+    run_lens: &[usize],
+    rows: usize,
+    charge: &mut impl FnMut(usize) -> Result<(), ArrowError>,
+) -> Result<Vec<T>, ArrowError> {
+    charge(
+        rows.checked_mul(core::mem::size_of::<T>())
+            .ok_or(ArrowError::OutOfMemory)?,
+    )?;
+    let mut out = Vec::new();
+    reserve_exact(&mut out, rows)?;
+    for (&item, &rlen) in src.iter().zip(run_lens) {
+        out.extend(core::iter::repeat_n(item, rlen));
+    }
+    Ok(out)
+}
+
 /// Expands a `RunEndEncoded` `values` column using validated `run_lens` summing to `rows`,
 /// charging every allocation to `charge` BEFORE allocating to defeat run-end explosion bombs.
 pub(crate) fn expand_ree_column(
@@ -784,42 +802,29 @@ pub(crate) fn expand_ree_column(
 ) -> Result<ColumnVector<'static>, ArrowError> {
     ensure(depth <= MAX_NESTING_DEPTH, "REE depth exceeded")?;
     let val = expand_validity(values.validity(), run_lens, rows, charge)?;
-    macro_rules! expand_flat {
-        ($v:expr, $var:ident, $ty:ty) => {{
-            charge(
-                rows.checked_mul(core::mem::size_of::<$ty>())
-                    .ok_or(ArrowError::OutOfMemory)?,
-            )?;
-            let mut out = Vec::new();
-            reserve_exact(&mut out, rows)?;
-            for (&item, &rlen) in $v.iter().zip(run_lens) {
-                out.extend(core::iter::repeat_n(item, rlen));
-            }
-            ColumnData::$var(out)
-        }};
-    }
     let data = match &values.data {
-        ColumnData::FlatBool(v) => expand_flat!(v, FlatBool, u8),
-        ColumnData::FlatI32(v) => expand_flat!(v, FlatI32, i32),
-        ColumnData::FlatI64(v) => expand_flat!(v, FlatI64, i64),
-        ColumnData::FlatU64(v) => expand_flat!(v, FlatU64, u64),
-        ColumnData::FlatF64(v) => expand_flat!(v, FlatF64, f64),
-        ColumnData::FlatI128(v) => expand_flat!(v, FlatI128, i128),
-        ColumnData::StringView { views, buffers } => {
-            charge(
-                rows.checked_mul(core::mem::size_of::<StringView>())
-                    .ok_or(ArrowError::OutOfMemory)?,
-            )?;
-            let mut out = Vec::new();
-            reserve_exact(&mut out, rows)?;
-            for (&sv, &rlen) in views.iter().zip(run_lens) {
-                out.extend(core::iter::repeat_n(sv, rlen));
-            }
-            ColumnData::StringView {
-                views: out,
-                buffers: buffers.clone(),
-            }
+        ColumnData::FlatBool(v) => {
+            ColumnData::FlatBool(expand_slice_runs(v, run_lens, rows, charge)?)
         }
+        ColumnData::FlatI32(v) => {
+            ColumnData::FlatI32(expand_slice_runs(v, run_lens, rows, charge)?)
+        }
+        ColumnData::FlatI64(v) => {
+            ColumnData::FlatI64(expand_slice_runs(v, run_lens, rows, charge)?)
+        }
+        ColumnData::FlatU64(v) => {
+            ColumnData::FlatU64(expand_slice_runs(v, run_lens, rows, charge)?)
+        }
+        ColumnData::FlatF64(v) => {
+            ColumnData::FlatF64(expand_slice_runs(v, run_lens, rows, charge)?)
+        }
+        ColumnData::FlatI128(v) => {
+            ColumnData::FlatI128(expand_slice_runs(v, run_lens, rows, charge)?)
+        }
+        ColumnData::StringView { views, buffers } => ColumnData::StringView {
+            views: expand_slice_runs(views, run_lens, rows, charge)?,
+            buffers: buffers.clone(),
+        },
         ColumnData::Constant { value, .. } => {
             charge(rows.div_ceil(8))?;
             ColumnData::Constant {
@@ -843,32 +848,13 @@ pub(crate) fn expand_ree_column(
             }
         }
         ColumnData::Variant(vc) => {
-            charge(
-                rows.checked_mul(core::mem::size_of::<StringView>())
-                    .ok_or(ArrowError::OutOfMemory)?,
-            )?;
-            let mut out_views = Vec::new();
-            reserve_exact(&mut out_views, rows)?;
-            for (&sv, &rlen) in vc.values.iter().zip(run_lens) {
-                out_views.extend(core::iter::repeat_n(sv, rlen));
-            }
+            let out_views = expand_slice_runs(&vc.values, run_lens, rows, charge)?;
             let meta = match &vc.metadata {
                 VariantMeta::Shared(a) => VariantMeta::Shared(Arc::clone(a)),
-                VariantMeta::PerRow { views, buffers } => {
-                    charge(
-                        rows.checked_mul(core::mem::size_of::<StringView>())
-                            .ok_or(ArrowError::OutOfMemory)?,
-                    )?;
-                    let mut mv = Vec::new();
-                    reserve_exact(&mut mv, rows)?;
-                    for (&sv, &rlen) in views.iter().zip(run_lens) {
-                        mv.extend(core::iter::repeat_n(sv, rlen));
-                    }
-                    VariantMeta::PerRow {
-                        views: mv,
-                        buffers: buffers.clone(),
-                    }
-                }
+                VariantMeta::PerRow { views, buffers } => VariantMeta::PerRow {
+                    views: expand_slice_runs(views, run_lens, rows, charge)?,
+                    buffers: buffers.clone(),
+                },
             };
             ColumnData::Variant(Box::new(VariantColumn::from_meta_parts(
                 meta,

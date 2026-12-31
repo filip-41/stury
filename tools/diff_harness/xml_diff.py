@@ -332,25 +332,67 @@ def _check_html5(env: Env, repro: ReproRecorder, res: SuiteResult) -> None:
             res.passed += 1
 
 
-def run_xml_suite(
-    env: Env,
-    cases: int,
-    seed: int,
-    extended: bool,
-    repro: ReproRecorder,
-) -> SuiteResult:
+def _check_xml_validity_case(
+    env: Env, xmllint: str, td: str, repro: ReproRecorder, res: SuiteResult,
+    cid: str, filename: str, data: bytes, xml_args: list[str], stury_args: list[str],
+    kind: str, artifacts: dict[str, bytes], repro_cmd: Optional[str] = None,
+) -> bool:
+    p = os.path.join(td, filename)
+    with open(p, "wb") as f:
+        f.write(data)
+    xrc, _, xerr = run_cli(xmllint, [*xml_args, p])
+    src, _, serr = run_cli(env.stury_bin, [*stury_args, p])
+    x_ok, s_ok = _xmllint_ok(xrc, xerr), (src == 0)
+    if x_ok != s_ok:
+        err_s, xerr_s = serr.decode("utf-8", "replace").strip(), xerr.decode("utf-8", "replace").strip()
+        rp = repro.save("xml", cid, kind, f"xmllint_ok={x_ok} ({xerr_s}) stury_ok={s_ok} ({err_s})", repro_cmd=repro_cmd, artifacts=artifacts)
+        res.note_failure(cid, kind, f"xmllint={x_ok} stury={s_ok} err={err_s[:140]}", rp)
+    else:
+        res.passed += 1
+    return x_ok
+
+
+def _check_xpath_case(
+    env: Env, xmllint: str, xmlstarlet: Optional[str], repro: ReproRecorder, res: SuiteResult,
+    cid: str, doc_path: str, doc_name: str, doc_bytes: bytes, expr: str, kind: str,
+    bindings: list[tuple[str, str]] = (), err_kind: str = "xpath_error", mismatch_kind: str = "xpath_mismatch",
+) -> None:
+    st_cmd = ["--from", "xml", *(a for pfx, uri in bindings for a in ("--xpath-ns", f"{pfx}={uri}")), "--xpath", "--", expr, doc_path]
+    src, sout, serr = run_cli(env.stury_bin, st_cmd)
+    slines = _decode_stury_xpath_lines(sout)
+    if xmlstarlet:
+        xs_cmd = ["sel", *(a for pfx, uri in bindings for a in ("-N", f"{pfx}={uri}")), *(["-t", "-m", expr, "-v", ".", "-n", doc_path] if kind == "nodeset" else ["-t", "-v", expr, doc_path])]
+        xrc, xout, xerr = run_cli(xmlstarlet, xs_cmd)
+        ref_name = "xmlstarlet"
+    elif kind == "nodeset":
+        # xmllint --xpath concatenates multi-node results without delimiters; skip instead of false-failing.
+        res.note_skip("xmlstarlet absent (multi-node XPath skipped; xmllint concatenates nodes)")
+        return
+    else:
+        xrc, xout, xerr = run_cli(xmllint, ["--xpath", expr, doc_path])
+        ref_name = "xmllint"
+    ref_txt = xout.decode("utf-8", "replace")
+    ref_lines = [_normalize_scalar(l) for l in ref_txt.splitlines()] if kind == "nodeset" else [_normalize_scalar(ref_txt)]
+    if xrc != 0 or src != 0:
+        rp = repro.save("xml", cid, err_kind, f"expr={expr!r} {ref_name}_rc={xrc} ({xerr.decode('utf-8','replace')}) stury_rc={src} ({serr.decode('utf-8','replace')})", artifacts={doc_name: doc_bytes})
+        res.note_failure(cid, err_kind, f"{expr!r}: {ref_name}={xrc} stury={src}", rp)
+    elif ref_lines != slines:
+        rp = repro.save("xml", cid, mismatch_kind, f"expr={expr!r} {ref_name}={ref_lines!r} stury={slines!r}", artifacts={doc_name: doc_bytes})
+        res.note_failure(cid, mismatch_kind, f"{expr!r}: {ref_name}={ref_lines!r} stury={slines!r}", rp)
+    else:
+        res.passed += 1
+
+
+def run_xml_suite(env: Env, cases: int, seed: int, extended: bool, repro: ReproRecorder) -> SuiteResult:
     t0 = time.monotonic()
     res = SuiteResult(name="xml")
-    xmllint = env.path("xmllint")
-    xmlstarlet = env.path("xmlstarlet")
+    xmllint, xmlstarlet = env.path("xmllint"), env.path("xmlstarlet")
     if not xmllint:
         res.note_skip("xmllint not found on PATH")
         res.elapsed_s = time.monotonic() - t0
         return res
 
-    rng = random.Random(seed ^ 0x7A1100)
-    scale = 4 if extended else 1
-
+    rng, scale = random.Random(seed ^ 0x7A1100), (4 if extended else 1)
     wf_cases = list(_WELL_FORMED_CASES)
     n_rand = max(min(cases // 4, 80 if extended else 30), 10)
     for i in range(n_rand):
@@ -363,45 +405,17 @@ def run_xml_suite(
 
     with tempfile.TemporaryDirectory() as td:
         # 1. Well-formedness, namespaces, malformed mutations
+        wf_cmd = f"{env.stury_bin} check --from xml doc.xml  # vs xmllint --noout --nonet doc.xml"
         for cid, data in wf_cases:
-            p = os.path.join(td, "doc.xml")
-            with open(p, "wb") as f:
-                f.write(data)
-            xrc, _, xerr = run_cli(xmllint, ["--noout", "--nonet", p])
-            src, _, serr = run_cli(env.stury_bin, ["check", "--from", "xml", p])
-            x_ok = _xmllint_ok(xrc, xerr)
-            s_ok = (src == 0)
-            if x_ok != s_ok:
-                rp = repro.save(
-                    "xml", cid, "wellformed_mismatch",
-                    f"xmllint_ok={x_ok} ({xerr.decode('utf-8','replace').strip()}) stury_ok={s_ok} ({serr.decode('utf-8','replace').strip()})",
-                    repro_cmd=f"{env.stury_bin} check --from xml doc.xml  # vs xmllint --noout --nonet doc.xml",
-                    artifacts={"doc.xml": data},
-                )
-                res.note_failure(cid, "wellformed_mismatch", f"xmllint={x_ok} stury={s_ok} err={serr.decode('utf-8','replace').strip()[:140]}", rp)
-            else:
-                res.passed += 1
+            _check_xml_validity_case(env, xmllint, td, repro, res, cid, "doc.xml", data, ["--noout", "--nonet"], ["check", "--from", "xml"], "wellformed_mismatch", {"doc.xml": data}, wf_cmd)
 
         # 2. Internal DTD (opt-in via --dtd; default XML check refuses DOCTYPE internal subsets)
         for cid, data in _INTERNAL_DTD_CASES:
-            p = os.path.join(td, "dtd_int.xml")
-            with open(p, "wb") as f:
-                f.write(data)
-            xrc, _, xerr = run_cli(xmllint, ["--noout", "--nonet", "--valid", p])
-            x_ok = _xmllint_ok(xrc, xerr)
-            src, _, serr = run_cli(env.stury_bin, ["check", "--dtd", "--from", "xml", p])
-            if x_ok != (src == 0):
-                rp = repro.save("xml", cid, "internal_dtd_mismatch", f"xmllint={x_ok} stury={src==0} ({serr.decode('utf-8','replace').strip()})", artifacts={"doc.xml": data})
-                res.note_failure(cid, "internal_dtd_mismatch", f"xmllint={x_ok} stury={src==0}", rp)
-            else:
-                res.passed += 1
+            x_ok = _check_xml_validity_case(env, xmllint, td, repro, res, cid, "dtd_int.xml", data, ["--noout", "--nonet", "--valid"], ["check", "--dtd", "--from", "xml"], "internal_dtd_mismatch", {"doc.xml": data})
             if x_ok:
-                drc, _, derr = run_cli(env.stury_bin, ["check", "--from", "xml", p])
+                drc, _, derr = run_cli(env.stury_bin, ["check", "--from", "xml", os.path.join(td, "dtd_int.xml")])
                 derr_s = derr.decode("utf-8", "replace").strip()
-                if drc != 0 and (
-                    "XML DOCTYPE internal subset forbidden" in derr_s
-                    or "syntax error in source document" in derr_s
-                ):
+                if drc != 0 and ("XML DOCTYPE internal subset forbidden" in derr_s or "syntax error in source document" in derr_s):
                     res.note_ledger("default XML check refuses DOCTYPE internal subset without --dtd")
                 else:
                     rp = repro.save("xml", f"{cid}_default_refusal", "internal_dtd_default_refusal", f"expected default refusal without --dtd, got rc={drc} ({derr_s})", artifacts={"doc.xml": data})
@@ -416,22 +430,12 @@ def run_xml_suite(
             items = "".join(
                 f'<item id="{j}" kind="{rng.choice(["a", "b", "c"])}">'
                 + (f"<name>n{j}</name>" if rng.random() < 0.5 else f"<title>t{j}</title>")
-                + (f"<count>{j}</count>" if rng.random() < 0.5 else "")
-                + "</item>"
+                + (f"<count>{j}</count>" if rng.random() < 0.5 else "") + "</item>"
                 for j in range(rng.randint(1, 3))
             )
             ext_docs.append((f"ext_rand_{i}", f"<root>{items}</root>".encode("utf-8")))
         for cid, data in ext_docs:
-            p = os.path.join(td, "dtd_ext.xml")
-            with open(p, "wb") as f:
-                f.write(data)
-            xrc, _, xerr = run_cli(xmllint, ["--noout", "--nonet", "--dtdvalid", dtd_path, p])
-            src, _, serr = run_cli(env.stury_bin, ["check", "--from", "xml", "--schema", dtd_path, p])
-            if _xmllint_ok(xrc, xerr) != (src == 0):
-                rp = repro.save("xml", cid, "external_dtd_mismatch", f"xmllint={_xmllint_ok(xrc, xerr)} stury={src==0}", artifacts={"ext.dtd": _EXTERNAL_DTD, "doc.xml": data})
-                res.note_failure(cid, "external_dtd_mismatch", f"xmllint={_xmllint_ok(xrc, xerr)} stury={src==0}", rp)
-            else:
-                res.passed += 1
+            _check_xml_validity_case(env, xmllint, td, repro, res, cid, "dtd_ext.xml", data, ["--noout", "--nonet", "--dtdvalid", dtd_path], ["check", "--from", "xml", "--schema", dtd_path], "external_dtd_mismatch", {"ext.dtd": _EXTERNAL_DTD, "doc.xml": data})
 
         # 4. XSD 1.0 (choice, xs:date, targetNamespace + xs:all, scaled)
         xsd_path = os.path.join(td, "order.xsd")
@@ -439,23 +443,12 @@ def run_xml_suite(
             f.write(_XSD_SCHEMA)
         xsd_docs = list(_XSD_DOCS)
         for i in range(max(min(cases // 20, 24 * scale), 6)):
-            ver = rng.choice(["1", "2", "abc"])
-            oid = rng.choice(["1", "0", "99"])
-            st = rng.choice(["open", "closed", "bad"])
+            ver, oid, st = rng.choice(["1", "2", "abc"]), rng.choice(["1", "0", "99"]), rng.choice(["open", "closed", "bad"])
             mid = rng.choice(["<note>ok</note>", "<date>2025-05-10</date>", "<date>bad-date</date>"])
             amt = rng.choice(["0", "50.5", "1001", "-1"])
             xsd_docs.append((f"xsd_rand_{i}", f'<order version="{ver}"><id>{oid}</id><status>{st}</status>{mid}<amount>{amt}</amount></order>'.encode("utf-8")))
         for cid, data in xsd_docs:
-            p = os.path.join(td, "xsd.xml")
-            with open(p, "wb") as f:
-                f.write(data)
-            xrc, _, xerr = run_cli(xmllint, ["--noout", "--nonet", "--schema", xsd_path, p])
-            src, _, serr = run_cli(env.stury_bin, ["check", "--from", "xml", "--schema", xsd_path, p])
-            if _xmllint_ok(xrc, xerr) != (src == 0):
-                rp = repro.save("xml", cid, "xsd_mismatch", f"xmllint={_xmllint_ok(xrc, xerr)} stury={src==0} err={serr.decode('utf-8','replace').strip()}", artifacts={"order.xsd": _XSD_SCHEMA, "doc.xml": data})
-                res.note_failure(cid, "xsd_mismatch", f"xmllint={_xmllint_ok(xrc, xerr)} stury={src==0} err={serr.decode('utf-8','replace').strip()[:140]}", rp)
-            else:
-                res.passed += 1
+            _check_xml_validity_case(env, xmllint, td, repro, res, cid, "xsd.xml", data, ["--noout", "--nonet", "--schema", xsd_path], ["check", "--from", "xml", "--schema", xsd_path], "xsd_mismatch", {"order.xsd": _XSD_SCHEMA, "doc.xml": data})
 
         xsd_ns_path = os.path.join(td, "cfg.xsd")
         with open(xsd_ns_path, "wb") as f:
@@ -466,48 +459,14 @@ def run_xml_suite(
             ("xsd_all_bad_ns", b'<cfg><host>a</host><port>80</port></cfg>'),
             ("xsd_all_bad_port", b'<cfg xmlns="urn:cfg"><host>a</host><port>0</port></cfg>'),
         ]:
-            p = os.path.join(td, "cfg.xml")
-            with open(p, "wb") as f:
-                f.write(data)
-            xrc, _, xerr = run_cli(xmllint, ["--noout", "--nonet", "--schema", xsd_ns_path, p])
-            src, _, serr = run_cli(env.stury_bin, ["check", "--from", "xml", "--schema", xsd_ns_path, p])
-            if _xmllint_ok(xrc, xerr) != (src == 0):
-                rp = repro.save("xml", cid, "xsd_ns_mismatch", f"xmllint={_xmllint_ok(xrc, xerr)} stury={src==0} err={serr.decode('utf-8','replace').strip()}", artifacts={"cfg.xsd": _XSD_ALL_NS_SCHEMA, "cfg.xml": data})
-                res.note_failure(cid, "xsd_ns_mismatch", f"xmllint={_xmllint_ok(xrc, xerr)} stury={src==0}", rp)
-            else:
-                res.passed += 1
+            _check_xml_validity_case(env, xmllint, td, repro, res, cid, "cfg.xml", data, ["--noout", "--nonet", "--schema", xsd_ns_path], ["check", "--from", "xml", "--schema", xsd_ns_path], "xsd_ns_mismatch", {"cfg.xsd": _XSD_ALL_NS_SCHEMA, "cfg.xml": data})
 
         # 5. XPath 1.0 (avoid false-failing multi-node xmllint fallback when xmlstarlet is absent)
         xp_path = os.path.join(td, "books.xml")
         with open(xp_path, "wb") as f:
             f.write(_XPATH_DOC)
         for cid, expr, kind in _XPATH_QUERIES:
-            src, sout, serr = run_cli(env.stury_bin, ["--from", "xml", "--xpath", "--", expr, xp_path])
-            slines = _decode_stury_xpath_lines(sout)
-            if xmlstarlet:
-                if kind == "nodeset":
-                    xrc, xout, xerr = run_cli(xmlstarlet, ["sel", "-t", "-m", expr, "-v", ".", "-n", xp_path])
-                    ref_lines = [_normalize_scalar(l) for l in xout.decode("utf-8", "replace").splitlines()]
-                else:
-                    xrc, xout, xerr = run_cli(xmlstarlet, ["sel", "-t", "-v", expr, xp_path])
-                    ref_lines = [_normalize_scalar(xout.decode("utf-8", "replace"))]
-                ref_name = "xmlstarlet"
-            elif kind == "nodeset":
-                # xmllint --xpath concatenates multi-node results without delimiters; skip instead of false-failing.
-                res.note_skip("xmlstarlet absent (multi-node XPath skipped; xmllint concatenates nodes)")
-                continue
-            else:
-                xrc, xout, xerr = run_cli(xmllint, ["--xpath", expr, xp_path])
-                ref_lines = [_normalize_scalar(xout.decode("utf-8", "replace"))]
-                ref_name = "xmllint"
-            if xrc != 0 or src != 0:
-                rp = repro.save("xml", cid, "xpath_error", f"expr={expr!r} {ref_name}_rc={xrc} ({xerr.decode('utf-8','replace')}) stury_rc={src} ({serr.decode('utf-8','replace')})", artifacts={"books.xml": _XPATH_DOC})
-                res.note_failure(cid, "xpath_error", f"{expr!r}: {ref_name}={xrc} stury={src}", rp)
-            elif ref_lines != slines:
-                rp = repro.save("xml", cid, "xpath_mismatch", f"expr={expr!r} {ref_name}={ref_lines} stury={slines}", artifacts={"books.xml": _XPATH_DOC})
-                res.note_failure(cid, "xpath_mismatch", f"{expr!r}: {ref_name}={ref_lines} stury={slines}", rp)
-            else:
-                res.passed += 1
+            _check_xpath_case(env, xmllint, xmlstarlet, repro, res, cid, xp_path, "books.xml", _XPATH_DOC, expr, kind)
 
         # 6. Namespaced XPath & default-namespace exclusion
         if not xmlstarlet:
@@ -517,43 +476,16 @@ def run_xml_suite(
             with open(ns_path, "wb") as f:
                 f.write(_NS_DOC)
             for cid, bindings, expr, kind in _NS_XPATH_QUERIES:
-                xs_cmd = ["sel"]
-                st_cmd = ["--from", "xml"]
-                for pfx, uri in bindings:
-                    xs_cmd.extend(["-N", f"{pfx}={uri}"])
-                    st_cmd.extend(["--xpath-ns", f"{pfx}={uri}"])
-                xs_cmd.extend(["-t", "-m", expr, "-v", ".", "-n", ns_path] if kind == "nodeset" else ["-t", "-v", expr, ns_path])
-                st_cmd.extend(["--xpath", "--", expr, ns_path])
-                xrc, xout, xerr = run_cli(xmlstarlet, xs_cmd)
-                src, sout, serr = run_cli(env.stury_bin, st_cmd)
-                if xrc != 0 or src != 0:
-                    rp = repro.save("xml", cid, "xpath_ns_error", f"expr={expr!r} xmlstarlet_rc={xrc} stury_rc={src} ({serr.decode('utf-8','replace')})", artifacts={"ns.xml": _NS_DOC})
-                    res.note_failure(cid, "xpath_ns_error", f"{expr!r}: xmlstarlet={xrc} stury={src}", rp)
-                    continue
-                ref_lines = [_normalize_scalar(l) for l in xout.decode("utf-8", "replace").splitlines()] if kind == "nodeset" else [_normalize_scalar(xout.decode("utf-8", "replace"))]
-                slines = _decode_stury_xpath_lines(sout)
-                if ref_lines != slines:
-                    rp = repro.save("xml", cid, "xpath_ns_mismatch", f"expr={expr!r} xmlstarlet={ref_lines!r} stury={slines!r}", artifacts={"ns.xml": _NS_DOC})
-                    res.note_failure(cid, "xpath_ns_mismatch", f"{expr!r}: xmlstarlet={ref_lines!r} stury={slines!r}", rp)
-                else:
-                    res.passed += 1
+                _check_xpath_case(env, xmllint, xmlstarlet, repro, res, cid, ns_path, "ns.xml", _NS_DOC, expr, kind, bindings, "xpath_ns_error", "xpath_ns_mismatch")
 
             def_ns_path = os.path.join(td, "defns.xml")
             with open(def_ns_path, "wb") as f:
                 f.write(_DEFAULT_NS_DOC)
-            for cid, st_args, xs_args, kind in [
-                ("defns_unprefixed_no_match", ["--from", "xml", "--xpath", "--", "count(/root/item)", def_ns_path], ["sel", "-t", "-v", "count(/root/item)", def_ns_path], "scalar"),
-                ("defns_prefixed_match", ["--from", "xml", "--xpath-ns", "d=urn:def", "--xpath", "--", "/d:root/d:item/text()", def_ns_path], ["sel", "-N", "d=urn:def", "-t", "-m", "/d:root/d:item/text()", "-v", ".", "-n", def_ns_path], "nodeset"),
+            for cid, bindings, expr, kind in [
+                ("defns_unprefixed_no_match", [], "count(/root/item)", "scalar"),
+                ("defns_prefixed_match", [("d", "urn:def")], "/d:root/d:item/text()", "nodeset"),
             ]:
-                xrc, xout, xerr = run_cli(xmlstarlet, xs_args)
-                src, sout, serr = run_cli(env.stury_bin, st_args)
-                ref_lines = [_normalize_scalar(l) for l in xout.decode("utf-8", "replace").splitlines()] if kind == "nodeset" else [_normalize_scalar(xout.decode("utf-8", "replace"))]
-                slines = _decode_stury_xpath_lines(sout)
-                if xrc != 0 or src != 0 or ref_lines != slines:
-                    rp = repro.save("xml", cid, "default_ns_xpath_mismatch", f"xmlstarlet=({xrc},{ref_lines}) stury=({src},{slines}) err={serr.decode('utf-8','replace')}", artifacts={"defns.xml": _DEFAULT_NS_DOC})
-                    res.note_failure(cid, "default_ns_xpath_mismatch", f"xmlstarlet={ref_lines} stury={slines}", rp)
-                else:
-                    res.passed += 1
+                _check_xpath_case(env, xmllint, xmlstarlet, repro, res, cid, def_ns_path, "defns.xml", _DEFAULT_NS_DOC, expr, kind, bindings, "default_ns_xpath_mismatch", "default_ns_xpath_mismatch")
 
         # 7. XInclude
         _check_xinclude(env, xmllint, td, repro, res)

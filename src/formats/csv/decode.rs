@@ -8,6 +8,7 @@ use alloc::vec::Vec;
 use crate::host::IoError;
 use crate::kern::utf8::validate_utf8_with_tier;
 use crate::kern::{ClampedTier, IsaTier};
+use crate::model::columnar::builders::{mark_null, mark_valid};
 use crate::model::columnar::parse_num::{
     parse_bool, parse_date32_ymd, parse_f64_fast, parse_i64_fast,
 };
@@ -1734,25 +1735,6 @@ fn eval_stage_ops(
         }
         eval_column_predicate(col, op, Some(sel_a), raw_len, sel_b);
         core::mem::swap(sel_a, sel_b);
-    }
-}
-
-#[inline(always)]
-fn mark_null(validity: &mut Option<ValidityBitmap>, out_i: usize) {
-    match validity {
-        Some(bm) => bm.push(false),
-        None => {
-            let mut bm = ValidityBitmap::all_valid(out_i);
-            bm.push(false);
-            *validity = Some(bm);
-        }
-    }
-}
-
-#[inline(always)]
-fn mark_valid(validity: &mut Option<ValidityBitmap>) {
-    if let Some(bm) = validity {
-        bm.push(true);
     }
 }
 

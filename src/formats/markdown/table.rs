@@ -2553,6 +2553,32 @@ fn extract_links_in_slice(
         out: &'a mut Vec<ExtractedLink>,
         active_link_out_idx: Option<usize>,
     }
+    impl LinkEmitSink<'_> {
+        fn push_link(
+            &mut self,
+            kind: &'static str,
+            text: String,
+            href: &str,
+            title: Option<&str>,
+        ) -> usize {
+            let idx = *self.next_link_idx;
+            *self.next_link_idx += 1;
+            let out_idx = self.out.len();
+            self.out.push(ExtractedLink {
+                link_idx: idx,
+                kind,
+                text,
+                href: sanitize_nul_cow(Cow::Borrowed(href)).into_owned(),
+                title: title.map(|t| sanitize_nul_cow(Cow::Borrowed(t)).into_owned()),
+                section_idx: self.sl.section_idx,
+                section_slug: self.sl.section_slug.clone(),
+                line: self.cur_line,
+                pre: self.sl.pre,
+                post: self.sl.post,
+            });
+            out_idx
+        }
+    }
     impl<'b> InlineEmitSink<'b> for LinkEmitSink<'_> {
         #[inline]
         fn on_link_offset(&mut self, byte_off: usize) {
@@ -2583,8 +2609,6 @@ fn extract_links_in_slice(
                 self.out[i].text.push_str(s);
             }
         }
-        fn on_raw_html(&mut self, _: &'b str) {}
-        fn on_comment(&mut self, _: &'b str) {}
         fn on_hard_break(&mut self) {
             if let Some(i) = self.active_link_out_idx {
                 self.out[i].text.push('\n');
@@ -2595,29 +2619,9 @@ fn extract_links_in_slice(
                 push_normalized_code_span(&mut self.out[i].text, raw, space_trimmed);
             }
         }
-        fn on_open_em(&mut self, _: bool) {}
-        fn on_close_em(&mut self) {}
-        fn on_open_strong(&mut self, _: bool) {}
-        fn on_close_strong(&mut self) {}
-        fn on_open_del(&mut self, _: bool) {}
-        fn on_close_del(&mut self) {}
         fn on_open_link(&mut self, href: &str, title: Option<&str>, is_autolink: bool) {
-            let idx = *self.next_link_idx;
-            *self.next_link_idx += 1;
-            let out_idx = self.out.len();
-            self.out.push(ExtractedLink {
-                link_idx: idx,
-                kind: if is_autolink { "autolink" } else { "link" },
-                text: String::new(),
-                href: sanitize_nul_cow(Cow::Borrowed(href)).into_owned(),
-                title: title.map(|t| sanitize_nul_cow(Cow::Borrowed(t)).into_owned()),
-                section_idx: self.sl.section_idx,
-                section_slug: self.sl.section_slug.clone(),
-                line: self.cur_line,
-                pre: self.sl.pre,
-                post: self.sl.post,
-            });
-            self.active_link_out_idx = Some(out_idx);
+            let kind = if is_autolink { "autolink" } else { "link" };
+            self.active_link_out_idx = Some(self.push_link(kind, String::new(), href, title));
         }
         fn on_close_link(&mut self) {
             self.active_link_out_idx = None;
@@ -2626,20 +2630,7 @@ fn extract_links_in_slice(
             if let Some(i) = self.active_link_out_idx {
                 self.out[i].text.push_str(alt);
             }
-            let idx = *self.next_link_idx;
-            *self.next_link_idx += 1;
-            self.out.push(ExtractedLink {
-                link_idx: idx,
-                kind: "image",
-                text: String::from(alt),
-                href: sanitize_nul_cow(Cow::Borrowed(src)).into_owned(),
-                title: title.map(|t| sanitize_nul_cow(Cow::Borrowed(t)).into_owned()),
-                section_idx: self.sl.section_idx,
-                section_slug: self.sl.section_slug.clone(),
-                line: self.cur_line,
-                pre: self.sl.pre,
-                post: self.sl.post,
-            });
+            self.push_link("image", String::from(alt), src, title);
         }
         fn on_footnote_ref(&mut self, label: &'b str, _: &str) {
             if let Some(i) = self.active_link_out_idx {

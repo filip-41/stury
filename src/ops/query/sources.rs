@@ -250,13 +250,13 @@ pub(super) fn projected_logical_schema(
 }
 
 #[derive(Default)]
-struct DynFilterWorkerState {
-    sel: Vec<u32>,
+pub(crate) struct DynFilterWorkerState {
+    pub(crate) sel: Vec<u32>,
     dyn_gen: u64,
     dyn_pred: Option<Arc<ColumnPredicate>>,
     dyn_filters: Option<Arc<[Arc<DynamicFilter>]>>,
     dyn_gates: Vec<SelectivityGate>,
-    always_false: bool,
+    pub(crate) always_false: bool,
 }
 
 impl DynFilterWorkerState {
@@ -283,7 +283,7 @@ impl DynFilterWorkerState {
     }
 
     #[inline(always)]
-    fn apply_preds_and_slot(
+    pub(crate) fn apply_preds_and_slot(
         &mut self,
         batch: &mut VectorBatch<'_>,
         predicates: &[ScanPredicate],
@@ -3330,6 +3330,38 @@ mod tests {
     use crate::ops::query::QueryEngine;
 
     #[cfg(feature = "fmt-logfmt")]
+    const SAMPLE_LOGS: &[u8] = b"id=1 service=auth status=200\nid=2 service=auth status=503\nid=3 service=pay status=500\nid=4 service=pay status=204\nid=5 service=auth status=502\nid=6 service=edge status=504\n";
+
+    #[cfg(feature = "fmt-logfmt")]
+    fn scan_all(src: &dyn TableSource) -> Result<Vec<OwnedBatch>, EngineError> {
+        src.scan(None, &[], &InlineExecutor, &NeverCancel)
+    }
+
+    #[cfg(feature = "fmt-logfmt")]
+    fn mk_dyn_slot(col: usize, op: crate::model::columnar::PredicateOp) -> Arc<DynamicFilterSlot> {
+        let slot = Arc::new(DynamicFilterSlot::new());
+        slot.publish(Arc::new(ColumnPredicate::new(vec![ScanPredicate {
+            col,
+            op,
+        }])));
+        slot
+    }
+
+    #[cfg(feature = "fmt-logfmt")]
+    fn open_first_batch_err(
+        src: &dyn TableSource,
+        proj: Option<&[usize]>,
+        preds: &[ScanPredicate],
+    ) -> SourceError {
+        let ms = src
+            .open_source(proj, preds, None, None, &InlineExecutor, &NeverCancel)
+            .unwrap();
+        let mut cur = ms.new_cursor();
+        let mut b = VectorBatch::new_with_schema(ms.schema(), 0);
+        cur.next_batch(&mut b, &NeverCancel).unwrap_err()
+    }
+
+    #[cfg(feature = "fmt-logfmt")]
     fn scan_single_batch(
         src: &dyn TableSource,
         proj: Option<&[usize]>,
@@ -3375,7 +3407,7 @@ mod tests {
         assert_eq!(
             sql_primary_rows(
                 src,
-                "SELECT level, COUNT(*) AS n, MAX(status) AS max_st FROM input GROUP BY level ORDER BY level",
+                "SELECT level, COUNT(*) AS n, MAX(status) AS max_st FROM input GROUP BY level ORDER BY level"
             ),
             vec![
                 vec![
@@ -3443,7 +3475,7 @@ mod tests {
             ),
             vec![
                 vec![ScalarValue::Utf8("even".into()), d1050.clone()],
-                vec![ScalarValue::Utf8("odd".into()), d1050],
+                vec![ScalarValue::Utf8("odd".into()), d1050]
             ]
         );
 
@@ -3471,11 +3503,8 @@ mod tests {
             ovf_src.table_schema().columns[1].logical_type,
             LogicalType::Utf8
         );
-        let ovf_b = ovf_src
-            .scan(None, &[], &InlineExecutor, &NeverCancel)
-            .unwrap();
         assert_eq!(
-            ovf_b[0].columns[1].slice_row_typed_scalar(0),
+            scan_all(&ovf_src).unwrap()[0].columns[1].slice_row_typed_scalar(0),
             ScalarValue::Utf8("1e999".into())
         );
 
@@ -3489,9 +3518,7 @@ mod tests {
             u_src.table_schema().columns[1].logical_type,
             LogicalType::Utf8
         );
-        let u_b = u_src
-            .scan(None, &[], &InlineExecutor, &NeverCancel)
-            .unwrap();
+        let u_b = scan_all(&u_src).unwrap();
         for (row, exp) in [(0, "hello"), (65, "123"), (66, "true"), (67, "1.5")] {
             assert_eq!(
                 u_b[0].columns[1].slice_row_typed_scalar(row),
@@ -3508,9 +3535,7 @@ mod tests {
                 scale: 0
             }
         );
-        let dec_b = dec_src
-            .scan(None, &[], &InlineExecutor, &NeverCancel)
-            .unwrap();
+        let dec_b = scan_all(&dec_src).unwrap();
         assert_eq!(dec_b[0].len(), 2);
         assert_eq!(
             dec_b[0].columns[0].slice_row_typed_scalar(0),
@@ -3542,25 +3567,13 @@ mod tests {
             drift_big_src.table_schema().columns[0].logical_type,
             LogicalType::Float64
         );
-        assert!(
-            alloc::format!(
-                "{}",
-                drift_big_src
-                    .scan(None, &[], &InlineExecutor, &NeverCancel)
-                    .unwrap_err()
-            )
-            .contains("drifted")
-        );
+        assert!(alloc::format!("{}", scan_all(&drift_big_src).unwrap_err()).contains("drifted"));
 
         let mut bom_buf = b"\xEF\xBB\xBF".to_vec();
         bom_buf.extend_from_slice(&b"v=1\n".repeat(65));
         let err_off = bom_buf.len();
         bom_buf.extend_from_slice(b"v=oops\n");
-        let bom_err = LogfmtTableSource::from_bytes(bom_buf)
-            .unwrap()
-            .scan(None, &[], &InlineExecutor, &NeverCancel)
-            .unwrap_err();
-        match bom_err {
+        match scan_all(&LogfmtTableSource::from_bytes(bom_buf).unwrap()).unwrap_err() {
             EngineError::Source(s) => assert_eq!(s.offset, Some(err_off as u64)),
             other => panic!("expected Source error, got {other:?}"),
         }
@@ -3571,17 +3584,7 @@ mod tests {
     fn logfmt_table_source_raw_predicates_with_dynamic_filter_slot() {
         use crate::model::columnar::{CmpOp, PredicateOp};
 
-        let data = b"id=1 service=auth status=200\nid=2 service=auth status=503\nid=3 service=pay status=500\nid=4 service=pay status=204\nid=5 service=auth status=502\nid=6 service=edge status=504\n".to_vec();
-        let src = Arc::new(LogfmtTableSource::from_bytes(data).unwrap());
-        let mk_slot = |col, op| {
-            let slot = Arc::new(DynamicFilterSlot::new());
-            slot.publish(Arc::new(ColumnPredicate::new(vec![ScanPredicate {
-                col,
-                op,
-            }])));
-            slot
-        };
-
+        let src = Arc::new(LogfmtTableSource::from_bytes(SAMPLE_LOGS.to_vec()).unwrap());
         let batch = scan_single_batch(
             src.as_ref(),
             Some(&[0, 1, 2]),
@@ -3589,7 +3592,7 @@ mod tests {
                 col: 2,
                 op: PredicateOp::Cmp(CmpOp::Ge, ScalarValue::Int64(500)),
             }],
-            Some(mk_slot(
+            Some(mk_dyn_slot(
                 1,
                 PredicateOp::Cmp(CmpOp::Eq, ScalarValue::Utf8("auth".into())),
             )),
@@ -3628,7 +3631,7 @@ mod tests {
                 col: 0,
                 op: PredicateOp::InList([2, 3, 4].into_iter().map(ScalarValue::Int64).collect()),
             }],
-            Some(mk_slot(
+            Some(mk_dyn_slot(
                 2,
                 PredicateOp::Cmp(CmpOp::Ge, ScalarValue::Int64(500)),
             )),
@@ -3648,9 +3651,7 @@ mod tests {
         let join_rows = QueryEngine::new()
             .with_table("logs", src)
             .with_table("svc", allowed)
-            .query_sql_serial(
-                "SELECT l.id, l.service, l.status FROM logs l INNER JOIN svc s ON l.service = s.service WHERE l.status >= 500 ORDER BY l.id",
-            )
+            .query_sql_serial("SELECT l.id, l.service, l.status FROM logs l INNER JOIN svc s ON l.service = s.service WHERE l.status >= 500 ORDER BY l.id")
             .unwrap()
             .rows();
         assert_eq!(
@@ -3681,8 +3682,7 @@ mod tests {
         use crate::model::columnar::{CmpOp, PredicateOp};
         use crate::model::format::Duplicates;
 
-        let data = b"id=1 service=auth status=200\nid=2 service=auth status=503\nid=3 service=pay status=500\nid=4 service=pay status=204\nid=5 service=auth status=502\nid=6 service=edge status=504\n".to_vec();
-        let src = Arc::new(LogfmtTableSource::from_bytes(data.clone()).unwrap());
+        let src = Arc::new(LogfmtTableSource::from_bytes(SAMPLE_LOGS.to_vec()).unwrap());
         let mixed_preds = [
             ScanPredicate {
                 col: 2,
@@ -3697,11 +3697,10 @@ mod tests {
         let b1 = scan_single_batch(src.as_ref(), Some(&[0, 1, 2]), &mixed_preds, None);
         assert_eq!((b1.raw_len, batch_ids(&b1)), (4, vec![2, 3, 5]));
 
-        let dyn_slot = Arc::new(DynamicFilterSlot::new());
-        dyn_slot.publish(Arc::new(ColumnPredicate::new(vec![ScanPredicate {
-            col: 1,
-            op: PredicateOp::Cmp(CmpOp::Eq, ScalarValue::Utf8("auth".into())),
-        }])));
+        let dyn_slot = mk_dyn_slot(
+            1,
+            PredicateOp::Cmp(CmpOp::Eq, ScalarValue::Utf8("auth".into())),
+        );
         let b2 = scan_single_batch(
             src.as_ref(),
             Some(&[0, 1, 2]),
@@ -3710,9 +3709,9 @@ mod tests {
         );
         assert_eq!((b2.raw_len, batch_ids(&b2)), (4, vec![2, 5]));
 
-        let mk_refuse = |d: Vec<u8>| {
+        let mk_refuse = || {
             LogfmtTableSource::from_read_at_with_options(
-                read_at_vec(d),
+                read_at_vec(SAMPLE_LOGS.to_vec()),
                 crate::formats::logfmt::LogfmtOptions {
                     duplicates: Duplicates::Refuse,
                     ..Default::default()
@@ -3720,16 +3719,11 @@ mod tests {
             )
             .unwrap()
         };
-        let b3 = scan_single_batch(
-            &mk_refuse(data.clone()),
-            Some(&[0, 1, 2]),
-            &mixed_preds,
-            Some(dyn_slot),
-        );
+        let b3 = scan_single_batch(&mk_refuse(), Some(&[0, 1, 2]), &mixed_preds, Some(dyn_slot));
         assert_eq!((b3.raw_len, batch_ids(&b3)), (6, vec![2, 5]));
 
         let b_cap = scan_single_batch(
-            &LogfmtTableSource::from_bytes(data.clone())
+            &LogfmtTableSource::from_bytes(SAMPLE_LOGS.to_vec())
                 .unwrap()
                 .with_max_rows(3),
             Some(&[0, 1, 2]),
@@ -3737,13 +3731,15 @@ mod tests {
             None,
         );
         let b_ref_cap = scan_single_batch(
-            &mk_refuse(data).with_max_rows(3),
+            &mk_refuse().with_max_rows(3),
             Some(&[0, 1, 2]),
             &mixed_preds,
             None,
         );
-        assert_eq!((b_cap.raw_len, b_ref_cap.raw_len), (2, 3));
-        assert_eq!(batch_ids(&b_cap), vec![2, 3]);
+        assert_eq!(
+            (b_cap.raw_len, b_ref_cap.raw_len, batch_ids(&b_cap)),
+            (2, 3, vec![2, 3])
+        );
         assert_eq!(batch_ids(&b_cap), batch_ids(&b_ref_cap));
 
         let drift_head = "id=1 service=auth status=503\n";
@@ -3759,25 +3755,15 @@ mod tests {
                     ..Default::default()
                 },
             );
-            let ms = drift_src
-                .open_source(
-                    Some(&[0, 1, 2]),
-                    &mixed_preds,
-                    None,
-                    None,
-                    &InlineExecutor,
-                    &NeverCancel,
-                )
-                .unwrap();
-            let mut cur = ms.new_cursor();
-            let mut b = VectorBatch::new_with_schema(ms.schema(), 0);
-            let err = cur.next_batch(&mut b, &NeverCancel).unwrap_err();
+            let err = open_first_batch_err(&drift_src, Some(&[0, 1, 2]), &mixed_preds);
             assert_eq!(
-                err.kind,
-                crate::model::SourceErrorKind::TypeMismatch,
+                (err.kind, err.offset),
+                (
+                    crate::model::SourceErrorKind::TypeMismatch,
+                    Some(drift_head.len() as u64)
+                ),
                 "dup={dup:?}"
             );
-            assert_eq!(err.offset, Some(drift_head.len() as u64), "dup={dup:?}");
         }
     }
 
@@ -3813,8 +3799,7 @@ mod tests {
             )
             .unwrap(),
         );
-        assert_eq!(u.exact_row_count(), Some(3));
-        assert!(u.row_lookup().is_none());
+        assert!(u.exact_row_count() == Some(3) && u.row_lookup().is_none());
         let eng = QueryEngine::new().with_primary(u);
         assert_eq!(
             eng.query_sql_serial("SELECT COUNT(*) FROM input")
@@ -3863,7 +3848,7 @@ mod tests {
                     ("bad.csv".into(), Arc::clone(&t3))
                 ],
                 false,
-                false,
+                false
             )
             .err()
             .unwrap()

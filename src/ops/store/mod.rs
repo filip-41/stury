@@ -1168,11 +1168,41 @@ mod test_vfs {
                 s.files.insert(String::from(name), data);
             });
         }
+        fn file(&self, name: &str, lock: Option<bool>) -> MemFile {
+            MemFile {
+                name: String::from(name),
+                vfs: self.clone(),
+                lock,
+            }
+        }
     }
 
     struct MemFile {
         name: String,
         vfs: MemStoreVfs,
+        lock: Option<bool>,
+    }
+
+    impl StoreLock for MemFile {}
+
+    impl Drop for MemFile {
+        fn drop(&mut self) {
+            let Some(shared) = self.lock else {
+                return;
+            };
+            self.vfs.state.with(|s| {
+                if shared {
+                    if let Some(c) = s.shared_locks.get_mut(&self.name) {
+                        *c = c.saturating_sub(1);
+                        if *c == 0 {
+                            s.shared_locks.remove(&self.name);
+                        }
+                    }
+                } else {
+                    s.exclusive_locks.remove(&self.name);
+                }
+            });
+        }
     }
 
     impl ReadAt for MemFile {
@@ -1234,62 +1264,13 @@ mod test_vfs {
         }
     }
 
-    struct MemLock {
-        file: MemFile,
-        shared: bool,
-    }
-    impl ReadAt for MemLock {
-        fn len(&self) -> u64 {
-            self.file.len()
-        }
-        fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), IoError> {
-            self.file.read_exact_at(offset, buf)
-        }
-    }
-    impl WriteAt for MemLock {
-        fn write_at(&self, offset: u64, buf: &[u8]) -> Result<usize, IoError> {
-            self.file.write_at(offset, buf)
-        }
-    }
-    impl StoreFile for MemLock {
-        fn set_len(&self, new_len: u64) -> Result<(), IoError> {
-            self.file.set_len(new_len)
-        }
-        fn sync_data(&self) -> Result<(), IoError> {
-            self.file.sync_data()
-        }
-        fn sync_all(&self) -> Result<(), IoError> {
-            self.file.sync_all()
-        }
-    }
-    impl StoreLock for MemLock {}
-    impl Drop for MemLock {
-        fn drop(&mut self) {
-            self.file.vfs.state.with(|s| {
-                if self.shared {
-                    if let Some(c) = s.shared_locks.get_mut(&self.file.name) {
-                        *c = c.saturating_sub(1);
-                        if *c == 0 {
-                            s.shared_locks.remove(&self.file.name);
-                        }
-                    }
-                } else {
-                    s.exclusive_locks.remove(&self.file.name);
-                }
-            });
-        }
-    }
-
     impl StoreVfs for MemStoreVfs {
         fn open_file(&self, name: &str) -> Result<Box<dyn StoreFile>, IoError> {
             self.state.with(|s| {
                 if !s.files.contains_key(name) {
                     return Err(IoError::NotFound);
                 }
-                Ok(Box::new(MemFile {
-                    name: String::from(name),
-                    vfs: self.clone(),
-                }) as Box<dyn StoreFile>)
+                Ok(Box::new(self.file(name, None)) as Box<dyn StoreFile>)
             })
         }
         fn open_read_only(&self, name: &str) -> Result<Box<dyn ReadAt>, IoError> {
@@ -1297,10 +1278,7 @@ mod test_vfs {
                 if !s.files.contains_key(name) {
                     return Err(IoError::NotFound);
                 }
-                Ok(Box::new(MemFile {
-                    name: String::from(name),
-                    vfs: self.clone(),
-                }) as Box<dyn ReadAt>)
+                Ok(Box::new(self.file(name, None)) as Box<dyn ReadAt>)
             })
         }
         fn create_file(&self, name: &str) -> Result<Box<dyn StoreFile>, IoError> {
@@ -1309,10 +1287,7 @@ mod test_vfs {
                     return Err(IoError::AlreadyExists);
                 }
                 s.files.insert(String::from(name), Vec::new());
-                Ok(Box::new(MemFile {
-                    name: String::from(name),
-                    vfs: self.clone(),
-                }) as Box<dyn StoreFile>)
+                Ok(Box::new(self.file(name, None)) as Box<dyn StoreFile>)
             })
         }
         fn rename(&self, from: &str, to: &str) -> Result<(), IoError> {
@@ -1349,13 +1324,7 @@ mod test_vfs {
                 }
                 s.exclusive_locks.insert(String::from(name));
                 s.files.entry(String::from(name)).or_default();
-                Ok(Box::new(MemLock {
-                    file: MemFile {
-                        name: String::from(name),
-                        vfs: self.clone(),
-                    },
-                    shared: false,
-                }) as Box<dyn StoreLock>)
+                Ok(Box::new(self.file(name, Some(false))) as Box<dyn StoreLock>)
             })
         }
         fn try_lock_shared(&self, name: &str) -> Result<Box<dyn StoreLock>, IoError> {
@@ -1365,13 +1334,7 @@ mod test_vfs {
                 }
                 *s.shared_locks.entry(String::from(name)).or_insert(0) += 1;
                 s.files.entry(String::from(name)).or_default();
-                Ok(Box::new(MemLock {
-                    file: MemFile {
-                        name: String::from(name),
-                        vfs: self.clone(),
-                    },
-                    shared: true,
-                }) as Box<dyn StoreLock>)
+                Ok(Box::new(self.file(name, Some(true))) as Box<dyn StoreLock>)
             })
         }
     }

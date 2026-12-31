@@ -234,16 +234,24 @@ impl OverflowTags {
 pub(super) trait InlineEmitSink<'a> {
     fn on_text(&mut self, s: &'a str);
     fn on_text_bytes(&mut self, b: &[u8]);
-    fn on_raw_html(&mut self, s: &'a str);
-    fn on_comment(&mut self, body: &'a str);
+    #[inline(always)]
+    fn on_raw_html(&mut self, _s: &'a str) {}
+    #[inline(always)]
+    fn on_comment(&mut self, _body: &'a str) {}
     fn on_hard_break(&mut self);
     fn on_code_span(&mut self, raw: &'a str, space_trimmed: bool);
-    fn on_open_em(&mut self, underscore: bool);
-    fn on_close_em(&mut self);
-    fn on_open_strong(&mut self, underscore: bool);
-    fn on_close_strong(&mut self);
-    fn on_open_del(&mut self, double: bool);
-    fn on_close_del(&mut self);
+    #[inline(always)]
+    fn on_open_em(&mut self, _underscore: bool) {}
+    #[inline(always)]
+    fn on_close_em(&mut self) {}
+    #[inline(always)]
+    fn on_open_strong(&mut self, _underscore: bool) {}
+    #[inline(always)]
+    fn on_close_strong(&mut self) {}
+    #[inline(always)]
+    fn on_open_del(&mut self, _double: bool) {}
+    #[inline(always)]
+    fn on_close_del(&mut self) {}
     fn on_open_link(&mut self, href: &str, title: Option<&str>, is_autolink: bool);
     fn on_close_link(&mut self);
     fn on_image(&mut self, src: &str, alt: &str, title: Option<&str>);
@@ -1951,8 +1959,6 @@ pub(super) fn extract_plain_and_anchors(
                 self.on_text(s);
             }
         }
-        fn on_raw_html(&mut self, _: &'b str) {}
-        fn on_comment(&mut self, _: &'b str) {}
         fn on_hard_break(&mut self) {
             if let Some(o) = &mut self.out {
                 o.push('\n');
@@ -1966,12 +1972,6 @@ pub(super) fn extract_plain_and_anchors(
                 push_normalized_code_span(&mut self.cur_anchor, raw, space_trimmed);
             }
         }
-        fn on_open_em(&mut self, _: bool) {}
-        fn on_close_em(&mut self) {}
-        fn on_open_strong(&mut self, _: bool) {}
-        fn on_close_strong(&mut self) {}
-        fn on_open_del(&mut self, _: bool) {}
-        fn on_close_del(&mut self) {}
         fn on_open_link(&mut self, _: &str, _: Option<&str>, is_autolink: bool) {
             if self.anchors.is_some() && !is_autolink {
                 if self.in_link == 0 {

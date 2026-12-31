@@ -2,8 +2,12 @@
 
 #![allow(dead_code)]
 
-use stury::model::columnar::{ColumnData, ColumnVector, ScalarValue, VectorBatch};
-use stury::model::write::WriteOptions;
+use std::sync::Arc;
+
+use stury::model::columnar::{
+    BufferBacking, BufferBackingList, ColumnData, ColumnVector, DictKeys, LogicalType, ScalarValue,
+    StringView, ValidityBitmap, VectorBatch,
+};
 
 #[inline]
 pub const fn int(v: i64) -> ScalarValue {
@@ -101,15 +105,156 @@ pub fn extract_string_views(col: &ColumnVector<'_>, len: usize) -> Vec<Option<St
     }
 }
 
-pub fn compact_write_opts() -> WriteOptions {
-    let mut o = WriteOptions::default();
-    o.compact = true;
-    o
+pub fn col_i32(vals: Vec<i32>) -> ColumnVector<'static> {
+    ColumnVector::new(LogicalType::Int32, ColumnData::FlatI32(vals))
 }
 
-pub fn sorted_compact_write_opts() -> WriteOptions {
-    let mut o = WriteOptions::default();
-    o.compact = true;
-    o.sort_keys = true;
-    o
+pub fn col_i64(vals: Vec<i64>) -> ColumnVector<'static> {
+    ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vals))
+}
+
+pub fn col_u64(vals: Vec<u64>) -> ColumnVector<'static> {
+    ColumnVector::new(LogicalType::UInt64, ColumnData::FlatU64(vals))
+}
+
+pub fn col_f64(vals: Vec<f64>) -> ColumnVector<'static> {
+    ColumnVector::new(LogicalType::Float64, ColumnData::FlatF64(vals))
+}
+
+pub fn col_bool(vals: Vec<bool>) -> ColumnVector<'static> {
+    ColumnVector::new(
+        LogicalType::Bool,
+        ColumnData::FlatBool(vals.into_iter().map(u8::from).collect()),
+    )
+}
+
+pub fn validity_from_bools(valid: &[bool]) -> ValidityBitmap {
+    let mut bm = ValidityBitmap::all_valid(valid.len());
+    for (i, &v) in valid.iter().enumerate() {
+        if !v {
+            bm.set_null(i);
+        }
+    }
+    bm
+}
+
+pub fn col_i32_opt(vals: &[Option<i32>]) -> ColumnVector<'static> {
+    let mut out = Vec::with_capacity(vals.len());
+    let mut bm = ValidityBitmap::all_valid(vals.len());
+    let mut any_null = false;
+    for (i, v) in vals.iter().enumerate() {
+        match *v {
+            Some(x) => out.push(x),
+            None => {
+                out.push(0);
+                bm.set_null(i);
+                any_null = true;
+            }
+        }
+    }
+    ColumnVector::with_validity(
+        LogicalType::Int32,
+        ColumnData::FlatI32(out),
+        any_null.then_some(bm),
+    )
+}
+
+pub fn col_i64_opt(vals: &[Option<i64>]) -> ColumnVector<'static> {
+    let mut out = Vec::with_capacity(vals.len());
+    let mut bm = ValidityBitmap::all_valid(vals.len());
+    let mut any_null = false;
+    for (i, v) in vals.iter().enumerate() {
+        match *v {
+            Some(x) => out.push(x),
+            None => {
+                out.push(0);
+                bm.set_null(i);
+                any_null = true;
+            }
+        }
+    }
+    ColumnVector::with_validity(
+        LogicalType::Int64,
+        ColumnData::FlatI64(out),
+        any_null.then_some(bm),
+    )
+}
+
+pub fn col_bytes_view(lt: LogicalType, items: &[Option<&[u8]>]) -> ColumnVector<'static> {
+    let mut views = Vec::with_capacity(items.len());
+    let mut arena = Vec::new();
+    let mut bm = ValidityBitmap::all_valid(items.len());
+    let mut any_null = false;
+    for (i, item) in items.iter().enumerate() {
+        match item {
+            Some(bytes) => {
+                if let Some(inline) = StringView::try_new_inline(bytes) {
+                    views.push(inline);
+                } else {
+                    let off = u32::try_from(arena.len()).expect("arena offset overflow");
+                    arena.extend_from_slice(bytes);
+                    views.push(StringView::try_new_outline(bytes, 0, off).expect("outline view"));
+                }
+            }
+            None => {
+                views.push(StringView::EMPTY);
+                bm.set_null(i);
+                any_null = true;
+            }
+        }
+    }
+    let buffers = if arena.is_empty() {
+        BufferBackingList::Empty
+    } else {
+        BufferBackingList::One(BufferBacking::from_vec(arena))
+    };
+    ColumnVector::with_validity(
+        lt,
+        ColumnData::StringView { views, buffers },
+        any_null.then_some(bm),
+    )
+}
+
+pub fn col_utf8_opt(items: &[Option<&str>]) -> ColumnVector<'static> {
+    let raw: Vec<Option<&[u8]>> = items.iter().map(|o| o.map(str::as_bytes)).collect();
+    col_bytes_view(LogicalType::Utf8, &raw)
+}
+
+pub fn col_utf8(items: &[&str]) -> ColumnVector<'static> {
+    let raw: Vec<Option<&[u8]>> = items.iter().map(|s| Some(s.as_bytes())).collect();
+    col_bytes_view(LogicalType::Utf8, &raw)
+}
+
+pub fn col_dict_u16(keys: Vec<u16>, values: Arc<ColumnVector<'static>>) -> ColumnVector<'static> {
+    ColumnVector::new(
+        LogicalType::Dict {
+            key_bits: 16,
+            value_type: Box::new(values.logical_type.clone()),
+        },
+        ColumnData::Dictionary {
+            keys: DictKeys::U16(keys),
+            values,
+        },
+    )
+}
+
+pub fn col_dict_u32(keys: Vec<u32>, values: Arc<ColumnVector<'static>>) -> ColumnVector<'static> {
+    ColumnVector::new(
+        LogicalType::Dict {
+            key_bits: 32,
+            value_type: Box::new(values.logical_type.clone()),
+        },
+        ColumnData::Dictionary {
+            keys: DictKeys::U32(keys),
+            values,
+        },
+    )
+}
+
+pub fn col_const(ty: LogicalType, value: ScalarValue, len: usize) -> ColumnVector<'static> {
+    ColumnVector::new(ty, ColumnData::Constant { value, len })
+}
+
+pub fn variant_col_from_scalars(scalars: &[ScalarValue]) -> ColumnVector<'static> {
+    ColumnVector::try_from_scalars(LogicalType::Variant, scalars).expect("variant column")
 }

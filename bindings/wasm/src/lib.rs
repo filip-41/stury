@@ -170,53 +170,45 @@ fn encode_scalars(
     if values.is_empty() {
         return Ok(Vec::new());
     }
-    let mut out = Vec::new();
     let cap = resolve_cap(max_output, DEFAULT_MAX_OUTPUT_BYTES);
-    if to_fmt == FormatId::Json {
-        for (i, v) in values.iter().enumerate() {
-            if i > 0 {
-                out.push(b'\n');
-            }
-            let mut s = String::new();
-            format_scalar_json(v, &mut s);
-            if out.len().saturating_add(s.len()) > cap {
-                return Err(err_json(
-                    "limit",
-                    &format!("output length exceeds limit {cap}"),
-                ));
-            }
-            out.extend_from_slice(s.as_bytes());
+    let mut buf = Vec::new();
+    let mut s = String::new();
+    for (i, v) in values.iter().enumerate() {
+        if i > 0 {
+            buf.push(b'\n');
         }
-        if !wo.compact && values.len() == 1 {
-            let formatted =
-                stury::format(&out, FormatId::Json, &wo).map_err(|e| map_stury_err(&e))?;
-            check_output_cap(&formatted, max_output)?;
-            return Ok(formatted);
-        }
-        return Ok(out);
-    }
-    let mut ndjson = Vec::new();
-    for v in values {
-        let mut s = String::new();
+        s.clear();
         format_scalar_json(v, &mut s);
-        if ndjson.len().saturating_add(s.len()).saturating_add(1) > cap {
+        if buf.len().saturating_add(s.len()) > cap {
             return Err(err_json(
                 "limit",
                 &format!("output length exceeds limit {cap}"),
             ));
         }
-        ndjson.extend_from_slice(s.as_bytes());
-        ndjson.push(b'\n');
+        buf.extend_from_slice(s.as_bytes());
+    }
+    if to_fmt == FormatId::Json {
+        if !wo.compact && values.len() == 1 {
+            let formatted =
+                stury::format(&buf, FormatId::Json, &wo).map_err(|e| map_stury_err(&e))?;
+            check_output_cap(&formatted, max_output)?;
+            return Ok(formatted);
+        }
+        return Ok(buf);
     }
     let src_fmt = if values.len() == 1 && !to_fmt.caps().flags.contains(CapFlags::WRITE_BATCH) {
-        if ndjson.ends_with(b"\n") {
-            ndjson.pop();
-        }
         FormatId::Json
     } else {
+        if buf.len().saturating_add(1) > cap {
+            return Err(err_json(
+                "limit",
+                &format!("output length exceeds limit {cap}"),
+            ));
+        }
+        buf.push(b'\n');
         FormatId::Ndjson
     };
-    let encoded = stury::convert(&ndjson, src_fmt, to_fmt, &wo).map_err(|e| map_stury_err(&e))?;
+    let encoded = stury::convert(&buf, src_fmt, to_fmt, &wo).map_err(|e| map_stury_err(&e))?;
     check_output_cap(&encoded, max_output)?;
     Ok(encoded)
 }
@@ -459,6 +451,27 @@ pub fn validate(input: &[u8], format: &str, max_input_bytes: usize) -> Result<()
     stury::validate(input, fmt).map_err(|e| map_stury_err(&e))
 }
 
+fn transcode_bytes(
+    input: &[u8],
+    from: &str,
+    to: Option<&str>,
+    wo: WriteOptions,
+    caps: (usize, usize, usize),
+) -> Result<Vec<u8>, JsValue> {
+    check_input_cap(input, caps.0)?;
+    let from_fmt = resolve_format_or_sniff(input, from)?;
+    let to_fmt = match to {
+        Some(t) => parse_format(t)?,
+        None => from_fmt,
+    };
+    let mut ro = stury::ReadOptions::default();
+    ro.max_depth = Some(resolve_depth(caps.2));
+    let out = stury::convert_with_read_options(input, from_fmt, to_fmt, &ro, &wo)
+        .map_err(|e| map_stury_err(&e))?;
+    check_output_cap(&out, caps.1)?;
+    Ok(out)
+}
+
 /// Formats or pretty-prints `input` within `format` (`"auto"` to sniff).
 #[wasm_bindgen]
 #[allow(clippy::too_many_arguments)]
@@ -472,15 +485,14 @@ pub fn format_bytes(
     max_output_bytes: usize,
     max_depth: usize,
 ) -> Result<Vec<u8>, JsValue> {
-    check_input_cap(input, max_input_bytes)?;
-    let fmt = resolve_format_or_sniff(input, format)?;
-    let mut ro = stury::ReadOptions::default();
-    ro.max_depth = Some(resolve_depth(max_depth));
     let wo = build_write_opts(indent, compact, sort_keys);
-    let out = stury::convert_with_read_options(input, fmt, fmt, &ro, &wo)
-        .map_err(|e| map_stury_err(&e))?;
-    check_output_cap(&out, max_output_bytes)?;
-    Ok(out)
+    transcode_bytes(
+        input,
+        format,
+        None,
+        wo,
+        (max_input_bytes, max_output_bytes, max_depth),
+    )
 }
 
 /// Converts `input` from `from` (`"auto"` to sniff) into `to`.
@@ -497,16 +509,14 @@ pub fn convert_bytes(
     max_output_bytes: usize,
     max_depth: usize,
 ) -> Result<Vec<u8>, JsValue> {
-    check_input_cap(input, max_input_bytes)?;
-    let from_fmt = resolve_format_or_sniff(input, from)?;
-    let to_fmt = parse_format(to)?;
-    let mut ro = stury::ReadOptions::default();
-    ro.max_depth = Some(resolve_depth(max_depth));
     let wo = build_write_opts(indent, compact, sort_keys);
-    let out = stury::convert_with_read_options(input, from_fmt, to_fmt, &ro, &wo)
-        .map_err(|e| map_stury_err(&e))?;
-    check_output_cap(&out, max_output_bytes)?;
-    Ok(out)
+    transcode_bytes(
+        input,
+        from,
+        Some(to),
+        wo,
+        (max_input_bytes, max_output_bytes, max_depth),
+    )
 }
 
 /// Runs a one-shot query (`jq`, `sq`, or `sql`) against `input`.

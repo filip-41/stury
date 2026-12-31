@@ -765,6 +765,81 @@ impl CompiledRegex {
         )
     }
 
+    #[inline(always)]
+    fn prefilter_choice(&self) -> Option<(&Prefilter, bool)> {
+        self.inner_prefilter
+            .as_ref()
+            .map(|p| (p, false))
+            .or_else(|| self.prefilter.as_ref().map(|p| (p, true)))
+    }
+
+    #[inline(always)]
+    fn scan_lines_prefiltered<E>(
+        buf: &[u8],
+        pre: &Prefilter,
+        is_prefix: bool,
+        mut on_line: impl FnMut(&[u8], usize) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let mut pos = 0usize;
+        while pos < buf.len() {
+            let Some(span) = pre.find(buf, Span::from(pos..buf.len())) else {
+                break;
+            };
+            let ls = memchr::memrchr(b'\n', &buf[pos..span.start]).map_or(pos, |r| pos + r + 1);
+            let le =
+                memchr::memchr(b'\n', &buf[span.start..]).map_or(buf.len(), |r| span.start + r);
+            on_line(&buf[ls..le], if is_prefix { span.start - ls } else { 0 })?;
+            if le == buf.len() {
+                break;
+            }
+            pos = le + 1;
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn scan_lines_plain<E>(
+        buf: &[u8],
+        mut on_line: impl FnMut(&[u8]) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let mut pos = 0usize;
+        while pos < buf.len() {
+            let nl = memchr::memchr(b'\n', &buf[pos..]).map_or(buf.len(), |r| pos + r);
+            on_line(&buf[pos..nl])?;
+            if nl == buf.len() {
+                break;
+            }
+            pos = nl + 1;
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn match_raw_line<E>(
+        &self,
+        raw_line: &[u8],
+        verify_start: Option<usize>,
+        scratch: &mut RegexScratch,
+        f: &mut impl FnMut(&[u8]) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let trimmed = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        if crate::kern::utf8::is_all_ascii(trimmed) || crate::kern::utf8::validate_utf8(trimmed) {
+            let matched = match verify_start {
+                Some(vs) => vs < trimmed.len() && self.is_match_from(trimmed, vs, scratch),
+                None => self.is_match(trimmed, scratch),
+            };
+            if matched {
+                f(trimmed)?;
+            }
+        } else {
+            let lossy = String::from_utf8_lossy(trimmed);
+            if self.is_match(lossy.as_bytes(), scratch) {
+                f(lossy.as_bytes())?;
+            }
+        }
+        Ok(())
+    }
+
     /// Invokes `f` on each `\n`-delimited line in `buf` matching this regex with exact parity
     /// against line-by-line [`Self::is_match`], using SIMD literal prefilters to jump directly to
     /// candidate lines (`memrchr`/`memchr` for line bounds only on prefilter hits).
@@ -783,52 +858,22 @@ impl CompiledRegex {
         if buf.is_empty() {
             return Ok(());
         }
-        let pre_choice = match (self.inner_prefilter.as_ref(), self.prefilter.as_ref()) {
-            (Some(p), _) => Some((p, false)),
-            (None, Some(p)) => Some((p, true)),
-            (None, None) => None,
-        };
-        if let Some((pre, is_prefix)) = pre_choice
-            && !self.matches_empty
+        if !self.matches_empty
+            && let Some((pre, is_prefix)) = self.prefilter_choice()
         {
-            let mut pos = 0usize;
-            while pos < buf.len() {
-                let Some(span) = pre.find(buf, Span::from(pos..buf.len())) else {
-                    break;
-                };
-                let line_start =
-                    memchr::memrchr(b'\n', &buf[pos..span.start]).map_or(pos, |r| pos + r + 1);
-                let line_end =
-                    memchr::memchr(b'\n', &buf[span.start..]).map_or(buf.len(), |r| span.start + r);
-                let line = &buf[line_start..line_end];
-                let verify_start = if is_prefix {
-                    span.start - line_start
-                } else {
-                    0
-                };
+            return Self::scan_lines_prefiltered(buf, pre, is_prefix, |line, verify_start| {
                 if self.is_match_from(line, verify_start, scratch) {
                     f(line)?;
                 }
-                if line_end == buf.len() {
-                    break;
-                }
-                pos = line_end + 1;
-            }
-            return Ok(());
+                Ok(())
+            });
         }
-        let mut pos = 0usize;
-        while pos < buf.len() {
-            let nl = memchr::memchr(b'\n', &buf[pos..]).map_or(buf.len(), |r| pos + r);
-            let line = &buf[pos..nl];
+        Self::scan_lines_plain(buf, |line| {
             if self.is_match(line, scratch) {
                 f(line)?;
             }
-            if nl == buf.len() {
-                break;
-            }
-            pos = nl + 1;
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     /// Invokes `f` on each `\n`-delimited line in raw `buf` after stripping an optional trailing
@@ -848,79 +893,22 @@ impl CompiledRegex {
         if buf.is_empty() {
             return Ok(());
         }
-        let pre_choice = match (self.inner_prefilter.as_ref(), self.prefilter.as_ref()) {
-            (Some(p), _) => Some((p, false)),
-            (None, Some(p)) => Some((p, true)),
-            (None, None) => None,
-        };
         if self.pre_is_ascii
             && !self.matches_empty
-            && let Some((pre, is_prefix)) = pre_choice
+            && let Some((pre, is_prefix)) = self.prefilter_choice()
         {
-            let mut pos = 0usize;
-            while pos < buf.len() {
-                let Some(span) = pre.find(buf, Span::from(pos..buf.len())) else {
-                    break;
-                };
-                let line_start =
-                    memchr::memrchr(b'\n', &buf[pos..span.start]).map_or(pos, |r| pos + r + 1);
-                let line_end =
-                    memchr::memchr(b'\n', &buf[span.start..]).map_or(buf.len(), |r| span.start + r);
-                let raw_line = &buf[line_start..line_end];
-                let trimmed = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
-                if crate::kern::utf8::is_all_ascii(trimmed)
-                    || crate::kern::utf8::validate_utf8(trimmed)
-                {
-                    let verify_start = if is_prefix {
-                        span.start - line_start
-                    } else {
-                        0
-                    };
-                    if verify_start < trimmed.len()
-                        && self.is_match_from(trimmed, verify_start, scratch)
-                    {
-                        f(trimmed)?;
-                    }
-                } else {
-                    let lossy = String::from_utf8_lossy(trimmed);
-                    if self.is_match(lossy.as_bytes(), scratch) {
-                        f(lossy.as_bytes())?;
-                    }
-                }
-                if line_end == buf.len() {
-                    break;
-                }
-                pos = line_end + 1;
-            }
-            return Ok(());
+            return Self::scan_lines_prefiltered(buf, pre, is_prefix, |raw_line, verify_start| {
+                self.match_raw_line(raw_line, Some(verify_start), scratch, &mut f)
+            });
         }
         if memchr::memchr(b'\r', buf).is_none()
             && (crate::kern::utf8::is_all_ascii(buf) || crate::kern::utf8::validate_utf8(buf))
         {
             return self.for_each_matching_line(buf, scratch, f);
         }
-        let mut pos = 0usize;
-        while pos < buf.len() {
-            let nl = memchr::memchr(b'\n', &buf[pos..]).map_or(buf.len(), |r| pos + r);
-            let raw_line = &buf[pos..nl];
-            let trimmed = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
-            if crate::kern::utf8::is_all_ascii(trimmed) || crate::kern::utf8::validate_utf8(trimmed)
-            {
-                if self.is_match(trimmed, scratch) {
-                    f(trimmed)?;
-                }
-            } else {
-                let lossy = String::from_utf8_lossy(trimmed);
-                if self.is_match(lossy.as_bytes(), scratch) {
-                    f(lossy.as_bytes())?;
-                }
-            }
-            if nl == buf.len() {
-                break;
-            }
-            pos = nl + 1;
-        }
-        Ok(())
+        Self::scan_lines_plain(buf, |raw_line| {
+            self.match_raw_line(raw_line, None, scratch, &mut f)
+        })
     }
 
     /// Reads and line-snaps the chunk owning every line starting in `[start, end)` from `reader`

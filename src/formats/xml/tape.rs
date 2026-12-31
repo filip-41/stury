@@ -920,6 +920,40 @@ impl<'a> ProjEmitter<'a> {
         }
         Ok(())
     }
+
+    fn emit_text_node(
+        &mut self,
+        attrs: &[(&[u8], &[u8])],
+        key_buf: &mut Vec<u8>,
+        text: Option<&[u8]>,
+    ) -> Result<(), EE> {
+        if attrs.is_empty() {
+            match text {
+                Some(b) => self.emit_str(b, NR::Value),
+                None => self.emit_null(),
+            }
+        } else {
+            self.open(NK::Object)?;
+            self.emit_attrs(attrs, key_buf)?;
+            if let Some(b) = text {
+                self.emit_str(b"#text", NR::Key)?;
+                self.emit_str(b, NR::Value)?;
+            }
+            self.close(NK::Object)
+        }
+    }
+}
+
+fn join_text_runs<'b>(runs: &'b [Cow<'_, [u8]>], scratch: &'b mut Vec<u8>) -> &'b [u8] {
+    if runs.len() == 1 {
+        &runs[0]
+    } else {
+        scratch.clear();
+        for r in runs {
+            scratch.extend_from_slice(r);
+        }
+        scratch
+    }
 }
 
 enum ProjAction<'m> {
@@ -1088,35 +1122,9 @@ fn project_markup_with_options<'a>(
                 let is_mixed = has_children && has_non_ws_text;
 
                 if !has_children {
-                    if attrs.is_empty() {
-                        if !has_any_text {
-                            em.emit_null()?;
-                        } else if text_runs.len() == 1 {
-                            em.emit_str(&text_runs[0], NR::Value)?;
-                        } else {
-                            text_scratch.clear();
-                            for r in &text_runs {
-                                text_scratch.extend_from_slice(r);
-                            }
-                            em.emit_str(&text_scratch, NR::Value)?;
-                        }
-                    } else {
-                        em.open(NK::Object)?;
-                        em.emit_attrs(&attrs, &mut attr_key_buf)?;
-                        if has_non_ws_text {
-                            em.emit_str(b"#text", NR::Key)?;
-                            if text_runs.len() == 1 {
-                                em.emit_str(&text_runs[0], NR::Value)?;
-                            } else {
-                                text_scratch.clear();
-                                for r in &text_runs {
-                                    text_scratch.extend_from_slice(r);
-                                }
-                                em.emit_str(&text_scratch, NR::Value)?;
-                            }
-                        }
-                        em.close(NK::Object)?;
-                    }
+                    let text = (has_non_ws_text || (attrs.is_empty() && has_any_text))
+                        .then(|| join_text_runs(&text_runs, &mut text_scratch));
+                    em.emit_text_node(&attrs, &mut attr_key_buf, text)?;
                     continue;
                 }
 
@@ -1130,15 +1138,7 @@ fn project_markup_with_options<'a>(
                             text_scratch.extend_from_slice(raw);
                         }
                     }
-                    if attrs.is_empty() {
-                        em.emit_str(&text_scratch, NR::Value)?;
-                    } else {
-                        em.open(NK::Object)?;
-                        em.emit_attrs(&attrs, &mut attr_key_buf)?;
-                        em.emit_str(b"#text", NR::Key)?;
-                        em.emit_str(&text_scratch, NR::Value)?;
-                        em.close(NK::Object)?;
-                    }
+                    em.emit_text_node(&attrs, &mut attr_key_buf, Some(&text_scratch))?;
                     continue;
                 }
 

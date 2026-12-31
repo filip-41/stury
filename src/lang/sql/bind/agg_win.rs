@@ -499,77 +499,61 @@ impl<'a> Binder<'a> {
         if lname == "count" && *star && filter.is_none() && !*distinct {
             return Ok((AggOp::CountStar, LogicalType::Int64));
         }
+        let check_fixed = |n: usize, desc: &str, dname: &str| {
+            reject_distinct(*distinct, offset, dname)?;
+            if *star || args.len() != n {
+                return Err(sem(offset, format!("aggregate '{lname}' requires {desc}")));
+            }
+            Ok(())
+        };
         // Explicit `filter_col` for aggregates that must NOT lower FILTER via CASE WHEN
         // (ARRAY_AGG preserves explicit NULLs; ARG_MIN/ARG_MAX must never let filtered rows win).
         if matches!(lname.as_str(), "array_agg" | "list") {
-            reject_distinct(*distinct, offset, name)?;
-            if *star || args.len() != 1 {
-                return Err(sem(
-                    offset,
-                    format!("aggregate '{lname}' requires 1 argument"),
-                ));
-            }
+            check_fixed(1, "1 argument", name)?;
             let (arg_eid, arg_ty) = self.bind_expr(&args[0], in_scope)?;
-            let col_i = push_agg_input(pre_exprs, pre_cols, "_agg_in", ai, arg_eid, arg_ty.clone());
+            let col = push_agg_input(pre_exprs, pre_cols, "_agg_in", ai, arg_eid, arg_ty.clone());
             let filter_col =
                 self.bind_agg_filter_col(filter.as_deref(), ai, in_scope, pre_exprs, pre_cols)?;
             return Ok((
-                AggOp::ArrayAgg {
-                    col: col_i,
-                    filter_col,
-                },
+                AggOp::ArrayAgg { col, filter_col },
                 LogicalType::List(alloc::boxed::Box::new(arg_ty.unwrap_dict().clone())),
             ));
         }
         if matches!(lname.as_str(), "arg_min" | "arg_max") {
-            reject_distinct(*distinct, offset, name)?;
-            if *star || args.len() != 2 {
-                return Err(sem(
-                    offset,
-                    format!("aggregate '{lname}' requires 2 arguments (val, ord)"),
-                ));
-            }
-            let (val_eid, val_ty) = self.bind_expr(&args[0], in_scope)?;
-            let (ord_eid, ord_ty) = self.bind_expr(&args[1], in_scope)?;
-            let val_i = push_agg_input(pre_exprs, pre_cols, "_agg_in", ai, val_eid, val_ty.clone());
-            let ord_i = push_agg_input(pre_exprs, pre_cols, "_agg_ord", ai, ord_eid, ord_ty);
+            check_fixed(2, "2 arguments (val, ord)", name)?;
+            let ((val_eid, val_ty), (ord_eid, ord_ty)) = (
+                self.bind_expr(&args[0], in_scope)?,
+                self.bind_expr(&args[1], in_scope)?,
+            );
+            let val = push_agg_input(pre_exprs, pre_cols, "_agg_in", ai, val_eid, val_ty.clone());
+            let ord = push_agg_input(pre_exprs, pre_cols, "_agg_ord", ai, ord_eid, ord_ty);
             let filter_col =
                 self.bind_agg_filter_col(filter.as_deref(), ai, in_scope, pre_exprs, pre_cols)?;
             let op = if lname == "arg_max" {
                 AggOp::ArgMax {
-                    val: val_i,
-                    ord: ord_i,
+                    val,
+                    ord,
                     filter_col,
                 }
             } else {
                 AggOp::ArgMin {
-                    val: val_i,
-                    ord: ord_i,
+                    val,
+                    ord,
                     filter_col,
                 }
             };
             return Ok((op, val_ty.unwrap_dict().clone()));
         }
         if lname == "string_agg" {
-            reject_distinct(*distinct, offset, "string_agg")?;
-            if *star || args.len() != 2 {
-                return Err(sem(
-                    offset,
-                    "aggregate 'string_agg' requires 2 arguments (val, sep)",
-                ));
-            }
-            let (val_eid, val_ty) = self.bind_expr(&args[0], in_scope)?;
-            let (sep_eid, sep_ty) = self.bind_expr(&args[1], in_scope)?;
+            check_fixed(2, "2 arguments (val, sep)", "string_agg")?;
+            let ((val_eid, val_ty), (sep_eid, sep_ty)) = (
+                self.bind_expr(&args[0], in_scope)?,
+                self.bind_expr(&args[1], in_scope)?,
+            );
             let eff = self.wrap_filtered_expr(filter.as_deref(), val_eid, in_scope)?;
-            let val_i = push_agg_input(pre_exprs, pre_cols, "_agg_in", ai, eff, val_ty);
-            let sep_i = push_agg_input(pre_exprs, pre_cols, "_agg_sep", ai, sep_eid, sep_ty);
-            return Ok((
-                AggOp::StringAgg {
-                    col: val_i,
-                    sep: sep_i,
-                },
-                LogicalType::Utf8,
-            ));
+            let col = push_agg_input(pre_exprs, pre_cols, "_agg_in", ai, eff, val_ty);
+            let sep = push_agg_input(pre_exprs, pre_cols, "_agg_sep", ai, sep_eid, sep_ty);
+            return Ok((AggOp::StringAgg { col, sep }, LogicalType::Utf8));
         }
         let (arg_eid, arg_ty) = if *star {
             if lname != "count" {
@@ -593,69 +577,69 @@ impl<'a> Binder<'a> {
         if let Some(res) = bind_standard_agg_op(&lname, pi, *distinct, &arg_ty) {
             return Ok(res);
         }
-        match (lname.as_str(), *distinct) {
-            ("any_value", false) => Ok((AggOp::AnyValue(pi), arg_ty.unwrap_dict().clone())),
-            ("bool_and" | "every", false) => Ok((AggOp::BoolAnd(pi), LogicalType::Bool)),
-            ("bool_or", false) => Ok((AggOp::BoolOr(pi), LogicalType::Bool)),
-            ("bit_and", false) => Ok((AggOp::BitAnd(pi), bit_output_type(&arg_ty))),
-            ("bit_or", false) => Ok((AggOp::BitOr(pi), bit_output_type(&arg_ty))),
-            ("bit_xor", false) => Ok((AggOp::BitXor(pi), bit_output_type(&arg_ty))),
-            ("stddev" | "stddev_samp", false) => Ok((AggOp::StddevSamp(pi), LogicalType::Float64)),
-            ("stddev_pop", false) => Ok((AggOp::StddevPop(pi), LogicalType::Float64)),
-            ("var_samp" | "variance", false) => Ok((AggOp::VarSamp(pi), LogicalType::Float64)),
-            ("var_pop", false) => Ok((AggOp::VarPop(pi), LogicalType::Float64)),
-            ("median", false) => Ok((AggOp::Median(pi), LogicalType::Float64)),
-            ("quantile_cont", false) => Ok((
+        if matches!(lname.as_str(), "approx_count_distinct" | "approx_distinct") {
+            return Ok((AggOp::ApproxCountDistinct(pi), LogicalType::Int64));
+        }
+        reject_distinct(*distinct, offset, name)?;
+        let q = |label| parse_quantile_arg(args.get(1), offset, label);
+        Ok(match lname.as_str() {
+            "any_value" => (AggOp::AnyValue(pi), arg_ty.unwrap_dict().clone()),
+            "bool_and" | "every" => (AggOp::BoolAnd(pi), LogicalType::Bool),
+            "bool_or" => (AggOp::BoolOr(pi), LogicalType::Bool),
+            "bit_and" => (AggOp::BitAnd(pi), bit_output_type(&arg_ty)),
+            "bit_or" => (AggOp::BitOr(pi), bit_output_type(&arg_ty)),
+            "bit_xor" => (AggOp::BitXor(pi), bit_output_type(&arg_ty)),
+            "stddev" | "stddev_samp" => (AggOp::StddevSamp(pi), LogicalType::Float64),
+            "stddev_pop" => (AggOp::StddevPop(pi), LogicalType::Float64),
+            "var_samp" | "variance" => (AggOp::VarSamp(pi), LogicalType::Float64),
+            "var_pop" => (AggOp::VarPop(pi), LogicalType::Float64),
+            "median" => (AggOp::Median(pi), LogicalType::Float64),
+            "quantile_cont" => (
                 AggOp::QuantileCont {
                     col: pi,
-                    q: parse_quantile_arg(args.get(1), offset, "QUANTILE_CONT")?,
+                    q: q("QUANTILE_CONT")?,
                 },
                 LogicalType::Float64,
-            )),
-            ("quantile_disc", false) => Ok((
+            ),
+            "quantile_disc" => (
                 AggOp::QuantileDisc {
                     col: pi,
-                    q: parse_quantile_arg(args.get(1), offset, "QUANTILE_DISC")?,
+                    q: q("QUANTILE_DISC")?,
                 },
                 arg_ty.unwrap_dict().clone(),
-            )),
-            ("approx_count_distinct" | "approx_distinct", _) => {
-                Ok((AggOp::ApproxCountDistinct(pi), LogicalType::Int64))
-            }
-            ("approx_quantile" | "approx_percentile", false) => Ok((
+            ),
+            "approx_quantile" | "approx_percentile" => (
                 AggOp::ApproxQuantile {
                     col: pi,
-                    q: parse_quantile_arg(args.get(1), offset, "APPROX_QUANTILE")?,
+                    q: q("APPROX_QUANTILE")?,
                 },
                 LogicalType::Float64,
-            )),
-            ("approx_quantile_rel", false) => {
-                let q = match args.get(1) {
-                    Some(arg) => parse_quantile_arg(Some(arg), offset, "APPROX_QUANTILE_REL")?,
-                    None => 0.5,
-                };
-                let alpha = match args.get(2) {
-                    Some(arg) => eval_const_f64(arg)
+            ),
+            "approx_quantile_rel" => {
+                let qv = args.get(1).map_or(Ok(0.5), |a| {
+                    parse_quantile_arg(Some(a), offset, "APPROX_QUANTILE_REL")
+                })?;
+                let alpha = args.get(2).map_or(Ok(0.01), |a| {
+                    eval_const_f64(a)
                         .filter(|v| v.is_finite() && *v > 0.0)
                         .ok_or_else(|| {
                             sem(
                                 offset,
                                 "APPROX_QUANTILE_REL requires a finite positive alpha > 0",
                             )
-                        })?,
-                    None => 0.01,
-                };
-                Ok((
-                    AggOp::ApproxQuantileRel { col: pi, q, alpha },
+                        })
+                })?;
+                (
+                    AggOp::ApproxQuantileRel {
+                        col: pi,
+                        q: qv,
+                        alpha,
+                    },
                     LogicalType::Float64,
-                ))
+                )
             }
-            (_, true) => Err(sem(
-                offset,
-                format!("DISTINCT is not supported for aggregate '{name}'"),
-            )),
-            _ => Err(sem(offset, format!("unsupported aggregate '{name}'"))),
-        }
+            _ => return Err(sem(offset, format!("unsupported aggregate '{name}'"))),
+        })
     }
 
     #[allow(clippy::type_complexity)]

@@ -257,15 +257,7 @@ pub(crate) enum SqValueSink {
         wo: WriteOptions,
         rows: Vec<ScalarValue>,
         redact_ptrs: Vec<Vec<String>>,
-        xml_root: Option<String>,
-        crlf: bool,
-        out_sheet: Option<String>,
-        xlsx_auto_width: bool,
-        xlsx_autofilter: bool,
-        xlsx_freeze_header: bool,
-        xlsx_shared_strings: bool,
-        yaml_schema: Option<stury::formats::yaml::YamlSchema>,
-        out_yaml_schema: Option<stury::formats::yaml::YamlSchema>,
+        cli: Box<CliOptions>,
     },
     DisplayTable {
         rows: Vec<ScalarValue>,
@@ -304,15 +296,7 @@ impl SqValueSink {
                 wo,
                 rows: Vec::new(),
                 redact_ptrs,
-                xml_root: o.xml_root.clone(),
-                crlf: o.crlf,
-                out_sheet: o.out_sheet.clone(),
-                xlsx_auto_width: o.xlsx_auto_width,
-                xlsx_autofilter: o.xlsx_autofilter,
-                xlsx_freeze_header: o.xlsx_freeze_header,
-                xlsx_shared_strings: o.xlsx_shared_strings,
-                yaml_schema: o.yaml_schema,
-                out_yaml_schema: o.out_yaml_schema,
+                cli: Box::new(o.clone()),
             });
         }
         Ok(Self::Tree {
@@ -369,34 +353,9 @@ impl SqValueSink {
                 format,
                 wo,
                 rows,
-                xml_root,
-                crlf,
-                out_sheet,
-                xlsx_auto_width,
-                xlsx_autofilter,
-                xlsx_freeze_header,
-                xlsx_shared_strings,
-                yaml_schema,
-                out_yaml_schema,
+                cli,
                 ..
-            } => write_scalars_as_table(
-                format,
-                wo,
-                rows,
-                &CliOptions {
-                    xml_root,
-                    crlf,
-                    out_sheet,
-                    xlsx_auto_width,
-                    xlsx_autofilter,
-                    xlsx_freeze_header,
-                    xlsx_shared_strings,
-                    yaml_schema,
-                    out_yaml_schema,
-                    ..Default::default()
-                },
-                out,
-            ),
+            } => write_scalars_as_table(format, wo, rows, &cli, out),
             Self::DisplayTable {
                 rows,
                 sort_keys,
@@ -604,13 +563,9 @@ pub(crate) enum CliBatchSink {
     },
     DisplayTable(Option<Box<TableRenderer>>, BatchCommon),
     RawTsv {
-        out: OutWriter,
-        names: Vec<String>,
-        redact_ptrs: Vec<Vec<String>>,
+        common: BatchCommon,
         nul_term: bool,
         join: bool,
-        emitted: u64,
-        truthy: Option<bool>,
     },
 }
 
@@ -647,13 +602,9 @@ impl CliBatchSink {
         if raw_mode && !scalar && names.len() > 1 && matches!(o.to, None | Some(OutputFormat::Raw))
         {
             return Ok(Self::RawTsv {
-                out,
-                names,
-                redact_ptrs,
+                common: mk_common(out, names, redact_ptrs),
                 nul_term: o.raw_output0,
                 join: o.join_output,
-                emitted: 0,
-                truthy: None,
             });
         }
         let eff_scalar = scalar || (raw_mode && names.len() == 1);
@@ -687,16 +638,19 @@ impl CliBatchSink {
 
     pub(crate) const fn emitted(&self) -> u64 {
         match self {
-            Self::Tree(_, c, _) | Self::DisplayTable(_, c) => c.emitted,
-            Self::RawTsv { emitted, .. } => *emitted,
+            Self::Tree(_, c, _) | Self::DisplayTable(_, c) | Self::RawTsv { common: c, .. } => {
+                c.emitted
+            }
             Self::Table { inner, .. } => inner.rows_written(),
         }
     }
 
     pub(crate) const fn last_truthy(&self) -> Option<bool> {
         match self {
-            Self::Tree(_, c, _) | Self::DisplayTable(_, c) => c.truthy,
-            Self::Table { truthy: tr, .. } | Self::RawTsv { truthy: tr, .. } => *tr,
+            Self::Tree(_, c, _) | Self::DisplayTable(_, c) | Self::RawTsv { common: c, .. } => {
+                c.truthy
+            }
+            Self::Table { truthy: tr, .. } => *tr,
         }
     }
 
@@ -744,7 +698,7 @@ impl CliBatchSink {
 impl BatchSink for CliBatchSink {
     fn set_output_meta(&mut self, names: &[String], schema: &[LogicalType]) {
         match self {
-            Self::Tree(_, c, _) => {
+            Self::Tree(_, c, _) | Self::RawTsv { common: c, .. } => {
                 c.names = names.to_vec();
             }
             Self::Table {
@@ -766,11 +720,6 @@ impl BatchSink for CliBatchSink {
                 if let Some(ren) = renderer.as_mut() {
                     ren.set_headers(names.to_vec());
                 }
-            }
-            Self::RawTsv {
-                names: dst_names, ..
-            } => {
-                *dst_names = names.to_vec();
             }
         }
     }
@@ -853,58 +802,51 @@ impl BatchSink for CliBatchSink {
                 Ok(())
             }
             Self::RawTsv {
-                out,
-                names,
-                redact_ptrs,
+                common: c,
                 nul_term,
                 join,
-                emitted,
-                truthy,
             } => {
+                let emit_cell = |out: &mut OutWriter,
+                                 ci: usize,
+                                 val: &ScalarValue|
+                 -> Result<(), EngineError> {
+                    if ci > 0 {
+                        out.write_all(b"\t").map_err(WriteError::Io)?;
+                    }
+                    let cell = format_raw_tsv_cell(val);
+                    if *nul_term && cell.as_bytes().contains(&0) {
+                        return Err(WriteError::UnsupportedValue(
+                            "value contains NUL under --raw-output0",
+                        )
+                        .into());
+                    }
+                    out.write_all(cell.as_bytes()).map_err(WriteError::Io)?;
+                    Ok(())
+                };
                 for r in 0..batch.len() {
-                    if redact_ptrs.is_empty() {
+                    if c.redact_ptrs.is_empty() {
                         let p = batch_phys(&batch, r);
                         for (ci, col) in batch.columns.iter().enumerate() {
-                            if ci > 0 {
-                                out.write_all(b"\t").map_err(WriteError::Io)?;
-                            }
-                            let cell = format_raw_tsv_cell(&col.slice_row_typed_scalar(p));
-                            if *nul_term && cell.as_bytes().contains(&0) {
-                                return Err(WriteError::UnsupportedValue(
-                                    "value contains NUL under --raw-output0",
-                                )
-                                .into());
-                            }
-                            out.write_all(cell.as_bytes()).map_err(WriteError::Io)?;
+                            emit_cell(&mut c.out, ci, &col.slice_row_typed_scalar(p))?;
                         }
                     } else {
                         let redacted =
-                            redact_scalar(batch_row_struct(&batch, r, names), redact_ptrs);
+                            redact_scalar(batch_row_struct(&batch, r, &c.names), &c.redact_ptrs);
                         let cells: Vec<ScalarValue> = match redacted {
                             ScalarValue::Struct(fs) => fs.into_iter().map(|(_, v)| v).collect(),
                             other => vec![other; batch.columns.len()],
                         };
                         for (ci, val) in cells.iter().enumerate() {
-                            if ci > 0 {
-                                out.write_all(b"\t").map_err(WriteError::Io)?;
-                            }
-                            let cell = format_raw_tsv_cell(val);
-                            if *nul_term && cell.as_bytes().contains(&0) {
-                                return Err(WriteError::UnsupportedValue(
-                                    "value contains NUL under --raw-output0",
-                                )
-                                .into());
-                            }
-                            out.write_all(cell.as_bytes()).map_err(WriteError::Io)?;
+                            emit_cell(&mut c.out, ci, val)?;
                         }
                     }
                     if *nul_term {
-                        out.write_all(&[0]).map_err(WriteError::Io)?;
+                        c.out.write_all(&[0]).map_err(WriteError::Io)?;
                     } else if !*join {
-                        out.write_all(b"\n").map_err(WriteError::Io)?;
+                        c.out.write_all(b"\n").map_err(WriteError::Io)?;
                     }
-                    out.maybe_flush().map_err(WriteError::Io)?;
-                    (*emitted, *truthy) = (*emitted + 1, Some(true));
+                    c.out.maybe_flush().map_err(WriteError::Io)?;
+                    (c.emitted, c.truthy) = (c.emitted + 1, Some(true));
                 }
                 Ok(())
             }
@@ -927,7 +869,7 @@ impl BatchSink for CliBatchSink {
                 }
                 &mut c.out
             }
-            Self::RawTsv { out, .. } => out,
+            Self::RawTsv { common: c, .. } => &mut c.out,
         };
         Ok(out.flush_final().map_err(WriteError::Io)?)
     }
@@ -1008,12 +950,11 @@ mod tests {
 #[cfg(test)]
 mod redact_and_tabular_tests {
     use super::*;
-    use stury::host::os_seed;
+    use crate::cli::test_util::TempDir;
 
     #[test]
     fn raw_tsv_and_batch_only_table_sink_enforce_redact() {
-        let dir = std::env::temp_dir().join(format!("stury-render-redact-{:016x}", os_seed()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = TempDir::new("render-redact");
 
         let names = vec!["name".to_owned(), "secret".to_owned(), "ssn".to_owned()];
         let schema = vec![LogicalType::Utf8, LogicalType::Utf8, LogicalType::Int64];
@@ -1106,14 +1047,11 @@ mod redact_and_tabular_tests {
             batches[0].columns[2].slice_row_typed_scalar(0),
             ScalarValue::Utf8(REDACTED.into())
         );
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn sq_value_sink_tabular_preserves_out_sheet_option() {
-        let dir = std::env::temp_dir().join(format!("stury-render-sheet-{:016x}", os_seed()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = TempDir::new("render-sheet");
         let db_path = dir.join("out.sqlite");
         let o = CliOptions {
             to: Some(OutputFormat::Format(FormatId::Sqlite)),
@@ -1145,7 +1083,5 @@ mod redact_and_tabular_tests {
             "expected custom_tbl in sqlite tables, got {:?}",
             db.tables()
         );
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

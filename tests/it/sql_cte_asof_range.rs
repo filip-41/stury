@@ -4,8 +4,8 @@
 use std::sync::Arc;
 
 use crate::common::sql::{
-    assert_exec_err_all, assert_rows, bval, engine_with, explain, explain_optimized, fval, int,
-    mk_table, nil, txt,
+    assert_exec_err_all, assert_rows, assert_sql_cases, bval, engine_with, explain,
+    explain_optimized, fval, int, mk_table, nil, txt,
 };
 use stury::host::{InlineExecutor, MemSpillIo, NeverCancel, NoopClock, ThreadPoolExecutor};
 use stury::ir::{
@@ -14,6 +14,104 @@ use stury::ir::{
 use stury::lang::sql::TableSchema;
 use stury::model::columnar::{LogicalType, ScalarValue, TimeUnit};
 use stury::ops::query::{BatchTableSource, QueryEngine, QueryOptions};
+
+fn engine_with_mem_spill(
+    tables: Vec<(&str, TableSchema, Vec<Vec<ScalarValue>>)>,
+    memory_limit: usize,
+) -> QueryEngine {
+    let mut opts = QueryOptions::default();
+    opts.engine.memory_limit = memory_limit;
+    opts.engine.spill_io = Some(Arc::new(MemSpillIo::new(16 << 20)));
+    engine_with(tables).with_options(opts)
+}
+
+fn sort_rows(mut rows: Vec<Vec<ScalarValue>>) -> Vec<Vec<ScalarValue>> {
+    rows.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
+    rows
+}
+
+fn exec_ir_range_join(
+    eng: &QueryEngine,
+    l_tbl: &str,
+    l_ty: Vec<LogicalType>,
+    r_tbl: &str,
+    r_ty: Vec<LogicalType>,
+    spec: JoinSpec,
+) -> Result<stury::ops::query::QueryResult, stury::ops::query::QueryError> {
+    let mut p = PlanArena::new();
+    let l_names: Vec<String> = (0..l_ty.len()).map(|i| format!("l{i}")).collect();
+    let r_names: Vec<String> = (0..r_ty.len()).map(|i| format!("r{i}")).collect();
+    let sc_l = p.add_named_node(
+        stury::ir::EvalDialect::Sql3vl,
+        PlanOp::Scan {
+            source: stury::ir::ScanSourceId::Named(l_tbl.into()),
+            projection: None,
+            pushed_predicates: Vec::new(),
+            limit: None,
+        },
+        l_ty.clone(),
+        l_names.clone(),
+    );
+    let sc_r = p.add_named_node(
+        stury::ir::EvalDialect::Sql3vl,
+        PlanOp::Scan {
+            source: stury::ir::ScanSourceId::Named(r_tbl.into()),
+            projection: None,
+            pushed_predicates: Vec::new(),
+            limit: None,
+        },
+        r_ty.clone(),
+        r_names.clone(),
+    );
+    let (out_ty, out_nm) = if matches!(spec.kind, JoinKind::Semi | JoinKind::Anti) {
+        (l_ty, l_names)
+    } else {
+        let mut ty = l_ty;
+        ty.extend(r_ty);
+        let mut nm = l_names;
+        nm.extend(r_names);
+        (ty, nm)
+    };
+    let jn = p.add_named_node(
+        stury::ir::EvalDialect::Sql3vl,
+        PlanOp::HashJoin {
+            left: sc_l,
+            right: sc_r,
+            spec,
+        },
+        out_ty,
+        out_nm,
+    );
+    p.set_root(jn);
+    let mut q = eng.compile_sql(&format!("SELECT * FROM {l_tbl}")).unwrap();
+    q.optimized.plan = p;
+    eng.execute(&q, &InlineExecutor, &NeverCancel, &NoopClock)
+}
+
+fn assert_range_join_fallback_parity(
+    l_schema: TableSchema,
+    l_rows: Vec<Vec<ScalarValue>>,
+    r_schema: TableSchema,
+    r_rows: Vec<Vec<ScalarValue>>,
+    bnl_limit: usize,
+    queries: &[&str],
+) {
+    let full_eng = engine_with(vec![
+        ("l", l_schema.clone(), l_rows.clone()),
+        ("r", r_schema.clone(), r_rows.clone()),
+    ]);
+    let bnl_eng = engine_with_mem_spill(
+        vec![("l", l_schema, l_rows), ("r", r_schema, r_rows)],
+        bnl_limit,
+    );
+    for &q in queries {
+        assert_eq!(
+            sort_rows(bnl_eng.query_sql_serial(q).unwrap().rows()),
+            sort_rows(full_eng.query_sql_serial(q).unwrap().rows()),
+            "BNL parity mismatch for: {q}"
+        );
+    }
+}
 
 #[test]
 fn shared_cte_single_scan_isolated_consumer_filters_and_union_pruning() {
@@ -142,12 +240,7 @@ fn shared_cte_nested_chained_single_ref_and_recursive_cte() {
 fn shared_cte_tight_memory_spill_to_disk() {
     let schema = TableSchema::from_pairs([("id", LogicalType::Int64), ("v", LogicalType::Int64)]);
     let rows: Vec<Vec<ScalarValue>> = (0..5_000i64).map(|i| vec![int(i), int(i * 3)]).collect();
-    let src = Arc::new(BatchTableSource::from_rows(schema, &rows).unwrap());
-    let spill_io = Arc::new(MemSpillIo::new(16 << 20));
-    let mut opts = QueryOptions::default();
-    opts.engine.memory_limit = 64 * 1024;
-    opts.engine.spill_io = Some(spill_io);
-    let eng = QueryEngine::new().with_options(opts).with_table("t", src);
+    let eng = engine_with_mem_spill(vec![("t", schema, rows)], 64 * 1024);
 
     let sql = "WITH c AS (SELECT id, v FROM t) \
                SELECT COUNT(*) FROM (SELECT id FROM c WHERE id < 2000) a \
@@ -693,19 +786,13 @@ fn between_range_merge_join_wide_overlapping_intervals_and_bnl_fallback() {
             fval((i % 15 + 3) as f64),
         ]);
     }
-    let mut mid_opts = QueryOptions::default();
-    mid_opts.engine.memory_limit = 200 * 1024;
-    mid_opts.engine.spill_io = Some(Arc::new(MemSpillIo::new(16 << 20)));
-    let mid_eng = QueryEngine::new()
-        .with_options(mid_opts)
-        .with_table(
-            "l",
-            Arc::new(BatchTableSource::from_rows(l_schema, &bnl_l).unwrap()),
-        )
-        .with_table(
-            "r",
-            Arc::new(BatchTableSource::from_rows(r_schema, &bnl_r).unwrap()),
-        );
+    let mid_eng = engine_with_mem_spill(
+        vec![
+            ("l", l_schema, bnl_l.clone()),
+            ("r", r_schema, bnl_r.clone()),
+        ],
+        200 * 1024,
+    );
     let got_cnt = mid_eng
         .query_sql_serial(
             "SELECT COUNT(*) FROM l INNER JOIN r ON l.k = r.k AND l.x BETWEEN r.lo AND r.hi",
@@ -943,56 +1030,6 @@ fn asof_and_range_cross_category_bounds_variant_and_syntax_checks() {
 
     // Direct IR RangeJoinSpec rejects cross-category types, tz mismatch, runtime Variant
     // mix, and out-of-bounds column indices loudly.
-    let run_ir_range = |l_tbl: &str,
-                        l_ty: Vec<LogicalType>,
-                        r_tbl: &str,
-                        r_ty: Vec<LogicalType>,
-                        spec: JoinSpec| {
-        let mut p = PlanArena::new();
-        let l_names: Vec<String> = (0..l_ty.len()).map(|i| format!("l{i}")).collect();
-        let r_names: Vec<String> = (0..r_ty.len()).map(|i| format!("r{i}")).collect();
-        let sc_l = p.add_named_node(
-            stury::ir::EvalDialect::Sql3vl,
-            PlanOp::Scan {
-                source: stury::ir::ScanSourceId::Named(l_tbl.into()),
-                projection: None,
-                pushed_predicates: Vec::new(),
-                limit: None,
-            },
-            l_ty.clone(),
-            l_names.clone(),
-        );
-        let sc_r = p.add_named_node(
-            stury::ir::EvalDialect::Sql3vl,
-            PlanOp::Scan {
-                source: stury::ir::ScanSourceId::Named(r_tbl.into()),
-                projection: None,
-                pushed_predicates: Vec::new(),
-                limit: None,
-            },
-            r_ty.clone(),
-            r_names.clone(),
-        );
-        let mut out_ty = l_ty;
-        out_ty.extend(r_ty);
-        let mut out_nm = l_names;
-        out_nm.extend(r_names);
-        let jn = p.add_named_node(
-            stury::ir::EvalDialect::Sql3vl,
-            PlanOp::HashJoin {
-                left: sc_l,
-                right: sc_r,
-                spec,
-            },
-            out_ty,
-            out_nm,
-        );
-        p.set_root(jn);
-        let mut q = eng.compile_sql("SELECT * FROM ti").unwrap();
-        q.optimized.plan = p;
-        eng.execute(&q, &InlineExecutor, &NeverCancel, &NoopClock)
-    };
-
     let btw = |right_hi: usize| RangeJoinSpec::Between {
         left_col: 0,
         right_lo: 0,
@@ -1041,7 +1078,7 @@ fn asof_and_range_cross_category_bounds_variant_and_syntax_checks() {
             }),
         ),
     ] {
-        assert!(run_ir_range(lt, lty, rt, rty, spec).is_err());
+        assert!(exec_ir_range_join(&eng, lt, lty, rt, rty, spec).is_err());
     }
 
     // Nit 14: LEFT OUTER ASOF JOIN accepted, RIGHT/FULL [OUTER] ASOF JOIN rejected with exact msg.
@@ -1104,58 +1141,50 @@ fn range_join_strict_bounds_outer_residual_bnl_parity_and_inequality() {
         ("r", r_schema.clone(), r_rows.clone()),
     ]);
 
-    // 1. Strict `>` and `<` bounds (`l.x > r.lo AND l.x < r.hi`):
-    //    Only l.x=15 strictly inside (10, 20) matches rid=100,101 (NOT 10, NOT 20, NOT [15,15]).
+    // 1-2. Strict `>`/`<` bounds and RIGHT/FULL outer range joins with cross-side residual:
     let strict_sql =
         "SELECT l.id, r.rid FROM l INNER JOIN r ON l.x > r.lo AND l.x < r.hi ORDER BY l.id, r.rid";
     assert!(explain(&eng, strict_sql).contains("range="));
-    assert_eq!(
-        eng.query_sql_serial(strict_sql).unwrap().rows(),
-        vec![vec![int(2), int(100)], vec![int(2), int(101)],]
-    );
-
-    // 2. RIGHT and FULL outer range joins with cross-side residual (`l.tag = r.rtag`):
-    let right_sql = "SELECT l.id, r.rid FROM l RIGHT JOIN r \
-                     ON l.x > r.lo AND l.x <= r.hi AND l.tag + r.rtag = 4 \
-                     ORDER BY r.rid, l.id";
-    // Pairs with `l.x > r.lo && l.x <= r.hi && l.tag + r.rtag == 4`:
-    //   rid=100 (10,20], rtag=1: l.id=2(15,tag=2 -> 3), l.id=3(20,tag=1 -> 2) -> unmatched
-    //   rid=101 (10,20], rtag=2: l.id=2(15,tag=2 -> 4 MATCH!), l.id=3(20,tag=1 -> 3)
-    //   rid=102 (15,15], rtag=2: empty interval -> unmatched
-    //   rid=103 (50,60], rtag=1: unmatched
-    assert_eq!(
-        eng.query_sql_serial(right_sql).unwrap().rows(),
-        vec![
-            vec![nil(), int(100)],
-            vec![int(2), int(101)],
-            vec![nil(), int(102)],
-            vec![nil(), int(103)],
-        ]
-    );
-
-    let full_sql = "SELECT l.id, r.rid FROM l FULL JOIN r \
-                    ON l.x >= r.lo AND l.x < r.hi AND l.tag + r.rtag = 4 \
-                    ORDER BY l.id NULLS LAST, r.rid NULLS LAST";
-    // Pairs with `l.x >= r.lo && l.x < r.hi && l.tag + r.rtag == 4`:
-    //   l.id=2(15,tag=2) + rid=101([10,20),rtag=2 -> 4 MATCH!)
-    //   All other left rows (1,3,4,5) unmatched; other right rows (100,102,103) unmatched.
-    assert_eq!(
-        eng.query_sql_serial(full_sql).unwrap().rows(),
-        vec![
-            vec![int(1), nil()],
-            vec![int(2), int(101)],
-            vec![int(3), nil()],
-            vec![int(4), nil()],
-            vec![int(5), nil()],
-            vec![nil(), int(100)],
-            vec![nil(), int(102)],
-            vec![nil(), int(103)],
-        ]
+    assert_sql_cases(
+        &eng,
+        &[
+            (
+                strict_sql,
+                vec![vec![int(2), int(100)], vec![int(2), int(101)]],
+            ),
+            (
+                "SELECT l.id, r.rid FROM l RIGHT JOIN r \
+                 ON l.x > r.lo AND l.x <= r.hi AND l.tag + r.rtag = 4 \
+                 ORDER BY r.rid, l.id",
+                vec![
+                    vec![nil(), int(100)],
+                    vec![int(2), int(101)],
+                    vec![nil(), int(102)],
+                    vec![nil(), int(103)],
+                ],
+            ),
+            (
+                "SELECT l.id, r.rid FROM l FULL JOIN r \
+                 ON l.x >= r.lo AND l.x < r.hi AND l.tag + r.rtag = 4 \
+                 ORDER BY l.id NULLS LAST, r.rid NULLS LAST",
+                vec![
+                    vec![int(1), nil()],
+                    vec![int(2), int(101)],
+                    vec![int(3), nil()],
+                    vec![int(4), nil()],
+                    vec![int(5), nil()],
+                    vec![nil(), int(100)],
+                    vec![nil(), int(102)],
+                    vec![nil(), int(103)],
+                ],
+            ),
+        ],
     );
 
     // 3. BNL fallback parity for Inner / Left / Right / Full / Semi / Anti on BETWEEN.
-    //    Use a larger dataset so base_bytes fits in budget while sweep_res exceeds budget,
-    //    forcing the chunked-BNL path, and verify exact row-set parity with full-budget sweep.
+    //    With 250 + 250 keyless rows: base_bytes = 2*64 KiB + 750*32 B = 155,072 B, while
+    //    sweep_est = 500*16 = 8,000 B (total 163,072 B). A 156 KiB budget admits base_res
+    //    yet forces sweep_res into chunked-BNL fallback across every join kind.
     let bnl_l_schema =
         TableSchema::from_pairs([("id", LogicalType::Int64), ("x", LogicalType::Int64)]);
     let bnl_r_schema = TableSchema::from_pairs([
@@ -1169,47 +1198,25 @@ fn range_join_strict_bounds_outer_residual_bnl_parity_and_inequality() {
     let bnl_r: Vec<Vec<ScalarValue>> = (0..250i64)
         .map(|i| vec![int(i), int((i % 35) + 5), int((i % 35) + 7)])
         .collect();
-    let full_eng = engine_with(vec![
-        ("l", bnl_l_schema.clone(), bnl_l.clone()),
-        ("r", bnl_r_schema.clone(), bnl_r.clone()),
-    ]);
-    // With 250 + 250 keyless rows: base_bytes = 2*64 KiB + 750*32 B = 155,072 B, while
-    // sweep_est = 500*16 = 8,000 B (total 163,072 B). A 156 KiB (159,744 B) budget admits
-    // base_res yet forces sweep_res into chunked-BNL fallback across every join kind.
-    let mut bnl_opts = QueryOptions::default();
-    bnl_opts.engine.spill_io = Some(Arc::new(MemSpillIo::new(16 << 20)));
-    bnl_opts.engine.memory_limit = 156 * 1024;
-    let row_l_src = Arc::new(BatchTableSource::from_rows(bnl_l_schema.clone(), &bnl_l).unwrap());
-    let row_r_src = Arc::new(BatchTableSource::from_rows(bnl_r_schema.clone(), &bnl_r).unwrap());
-    let bnl_eng = QueryEngine::new()
-        .with_options(bnl_opts)
-        .with_table("l", row_l_src)
-        .with_table("r", row_r_src);
-    let sort_rows = |mut rows: Vec<Vec<ScalarValue>>| {
-        rows.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
-        rows
-    };
-    for q in [
-        "SELECT l.id, r.rid FROM l INNER JOIN r ON l.x BETWEEN r.lo AND r.hi",
-        "SELECT l.id, r.rid FROM l LEFT JOIN r ON l.x BETWEEN r.lo AND r.hi",
-        "SELECT l.id, r.rid FROM l RIGHT JOIN r ON l.x BETWEEN r.lo AND r.hi",
-        "SELECT l.id, r.rid FROM l FULL JOIN r ON l.x BETWEEN r.lo AND r.hi",
-        "SELECT l.id FROM l SEMI JOIN r ON l.x BETWEEN r.lo AND r.hi",
-        "SELECT l.id FROM l ANTI JOIN r ON l.x BETWEEN r.lo AND r.hi",
-    ] {
-        assert_eq!(
-            sort_rows(bnl_eng.query_sql_serial(q).unwrap().rows()),
-            sort_rows(full_eng.query_sql_serial(q).unwrap().rows()),
-            "BNL parity mismatch for: {q}"
-        );
-    }
+    assert_range_join_fallback_parity(
+        bnl_l_schema,
+        bnl_l,
+        bnl_r_schema,
+        bnl_r,
+        156 * 1024,
+        &[
+            "SELECT l.id, r.rid FROM l INNER JOIN r ON l.x BETWEEN r.lo AND r.hi",
+            "SELECT l.id, r.rid FROM l LEFT JOIN r ON l.x BETWEEN r.lo AND r.hi",
+            "SELECT l.id, r.rid FROM l RIGHT JOIN r ON l.x BETWEEN r.lo AND r.hi",
+            "SELECT l.id, r.rid FROM l FULL JOIN r ON l.x BETWEEN r.lo AND r.hi",
+            "SELECT l.id FROM l SEMI JOIN r ON l.x BETWEEN r.lo AND r.hi",
+            "SELECT l.id FROM l ANTI JOIN r ON l.x BETWEEN r.lo AND r.hi",
+        ],
+    );
 
     // Also test BNL fallback parity specifically for RangeJoinSpec::Inequality.
     // With 250 + 250 keyless rows: base_bytes = 2*64 KiB + 500*32 B = 147,072 B,
-    // sweep_est = 8,000 B (total 155,072 B). A 148 KiB (151,552 B) budget forces BNL.
-    let mut ineq_bnl_opts = QueryOptions::default();
-    ineq_bnl_opts.engine.spill_io = Some(Arc::new(MemSpillIo::new(16 << 20)));
-    ineq_bnl_opts.engine.memory_limit = 148 * 1024;
+    // sweep_est = 8,000 B (total 155,072 B). A 148 KiB budget forces BNL.
     let ineq_bnl_l: Vec<Vec<ScalarValue>> =
         (0..250i64).map(|i| vec![int(i), int(i % 20)]).collect();
     let ineq_bnl_r: Vec<Vec<ScalarValue>> = (0..250i64)
@@ -1217,92 +1224,41 @@ fn range_join_strict_bounds_outer_residual_bnl_parity_and_inequality() {
         .collect();
     let ineq_bnl_schema =
         TableSchema::from_pairs([("id", LogicalType::Int64), ("v", LogicalType::Int64)]);
-    let ineq_bnl_eng = QueryEngine::new()
-        .with_options(ineq_bnl_opts)
-        .with_table(
-            "l",
-            Arc::new(BatchTableSource::from_rows(ineq_bnl_schema.clone(), &ineq_bnl_l).unwrap()),
-        )
-        .with_table(
-            "r",
-            Arc::new(BatchTableSource::from_rows(ineq_bnl_schema.clone(), &ineq_bnl_r).unwrap()),
-        );
+    let ineq_bnl_eng = engine_with_mem_spill(
+        vec![
+            ("l", ineq_bnl_schema.clone(), ineq_bnl_l.clone()),
+            ("r", ineq_bnl_schema.clone(), ineq_bnl_r.clone()),
+        ],
+        148 * 1024,
+    );
     let ineq_full_eng = engine_with(vec![
         ("l", ineq_bnl_schema.clone(), ineq_bnl_l),
         ("r", ineq_bnl_schema, ineq_bnl_r),
     ]);
+    let i64x2 = || vec![LogicalType::Int64, LogicalType::Int64];
     for kind in [
         JoinKind::Inner,
         JoinKind::Left,
         JoinKind::Semi,
         JoinKind::Anti,
     ] {
-        let build_ineq = |eng: &QueryEngine| {
-            let mut p = PlanArena::new();
-            let sc_l = p.add_named_node(
-                stury::ir::EvalDialect::Sql3vl,
-                PlanOp::Scan {
-                    source: stury::ir::ScanSourceId::Named("l".into()),
-                    projection: None,
-                    pushed_predicates: Vec::new(),
-                    limit: None,
-                },
-                vec![LogicalType::Int64, LogicalType::Int64],
-                vec!["id".into(), "v".into()],
-            );
-            let sc_r = p.add_named_node(
-                stury::ir::EvalDialect::Sql3vl,
-                PlanOp::Scan {
-                    source: stury::ir::ScanSourceId::Named("r".into()),
-                    projection: None,
-                    pushed_predicates: Vec::new(),
-                    limit: None,
-                },
-                vec![LogicalType::Int64, LogicalType::Int64],
-                vec!["rid".into(), "v".into()],
-            );
-            let spec =
-                JoinSpec::new(kind, Vec::new(), Vec::new()).with_range(RangeJoinSpec::Inequality {
-                    left_col: 1,
-                    right_col: 1,
-                    cmp: AsofCmp::Gt,
-                });
-            let (out_ty, out_nm) = if matches!(kind, JoinKind::Semi | JoinKind::Anti) {
-                (
-                    vec![LogicalType::Int64, LogicalType::Int64],
-                    vec!["id".into(), "v".into()],
-                )
-            } else {
-                (
-                    vec![
-                        LogicalType::Int64,
-                        LogicalType::Int64,
-                        LogicalType::Int64,
-                        LogicalType::Int64,
-                    ],
-                    vec!["id".into(), "lv".into(), "rid".into(), "rv".into()],
-                )
-            };
-            let jn = p.add_named_node(
-                stury::ir::EvalDialect::Sql3vl,
-                PlanOp::HashJoin {
-                    left: sc_l,
-                    right: sc_r,
-                    spec,
-                },
-                out_ty,
-                out_nm,
-            );
-            p.set_root(jn);
-            let mut q = eng.compile_sql("SELECT * FROM l").unwrap();
-            q.optimized.plan = p;
-            eng.execute(&q, &InlineExecutor, &NeverCancel, &NoopClock)
-                .unwrap()
-                .rows()
-        };
+        let spec =
+            JoinSpec::new(kind, Vec::new(), Vec::new()).with_range(RangeJoinSpec::Inequality {
+                left_col: 1,
+                right_col: 1,
+                cmp: AsofCmp::Gt,
+            });
         assert_eq!(
-            sort_rows(build_ineq(&ineq_bnl_eng)),
-            sort_rows(build_ineq(&ineq_full_eng)),
+            sort_rows(
+                exec_ir_range_join(&ineq_bnl_eng, "l", i64x2(), "r", i64x2(), spec.clone())
+                    .unwrap()
+                    .rows()
+            ),
+            sort_rows(
+                exec_ir_range_join(&ineq_full_eng, "l", i64x2(), "r", i64x2(), spec)
+                    .unwrap()
+                    .rows()
+            ),
             "Inequality BNL parity mismatch for {kind:?}"
         );
     }
@@ -1326,8 +1282,8 @@ fn range_join_strict_bounds_outer_residual_bnl_parity_and_inequality() {
         vec![int(40), nil()],
     ];
     let ineq_eng = engine_with(vec![
-        ("l", ineq_l_schema.clone(), ineq_l.clone()),
-        ("r", ineq_r_schema.clone(), ineq_r.clone()),
+        ("l", ineq_l_schema, ineq_l.clone()),
+        ("r", ineq_r_schema, ineq_r.clone()),
     ]);
     for cmp in [AsofCmp::Ge, AsofCmp::Gt, AsofCmp::Le, AsofCmp::Lt] {
         let pred = |lv: i64, rv: i64| match cmp {
@@ -1344,67 +1300,13 @@ fn range_join_strict_bounds_outer_residual_bnl_parity_and_inequality() {
             JoinKind::Semi,
             JoinKind::Anti,
         ] {
-            let mut p = PlanArena::new();
-            let sc_l = p.add_named_node(
-                stury::ir::EvalDialect::Sql3vl,
-                PlanOp::Scan {
-                    source: stury::ir::ScanSourceId::Named("l".into()),
-                    projection: None,
-                    pushed_predicates: Vec::new(),
-                    limit: None,
-                },
-                vec![LogicalType::Int64, LogicalType::Int64],
-                vec!["id".into(), "v".into()],
-            );
-            let sc_r = p.add_named_node(
-                stury::ir::EvalDialect::Sql3vl,
-                PlanOp::Scan {
-                    source: stury::ir::ScanSourceId::Named("r".into()),
-                    projection: None,
-                    pushed_predicates: Vec::new(),
-                    limit: None,
-                },
-                vec![LogicalType::Int64, LogicalType::Int64],
-                vec!["rid".into(), "v".into()],
-            );
             let spec =
                 JoinSpec::new(kind, Vec::new(), Vec::new()).with_range(RangeJoinSpec::Inequality {
                     left_col: 1,
                     right_col: 1,
                     cmp,
                 });
-            let (out_ty, out_nm) = if matches!(kind, JoinKind::Semi | JoinKind::Anti) {
-                (
-                    vec![LogicalType::Int64, LogicalType::Int64],
-                    vec!["id".into(), "v".into()],
-                )
-            } else {
-                (
-                    vec![
-                        LogicalType::Int64,
-                        LogicalType::Int64,
-                        LogicalType::Int64,
-                        LogicalType::Int64,
-                    ],
-                    vec!["id".into(), "lv".into(), "rid".into(), "rv".into()],
-                )
-            };
-            let jn = p.add_named_node(
-                stury::ir::EvalDialect::Sql3vl,
-                PlanOp::HashJoin {
-                    left: sc_l,
-                    right: sc_r,
-                    spec,
-                },
-                out_ty,
-                out_nm,
-            );
-            p.set_root(jn);
-            let mut q = ineq_eng.compile_sql("SELECT * FROM l").unwrap();
-            q.optimized.plan = p;
-            let got = ineq_eng
-                .execute(&q, &InlineExecutor, &NeverCancel, &NoopClock)
-                .unwrap();
+            let got = exec_ir_range_join(&ineq_eng, "l", i64x2(), "r", i64x2(), spec).unwrap();
 
             // Compute brute-force expected pairs `(Option<id>, Option<rid>)`.
             let mut expected: Vec<(Option<i64>, Option<i64>)> = Vec::new();

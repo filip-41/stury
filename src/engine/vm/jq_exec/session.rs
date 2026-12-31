@@ -988,8 +988,7 @@ mod tests {
         store: &mut VmStore<'_>,
         cfg: JqRunConfig,
     ) -> (Vec<String>, JqRunOutcome) {
-        let mut hooks = JqRuntimeHooks::default();
-        let out = eval_jq_program(prog, input, store, cfg, &mut hooks);
+        let out = eval_jq_program(prog, input, store, cfg, &mut JqRuntimeHooks::default());
         let strs = out
             .outputs
             .iter()
@@ -998,20 +997,32 @@ mod tests {
         (strs, out)
     }
 
+    fn run_def(
+        prog: &JqProgram,
+        input: ValueHandle,
+        store: &mut VmStore<'_>,
+    ) -> (Vec<String>, JqRunOutcome) {
+        run_prog(prog, input, store, JqRunConfig::default())
+    }
+
     #[test]
     fn cow_shared_propagation_and_100k_reduce_linear() {
+        let (ins, add) = (
+            Instr::new,
+            Instr::with_flags(Op::BinOp, JqBinOp::Add as u8, 0, 0),
+        );
         let prog1 = mk_jq(
             vec![
-                Instr::new(Op::LoadInput, 0),
-                Instr::new(Op::Comma, 7),
-                Instr::new(Op::PushConst, 0),
-                Instr::new(Op::Index, 0),
-                Instr::new(Op::PushConst, 1),
-                Instr::with_flags(Op::BinOp, JqBinOp::Add as u8, 0, 0),
-                Instr::new(Op::Ret, 0),
-                Instr::new(Op::PushConst, 0),
-                Instr::new(Op::Index, 0),
-                Instr::new(Op::Ret, 0),
+                ins(Op::LoadInput, 0),
+                ins(Op::Comma, 7),
+                ins(Op::PushConst, 0),
+                ins(Op::Index, 0),
+                ins(Op::PushConst, 1),
+                add,
+                ins(Op::Ret, 0),
+                ins(Op::PushConst, 0),
+                ins(Op::Index, 0),
+                ins(Op::Ret, 0),
             ],
             vec![
                 ScalarValue::Int64(0),
@@ -1022,7 +1033,7 @@ mod tests {
         let mut store = VmStore::new(b"");
         let inner = store.alloc_array(vec![ValueHandle::from_i64(1)]);
         let outer = store.alloc_array(vec![inner]);
-        let (o1, r1) = run_prog(&prog1, outer, &mut store, JqRunConfig::default());
+        let (o1, r1) = run_def(&prog1, outer, &mut store);
         assert!(r1.error.is_none() && o1 == vec!["[1,2]", "[1]"]);
 
         let mut p2 = prog1.clone();
@@ -1030,26 +1041,26 @@ mod tests {
         let k_a = store.alloc_owned_str(b"a");
         let obj = store.alloc_object(vec![(k_a, ValueHandle::from_i64(1))]);
         let outer_obj = store.alloc_array(vec![obj]);
-        let (o2, r2) = run_prog(&p2, outer_obj, &mut store, JqRunConfig::default());
+        let (o2, r2) = run_def(&p2, outer_obj, &mut store);
         assert!(r2.error.is_none() && o2 == vec![r#"{"a":1,"b":2}"#, r#"{"a":1}"#]);
 
         let prog3 = mk_jq(
             vec![
-                Instr::new(Op::LoadInput, 0),
-                Instr::new(Op::Comma, 3),
-                Instr::new(Op::Ret, 0),
-                Instr::new(Op::PushConst, 0),
-                Instr::new(Op::Index, 0),
-                Instr::new(Op::PushConst, 1),
-                Instr::with_flags(Op::BinOp, JqBinOp::Add as u8, 0, 0),
-                Instr::new(Op::Ret, 0),
+                ins(Op::LoadInput, 0),
+                ins(Op::Comma, 3),
+                ins(Op::Ret, 0),
+                ins(Op::PushConst, 0),
+                ins(Op::Index, 0),
+                ins(Op::PushConst, 1),
+                add,
+                ins(Op::Ret, 0),
             ],
             prog1.consts,
             vec![],
         );
         let inner3 = store.alloc_array(vec![ValueHandle::from_i64(1)]);
         let outer3 = store.alloc_array(vec![inner3]);
-        let (o3, r3) = run_prog(&prog3, outer3, &mut store, JqRunConfig::default());
+        let (o3, r3) = run_def(&prog3, outer3, &mut store);
         assert!(r3.error.is_none() && o3 == vec!["[[1]]", "[1,2]"]);
 
         let mut store2 = VmStore::new(b"");
@@ -1094,45 +1105,36 @@ mod tests {
     #[test]
     fn break_and_halt_oracle_semantics() {
         let mut store = VmStore::new(b"");
+        let ins = Instr::new;
         let mut prog_brk = mk_jq(
             vec![
                 Instr::with_reg(Op::Label, 0, 7),
-                Instr::new(Op::LoadInput, 0),
-                Instr::new(Op::TryBegin, 5),
+                ins(Op::LoadInput, 0),
+                ins(Op::TryBegin, 5),
                 Instr::with_reg(Op::Break, 0, 0),
-                Instr::new(Op::TryEnd, 0),
-                Instr::new(Op::Ret, 0),
-                Instr::new(Op::Empty, 0),
-                Instr::new(Op::Empty, 0),
+                ins(Op::TryEnd, 0),
+                ins(Op::Ret, 0),
+                ins(Op::Empty, 0),
+                ins(Op::Empty, 0),
             ],
             vec![],
             vec![],
         );
         prog_brk.entry_locals = 1;
-        let (ob, rb) = run_prog(
-            &prog_brk,
-            ValueHandle::NULL,
-            &mut store,
-            JqRunConfig::default(),
-        );
+        let (ob, rb) = run_def(&prog_brk, ValueHandle::NULL, &mut store);
         assert!(rb.error.is_none() && !rb.halted && ob == vec![r#"{"__jq":0}"#]);
 
         let prog_halt = mk_jq(
             vec![
-                Instr::new(Op::PushConst, 0),
-                Instr::new(Op::Comma, 3),
-                Instr::new(Op::Ret, 0),
-                Instr::new(Op::Halt, 0),
+                ins(Op::PushConst, 0),
+                ins(Op::Comma, 3),
+                ins(Op::Ret, 0),
+                ins(Op::Halt, 0),
             ],
             vec![ScalarValue::Int64(1)],
             vec![],
         );
-        let (oh, rh) = run_prog(
-            &prog_halt,
-            ValueHandle::NULL,
-            &mut store,
-            JqRunConfig::default(),
-        );
+        let (oh, rh) = run_def(&prog_halt, ValueHandle::NULL, &mut store);
         assert!(rh.halted && rh.error.is_none() && rh.exit_code == 0 && oh == vec!["1"]);
     }
 
@@ -1151,7 +1153,7 @@ mod tests {
             vec!["boom"],
         );
         let mut store = VmStore::new(b"");
-        let (_, out) = run_prog(&prog, ValueHandle::NULL, &mut store, JqRunConfig::default());
+        let (_, out) = run_def(&prog, ValueHandle::NULL, &mut store);
         assert!(out.outputs.is_empty() && out.error.unwrap().message == "boom");
     }
 
@@ -1163,20 +1165,21 @@ mod tests {
         } else {
             (28i64, 4 * 1024 * 1024usize)
         };
+        let (ins, reg) = (Instr::new, Instr::with_reg);
         let mut prog_oom = mk_jq(
             vec![
-                Instr::new(Op::PushConst, 0),
-                Instr::with_reg(Op::AccInit, 0, 0),
-                Instr::new(Op::LoadInput, 0),
-                Instr::new(Op::PushConst, 1),
-                Instr::with_reg(Op::CallBuiltin, 1, 0),
-                Instr::new(Op::Pop, 0),
-                Instr::with_reg(Op::AccLoad, 0, 0),
-                Instr::with_reg(Op::AccLoad, 0, 0),
+                ins(Op::PushConst, 0),
+                reg(Op::AccInit, 0, 0),
+                ins(Op::LoadInput, 0),
+                ins(Op::PushConst, 1),
+                reg(Op::CallBuiltin, 1, 0),
+                ins(Op::Pop, 0),
+                reg(Op::AccLoad, 0, 0),
+                reg(Op::AccLoad, 0, 0),
                 Instr::with_flags(Op::BinOp, JqBinOp::Add as u8, 0, 0),
                 Instr::with_flags(Op::AccStep, ACC_STEP_BACKTRACK, 0, 0),
-                Instr::with_reg(Op::AccLoad, 0, 0),
-                Instr::new(Op::Ret, 0),
+                reg(Op::AccLoad, 0, 0),
+                ins(Op::Ret, 0),
             ],
             vec![
                 ScalarValue::List(vec![ScalarValue::Int64(1)]),
@@ -1205,10 +1208,10 @@ mod tests {
         }
         let prog_flat = mk_jq(
             vec![
-                Instr::new(Op::LoadInput, 0),
-                Instr::new(Op::PushConst, 0),
-                Instr::with_reg(Op::CallBuiltin, 1, 0),
-                Instr::new(Op::Ret, 0),
+                ins(Op::LoadInput, 0),
+                ins(Op::PushConst, 0),
+                reg(Op::CallBuiltin, 1, 0),
+                ins(Op::Ret, 0),
             ],
             vec![ScalarValue::Int64(-1)],
             vec!["_flatten"],
@@ -1263,27 +1266,23 @@ mod tests {
     #[test]
     fn path_taint_time_regex_and_session_reuse() {
         let mut store = VmStore::new(b"");
+        let ins = Instr::new;
         for (bname, input) in [
             ("ascii_downcase", store.alloc_owned_str(b"a")),
             ("floor", ValueHandle::from_i64(1)),
         ] {
             let prog = mk_jq(
                 vec![
-                    Instr::new(Op::LoadInput, 0),
-                    Instr::new(Op::PathBegin, 0),
+                    ins(Op::LoadInput, 0),
+                    ins(Op::PathBegin, 0),
                     Instr::with_reg(Op::CallBuiltin, 0, 0),
-                    Instr::new(Op::PathEnd, 0),
-                    Instr::new(Op::Ret, 0),
+                    ins(Op::PathEnd, 0),
+                    ins(Op::Ret, 0),
                 ],
                 vec![],
                 vec![bname],
             );
-            assert!(
-                run_prog(&prog, input, &mut store, JqRunConfig::default())
-                    .1
-                    .error
-                    .is_some()
-            );
+            assert!(run_def(&prog, input, &mut store).1.error.is_some());
         }
         let fmt_s = store.alloc_owned_str(b"%s");
         assert!(
@@ -1306,12 +1305,12 @@ mod tests {
         let make_match_prog = |pat: &str, flags: &str, is_test: bool| {
             mk_jq(
                 vec![
-                    Instr::new(Op::LoadInput, 0),
-                    Instr::new(Op::PushConst, 0),
-                    Instr::new(Op::PushConst, 1),
-                    Instr::new(Op::PushConst, 2),
+                    ins(Op::LoadInput, 0),
+                    ins(Op::PushConst, 0),
+                    ins(Op::PushConst, 1),
+                    ins(Op::PushConst, 2),
                     Instr::with_reg(Op::CallBuiltin, 3, 0),
-                    Instr::new(Op::Ret, 0),
+                    ins(Op::Ret, 0),
                 ],
                 vec![
                     ScalarValue::Bool(is_test),
@@ -1331,13 +1330,7 @@ mod tests {
             ("[]a]", "", store.alloc_owned_str(b"]"), "true"),
         ] {
             assert_eq!(
-                run_prog(
-                    &make_match_prog(pat, fl, true),
-                    input,
-                    &mut store,
-                    JqRunConfig::default()
-                )
-                .0,
+                run_def(&make_match_prog(pat, fl, true), input, &mut store).0,
                 vec![exp]
             );
         }
@@ -1432,21 +1425,22 @@ mod tests {
             }
         }
 
+        let (ins, reg) = (Instr::new, Instr::with_reg);
         let mut prog = mk_jq(
             vec![
-                Instr::new(Op::PushConst, 0),
-                Instr::with_reg(Op::AccInit, 0, 0),
-                Instr::new(Op::Comma, 11),
-                Instr::new(Op::LoadInput, 0),
-                Instr::with_reg(Op::CallBuiltin, 0, 0),
-                Instr::with_reg(Op::StoreLocal, 0, 0),
-                Instr::with_reg(Op::AccLoad, 0, 0),
-                Instr::with_reg(Op::LoadLocal, 0, 0),
-                Instr::new(Op::Field, 1),
-                Instr::new(Op::Add, 0),
+                ins(Op::PushConst, 0),
+                reg(Op::AccInit, 0, 0),
+                ins(Op::Comma, 11),
+                ins(Op::LoadInput, 0),
+                reg(Op::CallBuiltin, 0, 0),
+                reg(Op::StoreLocal, 0, 0),
+                reg(Op::AccLoad, 0, 0),
+                reg(Op::LoadLocal, 0, 0),
+                ins(Op::Field, 1),
+                ins(Op::Add, 0),
                 Instr::with_flags(Op::AccStep, ACC_STEP_BACKTRACK, 0, 0),
-                Instr::with_reg(Op::AccLoad, 0, 0),
-                Instr::new(Op::Ret, 0),
+                reg(Op::AccLoad, 0, 0),
+                ins(Op::Ret, 0),
             ],
             vec![ScalarValue::Int64(0)],
             vec!["inputs", "n"],

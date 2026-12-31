@@ -149,39 +149,35 @@ fn ensure_root_dir(raw: &str) -> Result<PathBuf, E> {
     Ok(path)
 }
 
+fn part_arg_err(msg: impl Into<String>) -> EngineError {
+    EngineError::Source(SourceError::new(
+        "partition-by",
+        SourceErrorKind::InvalidArgument,
+        msg,
+    ))
+}
+
 fn ensure_partition_dir(root: &Path, segments: &[String]) -> Result<PathBuf, EngineError> {
     let mut cur = root.to_path_buf();
     for seg in segments {
         if seg.len() > MAX_HIVE_SEGMENT_BYTES {
-            return Err(EngineError::Source(SourceError::new(
-                "partition-by",
-                SourceErrorKind::InvalidArgument,
-                format!(
-                    "--partition-by directory segment is {} bytes (exceeds filesystem limit of {MAX_HIVE_SEGMENT_BYTES} bytes)",
-                    seg.len()
-                ),
+            return Err(part_arg_err(format!(
+                "--partition-by directory segment is {} bytes (exceeds filesystem limit of {MAX_HIVE_SEGMENT_BYTES} bytes)",
+                seg.len()
             )));
         }
         cur.push(seg);
         match fs::symlink_metadata(&cur) {
             Ok(m) if m.file_type().is_symlink() => {
-                return Err(EngineError::Source(SourceError::new(
-                    "partition-by",
-                    SourceErrorKind::InvalidArgument,
-                    format!(
-                        "--partition-by refuses symlink directory component '{}'",
-                        cur.display()
-                    ),
+                return Err(part_arg_err(format!(
+                    "--partition-by refuses symlink directory component '{}'",
+                    cur.display()
                 )));
             }
             Ok(m) if !m.is_dir() => {
-                return Err(EngineError::Source(SourceError::new(
-                    "partition-by",
-                    SourceErrorKind::InvalidArgument,
-                    format!(
-                        "--partition-by path component '{}' is not a directory",
-                        cur.display()
-                    ),
+                return Err(part_arg_err(format!(
+                    "--partition-by path component '{}' is not a directory",
+                    cur.display()
                 )));
             }
             Ok(_) => {}
@@ -198,21 +194,13 @@ fn ensure_partition_dir(root: &Path, segments: &[String]) -> Result<PathBuf, Eng
 /// returns `Ok(true)` if an existing regular file occupies `target`, or `Ok(false)` if free.
 fn verify_target_not_symlink(target: &Path) -> Result<bool, EngineError> {
     match fs::symlink_metadata(target) {
-        Ok(m) if m.file_type().is_symlink() => Err(EngineError::Source(SourceError::new(
-            "partition-by",
-            SourceErrorKind::InvalidArgument,
-            format!(
-                "--partition-by refuses symlink target file '{}'",
-                target.display()
-            ),
+        Ok(m) if m.file_type().is_symlink() => Err(part_arg_err(format!(
+            "--partition-by refuses symlink target file '{}'",
+            target.display()
         ))),
-        Ok(m) if !m.is_file() => Err(EngineError::Source(SourceError::new(
-            "partition-by",
-            SourceErrorKind::InvalidArgument,
-            format!(
-                "--partition-by target '{}' is not a regular file",
-                target.display()
-            ),
+        Ok(m) if !m.is_file() => Err(part_arg_err(format!(
+            "--partition-by target '{}' is not a regular file",
+            target.display()
         ))),
         Ok(_) => Ok(true),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
@@ -400,13 +388,10 @@ impl PartitionBatchSink {
                 return Err(EngineError::Cancelled);
             }
             let seq = self.next_file_seq;
-            self.next_file_seq = self.next_file_seq.checked_add(1).ok_or_else(|| {
-                EngineError::Source(SourceError::new(
-                    "partition-by",
-                    SourceErrorKind::InvalidArgument,
-                    "--partition-by file sequence counter overflow",
-                ))
-            })?;
+            self.next_file_seq = self
+                .next_file_seq
+                .checked_add(1)
+                .ok_or_else(|| part_arg_err("--partition-by file sequence counter overflow"))?;
             let cand = dir.join(format!("part-{seq:05}.{}", self.ext));
             if !verify_target_not_symlink(&cand)? {
                 break cand;
@@ -414,13 +399,7 @@ impl PartitionBatchSink {
         };
         let target_str = target_path.to_string_lossy().into_owned();
         let aw = AtomicFileWriter::create_with_label(&target_str, true, true, "--partition-by")
-            .map_err(|e| {
-                EngineError::Source(SourceError::new(
-                    "partition-by",
-                    SourceErrorKind::InvalidArgument,
-                    e.message,
-                ))
-            })?;
+            .map_err(|e| part_arg_err(e.message))?;
         let mut out = AtomicByteWriter::new(aw);
         let mut writer = make_cli_batch_writer(self.fmt, self.wo.clone(), &self.cli_opts)?;
         let name_refs: Vec<&str> = self.data_names.iter().map(String::as_str).collect();
@@ -467,13 +446,7 @@ impl BatchSink for PartitionBatchSink {
                 self.data_schema = layout.data_schema;
                 self.meta_err = None;
             }
-            Err(msg) => {
-                self.meta_err = Some(EngineError::Source(SourceError::new(
-                    "partition-by",
-                    SourceErrorKind::InvalidArgument,
-                    msg,
-                )));
-            }
+            Err(msg) => self.meta_err = Some(part_arg_err(msg)),
         }
     }
 
@@ -496,13 +469,8 @@ impl BatchSink for PartitionBatchSink {
             let mut key = Vec::with_capacity(self.part_cols.len());
             for (ci, col_name) in &self.part_cols {
                 let sv = batch.columns[*ci].slice_row_typed_scalar(phys_r);
-                let seg = encode_hive_segment(col_name, &sv).map_err(|msg| {
-                    EngineError::Source(SourceError::new(
-                        "partition-by",
-                        SourceErrorKind::InvalidArgument,
-                        format!("--partition-by: {msg}"),
-                    ))
-                })?;
+                let seg = encode_hive_segment(col_name, &sv)
+                    .map_err(|msg| part_arg_err(format!("--partition-by: {msg}")))?;
                 key.push(seg);
             }
             groups.entry(key).or_default().push(phys_r as u32);
@@ -551,52 +519,62 @@ impl BatchSink for PartitionBatchSink {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cli::test_util::TempDir;
     use stury::model::columnar::{ColumnData, ColumnVector, ScalarValue};
     use stury::ops::query::hive::parse_hive_segments;
 
-    fn mk_tmp(tag: &str) -> PathBuf {
-        let p = std::env::temp_dir().join(format!(
-            "stury_partw_{tag}_{}_{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let _ = fs::remove_dir_all(&p);
-        p
+    fn new_sink(
+        dir: &Path,
+        fmt: FormatId,
+        part: &[&str],
+        cols: &[(&str, LogicalType)],
+    ) -> Result<PartitionBatchSink, E> {
+        let p: Vec<String> = part.iter().map(|s| (*s).to_owned()).collect();
+        let names: Vec<String> = cols.iter().map(|(n, _)| (*n).to_owned()).collect();
+        let types: Vec<LogicalType> = cols.iter().map(|(_, t)| t.clone()).collect();
+        PartitionBatchSink::new(
+            &dir.to_string_lossy(),
+            fmt,
+            &p,
+            &names,
+            &types,
+            &CliOptions::default(),
+        )
+    }
+
+    fn sorted_names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
     }
 
     #[test]
     fn empty_input_creates_dir_and_exits_cleanly() {
-        let dir = mk_tmp("empty");
-        let o = CliOptions::default();
-        let mut sink = PartitionBatchSink::new(
-            &dir.to_string_lossy(),
+        let root = TempDir::new("partw_empty");
+        let dir = root.join("out");
+        let mut sink = new_sink(
+            &dir,
             FormatId::Parquet,
-            &[String::from("yr")],
-            &[String::from("yr"), String::from("val")],
-            &[LogicalType::Int64, LogicalType::Int64],
-            &o,
+            &["yr"],
+            &[("yr", LogicalType::Int64), ("val", LogicalType::Int64)],
         )
         .unwrap();
         sink.finish().unwrap();
         assert!(dir.is_dir());
         assert_eq!(sink.emitted(), 0);
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn lru_eviction_over_64_partitions_never_overwrites() {
-        let dir = mk_tmp("lru");
-        let o = CliOptions::default();
-        let mut sink = PartitionBatchSink::new(
-            &dir.to_string_lossy(),
+        let dir = TempDir::new("partw_lru");
+        let mut sink = new_sink(
+            &dir,
             FormatId::Parquet,
-            &[String::from("p")],
-            &[String::from("p"), String::from("v")],
-            &[LogicalType::Int64, LogicalType::Int64],
-            &o,
+            &["p"],
+            &[("p", LogicalType::Int64), ("v", LogicalType::Int64)],
         )
         .unwrap();
         // First batch writes partitions 0..70 (forces eviction of 0..6).
@@ -623,32 +601,23 @@ mod tests {
         .unwrap();
         sink.finish().unwrap();
 
-        let p0_dir = dir.join("p=0");
-        let mut files: Vec<String> = fs::read_dir(&p0_dir)
-            .unwrap()
-            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-            .collect();
-        files.sort();
+        let files = sorted_names(&dir.join("p=0"));
         assert_eq!(files.len(), 2, "partition 0 must have 2 files: {files:?}");
         assert_ne!(files[0], files[1]);
         assert!(
             parse_hive_segments(&format!("{}/p=0/{}", dir.display(), files[0]))[0].1
                 == Some(String::from("0"))
         );
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn float_nan_and_neg_zero_canonicalize_to_same_bucket() {
-        let dir = mk_tmp("float");
-        let o = CliOptions::default();
-        let mut sink = PartitionBatchSink::new(
-            &dir.to_string_lossy(),
+        let dir = TempDir::new("partw_float");
+        let mut sink = new_sink(
+            &dir,
             FormatId::ArrowIpc,
-            &[String::from("k")],
-            &[String::from("k"), String::from("v")],
-            &[LogicalType::Float64, LogicalType::Int64],
-            &o,
+            &["k"],
+            &[("k", LogicalType::Float64), ("v", LogicalType::Int64)],
         )
         .unwrap();
         let qnan = f64::from_bits(0x7FF8_0000_0000_0001);
@@ -667,43 +636,30 @@ mod tests {
         .unwrap();
         sink.finish().unwrap();
 
-        let mut dirs: Vec<String> = fs::read_dir(&dir)
-            .unwrap()
-            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-            .collect();
-        dirs.sort();
-        assert_eq!(dirs, vec!["k=0.0", "k=NaN"]);
-        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(sorted_names(&dir), vec!["k=0.0", "k=NaN"]);
     }
 
     #[test]
     fn rejects_symlink_partition_dir_and_bad_format() {
-        let dir = mk_tmp("sym");
-        fs::create_dir_all(&dir).unwrap();
-        let o = CliOptions::default();
+        let dir = TempDir::new("partw_sym");
         assert!(
-            PartitionBatchSink::new(
-                &dir.to_string_lossy(),
+            new_sink(
+                &dir,
                 FormatId::Csv,
-                &[String::from("k")],
-                &[String::from("k"), String::from("v")],
-                &[LogicalType::Utf8, LogicalType::Int64],
-                &o,
+                &["k"],
+                &[("k", LogicalType::Utf8), ("v", LogicalType::Int64)],
             )
             .is_err()
         );
         #[cfg(unix)]
         {
-            let target = mk_tmp("sym_target");
-            fs::create_dir_all(&target).unwrap();
-            std::os::unix::fs::symlink(&target, dir.join("k=evil")).unwrap();
-            let mut sink = PartitionBatchSink::new(
-                &dir.to_string_lossy(),
+            let target = TempDir::new("partw_sym_target");
+            std::os::unix::fs::symlink(&*target, dir.join("k=evil")).unwrap();
+            let mut sink = new_sink(
+                &dir,
                 FormatId::Parquet,
-                &[String::from("k")],
-                &[String::from("k"), String::from("v")],
-                &[LogicalType::Utf8, LogicalType::Int64],
-                &o,
+                &["k"],
+                &[("k", LogicalType::Utf8), ("v", LogicalType::Int64)],
             )
             .unwrap();
             let err = sink
@@ -724,29 +680,24 @@ mod tests {
                 err.to_string().contains("symlink"),
                 "expected symlink refusal, got: {err}"
             );
-            let _ = fs::remove_dir_all(&target);
         }
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]
     #[test]
     fn rejects_symlink_output_root_even_with_trailing_slashes() {
-        let base = mk_tmp("sym_root");
+        let base = TempDir::new("partw_sym_root");
         let target = base.join("real_target");
         let link = base.join("evil_link");
         fs::create_dir_all(&target).unwrap();
         std::os::unix::fs::symlink(&target, &link).unwrap();
-        let o = CliOptions::default();
         for suffix in ["", "/", "///"] {
-            let p = format!("{}{suffix}", link.display());
-            let err = PartitionBatchSink::new(
+            let p = PathBuf::from(format!("{}{suffix}", link.display()));
+            let err = new_sink(
                 &p,
                 FormatId::Parquet,
-                &[String::from("k")],
-                &[String::from("k"), String::from("v")],
-                &[LogicalType::Utf8, LogicalType::Int64],
-                &o,
+                &["k"],
+                &[("k", LogicalType::Utf8), ("v", LogicalType::Int64)],
             )
             .err()
             .expect("must reject symlink root");
@@ -757,13 +708,11 @@ mod tests {
             );
             assert_eq!(err.exit_code, super::super::diag::EXIT_USAGE);
         }
-        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
     fn rejects_complex_partition_types_and_oversized_segments_and_decodes_variant_scalars() {
-        let dir = mk_tmp("types_var");
-        let o = CliOptions::default();
+        let dir = TempDir::new("partw_types_var");
 
         // List / Struct / Binary partition columns are rejected upfront with exit 2.
         for bad_ty in [
@@ -771,13 +720,11 @@ mod tests {
             LogicalType::Struct(std::sync::Arc::from([(Box::from("a"), LogicalType::Int64)])),
             LogicalType::Binary,
         ] {
-            let err = PartitionBatchSink::new(
-                &dir.to_string_lossy(),
+            let err = new_sink(
+                &dir,
                 FormatId::Parquet,
-                &[String::from("k")],
-                &[String::from("k"), String::from("v")],
-                &[bad_ty, LogicalType::Int64],
-                &o,
+                &["k"],
+                &[("k", bad_ty), ("v", LogicalType::Int64)],
             )
             .err()
             .expect("must reject complex/binary partition type");
@@ -786,13 +733,11 @@ mod tests {
 
         // Variant scalar partitioning decodes underlying scalars cleanly (no Debug fallback).
         let var_dir = dir.join("variant_ok");
-        let mut sink = PartitionBatchSink::new(
-            &var_dir.to_string_lossy(),
+        let mut sink = new_sink(
+            &var_dir,
             FormatId::Parquet,
-            &[String::from("k")],
-            &[String::from("k"), String::from("v")],
-            &[LogicalType::Variant, LogicalType::Int64],
-            &o,
+            &["k"],
+            &[("k", LogicalType::Variant), ("v", LogicalType::Int64)],
         )
         .unwrap();
         let mut vb_str = Vec::new();
@@ -818,13 +763,8 @@ mod tests {
         ))
         .unwrap();
         sink.finish().unwrap();
-        let mut pdirs: Vec<String> = fs::read_dir(&var_dir)
-            .unwrap()
-            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-            .collect();
-        pdirs.sort();
         assert_eq!(
-            pdirs,
+            sorted_names(&var_dir),
             vec!["k=42", "k=__HIVE_DEFAULT_PARTITION__", "k=us%2Fwest"]
         );
 
@@ -839,13 +779,11 @@ mod tests {
             )],
         )
         .unwrap();
-        let mut sink_bad_var = PartitionBatchSink::new(
-            &dir.join("variant_bad").to_string_lossy(),
+        let mut sink_bad_var = new_sink(
+            &dir.join("variant_bad"),
             FormatId::Parquet,
-            &[String::from("k")],
-            &[String::from("k"), String::from("v")],
-            &[LogicalType::Variant, LogicalType::Int64],
-            &o,
+            &["k"],
+            &[("k", LogicalType::Variant), ("v", LogicalType::Int64)],
         )
         .unwrap();
         let err = sink_bad_var
@@ -861,14 +799,11 @@ mod tests {
         assert!(err.to_string().contains("array"), "got: {err}");
 
         // Encoded segment exceeding 255 bytes is rejected before create_dir.
-        let long_dir = dir.join("long_seg");
-        let mut sink_long = PartitionBatchSink::new(
-            &long_dir.to_string_lossy(),
+        let mut sink_long = new_sink(
+            &dir.join("long_seg"),
             FormatId::Parquet,
-            &[String::from("k")],
-            &[String::from("k"), String::from("v")],
-            &[LogicalType::Utf8, LogicalType::Int64],
-            &o,
+            &["k"],
+            &[("k", LogicalType::Utf8), ("v", LogicalType::Int64)],
         )
         .unwrap();
         let err = sink_long
@@ -886,21 +821,17 @@ mod tests {
             ))
             .unwrap_err();
         assert!(err.to_string().contains("255"), "got: {err}");
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn rerun_into_non_empty_partition_dir_does_not_overwrite_existing_part_00000() {
-        let dir = mk_tmp("rerun");
-        let o = CliOptions::default();
+        let dir = TempDir::new("partw_rerun");
         let write_one = |val: i64| {
-            let mut sink = PartitionBatchSink::new(
-                &dir.to_string_lossy(),
+            let mut sink = new_sink(
+                &dir,
                 FormatId::Parquet,
-                &[String::from("p")],
-                &[String::from("p"), String::from("v")],
-                &[LogicalType::Int64, LogicalType::Int64],
-                &o,
+                &["p"],
+                &[("p", LogicalType::Int64), ("v", LogicalType::Int64)],
             )
             .unwrap();
             sink.push_batch(VectorBatch::dense(
@@ -922,24 +853,20 @@ mod tests {
         write_one(200);
         assert_eq!(fs::read(&p0).unwrap(), orig_bytes);
         assert!(dir.join("p=1/part-00001.parquet").is_file());
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn set_output_meta_updates_layout_and_rejects_invalid_partition_columns() {
-        let dir = mk_tmp("set_meta");
+        let dir = TempDir::new("partw_set_meta");
         let o = CliOptions::default();
 
         // Start with placeholder pre-execution metadata (e.g. Null types before PIVOT resolves).
         let ok_dir = dir.join("ok");
-        let mut sink = PartitionBatchSink::new(
-            &ok_dir.to_string_lossy(),
+        let mut sink = new_sink(
+            &ok_dir,
             FormatId::Parquet,
-            &[String::from("p")],
-            &[String::from("p"), String::from("placeholder")],
-            &[LogicalType::Null, LogicalType::Null],
-            &o,
+            &["p"],
+            &[("p", LogicalType::Null), ("placeholder", LogicalType::Null)],
         )
         .unwrap();
 
@@ -1011,14 +938,11 @@ mod tests {
         );
 
         // Complex partition column introduced via set_output_meta is rejected on push_batch and finish.
-        let bad_ty_dir = dir.join("bad_ty");
-        let mut bad_ty_sink = PartitionBatchSink::new(
-            &bad_ty_dir.to_string_lossy(),
+        let mut bad_ty_sink = new_sink(
+            &dir.join("bad_ty"),
             FormatId::Parquet,
-            &[String::from("p")],
-            &[String::from("p"), String::from("v")],
-            &[LogicalType::Null, LogicalType::Int64],
-            &o,
+            &["p"],
+            &[("p", LogicalType::Null), ("v", LogicalType::Int64)],
         )
         .unwrap();
         bad_ty_sink.set_output_meta(
@@ -1049,14 +973,11 @@ mod tests {
         );
 
         // Missing partition column introduced via set_output_meta is rejected even on empty finish.
-        let missing_dir = dir.join("missing");
-        let mut missing_sink = PartitionBatchSink::new(
-            &missing_dir.to_string_lossy(),
+        let mut missing_sink = new_sink(
+            &dir.join("missing"),
             FormatId::Parquet,
-            &[String::from("p")],
-            &[String::from("p"), String::from("v")],
-            &[LogicalType::Int64, LogicalType::Int64],
-            &o,
+            &["p"],
+            &[("p", LogicalType::Int64), ("v", LogicalType::Int64)],
         )
         .unwrap();
         missing_sink.set_output_meta(
@@ -1068,7 +989,5 @@ mod tests {
             err_miss.to_string().contains("not found"),
             "got: {err_miss}"
         );
-
-        let _ = fs::remove_dir_all(&dir);
     }
 }

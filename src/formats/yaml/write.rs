@@ -1203,8 +1203,19 @@ mod tests {
     use super::*;
     use crate::model::{DemandSink, TapeSink};
 
-    #[test]
-    fn inline_comment_sanitization_rejects_control_and_line_sep() {
+    const BAD_COMMENTS: &[&[u8]] = &[
+        b"# bad\x00note",
+        b"# bad\x0C",
+        "# bad\u{0080}note".as_bytes(),
+        "# bad\u{0085}note".as_bytes(),
+        "# bad\u{009F}note".as_bytes(),
+        "# bad\u{2028}note".as_bytes(),
+        "# bad\u{FEFF}note".as_bytes(),
+        "# bad\u{FFFE}note".as_bytes(),
+        "# bad\u{FFFF}note".as_bytes(),
+    ];
+
+    fn make_kv_tape() -> TreeTape<'static> {
         let mut sink = TapeSink::new(b"");
         let r = sink.init_regs();
         let (r, _) = sink.on_open(r, 0, NodeKind::Object, NodeRole::Value);
@@ -1212,93 +1223,57 @@ mod tests {
         let (r, _) = sink.on_scalar(r, 0, 0, NodeKind::True, NodeRole::Value, 0);
         let (r, _) = sink.on_close(r, 0, NodeKind::Object);
         sink.finish_regs(r);
-        let tape = sink.finish(0).unwrap();
+        sink.finish(0).unwrap()
+    }
 
-        for bad in [
-            b"# bad\x00note".as_slice(),
-            b"# bad\x0C".as_slice(),
-            "# bad\u{0080}note".as_bytes(),
-            "# bad\u{0085}note".as_bytes(),
-            "# bad\u{009F}note".as_bytes(),
-            "# bad\u{2028}note".as_bytes(),
-            "# bad\u{FEFF}note".as_bytes(),
-            "# bad\u{FFFE}note".as_bytes(),
-            "# bad\u{FFFF}note".as_bytes(),
-        ] {
-            let mut facts = TreeFacts::new();
-            let sp = facts.push_arena(bad).unwrap();
-            facts.push(2, FactKind::Comment(sp));
-            facts.finalize();
-            let mut out = Vec::new();
-            let mut w = YamlWriter::new(WriteOptions::default()).unwrap();
-            let res = w
-                .write_tree(&tape, Some(&facts), &mut out)
-                .and_then(|_| w.finish(&mut out));
+    fn write_with_comments(
+        tape: &TreeTape<'_>,
+        node_idx: u32,
+        comments: &[&[u8]],
+    ) -> Result<(Vec<u8>, WriteReport), WriteError> {
+        let mut facts = TreeFacts::new();
+        for &c in comments {
+            let sp = facts.push_arena(c).unwrap();
+            facts.push(node_idx, FactKind::Comment(sp));
+        }
+        facts.finalize();
+        let mut out = Vec::new();
+        let mut w = YamlWriter::new(WriteOptions::default()).unwrap();
+        let rep = w.write_tree(tape, Some(&facts), &mut out)?;
+        w.finish(&mut out)?;
+        Ok((out, rep))
+    }
+
+    #[test]
+    fn inline_comment_sanitization_rejects_control_and_line_sep() {
+        let tape = make_kv_tape();
+        for &bad in BAD_COMMENTS {
             assert!(
-                res.is_err(),
-                "expected error for bad inline comment {:?}",
-                bad
+                write_with_comments(&tape, 2, &[bad]).is_err(),
+                "expected error for bad inline comment {bad:?}"
             );
-
             // Bad comment in a secondary (`vdec.comments[1..]`) slot must also be rejected
             // rather than silently ignored when multi-comment inline slots are dropped.
-            let mut multi_bad = TreeFacts::new();
-            let ok_sp = multi_bad.push_arena(b"# ok").unwrap();
-            let bad_sp = multi_bad.push_arena(bad).unwrap();
-            multi_bad.push(2, FactKind::Comment(ok_sp));
-            multi_bad.push(2, FactKind::Comment(bad_sp));
-            multi_bad.finalize();
-            let mut out2 = Vec::new();
-            let mut w2 = YamlWriter::new(WriteOptions::default()).unwrap();
-            let res2 = w2
-                .write_tree(&tape, Some(&multi_bad), &mut out2)
-                .and_then(|_| w2.finish(&mut out2));
             assert!(
-                res2.is_err(),
-                "expected error for bad secondary inline comment {:?}",
-                bad
+                write_with_comments(&tape, 2, &[b"# ok", bad]).is_err(),
+                "expected error for bad secondary inline comment {bad:?}"
             );
         }
 
         // Valid multi-comment inline slots succeed and drop comments cleanly.
-        let mut multi_ok = TreeFacts::new();
-        let sp1 = multi_ok.push_arena(b"# ok1").unwrap();
-        let sp2 = multi_ok.push_arena(b"# ok2").unwrap();
-        multi_ok.push(2, FactKind::Comment(sp1));
-        multi_ok.push(2, FactKind::Comment(sp2));
-        multi_ok.finalize();
-        let mut out = Vec::new();
-        let mut w = YamlWriter::new(WriteOptions::default()).unwrap();
-        let rep = w
-            .write_tree(&tape, Some(&multi_ok), &mut out)
+        let (out, rep) = write_with_comments(&tape, 2, &[b"# ok1", b"# ok2"])
             .expect("valid multi-comment inline slot must succeed");
-        w.finish(&mut out).expect("finish");
         assert_eq!(out, b"a: true\n");
         assert!(rep.dropped_facts.contains(FactMask::COMMENT));
     }
 
     #[test]
     fn block_comment_sanitization_rejects_control_and_line_sep() {
-        let mut sink = TapeSink::new(b"");
-        let r = sink.init_regs();
-        let (r, _) = sink.on_open(r, 0, NodeKind::Object, NodeRole::Value);
-        let (r, _) = sink.on_scalar_bytes(r, b"a", NodeKind::String, NodeRole::Key, 0);
-        let (r, _) = sink.on_scalar(r, 0, 0, NodeKind::True, NodeRole::Value, 0);
-        let (r, _) = sink.on_close(r, 0, NodeKind::Object);
-        sink.finish_regs(r);
-        let tape = sink.finish(0).unwrap();
-
+        let tape = make_kv_tape();
         // Node 0 = root block comment (`write_tree` -> `emit_comments`),
         // Node 1 = key block comment (`emit_block_lead` -> `emit_comments`).
         for node_idx in [0u32, 1u32] {
-            let mut ok_facts = TreeFacts::new();
-            let sp = ok_facts.push_arena(b"# good comment").unwrap();
-            ok_facts.push(node_idx, FactKind::Comment(sp));
-            ok_facts.finalize();
-            let mut out = Vec::new();
-            let mut w = YamlWriter::new(WriteOptions::default()).unwrap();
-            w.write_tree(&tape, Some(&ok_facts), &mut out)
-                .and_then(|_| w.finish(&mut out))
+            let (out, _) = write_with_comments(&tape, node_idx, &[b"# good comment"])
                 .expect("valid block comment must succeed");
             assert!(
                 core::str::from_utf8(&out)
@@ -1306,31 +1281,14 @@ mod tests {
                     .contains("# good comment")
             );
 
-            for bad in [
-                b"# bad\x00note".as_slice(),
-                b"# bad\x0C".as_slice(),
-                b"# ok\n# bad\x0C".as_slice(),
-                "# bad\u{0080}note".as_bytes(),
-                "# bad\u{0085}note".as_bytes(),
-                "# bad\u{009F}note".as_bytes(),
-                "# bad\u{2028}note".as_bytes(),
-                "# bad\u{FEFF}note".as_bytes(),
-                "# bad\u{FFFE}note".as_bytes(),
-                "# bad\u{FFFF}note".as_bytes(),
-            ] {
-                let mut facts = TreeFacts::new();
-                let sp = facts.push_arena(bad).unwrap();
-                facts.push(node_idx, FactKind::Comment(sp));
-                facts.finalize();
-                let mut out = Vec::new();
-                let mut w = YamlWriter::new(WriteOptions::default()).unwrap();
-                let res = w
-                    .write_tree(&tape, Some(&facts), &mut out)
-                    .and_then(|_| w.finish(&mut out));
+            for bad in BAD_COMMENTS
+                .iter()
+                .copied()
+                .chain([b"# ok\n# bad\x0C".as_slice()])
+            {
                 assert!(
-                    res.is_err(),
-                    "expected error for bad block comment {:?} on node {node_idx}",
-                    bad
+                    write_with_comments(&tape, node_idx, &[bad]).is_err(),
+                    "expected error for bad block comment {bad:?} on node {node_idx}"
                 );
             }
         }

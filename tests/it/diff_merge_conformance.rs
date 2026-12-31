@@ -2,10 +2,11 @@
 
 use std::error::Error;
 
+use crate::common::columnar::{col_bool, col_f64, col_i32, col_i64, col_u64, col_utf8};
 use stury::formats::json;
 use stury::model::columnar::{
-    BufferBacking, ColumnData, ColumnVector, LogicalType, NumericDriftMode, OwnedBatch,
-    ScalarValue, StringView, ValidityBitmap, VectorBatch, merge_and_promote,
+    ColumnData, ColumnVector, LogicalType, NumericDriftMode, OwnedBatch, ScalarValue,
+    ValidityBitmap, VectorBatch, merge_and_promote,
 };
 use stury::ops::diff::{
     ColumnarDiffOptions, ConflictKind, ConflictStrategy, DiffError, DiffOp, DiffOptions, DiffValue,
@@ -88,6 +89,73 @@ fn parse_cst_value(bytes: &[u8], format: FormatId) -> DiffValue {
     let sess = EditSession::parse(bytes, format).expect("valid merged/patched document");
     let (tape, _, _) = sess.project_tape().expect("project tape");
     DiffValue::from_tape(&tape, 0)
+}
+
+fn op_add(path: &str, value: DiffValue) -> DiffOp {
+    DiffOp::Add {
+        path: path.into(),
+        value,
+    }
+}
+
+fn op_rm(path: &str) -> DiffOp {
+    DiffOp::Remove { path: path.into() }
+}
+
+fn op_rep(path: &str, value: DiffValue) -> DiffOp {
+    DiffOp::Replace {
+        path: path.into(),
+        old_value: None,
+        value,
+    }
+}
+
+fn op_mv(from: &str, path: &str) -> DiffOp {
+    DiffOp::Move {
+        from: from.into(),
+        path: path.into(),
+    }
+}
+
+fn op_cp(from: &str, path: &str) -> DiffOp {
+    DiffOp::Copy {
+        from: from.into(),
+        path: path.into(),
+    }
+}
+
+fn op_test(path: &str, value: DiffValue) -> DiffOp {
+    DiffOp::Test {
+        path: path.into(),
+        value,
+    }
+}
+
+fn patch_cst_str(src: &[u8], fmt: FormatId, ops: &[DiffOp]) -> String {
+    let res = apply_patch_cst(src, fmt, ops, EditOptions::default()).expect("apply_patch_cst");
+    String::from_utf8(res.bytes).expect("utf8 patch output")
+}
+
+fn patch_cst_err(src: &[u8], fmt: FormatId, ops: &[DiffOp]) -> PatchError {
+    apply_patch_cst(src, fmt, ops, EditOptions::default()).unwrap_err()
+}
+
+fn merge_cst_with(
+    base: &[u8],
+    ours: &[u8],
+    theirs: &[u8],
+    fmt: FormatId,
+    opts: &MergeOptions<'_>,
+) -> Vec<u8> {
+    match merge_cst(base, ours, theirs, fmt, opts).expect("merge_cst") {
+        MergeResult::Clean(bytes) => bytes,
+        other => panic!("expected MergeResult::Clean for {fmt:?}, got {other:?}"),
+    }
+}
+
+fn merge_cst_clean(base: &[u8], ours: &[u8], theirs: &[u8], fmt: FormatId) -> String {
+    let bytes = merge_cst_with(base, ours, theirs, fmt, &MergeOptions::default());
+    String::from_utf8(bytes).expect("utf8 merge output")
 }
 
 // ============================================================================
@@ -298,13 +366,7 @@ fn diff_cross_container_move_detection() {
     ]);
 
     let ops = diff_values(&base, &target, &DiffOptions::default()).unwrap();
-    assert_eq!(
-        ops,
-        vec![DiffOp::Move {
-            from: "/old_db".into(),
-            path: "/primary_db".into(),
-        }]
-    );
+    assert_eq!(ops, vec![op_mv("/old_db", "/primary_db")]);
     let patched = apply_patch_value(&base, &ops).unwrap();
     assert!(patched.semantically_eq(&target));
 }
@@ -326,9 +388,8 @@ fn diff_cross_format_json_and_yaml_tapes() {
     assert!(patched.semantically_eq(&yaml_val));
 
     // Also lower the cross-format diff directly onto the JSON CST!
-    let res = apply_patch_cst(json_bytes, FormatId::Json, &ops, EditOptions::default())
-        .expect("apply cross-format patch to JSON CST");
-    assert!(parse_cst_value(&res.bytes, FormatId::Json).semantically_eq(&yaml_val));
+    let res = patch_cst_str(json_bytes, FormatId::Json, &ops);
+    assert!(parse_cst_value(res.as_bytes(), FormatId::Json).semantically_eq(&yaml_val));
 }
 
 // ============================================================================
@@ -347,18 +408,9 @@ fn patch_application_is_atomic_and_handles_copy_test_and_errors() {
 
     // Valid copy + test + replace.
     let ok_ops = vec![
-        DiffOp::Test {
-            path: "/a".into(),
-            value: DiffValue::Int(1),
-        },
-        DiffOp::Copy {
-            from: "/b/1".into(),
-            path: "/copied".into(),
-        },
-        DiffOp::Add {
-            path: "/b/-".into(),
-            value: DiffValue::Int(30),
-        },
+        op_test("/a", DiffValue::Int(1)),
+        op_cp("/b/1", "/copied"),
+        op_add("/b/-", DiffValue::Int(30)),
     ];
     let patched = apply_patch_scalar(&base, &ok_ops).expect("apply ok_ops");
     let expected = DiffValue::Object(vec![
@@ -379,15 +431,8 @@ fn patch_application_is_atomic_and_handles_copy_test_and_errors() {
     let src = b"{\n  // keep comment\n  \"a\": 1,\n  \"b\": 2\n}\n";
     let mut sess = EditSession::parse(src, FormatId::Jsonc).unwrap();
     let bad_ops = vec![
-        DiffOp::Replace {
-            path: "/a".into(),
-            old_value: None,
-            value: DiffValue::Int(999),
-        },
-        DiffOp::Test {
-            path: "/b".into(),
-            value: DiffValue::Int(42), // fails!
-        },
+        op_rep("/a", DiffValue::Int(999)),
+        op_test("/b", DiffValue::Int(42)), // fails!
     ];
     let err = apply_patch_to_session(&mut sess, &bad_ops).unwrap_err();
     assert!(matches!(err, PatchError::TestFailed { .. }));
@@ -398,23 +443,12 @@ fn patch_application_is_atomic_and_handles_copy_test_and_errors() {
     );
 
     // Reject move into own descendant and leading-zero index.
-    let desc_err = apply_patch_value(
-        &DiffValue::from_scalar(&base),
-        &[DiffOp::Move {
-            from: "/b".into(),
-            path: "/b/0".into(),
-        }],
-    )
-    .unwrap_err();
+    let desc_err =
+        apply_patch_value(&DiffValue::from_scalar(&base), &[op_mv("/b", "/b/0")]).unwrap_err();
     assert!(matches!(desc_err, PatchError::InvalidTarget { .. }));
 
-    let zero_err = apply_patch_value(
-        &DiffValue::from_scalar(&base),
-        &[DiffOp::Remove {
-            path: "/b/01".into(),
-        }],
-    )
-    .unwrap_err();
+    let zero_err =
+        apply_patch_value(&DiffValue::from_scalar(&base), &[op_rm("/b/01")]).unwrap_err();
     assert!(matches!(zero_err, PatchError::IndexOutOfBounds { .. }));
 }
 
@@ -428,72 +462,36 @@ fn lossless_cst_patch_preserves_comments_in_jsonc_yaml_and_xml() {
 }
 "#;
     let ops = vec![
-        DiffOp::Replace {
-            path: "/port".into(),
-            old_value: None,
-            value: DiffValue::Int(5433),
-        },
-        DiffOp::Add {
-            path: "/ssl".into(),
-            value: DiffValue::Bool(true),
-        },
+        op_rep("/port", DiffValue::Int(5433)),
+        op_add("/ssl", DiffValue::Bool(true)),
     ];
-    let res = apply_patch_cst(jsonc, FormatId::Jsonc, &ops, EditOptions::default()).unwrap();
-    let text = core::str::from_utf8(&res.bytes).unwrap();
-    assert!(
-        text.contains("// database settings"),
-        "lost head comment: {text}"
-    );
-    assert!(
-        text.contains("// keep inline"),
-        "lost inline comment: {text}"
-    );
-    assert!(text.contains("5433"), "missing updated port: {text}");
-    assert!(text.contains("\"ssl\": true"), "missing added key: {text}");
+    let text = patch_cst_str(jsonc, FormatId::Jsonc, &ops);
+    for needle in [
+        "// database settings",
+        "// keep inline",
+        "5433",
+        "\"ssl\": true",
+    ] {
+        assert!(text.contains(needle), "missing {needle}: {text}");
+    }
 
     // YAML
     let yaml = b"# top banner\n\nhost: localhost # inline note\nport: 5432\n";
-    let yres = apply_patch_cst(yaml, FormatId::Yaml, &ops, EditOptions::default()).unwrap();
-    let ytext = core::str::from_utf8(&yres.bytes).unwrap();
-    assert!(ytext.contains("# top banner"), "lost yaml banner: {ytext}");
-    assert!(
-        ytext.contains("# inline note"),
-        "lost yaml inline comment: {ytext}"
-    );
-    assert!(ytext.contains("5433"), "missing updated port: {ytext}");
-    assert!(
-        ytext.contains("ssl: true"),
-        "missing added yaml key: {ytext}"
-    );
+    let ytext = patch_cst_str(yaml, FormatId::Yaml, &ops);
+    for needle in ["# top banner", "# inline note", "5433", "ssl: true"] {
+        assert!(ytext.contains(needle), "missing {needle}: {ytext}");
+    }
 
     // XML
     let xml = b"<?xml version=\"1.0\"?>\n<config>\n  <!-- network -->\n  <host env=\"dev\">localhost</host>\n  <port>5432</port>\n</config>\n";
     let xops = vec![
-        DiffOp::Replace {
-            path: "/config/port".into(),
-            old_value: None,
-            value: DiffValue::String("5433".into()),
-        },
-        DiffOp::Replace {
-            path: "/config/host/@env".into(),
-            old_value: None,
-            value: DiffValue::String("prod".into()),
-        },
+        op_rep("/config/port", DiffValue::String("5433".into())),
+        op_rep("/config/host/@env", DiffValue::String("prod".into())),
     ];
-    let xres = apply_patch_cst(xml, FormatId::Xml, &xops, EditOptions::default()).unwrap();
-    let xtext = core::str::from_utf8(&xres.bytes).unwrap();
-    assert!(
-        xtext.contains("<!-- network -->"),
-        "lost xml comment: {xtext}"
-    );
-    assert!(
-        xtext.contains("env=\"prod\""),
-        "missing xml attr update: {xtext}"
-    );
-    assert!(
-        xtext.contains("<port>5433</port>"),
-        "missing xml elem update: {xtext}"
-    );
+    let xtext = patch_cst_str(xml, FormatId::Xml, &xops);
+    for needle in ["<!-- network -->", "env=\"prod\"", "<port>5433</port>"] {
+        assert!(xtext.contains(needle), "missing {needle}: {xtext}");
+    }
 }
 
 // ============================================================================
@@ -501,61 +499,30 @@ fn lossless_cst_patch_preserves_comments_in_jsonc_yaml_and_xml() {
 // ============================================================================
 
 fn build_test_batch(rows: &[(i64, &str, f64, Option<bool>)]) -> OwnedBatch {
-    let mut batch = VectorBatch::new_with_schema(
-        &[
-            LogicalType::Int64,
-            LogicalType::Utf8,
-            LogicalType::Float64,
-            LogicalType::Bool,
-        ],
-        rows.len(),
-    );
-    let mut blob = Vec::new();
-    let mut offsets = Vec::with_capacity(rows.len());
-    for &(_, s, _, _) in rows {
-        let start = blob.len();
-        blob.extend_from_slice(s.as_bytes());
-        offsets.push((start, s.len()));
-    }
-    let backing = BufferBacking::from_vec(blob);
-    let raw_blob = backing.as_slice().to_vec();
-
-    if let ColumnData::FlatI64(v) = &mut batch.columns[0].data {
-        for &(id, _, _, _) in rows {
-            v.push(id);
-        }
-    }
-    if let ColumnData::StringView { views, buffers } = &mut batch.columns[1].data {
-        let bidx = buffers.push(backing);
-        for &(start, len) in &offsets {
-            let slice = &raw_blob[start..start + len];
-            let sv = StringView::try_new_inline(slice)
-                .unwrap_or_else(|| StringView::new_outline(slice, bidx, start as u32));
-            views.push(sv);
-        }
-    }
-    if let ColumnData::FlatF64(v) = &mut batch.columns[2].data {
-        for &(_, _, score, _) in rows {
-            v.push(score);
-        }
-    }
+    let ids: Vec<i64> = rows.iter().map(|r| r.0).collect();
+    let names: Vec<&str> = rows.iter().map(|r| r.1).collect();
+    let scores: Vec<f64> = rows.iter().map(|r| r.2).collect();
+    let mut flags = Vec::with_capacity(rows.len());
     let mut bm = ValidityBitmap::all_valid(rows.len());
-    if let ColumnData::FlatBool(v) = &mut batch.columns[3].data {
-        for (i, &(_, _, _, flag)) in rows.iter().enumerate() {
-            match flag {
-                Some(b) => v.push(u8::from(b)),
-                None => {
-                    v.push(0);
-                    bm.set_null(i);
-                }
+    for (i, &(_, _, _, flag)) in rows.iter().enumerate() {
+        match flag {
+            Some(b) => flags.push(u8::from(b)),
+            None => {
+                flags.push(0);
+                bm.set_null(i);
             }
         }
     }
-    if !bm.all_are_valid() {
-        batch.columns[3].set_arrow_validity(Some(bm));
-    }
-    batch.raw_len = rows.len();
-    batch.into_owned()
+    let flag_col = ColumnVector::with_validity(
+        LogicalType::Bool,
+        ColumnData::FlatBool(flags),
+        (!bm.all_are_valid()).then_some(bm),
+    );
+    VectorBatch::dense(
+        vec![col_i64(ids), col_utf8(&names), col_f64(scores), flag_col],
+        rows.len(),
+        0,
+    )
 }
 
 #[test]
@@ -705,32 +672,16 @@ fn merge_jsonc_commutative_preserves_comments_and_auto_resolves_identical() {
 }
 "#;
 
-    let res = merge_cst(
-        base,
-        ours,
-        theirs,
-        FormatId::Jsonc,
-        &MergeOptions::default(),
-    )
-    .expect("clean commutative JSONC merge");
-    let MergeResult::Clean(bytes) = res else {
-        panic!("expected clean merge, got {res:?}");
-    };
-    let text = core::str::from_utf8(&bytes).unwrap();
-    assert!(
-        text.contains("// Application settings"),
-        "banner comment lost: {text}"
-    );
-    assert!(
-        text.contains("// updated by ours"),
-        "ours inline comment lost: {text}"
-    );
-    assert!(
-        text.contains("// default port"),
-        "port inline comment lost: {text}"
-    );
+    let text = merge_cst_clean(base, ours, theirs, FormatId::Jsonc);
+    for needle in [
+        "// Application settings",
+        "// updated by ours",
+        "// default port",
+    ] {
+        assert!(text.contains(needle), "missing {needle}: {text}");
+    }
 
-    let val = parse_cst_value(&bytes, FormatId::Jsonc);
+    let val = parse_cst_value(text.as_bytes(), FormatId::Jsonc);
     let expected = DiffValue::Object(vec![
         ("name".into(), DiffValue::String("stury-pro".into())),
         ("port".into(), DiffValue::Int(9090)),
@@ -889,10 +840,7 @@ fn merge_keyed_array_merges_concurrent_row_edits_and_preserves_comments() {
         array_key: Some("id"),
         ..MergeOptions::default()
     };
-    let res = merge_cst(base, ours, theirs, FormatId::Jsonc, &opts).unwrap();
-    let MergeResult::Clean(bytes) = res else {
-        panic!("expected clean keyed-array merge, got {res:?}");
-    };
+    let bytes = merge_cst_with(base, ours, theirs, FormatId::Jsonc, &opts);
     let text = core::str::from_utf8(&bytes).unwrap();
     assert!(
         text.contains("// admin user"),
@@ -984,21 +932,11 @@ fn merge_yaml_preserves_comments_and_enforces_anchor_alias_guard() {
     let ours = b"# Service manifest\n\n# network section\nhost: 0.0.0.0 # updated bind\nport: 8080\nworkers: 4\n";
     let theirs = b"# Service manifest\n\n# network section\nhost: localhost\nport: 9090\nworkers: 4\ntls: true\n";
 
-    let res = merge_cst(base, ours, theirs, FormatId::Yaml, &MergeOptions::default()).unwrap();
-    let MergeResult::Clean(bytes) = res else {
-        panic!("expected clean YAML merge, got {res:?}");
-    };
-    let text = core::str::from_utf8(&bytes).unwrap();
-    assert!(text.contains("# Service manifest"), "lost banner: {text}");
-    assert!(
-        text.contains("# network section"),
-        "lost head comment: {text}"
-    );
-    assert!(
-        text.contains("# updated bind"),
-        "lost inline comment: {text}"
-    );
-    let val = parse_cst_value(&bytes, FormatId::Yaml);
+    let text = merge_cst_clean(base, ours, theirs, FormatId::Yaml);
+    for needle in ["# Service manifest", "# network section", "# updated bind"] {
+        assert!(text.contains(needle), "missing {needle}: {text}");
+    }
+    let val = parse_cst_value(text.as_bytes(), FormatId::Yaml);
     assert_eq!(
         val.get_field("host"),
         Some(&DiffValue::String("0.0.0.0".into()))
@@ -1029,28 +967,10 @@ fn merge_yaml_preserves_comments_and_enforces_anchor_alias_guard() {
     // 3. Unrelated sibling edit outside the anchored/aliased subtree succeeds & keeps &def/*def!
     let anchor_theirs_safe =
         b"defaults: &def\n  timeout: 30\nservice:\n  cfg: *def\nother: 1\nextra: ok\n";
-    let safe_res = merge_cst(
-        anchor_base,
-        anchor_ours,
-        anchor_theirs_safe,
-        FormatId::Yaml,
-        &MergeOptions::default(),
-    )
-    .unwrap();
-    let MergeResult::Clean(safe_bytes) = safe_res else {
-        panic!("expected clean merge for disjoint edit outside YAML anchor");
-    };
-    let safe_text = core::str::from_utf8(&safe_bytes).unwrap();
-    assert!(safe_text.contains("&def"), "lost YAML anchor: {safe_text}");
-    assert!(safe_text.contains("*def"), "lost YAML alias: {safe_text}");
-    assert!(
-        safe_text.contains("extra: ok"),
-        "missing added key: {safe_text}"
-    );
-    assert!(
-        safe_text.contains("other: 2"),
-        "lost ours edit: {safe_text}"
-    );
+    let safe_text = merge_cst_clean(anchor_base, anchor_ours, anchor_theirs_safe, FormatId::Yaml);
+    for needle in ["&def", "*def", "extra: ok", "other: 2"] {
+        assert!(safe_text.contains(needle), "missing {needle}: {safe_text}");
+    }
 }
 
 #[test]
@@ -1059,28 +979,16 @@ fn merge_xml_commutative_element_and_attr_edits_preserve_comments() {
     let ours = b"<?xml version=\"1.0\"?>\n<config env=\"staging\" region=\"us\">\n  <!-- service -->\n  <host>api.internal</host>\n  <port>8080</port>\n</config>\n";
     let theirs = b"<?xml version=\"1.0\"?>\n<config env=\"dev\" region=\"eu\">\n  <!-- service -->\n  <host>localhost</host>\n  <port>9090</port>\n</config>\n";
 
-    let res = merge_cst(base, ours, theirs, FormatId::Xml, &MergeOptions::default()).unwrap();
-    let MergeResult::Clean(bytes) = res else {
-        panic!("expected clean XML merge, got {res:?}");
-    };
-    let text = core::str::from_utf8(&bytes).unwrap();
-    assert!(
-        text.contains("<!-- service -->"),
-        "lost xml comment: {text}"
-    );
-    assert!(text.contains("env=\"staging\""), "lost ours attr: {text}");
-    assert!(
-        text.contains("region=\"eu\""),
-        "missing theirs attr: {text}"
-    );
-    assert!(
-        text.contains("<host>api.internal</host>"),
-        "lost ours elem: {text}"
-    );
-    assert!(
-        text.contains("<port>9090</port>"),
-        "missing theirs elem: {text}"
-    );
+    let text = merge_cst_clean(base, ours, theirs, FormatId::Xml);
+    for needle in [
+        "<!-- service -->",
+        "env=\"staging\"",
+        "region=\"eu\"",
+        "<host>api.internal</host>",
+        "<port>9090</port>",
+    ] {
+        assert!(text.contains(needle), "missing {needle}: {text}");
+    }
 
     // Conflicting XML element edit reports exact path & values.
     let conflict_theirs = b"<?xml version=\"1.0\"?>\n<config env=\"dev\" region=\"us\">\n  <!-- service -->\n  <host>other.internal</host>\n  <port>8080</port>\n</config>\n";
@@ -1207,17 +1115,10 @@ fn merge_yaml_anchor_definition_and_merge_key_guards_and_cst_moves() {
 }
 "#;
     let move_ops = vec![
-        DiffOp::Move {
-            from: "/old_name".into(),
-            path: "/new_name".into(),
-        },
-        DiffOp::Move {
-            from: "/items/0".into(),
-            path: "/items/2".into(),
-        },
+        op_mv("/old_name", "/new_name"),
+        op_mv("/items/0", "/items/2"),
     ];
-    let res = apply_patch_cst(jsonc, FormatId::Jsonc, &move_ops, EditOptions::default()).unwrap();
-    let text = core::str::from_utf8(&res.bytes).unwrap();
+    let text = patch_cst_str(jsonc, FormatId::Jsonc, &move_ops);
     assert!(
         text.contains("// rename me"),
         "lost comment on renamed key: {text}"
@@ -1226,7 +1127,7 @@ fn merge_yaml_anchor_definition_and_merge_key_guards_and_cst_moves() {
         text.contains("// first item"),
         "lost comment on moved array item: {text}"
     );
-    let val = parse_cst_value(&res.bytes, FormatId::Jsonc);
+    let val = parse_cst_value(text.as_bytes(), FormatId::Jsonc);
     assert_eq!(val.get_field("new_name"), Some(&DiffValue::Int(42)));
     assert_eq!(val.get_field("old_name"), None);
     assert_eq!(
@@ -1376,11 +1277,7 @@ fn merge_keyed_array_index_shifts_with_theirs_and_markers() {
     };
 
     // 1. 3-row Strategy::Theirs must apply id=2's update to id=2, not shift onto id=3.
-    let MergeResult::Clean(bytes) =
-        merge_cst(base, ours, theirs, FormatId::Json, &theirs_opts).unwrap()
-    else {
-        panic!("expected clean Strategy::Theirs merge");
-    };
+    let bytes = merge_cst_with(base, ours, theirs, FormatId::Json, &theirs_opts);
     let expected = DiffValue::Object(vec![(
         "items".into(),
         DiffValue::Array(vec![
@@ -1414,10 +1311,7 @@ fn merge_keyed_array_index_shifts_with_theirs_and_markers() {
     let b2 = br#"{"items":[{"id":1,"v":1},{"id":2,"v":2}]}"#;
     let o2 = br#"{"items":[{"id":1,"v":1},{"id":2,"v":200}]}"#;
     let t2 = br#"{"items":[{"id":2,"v":201}]}"#;
-    let MergeResult::Clean(b2_out) = merge_cst(b2, o2, t2, FormatId::Json, &theirs_opts).unwrap()
-    else {
-        panic!("expected clean 2-row Strategy::Theirs merge");
-    };
+    let b2_out = merge_cst_with(b2, o2, t2, FormatId::Json, &theirs_opts);
     assert!(
         parse_cst_value(&b2_out, FormatId::Json)
             .semantically_eq(&parse_cst_value(t2, FormatId::Json))
@@ -1427,10 +1321,7 @@ fn merge_keyed_array_index_shifts_with_theirs_and_markers() {
     let b3 = br#"{"items":[{"id":1,"v":1},{"id":2,"v":2}]}"#;
     let o3 = br#"{"items":[{"id":1,"v":10},{"id":2,"v":20}]}"#;
     let t3 = br#"{"items":[]}"#;
-    let MergeResult::Clean(b3_out) = merge_cst(b3, o3, t3, FormatId::Json, &theirs_opts).unwrap()
-    else {
-        panic!("expected clean empty-array Strategy::Theirs merge");
-    };
+    let b3_out = merge_cst_with(b3, o3, t3, FormatId::Json, &theirs_opts);
     assert!(
         parse_cst_value(&b3_out, FormatId::Json)
             .semantically_eq(&parse_cst_value(t3, FormatId::Json))
@@ -1486,12 +1377,7 @@ fn merge_keyed_array_index_shifts_with_theirs_and_markers() {
 #[test]
 fn patch_copy_amplification_enforces_node_budget() {
     let base = DiffValue::Object(vec![("a".into(), DiffValue::Int(1))]);
-    let ops: Vec<DiffOp> = (0..25)
-        .map(|i| DiffOp::Copy {
-            from: String::new(),
-            path: format!("/c{i}"),
-        })
-        .collect();
+    let ops: Vec<DiffOp> = (0..25).map(|i| op_cp("", &format!("/c{i}"))).collect();
 
     assert_eq!(
         apply_patch_value(&base, &ops),
@@ -1511,15 +1397,15 @@ fn patch_copy_amplification_enforces_node_budget() {
         max_nodes: 4,
         max_depth: 16,
     };
-    let big_add = [DiffOp::Add {
-        path: "/arr".into(),
-        value: DiffValue::Array(vec![
+    let big_add = [op_add(
+        "/arr",
+        DiffValue::Array(vec![
             DiffValue::Int(1),
             DiffValue::Int(2),
             DiffValue::Int(3),
             DiffValue::Int(4),
         ]),
-    }];
+    )];
     assert_eq!(
         apply_patch_value_with_options(&base, &big_add, &small_opts),
         Err(PatchError::BudgetExceeded)
@@ -1536,40 +1422,21 @@ fn xml_cst_patch_and_merge_preserves_mixed_content_attrs_and_text_removals() {
     let base = b"<doc><!-- keep --><p>hello <b>world</b></p><x>1</x></doc>";
     let ours = b"<doc><!-- keep --><p>hello <b>world</b></p><x>2</x></doc>";
     let theirs = b"<doc><!-- keep --><p>hi <b>world</b></p><x>1</x></doc>";
-    let MergeResult::Clean(merged) =
-        merge_cst(base, ours, theirs, FormatId::Xml, &MergeOptions::default()).unwrap()
-    else {
-        panic!("expected clean mixed-content XML merge");
-    };
-    let mtext = core::str::from_utf8(&merged).unwrap();
-    assert!(mtext.contains("<!-- keep -->"), "lost comment: {mtext}");
-    assert!(
-        mtext.contains("<b>world</b>"),
-        "dropped child element: {mtext}"
-    );
-    assert!(mtext.contains("<x>2</x>"), "lost ours edit: {mtext}");
-    assert!(mtext.contains("hi "), "lost theirs text edit: {mtext}");
+    let mtext = merge_cst_clean(base, ours, theirs, FormatId::Xml);
+    for needle in ["<!-- keep -->", "<b>world</b>", "<x>2</x>", "hi "] {
+        assert!(mtext.contains(needle), "missing {needle}: {mtext}");
+    }
 
     // 2. Adding & replacing elements containing @attr and #text via merge & patch.
     let abase = b"<config><port>8080</port></config>";
     let aours = b"<config><port>8081</port></config>";
     let atheirs = b"<config><port>8080</port><tls enabled=\"true\">yes</tls></config>";
-    let MergeResult::Clean(amerged) = merge_cst(
-        abase,
-        aours,
-        atheirs,
-        FormatId::Xml,
-        &MergeOptions::default(),
-    )
-    .unwrap() else {
-        panic!("expected clean XML element-with-attr addition");
-    };
-    let atext = core::str::from_utf8(&amerged).unwrap();
+    let atext = merge_cst_clean(abase, aours, atheirs, FormatId::Xml);
     assert!(
         atext.contains("<tls enabled=\"true\">yes</tls>"),
         "expected structured XML attr/text element, got: {atext}"
     );
-    let aval = parse_cst_value(&amerged, FormatId::Xml);
+    let aval = parse_cst_value(atext.as_bytes(), FormatId::Xml);
     let tls = aval.get_field("config").unwrap().get_field("tls").unwrap();
     assert_eq!(
         tls.get_field("@enabled"),
@@ -1582,49 +1449,31 @@ fn xml_cst_patch_and_merge_preserves_mixed_content_attrs_and_text_removals() {
 
     // 3. Remove on #text deletes only text while keeping @attr; removing again fails NotFound.
     let host_xml = b"<config><host env=\"dev\">localhost</host></config>";
-    let rm_res = apply_patch_cst(
-        host_xml,
-        FormatId::Xml,
-        &[DiffOp::Remove {
-            path: "/config/host/#text".into(),
-        }],
-        EditOptions::default(),
-    )
-    .unwrap();
-    let rm_text = core::str::from_utf8(&rm_res.bytes).unwrap();
+    let rm_text = patch_cst_str(host_xml, FormatId::Xml, &[op_rm("/config/host/#text")]);
     assert!(
-        rm_text.contains("env=\"dev\""),
-        "lost attr on #text remove: {rm_text}"
-    );
-    assert!(
-        !rm_text.contains("localhost"),
-        "failed to remove #text: {rm_text}"
+        rm_text.contains("env=\"dev\"") && !rm_text.contains("localhost"),
+        "{rm_text}"
     );
     assert!(matches!(
-        apply_patch_cst(
-            &rm_res.bytes,
+        patch_cst_err(
+            rm_text.as_bytes(),
             FormatId::Xml,
-            &[DiffOp::Remove {
-                path: "/config/host/#text".into(),
-            }],
-            EditOptions::default(),
+            &[op_rm("/config/host/#text")]
         ),
-        Err(PatchError::NotFound { .. })
+        PatchError::NotFound { .. }
     ));
 
     // 4. Replace on nonexistent @attr returns NotFound and leaves document unchanged.
     assert!(matches!(
-        apply_patch_cst(
+        patch_cst_err(
             host_xml,
             FormatId::Xml,
-            &[DiffOp::Replace {
-                path: "/config/host/@missing".into(),
-                old_value: None,
-                value: DiffValue::String("x".into()),
-            }],
-            EditOptions::default(),
+            &[op_rep(
+                "/config/host/@missing",
+                DiffValue::String("x".into())
+            )],
         ),
-        Err(PatchError::NotFound { .. })
+        PatchError::NotFound { .. }
     ));
 }
 
@@ -1661,14 +1510,7 @@ fn duplicate_object_keys_follow_last_wins_equivalence_and_diff() {
     // Replacing a duplicated key also prunes earlier shadowed entries.
     let replaced = apply_patch_value(
         &DiffValue::from_tape(&dup_tape, 0),
-        &[
-            DiffOp::Replace {
-                path: "/k".into(),
-                old_value: None,
-                value: DiffValue::Int(5),
-            },
-            DiffOp::Remove { path: "/k".into() },
-        ],
+        &[op_rep("/k", DiffValue::Int(5)), op_rm("/k")],
     )
     .unwrap();
     assert!(replaced.semantically_eq(&DiffValue::Object(vec![])));
@@ -1677,16 +1519,12 @@ fn duplicate_object_keys_follow_last_wins_equivalence_and_diff() {
 #[test]
 fn cst_move_into_shifted_array_descendant_matches_rfc6902() {
     let src1 = br#"[10, [20, 30], [40, 50]]"#;
-    let op = [DiffOp::Move {
-        from: "/0".into(),
-        path: "/1/0".into(),
-    }];
+    let op = [op_mv("/0", "/1/0")];
     let expected = apply_patch_value(&parse_cst_value(src1, FormatId::Json), &op).unwrap();
-    let cst_res = apply_patch_cst(src1, FormatId::Json, &op, EditOptions::default()).unwrap();
+    let cst_res = patch_cst_str(src1, FormatId::Json, &op);
     assert!(
-        parse_cst_value(&cst_res.bytes, FormatId::Json).semantically_eq(&expected),
-        "expected {expected:?}, got {}",
-        core::str::from_utf8(&cst_res.bytes).unwrap()
+        parse_cst_value(cst_res.as_bytes(), FormatId::Json).semantically_eq(&expected),
+        "expected {expected:?}, got {cst_res}"
     );
 
     // Out-of-bounds post-removal destination must fail cleanly instead of mutating [20, 30].
@@ -1696,8 +1534,8 @@ fn cst_move_into_shifted_array_descendant_matches_rfc6902() {
         Err(PatchError::IndexOutOfBounds { .. })
     ));
     assert!(matches!(
-        apply_patch_cst(src2, FormatId::Json, &op, EditOptions::default()),
-        Err(PatchError::IndexOutOfBounds { .. })
+        patch_cst_err(src2, FormatId::Json, &op),
+        PatchError::IndexOutOfBounds { .. }
     ));
 }
 
@@ -1751,20 +1589,18 @@ fn columnar_diff_high_multiplicity_duplicate_and_null_keys_linear() {
     assert!(res.removed.is_empty() && res.modified.is_empty());
 
     // All-NULL key column also runs in O(N) FIFO order.
-    let mut lb = VectorBatch::new_with_schema(&[LogicalType::Int64, LogicalType::Int64], 2_000);
-    if let ColumnData::FlatI64(v) = &mut lb.columns[0].data {
-        v.resize(2_000, 0);
-    }
-    let mut bm = ValidityBitmap::all_valid(2_000);
-    for i in 0..2_000 {
-        bm.set_null(i);
-    }
-    lb.columns[0].set_arrow_validity(Some(bm));
-    if let ColumnData::FlatI64(v) = &mut lb.columns[1].data {
-        v.extend(0..2_000i64);
-    }
-    lb.raw_len = 2_000;
-    let left_null = lb.into_owned();
+    let left_null = VectorBatch::dense(
+        vec![
+            ColumnVector::with_validity(
+                LogicalType::Int64,
+                ColumnData::FlatI64(vec![0; 2_000]),
+                Some(ValidityBitmap::all_null(2_000)),
+            ),
+            col_i64((0..2_000i64).collect()),
+        ],
+        2_000,
+        0,
+    );
     let right_null = left_null.clone();
     let null_res = diff_batches(&[left_null], &[right_null], &[0]).unwrap();
     assert_eq!(null_res.unchanged, 2_000);
@@ -1843,17 +1679,7 @@ fn merge_yaml_anchor_guard_covers_mapping_keys() {
 
     // 3. Disjoint sibling edit outside the anchored key merges cleanly and preserves `&k`.
     let theirs3 = b"&k foo: 1\nother: 1\nextra: 3\n";
-    let MergeResult::Clean(ok) = merge_cst(
-        base2,
-        ours2,
-        theirs3,
-        FormatId::Yaml,
-        &MergeOptions::default(),
-    )
-    .unwrap() else {
-        panic!("expected clean disjoint YAML merge");
-    };
-    let ok_text = core::str::from_utf8(&ok).unwrap();
+    let ok_text = merge_cst_clean(base2, ours2, theirs3, FormatId::Yaml);
     assert!(ok_text.contains("&k"), "lost key anchor: {ok_text}");
     assert!(ok_text.contains("other: 2") && ok_text.contains("extra: 3"));
 }
@@ -1929,22 +1755,12 @@ fn columnar_diff_rejects_left_dups_when_right_empty_and_matches_cross_type_and_v
 
     // 2. Cross-type numeric key & value equality: Int32(5) == Int64(5) == UInt64(5) == Float64(5.0) == Decimal128(500, 2).
     let make_single = |c0: ColumnVector<'static>, c1: ColumnVector<'static>| {
-        let mut vb = VectorBatch::new_with_schema(&[], 0);
-        vb.columns.push(c0);
-        vb.columns.push(c1);
-        vb.raw_len = 1;
-        vb.into_owned()
+        VectorBatch::dense(vec![c0, c1], 1, 0)
     };
-    let b_i32 = make_single(
-        ColumnVector::new(LogicalType::Int32, ColumnData::FlatI32(vec![5])),
-        ColumnVector::new(LogicalType::UInt64, ColumnData::FlatU64(vec![5])),
-    );
-    let b_u64 = make_single(
-        ColumnVector::new(LogicalType::UInt64, ColumnData::FlatU64(vec![5])),
-        ColumnVector::new(LogicalType::Float64, ColumnData::FlatF64(vec![5.0])),
-    );
+    let b_i32 = make_single(col_i32(vec![5]), col_u64(vec![5]));
+    let b_u64 = make_single(col_u64(vec![5]), col_f64(vec![5.0]));
     let b_dec = make_single(
-        ColumnVector::new(LogicalType::Float64, ColumnData::FlatF64(vec![5.0])),
+        col_f64(vec![5.0]),
         ColumnVector::new(
             LogicalType::Decimal {
                 precision: 10,
@@ -1960,30 +1776,15 @@ fn columnar_diff_rejects_left_dups_when_right_empty_and_matches_cross_type_and_v
     }
 
     // 3. Semantic Variant equality: -0.0 == +0.0 and reordered object keys compare equal.
-    let f_neg = ColumnVector::new(LogicalType::Float64, ColumnData::FlatF64(vec![-0.0]));
-    let f_pos = ColumnVector::new(LogicalType::Float64, ColumnData::FlatF64(vec![0.0]));
-    let dummy_bool = ColumnVector::new(LogicalType::Bool, ColumnData::FlatBool(vec![1]));
+    let f_neg = col_f64(vec![-0.0]);
+    let f_pos = col_f64(vec![0.0]);
+    let dummy_bool = col_bool(vec![true]);
     let v_neg = merge_and_promote(&f_neg, &dummy_bool, NumericDriftMode::Sql3vl);
     let v_pos = merge_and_promote(&f_pos, &dummy_bool, NumericDriftMode::Sql3vl);
     // Keep only row 0 from each promoted 2-row Variant column via selection vector.
-    let mut vb_l = VectorBatch::new_with_schema(&[], 0);
-    vb_l.columns.push(ColumnVector::new(
-        LogicalType::Int64,
-        ColumnData::FlatI64(vec![1, 2]),
-    ));
-    vb_l.columns.push(v_neg);
-    vb_l.raw_len = 2;
-    let mut ob_l = vb_l.into_owned();
+    let mut ob_l = VectorBatch::dense(vec![col_i64(vec![1, 2]), v_neg], 2, 0);
     ob_l.apply_selection(vec![0]);
-
-    let mut vb_r = VectorBatch::new_with_schema(&[], 0);
-    vb_r.columns.push(ColumnVector::new(
-        LogicalType::Int64,
-        ColumnData::FlatI64(vec![1, 2]),
-    ));
-    vb_r.columns.push(v_pos);
-    vb_r.raw_len = 2;
-    let mut ob_r = vb_r.into_owned();
+    let mut ob_r = VectorBatch::dense(vec![col_i64(vec![1, 2]), v_pos], 2, 0);
     ob_r.apply_selection(vec![0]);
 
     let vres = diff_batches(&[ob_l], &[ob_r], &[0]).unwrap();
@@ -2044,7 +1845,7 @@ fn diff_merge_patch_edge_cases_depth_overflow_yaml_typed_keys_and_lossless_decim
     let kbase = b"{\n  \"rows\": [\n    // keep row comment\n    {\"id\": 1, \"v\": 1},\n    {\"id\": 2, \"v\": 2}\n  ],\n  \"meta\": \"a\"\n}\n";
     let kours = b"{\n  \"rows\": [\n    // keep row comment\n    {\"id\": 1, \"v\": 1},\n    {\"id\": 2, \"v\": 2}\n  ],\n  \"meta\": \"b\"\n}\n";
     let ktheirs = b"{\n  \"rows\": [\n    {\"id\": 1, \"v\": 1},\n    {\"id\": 2, \"v\": 20}\n  ],\n  \"meta\": \"a\"\n}\n";
-    let MergeResult::Clean(kmerged) = merge_cst(
+    let kmerged = merge_cst_with(
         kbase,
         kours,
         ktheirs,
@@ -2053,10 +1854,7 @@ fn diff_merge_patch_edge_cases_depth_overflow_yaml_typed_keys_and_lossless_decim
             array_key: Some("id"),
             ..MergeOptions::default()
         },
-    )
-    .unwrap() else {
-        panic!("expected clean keyed array merge preserving comments");
-    };
+    );
     let ktext = core::str::from_utf8(&kmerged).unwrap();
     assert!(
         ktext.contains("// keep row comment"),
@@ -2155,93 +1953,55 @@ fn merge_yaml_refuses_stringified_key_collisions_and_complex_key_aliases() {
 
 #[test]
 fn xml_cst_replace_and_remove_clean_up_repeated_same_name_siblings() {
-    // 1. Merge reducing repeated elements with @attr -> single element removes trailing siblings.
+    // 1-3. Merge reducing/removing repeated elements (with & without @attr) cleans up trailing siblings.
     let base_attr = b"<doc><item a=\"1\">x</item><item a=\"2\">y</item><k>1</k></doc>";
     let ours_attr = b"<doc><item a=\"1\">x</item><item a=\"2\">y</item><k>2</k></doc>";
     let theirs_attr = b"<doc><item a=\"1\">single</item><k>1</k></doc>";
-    let MergeResult::Clean(merged_attr) = merge_cst(
-        base_attr,
-        ours_attr,
-        theirs_attr,
-        FormatId::Xml,
-        &MergeOptions::default(),
-    )
-    .unwrap() else {
-        panic!("expected clean repeated->single XML merge with attrs");
-    };
-    let text_attr = core::str::from_utf8(&merged_attr).unwrap();
-    assert_eq!(text_attr, "<doc><item a=\"1\">single</item><k>2</k></doc>");
-
-    // 2. Same reduction without @attr removes trailing siblings too.
-    let base_plain = b"<doc><item>x</item><item>y</item><k>1</k></doc>";
-    let ours_plain = b"<doc><item>x</item><item>y</item><k>2</k></doc>";
-    let theirs_plain = b"<doc><item>single</item><k>1</k></doc>";
-    let MergeResult::Clean(merged_plain) = merge_cst(
-        base_plain,
-        ours_plain,
-        theirs_plain,
-        FormatId::Xml,
-        &MergeOptions::default(),
-    )
-    .unwrap() else {
-        panic!("expected clean repeated->single plain XML merge");
-    };
     assert_eq!(
-        core::str::from_utf8(&merged_plain).unwrap(),
-        "<doc><item>single</item><k>2</k></doc>"
+        merge_cst_clean(base_attr, ours_attr, theirs_attr, FormatId::Xml),
+        "<doc><item a=\"1\">single</item><k>2</k></doc>"
     );
 
-    // 3. Removing all repeated elements leaves no stale siblings behind.
-    let theirs_removed = b"<doc><k>1</k></doc>";
-    let MergeResult::Clean(merged_rm) = merge_cst(
-        base_plain,
-        ours_plain,
-        theirs_removed,
-        FormatId::Xml,
-        &MergeOptions::default(),
-    )
-    .unwrap() else {
-        panic!("expected clean XML repeated-element removal merge");
-    };
+    let base_plain = b"<doc><item>x</item><item>y</item><k>1</k></doc>";
+    let ours_plain = b"<doc><item>x</item><item>y</item><k>2</k></doc>";
     assert_eq!(
-        core::str::from_utf8(&merged_rm).unwrap(),
+        merge_cst_clean(
+            base_plain,
+            ours_plain,
+            b"<doc><item>single</item><k>1</k></doc>",
+            FormatId::Xml
+        ),
+        "<doc><item>single</item><k>2</k></doc>"
+    );
+    assert_eq!(
+        merge_cst_clean(
+            base_plain,
+            ours_plain,
+            b"<doc><k>1</k></doc>",
+            FormatId::Xml
+        ),
         "<doc><k>2</k></doc>"
     );
 
     // 4. Indexed removal (`/doc/item/0`) still deletes only that single sibling.
-    let rm_first = apply_patch_cst(
-        base_plain,
-        FormatId::Xml,
-        &[DiffOp::Remove {
-            path: "/doc/item/0".into(),
-        }],
-        EditOptions::default(),
-    )
-    .unwrap();
     assert_eq!(
-        core::str::from_utf8(&rm_first.bytes).unwrap(),
+        patch_cst_str(base_plain, FormatId::Xml, &[op_rm("/doc/item/0")]),
         "<doc><item>y</item><k>1</k></doc>"
     );
 
     // 5. Replacing repeated elements with a 1-element DiffValue::Array carrying @attr and #text.
-    let single_arr = apply_patch_cst(
+    let single_arr = patch_cst_str(
         b"<doc><item a=\"1\">x</item><item a=\"2\">y</item></doc>",
         FormatId::Xml,
-        &[DiffOp::Replace {
-            path: "/doc/item".into(),
-            old_value: None,
-            value: DiffValue::Array(vec![DiffValue::Object(vec![
+        &[op_rep(
+            "/doc/item",
+            DiffValue::Array(vec![DiffValue::Object(vec![
                 ("@a".into(), DiffValue::String("9".into())),
                 ("#text".into(), DiffValue::String("only".into())),
             ])]),
-        }],
-        EditOptions::default(),
-    )
-    .unwrap();
-    assert_eq!(
-        core::str::from_utf8(&single_arr.bytes).unwrap(),
-        "<doc><item a=\"9\">only</item></doc>"
+        )],
     );
+    assert_eq!(single_arr, "<doc><item a=\"9\">only</item></doc>");
 }
 
 #[test]
@@ -2257,34 +2017,24 @@ fn xml_cst_text_leaf_ops_and_moves_match_rfc6902_value_semantics() {
             "/config/p/#text",
         ),
     ] {
-        let op = [DiffOp::Replace {
-            path: path.into(),
-            old_value: None,
-            value: DiffValue::String("oops".into()),
-        }];
+        let op = [op_rep(path, DiffValue::String("oops".into()))];
         assert!(matches!(
             apply_patch_value(&parse_cst_value(src, FormatId::Xml), &op),
             Err(PatchError::NotFound { .. })
         ));
         assert!(matches!(
-            apply_patch_cst(src, FormatId::Xml, &op, EditOptions::default()),
-            Err(PatchError::NotFound { .. })
+            patch_cst_err(src, FormatId::Xml, &op),
+            PatchError::NotFound { .. }
         ));
     }
 
     // Add on nonexistent #text on an element with attributes succeeds.
-    let added = apply_patch_cst(
-        b"<config><host env=\"dev\"/></config>",
-        FormatId::Xml,
-        &[DiffOp::Add {
-            path: "/config/host/#text".into(),
-            value: DiffValue::String("ok".into()),
-        }],
-        EditOptions::default(),
-    )
-    .unwrap();
     assert_eq!(
-        core::str::from_utf8(&added.bytes).unwrap(),
+        patch_cst_str(
+            b"<config><host env=\"dev\"/></config>",
+            FormatId::Xml,
+            &[op_add("/config/host/#text", DiffValue::String("ok".into()))],
+        ),
         "<config><host env=\"dev\">ok</host></config>"
     );
 
@@ -2293,58 +2043,42 @@ fn xml_cst_text_leaf_ops_and_moves_match_rfc6902_value_semantics() {
         b"<doc><p>hello</p></doc>".as_slice(),
         b"<doc><p/></doc>".as_slice(),
     ] {
-        let rm = [DiffOp::Remove {
-            path: "/doc/p/#text".into(),
-        }];
-        let rep = [DiffOp::Replace {
-            path: "/doc/p/#text".into(),
-            old_value: None,
-            value: DiffValue::String("x".into()),
-        }];
-        let add = [DiffOp::Add {
-            path: "/doc/p/#text".into(),
-            value: DiffValue::String("x".into()),
-        }];
         assert!(matches!(
-            apply_patch_cst(plain, FormatId::Xml, &rm, EditOptions::default()),
-            Err(PatchError::NotFound { .. })
+            patch_cst_err(plain, FormatId::Xml, &[op_rm("/doc/p/#text")]),
+            PatchError::NotFound { .. }
         ));
         assert!(matches!(
-            apply_patch_cst(plain, FormatId::Xml, &rep, EditOptions::default()),
-            Err(PatchError::NotFound { .. })
+            patch_cst_err(
+                plain,
+                FormatId::Xml,
+                &[op_rep("/doc/p/#text", DiffValue::String("x".into()))]
+            ),
+            PatchError::NotFound { .. }
         ));
         assert!(matches!(
-            apply_patch_cst(plain, FormatId::Xml, &add, EditOptions::default()),
-            Err(PatchError::InvalidTarget { .. })
+            patch_cst_err(
+                plain,
+                FormatId::Xml,
+                &[op_add("/doc/p/#text", DiffValue::String("x".into()))]
+            ),
+            PatchError::InvalidTarget { .. }
         ));
     }
 
     // 3. XML #text Move and self-Move match apply_patch_value.
     let xml = b"<doc><a env=\"1\">hello</a><b env=\"2\">world</b></doc>";
-    let mv_op = [DiffOp::Move {
-        from: "/doc/a/#text".into(),
-        path: "/doc/b/#text".into(),
-    }];
+    let mv_op = [op_mv("/doc/a/#text", "/doc/b/#text")];
     let expected = apply_patch_value(&parse_cst_value(xml, FormatId::Xml), &mv_op).unwrap();
-    let mv_cst = apply_patch_cst(xml, FormatId::Xml, &mv_op, EditOptions::default()).unwrap();
-    assert!(parse_cst_value(&mv_cst.bytes, FormatId::Xml).semantically_eq(&expected));
+    let mv_cst = patch_cst_str(xml, FormatId::Xml, &mv_op);
+    assert!(parse_cst_value(mv_cst.as_bytes(), FormatId::Xml).semantically_eq(&expected));
 
-    let self_mv = [DiffOp::Move {
-        from: "/doc/a/#text".into(),
-        path: "/doc/a/#text".into(),
-    }];
-    let self_cst = apply_patch_cst(xml, FormatId::Xml, &self_mv, EditOptions::default()).unwrap();
-    assert_eq!(self_cst.bytes, xml);
+    let self_mv = [op_mv("/doc/a/#text", "/doc/a/#text")];
+    assert_eq!(patch_cst_str(xml, FormatId::Xml, &self_mv).as_bytes(), xml);
 
     // Self-move on absent #text returns NotFound.
     assert!(matches!(
-        apply_patch_cst(
-            b"<doc><a env=\"1\"/></doc>",
-            FormatId::Xml,
-            &self_mv,
-            EditOptions::default(),
-        ),
-        Err(PatchError::NotFound { .. })
+        patch_cst_err(b"<doc><a env=\"1\"/></doc>", FormatId::Xml, &self_mv),
+        PatchError::NotFound { .. }
     ));
 }
 
@@ -2585,57 +2319,28 @@ fn diff_tapes_matches_diff_values_across_formats_and_options() {
 #[test]
 fn merge_cst_adds_keys_sections_and_blocks_across_config_formats() {
     // TOML: add root key, add key inside [s] table section, and add new [t] table.
-    let toml_base = b"# cfg\na = 1\n\n[s]\nx = 1\n";
-    let toml_ours = b"# cfg\na = 10 # keep\n\n[s]\nx = 1\n";
-    let toml_theirs = b"# cfg\na = 1\nc = 3\n\n[s]\nx = 1\nk = 2\n\n[t]\nz = 9\n";
-    let MergeResult::Clean(toml_out) = merge_cst(
-        toml_base,
-        toml_ours,
-        toml_theirs,
+    let toml_s = merge_cst_clean(
+        b"# cfg\na = 1\n\n[s]\nx = 1\n",
+        b"# cfg\na = 10 # keep\n\n[s]\nx = 1\n",
+        b"# cfg\na = 1\nc = 3\n\n[s]\nx = 1\nk = 2\n\n[t]\nz = 9\n",
         FormatId::Toml,
-        &MergeOptions::default(),
-    )
-    .expect("toml merge") else {
-        panic!("expected clean TOML merge");
-    };
-    let toml_s = core::str::from_utf8(&toml_out).unwrap();
-    assert!(
-        toml_s.contains("# cfg") && toml_s.contains("# keep"),
-        "{toml_s}"
     );
-    assert!(
-        toml_s.contains("a = 10")
-            && toml_s.contains("c = 3")
-            && toml_s.contains("k = 2")
-            && toml_s.contains("z = 9"),
-        "{toml_s}"
-    );
-    stury::validate(&toml_out, FormatId::Toml).expect("merged TOML valid");
+    for needle in ["# cfg", "# keep", "a = 10", "c = 3", "k = 2", "z = 9"] {
+        assert!(toml_s.contains(needle), "missing {needle}: {toml_s}");
+    }
+    stury::validate(toml_s.as_bytes(), FormatId::Toml).expect("merged TOML valid");
 
     // HCL: add root attribute and add attribute inside labeled block.
-    let hcl_base = b"# hcl\na = 1\nserver \"web\" {\n  host = \"localhost\"\n}\n";
-    let hcl_ours = b"# hcl\na = 2\nserver \"web\" {\n  host = \"localhost\"\n}\n";
-    let hcl_theirs =
-        b"# hcl\na = 1\nb = 3\nserver \"web\" {\n  host = \"localhost\"\n  port = 8080\n}\n";
-    let MergeResult::Clean(hcl_out) = merge_cst(
-        hcl_base,
-        hcl_ours,
-        hcl_theirs,
+    let hcl_s = merge_cst_clean(
+        b"# hcl\na = 1\nserver \"web\" {\n  host = \"localhost\"\n}\n",
+        b"# hcl\na = 2\nserver \"web\" {\n  host = \"localhost\"\n}\n",
+        b"# hcl\na = 1\nb = 3\nserver \"web\" {\n  host = \"localhost\"\n  port = 8080\n}\n",
         FormatId::Hcl,
-        &MergeOptions::default(),
-    )
-    .expect("hcl merge") else {
-        panic!("expected clean HCL merge");
-    };
-    let hcl_s = core::str::from_utf8(&hcl_out).unwrap();
-    assert!(
-        hcl_s.contains("# hcl")
-            && hcl_s.contains("a = 2")
-            && hcl_s.contains("b = 3")
-            && hcl_s.contains("port"),
-        "{hcl_s}"
     );
-    stury::validate(&hcl_out, FormatId::Hcl).expect("merged HCL valid");
+    for needle in ["# hcl", "a = 2", "b = 3", "port"] {
+        assert!(hcl_s.contains(needle), "missing {needle}: {hcl_s}");
+    }
+    stury::validate(hcl_s.as_bytes(), FormatId::Hcl).expect("merged HCL valid");
 
     // INI, Dotenv, Properties, Lua: adding new keys merges cleanly.
     for (fmt, base, ours, theirs, expected_sub) in [
@@ -2668,14 +2373,9 @@ fn merge_cst_adds_keys_sections_and_blocks_across_config_formats() {
             "b = 3",
         ),
     ] {
-        let MergeResult::Clean(out) =
-            merge_cst(base, ours, theirs, fmt, &MergeOptions::default()).unwrap()
-        else {
-            panic!("expected clean merge for {fmt}");
-        };
-        let txt = core::str::from_utf8(&out).unwrap();
+        let txt = merge_cst_clean(base, ours, theirs, fmt);
         assert!(txt.contains(expected_sub), "{fmt}: {txt}");
-        stury::validate(&out, fmt).unwrap();
+        stury::validate(txt.as_bytes(), fmt).unwrap();
     }
 }
 
@@ -2683,54 +2383,45 @@ fn merge_cst_adds_keys_sections_and_blocks_across_config_formats() {
 fn xml_cst_patch_rejects_invalid_qname_element_and_attr_injection() {
     let xml = b"<doc><item a=\"1\">ok</item></doc>";
 
-    // Attribute name injection via `@a="1" evil`.
-    let bad_attr_add = [DiffOp::Add {
-        path: "/doc/child".into(),
-        value: DiffValue::Object(vec![
-            ("@a=\"1\" evil".into(), DiffValue::String("2".into())),
-            ("#text".into(), DiffValue::String("x".into())),
-        ]),
-    }];
-    assert!(matches!(
-        apply_patch_cst(xml, FormatId::Xml, &bad_attr_add, EditOptions::default()),
-        Err(PatchError::CstEdit(stury::ops::edit::EditError::BadName))
-    ));
-
-    // Tag name injection via `a b="injected"` with null child.
-    let bad_tag_add = [DiffOp::Add {
-        path: "/doc/child".into(),
-        value: DiffValue::Object(vec![
-            ("@ok".into(), DiffValue::String("1".into())),
-            ("a b=\"injected\"".into(), DiffValue::Null),
-        ]),
-    }];
-    assert!(matches!(
-        apply_patch_cst(xml, FormatId::Xml, &bad_tag_add, EditOptions::default()),
-        Err(PatchError::CstEdit(stury::ops::edit::EditError::BadName))
-    ));
-
-    // Replace with invalid attribute name is also rejected.
-    let bad_attr_rep = [DiffOp::Replace {
-        path: "/doc/item".into(),
-        old_value: None,
-        value: DiffValue::Object(vec![("@bad attr".into(), DiffValue::String("2".into()))]),
-    }];
-    assert!(matches!(
-        apply_patch_cst(xml, FormatId::Xml, &bad_attr_rep, EditOptions::default()),
-        Err(PatchError::CstEdit(stury::ops::edit::EditError::BadName))
-    ));
+    for bad_op in [
+        // Attribute name injection via `@a="1" evil`.
+        op_add(
+            "/doc/child",
+            DiffValue::Object(vec![
+                ("@a=\"1\" evil".into(), DiffValue::String("2".into())),
+                ("#text".into(), DiffValue::String("x".into())),
+            ]),
+        ),
+        // Tag name injection via `a b="injected"` with null child.
+        op_add(
+            "/doc/child",
+            DiffValue::Object(vec![
+                ("@ok".into(), DiffValue::String("1".into())),
+                ("a b=\"injected\"".into(), DiffValue::Null),
+            ]),
+        ),
+        // Replace with invalid attribute name is also rejected.
+        op_rep(
+            "/doc/item",
+            DiffValue::Object(vec![("@bad attr".into(), DiffValue::String("2".into()))]),
+        ),
+    ] {
+        assert!(matches!(
+            patch_cst_err(xml, FormatId::Xml, &[bad_op]),
+            PatchError::CstEdit(stury::ops::edit::EditError::BadName)
+        ));
+    }
 
     // Valid QName attribute & child tag still succeed.
-    let valid_add = [DiffOp::Add {
-        path: "/doc/child".into(),
-        value: DiffValue::Object(vec![
+    let valid_add = [op_add(
+        "/doc/child",
+        DiffValue::Object(vec![
             ("@xml:lang".into(), DiffValue::String("en".into())),
             ("#text".into(), DiffValue::String("hi".into())),
         ]),
-    }];
-    let ok = apply_patch_cst(xml, FormatId::Xml, &valid_add, EditOptions::default()).unwrap();
+    )];
     assert_eq!(
-        core::str::from_utf8(&ok.bytes).unwrap(),
+        patch_cst_str(xml, FormatId::Xml, &valid_add),
         "<doc><item a=\"1\">ok</item><child xml:lang=\"en\">hi</child></doc>"
     );
 }
@@ -2781,11 +2472,7 @@ fn merge_toml_array_of_tables_keyed_and_unkeyed_edits() {
         array_key: Some("id"),
         ..MergeOptions::default()
     };
-    let MergeResult::Clean(merged) =
-        merge_cst(base, ours, theirs, FormatId::Toml, &opts).expect("keyed AOT merge")
-    else {
-        panic!("expected clean keyed TOML AOT merge");
-    };
+    let merged = merge_cst_with(base, ours, theirs, FormatId::Toml, &opts);
     let merged_s = core::str::from_utf8(&merged).unwrap();
     assert!(
         merged_s.contains("[[items]]")
@@ -2798,39 +2485,22 @@ fn merge_toml_array_of_tables_keyed_and_unkeyed_edits() {
     assert!(parsed.semantically_eq(&expected));
 
     // 2. Unkeyed merge with non-conflicting root + `[[items]]` edit preserves `[[items]]`.
-    let u_base = b"root = 1\n# item comment\n[[items]]\na = 1\n";
-    let u_ours = b"root = 2\n# item comment\n[[items]]\na = 1\n";
-    let u_theirs = b"root = 1\n# item comment\n[[items]]\na = 1\nb = 2\n";
-    let MergeResult::Clean(u_merged) = merge_cst(
-        u_base,
-        u_ours,
-        u_theirs,
+    let u_s = merge_cst_clean(
+        b"root = 1\n# item comment\n[[items]]\na = 1\n",
+        b"root = 2\n# item comment\n[[items]]\na = 1\n",
+        b"root = 1\n# item comment\n[[items]]\na = 1\nb = 2\n",
         FormatId::Toml,
-        &MergeOptions::default(),
-    )
-    .expect("unkeyed AOT merge") else {
-        panic!("expected clean unkeyed TOML AOT merge");
-    };
-    let u_s = core::str::from_utf8(&u_merged).unwrap();
-    assert!(
-        u_s.contains("root = 2")
-            && u_s.contains("# item comment")
-            && u_s.contains("[[items]]")
-            && u_s.contains("a = 1")
-            && u_s.contains("b = 2"),
-        "unexpected unkeyed TOML AOT output:\n{u_s}"
     );
-    let u_parsed = parse_cst_value(&u_merged, FormatId::Toml);
+    for needle in ["root = 2", "# item comment", "[[items]]", "a = 1", "b = 2"] {
+        assert!(u_s.contains(needle), "missing {needle}:\n{u_s}");
+    }
+    let u_parsed = parse_cst_value(u_s.as_bytes(), FormatId::Toml);
     let u_expected = parse_cst_value(b"root = 2\n[[items]]\na = 1\nb = 2\n", FormatId::Toml);
     assert!(u_parsed.semantically_eq(&u_expected));
 
     // 3. Keyed merge appending a second `[[items]]` entry + numeric key `"0"` inside `[[items]]`.
     let k2_theirs = b"[[items]]\nid = 1\nv = 10\nextra = 30\n\n[[items]]\nid = 2\nv = 40\n";
-    let MergeResult::Clean(k2_merged) =
-        merge_cst(base, ours, k2_theirs, FormatId::Toml, &opts).expect("keyed AOT append")
-    else {
-        panic!("expected clean keyed TOML AOT append");
-    };
+    let k2_merged = merge_cst_with(base, ours, k2_theirs, FormatId::Toml, &opts);
     let k2_val = parse_cst_value(&k2_merged, FormatId::Toml);
     let k2_want = parse_cst_value(
         b"[[items]]\nid = 1\nv = 20\nextra = 30\n\n[[items]]\nid = 2\nv = 40\n",
@@ -2838,21 +2508,12 @@ fn merge_toml_array_of_tables_keyed_and_unkeyed_edits() {
     );
     assert!(k2_val.semantically_eq(&k2_want));
 
-    let num_key_toml = b"[[items]]\n0 = \"old\"\n";
-    let num_key_patch = [DiffOp::Replace {
-        path: "/items/0/0".into(),
-        old_value: None,
-        value: DiffValue::String("new".into()),
-    }];
-    let patched = apply_patch_cst(
-        num_key_toml,
-        FormatId::Toml,
-        &num_key_patch,
-        EditOptions::default(),
-    )
-    .expect("numeric key inside AOT");
     assert_eq!(
-        core::str::from_utf8(&patched.bytes).unwrap(),
+        patch_cst_str(
+            b"[[items]]\n0 = \"old\"\n",
+            FormatId::Toml,
+            &[op_rep("/items/0/0", DiffValue::String("new".into()))],
+        ),
         "[[items]]\n0 = \"new\"\n"
     );
 }
@@ -3203,47 +2864,28 @@ fn columnar_diff_cross_unit_timestamps_and_reordered_duplicate_struct_fields() {
     use stury::model::columnar::TimeUnit;
 
     let make_batch = |c0: ColumnVector<'static>, c1: ColumnVector<'static>| {
-        let mut vb = VectorBatch::new_with_schema(&[], 0);
         let len = c0.len();
-        vb.columns.push(c0);
-        vb.columns.push(c1);
-        vb.raw_len = len;
-        vb.into_owned()
+        VectorBatch::dense(vec![c0, c1], len, 0)
     };
     let opts = ColumnarDiffOptions::default();
 
     // 1. Cross-unit Timestamp64 equality (Second vs Millisecond vs Nanosecond), both key and value.
-    let ts_sec = |v: i64| {
+    let ts_col = |unit: TimeUnit, v: i64| {
         ColumnVector::new(
-            LogicalType::Timestamp64 {
-                unit: TimeUnit::Second,
-                tz_id: 0,
-            },
-            ColumnData::FlatI64(vec![v]),
-        )
-    };
-    let ts_ms = |v: i64| {
-        ColumnVector::new(
-            LogicalType::Timestamp64 {
-                unit: TimeUnit::Millisecond,
-                tz_id: 0,
-            },
-            ColumnData::FlatI64(vec![v]),
-        )
-    };
-    let ts_ns = |v: i64| {
-        ColumnVector::new(
-            LogicalType::Timestamp64 {
-                unit: TimeUnit::Nanosecond,
-                tz_id: 0,
-            },
+            LogicalType::Timestamp64 { unit, tz_id: 0 },
             ColumnData::FlatI64(vec![v]),
         )
     };
 
-    let b_s = make_batch(ts_sec(42), ts_sec(100));
-    let b_ms = make_batch(ts_ms(42_000), ts_ms(100_000));
-    let b_ns = make_batch(ts_ns(42_000_000_000), ts_ns(100_000_000_000));
+    let b_s = make_batch(ts_col(TimeUnit::Second, 42), ts_col(TimeUnit::Second, 100));
+    let b_ms = make_batch(
+        ts_col(TimeUnit::Millisecond, 42_000),
+        ts_col(TimeUnit::Millisecond, 100_000),
+    );
+    let b_ns = make_batch(
+        ts_col(TimeUnit::Nanosecond, 42_000_000_000),
+        ts_col(TimeUnit::Nanosecond, 100_000_000_000),
+    );
     for (l, r) in [(&b_s, &b_ms), (&b_ms, &b_ns), (&b_s, &b_ns)] {
         let res = diff_batches_with_options(
             std::slice::from_ref(l),
@@ -3255,7 +2897,10 @@ fn columnar_diff_cross_unit_timestamps_and_reordered_duplicate_struct_fields() {
         assert_eq!(res.unchanged, 1);
         assert!(res.added.is_empty() && res.removed.is_empty() && res.modified.is_empty());
     }
-    let b_ms_diff = make_batch(ts_ms(42_000), ts_ms(100_001));
+    let b_ms_diff = make_batch(
+        ts_col(TimeUnit::Millisecond, 42_000),
+        ts_col(TimeUnit::Millisecond, 100_001),
+    );
     let res =
         diff_batches_with_options(std::slice::from_ref(&b_s), &[b_ms_diff], &[0], &opts).unwrap();
     assert_eq!(res.unchanged, 0);
@@ -3270,12 +2915,7 @@ fn columnar_diff_cross_unit_timestamps_and_reordered_duplicate_struct_fields() {
             .collect();
         let data_fields: Vec<(Box<str>, ColumnVector<'static>)> = fields
             .into_iter()
-            .map(|(k, v)| {
-                (
-                    Box::from(k),
-                    ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![v])),
-                )
-            })
+            .map(|(k, v)| (Box::from(k), col_i64(vec![v])))
             .collect();
         ColumnVector::new(
             LogicalType::Struct(ty_fields.into()),
@@ -3287,11 +2927,11 @@ fn columnar_diff_cross_unit_timestamps_and_reordered_duplicate_struct_fields() {
     };
 
     let s_eq_l = make_batch(
-        ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![1])),
+        col_i64(vec![1]),
         make_struct_col(vec![("a", 10), ("b", 20), ("a", 30)]),
     );
     let s_eq_r = make_batch(
-        ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![1])),
+        col_i64(vec![1]),
         make_struct_col(vec![("b", 20), ("a", 10), ("a", 30)]),
     );
     let eq_res =
@@ -3299,35 +2939,19 @@ fn columnar_diff_cross_unit_timestamps_and_reordered_duplicate_struct_fields() {
     assert_eq!(eq_res.unchanged, 1);
     assert!(eq_res.modified.is_empty());
 
-    // Swapping the order of duplicate `"a"` values makes them unequal.
-    let s_ord_r = make_batch(
-        ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![1])),
-        make_struct_col(vec![("b", 20), ("a", 30), ("a", 10)]),
-    );
-    let ord_res =
-        diff_batches_with_options(std::slice::from_ref(&s_eq_l), &[s_ord_r], &[0], &opts).unwrap();
-    assert_eq!(ord_res.unchanged, 0);
-    assert_eq!(ord_res.modified.len(), 1);
-    assert_eq!(ord_res.modified[0].changed_columns, vec![1]);
-
-    // Same total length (3) but different per-key multiplicity (`a`: 2 vs 1, `b`: 1 vs 2).
-    let s_mul_r = make_batch(
-        ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![1])),
-        make_struct_col(vec![("b", 20), ("a", 10), ("b", 30)]),
-    );
-    let mul_res =
-        diff_batches_with_options(std::slice::from_ref(&s_eq_l), &[s_mul_r], &[0], &opts).unwrap();
-    assert_eq!(mul_res.unchanged, 0);
-    assert_eq!(mul_res.modified.len(), 1);
-    assert_eq!(mul_res.modified[0].changed_columns, vec![1]);
-
-    // Different total field count (3 vs 2).
-    let s_len_r = make_batch(
-        ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![1])),
-        make_struct_col(vec![("a", 10), ("b", 20)]),
-    );
-    let len_res = diff_batches_with_options(&[s_eq_l], &[s_len_r], &[0], &opts).unwrap();
-    assert_eq!(len_res.unchanged, 0);
-    assert_eq!(len_res.modified.len(), 1);
-    assert_eq!(len_res.modified[0].changed_columns, vec![1]);
+    for bad_fields in [
+        // Swapping the order of duplicate `"a"` values makes them unequal.
+        vec![("b", 20), ("a", 30), ("a", 10)],
+        // Same total length (3) but different per-key multiplicity (`a`: 2 vs 1, `b`: 1 vs 2).
+        vec![("b", 20), ("a", 10), ("b", 30)],
+        // Different total field count (3 vs 2).
+        vec![("a", 10), ("b", 20)],
+    ] {
+        let r = make_batch(col_i64(vec![1]), make_struct_col(bad_fields));
+        let diff_res =
+            diff_batches_with_options(std::slice::from_ref(&s_eq_l), &[r], &[0], &opts).unwrap();
+        assert_eq!(diff_res.unchanged, 0);
+        assert_eq!(diff_res.modified.len(), 1);
+        assert_eq!(diff_res.modified[0].changed_columns, vec![1]);
+    }
 }

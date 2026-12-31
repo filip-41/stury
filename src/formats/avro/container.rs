@@ -700,23 +700,24 @@ fn read_slice_zigzag_i64(src: &[u8], pos: &mut usize) -> Result<Option<i64>, Avr
 /// Parsed block header/payload outcome from [`read_next_block_from_slice`].
 pub(crate) type SliceBlockResult = Option<(usize, Option<(usize, usize)>)>;
 
-fn check_skipped_block_count(
+pub(crate) fn check_block_count(
     meta: &AvroFileMeta,
     count: usize,
-    comp_len: usize,
+    payload_len: usize,
     opts: &AvroReadOptions,
+    skipped: bool,
     zero_byte_elems: &mut usize,
 ) -> Result<(), AvroError> {
     let min_row = min_encoded_size(&meta.schema.root, 0, opts.max_depth);
-    if comp_len == 0 && count > 0 && min_row > 0 {
+    if skipped && payload_len == 0 && count > 0 && min_row > 0 {
         return Err(AvroError::Corrupt(
             "empty Avro block payload with non-empty schema",
         ));
     }
-    let bound_len = if meta.codec == AvroCodec::Null {
-        comp_len
-    } else {
+    let bound_len = if skipped && meta.codec != AvroCodec::Null {
         opts.max_block_bytes
+    } else {
+        payload_len
     };
     if let Some(max_count) = bound_len.checked_div(min_row) {
         ensure(
@@ -771,7 +772,7 @@ pub(crate) fn read_next_block_from_slice(
     *pos = sync_end;
 
     if skip_payload {
-        check_skipped_block_count(meta, count, comp_len, opts, zero_byte_elems)?;
+        check_block_count(meta, count, comp_len, opts, true, zero_byte_elems)?;
         return Ok(Some((count, None)));
     }
 
@@ -805,7 +806,7 @@ pub(crate) fn skip_and_verify_next_block_src(
     else {
         return Ok(None);
     };
-    check_skipped_block_count(meta, count, comp_len, opts, zero_byte_elems)?;
+    check_block_count(meta, count, comp_len, opts, true, zero_byte_elems)?;
     src.skip_exact(comp_len)?;
     verify_src_sync(src, &meta.sync_marker)?;
     Ok(Some(count))

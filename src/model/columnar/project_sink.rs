@@ -1759,6 +1759,30 @@ mod tests {
 
     type TypedField<'a> = (&'a [u8], NodeKind, u64, u32);
 
+    fn assert_row_scalars(batch: &VectorBatch<'_>, row: usize, expected: &[(usize, ScalarValue)]) {
+        for (col, want) in expected {
+            assert_eq!(batch.columns[*col].slice_row_typed_scalar(row), *want);
+        }
+    }
+
+    fn push_dynamic_row(
+        plan: &ProjectionPlan,
+        batch: &mut VectorBatch<'static>,
+        state: &mut ColumnarProjectState,
+        container: NodeKind,
+        emit_body: impl FnOnce(&mut ColumnarProjectSink<'_, '_, '_>, ProjectRegs) -> ProjectRegs,
+    ) {
+        let mut sink = ColumnarProjectSink::new(plan, batch, state, b"{}", None, None, 0);
+        let mut regs = sink.init_regs();
+        (regs, _) = sink.on_open(regs, 0, NodeKind::Object, NodeRole::Value);
+        (regs, _) = sink.on_scalar_bytes(regs, b"v", NodeKind::String, NodeRole::Key, 0);
+        (regs, _) = sink.on_open(regs, 0, container, NodeRole::Value);
+        regs = emit_body(&mut sink, regs);
+        (regs, _) = sink.on_close(regs, 1, container);
+        (regs, _) = sink.on_close(regs, 1, NodeKind::Object);
+        sink.finish_regs(regs);
+    }
+
     fn run_typed_rows(plan: &ProjectionPlan, rows: &[&[TypedField<'_>]]) -> VectorBatch<'static> {
         let mut state = ColumnarProjectState::new(plan);
         let mut batch = empty_batch(plan, rows.len());
@@ -1837,57 +1861,63 @@ mod tests {
             ],
         );
 
-        assert_eq!(
-            batch.columns[0].slice_row_typed_scalar(0),
-            ScalarValue::Decimal128 {
-                value: 4200,
-                precision: 18,
-                scale: 2,
-            }
-        );
-        assert_eq!(
-            batch.columns[1].slice_row_typed_scalar(0),
-            ScalarValue::Decimal128 {
-                value: i128::from(u64::MAX) * 100,
-                precision: 22,
-                scale: 2,
-            }
-        );
-        assert_eq!(
-            batch.columns[2].slice_row_typed_scalar(0),
-            ScalarValue::Date32(19_782)
-        );
-        assert_eq!(
-            batch.columns[3].slice_row_typed_scalar(0),
-            ScalarValue::Timestamp64 {
-                ticks: 1_500,
-                tz_id: 0,
-                unit: TimeUnit::Millisecond,
-            }
+        assert_row_scalars(
+            &batch,
+            0,
+            &[
+                (
+                    0,
+                    ScalarValue::Decimal128 {
+                        value: 4200,
+                        precision: 18,
+                        scale: 2,
+                    },
+                ),
+                (
+                    1,
+                    ScalarValue::Decimal128 {
+                        value: i128::from(u64::MAX) * 100,
+                        precision: 22,
+                        scale: 2,
+                    },
+                ),
+                (2, ScalarValue::Date32(19_782)),
+                (
+                    3,
+                    ScalarValue::Timestamp64 {
+                        ticks: 1_500,
+                        tz_id: 0,
+                        unit: TimeUnit::Millisecond,
+                    },
+                ),
+            ],
         );
         assert!(batch.is_outlier(1));
         assert!(matches!(batch.columns[0].data, ColumnData::FlatI64(_)));
         assert!(matches!(batch.columns[2].data, ColumnData::FlatI32(_)));
         assert!(matches!(batch.columns[3].data, ColumnData::FlatI64(_)));
-        assert_eq!(
-            batch.columns[0].slice_row_typed_scalar(2),
-            ScalarValue::Decimal128 {
-                value: -700,
-                precision: 18,
-                scale: 2,
-            }
-        );
-        assert_eq!(
-            batch.columns[2].slice_row_typed_scalar(2),
-            ScalarValue::Date32(20_000)
-        );
-        assert_eq!(
-            batch.columns[3].slice_row_typed_scalar(2),
-            ScalarValue::Timestamp64 {
-                ticks: 2_500,
-                tz_id: 0,
-                unit: TimeUnit::Millisecond,
-            }
+        assert_row_scalars(
+            &batch,
+            2,
+            &[
+                (
+                    0,
+                    ScalarValue::Decimal128 {
+                        value: -700,
+                        precision: 18,
+                        scale: 2,
+                    },
+                ),
+                (2, ScalarValue::Date32(20_000)),
+                (
+                    3,
+                    ScalarValue::Timestamp64 {
+                        ticks: 2_500,
+                        tz_id: 0,
+                        unit: TimeUnit::Millisecond,
+                    },
+                ),
+            ],
         );
     }
 
@@ -1904,99 +1934,77 @@ mod tests {
         let mut batch = empty_batch(&plan, 5);
 
         // Row 0: overflowing JSON number inside Dynamic object.
-        {
-            let mut sink =
-                ColumnarProjectSink::new(&plan, &mut batch, &mut state, b"{}", None, None, 0);
-            let mut regs = sink.init_regs();
-            (regs, _) = sink.on_open(regs, 0, NodeKind::Object, NodeRole::Value);
-            (regs, _) = sink.on_scalar_bytes(regs, b"v", NodeKind::String, NodeRole::Key, 0);
-            (regs, _) = sink.on_open(regs, 0, NodeKind::Object, NodeRole::Value);
-            (regs, _) = sink.on_scalar_bytes(regs, b"k", NodeKind::String, NodeRole::Key, 0);
-            (regs, _) = sink.on_scalar_bytes(
-                regs,
-                b"1e999",
-                NodeKind::Number,
-                NodeRole::Value,
-                node_flags::HAS_FRAC_OR_EXP,
-            );
-            (regs, _) = sink.on_close(regs, 1, NodeKind::Object);
-            (regs, _) = sink.on_close(regs, 1, NodeKind::Object);
-            sink.finish_regs(regs);
-        }
+        push_dynamic_row(
+            &plan,
+            &mut batch,
+            &mut state,
+            NodeKind::Object,
+            |s, mut r| {
+                (r, _) = s.on_scalar_bytes(r, b"k", NodeKind::String, NodeRole::Key, 0);
+                s.on_scalar_bytes(
+                    r,
+                    b"1e999",
+                    NodeKind::Number,
+                    NodeRole::Value,
+                    node_flags::HAS_FRAC_OR_EXP,
+                )
+                .0
+            },
+        );
         // Row 1: non-finite typed float inside Dynamic array.
-        {
-            let mut sink =
-                ColumnarProjectSink::new(&plan, &mut batch, &mut state, b"{}", None, None, 0);
-            let mut regs = sink.init_regs();
-            (regs, _) = sink.on_open(regs, 0, NodeKind::Object, NodeRole::Value);
-            (regs, _) = sink.on_scalar_bytes(regs, b"v", NodeKind::String, NodeRole::Key, 0);
-            (regs, _) = sink.on_open(regs, 0, NodeKind::Array, NodeRole::Value);
-            (regs, _) = sink.on_typed_scalar(
-                regs,
+        push_dynamic_row(&plan, &mut batch, &mut state, NodeKind::Array, |s, r| {
+            s.on_typed_scalar(
+                r,
                 f64::NAN.to_bits(),
                 0,
                 NodeKind::Float,
                 NodeRole::Value,
                 0,
-            );
-            (regs, _) = sink.on_close(regs, 1, NodeKind::Array);
-            (regs, _) = sink.on_close(regs, 1, NodeKind::Object);
-            sink.finish_regs(regs);
-        }
+            )
+            .0
+        });
         // Row 2: overflowing Timestamp64 inside Dynamic array.
-        {
-            let mut sink =
-                ColumnarProjectSink::new(&plan, &mut batch, &mut state, b"{}", None, None, 0);
-            let mut regs = sink.init_regs();
-            (regs, _) = sink.on_open(regs, 0, NodeKind::Object, NodeRole::Value);
-            (regs, _) = sink.on_scalar_bytes(regs, b"v", NodeKind::String, NodeRole::Key, 0);
-            (regs, _) = sink.on_open(regs, 0, NodeKind::Array, NodeRole::Value);
-            (regs, _) = sink.on_typed_scalar(
-                regs,
+        push_dynamic_row(&plan, &mut batch, &mut state, NodeKind::Array, |s, r| {
+            s.on_typed_scalar(
+                r,
                 i64::MAX as u64,
-                0, // TimeUnit::Second
+                0,
                 NodeKind::Timestamp64,
                 NodeRole::Value,
                 0,
-            );
-            (regs, _) = sink.on_close(regs, 1, NodeKind::Array);
-            (regs, _) = sink.on_close(regs, 1, NodeKind::Object);
-            sink.finish_regs(regs);
-        }
+            )
+            .0
+        });
         // Row 3: invalid escaped key inside Dynamic object.
-        {
-            let mut sink =
-                ColumnarProjectSink::new(&plan, &mut batch, &mut state, b"{}", None, None, 0);
-            let mut regs = sink.init_regs();
-            (regs, _) = sink.on_open(regs, 0, NodeKind::Object, NodeRole::Value);
-            (regs, _) = sink.on_scalar_bytes(regs, b"v", NodeKind::String, NodeRole::Key, 0);
-            (regs, _) = sink.on_open(regs, 0, NodeKind::Object, NodeRole::Value);
-            (regs, _) = sink.on_scalar_bytes(
-                regs,
-                b"\\x",
-                NodeKind::String,
-                NodeRole::Key,
-                node_flags::NEEDS_DECODE,
-            );
-            (regs, _) = sink.on_typed_scalar(regs, 1, 0, NodeKind::Int, NodeRole::Value, 0);
-            (regs, _) = sink.on_close(regs, 1, NodeKind::Object);
-            (regs, _) = sink.on_close(regs, 1, NodeKind::Object);
-            sink.finish_regs(regs);
-        }
+        push_dynamic_row(
+            &plan,
+            &mut batch,
+            &mut state,
+            NodeKind::Object,
+            |s, mut r| {
+                (r, _) = s.on_scalar_bytes(
+                    r,
+                    b"\\x",
+                    NodeKind::String,
+                    NodeRole::Key,
+                    node_flags::NEEDS_DECODE,
+                );
+                s.on_typed_scalar(r, 1, 0, NodeKind::Int, NodeRole::Value, 0)
+                    .0
+            },
+        );
         // Row 4: non-string typed key inside Dynamic object.
-        {
-            let mut sink =
-                ColumnarProjectSink::new(&plan, &mut batch, &mut state, b"{}", None, None, 0);
-            let mut regs = sink.init_regs();
-            (regs, _) = sink.on_open(regs, 0, NodeKind::Object, NodeRole::Value);
-            (regs, _) = sink.on_scalar_bytes(regs, b"v", NodeKind::String, NodeRole::Key, 0);
-            (regs, _) = sink.on_open(regs, 0, NodeKind::Object, NodeRole::Value);
-            (regs, _) = sink.on_typed_scalar(regs, 7, 0, NodeKind::Int, NodeRole::Key, 0);
-            (regs, _) = sink.on_typed_scalar(regs, 1, 0, NodeKind::Int, NodeRole::Value, 0);
-            (regs, _) = sink.on_close(regs, 1, NodeKind::Object);
-            (regs, _) = sink.on_close(regs, 1, NodeKind::Object);
-            sink.finish_regs(regs);
-        }
+        push_dynamic_row(
+            &plan,
+            &mut batch,
+            &mut state,
+            NodeKind::Object,
+            |s, mut r| {
+                (r, _) = s.on_typed_scalar(r, 7, 0, NodeKind::Int, NodeRole::Key, 0);
+                s.on_typed_scalar(r, 1, 0, NodeKind::Int, NodeRole::Value, 0)
+                    .0
+            },
+        );
 
         state.finish_batch(&mut batch, None).unwrap();
         for r in 0..5 {
@@ -2040,13 +2048,10 @@ mod tests {
             let (r2, act2) = sink.on_typed_scalar(regs, 2, 0, NodeKind::Int, NodeRole::Value, 0);
             sink.finish_regs(r2);
             state.finish_batch(&mut batch, None).unwrap();
-            assert_eq!(
-                batch.columns[0].slice_row_typed_scalar(0),
-                ScalarValue::Int64(1)
-            );
-            assert_eq!(
-                batch.columns[1].slice_row_typed_scalar(0),
-                ScalarValue::Int64(2)
+            assert_row_scalars(
+                &batch,
+                0,
+                &[(0, ScalarValue::Int64(1)), (1, ScalarValue::Int64(2))],
             );
             act2
         };
@@ -2078,16 +2083,12 @@ mod tests {
         let mut state = ColumnarProjectState::new(&plan);
         let mut batch = empty_batch(&plan, 2);
         let src = b"{\"s\":\"long_borrowed_string_one\"}\n{\"s\":\"long_borrowed_string_two\"}\n";
-        let s1_off = src
-            .windows(24)
-            .position(|w| w == b"long_borrowed_string_one")
-            .unwrap();
-        let s2_off = src
-            .windows(24)
-            .position(|w| w == b"long_borrowed_string_two")
-            .unwrap();
+        let off = |needle: &[u8]| src.windows(needle.len()).position(|w| w == needle).unwrap();
 
-        for (tz_id, soff) in [(1u16, s1_off), (0u16, s2_off)] {
+        for (tz_id, soff) in [
+            (1u16, off(b"long_borrowed_string_one")),
+            (0, off(b"long_borrowed_string_two")),
+        ] {
             let mut sink =
                 ColumnarProjectSink::new(&plan, &mut batch, &mut state, src, Some(src), None, 0);
             let mut regs = sink.init_regs();
@@ -2115,33 +2116,33 @@ mod tests {
         }
         state.finish_batch(&mut batch, None).unwrap();
 
-        // Row 0 matched tz_id=1; row 1 had tz_id=0 and must be treated as outlier (null in column).
-        assert_eq!(
-            batch.columns[0].slice_row_typed_scalar(0),
-            ScalarValue::Timestamp64 {
-                ticks: 1000,
-                unit: TimeUnit::Second,
-                tz_id: 1,
-            }
+        assert_row_scalars(
+            &batch,
+            0,
+            &[
+                (
+                    0,
+                    ScalarValue::Timestamp64 {
+                        ticks: 1000,
+                        unit: TimeUnit::Second,
+                        tz_id: 1,
+                    },
+                ),
+                (1, ScalarValue::Utf8("long_borrowed_string_one".into())),
+            ],
         );
-        assert_eq!(
-            batch.columns[0].slice_row_typed_scalar(1),
-            ScalarValue::Absent
+        assert_row_scalars(
+            &batch,
+            1,
+            &[
+                (0, ScalarValue::Absent),
+                (1, ScalarValue::Utf8("long_borrowed_string_two".into())),
+            ],
         );
         assert!(batch.outlier_mask.as_ref().is_some_and(|bm| bm.is_valid(1)));
-
-        // Both >12B borrowed strings must share a single registered BufferBacking.
         let ColumnData::StringView { buffers, .. } = &batch.columns[1].data else {
             panic!("expected StringView");
         };
         assert_eq!(buffers.len(), 1);
-        assert_eq!(
-            batch.columns[1].slice_row_typed_scalar(0),
-            ScalarValue::Utf8("long_borrowed_string_one".into())
-        );
-        assert_eq!(
-            batch.columns[1].slice_row_typed_scalar(1),
-            ScalarValue::Utf8("long_borrowed_string_two".into())
-        );
     }
 }

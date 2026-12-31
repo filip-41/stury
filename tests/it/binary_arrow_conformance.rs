@@ -3,11 +3,16 @@
 //! Arrow IPC (`arrow`), and Non-Draining Format Sniffer (`detect`).
 
 use std::error::Error;
-use std::io::{Cursor, Read, Write};
+use std::io::{Cursor, Read};
 use std::path::Path;
-use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+
+use crate::common::columnar::{
+    col_bytes_view, col_const, col_dict_u32, col_f64, col_i32, col_i64, col_utf8,
+    col_utf8_opt as make_sv_col, collect_rows, validity_from_bools,
+};
+use crate::common::mocks::run_ref_stury;
 
 use stury::engine::{EngineError, MorselSource, PipelineGraph};
 use stury::formats::arrow::{
@@ -42,29 +47,6 @@ use stury::model::write::{FormatBatchWriter, FormatWriter, WriteOptions};
 use stury::model::{NodeKind, NodeRole, TreeTape};
 use stury::ops::query::{QueryEngine, TableSource};
 
-fn run_ref_stury(args: &[&str], input: &[u8]) -> Option<Vec<u8>> {
-    let bin = std::env::var_os("STURY_ODIN_BIN")?;
-    if !Path::new(&bin).exists() {
-        return None;
-    }
-    let mut child = Command::new(&bin)
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn reference stury");
-    child.stdin.as_mut().unwrap().write_all(input).unwrap();
-    let out = child.wait_with_output().unwrap();
-    assert!(
-        out.status.success(),
-        "reference stury {:?} failed: {}",
-        args,
-        String::from_utf8_lossy(&out.stderr)
-    );
-    Some(out.stdout)
-}
-
 fn hex(s: &str) -> Vec<u8> {
     let clean: String = s.chars().filter(|c| !c.is_whitespace()).collect();
     assert_eq!(clean.len() % 2, 0);
@@ -93,78 +75,80 @@ fn cbor_tags(facts: &TreeFacts, idx: u32) -> Vec<u64> {
         .collect()
 }
 
-fn make_sv_col(vals: &[Option<&str>]) -> ColumnVector<'static> {
-    let mut views = Vec::with_capacity(vals.len());
-    let mut outline = Vec::new();
-    let mut bm = ValidityBitmap::with_capacity(vals.len());
-    let mut has_null = false;
-    for v in vals {
-        match v {
-            None => {
-                has_null = true;
-                bm.push(false);
-                views.push(StringView::new_inline(&[]));
-            }
-            Some(s) => {
-                bm.push(true);
-                let b = s.as_bytes();
-                if b.len() <= 12 {
-                    views.push(StringView::new_inline(b));
-                } else {
-                    let off = outline.len() as u32;
-                    outline.extend_from_slice(b);
-                    views.push(StringView::new_outline(b, 0, off));
-                }
-            }
-        }
+fn arrow_field(name: &str, data_type: ArrowType) -> ArrowField {
+    ArrowField {
+        name: name.into(),
+        data_type,
+        nullable: true,
+        dictionary: None,
     }
-    let mut buffers = BufferBackingList::new();
-    if !outline.is_empty() {
-        let _ = buffers.push(BufferBacking::from_vec(outline));
-    }
-    ColumnVector::with_validity(
-        LogicalType::Utf8,
-        ColumnData::StringView { views, buffers },
-        has_null.then_some(bm),
-    )
 }
 
-fn make_bin_col(vals: &[Option<&[u8]>]) -> ColumnVector<'static> {
-    let mut views = Vec::with_capacity(vals.len());
-    let mut outline = Vec::new();
-    let mut bm = ValidityBitmap::with_capacity(vals.len());
-    let mut has_null = false;
-    for v in vals {
-        match v {
-            None => {
-                has_null = true;
-                bm.push(false);
-                views.push(StringView::new_inline(&[]));
-            }
-            Some(b) => {
-                bm.push(true);
-                if b.len() <= 12 {
-                    views.push(StringView::new_inline(b));
-                } else {
-                    let off = outline.len() as u32;
-                    outline.extend_from_slice(b);
-                    views.push(StringView::new_outline(b, 0, off));
-                }
-            }
-        }
+fn arrow_dict_field(
+    name: &str,
+    data_type: ArrowType,
+    id: i64,
+    index_bit_width: i32,
+    index_signed: bool,
+) -> ArrowField {
+    ArrowField {
+        name: name.into(),
+        data_type,
+        nullable: true,
+        dictionary: Some(ArrowDictEncoding {
+            id,
+            index_bit_width,
+            index_signed,
+            is_ordered: false,
+        }),
     }
-    let mut buffers = BufferBackingList::new();
-    if !outline.is_empty() {
-        let _ = buffers.push(BufferBacking::from_vec(outline));
-    }
-    ColumnVector::with_validity(
-        LogicalType::Binary,
-        ColumnData::StringView { views, buffers },
-        has_null.then_some(bm),
-    )
 }
 
-use crate::common::columnar::collect_rows;
+fn write_arrow_with_schema(
+    schema: ArrowSchema,
+    batches: &[&VectorBatch<'_>],
+    fmt: ArrowFormat,
+) -> (Vec<u8>, usize) {
+    let mut bytes = Vec::new();
+    let mut w = ArrowBatchWriter::new(ArrowWriteOptions {
+        format: fmt,
+        ..ArrowWriteOptions::default()
+    });
+    w.begin_arrow_schema(schema, &mut bytes).unwrap();
+    for b in batches {
+        w.write_batch(b, &mut bytes).unwrap();
+    }
+    let rep = w.finish(&mut bytes).unwrap();
+    (bytes, rep.bytes_written as usize)
+}
+
+fn read_arrow_fmt(bytes: Vec<u8>, fmt: ArrowFormat) -> (ArrowSchema, Vec<OwnedBatch>) {
+    match fmt {
+        ArrowFormat::File => read_arrow_file(
+            Arc::new(OwnedReadAt::new(Arc::from(bytes))),
+            ArrowReadOptions::default(),
+            &InlineExecutor,
+            &NeverCancel,
+        )
+        .unwrap(),
+        ArrowFormat::Stream => {
+            read_arrow_stream(bytes.as_slice(), ArrowReadOptions::default()).unwrap()
+        }
+    }
+}
+
+fn read_stream_with_cap(
+    bytes: &[u8],
+    max_buffer_bytes: usize,
+) -> Result<(ArrowSchema, Vec<OwnedBatch>), ArrowError> {
+    read_arrow_stream(
+        bytes,
+        ArrowReadOptions {
+            max_buffer_bytes,
+            ..Default::default()
+        },
+    )
+}
 
 // =================================================================================================
 // 1. CBOR (RFC 8949) CONFORMANCE, EDGE VECTORS, F16, TAGS, DETERMINISTIC WRITER, DOS, EXT DIFF
@@ -647,178 +631,59 @@ fn build_all_types_batch() -> (ArrowSchema, VectorBatch<'static>) {
     let schema = ArrowSchema {
         big_endian: false,
         fields: vec![
-            ArrowField {
-                name: "c_null".into(),
-                data_type: ArrowType::Null,
-                nullable: true,
-                dictionary: None,
-            },
-            ArrowField {
-                name: "c_bool".into(),
-                data_type: ArrowType::Bool,
-                nullable: true,
-                dictionary: None,
-            },
-            ArrowField {
-                name: "c_i8".into(),
-                data_type: ArrowType::Int8,
-                nullable: true,
-                dictionary: None,
-            },
-            ArrowField {
-                name: "c_i16".into(),
-                data_type: ArrowType::Int16,
-                nullable: true,
-                dictionary: None,
-            },
-            ArrowField {
-                name: "c_i32".into(),
-                data_type: ArrowType::Int32,
-                nullable: true,
-                dictionary: None,
-            },
-            ArrowField {
-                name: "c_i64".into(),
-                data_type: ArrowType::Int64,
-                nullable: true,
-                dictionary: None,
-            },
-            ArrowField {
-                name: "c_u8".into(),
-                data_type: ArrowType::UInt8,
-                nullable: true,
-                dictionary: None,
-            },
-            ArrowField {
-                name: "c_u16".into(),
-                data_type: ArrowType::UInt16,
-                nullable: true,
-                dictionary: None,
-            },
-            ArrowField {
-                name: "c_u32".into(),
-                data_type: ArrowType::UInt32,
-                nullable: true,
-                dictionary: None,
-            },
-            ArrowField {
-                name: "c_u64".into(),
-                data_type: ArrowType::UInt64,
-                nullable: true,
-                dictionary: None,
-            },
-            ArrowField {
-                name: "c_f32".into(),
-                data_type: ArrowType::Float32,
-                nullable: true,
-                dictionary: None,
-            },
-            ArrowField {
-                name: "c_f64".into(),
-                data_type: ArrowType::Float64,
-                nullable: true,
-                dictionary: None,
-            },
-            ArrowField {
-                name: "c_utf8".into(),
-                data_type: ArrowType::Utf8,
-                nullable: true,
-                dictionary: None,
-            },
-            ArrowField {
-                name: "c_lutf8".into(),
-                data_type: ArrowType::LargeUtf8,
-                nullable: true,
-                dictionary: None,
-            },
-            ArrowField {
-                name: "c_uview".into(),
-                data_type: ArrowType::Utf8View,
-                nullable: true,
-                dictionary: None,
-            },
-            ArrowField {
-                name: "c_bin".into(),
-                data_type: ArrowType::Binary,
-                nullable: true,
-                dictionary: None,
-            },
-            ArrowField {
-                name: "c_lbin".into(),
-                data_type: ArrowType::LargeBinary,
-                nullable: true,
-                dictionary: None,
-            },
-            ArrowField {
-                name: "c_date".into(),
-                data_type: ArrowType::Date32,
-                nullable: true,
-                dictionary: None,
-            },
-            ArrowField {
-                name: "c_ts".into(),
-                data_type: ArrowType::Timestamp {
+            arrow_field("c_null", ArrowType::Null),
+            arrow_field("c_bool", ArrowType::Bool),
+            arrow_field("c_i8", ArrowType::Int8),
+            arrow_field("c_i16", ArrowType::Int16),
+            arrow_field("c_i32", ArrowType::Int32),
+            arrow_field("c_i64", ArrowType::Int64),
+            arrow_field("c_u8", ArrowType::UInt8),
+            arrow_field("c_u16", ArrowType::UInt16),
+            arrow_field("c_u32", ArrowType::UInt32),
+            arrow_field("c_u64", ArrowType::UInt64),
+            arrow_field("c_f32", ArrowType::Float32),
+            arrow_field("c_f64", ArrowType::Float64),
+            arrow_field("c_utf8", ArrowType::Utf8),
+            arrow_field("c_lutf8", ArrowType::LargeUtf8),
+            arrow_field("c_uview", ArrowType::Utf8View),
+            arrow_field("c_bin", ArrowType::Binary),
+            arrow_field("c_lbin", ArrowType::LargeBinary),
+            arrow_field("c_date", ArrowType::Date32),
+            arrow_field(
+                "c_ts",
+                ArrowType::Timestamp {
                     unit: TimeUnit::Microsecond,
                     timezone: Some("UTC".into()),
                 },
-                nullable: true,
-                dictionary: None,
-            },
-            ArrowField {
-                name: "c_dec".into(),
-                data_type: ArrowType::Decimal128 {
+            ),
+            arrow_field(
+                "c_dec",
+                ArrowType::Decimal128 {
                     precision: 18,
                     scale: 2,
                 },
-                nullable: true,
-                dictionary: None,
-            },
-            ArrowField {
-                name: "c_list".into(),
-                data_type: ArrowType::List(Box::new(ArrowField {
-                    name: "item".into(),
-                    data_type: ArrowType::Int32,
-                    nullable: true,
-                    dictionary: None,
-                })),
-                nullable: true,
-                dictionary: None,
-            },
-            ArrowField {
-                name: "c_struct".into(),
-                data_type: ArrowType::Struct(vec![
-                    ArrowField {
-                        name: "a".into(),
-                        data_type: ArrowType::Int64,
-                        nullable: true,
-                        dictionary: None,
-                    },
-                    ArrowField {
-                        name: "b".into(),
-                        data_type: ArrowType::Utf8,
-                        nullable: true,
-                        dictionary: None,
-                    },
+            ),
+            arrow_field(
+                "c_list",
+                ArrowType::List(Box::new(arrow_field("item", ArrowType::Int32))),
+            ),
+            arrow_field(
+                "c_struct",
+                ArrowType::Struct(vec![
+                    arrow_field("a", ArrowType::Int64),
+                    arrow_field("b", ArrowType::Utf8),
                 ]),
-                nullable: true,
-                dictionary: None,
-            },
+            ),
         ],
     };
 
-    let mut null_mid = ValidityBitmap::with_capacity(3);
-    null_mid.push(true);
-    null_mid.push(false);
-    null_mid.push(true);
+    let null_mid = validity_from_bools(&[true, false, true]);
 
     let list_col = ColumnVector::with_validity(
         LogicalType::List(Box::new(LogicalType::Int32)),
         ColumnData::List {
             offsets: vec![0, 2, 2, 3],
-            values: Box::new(ColumnVector::new(
-                LogicalType::Int32,
-                ColumnData::FlatI32(vec![10, 20, 30]),
-            )),
+            values: Box::new(col_i32(vec![10, 20, 30])),
         },
         Some(null_mid.clone()),
     );
@@ -829,10 +694,7 @@ fn build_all_types_batch() -> (ArrowSchema, VectorBatch<'static>) {
         ])),
         ColumnData::Struct {
             fields: vec![
-                (
-                    Box::from("a"),
-                    ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![100, 0, 300])),
-                ),
+                (Box::from("a"), col_i64(vec![100, 0, 300])),
                 (
                     Box::from("b"),
                     make_sv_col(&[Some("x"), None, Some("long-struct-string-val")]),
@@ -845,13 +707,7 @@ fn build_all_types_batch() -> (ArrowSchema, VectorBatch<'static>) {
 
     let batch = VectorBatch::dense(
         vec![
-            ColumnVector::new(
-                LogicalType::Null,
-                ColumnData::Constant {
-                    value: ScalarValue::Null,
-                    len: 3,
-                },
-            ),
+            col_const(LogicalType::Null, ScalarValue::Null, 3),
             ColumnVector::with_validity(
                 LogicalType::Bool,
                 ColumnData::FlatBool(vec![1, 0, 0]),
@@ -922,12 +778,18 @@ fn build_all_types_batch() -> (ArrowSchema, VectorBatch<'static>) {
                 None,
                 Some("outline utf8 view buffer slice!"),
             ]),
-            make_bin_col(&[
-                Some(b"\x00\x01\x02"),
-                None,
-                Some(b"0123456789abcdef_binary"),
-            ]),
-            make_bin_col(&[Some(b"\xFE\xFF"), None, Some(b"large_binary_payload_12345")]),
+            col_bytes_view(
+                LogicalType::Binary,
+                &[
+                    Some(b"\x00\x01\x02"),
+                    None,
+                    Some(b"0123456789abcdef_binary"),
+                ],
+            ),
+            col_bytes_view(
+                LogicalType::Binary,
+                &[Some(b"\xFE\xFF"), None, Some(b"large_binary_payload_12345")],
+            ),
             ColumnVector::with_validity(
                 LogicalType::Date32,
                 ColumnData::FlatI32(vec![19_723, 0, -10]),
@@ -962,28 +824,9 @@ fn build_all_types_batch() -> (ArrowSchema, VectorBatch<'static>) {
 fn arrow_all_types_file_and_stream_roundtrip() {
     let (schema, batch) = build_all_types_batch();
     for fmt in [ArrowFormat::File, ArrowFormat::Stream] {
-        let mut bytes = Vec::new();
-        let mut w = ArrowBatchWriter::new(ArrowWriteOptions {
-            format: fmt,
-            ..ArrowWriteOptions::default()
-        });
-        w.begin_arrow_schema(schema.clone(), &mut bytes).unwrap();
-        w.write_batch(&batch, &mut bytes).unwrap();
-        let rep = w.finish(&mut bytes).unwrap();
-        assert_eq!(rep.bytes_written as usize, bytes.len());
-
-        let (dec_schema, batches) = match fmt {
-            ArrowFormat::File => read_arrow_file(
-                Arc::new(OwnedReadAt::new(Arc::from(bytes))),
-                ArrowReadOptions::default(),
-                &InlineExecutor,
-                &NeverCancel,
-            )
-            .unwrap(),
-            ArrowFormat::Stream => {
-                read_arrow_stream(bytes.as_slice(), ArrowReadOptions::default()).unwrap()
-            }
-        };
+        let (bytes, written) = write_arrow_with_schema(schema.clone(), &[&batch], fmt);
+        assert_eq!(written, bytes.len());
+        let (dec_schema, batches) = read_arrow_fmt(bytes, fmt);
         assert_eq!(dec_schema, schema);
         assert_eq!(batches.len(), 1);
         assert_eq!(batches[0].len(), 3);
@@ -1007,14 +850,7 @@ fn arrow_compression_lz4_and_zstd_plus_dictionary_delta_and_factory() {
             }
         })
         .collect();
-    let batch = VectorBatch::dense(
-        vec![
-            ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![42; n])),
-            make_sv_col(&rep_strings),
-        ],
-        n,
-        0,
-    );
+    let batch = VectorBatch::dense(vec![col_i64(vec![42; n]), make_sv_col(&rep_strings)], n, 0);
     let names = ["id", "msg"];
     let ltypes = [LogicalType::Int64, LogicalType::Utf8];
 
@@ -1073,26 +909,13 @@ fn arrow_compression_lz4_and_zstd_plus_dictionary_delta_and_factory() {
     // Dictionary batches with growing delta (`isDelta = true`) across 2 batches.
     let dict_schema = ArrowSchema {
         big_endian: false,
-        fields: vec![ArrowField {
-            name: "cat".into(),
-            data_type: ArrowType::Utf8,
-            nullable: true,
-            dictionary: Some(ArrowDictEncoding {
-                id: 7,
-                index_bit_width: 32,
-                index_signed: true,
-                is_ordered: false,
-            }),
-        }],
+        fields: vec![arrow_dict_field("cat", ArrowType::Utf8, 7, 32, true)],
     };
-    let d1 = Arc::new(make_sv_col(&[
-        Some("alpha"),
-        Some("beta_long_string_value"),
-    ]));
-    let d2 = Arc::new(make_sv_col(&[
-        Some("alpha"),
-        Some("beta_long_string_value"),
-        Some("gamma_delta_entry_value"),
+    let d1 = Arc::new(col_utf8(&["alpha", "beta_long_string_value"]));
+    let d2 = Arc::new(col_utf8(&[
+        "alpha",
+        "beta_long_string_value",
+        "gamma_delta_entry_value",
     ]));
     let lt_dict = LogicalType::Dict {
         key_bits: 32,
@@ -1121,28 +944,8 @@ fn arrow_compression_lz4_and_zstd_plus_dictionary_delta_and_factory() {
         1,
     );
     for fmt in [ArrowFormat::File, ArrowFormat::Stream] {
-        let mut buf = Vec::new();
-        let mut w = ArrowBatchWriter::new(ArrowWriteOptions {
-            format: fmt,
-            ..ArrowWriteOptions::default()
-        });
-        w.begin_arrow_schema(dict_schema.clone(), &mut buf).unwrap();
-        w.write_batch(&b1, &mut buf).unwrap();
-        w.write_batch(&b2, &mut buf).unwrap();
-        w.finish(&mut buf).unwrap();
-
-        let (_, got) = match fmt {
-            ArrowFormat::File => read_arrow_file(
-                Arc::new(OwnedReadAt::new(Arc::from(buf))),
-                ArrowReadOptions::default(),
-                &InlineExecutor,
-                &NeverCancel,
-            )
-            .unwrap(),
-            ArrowFormat::Stream => {
-                read_arrow_stream(buf.as_slice(), ArrowReadOptions::default()).unwrap()
-            }
-        };
+        let (buf, _) = write_arrow_with_schema(dict_schema.clone(), &[&b1, &b2], fmt);
+        let (_, got) = read_arrow_fmt(buf, fmt);
         let rows: Vec<ScalarValue> = collect_rows(&got)
             .into_iter()
             .map(|mut r| r.remove(0))
@@ -1195,11 +998,7 @@ fn arrow_zero_copy_tracked_buf_parallel_projection_and_sql_table_source() {
             })
             .collect();
         batches.push(VectorBatch::dense(
-            vec![
-                make_sv_col(&gs),
-                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vs)),
-                make_sv_col(&ns),
-            ],
+            vec![make_sv_col(&gs), col_i64(vs), make_sv_col(&ns)],
             10,
             bi as u64,
         ));
@@ -1918,10 +1717,7 @@ fn arrow_rejects_oom_bombs_missing_validity_and_length_mismatch() {
 
     // (d) FieldNode.length != RecordBatch.length (1 vs 4) rejected on both decoded & skipped cols!
     let batch2 = VectorBatch::dense(
-        vec![
-            ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![1, 2, 3, 4])),
-            ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![5, 6, 7, 8])),
-        ],
+        vec![col_i64(vec![1, 2, 3, 4]), col_i64(vec![5, 6, 7, 8])],
         4,
         0,
     );
@@ -2079,18 +1875,7 @@ fn arrow_multibatch_dictionary_replacement_and_nested_dictionaries() {
             )
             .unwrap(),
         };
-        let (_, got) = match fmt {
-            ArrowFormat::File => read_arrow_file(
-                Arc::new(OwnedReadAt::new(Arc::from(bytes))),
-                ArrowReadOptions::default(),
-                &InlineExecutor,
-                &NeverCancel,
-            )
-            .unwrap(),
-            ArrowFormat::Stream => {
-                read_arrow_stream(bytes.as_slice(), ArrowReadOptions::default()).unwrap()
-            }
-        };
+        let (_, got) = read_arrow_fmt(bytes, fmt);
         assert_eq!(collect_rows(&got), expected, "failed for {fmt:?}");
     }
 
@@ -2114,13 +1899,7 @@ fn arrow_multibatch_dictionary_replacement_and_nested_dictionaries() {
                 ColumnData::Struct {
                     fields: vec![
                         (Box::from("tag"), mk_dict(&["red", "blue"], &[0, 1])),
-                        (
-                            Box::from("n"),
-                            ColumnVector::new(
-                                LogicalType::Int64,
-                                ColumnData::FlatI64(vec![10, 20]),
-                            ),
-                        ),
+                        (Box::from("n"), col_i64(vec![10, 20])),
                     ],
                     len: 2,
                 },
@@ -2143,10 +1922,7 @@ fn arrow_multibatch_dictionary_replacement_and_nested_dictionaries() {
                 ColumnData::Struct {
                     fields: vec![
                         (Box::from("tag"), mk_dict(&["green"], &[0])),
-                        (
-                            Box::from("n"),
-                            ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![30])),
-                        ),
+                        (Box::from("n"), col_i64(vec![30])),
                     ],
                     len: 1,
                 },
@@ -2172,18 +1948,7 @@ fn arrow_multibatch_dictionary_replacement_and_nested_dictionaries() {
             )
             .unwrap(),
         };
-        let (_, got) = match fmt {
-            ArrowFormat::File => read_arrow_file(
-                Arc::new(OwnedReadAt::new(Arc::from(bytes))),
-                ArrowReadOptions::default(),
-                &InlineExecutor,
-                &NeverCancel,
-            )
-            .unwrap(),
-            ArrowFormat::Stream => {
-                read_arrow_stream(bytes.as_slice(), ArrowReadOptions::default()).unwrap()
-            }
-        };
+        let (_, got) = read_arrow_fmt(bytes, fmt);
         assert_eq!(
             collect_rows(&got),
             collect_rows(&[nb1.clone(), nb2.clone()]),
@@ -2245,19 +2010,9 @@ fn arrow_16bit_dictionary_above_32767_and_8_64bit_dict_indices() {
     for (bw, signed) in [(8, true), (8, false), (64, true), (64, false)] {
         let sch = ArrowSchema {
             big_endian: false,
-            fields: vec![ArrowField {
-                name: "c".into(),
-                data_type: ArrowType::Utf8,
-                nullable: true,
-                dictionary: Some(ArrowDictEncoding {
-                    id: 1,
-                    index_bit_width: bw,
-                    index_signed: signed,
-                    is_ordered: false,
-                }),
-            }],
+            fields: vec![arrow_dict_field("c", ArrowType::Utf8, 1, bw, signed)],
         };
-        let dv = Arc::new(make_sv_col(&[Some("zero"), Some("one"), Some("two")]));
+        let dv = Arc::new(col_utf8(&["zero", "one", "two"]));
         let b = VectorBatch::dense(
             vec![ColumnVector::new(
                 LogicalType::Dict {
@@ -2272,14 +2027,7 @@ fn arrow_16bit_dictionary_above_32767_and_8_64bit_dict_indices() {
             3,
             0,
         );
-        let mut buf = Vec::new();
-        let mut w = ArrowBatchWriter::new(ArrowWriteOptions {
-            format: ArrowFormat::Stream,
-            ..ArrowWriteOptions::default()
-        });
-        w.begin_arrow_schema(sch, &mut buf).unwrap();
-        w.write_batch(&b, &mut buf).unwrap();
-        w.finish(&mut buf).unwrap();
+        let (buf, _) = write_arrow_with_schema(sch, &[&b], ArrowFormat::Stream);
         let (_, dec) = read_arrow_stream(buf.as_slice(), ArrowReadOptions::default()).unwrap();
         assert_eq!(
             collect_rows(&dec),
@@ -2659,50 +2407,14 @@ fn detect_deep_binary_and_arrow_zstd_shared_dict_guards() {
     let shared_dict_schema = ArrowSchema {
         big_endian: false,
         fields: vec![
-            ArrowField {
-                name: "c1".into(),
-                data_type: ArrowType::Utf8,
-                nullable: true,
-                dictionary: Some(ArrowDictEncoding {
-                    id: 1,
-                    index_bit_width: 32,
-                    index_signed: true,
-                    is_ordered: false,
-                }),
-            },
-            ArrowField {
-                name: "c2".into(),
-                data_type: ArrowType::Utf8,
-                nullable: true,
-                dictionary: Some(ArrowDictEncoding {
-                    id: 1,
-                    index_bit_width: 32,
-                    index_signed: true,
-                    is_ordered: false,
-                }),
-            },
+            arrow_dict_field("c1", ArrowType::Utf8, 1, 32, true),
+            arrow_dict_field("c2", ArrowType::Utf8, 1, 32, true),
         ],
-    };
-    let lt_dict = LogicalType::Dict {
-        key_bits: 32,
-        value_type: Box::new(LogicalType::Utf8),
     };
     let conflict_batch = VectorBatch::dense(
         vec![
-            ColumnVector::new(
-                lt_dict.clone(),
-                ColumnData::Dictionary {
-                    keys: DictKeys::from_u32_vec(vec![0], 1),
-                    values: Arc::new(make_sv_col(&[Some("alpha")])),
-                },
-            ),
-            ColumnVector::new(
-                lt_dict,
-                ColumnData::Dictionary {
-                    keys: DictKeys::from_u32_vec(vec![0], 1),
-                    values: Arc::new(make_sv_col(&[Some("beta")])),
-                },
-            ),
+            col_dict_u32(vec![0], Arc::new(col_utf8(&["alpha"]))),
+            col_dict_u32(vec![0], Arc::new(col_utf8(&["beta"]))),
         ],
         1,
         0,
@@ -2732,88 +2444,101 @@ fn cbor_and_msgpack_parse_stream_each_parity_and_errors() {
         }
     }
 
-    // Empty streams invoke callback 0 times.
-    let mut called = 0usize;
-    cbor::parse_stream_each::<CborError>(b"", |_, _| {
-        called += 1;
-        Ok(())
-    })
-    .unwrap();
-    msgpack::parse_stream_each::<MsgPackError>(b"", |_, _| {
-        called += 1;
-        Ok(())
-    })
-    .unwrap();
-    assert_eq!(called, 0);
+    fn check_stream_parity<E: core::fmt::Debug + PartialEq>(
+        seq: &[u8],
+        bad_tail_byte: u8,
+        expected_facts: &[bool],
+        parse_each_ok: impl Fn(
+            &[u8],
+            &mut dyn FnMut(&TreeTape<'_>, Option<&TreeFacts>) -> Result<(), E>,
+        ) -> Result<(), E>,
+        parse_all_bytes: impl Fn(&[u8]) -> Result<Vec<Vec<u8>>, E>,
+        to_bytes: impl Fn(&TreeTape<'_>, Option<&TreeFacts>) -> Result<Vec<u8>, E>,
+        parse_each_stop: impl Fn(
+            &[u8],
+            &mut dyn FnMut(&TreeTape<'_>, Option<&TreeFacts>) -> Result<(), StreamErr>,
+        ) -> Result<(), StreamErr>,
+    ) -> E {
+        let mut called = 0usize;
+        parse_each_ok(b"", &mut |_, _| {
+            called += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(called, 0);
+
+        let expected_bytes = parse_all_bytes(seq).unwrap();
+        assert_eq!(expected_bytes.len(), expected_facts.len());
+        let (mut seen_bytes, mut seen_facts) = (Vec::new(), Vec::new());
+        parse_each_ok(seq, &mut |tape, facts| {
+            seen_facts.push(facts.is_some());
+            seen_bytes.push(to_bytes(tape, facts)?);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(seen_facts, expected_facts);
+        assert_eq!(seen_bytes, expected_bytes);
+
+        let mut bad = seq.to_vec();
+        bad.push(bad_tail_byte);
+        let mut count = 0usize;
+        let err = parse_each_ok(&bad, &mut |_, _| {
+            count += 1;
+            Ok(())
+        })
+        .unwrap_err();
+        assert_eq!(count, expected_facts.len());
+        assert_eq!(err, parse_all_bytes(&bad).unwrap_err());
+
+        let mut stop_count = 0usize;
+        let stop_err = parse_each_stop(&bad, &mut |_, _| {
+            stop_count += 1;
+            if stop_count == 2 {
+                return Err(StreamErr::StopAt(2));
+            }
+            Ok(())
+        })
+        .unwrap_err();
+        assert_eq!(stop_count, 2);
+        assert_eq!(stop_err, StreamErr::StopAt(2));
+        err
+    }
 
     // --- CBOR multi-doc sequence: tagged, untagged, indefinite, container key, wide map (>=24) ---
     let mut cbor_seq = Vec::new();
-    // 0: tagged RFC3339 timestamp (produces TreeFacts)
     cbor_seq.extend_from_slice(&hex(
         "c0 74 32 30 31 33 2d 30 33 2d 32 31 54 32 30 3a 30 34 3a 30 30 5a",
     ));
-    // 1: plain object with int/float/str/bool/null (must see facts == None after reset)
     cbor_seq.extend_from_slice(&hex(
         "a3 61 61 19 03 e8 61 62 fb 3f f8 00 00 00 00 00 00 61 63 f5",
     ));
-    // 2: map with array key {[1, 2]: "ok"} + indefinite array
     cbor_seq.extend_from_slice(&hex("a1 82 01 02 9f 62 6f 6b ff"));
-    // 3: wide map with 26 keys (exercises >23 header splice in CborWriter)
-    cbor_seq.push(0xB8);
-    cbor_seq.push(26);
+    cbor_seq.extend_from_slice(&[0xB8, 26]);
     for i in 0u8..26 {
         cbor_seq.extend_from_slice(&[0x62, b'k', b'a' + i, i % 24]);
     }
-    // 4: custom tag 999 wrapping bignum tag 2 (re-populates TreeFacts)
     cbor_seq.extend_from_slice(&hex("d9 03 e7 c2 49 01 00 00 00 00 00 00 00 00"));
 
-    let expected_cbor = cbor::parse_stream(&cbor_seq).unwrap();
-    assert_eq!(expected_cbor.len(), 5);
-    let mut seen_cbor = Vec::new();
-    let mut seen_has_facts = Vec::new();
-    cbor::parse_stream_each::<CborError>(&cbor_seq, |tape, facts| {
-        seen_has_facts.push(facts.is_some());
-        seen_cbor.push(cbor::to_bytes(tape, facts, false)?);
-        Ok(())
-    })
-    .unwrap();
-    assert_eq!(seen_has_facts, vec![true, false, false, false, true]);
-    let expected_cbor_bytes: Vec<Vec<u8>> = expected_cbor
-        .iter()
-        .map(|d| cbor::to_bytes(&d.tape, (!d.facts.is_empty()).then_some(&d.facts), false).unwrap())
-        .collect();
-    assert_eq!(seen_cbor, expected_cbor_bytes);
-
-    // CBOR malformed trailing bytes: delivers valid prefix, then returns matching error.
-    let mut cbor_bad_tail = cbor_seq.clone();
-    cbor_bad_tail.extend_from_slice(&[0x1C]); // invalid additional info 28
-    let mut count = 0usize;
-    let err = cbor::parse_stream_each::<CborError>(&cbor_bad_tail, |_, _| {
-        count += 1;
-        Ok(())
-    })
-    .unwrap_err();
-    assert_eq!(count, 5);
-    assert_eq!(err, cbor::parse_stream(&cbor_bad_tail).unwrap_err());
-
-    // CBOR callback error propagation stops immediately before malformed trailing doc.
-    let mut count = 0usize;
-    let err = cbor::parse_stream_each::<StreamErr>(&cbor_bad_tail, |_, _| {
-        count += 1;
-        if count == 2 {
-            return Err(StreamErr::StopAt(2));
-        }
-        Ok(())
-    })
-    .unwrap_err();
-    assert_eq!(count, 2);
-    assert_eq!(err, StreamErr::StopAt(2));
-
-    // CBOR options enforcement (max_depth).
-    let cbor_depth = hex("01 81 81 81 00");
+    let _ = check_stream_parity::<CborError>(
+        &cbor_seq,
+        0x1C,
+        &[true, false, false, false, true],
+        |b, cb| cbor::parse_stream_each(b, cb),
+        |b| {
+            Ok(cbor::parse_stream(b)?
+                .iter()
+                .map(|d| {
+                    cbor::to_bytes(&d.tape, (!d.facts.is_empty()).then_some(&d.facts), false)
+                        .unwrap()
+                })
+                .collect())
+        },
+        |t, f| cbor::to_bytes(t, f, false),
+        |b, cb| cbor::parse_stream_each(b, cb),
+    );
     let mut count = 0usize;
     let err = cbor::parse_stream_each_with_options::<CborError>(
-        &cbor_depth,
+        &hex("01 81 81 81 00"),
         CborOptions {
             max_depth: 2,
             ..CborOptions::default()
@@ -2829,71 +2554,39 @@ fn cbor_and_msgpack_parse_stream_each_parity_and_errors() {
 
     // --- MsgPack multi-doc sequence: ext timestamp, plain, container key, wide map (>=16), ext ---
     let mut mp_seq = Vec::new();
-    // 0: ext -1 timestamp32 (produces TreeFacts)
     mp_seq.extend_from_slice(&[0xD6, 0xFF, 0x65, 0x00, 0x00, 0x01]);
-    // 1: plain object with int/float32/float64/bin/bool/null (facts == None after reset)
     mp_seq.extend_from_slice(&[
         0x83, 0xA1, b'a', 0xCD, 0x03, 0xE8, 0xA1, b'b', 0xCA, 0x3F, 0xC0, 0x00, 0x00, 0xA1, b'c',
         0xC4, 0x02, 0xDE, 0xAD,
     ]);
-    // 2: map with array key {[1, 2]: "ok"}
     mp_seq.extend_from_slice(&[0x81, 0x92, 0x01, 0x02, 0xA2, b'o', b'k']);
-    // 3: wide map with 18 keys (exercises >15 header splice in MsgPackWriter)
     mp_seq.extend_from_slice(&[0xDE, 0x00, 0x12]);
     for i in 0u8..18 {
         mp_seq.extend_from_slice(&[0xA2, b'k', b'a' + i, i]);
     }
-    // 4: custom ext type 7 (re-populates TreeFacts)
     mp_seq.extend_from_slice(&[0xD5, 0x07, 0xCA, 0xFE]);
 
-    let expected_mp = msgpack::parse_stream(&mp_seq).unwrap();
-    assert_eq!(expected_mp.len(), 5);
-    let mut seen_mp = Vec::new();
-    let mut seen_mp_facts = Vec::new();
-    msgpack::parse_stream_each::<MsgPackError>(&mp_seq, |tape, facts| {
-        seen_mp_facts.push(facts.is_some());
-        seen_mp.push(msgpack::to_bytes(tape, facts)?);
-        Ok(())
-    })
-    .unwrap();
-    assert_eq!(seen_mp_facts, vec![true, false, false, false, true]);
-    let expected_mp_bytes: Vec<Vec<u8>> = expected_mp
-        .iter()
-        .map(|d| msgpack::to_bytes(&d.tape, (!d.facts.is_empty()).then_some(&d.facts)).unwrap())
-        .collect();
-    assert_eq!(seen_mp, expected_mp_bytes);
+    let mp_err = check_stream_parity::<MsgPackError>(
+        &mp_seq,
+        0xC1,
+        &[true, false, false, false, true],
+        |b, cb| msgpack::parse_stream_each(b, cb),
+        |b| {
+            Ok(msgpack::parse_stream(b)?
+                .iter()
+                .map(|d| {
+                    msgpack::to_bytes(&d.tape, (!d.facts.is_empty()).then_some(&d.facts)).unwrap()
+                })
+                .collect())
+        },
+        msgpack::to_bytes,
+        |b, cb| msgpack::parse_stream_each(b, cb),
+    );
+    assert!(matches!(mp_err, MsgPackError::ReservedByte(_)));
 
-    // MsgPack malformed trailing reserved byte 0xC1: delivers prefix, then returns exact error.
-    let mut mp_bad_tail = mp_seq.clone();
-    mp_bad_tail.push(0xC1);
-    let mut count = 0usize;
-    let err = msgpack::parse_stream_each::<MsgPackError>(&mp_bad_tail, |_, _| {
-        count += 1;
-        Ok(())
-    })
-    .unwrap_err();
-    assert_eq!(count, 5);
-    assert_eq!(err, msgpack::parse_stream(&mp_bad_tail).unwrap_err());
-    assert!(matches!(err, MsgPackError::ReservedByte(_)));
-
-    // MsgPack callback error propagation stops immediately before malformed trailing doc.
-    let mut count = 0usize;
-    let err = msgpack::parse_stream_each::<StreamErr>(&mp_bad_tail, |_, _| {
-        count += 1;
-        if count == 2 {
-            return Err(StreamErr::StopAt(2));
-        }
-        Ok(())
-    })
-    .unwrap_err();
-    assert_eq!(count, 2);
-    assert_eq!(err, StreamErr::StopAt(2));
-
-    // MsgPack options enforcement (max_depth).
-    let mp_depth = [0x01, 0x91, 0x91, 0x91, 0x00];
     let mut count = 0usize;
     let err = msgpack::parse_stream_each_with_options::<MsgPackError>(
-        &mp_depth,
+        &[0x01, 0x91, 0x91, 0x91, 0x00],
         MsgPackOptions {
             max_depth: 2,
             ..MsgPackOptions::default()
@@ -2912,13 +2605,7 @@ fn cbor_and_msgpack_parse_stream_each_parity_and_errors() {
 fn arrow_ipc_security_caps_and_non_aliasing_guards() {
     // 1. Cumulative materialized bytes across columns enforce `max_buffer_bytes` per batch.
     let n = 1024usize;
-    let batch = OwnedBatch::dense(
-        (0..4)
-            .map(|_| ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![7i64; n])))
-            .collect(),
-        n,
-        0,
-    );
+    let batch = OwnedBatch::dense((0..4).map(|_| col_i64(vec![7i64; n])).collect(), n, 0);
     let stream = write_arrow_stream(
         &["c0", "c1", "c2", "c3"],
         &[const { LogicalType::Int64 }; 4],
@@ -2930,63 +2617,19 @@ fn arrow_ipc_security_caps_and_non_aliasing_guards() {
     )
     .unwrap();
     // 4 cols * 1024 * 8 bytes = 32 KiB decompressed/materialized > 16 KiB cap (compressed body < 2 KiB).
-    let err = read_arrow_stream(
-        stream.as_slice(),
-        ArrowReadOptions {
-            max_buffer_bytes: 16 * 1024,
-            ..Default::default()
-        },
-    )
-    .unwrap_err();
-    assert!(matches!(err, ArrowError::OutOfMemory));
+    assert!(matches!(
+        read_stream_with_cap(&stream, 16 * 1024),
+        Err(ArrowError::OutOfMemory)
+    ));
 
     // 2. Shared dict_id with conflicting data_type across two fields is rejected.
-    let dict_str_col = {
-        let dvals = Arc::new(ColumnVector::new(
-            LogicalType::Utf8,
-            ColumnData::StringView {
-                views: vec![StringView::new_inline(b"hi")],
-                buffers: BufferBackingList::Empty,
-            },
-        ));
-        ColumnVector::new(
-            LogicalType::Dict {
-                key_bits: 32,
-                value_type: Box::new(LogicalType::Utf8),
-            },
-            ColumnData::Dictionary {
-                keys: DictKeys::U32(vec![0]),
-                values: dvals,
-            },
-        )
-    };
-    let dict_i32_col = {
-        let dvals = Arc::new(ColumnVector::new(
-            LogicalType::Int32,
-            ColumnData::FlatI32(vec![42]),
-        ));
-        ColumnVector::new(
-            LogicalType::Dict {
-                key_bits: 32,
-                value_type: Box::new(LogicalType::Int32),
-            },
-            ColumnData::Dictionary {
-                keys: DictKeys::U32(vec![0]),
-                values: dvals,
-            },
-        )
-    };
+    let dict_str_col = col_dict_u32(vec![0], Arc::new(col_utf8(&["hi"])));
+    let dict_i32_col = col_dict_u32(vec![0], Arc::new(col_i32(vec![42])));
     let mut mixed_dict_stream = write_arrow_stream(
         &["a", "b"],
         &[
-            LogicalType::Dict {
-                key_bits: 32,
-                value_type: Box::new(LogicalType::Utf8),
-            },
-            LogicalType::Dict {
-                key_bits: 32,
-                value_type: Box::new(LogicalType::Int32),
-            },
+            dict_str_col.logical_type.clone(),
+            dict_i32_col.logical_type.clone(),
         ],
         &[OwnedBatch::dense(vec![dict_str_col, dict_i32_col], 1, 0)],
         ArrowWriteOptions::default(),
@@ -3026,13 +2669,7 @@ fn arrow_ipc_security_caps_and_non_aliasing_guards() {
                 buffers: BufferBackingList::One(BufferBacking::from_vec(all_slab.clone())),
             },
         ));
-        let col = ColumnVector::new(
-            dict_schema[0].clone(),
-            ColumnData::Dictionary {
-                keys: DictKeys::U32((0..64u32).collect()),
-                values: dvals,
-            },
-        );
+        let col = col_dict_u32((0..64u32).collect(), dvals);
         dict_batches.push(OwnedBatch::dense(vec![col], 64, b as u64));
     }
     let dict_stream = write_arrow_stream(
@@ -3042,15 +2679,10 @@ fn arrow_ipc_security_caps_and_non_aliasing_guards() {
         ArrowWriteOptions::default(),
     )
     .unwrap();
-    let err = read_arrow_stream(
-        dict_stream.as_slice(),
-        ArrowReadOptions {
-            max_buffer_bytes: 8 * 1024,
-            ..Default::default()
-        },
-    )
-    .unwrap_err();
-    assert!(matches!(err, ArrowError::OutOfMemory));
+    assert!(matches!(
+        read_stream_with_cap(&dict_stream, 8 * 1024),
+        Err(ArrowError::OutOfMemory)
+    ));
 
     // 4. Utf8View batch with 20,000 rows aliasing one 64 KiB variadic buffer validates linearly.
     let big_str = "é".repeat(32_768); // 65,536 bytes of valid multi-byte UTF-8
@@ -3085,14 +2717,7 @@ fn arrow_ipc_security_caps_and_non_aliasing_guards() {
     assert_eq!(decoded[0].raw_len, view_rows);
 
     // 5. Overlapping Footer::batches blocks in an Arrow IPC File are rejected.
-    let b1 = OwnedBatch::dense(
-        vec![ColumnVector::new(
-            LogicalType::Int32,
-            ColumnData::FlatI32(vec![1, 2]),
-        )],
-        2,
-        0,
-    );
+    let b1 = OwnedBatch::dense(vec![col_i32(vec![1, 2])], 2, 0);
     let mut file_bytes = write_arrow_file(
         &["x"],
         &[LogicalType::Int32],
@@ -3163,37 +2788,9 @@ fn arrow_delta_dict_validity_growth_preserves_live_dict_budget() {
     let schema = ArrowSchema {
         big_endian: false,
         fields: vec![
-            ArrowField {
-                name: "d0".into(),
-                data_type: ArrowType::Bool,
-                nullable: true,
-                dictionary: Some(ArrowDictEncoding {
-                    id: 0,
-                    index_bit_width: 32,
-                    index_signed: true,
-                    is_ordered: false,
-                }),
-            },
-            ArrowField {
-                name: "d1".into(),
-                data_type: ArrowType::Int32,
-                nullable: true,
-                dictionary: Some(ArrowDictEncoding {
-                    id: 1,
-                    index_bit_width: 32,
-                    index_signed: true,
-                    is_ordered: false,
-                }),
-            },
+            arrow_dict_field("d0", ArrowType::Bool, 0, 32, true),
+            arrow_dict_field("d1", ArrowType::Int32, 1, 32, true),
         ],
-    };
-    let lt0 = LogicalType::Dict {
-        key_bits: 32,
-        value_type: Box::new(LogicalType::Bool),
-    };
-    let lt1 = LogicalType::Dict {
-        key_bits: 32,
-        value_type: Box::new(LogicalType::Int32),
     };
 
     // Batch 0: d0 has 8,192 all-valid Bools (8,192 bytes, no validity bitmap);
@@ -3202,26 +2799,11 @@ fn arrow_delta_dict_validity_growth_preserves_live_dict_budget() {
         LogicalType::Bool,
         ColumnData::FlatBool(vec![1; 8_192]),
     ));
-    let d1_live = Arc::new(ColumnVector::new(
-        LogicalType::Int32,
-        ColumnData::FlatI32((0..2_048i32).collect()),
-    ));
+    let d1_live = Arc::new(col_i32((0..2_048i32).collect()));
     let b0 = OwnedBatch::dense(
         vec![
-            ColumnVector::new(
-                lt0.clone(),
-                ColumnData::Dictionary {
-                    keys: DictKeys::U32(vec![0]),
-                    values: Arc::clone(&d0_init),
-                },
-            ),
-            ColumnVector::new(
-                lt1.clone(),
-                ColumnData::Dictionary {
-                    keys: DictKeys::U32(vec![0]),
-                    values: Arc::clone(&d1_live),
-                },
-            ),
+            col_dict_u32(vec![0], Arc::clone(&d0_init)),
+            col_dict_u32(vec![0], Arc::clone(&d1_live)),
         ],
         1,
         0,
@@ -3239,20 +2821,8 @@ fn arrow_delta_dict_validity_growth_preserves_live_dict_budget() {
     ));
     let b1 = OwnedBatch::dense(
         vec![
-            ColumnVector::new(
-                lt0.clone(),
-                ColumnData::Dictionary {
-                    keys: DictKeys::U32(vec![8_192]),
-                    values: d0_ext,
-                },
-            ),
-            ColumnVector::new(
-                lt1.clone(),
-                ColumnData::Dictionary {
-                    keys: DictKeys::U32(vec![1]),
-                    values: Arc::clone(&d1_live),
-                },
-            ),
+            col_dict_u32(vec![8_192], d0_ext),
+            col_dict_u32(vec![1], Arc::clone(&d1_live)),
         ],
         1,
         1,
@@ -3266,35 +2836,14 @@ fn arrow_delta_dict_validity_growth_preserves_live_dict_budget() {
     ));
     let b2 = OwnedBatch::dense(
         vec![
-            ColumnVector::new(
-                lt0,
-                ColumnData::Dictionary {
-                    keys: DictKeys::U32(vec![0]),
-                    values: d0_rep,
-                },
-            ),
-            ColumnVector::new(
-                lt1,
-                ColumnData::Dictionary {
-                    keys: DictKeys::U32(vec![2]),
-                    values: d1_live,
-                },
-            ),
+            col_dict_u32(vec![0], d0_rep),
+            col_dict_u32(vec![2], d1_live),
         ],
         1,
         2,
     );
 
-    let mut stream = Vec::new();
-    let mut w = ArrowBatchWriter::new(ArrowWriteOptions {
-        format: ArrowFormat::Stream,
-        ..ArrowWriteOptions::default()
-    });
-    w.begin_arrow_schema(schema, &mut stream).unwrap();
-    w.write_batch(&b0, &mut stream).unwrap();
-    w.write_batch(&b1, &mut stream).unwrap();
-    w.write_batch(&b2, &mut stream).unwrap();
-    w.finish(&mut stream).unwrap();
+    let (stream, _) = write_arrow_with_schema(schema, &[&b0, &b1, &b2], ArrowFormat::Stream);
 
     // Streaming with dropped batches (no Arc clone amplification):
     // 1) Budget 16,600 allows b0 (16,384 B) but MUST reject b1 because d0's new validity bitmap
@@ -3344,21 +2893,7 @@ fn arrow_delta_dict_validity_growth_preserves_live_dict_budget() {
 fn arrow_delta_dict_many_single_row_null_deltas_and_retained_clone_budget() {
     let schema = ArrowSchema {
         big_endian: false,
-        fields: vec![ArrowField {
-            name: "n".into(),
-            data_type: ArrowType::Int32,
-            nullable: true,
-            dictionary: Some(ArrowDictEncoding {
-                id: 0,
-                index_bit_width: 32,
-                index_signed: true,
-                is_ordered: false,
-            }),
-        }],
-    };
-    let lt = LogicalType::Dict {
-        key_bits: 32,
-        value_type: Box::new(LogicalType::Int32),
+        fields: vec![arrow_dict_field("n", ArrowType::Int32, 0, 32, true)],
     };
 
     // Start with a 1,024-entry nullable dictionary (4 KiB + 128 B validity), then emit 32
@@ -3366,12 +2901,7 @@ fn arrow_delta_dict_many_single_row_null_deltas_and_retained_clone_budget() {
     let mut vals: Vec<i32> = (0..1_024i32).collect();
     let mut bm = ValidityBitmap::all_valid(1_024);
     bm.set_null(0);
-    let mut stream = Vec::new();
-    let mut w = ArrowBatchWriter::new(ArrowWriteOptions {
-        format: ArrowFormat::Stream,
-        ..ArrowWriteOptions::default()
-    });
-    w.begin_arrow_schema(schema, &mut stream).unwrap();
+    let mut batches = Vec::with_capacity(32);
     for step in 0..32usize {
         let dcol = Arc::new(ColumnVector::with_validity(
             LogicalType::Int32,
@@ -3379,22 +2909,16 @@ fn arrow_delta_dict_many_single_row_null_deltas_and_retained_clone_budget() {
             Some(bm.clone()),
         ));
         let idx = (vals.len() - 1) as u32;
-        let b = OwnedBatch::dense(
-            vec![ColumnVector::new(
-                lt.clone(),
-                ColumnData::Dictionary {
-                    keys: DictKeys::U32(vec![idx]),
-                    values: dcol,
-                },
-            )],
+        batches.push(OwnedBatch::dense(
+            vec![col_dict_u32(vec![idx], dcol)],
             1,
             step as u64,
-        );
-        w.write_batch(&b, &mut stream).unwrap();
+        ));
         vals.push(1_024 + step as i32);
         bm.push(step % 2 == 0);
     }
-    w.finish(&mut stream).unwrap();
+    let brefs: Vec<&VectorBatch<'_>> = batches.iter().collect();
+    let (stream, _) = write_arrow_with_schema(schema, &brefs, ArrowFormat::Stream);
 
     // Streaming reader dropping each batch keeps `Arc::strong_count == 1`, mutating the validity
     // bitmap in place with zero clones under a tight 16 KiB cap.
@@ -3418,15 +2942,10 @@ fn arrow_delta_dict_many_single_row_null_deltas_and_retained_clone_budget() {
 
     // `read_arrow_stream` retains every `OwnedBatch`, forcing `Arc::make_mut` to clone ~4.2 KiB
     // on each of the 31 deltas (~130 KiB cumulative) -> rejected under a 32 KiB cap!
-    let err = read_arrow_stream(
-        stream.as_slice(),
-        ArrowReadOptions {
-            max_buffer_bytes: 32 * 1024,
-            ..Default::default()
-        },
-    )
-    .unwrap_err();
-    assert!(matches!(err, ArrowError::OutOfMemory));
+    assert!(matches!(
+        read_stream_with_cap(&stream, 32 * 1024),
+        Err(ArrowError::OutOfMemory)
+    ));
 }
 
 #[test]
@@ -3652,12 +3171,12 @@ fn arrow_scattered_projection_avoids_unprojected_reads_and_late_materializes_pre
         let tag_refs: Vec<Option<&str>> = tags.iter().map(|o| o.as_deref()).collect();
         OwnedBatch {
             columns: vec![
-                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(ids)),
-                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(cats)),
+                col_i64(ids),
+                col_i64(cats),
                 make_sv_col(&pad_a),
-                ColumnVector::new(LogicalType::Float64, ColumnData::FlatF64(vals)),
-                ColumnVector::new(LogicalType::Float64, ColumnData::FlatF64(pad_b)),
-                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(pad_c)),
+                col_f64(vals),
+                col_f64(pad_b),
+                col_i64(pad_c),
                 make_sv_col(&tag_refs),
             ],
             sel: None,
@@ -3797,10 +3316,42 @@ fn arrow_scattered_projection_avoids_unprojected_reads_and_late_materializes_pre
 }
 
 #[cfg(feature = "fmt-json")]
+type NdjsonTranscoder<'a, E> = &'a dyn Fn(&[u8], &mut Vec<u8>) -> Result<u64, E>;
+
+#[cfg(feature = "fmt-json")]
+fn assert_zero_tape_ndjson_parity<E: core::fmt::Debug>(
+    encoded: &[u8],
+    parse_each: impl Fn(
+        &[u8],
+        &mut dyn FnMut(&TreeTape<'_>, Option<&TreeFacts>) -> Result<(), E>,
+    ) -> Result<(), E>,
+    stream_to_ndjson: impl Fn(&[u8], &mut Vec<u8>) -> Result<u64, E>,
+    parallel_to_ndjson: Option<NdjsonTranscoder<'_, E>>,
+) {
+    use stury::formats::json::write::JsonWriter;
+    let mut ref_json = Vec::new();
+    let mut jw = JsonWriter::new(FormatId::Ndjson, crate::common::compact_write_opts()).unwrap();
+    parse_each(encoded, &mut |tape, facts| {
+        jw.write_tree(tape, facts, &mut ref_json).unwrap();
+        Ok(())
+    })
+    .unwrap();
+    let mut stream_json = Vec::new();
+    let js_n = stream_to_ndjson(encoded, &mut stream_json).unwrap();
+    assert_eq!(js_n as usize, stream_json.len());
+    assert_eq!(stream_json, ref_json);
+    if let Some(par_fn) = parallel_to_ndjson {
+        let mut par_json = Vec::new();
+        let jp_n = par_fn(encoded, &mut par_json).unwrap();
+        assert_eq!(jp_n as usize, par_json.len());
+        assert_eq!(par_json, ref_json);
+    }
+}
+
+#[cfg(feature = "fmt-json")]
 #[test]
 fn cbor_zero_tape_stream_and_parallel_transcode_parity_and_dos() {
     use stury::formats::cbor::CborEncodeSink;
-    use stury::formats::json::write::JsonWriter;
     use stury::host::AtomicCancelToken;
 
     // Build a >200 KiB multi-record NDJSON corpus exercising all JSON types, escapes,
@@ -3817,7 +3368,6 @@ fn cbor_zero_tape_stream_and_parallel_transcode_parity_and_dos() {
         ndjson.extend_from_slice(line.as_bytes());
     }
     assert!(ndjson.len() > 200 * 1024);
-
     let exec = ThreadPoolExecutor::new(4);
 
     for det in [false, true] {
@@ -3835,60 +3385,43 @@ fn cbor_zero_tape_stream_and_parallel_transcode_parity_and_dos() {
             stury::formats::json::parse(line, &mut sink).unwrap();
         }
         cw.finish(&mut ref_cbor).unwrap();
-        let sink_cbor = sink.finish().unwrap();
-        assert_eq!(sink_cbor, ref_cbor, "CborEncodeSink mismatch (det={det})");
+        assert_eq!(
+            sink.finish().unwrap(),
+            ref_cbor,
+            "CborEncodeSink mismatch (det={det})"
+        );
 
-        // Decode CBOR back to NDJSON and compare byte-for-byte against parse_stream_each + JsonWriter.
-        let mut ref_json = Vec::new();
-        let mut jw =
-            JsonWriter::new(FormatId::Ndjson, crate::common::compact_write_opts()).unwrap();
-        cbor::parse_stream_each::<CborError>(&ref_cbor, |tape, facts| {
-            jw.write_tree(tape, facts, &mut ref_json).unwrap();
-            Ok(())
-        })
-        .unwrap();
-
-        let mut stream_json = Vec::new();
-        let js_n = cbor::cbor_to_ndjson_stream(&ref_cbor, CborOptions::default(), &mut stream_json)
-            .unwrap();
-        assert_eq!(js_n as usize, stream_json.len());
-        assert_eq!(stream_json, ref_json, "cbor_to_ndjson_stream mismatch");
-
-        let mut par_json = Vec::new();
-        let jp_n = cbor::cbor_to_ndjson_parallel(
+        let par_fn = |b: &[u8], out: &mut Vec<u8>| {
+            cbor::cbor_to_ndjson_parallel(b, CborOptions::default(), &exec, &NeverCancel, out)
+        };
+        assert_zero_tape_ndjson_parity::<CborError>(
             &ref_cbor,
-            CborOptions::default(),
-            &exec,
-            &NeverCancel,
-            &mut par_json,
-        )
-        .unwrap();
-        assert_eq!(jp_n as usize, par_json.len());
-        assert_eq!(par_json, ref_json, "cbor_to_ndjson_parallel mismatch");
+            |b, cb| cbor::parse_stream_each(b, cb),
+            |b, out| cbor::cbor_to_ndjson_stream(b, CborOptions::default(), out),
+            Some(&par_fn),
+        );
     }
 
     // Special CBOR items (Tags 0, 1, 2, 3, 4, 24, bytes, indefinite str, non-string & container keys, NaN).
     let mut special = Vec::new();
-    special.extend_from_slice(&hex(
+    for h in [
         "c0 74 32 30 31 33 2d 30 33 2d 32 31 54 32 30 3a 30 34 3a 30 30 5a",
-    ));
-    special.extend_from_slice(&hex("c1 1a 51 4b 67 b0"));
-    special.extend_from_slice(&hex("c2 49 01 00 00 00 00 00 00 00 00"));
-    special.extend_from_slice(&hex("c4 82 21 19 6a b3"));
-    special.extend_from_slice(&hex("d8 18 43 82 01 02"));
-    special.extend_from_slice(&hex("7f 65 73 74 72 65 61 64 6d 69 6e 67 ff"));
-    special.extend_from_slice(&hex("a2 01 61 61 f9 7e 00 f9 7c 00"));
-    special.extend_from_slice(&hex("a1 82 01 02 61 76"));
-    let mut ref_spec = Vec::new();
-    let mut jw = JsonWriter::new(FormatId::Ndjson, crate::common::compact_write_opts()).unwrap();
-    cbor::parse_stream_each::<CborError>(&special, |tape, facts| {
-        jw.write_tree(tape, facts, &mut ref_spec).unwrap();
-        Ok(())
-    })
-    .unwrap();
-    let mut got_spec = Vec::new();
-    cbor::cbor_to_ndjson_stream(&special, CborOptions::default(), &mut got_spec).unwrap();
-    assert_eq!(got_spec, ref_spec);
+        "c1 1a 51 4b 67 b0",
+        "c2 49 01 00 00 00 00 00 00 00 00",
+        "c4 82 21 19 6a b3",
+        "d8 18 43 82 01 02",
+        "7f 65 73 74 72 65 61 64 6d 69 6e 67 ff",
+        "a2 01 61 61 f9 7e 00 f9 7c 00",
+        "a1 82 01 02 61 76",
+    ] {
+        special.extend_from_slice(&hex(h));
+    }
+    assert_zero_tape_ndjson_parity::<CborError>(
+        &special,
+        |b, cb| cbor::parse_stream_each(b, cb),
+        |b, out| cbor::cbor_to_ndjson_stream(b, CborOptions::default(), out),
+        None,
+    );
 
     // Adversarial DoS / malformed / deterministic duplicate key / cancellation guards.
     let deep = vec![0x81u8; 300];
@@ -3938,7 +3471,6 @@ fn cbor_zero_tape_stream_and_parallel_transcode_parity_and_dos() {
 #[cfg(feature = "fmt-json")]
 #[test]
 fn msgpack_zero_tape_stream_and_parallel_transcode_parity_and_dos() {
-    use stury::formats::json::write::JsonWriter;
     use stury::formats::msgpack::MsgPackEncodeSink;
     use stury::host::AtomicCancelToken;
 
@@ -3970,55 +3502,46 @@ fn msgpack_zero_tape_stream_and_parallel_transcode_parity_and_dos() {
             stury::formats::json::parse(line, &mut sink).unwrap();
         }
         mw.finish(&mut ref_mp).unwrap();
-        let sink_mp = sink.finish().unwrap();
         assert_eq!(
-            sink_mp, ref_mp,
+            sink.finish().unwrap(),
+            ref_mp,
             "MsgPackEncodeSink mismatch (sort={sort_keys})"
         );
 
-        let mut ref_json = Vec::new();
-        let mut jw =
-            JsonWriter::new(FormatId::Ndjson, crate::common::compact_write_opts()).unwrap();
-        msgpack::parse_stream_each::<MsgPackError>(&ref_mp, |tape, facts| {
-            jw.write_tree(tape, facts, &mut ref_json).unwrap();
-            Ok(())
-        })
-        .unwrap();
-
-        let mut stream_json = Vec::new();
-        msgpack::msgpack_to_ndjson_stream(&ref_mp, MsgPackOptions::default(), &mut stream_json)
-            .unwrap();
-        assert_eq!(stream_json, ref_json);
-
-        let mut par_json = Vec::new();
-        msgpack::msgpack_to_ndjson_parallel(
+        let par_fn = |b: &[u8], out: &mut Vec<u8>| {
+            msgpack::msgpack_to_ndjson_parallel(
+                b,
+                MsgPackOptions::default(),
+                &exec,
+                &NeverCancel,
+                out,
+            )
+        };
+        assert_zero_tape_ndjson_parity::<MsgPackError>(
             &ref_mp,
-            MsgPackOptions::default(),
-            &exec,
-            &NeverCancel,
-            &mut par_json,
-        )
-        .unwrap();
-        assert_eq!(par_json, ref_json);
+            |b, cb| msgpack::parse_stream_each(b, cb),
+            |b, out| msgpack::msgpack_to_ndjson_stream(b, MsgPackOptions::default(), out),
+            Some(&par_fn),
+        );
     }
 
     // Special MsgPack items: ext -1 timestamps, app ext, bin, non-string & container keys.
     let mut special = Vec::new();
-    special.extend_from_slice(&hex("d6 ff 51 4b 67 b0"));
-    special.extend_from_slice(&hex("c7 03 07 aa bb cc"));
-    special.extend_from_slice(&hex("c4 03 00 ff 80"));
-    special.extend_from_slice(&hex("81 01 a2 6f 6b"));
-    special.extend_from_slice(&hex("81 92 01 02 a1 76"));
-    let mut ref_spec = Vec::new();
-    let mut jw = JsonWriter::new(FormatId::Ndjson, crate::common::compact_write_opts()).unwrap();
-    msgpack::parse_stream_each::<MsgPackError>(&special, |tape, facts| {
-        jw.write_tree(tape, facts, &mut ref_spec).unwrap();
-        Ok(())
-    })
-    .unwrap();
-    let mut got_spec = Vec::new();
-    msgpack::msgpack_to_ndjson_stream(&special, MsgPackOptions::default(), &mut got_spec).unwrap();
-    assert_eq!(got_spec, ref_spec);
+    for h in [
+        "d6 ff 51 4b 67 b0",
+        "c7 03 07 aa bb cc",
+        "c4 03 00 ff 80",
+        "81 01 a2 6f 6b",
+        "81 92 01 02 a1 76",
+    ] {
+        special.extend_from_slice(&hex(h));
+    }
+    assert_zero_tape_ndjson_parity::<MsgPackError>(
+        &special,
+        |b, cb| msgpack::parse_stream_each(b, cb),
+        |b, out| msgpack::msgpack_to_ndjson_stream(b, MsgPackOptions::default(), out),
+        None,
+    );
 
     // Adversarial & cancellation guards.
     assert!(matches!(

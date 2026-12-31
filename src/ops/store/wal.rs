@@ -715,7 +715,7 @@ impl WalCommitBatch {
                 usize::from(c.u16("pk")?),
                 wire_usize(u64::from(c.u32("vl")?), DbError::OutOfMemory)?,
             );
-            let (pk, val) = (c.bytes(pk_len, "pkb")?, c.bytes(val_len, "vb")?);
+            let (pk, val) = (c.slice(pk_len, "pkb")?, c.slice(val_len, "vb")?);
             match tag {
                 WAL_OP_PUT_INLINE => ops.push(WalOp::PutInline(tid, copy_vec(pk)?, copy_vec(val)?)),
                 WAL_OP_PUT_VLOG_PTR => {
@@ -810,39 +810,20 @@ mod tests {
     use crate::model::columnar::LogicalType;
     use crate::ops::store::test_vfs::MemStoreVfs;
     use crate::ops::store::wire::compute_masked_crc;
-    use crate::ops::store::{ColumnSpec, SegmentKind};
+    use crate::ops::store::{ColumnSpec, IndexDef, IndexKind, SegmentKind};
     use alloc::string::String;
     use alloc::vec;
 
-    fn append_rec(
-        w: &mut BlockLogWriter,
-        payload: &[u8],
-        flags: u8,
-        lz4: bool,
-    ) -> Result<u64, DbError> {
-        w.append_record_with_crc(payload, flags, lz4, None)
+    fn col(name: &str, logical_type: LogicalType, nullable: bool) -> ColumnSpec {
+        ColumnSpec {
+            name: String::from(name),
+            logical_type,
+            nullable,
+        }
     }
 
-    fn append_checkpoint_barrier(w: &mut BlockLogWriter, payload: &[u8]) -> Result<u64, DbError> {
-        let need = WAL_HEADER_LEN + payload.len();
-        let mut staged = Vec::new();
-        let mut cur_block_off = w.block_off;
-        let rem = WAL_BLOCK_SIZE - cur_block_off;
-        if rem < need {
-            staged.resize(staged.len() + rem, 0);
-            cur_block_off = 0;
-        }
-        staged.extend_from_slice(&FragmentHeader::encode_with_payload(
-            RecType::CheckpointBarrier,
-            0,
-            w.segment_id,
-            payload,
-        ));
-        staged.extend_from_slice(payload);
-        w.file.write_all_at(w.offset, &staged)?;
-        w.offset += staged.len() as u64;
-        w.block_off = (cur_block_off + need) % WAL_BLOCK_SIZE;
-        Ok(w.offset)
+    fn append_rec(w: &mut BlockLogWriter, payload: &[u8], flags: u8, lz4: bool) -> u64 {
+        w.append_record_with_crc(payload, flags, lz4, None).unwrap()
     }
 
     #[test]
@@ -851,9 +832,8 @@ mod tests {
         let name = SegmentKind::Wal.file_name(7);
         let mut w = BlockLogWriter::create(&vfs, &name, 7).unwrap();
 
-        let pad_target = WAL_BLOCK_SIZE - WAL_HEADER_LEN - 10;
-        let rec1 = vec![0x41u8; pad_target];
-        append_rec(&mut w, &rec1, 0, false).unwrap();
+        let rec1 = vec![0x41u8; WAL_BLOCK_SIZE - WAL_HEADER_LEN - 10];
+        append_rec(&mut w, &rec1, 0, false);
         assert_eq!(w.len() as usize, WAL_BLOCK_SIZE - 10);
 
         let rec2_len = if cfg!(miri) {
@@ -861,38 +841,49 @@ mod tests {
         } else {
             WAL_BLOCK_SIZE * 2 + 5000
         };
-        let mut rec2 = Vec::with_capacity(rec2_len);
-        for i in 0..rec2_len {
-            rec2.push(((i / 16) & 0xFF) as u8);
-        }
-        append_rec(&mut w, &rec2, WAL_FLAG_HAS_VLOG_PTRS, true).unwrap();
+        let rec2: Vec<u8> = (0..rec2_len).map(|i| ((i / 16) & 0xFF) as u8).collect();
+        append_rec(&mut w, &rec2, WAL_FLAG_HAS_VLOG_PTRS, true);
 
         let rec3_len = if cfg!(miri) {
             WAL_BLOCK_SIZE + 256
         } else {
             WAL_BLOCK_SIZE * 2 + 123
         };
-        let mut rec3 = Vec::with_capacity(rec3_len);
         let mut s = 0x1234_5678u32;
-        for _ in 0..rec3_len {
-            s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            rec3.push((s >> 24) as u8);
-        }
-        append_rec(&mut w, &rec3, 0, false).unwrap();
-        append_checkpoint_barrier(&mut w, &42u64.to_le_bytes()).unwrap();
+        let rec3: Vec<u8> = (0..rec3_len)
+            .map(|_| {
+                s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (s >> 24) as u8
+            })
+            .collect();
+        append_rec(&mut w, &rec3, 0, false);
+
+        // Append a CheckpointBarrier record inline (skipping remaining block tail if needed).
+        let barrier_pay = 42u64.to_le_bytes();
+        let need = WAL_HEADER_LEN + barrier_pay.len();
+        let rem = WAL_BLOCK_SIZE - w.block_off;
+        let mut staged = vec![0u8; if rem < need { rem } else { 0 }];
+        staged.extend_from_slice(&FragmentHeader::encode_with_payload(
+            RecType::CheckpointBarrier,
+            0,
+            w.segment_id,
+            &barrier_pay,
+        ));
+        staged.extend_from_slice(&barrier_pay);
+        w.file.write_all_at(w.offset, &staged).unwrap();
+        w.offset += staged.len() as u64;
         w.sync_data().unwrap();
         let expected_len = w.len();
         drop(w);
 
         let ro = vfs.open_read_only(&name).unwrap();
         let scan = scan_block_log(ro.as_ref(), 7, false).unwrap();
-        assert!(!scan.had_torn_tail);
-        assert_eq!(scan.valid_len, expected_len);
-        assert_eq!(scan.records.len(), 3);
-        assert_eq!(scan.records[0].0, rec1);
-        assert_eq!(scan.records[1].0, rec2);
+        assert!(!scan.had_torn_tail && scan.valid_len == expected_len && scan.records.len() == 3);
+        assert_eq!(
+            (&scan.records[0].0, &scan.records[1].0, &scan.records[2].0),
+            (&rec1, &rec2, &rec3)
+        );
         assert_ne!(scan.records[1].1 & WAL_FLAG_HAS_VLOG_PTRS, 0);
-        assert_eq!(scan.records[2].0, rec3);
     }
 
     #[test]
@@ -900,38 +891,42 @@ mod tests {
         let vfs = MemStoreVfs::new();
         let name = SegmentKind::Wal.file_name(10);
         let mut w = BlockLogWriter::create(&vfs, &name, 10).unwrap();
-        let end1 = append_rec(&mut w, b"record-one", 0, false).unwrap();
-        let end2 = append_rec(&mut w, b"record-two", 0, false).unwrap();
-        let _end3 = append_rec(&mut w, b"record-three", 0, false).unwrap();
+        let end1 = append_rec(&mut w, b"record-one", 0, false);
+        let end2 = append_rec(&mut w, b"record-two", 0, false);
+        append_rec(&mut w, b"record-three", 0, false);
         drop(w);
-
         let full = vfs.raw_bytes(&name).unwrap();
 
-        let mut torn = full[..full.len() - 4].to_vec();
-        vfs.overwrite_raw(&name, torn.clone());
+        let check_torn = |bytes: Vec<u8>, exp_len: u64, exp_cnt: usize| {
+            vfs.overwrite_raw(&name, bytes);
+            let ro = vfs.open_read_only(&name).unwrap();
+            let s = scan_block_log(ro.as_ref(), 10, true).unwrap();
+            assert!(s.had_torn_tail && s.valid_len == exp_len && s.records.len() == exp_cnt);
+        };
+
+        check_torn(full[..full.len() - 4].to_vec(), end2, 2);
         let ro = vfs.open_read_only(&name).unwrap();
-        let s = scan_block_log(ro.as_ref(), 10, true).unwrap();
-        assert!(s.had_torn_tail);
-        assert_eq!(s.valid_len, end2);
-        assert_eq!(s.records.len(), 2);
         assert!(matches!(
             scan_block_log(ro.as_ref(), 10, false),
             Err(DbError::CorruptWalInterior(_))
         ));
 
-        torn = full[..end2 as usize].to_vec();
-        torn.resize(WAL_BLOCK_SIZE, 0);
-        let stale_hdr = FragmentHeader::encode_with_payload(RecType::Full, 0, 9, b"stale");
-        torn.extend_from_slice(&stale_hdr);
-        torn.extend_from_slice(b"stale");
-        vfs.overwrite_raw(&name, torn);
-        let ro = vfs.open_read_only(&name).unwrap();
-        let s = scan_block_log(ro.as_ref(), 10, true).unwrap();
-        assert!(s.had_torn_tail);
-        assert_eq!(s.valid_len, end2);
-        assert_eq!(s.records.len(), 2);
+        let mut stale = full[..end2 as usize].to_vec();
+        stale.resize(WAL_BLOCK_SIZE, 0);
+        stale.extend_from_slice(&FragmentHeader::encode_with_payload(
+            RecType::Full,
+            0,
+            9,
+            b"stale",
+        ));
+        stale.extend_from_slice(b"stale");
+        check_torn(stale, end2, 2);
 
-        let mut interior = full.clone();
+        let mut ztail = full[..end1 as usize].to_vec();
+        ztail.resize(end1 as usize + 64, 0);
+        check_torn(ztail, end1, 1);
+
+        let mut interior = full;
         interior[WAL_HEADER_LEN + 2] ^= 0x80;
         vfs.overwrite_raw(&name, interior);
         let ro = vfs.open_read_only(&name).unwrap();
@@ -939,33 +934,16 @@ mod tests {
             scan_block_log(ro.as_ref(), 10, true),
             Err(DbError::CorruptWalInterior(_))
         ));
-
-        let mut ztail = full[..end1 as usize].to_vec();
-        ztail.resize(end1 as usize + 64, 0);
-        vfs.overwrite_raw(&name, ztail);
-        let ro = vfs.open_read_only(&name).unwrap();
-        let s = scan_block_log(ro.as_ref(), 10, true).unwrap();
-        assert!(s.had_torn_tail);
-        assert_eq!(s.valid_len, end1);
-        assert_eq!(s.records.len(), 1);
     }
 
     #[test]
-    fn wal_commit_batch_roundtrip_future_tag_skip_and_rollover() {
+    fn wal_commit_batch_roundtrip_ddl_future_tag_skip_and_rollover() {
         let def = TableDef {
             table_id: 1,
             name: String::from("users"),
             columns: vec![
-                ColumnSpec {
-                    name: String::from("id"),
-                    logical_type: LogicalType::Int64,
-                    nullable: false,
-                },
-                ColumnSpec {
-                    name: String::from("bio"),
-                    logical_type: LogicalType::Utf8,
-                    nullable: true,
-                },
+                col("id", LogicalType::Int64, false),
+                col("bio", LogicalType::Utf8, true),
             ],
             pk_cols: vec![0],
         };
@@ -975,6 +953,22 @@ mod tests {
             prev_commit_seq_low32: 11,
             ops: vec![
                 WalOp::CreateTable(def),
+                WalOp::CreateIndex(IndexDef {
+                    index_id: 3,
+                    table_id: 1,
+                    name: String::from("u_email"),
+                    cols: vec![1, 2],
+                    kind: IndexKind::Unique,
+                    col_weights: Vec::new(),
+                }),
+                WalOp::CreateIndex(IndexDef {
+                    index_id: 4,
+                    table_id: 1,
+                    name: String::from("fts_body"),
+                    cols: vec![2],
+                    kind: IndexKind::Search,
+                    col_weights: vec![32],
+                }),
                 WalOp::PutInline(1, b"k1".to_vec(), b"row1".to_vec()),
                 WalOp::PutVLogPtr(
                     1,
@@ -987,104 +981,14 @@ mod tests {
                     },
                 ),
                 WalOp::DeleteKey(1, b"k1".to_vec()),
-                WalOp::DropTable(1),
-            ],
-        };
-        fn encode_via_streaming(batch: &WalCommitBatch) -> (Vec<u8>, bool) {
-            let mut enc = WalBatchEncoder::new(
-                batch.tx_id,
-                batch.commit_seq,
-                batch.prev_commit_seq_low32,
-                256,
-            )
-            .unwrap();
-            for op in &batch.ops {
-                match op {
-                    WalOp::PutInline(tid, uk, rb) => enc.put_inline(*tid, uk, rb).unwrap(),
-                    WalOp::PutVLogPtr(tid, uk, p) => enc.put_vlog_ptr(*tid, uk, *p).unwrap(),
-                    WalOp::DeleteKey(tid, uk) => enc.delete_key(*tid, uk).unwrap(),
-                    WalOp::CreateTable(def) => enc.create_table(def).unwrap(),
-                    WalOp::DropTable(tid) => enc.drop_table(*tid).unwrap(),
-                    WalOp::CreateIndex(def) => enc.create_index(def).unwrap(),
-                    WalOp::DropIndex { table_id, index_id } => {
-                        enc.drop_index(*table_id, *index_id).unwrap()
-                    }
-                }
-            }
-            enc.finish()
-        }
-
-        let (enc_init, has_vlog) = encode_via_streaming(&batch);
-        let mut enc = enc_init.clone();
-        assert_eq!(WalCommitBatch::decode(&enc).unwrap(), batch);
-
-        let orig_count = u32::from_le_bytes(enc[24..28].as_chunks::<4>().0[0]);
-        enc[24..28].copy_from_slice(&(orig_count + 1).to_le_bytes());
-        write_wal_op_envelope(&mut enc, 0x81, 99, b"fpk", b"future-payload").unwrap();
-        assert_eq!(WalCommitBatch::decode(&enc).unwrap(), batch);
-
-        let mut bad_op = enc_init.clone();
-        let orig = u32::from_le_bytes(bad_op[24..28].as_chunks::<4>().0[0]);
-        bad_op[24..28].copy_from_slice(&(orig + 1).to_le_bytes());
-        write_wal_op_envelope(&mut bad_op, 0x7F, 1, b"", b"").unwrap();
-        assert!(matches!(
-            WalCommitBatch::decode(&bad_op),
-            Err(DbError::CorruptWalInterior(_))
-        ));
-
-        let vfs = MemStoreVfs::new();
-        let wname = SegmentKind::Wal.file_name(3);
-        let mut ww = BlockLogWriter::create(&vfs, &wname, 3).unwrap();
-        let ro_empty = vfs.open_read_only(&wname).unwrap();
-        let s_empty = scan_block_log(ro_empty.as_ref(), 3, false).unwrap();
-        assert!(s_empty.records.is_empty());
-        assert_eq!(s_empty.valid_len, 0);
-        assert!(!s_empty.had_torn_tail);
-
-        ww.append_encoded_batch(&enc_init, has_vlog, true, false)
-            .unwrap();
-        ww.append_encoded_batch(&enc_init, has_vlog, true, true)
-            .unwrap();
-        let ro = vfs.open_read_only(&wname).unwrap();
-        let scanned = scan_block_log(ro.as_ref(), 3, false).unwrap();
-        assert_eq!(scanned.records.len(), 2);
-        assert_eq!(
-            WalCommitBatch::decode(&scanned.records[0].0).unwrap(),
-            batch
-        );
-    }
-
-    #[test]
-    fn wal_create_and_drop_index_ddl_roundtrip() {
-        use crate::ops::store::{IndexDef, IndexKind};
-        let batch = WalCommitBatch {
-            tx_id: 7,
-            commit_seq: 12,
-            prev_commit_seq_low32: 11,
-            ops: alloc::vec![
-                WalOp::CreateIndex(IndexDef {
-                    index_id: 3,
-                    table_id: 1,
-                    name: String::from("u_email"),
-                    cols: alloc::vec![1, 2],
-                    kind: IndexKind::Unique,
-                    col_weights: Vec::new(),
-                }),
-                WalOp::CreateIndex(IndexDef {
-                    index_id: 4,
-                    table_id: 1,
-                    name: String::from("fts_body"),
-                    cols: alloc::vec![2],
-                    kind: IndexKind::Search,
-                    col_weights: alloc::vec![32],
-                }),
                 WalOp::DropIndex {
                     table_id: 1,
                     index_id: 3,
                 },
+                WalOp::DropTable(1),
             ],
         };
-        let mut wbe = WalBatchEncoder::new(
+        let mut enc = WalBatchEncoder::new(
             batch.tx_id,
             batch.commit_seq,
             batch.prev_commit_seq_low32,
@@ -1093,14 +997,52 @@ mod tests {
         .unwrap();
         for op in &batch.ops {
             match op {
-                WalOp::CreateIndex(def) => wbe.create_index(def).unwrap(),
+                WalOp::PutInline(tid, uk, rb) => enc.put_inline(*tid, uk, rb).unwrap(),
+                WalOp::PutVLogPtr(tid, uk, p) => enc.put_vlog_ptr(*tid, uk, *p).unwrap(),
+                WalOp::DeleteKey(tid, uk) => enc.delete_key(*tid, uk).unwrap(),
+                WalOp::CreateTable(def) => enc.create_table(def).unwrap(),
+                WalOp::DropTable(tid) => enc.drop_table(*tid).unwrap(),
+                WalOp::CreateIndex(def) => enc.create_index(def).unwrap(),
                 WalOp::DropIndex { table_id, index_id } => {
-                    wbe.drop_index(*table_id, *index_id).unwrap()
+                    enc.drop_index(*table_id, *index_id).unwrap()
                 }
-                _ => unreachable!(),
             }
         }
-        let (enc, _) = wbe.finish();
-        assert_eq!(WalCommitBatch::decode(&enc).unwrap(), batch);
+        let (enc_init, has_vlog) = enc.finish();
+        assert_eq!(WalCommitBatch::decode(&enc_init).unwrap(), batch);
+
+        let with_extra = |tag: u8, tid: u32, pk: &[u8], pay: &[u8]| {
+            let mut b = enc_init.clone();
+            let cnt = u32::from_le_bytes(b[24..28].as_chunks::<4>().0[0]);
+            b[24..28].copy_from_slice(&(cnt + 1).to_le_bytes());
+            write_wal_op_envelope(&mut b, tag, tid, pk, pay).unwrap();
+            b
+        };
+        assert_eq!(
+            WalCommitBatch::decode(&with_extra(0x81, 99, b"fpk", b"future-payload")).unwrap(),
+            batch
+        );
+        assert!(matches!(
+            WalCommitBatch::decode(&with_extra(0x7F, 1, b"", b"")),
+            Err(DbError::CorruptWalInterior(_))
+        ));
+
+        let (vfs, wname) = (MemStoreVfs::new(), SegmentKind::Wal.file_name(3));
+        let mut ww = BlockLogWriter::create(&vfs, &wname, 3).unwrap();
+        let s_empty =
+            scan_block_log(vfs.open_read_only(&wname).unwrap().as_ref(), 3, false).unwrap();
+        assert!(s_empty.records.is_empty() && s_empty.valid_len == 0 && !s_empty.had_torn_tail);
+
+        ww.append_encoded_batch(&enc_init, has_vlog, true, false)
+            .unwrap();
+        ww.append_encoded_batch(&enc_init, has_vlog, true, true)
+            .unwrap();
+        let scanned =
+            scan_block_log(vfs.open_read_only(&wname).unwrap().as_ref(), 3, false).unwrap();
+        assert_eq!(scanned.records.len(), 2);
+        assert_eq!(
+            WalCommitBatch::decode(&scanned.records[0].0).unwrap(),
+            batch
+        );
     }
 }

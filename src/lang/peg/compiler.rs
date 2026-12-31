@@ -20,24 +20,9 @@ const fn sem(o: usize, m: &'static str) -> CompileError {
     CompileError::new(o, CompileErrorKind::Semantic, m)
 }
 
-fn for_each_child(n: &AstNode, f: &mut impl FnMut(&AstNode)) {
-    match &n.kind {
-        AstKind::Seq(v) | AstKind::Choice(v) => v.iter().for_each(f),
-        AstKind::Repeat(c, _, _)
-        | AstKind::And(c)
-        | AstKind::Not(c)
-        | AstKind::Obj(c)
-        | AstKind::Arr(c)
-        | AstKind::Capture(c)
-        | AstKind::Field(_, c, _, _)
-        | AstKind::Coerce(c, _) => f(c),
-        _ => {}
-    }
-}
-
 fn any_child(n: &AstNode, f: &mut impl FnMut(&AstNode) -> bool) -> bool {
     let mut hit = false;
-    for_each_child(n, &mut |c| {
+    n.for_each_child(&mut |c| {
         if !hit {
             hit = f(c);
         }
@@ -169,27 +154,20 @@ pub(super) fn compile_ast(
 }
 
 fn resolve_calls(n: &mut AstNode, names: &[String]) -> Result<(), CompileError> {
-    match &mut n.kind {
-        AstKind::Call(name, id) => {
-            *id = names
-                .iter()
-                .position(|r| r == name)
-                .ok_or_else(|| sem(n.offset, "undefined PEG rule"))? as u16;
-            Ok(())
-        }
-        AstKind::Seq(v) | AstKind::Choice(v) => {
-            v.iter_mut().try_for_each(|c| resolve_calls(c, names))
-        }
-        AstKind::Repeat(c, _, _)
-        | AstKind::And(c)
-        | AstKind::Not(c)
-        | AstKind::Obj(c)
-        | AstKind::Arr(c)
-        | AstKind::Capture(c)
-        | AstKind::Field(_, c, _, _)
-        | AstKind::Coerce(c, _) => resolve_calls(c, names),
-        _ => Ok(()),
+    if let AstKind::Call(name, id) = &mut n.kind {
+        *id = names
+            .iter()
+            .position(|r| r == name)
+            .ok_or_else(|| sem(n.offset, "undefined PEG rule"))? as u16;
+        return Ok(());
     }
+    let mut err = None;
+    n.for_each_child_mut(&mut |c| {
+        if err.is_none() {
+            err = resolve_calls(c, names).err();
+        }
+    });
+    err.map_or(Ok(()), Err)
 }
 
 struct FirstCtx<'a> {
@@ -412,7 +390,7 @@ fn collect_leading(n: &AstNode, lex: bool, skip_rule: Option<u16>, out: &mut Vec
                 out.push((sr, n.offset));
             }
         }
-        _ => for_each_child(n, &mut |c| collect_leading(c, lex, skip_rule, out)),
+        _ => n.for_each_child(&mut |c| collect_leading(c, lex, skip_rule, out)),
     }
 }
 
@@ -441,7 +419,7 @@ fn check_empty_loops(n: &AstNode) -> Result<(), CompileError> {
         return Err(sem(n.offset, "nullable repetition body is forbidden"));
     }
     let mut err = None;
-    for_each_child(n, &mut |c| {
+    n.for_each_child(&mut |c| {
         if err.is_none() {
             err = check_empty_loops(c).err();
         }
@@ -474,7 +452,7 @@ fn assign_selective_memo(g: &AstGrammar) -> (Vec<Option<u8>>, u8) {
             ich[id as usize] += u32::from(ch);
         }
         let nc = ch || matches!(n.kind, AstKind::Choice(_));
-        for_each_child(n, &mut |c| walk(c, nc, tot, ich));
+        n.for_each_child(&mut |c| walk(c, nc, tot, ich));
     }
     g.rules
         .iter()

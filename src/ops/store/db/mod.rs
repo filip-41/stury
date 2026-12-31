@@ -987,22 +987,11 @@ impl<'a> StoreRead<'a> {
                 let (_, pay, _) = read_vlog_frame_with_len(vf.as_ref(), ptr, Some(uk))?;
                 Ok(Some(project(decode_row_payload(&pay, cols)?)))
             }
-            RowSrc::Sty(sid, ord) => {
-                if let Some(entry) = self.sty.get(&sid) {
-                    Ok(Some(entry.fetch_single_row(
-                        u64::from(ord),
-                        proj,
-                        cols.len(),
-                    )?))
-                } else {
-                    let entry = open_sty(self.vfs, sid, None, StripeCacheBudget::new(0))?;
-                    Ok(Some(entry.fetch_single_row(
-                        u64::from(ord),
-                        proj,
-                        cols.len(),
-                    )?))
-                }
-            }
+            RowSrc::Sty(sid, ord) => Ok(Some(self.get_sty(sid)?.fetch_single_row(
+                u64::from(ord),
+                proj,
+                cols.len(),
+            )?)),
         }
     }
     #[allow(clippy::too_many_arguments)]
@@ -1426,6 +1415,14 @@ fn build_live_file_set(
     }
     s
 }
+fn try_lock_gc_exclusive(vfs: &dyn StoreVfs) -> Result<Option<Box<dyn StoreLock>>, DbError> {
+    match vfs.try_lock_exclusive(GC_LOCK_FILE_NAME) {
+        Ok(guard) => Ok(Some(guard)),
+        Err(IoError::WouldBlock) => Ok(None),
+        Err(e) => Err(DbError::from(e)),
+    }
+}
+
 fn remove_ignore_not_found(vfs: &dyn StoreVfs, name: &str) -> Result<bool, DbError> {
     match vfs.remove_file(name) {
         Ok(()) => Ok(true),
@@ -1671,14 +1668,6 @@ impl DbEngine {
         })
     }
 
-    pub(super) fn try_lock_gc_exclusive(&self) -> Result<Option<Box<dyn StoreLock>>, DbError> {
-        match self.vfs.try_lock_exclusive(GC_LOCK_FILE_NAME) {
-            Ok(guard) => Ok(Some(guard)),
-            Err(IoError::WouldBlock) => Ok(None),
-            Err(e) => Err(DbError::from(e)),
-        }
-    }
-
     /// Cleanly flushes pending state, writes a `CLEAN_SHUTDOWN` superblock slot, unlinks
     /// retired files, releases `LOCK`, and transitions to [`EngineState::Closed`].
     pub fn close(&self) -> Result<(), DbError> {
@@ -1699,7 +1688,7 @@ impl DbEngine {
             if strict || ws.rt.mem_bytes >= self.opts.memtable_flush_bytes {
                 self.flush_locked_inner(ws)?;
             }
-            let gc_guard = self.try_lock_gc_exclusive()?;
+            let gc_guard = try_lock_gc_exclusive(self.vfs.as_ref())?;
             if gc_guard.is_some() {
                 self.drain_pending_free_locked(ws)?;
                 self.unlink_retired_locked(ws)?;

@@ -16,13 +16,12 @@ use crate::model::columnar::{
 use crate::model::facts::FactMask;
 use crate::model::format::FormatId;
 use crate::model::write::{
-    FormatBatchWriter, WriteError, WriteOptions, WriteReport, format_scalar_json,
-    write_date32_bytes, write_decimal128_bytes, write_f64_display_bytes, write_i64_bytes,
-    write_i128_bytes, write_timestamp64_bytes, write_u64_bytes,
+    FormatBatchWriter, WriteError, WriteOptions, WriteReport, encode_hex_lower_sink,
+    format_scalar_json, write_date32_bytes, write_decimal128_bytes, write_f64_display_bytes,
+    write_i64_bytes, write_i128_bytes, write_timestamp64_bytes, write_u64_bytes,
 };
 
 const FLUSH_THRESHOLD: usize = 16 * 1024;
-const HEX: &[u8; 16] = b"0123456789abcdef";
 
 #[inline]
 fn is_plain_delim(d: u8) -> bool {
@@ -30,15 +29,6 @@ fn is_plain_delim(d: u8) -> bool {
         d,
         b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E' | b':' | b'T' | b'Z' | b'a'..=b'z'
     )
-}
-
-#[inline]
-fn write_hex_bytes(raw: &[u8], out: &mut Vec<u8>) {
-    out.reserve(raw.len().saturating_mul(2));
-    for &b in raw {
-        out.push(HEX[(b >> 4) as usize]);
-        out.push(HEX[(b & 0xF) as usize]);
-    }
 }
 
 #[inline]
@@ -191,9 +181,9 @@ impl CsvBatchWriter {
                 })
             }
             ScalarValue::Utf8(s) => push_field_to(dst, d, s.as_bytes()),
-            ScalarValue::Binary(raw) => {
-                emit_plain(dst, &mut self.scratch, p, d, |o| write_hex_bytes(raw, o))
-            }
+            ScalarValue::Binary(raw) => emit_plain(dst, &mut self.scratch, p, d, |o| {
+                encode_hex_lower_sink(raw, o)
+            }),
             other => {
                 self.cell.clear();
                 format_scalar_json(other, &mut self.cell);
@@ -304,7 +294,7 @@ impl CsvBatchWriter {
             CsvCol::Binary(views, bufs) => {
                 let raw = views[phys].as_bytes(bufs);
                 emit_plain(&mut self.buf, &mut self.scratch, p, d, |o| {
-                    write_hex_bytes(raw, o)
+                    encode_hex_lower_sink(raw, o)
                 });
             }
             CsvCol::Const(pre) => self.buf.extend_from_slice(pre),

@@ -140,7 +140,12 @@ pub fn wal_companion_warning(path: &str) -> String {
 }
 
 #[inline]
-fn be_u32(b: &[u8], off: usize) -> u32 {
+pub(crate) fn be_u16(b: &[u8], off: usize) -> u16 {
+    u16::from_be_bytes([b[off], b[off + 1]])
+}
+
+#[inline]
+pub(crate) fn be_u32(b: &[u8], off: usize) -> u32 {
     u32::from_be_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
 }
 

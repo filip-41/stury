@@ -117,6 +117,7 @@ pub(crate) enum StreamConvertOutcome {
 }
 
 /// Error returned by streaming dispatch routines.
+#[derive(Debug)]
 pub(crate) enum StreamConvertError {
     Source(SourceError),
     #[cfg(any(

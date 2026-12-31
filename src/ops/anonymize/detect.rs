@@ -9,6 +9,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use super::AnonClass;
+use crate::model::format_validate::{valid_ipv4, valid_ipv6, valid_uuid};
 
 /// Aggregate detection statistics for a single field path (contains zero raw values).
 #[derive(Debug, Clone, PartialEq)]
@@ -59,11 +60,11 @@ impl Detector {
         }
         if looks_like_email(s) {
             c.email = c.email.saturating_add(1);
-        } else if looks_like_uuid(s) {
+        } else if valid_uuid(s) {
             c.uuid = c.uuid.saturating_add(1);
-        } else if looks_like_ipv4(s) {
+        } else if valid_ipv4(s) {
             c.ipv4 = c.ipv4.saturating_add(1);
-        } else if looks_like_ipv6(s) {
+        } else if valid_ipv6(s) {
             c.ipv6 = c.ipv6.saturating_add(1);
         } else if looks_like_iso_date(s) {
             c.date = c.date.saturating_add(1);
@@ -169,83 +170,6 @@ fn looks_like_email(s: &str) -> bool {
         && domain.contains('.')
         && !domain.starts_with('.')
         && !domain.ends_with('.')
-}
-
-fn looks_like_uuid(s: &str) -> bool {
-    let b = s.as_bytes();
-    if b.len() != 36 {
-        return false;
-    }
-    for (i, &ch) in b.iter().enumerate() {
-        if matches!(i, 8 | 13 | 18 | 23) {
-            if ch != b'-' {
-                return false;
-            }
-        } else if !ch.is_ascii_hexdigit() {
-            return false;
-        }
-    }
-    true
-}
-
-fn looks_like_ipv4(s: &str) -> bool {
-    let mut parts = 0usize;
-    for part in s.split('.') {
-        if part.is_empty() || part.len() > 3 || !part.bytes().all(|b| b.is_ascii_digit()) {
-            return false;
-        }
-        if part.parse::<u8>().is_err() {
-            return false;
-        }
-        parts += 1;
-    }
-    parts == 4
-}
-
-fn looks_like_ipv6(s: &str) -> bool {
-    if !s.contains(':') || s.contains(":::") || s.bytes().any(|b| b.is_ascii_whitespace()) {
-        return false;
-    }
-    let valid_hex_group =
-        |g: &str| (1..=4).contains(&g.len()) && g.bytes().all(|b| b.is_ascii_hexdigit());
-    let (has_comp, left, right) = match s.split_once("::") {
-        Some((l, r)) => {
-            if r.contains("::") {
-                return false;
-            }
-            (true, l, r)
-        }
-        None => (false, s, ""),
-    };
-    let count_groups = |part: &str, allow_ipv4_tail: bool| -> Option<usize> {
-        if part.is_empty() {
-            return Some(0);
-        }
-        let segs: Vec<&str> = part.split(':').collect();
-        let mut count = 0usize;
-        for (i, &seg) in segs.iter().enumerate() {
-            if seg.contains('.') {
-                if allow_ipv4_tail && i + 1 == segs.len() && looks_like_ipv4(seg) {
-                    count += 2;
-                } else {
-                    return None;
-                }
-            } else if valid_hex_group(seg) {
-                count += 1;
-            } else {
-                return None;
-            }
-        }
-        Some(count)
-    };
-    let Some(lc) = count_groups(left, !has_comp) else {
-        return false;
-    };
-    let Some(rc) = count_groups(right, has_comp) else {
-        return false;
-    };
-    let total = lc + rc;
-    if has_comp { total < 8 } else { total == 8 }
 }
 
 fn looks_like_iso_date(s: &str) -> bool {

@@ -205,6 +205,36 @@ fn proj_pred(
 ) -> LogfmtProjectedReader {
     mk_proj(vec_ra(data, true), opts, cols, preds, None)
 }
+const CLF_A: &[u8] = br#"127.0.0.1 - frank [10/Oct/2000:13:55:36 -0700] "GET /a HTTP/1.1" 200 100"#;
+
+fn repeat_line(n: usize, line: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(n * line.len());
+    for _ in 0..n {
+        out.extend_from_slice(line);
+    }
+    out
+}
+fn mk_morsel_rows(n: usize, mut fmt_row: impl FnMut(usize) -> String) -> Vec<u8> {
+    let mut out = Vec::new();
+    for i in 0..n {
+        out.extend_from_slice(fmt_row(i).as_bytes());
+    }
+    out
+}
+fn assert_morsel_drained(m: &MorselBuilder, exp_batches: usize, exp_rows: usize, label: &str) {
+    assert_eq!(m.batches.len(), exp_batches, "{label}");
+    let got_rows: usize = m.batches.iter().map(|b| b.raw_len).sum();
+    assert_eq!(got_rows, exp_rows, "{label}");
+    assert!(m.cols.is_empty() && m.cols.capacity() == 0, "{label}");
+}
+fn assert_proj_cols(b: &OwnedBatch, rows: &[&[ScalarValue]]) {
+    assert_eq!(b.raw_len, rows.len());
+    for (r, cols) in rows.iter().enumerate() {
+        for (c, want) in cols.iter().enumerate() {
+            assert_eq!(cell(b, c, r), *want, "row={r} col={c}");
+        }
+    }
+}
 fn cell(b: &OwnedBatch, col: usize, row: usize) -> ScalarValue {
     b.columns[col].slice_row_typed_scalar(row)
 }
@@ -264,36 +294,46 @@ fn adaptive_table_reordered_drift_dups_and_large_ints() {
 
 #[test]
 fn adaptive_table_cross_batch_reconciliation_and_gt_2p53() {
-    let mut buf = Vec::new();
-    for i in 0..BATCH_SIZE {
-        buf.extend_from_slice(alloc::format!("k=row-{i:05} n=9007199254740993\n").as_bytes());
-    }
-    buf.extend_from_slice(b"k=last n=1.5 extra=ok\n");
-    let res = read_logfmt_table_batches(&buf, LogfmtOptions::default(), &NeverCancel).unwrap();
-    assert_eq!(res.batches.len(), 2);
+    let base = mk_morsel_rows(BATCH_SIZE, |i| {
+        alloc::format!("k=row-{i:05} n=9007199254740993\n")
+    });
+    let mut buf1 = base.clone();
+    buf1.extend_from_slice(b"k=last n=1.5 extra=ok\n");
+    let res = tbl(&buf1).unwrap();
     assert_eq!(
-        res.schema,
-        vec![LogicalType::Utf8, LogicalType::Variant, LogicalType::Utf8]
+        (res.batches.len(), &res.schema),
+        (
+            2,
+            &vec![LogicalType::Utf8, LogicalType::Variant, LogicalType::Utf8]
+        )
     );
-    assert_eq!(res.batches[0].columns.len(), 3);
-    assert_eq!(res.batches[0].columns[1].logical_type, LogicalType::Variant);
-    assert_eq!(cell(&res.batches[0], 1, 0), sv_i(9_007_199_254_740_993));
-    assert_eq!(cell(&res.batches[0], 2, 0), ScalarValue::Null);
-    assert_eq!(cell(&res.batches[1], 2, 0), sv_u("ok"));
-}
+    assert_eq!(
+        (
+            res.batches[0].columns.len(),
+            res.batches[0].columns[1].logical_type.clone()
+        ),
+        (3, LogicalType::Variant)
+    );
+    assert_eq!(
+        (
+            cell(&res.batches[0], 1, 0),
+            cell(&res.batches[0], 2, 0),
+            cell(&res.batches[1], 2, 0)
+        ),
+        (sv_i(9_007_199_254_740_993), ScalarValue::Null, sv_u("ok"))
+    );
 
-#[test]
-fn adaptive_table_cross_batch_gt_2p53_preserves_int64_in_next_batch() {
-    let mut buf = Vec::new();
-    for i in 0..BATCH_SIZE {
-        buf.extend_from_slice(alloc::format!("k=row-{i:05} n=9007199254740993\n").as_bytes());
-    }
-    buf.extend_from_slice(b"k=b1-0 n=1\nk=b1-1 n=1.5\n");
-    let res = read_logfmt_table_batches(&buf, LogfmtOptions::default(), &NeverCancel).unwrap();
-    assert_eq!(res.batches.len(), 2);
-    assert_eq!(res.schema, vec![LogicalType::Utf8, LogicalType::Variant]);
-    assert_eq!(cell(&res.batches[1], 1, 0), sv_i(1));
-    assert_eq!(cell(&res.batches[1], 1, 1), sv_f(1.5));
+    let mut buf2 = base;
+    buf2.extend_from_slice(b"k=b1-0 n=1\nk=b1-1 n=1.5\n");
+    let res2 = tbl(&buf2).unwrap();
+    assert_eq!(
+        (res2.batches.len(), &res2.schema),
+        (2, &vec![LogicalType::Utf8, LogicalType::Variant])
+    );
+    assert_eq!(
+        (cell(&res2.batches[1], 1, 0), cell(&res2.batches[1], 1, 1)),
+        (sv_i(1), sv_f(1.5))
+    );
 }
 
 #[test]
@@ -481,12 +521,9 @@ fn raw_byte_projection_pushdown_dups_and_escaped_fallback() {
             None,
         );
         assert!(r.pushes_raw_predicates());
-        let b = drain_one(&r);
-        assert_eq!(b.raw_len, 2);
-        for (row, (h, st)) in exp.into_iter().enumerate() {
-            assert_eq!(cell(&b, 0, row), sv_u(h));
-            assert_eq!(cell(&b, 1, row), sv_i(st));
-        }
+        let rows: Vec<_> = exp.into_iter().map(|(h, st)| [sv_u(h), sv_i(st)]).collect();
+        let refs: Vec<&[ScalarValue]> = rows.iter().map(|r| r.as_slice()).collect();
+        assert_proj_cols(&drain_one(&r), &refs);
     }
 }
 
@@ -514,9 +551,7 @@ fn dup_key_last_wins_type_and_clf_avoids_phantom_cols() {
 #[test]
 fn cross_batch_i64_f64_variant_preserves_scalar_tags() {
     let mut buf = b"n=1\nn=1.5\n".to_vec();
-    for _ in 2..BATCH_SIZE {
-        buf.extend_from_slice(b"n=2\n");
-    }
+    buf.extend_from_slice(&repeat_line(BATCH_SIZE - 2, b"n=2\n"));
     buf.extend_from_slice(b"n=bad\n");
     let res = tbl(&buf).unwrap();
     assert_eq!(
@@ -656,9 +691,7 @@ fn bare_utf8_pred_int64_drift_non_slice_clf_and_max_rows() {
     }
 
     let mut clf_commented = pad_comments_to(4500);
-    clf_commented.extend_from_slice(
-        br#"127.0.0.1 - frank [10/Oct/2000:13:55:36 -0700] "GET /a HTTP/1.1" 200 100"#,
-    );
+    clf_commented.extend_from_slice(CLF_A);
     clf_commented.push(b'\n');
     let r_ns = proj(
         &clf_commented,
@@ -669,8 +702,7 @@ fn bare_utf8_pred_int64_drift_non_slice_clf_and_max_rows() {
         ],
     );
     assert_eq!(r_ns.detected, DetectedLogFormat::ApacheClf);
-    let b = drain_one(&r_ns);
-    assert_eq!((b.raw_len, cell(&b, 0, 0)), (1, sv_u("GET")));
+    assert_proj_cols(&drain_one(&r_ns), &[&[sv_u("GET"), sv_i(200)]]);
 
     let r_m = mk_proj(
         vec_ra(b"status=200\nstatus=200\nstatus=500\nstatus=503\n", true),
@@ -686,10 +718,7 @@ fn bare_utf8_pred_int64_drift_non_slice_clf_and_max_rows() {
 
 #[test]
 fn crlf_lines_succeed_and_standalone_cr_errors_through_funnel() {
-    let mut crlf = Vec::new();
-    for i in 0..100 {
-        crlf.extend_from_slice(alloc::format!("a={i} b=ok\r\n").as_bytes());
-    }
+    let crlf = mk_morsel_rows(100, |i| alloc::format!("a={i} b=ok\r\n"));
     assert_eq!(tbl(&crlf).unwrap().batches[0].raw_len, 100);
     for bad in [
         b"a=1\rb=2\n".as_slice(),
@@ -712,32 +741,38 @@ fn comment_odd_quote_ending_block_preserves_following_eof_record() {
     buf.extend_from_slice(b"\na=1 b=2");
     let res = tbl(&buf).unwrap();
     assert_eq!(res.names, vec!["a", "b"]);
-    assert_eq!(
-        (
-            res.batches[0].raw_len,
-            cell(&res.batches[0], 0, 0),
-            cell(&res.batches[0], 1, 0)
-        ),
-        (1, sv_i(1), sv_i(2))
-    );
+    assert_proj_cols(&res.batches[0], &[&[sv_i(1), sv_i(2)]]);
 }
 
 #[test]
-fn read_at_sniff_waits_for_complete_line_past_4kib() {
-    let mut buf = pad_comments_to(4070);
-    buf.extend_from_slice(
-        br#"127.0.0.1 - frank [10/Oct/2000:13:55:36 -0700] "GET /a HTTP/1.1" 200 100"#,
+fn read_at_sniff_past_4kib_and_flag_before_straddling_clf() {
+    let cols = [
+        ("method", LogicalType::Utf8),
+        ("status", LogicalType::Int64),
+    ];
+    let mut buf1 = pad_comments_to(4070);
+    buf1.extend_from_slice(CLF_A);
+    buf1.push(b'\n');
+    assert_eq!(
+        proj(&buf1, false, &cols).detected,
+        DetectedLogFormat::ApacheClf
     );
-    buf.push(b'\n');
-    let r = proj(
-        &buf,
-        false,
-        &[
-            ("method", LogicalType::Utf8),
-            ("status", LogicalType::Int64),
-        ],
-    );
-    assert_eq!(r.detected, DetectedLogFormat::ApacheClf);
+
+    let mut buf2 = pad_comments_to(4050);
+    buf2.extend_from_slice(b"flag\n");
+    buf2.extend_from_slice(CLF_A);
+    buf2.push(b'\n');
+    assert!(buf2.len() > 4096);
+    while buf2.len() < 9000 {
+        buf2.extend_from_slice(CLF_A);
+        buf2.push(b'\n');
+    }
+    for as_slice in [true, false] {
+        assert_eq!(
+            proj(&buf2, as_slice, &cols).detected,
+            DetectedLogFormat::ApacheClf
+        );
+    }
 }
 
 #[test]
@@ -785,20 +820,6 @@ fn projected_reader_parses_gt_u64_max_integer_as_f64() {
 fn double_bom_sniff_consistent_across_slice_and_read_at() {
     use crate::formats::logfmt::parse::stream_logfmt_zero_dom_with_bom;
     use crate::model::{DemandSink, NodeKind, NodeRole, SinkAction};
-
-    let double_bom =
-        b"\xEF\xBB\xBF\xEF\xBB\xBF#k=v\n192.168.1.5 - - [28/Dec/2026:21:18:05 +0100] \"GET / HTTP/1.1\" 200 1\n";
-    let opts = LogfmtOptions::default();
-    for as_slice in [true, false] {
-        assert_eq!(
-            mk_proj(vec_ra(double_bom, as_slice), opts, &[], Vec::new(), None).detected,
-            DetectedLogFormat::Logfmt
-        );
-    }
-    let tbl = read_logfmt_table_batches_parallel(double_bom, opts, &InlineExecutor, &NeverCancel)
-        .unwrap();
-    assert_eq!(tbl.names[0], "\u{FEFF}#k");
-
     struct FirstKey<'a>(&'a [u8], Option<Vec<u8>>);
     impl DemandSink for FirstKey<'_> {
         type Regs = ();
@@ -827,30 +848,47 @@ fn double_bom_sniff_consistent_across_slice_and_read_at() {
         fn on_scalar_bytes(
             &mut self,
             (): (),
-            bytes: &[u8],
+            b: &[u8],
             _: NodeKind,
             role: NodeRole,
             _: u16,
         ) -> ((), SinkAction) {
             if role == NodeRole::Key && self.1.is_none() {
-                self.1 = Some(bytes.to_vec());
+                self.1 = Some(b.to_vec());
             }
             ((), SinkAction::Continue)
         }
     }
+
+    let double_bom =
+        b"\xEF\xBB\xBF\xEF\xBB\xBF#k=v\n192.168.1.5 - - [28/Dec/2026:21:18:05 +0100] \"GET / HTTP/1.1\" 200 1\n";
+    let opts = LogfmtOptions::default();
+    for as_slice in [true, false] {
+        assert_eq!(
+            proj(double_bom, as_slice, &[]).detected,
+            DetectedLogFormat::Logfmt
+        );
+    }
+    let tbl = read_logfmt_table_batches_parallel(double_bom, opts, &InlineExecutor, &NeverCancel)
+        .unwrap();
+    assert_eq!(tbl.names[0], "\u{FEFF}#k");
     let mut sink = FirstKey(double_bom, None);
     stream_logfmt_zero_dom_with_bom(double_bom, opts, true, &mut sink).unwrap();
     assert_eq!(sink.1.as_deref(), Some(&b"\xEF\xBB\xBF#k"[..]));
-
-    let single_bom = &double_bom[3..];
-    assert_eq!(
-        super::super::clf::sniff_log_format_with_bom(single_bom, opts.mode, true, false),
-        DetectedLogFormat::Logfmt
-    );
-    assert_eq!(
-        super::super::clf::sniff_log_format_with_bom(single_bom, opts.mode, true, true),
-        DetectedLogFormat::ApacheClf
-    );
+    for (strip_bom, want) in [
+        (false, DetectedLogFormat::Logfmt),
+        (true, DetectedLogFormat::ApacheClf),
+    ] {
+        assert_eq!(
+            super::super::clf::sniff_log_format_with_bom(
+                &double_bom[3..],
+                opts.mode,
+                true,
+                strip_bom
+            ),
+            want
+        );
+    }
 }
 
 #[cfg(feature = "std")]
@@ -1231,14 +1269,11 @@ fn i64_u64_variant_reconciliation_matches_single_batch_across_batches() {
         );
 
         let mut multi_in = b"n=-5\nn=18446744073709551615\nn=null\n".to_vec();
-        for _ in 3..BATCH_SIZE {
-            multi_in.extend_from_slice(b"n=42\n");
-        }
+        multi_in.extend_from_slice(&repeat_line(BATCH_SIZE - 3, b"n=42\n"));
         multi_in.extend_from_slice(
             alloc::format!("n={tail_val}\nn=18446744073709551614\nn=-99\n").as_bytes(),
         );
-        let multi =
-            read_logfmt_table_batches(&multi_in, LogfmtOptions::default(), &NeverCancel).unwrap();
+        let multi = tbl(&multi_in).unwrap();
         assert_eq!(
             (multi.batches.len(), &multi.schema),
             (2, &vec![LogicalType::Variant])
@@ -1249,29 +1284,23 @@ fn i64_u64_variant_reconciliation_matches_single_batch_across_batches() {
         {
             assert_eq!(cell(&multi.batches[0], 0, r), exp);
         }
-        assert_eq!(
-            (
-                cell(&multi.batches[1], 0, 0),
-                cell(&multi.batches[1], 0, 1),
-                cell(&multi.batches[1], 0, 2)
-            ),
-            (expected_tail.clone(), u64_max_m1.clone(), sv_i(-99))
+        assert_proj_cols(
+            &multi.batches[1],
+            &[
+                core::slice::from_ref(&expected_tail),
+                core::slice::from_ref(&u64_max_m1),
+                &[sv_i(-99)],
+            ],
         );
         assert!(!flatten_col(&multi, 0).iter().any(|v| matches!(
             v,
             ScalarValue::Decimal128 { value, .. } if i64::try_from(*value).is_ok()
         )));
 
-        let mut split_in = Vec::new();
-        for _ in 0..BATCH_SIZE {
-            split_in.extend_from_slice(b"n=-5\n");
-        }
-        for _ in 0..BATCH_SIZE {
-            split_in.extend_from_slice(b"n=18446744073709551615\n");
-        }
+        let mut split_in = repeat_line(BATCH_SIZE, b"n=-5\n");
+        split_in.extend_from_slice(&repeat_line(BATCH_SIZE, b"n=18446744073709551615\n"));
         split_in.extend_from_slice(alloc::format!("n={tail_val}\n").as_bytes());
-        let split =
-            read_logfmt_table_batches(&split_in, LogfmtOptions::default(), &NeverCancel).unwrap();
+        let split = tbl(&split_in).unwrap();
         assert_eq!(
             (split.batches.len(), &split.schema),
             (3, &vec![LogicalType::Variant])
@@ -1288,40 +1317,6 @@ fn i64_u64_variant_reconciliation_matches_single_batch_across_batches() {
 }
 
 #[test]
-fn read_at_sniff_matches_slice_when_flag_precedes_straddling_clf() {
-    let mut buf = pad_comments_to(4050);
-    buf.extend_from_slice(b"flag\n");
-    buf.extend_from_slice(
-        br#"127.0.0.1 - frank [10/Oct/2000:13:55:36 -0700] "GET /a HTTP/1.1" 200 100"#,
-    );
-    buf.push(b'\n');
-    assert!(buf.len() > 4096);
-    while buf.len() < 9000 {
-        buf.extend_from_slice(
-            br#"127.0.0.1 - frank [10/Oct/2000:13:55:36 -0700] "GET /b HTTP/1.1" 200 200"#,
-        );
-        buf.push(b'\n');
-    }
-    let cols = [
-        ("method", LogicalType::Utf8),
-        ("status", LogicalType::Int64),
-    ];
-    for as_slice in [true, false] {
-        assert_eq!(
-            mk_proj(
-                vec_ra(&buf, as_slice),
-                LogfmtOptions::default(),
-                &cols,
-                Vec::new(),
-                None
-            )
-            .detected,
-            DetectedLogFormat::ApacheClf
-        );
-    }
-}
-
-#[test]
 fn parallel_morsel_degraded_executor_active_workers_one() {
     struct DegradedExecutor(AtomicUsize);
     impl Executor for DegradedExecutor {
@@ -1333,8 +1328,7 @@ fn parallel_morsel_degraded_executor_active_workers_one() {
             task(0, 1);
         }
     }
-    let mut buf = Vec::new();
-    for i in 0..3200usize {
+    let buf = mk_morsel_rows(3200, |i| {
         let v = if i == 3100 {
             "drift"
         } else if i % 2 == 0 {
@@ -1342,14 +1336,11 @@ fn parallel_morsel_degraded_executor_active_workers_one() {
         } else {
             "18446744073709551615"
         };
-        buf.extend_from_slice(
-            alloc::format!(
-                "k=row_{i:05} status={} v={v} msg=\"payload_padding_bytes_for_morsel_{i}\"\n",
-                200 + (i % 5)
-            )
-            .as_bytes(),
-        );
-    }
+        alloc::format!(
+            "k=row_{i:05} status={} v={v} msg=\"payload_padding_bytes_for_morsel_{i}\"\n",
+            200 + (i % 5)
+        )
+    });
     assert!(buf.len() >= MIN_MORSEL_BYTES * 2 && build_morsel_ranges(&buf, 4).len() >= 2);
     let single = tbl(&buf).unwrap();
     let exec = DegradedExecutor(AtomicUsize::new(0));
@@ -1440,7 +1431,8 @@ fn projected_reader_slots_long_name_and_all_refuse_predicate_bypass() {
 
 #[cfg(not(miri))]
 #[test]
-fn pack_limit_large_strings_empty_and_nonempty_pack() {
+fn pack_limit_large_strings_flush_drift_and_pop_last() {
+    // 1. Large (> PACK_LIMIT) strings on empty and non-empty pack buffers.
     let vals = [
         alloc::format!("LARGE0_{}", "a".repeat(PACK_LIMIT + 17)),
         String::from("normal_outline_between_large_strings_01"),
@@ -1448,44 +1440,41 @@ fn pack_limit_large_strings_empty_and_nonempty_pack() {
         String::from("normal_outline_after_second_large_02"),
         String::from("tiny"),
     ];
-    let mut buf = Vec::new();
-    for (i, s) in vals.iter().enumerate() {
-        buf.extend_from_slice(alloc::format!("id={i} payload={s}\n").as_bytes());
-    }
-    let res = read_logfmt_table_batches(&buf, LogfmtOptions::default(), &NeverCancel).unwrap();
-    assert_eq!(res.schema, vec![LogicalType::Int64, LogicalType::Utf8]);
-    assert_eq!(res.batches.len(), 1);
-    let pb = drain_one(&mk_proj(
-        vec_ra(&buf, true),
-        LogfmtOptions::default(),
+    let buf0 = mk_morsel_rows(vals.len(), |i| {
+        alloc::format!("id={i} payload={}\n", vals[i])
+    });
+    let res0 = tbl(&buf0).unwrap();
+    assert_eq!(
+        (res0.batches.len(), &res0.schema),
+        (1, &vec![LogicalType::Int64, LogicalType::Utf8])
+    );
+    let pb0 = drain_one(&proj(
+        &buf0,
+        true,
         &[("id", LogicalType::Int64), ("payload", LogicalType::Utf8)],
-        Vec::new(),
-        None,
     ));
-    for b in [&res.batches[0], &pb] {
-        assert_eq!(b.raw_len, vals.len());
-        for (i, exp) in vals.iter().enumerate() {
-            assert_eq!(cell(b, 0, i), sv_i(i as i64));
-            assert_eq!(cell(b, 1, i), sv_u(exp));
-        }
+    let rows0: Vec<_> = vals
+        .iter()
+        .enumerate()
+        .map(|(i, s)| [sv_i(i as i64), sv_u(s)])
+        .collect();
+    let refs0: Vec<&[ScalarValue]> = rows0.iter().map(|r| r.as_slice()).collect();
+    for b in [&res0.batches[0], &pb0] {
+        assert_proj_cols(b, &refs0);
     }
-}
 
-#[cfg(not(miri))]
-#[test]
-fn pack_limit_flush_pack_buf_then_drift_to_mixed() {
-    let (mut expected, mut buf, chunk_len) = (Vec::new(), Vec::new(), 65_600usize);
+    // 2. Pack buffer flush (> PACK_LIMIT) followed by drift to Variant.
+    let (mut exp_drift, mut buf_drift, chunk_len) = (Vec::new(), Vec::new(), 65_600usize);
     for i in 0..19usize {
-        let fill = (b'a' + (i % 26) as u8) as char;
         let s = alloc::format!(
             "row{i:02}_{}",
-            core::iter::repeat_n(fill, chunk_len).collect::<String>()
+            core::iter::repeat_n((b'a' + (i % 26) as u8) as char, chunk_len).collect::<String>()
         );
-        buf.extend_from_slice(alloc::format!("id={i} v={s}\n").as_bytes());
-        expected.push(sv_u(&s));
+        buf_drift.extend_from_slice(alloc::format!("id={i} v={s}\n").as_bytes());
+        exp_drift.push(sv_u(&s));
     }
-    buf.extend_from_slice(b"id=19 v=short\nid=20 v=null\nid=21 v=42\nid=22 v=post_drift_outline_string_value\nid=23 v=true\n");
-    expected.extend([
+    buf_drift.extend_from_slice(b"id=19 v=short\nid=20 v=null\nid=21 v=42\nid=22 v=post_drift_outline_string_value\nid=23 v=true\n");
+    exp_drift.extend([
         sv_u("short"),
         ScalarValue::Null,
         sv_i(42),
@@ -1493,92 +1482,113 @@ fn pack_limit_flush_pack_buf_then_drift_to_mixed() {
         ScalarValue::Bool(true),
     ]);
     assert!(19 * chunk_len > PACK_LIMIT);
-    let res = read_logfmt_table_batches(&buf, LogfmtOptions::default(), &NeverCancel).unwrap();
+    let res_d = tbl(&buf_drift).unwrap();
     assert_eq!(
-        (res.batches.len(), &res.schema),
+        (res_d.batches.len(), &res_d.schema),
         (1, &vec![LogicalType::Int64, LogicalType::Variant])
     );
-    assert_eq!(flatten_col(&res, 1), expected);
-}
+    assert_eq!(flatten_col(&res_d, 1), exp_drift);
 
-#[cfg(not(miri))]
-#[test]
-fn proj_pop_last_after_flush_pack_buf_and_large_string_transitions() {
+    // 3. Projected `pop_last` across pack flush, >PACK_LIMIT rejected fallbacks, budget reclaim,
+    //    and preserved kept large buffers across rejected followups.
     let cols = [("msg", LogicalType::Utf8), ("status", LogicalType::Int64)];
-    let pred = vec![pred_ge(1, 500)];
+    let run_ms = |data: &[u8], limit: Option<usize>| {
+        let budget = limit.map(TestBudget::with_limit);
+        let mut r = proj_pred(data, LogfmtOptions::default(), &cols, vec![pred_ge(1, 500)]);
+        if let Some(b) = &budget {
+            r = r.with_budget(Some(b.as_account()));
+        }
+        assert!(r.pushes_raw_predicates());
+        (drain_one(&r), budget)
+    };
 
-    // Case 1: `flush_pack_buf` on a rejected escaped fallback row.
-    let (mut buf1, mut exp1) = (Vec::new(), Vec::new());
-    for i in 0..16usize {
+    let mut exp1 = Vec::new();
+    let mut buf1 = mk_morsel_rows(16, |i| {
         let s = alloc::format!("k{i:02}_{}", "x".repeat(65_000));
-        buf1.extend_from_slice(alloc::format!("msg={s} status=500\n").as_bytes());
-        exp1.push(s);
-    }
+        exp1.push([sv_u(&s), sv_i(500)]);
+        alloc::format!("msg={s} status=500\n")
+    });
     buf1.extend_from_slice(
-        alloc::format!("msg=\"rej\\\"{}\" status=200\n", "r".repeat(20_000)).as_bytes(),
+        alloc::format!(
+            "msg=\"rej\\\"{}\" status=200\nmsg=kept_after_flush_reject_outline_01 status=503\n",
+            "r".repeat(20_000)
+        )
+        .as_bytes(),
     );
-    let kept_after = String::from("kept_after_flush_reject_outline_01");
-    buf1.extend_from_slice(alloc::format!("msg={kept_after} status=503\n").as_bytes());
-    exp1.push(kept_after);
-    let r1 = mk_proj(
-        vec_ra(&buf1, true),
-        LogfmtOptions::default(),
-        &cols,
-        pred.clone(),
-        None,
-    );
-    assert!(r1.pushes_raw_predicates());
-    let b1 = drain_one(&r1);
-    assert_eq!(b1.raw_len, exp1.len());
-    for (i, exp) in exp1.iter().enumerate() {
-        assert_eq!(cell(&b1, 0, i), sv_u(exp), "case1 row {i}");
-    }
+    exp1.push([sv_u("kept_after_flush_reject_outline_01"), sv_i(503)]);
+    let refs1: Vec<&[ScalarValue]> = exp1.iter().map(|r| r.as_slice()).collect();
+    assert_proj_cols(&run_ms(&buf1, None).0, &refs1);
 
-    // Case 2: `pack_string_view_large` (`> PACK_LIMIT`) on rejected fallback rows (empty & non-empty pack).
-    let large_rej_esc = alloc::format!("large_rej\\\"{}", "z".repeat(PACK_LIMIT + 32));
-    let mut buf2 = Vec::new();
-    buf2.extend_from_slice(alloc::format!("msg=\"{large_rej_esc}\" status=200\n").as_bytes());
-    buf2.extend_from_slice(b"msg=kept_mid_outline_before_second_large status=501\n");
-    buf2.extend_from_slice(alloc::format!("msg=\"{large_rej_esc}\" status=204\n").as_bytes());
-    buf2.extend_from_slice(b"msg=kept_end_outline_after_second_large status=502\n");
-    buf2.extend_from_slice(b"msg=\"kept_end_esc\\\"quote_value_outline\" status=504\n");
-    let r2 = mk_proj(
-        vec_ra(&buf2, true),
-        LogfmtOptions::default(),
-        &cols,
-        pred,
-        None,
+    let rej_esc = alloc::format!("rej\\\"{}", "z".repeat(PACK_LIMIT + 32));
+    let buf2 = alloc::format!(
+        "msg=\"{rej_esc}\" status=200\n\
+         msg=kept_mid_outline_before_second_large status=501\n\
+         msg=\"{rej_esc}\" status=204\n\
+         msg=kept_end_outline_after_second_large status=502\n\
+         msg=\"kept_end_esc\\\"quote_value_outline\" status=504\n"
     );
-    assert!(r2.pushes_raw_predicates());
-    let b2 = drain_one(&r2);
-    assert_eq!(b2.raw_len, 3);
-    for (row, (m, st)) in [
-        ("kept_mid_outline_before_second_large", 501i64),
-        ("kept_end_outline_after_second_large", 502),
-        ("kept_end_esc\"quote_value_outline", 504),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        assert_eq!((cell(&b2, 0, row), cell(&b2, 1, row)), (sv_u(m), sv_i(st)));
-    }
+    assert_proj_cols(
+        &run_ms(buf2.as_bytes(), None).0,
+        &[
+            &[sv_u("kept_mid_outline_before_second_large"), sv_i(501)],
+            &[sv_u("kept_end_outline_after_second_large"), sv_i(502)],
+            &[sv_u("kept_end_esc\"quote_value_outline"), sv_i(504)],
+        ],
+    );
+
+    let rej_line = alloc::format!("msg=\"{rej_esc}\" status=200\n");
+    let mut buf3 = repeat_line(10, rej_line.as_bytes());
+    buf3.extend_from_slice(b"msg=matching_row_outline_payload_kept status=503\n");
+    buf3.extend_from_slice(&repeat_line(10, rej_line.as_bytes()));
+    let (b3, bud3) = run_ms(&buf3, Some(8 * 1024 * 1024));
+    assert_proj_cols(
+        &b3,
+        &[&[sv_u("matching_row_outline_payload_kept"), sv_i(503)]],
+    );
+    let ColumnData::StringView { buffers, .. } = &b3.columns[0].data else {
+        panic!("expected StringView column");
+    };
+    assert!(buffers.len() <= 2);
+    drop(b3);
+    assert_eq!(bud3.unwrap().used(), 0);
+
+    let kept_1 = alloc::format!("KEPT_LARGE_1_{}", "a".repeat(PACK_LIMIT + 48));
+    let kept_2_raw = alloc::format!("KEPT_LARGE_2\\\"{}", "b".repeat(PACK_LIMIT + 64));
+    let kept_2_dec = alloc::format!("KEPT_LARGE_2\"{}", "b".repeat(PACK_LIMIT + 64));
+    let buf4 = alloc::format!(
+        "msg={kept_1} status=500\nmsg=\"{rej_esc}\" status=200\n\
+         msg=\"hi\\\"x\" status=201\nother=\"a\\\"b\" status=202\nmsg=null other=\"c\\\"d\" status=203\n\
+         msg=\"{kept_2_raw}\" status=502\nmsg=\"{rej_esc}\" status=204\n\
+         msg=kept_tail_outline_after_large_pops status=503\n"
+    );
+    let (b4, bud4) = run_ms(buf4.as_bytes(), Some(6 * 1024 * 1024));
+    assert_proj_cols(
+        &b4,
+        &[
+            &[sv_u(&kept_1), sv_i(500)],
+            &[sv_u(&kept_2_dec), sv_i(502)],
+            &[sv_u("kept_tail_outline_after_large_pops"), sv_i(503)],
+        ],
+    );
+    let ColumnData::StringView { buffers, .. } = &b4.columns[0].data else {
+        panic!("expected StringView column");
+    };
+    assert_eq!(buffers.len(), 3);
+    drop(b4);
+    assert_eq!(bud4.unwrap().used(), 0);
 }
 
 #[cfg(feature = "std")]
 #[test]
 fn parallel_multi_morsel_midstream_cancellation() {
-    let mut buf = Vec::new();
-    for i in 0..8000usize {
-        buf.extend_from_slice(
-            alloc::format!(
-                "ts=2026-06-15T12:00:{:02}Z level=info service=gateway status={} ms={} msg=\"morsel cancel payload {i}\"\n",
-                i % 60,
-                200 + (i % 5),
-                i % 1000
-            )
-            .as_bytes(),
-        );
-    }
+    let buf = mk_morsel_rows(8000, |i| {
+        alloc::format!(
+            "ts=2026-06-15T12:00:{:02}Z level=info service=gateway status={} ms={} msg=\"morsel cancel payload {i}\"\n",
+            i % 60,
+            200 + (i % 5),
+            i % 1000
+        )
+    });
     assert!(build_morsel_ranges(&buf, 4).len() >= 4);
     let pool = crate::host::ThreadPoolExecutor::new(4);
     for dup in [Duplicates::Last, Duplicates::First] {
@@ -1644,43 +1654,6 @@ fn proj_other_decimal_drift_on_predicate_dropped_row() {
             (SourceErrorKind::TypeMismatch, Some(head.len() as u64))
         );
     }
-}
-
-#[cfg(not(miri))]
-#[test]
-fn proj_pop_last_reclaims_large_rejected_buffers_under_budget() {
-    let large_esc = alloc::format!("rej\\\"{}", "x".repeat(PACK_LIMIT + 64));
-    let kept_msg = "matching_row_outline_payload_kept";
-    let mut buf = Vec::with_capacity(22 * (PACK_LIMIT + 128));
-    for _ in 0..10 {
-        buf.extend_from_slice(alloc::format!("msg=\"{large_esc}\" status=200\n").as_bytes());
-    }
-    buf.extend_from_slice(alloc::format!("msg={kept_msg} status=503\n").as_bytes());
-    for _ in 0..10 {
-        buf.extend_from_slice(alloc::format!("msg=\"{large_esc}\" status=200\n").as_bytes());
-    }
-    let budget = TestBudget::with_limit(8 * 1024 * 1024);
-    let reader = mk_proj(
-        vec_ra(&buf, true),
-        LogfmtOptions::default(),
-        &[("msg", LogicalType::Utf8), ("status", LogicalType::Int64)],
-        vec![pred_ge(1, 500)],
-        None,
-    )
-    .with_budget(Some(budget.as_account()));
-    assert!(reader.pushes_raw_predicates());
-    let batch = drain_one(&reader);
-    assert_eq!(batch.raw_len, 1);
-    assert_eq!(
-        (cell(&batch, 0, 0), cell(&batch, 1, 0)),
-        (sv_u(kept_msg), sv_i(503))
-    );
-    let ColumnData::StringView { buffers, .. } = &batch.columns[0].data else {
-        panic!("expected StringView column");
-    };
-    assert!(buffers.len() <= 2);
-    drop(batch);
-    assert_eq!(budget.used(), 0);
 }
 
 #[test]
@@ -1814,51 +1787,48 @@ fn assert_virtual_line_bound(
 #[test]
 fn non_slice_read_at_enforces_exact_max_logfmt_line_bytes_bound() {
     assert_virtual_line_bound(b"id=1\n", b"id=2 pad=", b"id=3\n", &[1, 2, 3], &[1, 2]);
+    assert_virtual_line_bound(b"\xEF\xBB\xBF", b"id=1 pad=", b"id=2\n", &[1, 2], &[1]);
 }
 
 #[test]
 fn mixed_logfmt_and_clf_auto_with_pushed_raw_predicates() {
-    let mut data = String::new();
-    for i in 0..8usize {
-        let st = if i == 3 { 500 } else { 200 };
-        data.push_str(&alloc::format!(
-            "host=web-{i} status={st} path=/logfmt_leading_path_{i:02}\n"
-        ));
-    }
-    data.push_str(
-        "127.0.0.1 - frank [10/Oct/2000:13:55:36 -0700] \"GET /clf_rejected_outline_path HTTP/1.1\" 200 100\n\
-         10.0.0.2 - alice [10/Oct/2000:13:55:37 -0700] \"POST /clf_matching_outline_path HTTP/1.1\" 503 42\n\
-         host=web-9 status=204 path=/logfmt_dropped_tail\n\
-         host=web-10 status=502 path=/logfmt_matching_tail_path\n",
+    let mut data = mk_morsel_rows(8, |i| {
+        alloc::format!(
+            "host=web-{i} status={} path=/logfmt_leading_path_{i:02}\n",
+            if i == 3 { 500 } else { 200 }
+        )
+    });
+    data.extend_from_slice(
+        b"127.0.0.1 - frank [10/Oct/2000:13:55:36 -0700] \"GET /clf_rejected_outline_path HTTP/1.1\" 200 100\n\
+          10.0.0.2 - alice [10/Oct/2000:13:55:37 -0700] \"POST /clf_matching_outline_path HTTP/1.1\" 503 42\n\
+          host=web-9 status=204 path=/logfmt_dropped_tail\n\
+          host=web-10 status=502 path=/logfmt_matching_tail_path\n",
     );
     let cols = [
         ("host", LogicalType::Utf8),
         ("status", LogicalType::Int64),
         ("path", LogicalType::Utf8),
     ];
-    let expected = [
-        ("web-3", 500i64, "/logfmt_leading_path_03"),
-        ("10.0.0.2", 503, "/clf_matching_outline_path"),
-        ("web-10", 502, "/logfmt_matching_tail_path"),
-    ];
     for dup in [Duplicates::Last, Duplicates::First] {
-        let r = mk_proj(
-            vec_ra(data.as_bytes(), true),
-            opts_dup(dup),
-            &cols,
-            vec![pred_ge(1, 500)],
-            None,
-        );
+        let r = proj_pred(&data, opts_dup(dup), &cols, vec![pred_ge(1, 500)]);
         assert_eq!(r.detected, DetectedLogFormat::Logfmt);
         assert!(r.pushes_raw_predicates());
-        let b = drain_one(&r);
-        assert_eq!(b.raw_len, 3, "dup={dup:?}");
-        for (row, (eh, es, ep)) in expected.into_iter().enumerate() {
-            assert_eq!(
-                (cell(&b, 0, row), cell(&b, 1, row), cell(&b, 2, row)),
-                (sv_u(eh), sv_i(es), sv_u(ep))
-            );
-        }
+        assert_proj_cols(
+            &drain_one(&r),
+            &[
+                &[sv_u("web-3"), sv_i(500), sv_u("/logfmt_leading_path_03")],
+                &[
+                    sv_u("10.0.0.2"),
+                    sv_i(503),
+                    sv_u("/clf_matching_outline_path"),
+                ],
+                &[
+                    sv_u("web-10"),
+                    sv_i(502),
+                    sv_u("/logfmt_matching_tail_path"),
+                ],
+            ],
+        );
     }
 }
 
@@ -1923,12 +1893,11 @@ fn utf8_pushed_predicates_null_vs_quoted_null_and_escaped_dups() {
 #[cfg(feature = "std")]
 #[test]
 fn parallel_multi_morsel_budget_denial_returns_deterministic_oom() {
-    let mut buf = Vec::with_capacity(420 * 1024);
-    for i in 0..6000usize {
-        buf.extend_from_slice(
-            alloc::format!("id={i} host=worker_node_outline_{i:05}.internal msg=\"budget_test_payload_value_{i:05}\"\n").as_bytes(),
-        );
-    }
+    let buf = mk_morsel_rows(6000, |i| {
+        alloc::format!(
+            "id={i} host=worker_node_outline_{i:05}.internal msg=\"budget_test_payload_value_{i:05}\"\n"
+        )
+    });
     assert!(build_morsel_ranges(&buf, 4).len() >= 4);
     let pool = crate::host::ThreadPoolExecutor::new(4);
     for dup in [Duplicates::Last, Duplicates::First] {
@@ -1956,22 +1925,23 @@ fn parallel_multi_morsel_budget_denial_returns_deterministic_oom() {
 
 #[test]
 fn morsel_builder_releases_cols_on_eof_flush() {
-    let (mut exact_batch, mut exact_fb, mut partial) = (Vec::new(), Vec::new(), Vec::new());
-    for i in 0..BATCH_SIZE {
-        let line = alloc::format!("id={i} msg=morsel_row_value_{i:04}\n");
-        exact_batch.extend_from_slice(line.as_bytes());
+    let exact_batch = mk_morsel_rows(BATCH_SIZE, |i| {
+        alloc::format!("id={i} msg=morsel_row_value_{i:04}\n")
+    });
+    let exact_fb = mk_morsel_rows(BATCH_SIZE, |i| {
         if i + 1 < BATCH_SIZE {
-            exact_fb.extend_from_slice(line.as_bytes());
+            alloc::format!("id={i} msg=morsel_row_value_{i:04}\n")
         } else {
-            exact_fb
-                .extend_from_slice(alloc::format!("id={i} msg=\"morsel_esc\\\"row\"\n").as_bytes());
+            alloc::format!("id={i} msg=\"morsel_esc\\\"row\"\n")
         }
-        if i < 32 {
-            partial.extend_from_slice(line.as_bytes());
-        }
-    }
-    let exact_no_nl = &exact_batch[..exact_batch.len() - 1];
-    let exact_fb_no_nl = &exact_fb[..exact_fb.len() - 1];
+    });
+    let partial = mk_morsel_rows(32, |i| {
+        alloc::format!("id={i} msg=morsel_row_value_{i:04}\n")
+    });
+    let (exact_no_nl, exact_fb_no_nl) = (
+        &exact_batch[..exact_batch.len() - 1],
+        &exact_fb[..exact_fb.len() - 1],
+    );
     let mut exact_fb_p1 = exact_fb.clone();
     exact_fb_p1.extend_from_slice(alloc::format!("id={BATCH_SIZE} msg=tail_row\n").as_bytes());
 
@@ -1984,22 +1954,10 @@ fn morsel_builder_releases_cols_on_eof_flush() {
             ("partial", partial.as_slice(), 1, 32, false),
             ("exact_batch", exact_batch.as_slice(), 1, BATCH_SIZE, false),
             ("exact_batch_no_nl", exact_no_nl, 1, BATCH_SIZE, false),
+            ("exact_fb", exact_fb.as_slice(), 1, BATCH_SIZE, true),
+            ("exact_fb_no_nl", exact_fb_no_nl, 1, BATCH_SIZE, true),
             (
-                "exact_batch_fallback",
-                exact_fb.as_slice(),
-                1,
-                BATCH_SIZE,
-                true,
-            ),
-            (
-                "exact_batch_fallback_no_nl",
-                exact_fb_no_nl,
-                1,
-                BATCH_SIZE,
-                true,
-            ),
-            (
-                "exact_batch_fallback_plus_one",
+                "exact_fb_p1",
                 exact_fb_p1.as_slice(),
                 2,
                 BATCH_SIZE + 1,
@@ -2015,19 +1973,13 @@ fn morsel_builder_releases_cols_on_eof_flush() {
                 &NeverCancel,
             )
             .unwrap();
-            assert_eq!(m.batches.len(), exp_b, "{label} dup={dup:?}");
-            assert_eq!(
-                m.batches.iter().map(|b| b.raw_len).sum::<usize>(),
-                exp_r,
-                "{label} dup={dup:?}"
-            );
+            assert_morsel_drained(&m, exp_b, exp_r, label);
             if esc_last {
                 assert_eq!(
                     cell(&m.batches[0], 1, BATCH_SIZE - 1),
                     sv_u("morsel_esc\"row")
                 );
             }
-            assert!(m.cols.is_empty() && m.cols.capacity() == 0, "{label}");
         }
     }
 
@@ -2040,13 +1992,8 @@ fn morsel_builder_releases_cols_on_eof_flush() {
     ] {
         let mut b = MorselBuilder::new(None);
         decode_morsel_via_sink(input, 0, false, opts_first, &NeverCancel, &mut b).unwrap();
-        assert!(b.batches.is_empty() && b.rows_in_batch == BATCH_SIZE);
-        assert!(b.flush_batch(false));
-        assert_eq!(
-            (b.batches.len(), b.batches[0].raw_len, b.rows_in_batch),
-            (1, BATCH_SIZE, 0)
-        );
-        assert!(b.cols.is_empty() && b.cols.capacity() == 0);
+        assert!(b.batches.is_empty() && b.rows_in_batch == BATCH_SIZE && b.flush_batch(false));
+        assert_morsel_drained(&b, 1, BATCH_SIZE, "sink_exact");
     }
 
     let mut b = MorselBuilder::new(None);
@@ -2056,11 +2003,7 @@ fn morsel_builder_releases_cols_on_eof_flush() {
         (1, BATCH_SIZE, 1)
     );
     assert!(b.flush_batch(false));
-    assert_eq!(
-        (b.batches.len(), b.batches[1].raw_len, b.rows_in_batch),
-        (2, 1, 0)
-    );
-    assert!(b.cols.is_empty() && b.cols.capacity() == 0);
+    assert_morsel_drained(&b, 2, BATCH_SIZE + 1, "sink_p1");
 
     struct BudgetProbeCancel {
         budget: Arc<TestBudget>,
@@ -2075,10 +2018,7 @@ fn morsel_builder_releases_cols_on_eof_flush() {
             false
         }
     }
-    let mut junk = Vec::new();
-    for _ in 0..128 {
-        junk.extend_from_slice(b"   \n# trailing comment\r\n");
-    }
+    let mut junk = repeat_line(128, b"   \n# trailing comment\r\n");
     junk.extend_from_slice(b"# caf\xC3\xA9 \"unclosed quote in comment\n   \t  ");
 
     for (base, esc_last) in [(&exact_batch, false), (&exact_fb, true)] {
@@ -2101,14 +2041,13 @@ fn morsel_builder_releases_cols_on_eof_flush() {
         .unwrap();
         assert!(probe.checks.load(Ordering::Relaxed) >= 10);
         assert_eq!(probe.max_used.load(Ordering::Acquire), 0);
-        assert_eq!((m.batches.len(), m.batches[0].raw_len), (1, BATCH_SIZE));
+        assert_morsel_drained(&m, 1, BATCH_SIZE, "probe");
         if esc_last {
             assert_eq!(
                 cell(&m.batches[0], 1, BATCH_SIZE - 1),
                 sv_u("morsel_esc\"row")
             );
         }
-        assert!(m.cols.is_empty() && m.cols.capacity() == 0);
         assert!(budget.used() > 0);
         drop(m);
         assert_eq!(budget.used(), 0);
@@ -2118,12 +2057,9 @@ fn morsel_builder_releases_cols_on_eof_flush() {
 #[test]
 fn morsel_sink_on_open_boundary_errors_and_budget() {
     let opts_first = opts_dup(Duplicates::First);
-    let mut exact_two_cols = Vec::with_capacity(BATCH_SIZE * 56);
-    for i in 0..BATCH_SIZE {
-        exact_two_cols.extend_from_slice(
-            alloc::format!("a=alpha_row_value_{i:04} b=bravo_row_value_{i:04}\n").as_bytes(),
-        );
-    }
+    let exact_two_cols = mk_morsel_rows(BATCH_SIZE, |i| {
+        alloc::format!("a=alpha_row_value_{i:04} b=bravo_row_value_{i:04}\n")
+    });
     let col_pack_bytes = BATCH_SIZE * "alpha_row_value_0000".len();
 
     let mut plus_one = exact_two_cols.clone();
@@ -2134,8 +2070,7 @@ fn morsel_sink_on_open_boundary_errors_and_budget() {
         let err = decode_morsel_via_sink(&plus_one, 0, false, opts_first, &NeverCancel, &mut b)
             .unwrap_err();
         assert_eq!(err.kind, SourceErrorKind::OutOfMemory);
-        assert!(b.oom && b.batches.is_empty());
-        assert_eq!(budget.used(), 0);
+        assert!(b.oom && b.batches.is_empty() && budget.used() == 0);
         drop(b);
         assert_eq!(budget.used(), 0);
     }
@@ -2145,27 +2080,20 @@ fn morsel_sink_on_open_boundary_errors_and_budget() {
     let bad_prefix = b"a=alpha_tail_value_2048 b=";
     bad_syntax.extend_from_slice(bad_prefix);
     bad_syntax.extend_from_slice(b"\"unterminated_quote\n");
-    let base_off = 37usize;
     {
         let budget = TestBudget::with_limit(256 * 1024);
         let mut b = MorselBuilder::new(Some(budget.as_account()));
-        let err = decode_morsel_via_sink(
-            &bad_syntax,
-            base_off,
-            false,
-            opts_first,
-            &NeverCancel,
-            &mut b,
-        )
-        .unwrap_err();
+        let err = decode_morsel_via_sink(&bad_syntax, 37, false, opts_first, &NeverCancel, &mut b)
+            .unwrap_err();
         assert_eq!(
-            (err.kind, err.offset),
+            (err.kind, err.offset, b.batches.len(), b.batches[0].raw_len),
             (
                 SourceErrorKind::Corrupt,
-                Some((base_off + bad_line_start + bad_prefix.len()) as u64)
+                Some((37 + bad_line_start + bad_prefix.len()) as u64),
+                1,
+                BATCH_SIZE
             )
         );
-        assert_eq!((b.batches.len(), b.batches[0].raw_len), (1, BATCH_SIZE));
         assert_eq!(budget.used(), col_pack_bytes * 2);
         drop(b);
         assert_eq!(budget.used(), 0);
@@ -2181,9 +2109,13 @@ fn morsel_sink_on_open_boundary_errors_and_budget() {
         let mut b = MorselBuilder::new(Some(budget.as_account()));
         let err = decode_morsel_via_sink(&oom_push, 0, false, opts_first, &NeverCancel, &mut b)
             .unwrap_err();
-        assert_eq!(err.kind, SourceErrorKind::OutOfMemory);
-        assert!(b.oom && b.batches.len() == 1 && b.batches[0].raw_len == BATCH_SIZE);
-        assert_eq!(budget.used(), col_pack_bytes * 2);
+        assert!(
+            err.kind == SourceErrorKind::OutOfMemory
+                && b.oom
+                && b.batches.len() == 1
+                && b.batches[0].raw_len == BATCH_SIZE
+                && budget.used() == col_pack_bytes * 2
+        );
         drop(b);
         assert_eq!(budget.used(), 0);
     }
@@ -2257,61 +2189,6 @@ fn projected_reader_disables_raw_predicates_on_mixed_unsupported_or_oob() {
     }
 }
 
-#[cfg(not(miri))]
-#[test]
-fn proj_pop_last_preserves_kept_large_buffer_across_rejected_followups() {
-    let kept_1 = alloc::format!("KEPT_LARGE_1_{}", "a".repeat(PACK_LIMIT + 48));
-    let kept_2_raw = alloc::format!("KEPT_LARGE_2\\\"{}", "b".repeat(PACK_LIMIT + 64));
-    let kept_2_dec = alloc::format!("KEPT_LARGE_2\"{}", "b".repeat(PACK_LIMIT + 64));
-    let rej_esc = alloc::format!("REJ_LARGE\\\"{}", "z".repeat(PACK_LIMIT + 32));
-    let kept_tail = "kept_tail_outline_after_large_pops";
-
-    let mut buf = Vec::with_capacity(4 * (PACK_LIMIT + 128));
-    buf.extend_from_slice(alloc::format!("msg={kept_1} status=500\n").as_bytes());
-    buf.extend_from_slice(alloc::format!("msg=\"{rej_esc}\" status=200\n").as_bytes());
-    buf.extend_from_slice(b"msg=\"hi\\\"x\" status=201\nother=\"a\\\"b\" status=202\nmsg=null other=\"c\\\"d\" status=203\n");
-    buf.extend_from_slice(alloc::format!("msg=\"{kept_2_raw}\" status=502\n").as_bytes());
-    buf.extend_from_slice(alloc::format!("msg=\"{rej_esc}\" status=204\n").as_bytes());
-    buf.extend_from_slice(alloc::format!("msg={kept_tail} status=503\n").as_bytes());
-
-    let budget = TestBudget::with_limit(6 * 1024 * 1024);
-    let reader = mk_proj(
-        vec_ra(&buf, true),
-        LogfmtOptions::default(),
-        &[("msg", LogicalType::Utf8), ("status", LogicalType::Int64)],
-        vec![pred_ge(1, 500)],
-        None,
-    )
-    .with_budget(Some(budget.as_account()));
-    assert!(reader.pushes_raw_predicates());
-    let batch = drain_one(&reader);
-    assert_eq!(batch.raw_len, 3);
-    assert_eq!(
-        (cell(&batch, 0, 0), cell(&batch, 1, 0)),
-        (sv_u(&kept_1), sv_i(500))
-    );
-    assert_eq!(
-        (cell(&batch, 0, 1), cell(&batch, 1, 1)),
-        (sv_u(&kept_2_dec), sv_i(502))
-    );
-    assert_eq!(
-        (cell(&batch, 0, 2), cell(&batch, 1, 2)),
-        (sv_u(kept_tail), sv_i(503))
-    );
-    let ColumnData::StringView { buffers, .. } = &batch.columns[0].data else {
-        panic!("expected StringView column");
-    };
-    assert_eq!(buffers.len(), 3);
-    drop(batch);
-    assert_eq!(budget.used(), 0);
-}
-
-#[cfg(not(miri))]
-#[test]
-fn non_slice_read_at_bom_line1_enforces_exact_max_logfmt_line_bytes_bound() {
-    assert_virtual_line_bound(b"\xEF\xBB\xBF", b"id=1 pad=", b"id=2\n", &[1, 2], &[1]);
-}
-
 #[test]
 fn projected_reader_duplicate_names_select_first_slot_for_narrow_and_wide() {
     let input = b"dup=42 other=ok\n";
@@ -2358,13 +2235,14 @@ fn projected_reader_duplicate_names_select_first_slot_for_narrow_and_wide() {
 #[test]
 fn projected_cursor_fallback_at_max_rows_and_batch_boundary() {
     let input = b"id=1 msg=\"a\\\"b\"\nid=2 msg=after\n";
-    let mut multi = Vec::with_capacity((BATCH_SIZE + 2) * 24);
-    for i in 0..BATCH_SIZE - 1 {
-        multi.extend_from_slice(alloc::format!("id={i} msg=plain_{i}\n").as_bytes());
-    }
-    multi
-        .extend_from_slice(alloc::format!("id={} msg=\"esc\\\"row\"\n", BATCH_SIZE - 1).as_bytes());
-    multi.extend_from_slice(alloc::format!("id={BATCH_SIZE} msg=tail\n").as_bytes());
+    let mut multi = mk_morsel_rows(BATCH_SIZE - 1, |i| alloc::format!("id={i} msg=plain_{i}\n"));
+    multi.extend_from_slice(
+        alloc::format!(
+            "id={} msg=\"esc\\\"row\"\nid={BATCH_SIZE} msg=tail\n",
+            BATCH_SIZE - 1
+        )
+        .as_bytes(),
+    );
 
     let cols = [("id", LogicalType::Int64), ("msg", LogicalType::Utf8)];
     for as_slice in [true, false] {

@@ -3,9 +3,10 @@
 
 use std::sync::Arc;
 
+use crate::common::FlagCancel;
 use crate::common::sql::{
-    assert_compile_err_all, assert_exec_err_all, assert_rows, assert_sql_cases, bval, dec38, fval,
-    i32v, int, mk_table, nil, txt,
+    assert_compile_err_all, assert_exec_err_all, assert_rows, assert_sql_cases, bval, dec38,
+    engine_with, fval, i32v, int, mk_table, nil, txt,
 };
 use stury::engine::opt::aegraph::ScopedAegraph;
 use stury::engine::opt::{OptimizerConfig, optimize_plan};
@@ -22,14 +23,13 @@ use stury::ops::query::NdjsonTableSource;
 use stury::ops::query::ParquetTableSource;
 
 fn sample_sales_engine() -> QueryEngine {
-    let sales_schema = TableSchema::from_pairs([
-        ("id", LogicalType::Int64),
-        ("dept", LogicalType::Utf8),
-        ("region", LogicalType::Utf8),
-        ("amount", LogicalType::Int64),
-    ]);
-    let sales = BatchTableSource::from_rows(
-        sales_schema,
+    let sales = mk_table(
+        [
+            ("id", LogicalType::Int64),
+            ("dept", LogicalType::Utf8),
+            ("region", LogicalType::Utf8),
+            ("amount", LogicalType::Int64),
+        ],
         &[
             vec![int(1), txt("eng"), txt("us"), int(100)],
             vec![int(2), txt("eng"), txt("eu"), int(200)],
@@ -37,21 +37,15 @@ fn sample_sales_engine() -> QueryEngine {
             vec![int(4), txt("sales"), txt("eu"), int(50)],
             vec![int(5), txt("ops"), txt("us"), int(300)],
         ],
-    )
-    .unwrap();
-
-    let depts_schema =
-        TableSchema::from_pairs([("dept", LogicalType::Utf8), ("budget", LogicalType::Int64)]);
-    let depts = BatchTableSource::from_rows(
-        depts_schema,
+    );
+    let depts = mk_table(
+        [("dept", LogicalType::Utf8), ("budget", LogicalType::Int64)],
         &[
             vec![txt("eng"), int(500)],
             vec![txt("sales"), int(250)],
             vec![txt("hr"), int(100)],
         ],
-    )
-    .unwrap();
-
+    );
     QueryEngine::new()
         .with_primary(Arc::new(sales.clone()))
         .with_table("sales", Arc::new(sales))
@@ -80,17 +74,10 @@ fn end_to_end_csv_parquet_ndjson_and_tree_tape() {
             b"{\"k\":\"a\",\"v\":10}\n{\"k\":\"b\",\"v\":25}\n{\"k\":\"a\",\"v\":15}\n".to_vec();
         let src = NdjsonTableSource::from_bytes(ndjson).unwrap();
         let eng = QueryEngine::new().with_primary(Arc::new(src));
-        let res = eng
-            .query_sql_serial("SELECT k, SUM(v) AS total FROM input GROUP BY k ORDER BY k ASC")
-            .unwrap();
-        let dec = |v: i128| ScalarValue::Decimal128 {
-            value: v,
-            precision: 38,
-            scale: 0,
-        };
-        assert_eq!(
-            res.rows(),
-            vec![vec![txt("a"), dec(25)], vec![txt("b"), dec(25)],]
+        assert_rows(
+            &eng,
+            "SELECT k, SUM(v) AS total FROM input GROUP BY k ORDER BY k ASC",
+            &[vec![txt("a"), dec38(25)], vec![txt("b"), dec38(25)]],
         );
     }
 
@@ -2438,44 +2425,35 @@ fn correlated_scalar_agg_empty_group_with_outer_expr_and_having() {
         ],
     );
 
-    let r2 = eng
-        .query_sql_serial(
-            "SELECT a.id, (SELECT COALESCE(SUM(b.v), a.id) FROM b WHERE b.k = a.k) FROM a ORDER BY a.id",
-        )
-        .unwrap();
-    let dec = |v: i128| ScalarValue::Decimal128 {
-        value: v,
-        precision: 38,
-        scale: 0,
-    };
-    assert_eq!(
-        r2.rows(),
-        vec![
-            vec![int(10), dec(12)],
-            vec![int(20), dec(20)],
-            vec![int(30), dec(30)],
-        ]
-    );
-
-    assert_rows(
+    assert_sql_cases(
         &eng,
-        "SELECT a.id, (SELECT COUNT(*) FROM b WHERE b.k = a.k HAVING COUNT(*) = 0) \
-             FROM a ORDER BY a.id",
         &[
-            vec![int(10), nil()],
-            vec![int(20), int(0)],
-            vec![int(30), int(0)],
-        ],
-    );
-
-    assert_rows(
-        &eng,
-        "SELECT a.id, (SELECT COUNT(*) FROM b WHERE b.k = a.k HAVING COUNT(*) > 0) \
-             FROM a ORDER BY a.id",
-        &[
-            vec![int(10), int(2)],
-            vec![int(20), nil()],
-            vec![int(30), nil()],
+            (
+                "SELECT a.id, (SELECT COALESCE(SUM(b.v), a.id) FROM b WHERE b.k = a.k) FROM a ORDER BY a.id",
+                vec![
+                    vec![int(10), dec38(12)],
+                    vec![int(20), dec38(20)],
+                    vec![int(30), dec38(30)],
+                ],
+            ),
+            (
+                "SELECT a.id, (SELECT COUNT(*) FROM b WHERE b.k = a.k HAVING COUNT(*) = 0) \
+                 FROM a ORDER BY a.id",
+                vec![
+                    vec![int(10), nil()],
+                    vec![int(20), int(0)],
+                    vec![int(30), int(0)],
+                ],
+            ),
+            (
+                "SELECT a.id, (SELECT COUNT(*) FROM b WHERE b.k = a.k HAVING COUNT(*) > 0) \
+                 FROM a ORDER BY a.id",
+                vec![
+                    vec![int(10), int(2)],
+                    vec![int(20), nil()],
+                    vec![int(30), nil()],
+                ],
+            ),
         ],
     );
 }
@@ -2593,13 +2571,12 @@ fn sql_decimal_casts_union_null_schema_using_mixed_keys_and_grouping_sets() {
             nil(),
         ]],
     );
-    assert!(
-        eng.query_sql_serial("SELECT CAST(1e40 AS DECIMAL(10, 2))")
-            .is_err()
-    );
-    assert!(
-        eng.query_sql_serial("SELECT CAST(1000.0 AS DECIMAL(5, 2))")
-            .is_err()
+    assert_exec_err_all(
+        &eng,
+        &[
+            "SELECT CAST(1e40 AS DECIMAL(10, 2))",
+            "SELECT CAST(1000.0 AS DECIMAL(5, 2))",
+        ],
     );
 
     // Sparse join on Decimal(10, 2) cast column (FlatI128 payload).
@@ -2625,28 +2602,30 @@ fn sql_decimal_casts_union_null_schema_using_mixed_keys_and_grouping_sets() {
         ],
     ));
     let eng_t = QueryEngine::new().with_table("t", t);
-    assert_rows(
+    assert_sql_cases(
         &eng_t,
-        "SELECT CASE WHEN 1=1 THEN NULL ELSE 1 END AS x \
-             UNION ALL SELECT 2 AS x ORDER BY x ASC NULLS LAST",
-        &[vec![int(2)], vec![nil()]],
-    );
-    assert_rows(
-        &eng_t,
-        "SELECT CASE WHEN 1=1 THEN NULL ELSE 1 END AS x \
-             UNION SELECT 2 AS x ORDER BY x ASC NULLS LAST",
-        &[vec![int(2)], vec![nil()]],
-    );
-    assert_rows(
-        &eng_t,
-        "SELECT NULL + a AS x FROM t UNION ALL SELECT a AS x FROM t ORDER BY x ASC NULLS LAST",
         &[
-            vec![int(1)],
-            vec![int(1)],
-            vec![int(2)],
-            vec![nil()],
-            vec![nil()],
-            vec![nil()],
+            (
+                "SELECT CASE WHEN 1=1 THEN NULL ELSE 1 END AS x \
+                 UNION ALL SELECT 2 AS x ORDER BY x ASC NULLS LAST",
+                vec![vec![int(2)], vec![nil()]],
+            ),
+            (
+                "SELECT CASE WHEN 1=1 THEN NULL ELSE 1 END AS x \
+                 UNION SELECT 2 AS x ORDER BY x ASC NULLS LAST",
+                vec![vec![int(2)], vec![nil()]],
+            ),
+            (
+                "SELECT NULL + a AS x FROM t UNION ALL SELECT a AS x FROM t ORDER BY x ASC NULLS LAST",
+                vec![
+                    vec![int(1)],
+                    vec![int(1)],
+                    vec![int(2)],
+                    vec![nil()],
+                    vec![nil()],
+                    vec![nil()],
+                ],
+            ),
         ],
     );
 
@@ -2672,24 +2651,26 @@ fn sql_decimal_casts_union_null_schema_using_mixed_keys_and_grouping_sets() {
         .with_table("jb", jb)
         .with_table("ti64", ti64)
         .with_table("ti32", ti32);
-    assert_rows(
+    assert_sql_cases(
         &eng_j,
-        "SELECT * FROM ja FULL JOIN jb USING (id) ORDER BY id",
         &[
-            vec![fval(1.0), int(10), nil()],
-            vec![fval(2.0), int(20), int(200)],
-            vec![fval(3.0), nil(), int(300)],
+            (
+                "SELECT * FROM ja FULL JOIN jb USING (id) ORDER BY id",
+                vec![
+                    vec![fval(1.0), int(10), nil()],
+                    vec![fval(2.0), int(20), int(200)],
+                    vec![fval(3.0), nil(), int(300)],
+                ],
+            ),
+            (
+                "SELECT * FROM ti64 FULL JOIN ti32 USING (a) ORDER BY a",
+                vec![vec![int(1)], vec![int(2)], vec![int(3)]],
+            ),
+            (
+                "SELECT ja.id, jb.id, y FROM ja JOIN jb USING (id) ORDER BY ja.id",
+                vec![vec![fval(2.0), fval(2.0), int(200)]],
+            ),
         ],
-    );
-    assert_rows(
-        &eng_j,
-        "SELECT * FROM ti64 FULL JOIN ti32 USING (a) ORDER BY a",
-        &[vec![int(1)], vec![int(2)], vec![int(3)]],
-    );
-    assert_rows(
-        &eng_j,
-        "SELECT ja.id, jb.id, y FROM ja JOIN jb USING (id) ORDER BY ja.id",
-        &[vec![fval(2.0), fval(2.0), int(200)]],
     );
 
     // 4. GROUP BY a, ROLLUP(b) / CUBE(b) / GROUPING SETS(...) + ordered GROUPING(b, a).
@@ -2732,15 +2713,8 @@ fn sql_decimal_casts_union_null_schema_using_mixed_keys_and_grouping_sets() {
 
 #[test]
 fn sql_decorrelation_scoping_aliases_pivot_budget_and_xml_embed() {
-    use stury::host::{CancelToken, InlineExecutor, NoopClock};
+    use stury::host::{InlineExecutor, NoopClock};
     use stury::ops::query::TableSource;
-
-    struct AlwaysCancel;
-    impl CancelToken for AlwaysCancel {
-        fn is_cancelled(&self) -> bool {
-            true
-        }
-    }
 
     let t: Arc<dyn TableSource> = Arc::new(mk_table(
         [
@@ -2873,25 +2847,21 @@ fn sql_decorrelation_scoping_aliases_pivot_budget_and_xml_embed() {
         "SELECT DISTINCT ON (a) b AS a, a AS orig_a FROM t ORDER BY a, orig_a",
         &[vec![int(10), int(1)], vec![int(10), int(2)]],
     );
-    assert_rows(
+    assert_sql_cases(
         &eng,
-        "SELECT a, SUM(b) AS s FROM t GROUP BY a QUALIFY ROW_NUMBER() OVER (ORDER BY SUM(b) DESC) = 1",
-        &[vec![
-            int(1),
-            ScalarValue::Decimal128 {
-                value: 30,
-                precision: 38,
-                scale: 0,
-            },
-        ]],
-    );
-    assert_rows(
-        &eng,
-        "SELECT a, b FROM t ORDER BY ROW_NUMBER() OVER (ORDER BY c DESC)",
         &[
-            vec![int(2), int(10)],
-            vec![int(1), int(20)],
-            vec![int(1), int(10)],
+            (
+                "SELECT a, SUM(b) AS s FROM t GROUP BY a QUALIFY ROW_NUMBER() OVER (ORDER BY SUM(b) DESC) = 1",
+                vec![vec![int(1), dec38(30)]],
+            ),
+            (
+                "SELECT a, b FROM t ORDER BY ROW_NUMBER() OVER (ORDER BY c DESC)",
+                vec![
+                    vec![int(2), int(10)],
+                    vec![int(1), int(20)],
+                    vec![int(1), int(10)],
+                ],
+            ),
         ],
     );
 
@@ -2925,7 +2895,12 @@ fn sql_decorrelation_scoping_aliases_pivot_budget_and_xml_embed() {
         .unwrap();
     assert!(
         piv_eng
-            .execute(&piv_plan, &InlineExecutor, &AlwaysCancel, &NoopClock)
+            .execute(
+                &piv_plan,
+                &InlineExecutor,
+                &FlagCancel::new(true),
+                &NoopClock
+            )
             .is_err()
     );
 
@@ -4066,7 +4041,7 @@ fn keyless_range_band_join_nan_matches_fallback() {
 
 #[test]
 fn keyless_range_band_join_decimal_temporal_null_and_guards() {
-    use stury::host::{CancelToken, InlineExecutor, NoopClock};
+    use stury::host::{InlineExecutor, NoopClock};
     use stury::model::columnar::TimeUnit;
 
     let dec = |v: i128| ScalarValue::Decimal128 {
@@ -4200,12 +4175,6 @@ fn keyless_range_band_join_decimal_temporal_null_and_guards() {
         "expected memory-limit error, got: {mem_err}"
     );
 
-    struct PreCancelled;
-    impl CancelToken for PreCancelled {
-        fn is_cancelled(&self) -> bool {
-            true
-        }
-    }
     let eng_cancel = QueryEngine::new()
         .with_table("a", src.clone())
         .with_table("b", src);
@@ -4213,7 +4182,7 @@ fn keyless_range_band_join_decimal_temporal_null_and_guards() {
         .query_sql(
             "SELECT COUNT(*) FROM a JOIN b ON a.v BETWEEN b.v - 5 AND b.v + 5",
             &InlineExecutor,
-            &PreCancelled,
+            &FlagCancel::new(true),
             &NoopClock,
         )
         .unwrap_err()
@@ -4279,9 +4248,7 @@ fn sql_per_row_scalar_embeds_all_languages_and_guards() {
             txt("<r><v>20</v></r>"),
         ],
     ];
-    let eng = QueryEngine::new().with_primary(Arc::new(
-        BatchTableSource::from_rows(schema, &rows).unwrap(),
-    ));
+    let eng = engine_with(vec![("input", schema, rows)]);
 
     // 1. Per-row ~jq, ~jsonpath, ~css, ~xpath, ~sq, and guarded CASE WHEN
     let res = eng
@@ -4462,9 +4429,7 @@ fn sql_aggregates_filter_and_column_pruning() {
             txt(","),
         ],
     ];
-    let eng = QueryEngine::new().with_primary(Arc::new(
-        BatchTableSource::from_rows(schema, &rows).unwrap(),
-    ));
+    let eng = engine_with(vec![("input", schema, rows)]);
 
     // Verify STRING_AGG, ARRAY_AGG with FILTER preserving explicit NULL, ARG_MIN/ARG_MAX with FILTER masking ord,
     // ANY_VALUE, BOOL_AND/BOOL_OR, BIT_AND/BIT_OR/BIT_XOR, STDDEV/VAR, MEDIAN/QUANTILE_CONT/QUANTILE_DISC.
@@ -4563,16 +4528,11 @@ fn window_filter_accepts_aggregates_and_rejects_ranking() {
              FROM sales ORDER BY id",
         )
         .unwrap();
-    let dec = |v: i128| ScalarValue::Decimal128 {
-        value: v,
-        precision: 38,
-        scale: 0,
-    };
     assert_eq!(res.rows().len(), 5);
-    assert_eq!(res.rows()[0][1], dec(100));
-    assert_eq!(res.rows()[1][1], dec(100));
+    assert_eq!(res.rows()[0][1], dec38(100));
+    assert_eq!(res.rows()[1][1], dec38(100));
     assert_eq!(res.rows()[1][2], int(1));
-    assert_eq!(res.rows()[4][1], dec(550));
+    assert_eq!(res.rows()[4][1], dec38(550));
     assert_eq!(res.rows()[4][2], int(2));
     assert_eq!(res.rows()[0][3], int(200));
 
@@ -4626,9 +4586,7 @@ fn regexp_and_time_bucket_functions() {
             },
         ],
     ];
-    let eng = QueryEngine::new().with_primary(Arc::new(
-        BatchTableSource::from_rows(schema, &rows).unwrap(),
-    ));
+    let eng = engine_with(vec![("input", schema, rows)]);
 
     let res = eng
         .query_sql_serial(
@@ -4863,15 +4821,12 @@ fn select_rename_chains_and_agg_edge_cases() {
         .unwrap();
     assert_eq!(jrn.column_names, ["id", "a2", "id", "b"]);
     assert_eq!(jrn.rows(), vec![vec![int(1), int(10), int(1), int(20),]]);
-    assert!(
-        jeng.query_sql_serial("SELECT * RENAME (id AS id2) FROM t1 JOIN t2 ON t1.id = t2.id")
-            .is_err(),
-        "ambiguous RENAME target on JOIN must error"
-    );
-    assert!(
-        jeng.query_sql_serial("SELECT * RENAME (a AS id) FROM t1 JOIN t2 ON t1.id = t2.id")
-            .is_err(),
-        "RENAME colliding with untouched JOIN column must error"
+    assert_exec_err_all(
+        &jeng,
+        &[
+            "SELECT * RENAME (id AS id2) FROM t1 JOIN t2 ON t1.id = t2.id",
+            "SELECT * RENAME (a AS id) FROM t1 JOIN t2 ON t1.id = t2.id",
+        ],
     );
 
     // 2. ORDER BY ALL honored inside SELECT DISTINCT ON (...)
@@ -4928,15 +4883,14 @@ fn select_rename_chains_and_agg_edge_cases() {
             int(30),
         ]],
     );
-    assert!(
-        veng.query_sql_serial("SELECT ARRAY_AGG(*) FROM vt")
-            .is_err()
+    assert_exec_err_all(
+        &veng,
+        &[
+            "SELECT ARRAY_AGG(*) FROM vt",
+            "SELECT ARRAY_AGG(v, ord) FROM vt",
+            "SELECT SUM(*) FROM vt",
+        ],
     );
-    assert!(
-        veng.query_sql_serial("SELECT ARRAY_AGG(v, ord) FROM vt")
-            .is_err()
-    );
-    assert!(veng.query_sql_serial("SELECT SUM(*) FROM vt").is_err());
 
     // 6. time_bucket with INTERVAL literal, '1 h', '0 hours 1 day', dynamic interval col, Timestamp origin
     let tb_tbl = mk_table(

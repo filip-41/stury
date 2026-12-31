@@ -178,51 +178,23 @@ macro_rules! push_le {
 }
 pub(crate) use push_le;
 
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct LeCursor<'a>(crate::model::wire::LeCursor<'a, DbError>);
+pub(crate) type LeCursor<'a> = crate::model::wire::LeCursor<'a, DbError>;
 
-macro_rules! le_prim {
-    ($($name:ident => $ty:ty),+ $(,)?) => {
-        $(#[inline(always)] pub(crate) fn $name(&mut self, ctx: &'static str) -> Result<$ty, DbError> {
-            self.0.$name(ctx)
-        })+
-    };
+pub(crate) trait StoreCursorExt {
+    fn str_u16(&mut self, ctx: &'static str) -> Result<String, DbError>;
+    fn bytes_u16(&mut self, ctx: &'static str) -> Result<Vec<u8>, DbError>;
+    fn bytes_u32(&mut self, ctx: &'static str) -> Result<Vec<u8>, DbError>;
 }
 
-impl<'a> LeCursor<'a> {
-    #[inline(always)]
-    pub(crate) const fn new(buf: &'a [u8], err: fn(&'static str) -> DbError) -> Self {
-        Self(crate::model::wire::LeCursor::new(buf, err))
+impl StoreCursorExt for LeCursor<'_> {
+    fn str_u16(&mut self, ctx: &'static str) -> Result<String, DbError> {
+        self.str_len(false, ctx, DbError::OutOfMemory)
     }
-    #[inline(always)]
-    pub(crate) const fn remaining(&self) -> usize {
-        self.0.remaining()
+    fn bytes_u16(&mut self, ctx: &'static str) -> Result<Vec<u8>, DbError> {
+        self.vec_u16(ctx, DbError::OutOfMemory)
     }
-    #[inline(always)]
-    pub(crate) const fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-    #[inline(always)]
-    pub(crate) fn bytes(&mut self, len: usize, ctx: &'static str) -> Result<&'a [u8], DbError> {
-        self.0.slice(len, ctx)
-    }
-    #[inline(always)]
-    pub(crate) fn array<const N: usize>(&mut self, ctx: &'static str) -> Result<[u8; N], DbError> {
-        self.0.array::<N>(ctx)
-    }
-    le_prim!(u8 => u8, u16 => u16, u32 => u32, u64 => u64, i8 => i8, i32 => i32, i64 => i64, i128 => i128, f64 => f64);
-    #[inline]
-    pub(crate) fn check_zeros(&mut self, len: usize, ctx: &'static str) -> Result<(), DbError> {
-        self.0.check_zeros(len, ctx)
-    }
-    pub(crate) fn str_u16(&mut self, ctx: &'static str) -> Result<String, DbError> {
-        self.0.str_len(false, ctx, DbError::OutOfMemory)
-    }
-    pub(crate) fn vec_u16(&mut self, ctx: &'static str) -> Result<Vec<u8>, DbError> {
-        self.0.vec_u16(ctx, DbError::OutOfMemory)
-    }
-    pub(crate) fn vec_u32(&mut self, ctx: &'static str) -> Result<Vec<u8>, DbError> {
-        self.0.vec_u32(ctx, DbError::OutOfMemory)
+    fn bytes_u32(&mut self, ctx: &'static str) -> Result<Vec<u8>, DbError> {
+        self.vec_u32(ctx, DbError::OutOfMemory)
     }
 }
 
@@ -472,7 +444,7 @@ impl LeafValue {
         let vlog_ptr = match (storage_tier, c.remaining()) {
             (STORAGE_TIER_TOMBSTONE | STORAGE_TIER_STY_SEG, 0) => None,
             (STORAGE_TIER_VLOG_INLINE, VLOG_PTR_LEN) => {
-                Some(VLogPtr::decode(c.bytes(VLOG_PTR_LEN, "vp")?)?)
+                Some(VLogPtr::decode(c.slice(VLOG_PTR_LEN, "vp")?)?)
             }
             _ => return Err(DbError::CorruptIndex("LeafValue len/tier")),
         };
@@ -484,20 +456,6 @@ impl LeafValue {
             vlog_ptr,
         })
     }
-}
-
-#[inline]
-fn encode_f64_ordered(v: f64) -> [u8; 8] {
-    if v.is_nan() {
-        return 0u64.to_be_bytes();
-    }
-    let bits = if v == 0.0 { 0 } else { v.to_bits() };
-    (if (bits >> 63) != 0 {
-        !bits
-    } else {
-        bits ^ (1u64 << 63)
-    })
-    .to_be_bytes()
 }
 
 fn encode_escaped_bytes(src: &[u8], out: &mut Vec<u8>) -> Result<(), DbError> {
@@ -567,7 +525,9 @@ fn encode_pk_fixed(val: &ScalarValue, buf: &mut [u8; 17]) -> Result<Option<usize
             Ok(Some(9))
         }
         ScalarValue::Float64(v) => {
-            buf[1..9].copy_from_slice(&encode_f64_ordered(*v));
+            buf[1..9].copy_from_slice(
+                &crate::model::columnar::hash::f64_to_sortable_u64(*v).to_be_bytes(),
+            );
             Ok(Some(9))
         }
         ScalarValue::Int128(v) | ScalarValue::Decimal128 { value: v, .. } => {
@@ -811,7 +771,7 @@ fn decode_vec_checked<T>(
 ) -> Result<Vec<T>, DbError> {
     ensure!(
         n <= MAX_WIRE_COLLECTION_LEN && n.saturating_mul(min_b) <= c.remaining(),
-        c.0.err(ctx)
+        c.err(ctx)
     );
     let mut out = Vec::new();
     try_reserve_exact_checked(&mut out, n)?;
@@ -850,13 +810,13 @@ fn decode_scalar_rec(c: &mut LeCursor<'_>, depth: usize) -> Result<ScalarValue, 
                 .map_err(|_| DbError::CorruptWalInterior("invalid Timestamp64 time unit"))?,
         }),
         10 => Ok(ScalarValue::Float64(c.f64("f64")?)),
-        11 => Ok(ScalarValue::Utf8(c.0.str_len(
+        11 => Ok(ScalarValue::Utf8(c.str_len(
             true,
             "utf8",
             DbError::OutOfMemory,
         )?)),
-        12 => Ok(ScalarValue::Binary(c.vec_u32("bin")?)),
-        13 => Ok(ScalarValue::Variant(c.vec_u32("var")?)),
+        12 => Ok(ScalarValue::Binary(c.bytes_u32("bin")?)),
+        13 => Ok(ScalarValue::Variant(c.bytes_u32("var")?)),
         14 => {
             let n = wire_usize(u64::from(c.u32("struct")?), DbError::OutOfMemory)?;
             Ok(ScalarValue::Struct(decode_vec_checked(
@@ -1269,6 +1229,20 @@ mod tests {
     use super::*;
     use alloc::vec;
 
+    fn col(name: &str, logical_type: LogicalType, nullable: bool) -> ColumnSpec {
+        ColumnSpec {
+            name: String::from(name),
+            logical_type,
+            nullable,
+        }
+    }
+
+    fn enc_pk(tid: TableId, vals: &[ScalarValue]) -> Vec<u8> {
+        let mut out = Vec::new();
+        encode_pk_key(tid, vals, &mut out).unwrap();
+        out
+    }
+
     fn decode_escaped_bytes(bytes: &[u8], pos: &mut usize) -> Result<Vec<u8>, DbError> {
         let mut out = Vec::new();
         while let Some(&b) = bytes.get(*pos) {
@@ -1318,7 +1292,7 @@ mod tests {
                 tag == KEY_TAG_NON_NULL,
                 DbError::CorruptIndex("invalid PK null tag")
             );
-            let val = match ty.unwrap_dict() {
+            vals.push(match ty.unwrap_dict() {
                 LogicalType::Int64 => ScalarValue::Int64(
                     (u64::from_be_bytes(take_arr::<8>(bytes, &mut pos)?) ^ (1u64 << 63)) as i64,
                 ),
@@ -1327,8 +1301,7 @@ mod tests {
                         .map_err(|_| DbError::CorruptIndex("invalid UTF-8 in PK"))?,
                 ),
                 _ => return Err(DbError::InvalidArgument("unsupported PK type")),
-            };
-            vals.push(val);
+            });
         }
         ensure!(
             pos == bytes.len(),
@@ -1353,9 +1326,14 @@ mod tests {
         assert_eq!(c.u32("v").unwrap(), LOCK_FORMAT_VERSION);
         assert_eq!(c.u32("mode").unwrap(), LOCK_MODE_EXCLUSIVE_WRITER);
         assert_eq!(c.array::<16>("u").unwrap(), db_uuid);
-        assert_eq!(c.u64("n").unwrap(), nonce);
-        assert_eq!(c.u64("g").unwrap(), gen_id);
-        assert_eq!(c.u64("e").unwrap(), epoch);
+        assert_eq!(
+            (
+                c.u64("n").unwrap(),
+                c.u64("g").unwrap(),
+                c.u64("e").unwrap()
+            ),
+            (nonce, gen_id, epoch)
+        );
         c.check_zeros(4, "r").unwrap();
         raw[20] ^= 0x01;
         assert!(matches!(
@@ -1396,8 +1374,8 @@ mod tests {
             Err(DbError::CorruptSuperblock(_))
         ));
         sraw[0x0C0 + 5] = 0xAA;
-        let new_crc = compute_masked_crc(&sraw[..0xFFC]);
-        sraw[0xFFC..0x1000].copy_from_slice(&new_crc.to_le_bytes());
+        let crc = compute_masked_crc(&sraw[..0xFFC]).to_le_bytes();
+        sraw[0xFFC..0x1000].copy_from_slice(&crc);
         assert!(matches!(
             SuperblockSlot::decode(&sraw, 1),
             Err(DbError::CorruptSuperblock(_))
@@ -1409,24 +1387,16 @@ mod tests {
         let ints = [i64::MIN, -1_000_000, -1, 0, 1, 1_000_000, i64::MAX];
         let enc_ints: Vec<Vec<u8>> = ints
             .iter()
-            .map(|&v| {
-                let mut out = Vec::new();
-                encode_pk_key(1, &[ScalarValue::Int64(v)], &mut out).unwrap();
-                out
-            })
+            .map(|&v| enc_pk(1, &[ScalarValue::Int64(v)]))
             .collect();
-        for w in enc_ints.windows(2) {
-            assert!(w[0] < w[1]);
-        }
+        assert!(enc_ints.windows(2).all(|w| w[0] < w[1]));
         for (&v, enc) in ints.iter().zip(&enc_ints) {
-            let (tid, vals) = decode_pk_key(enc, &[LogicalType::Int64]).unwrap();
-            assert_eq!(tid, 1);
-            assert_eq!(vals, vec![ScalarValue::Int64(v)]);
+            assert_eq!(
+                decode_pk_key(enc, &[LogicalType::Int64]).unwrap(),
+                (1, vec![ScalarValue::Int64(v)])
+            );
         }
-
-        let mut null_k = Vec::new();
-        encode_pk_key(1, &[ScalarValue::Null], &mut null_k).unwrap();
-        assert!(null_k < enc_ints[0]);
+        assert!(enc_pk(1, &[ScalarValue::Null]) < enc_ints[0]);
 
         let floats = [
             f64::NAN,
@@ -1444,26 +1414,17 @@ mod tests {
         ];
         let enc_floats: Vec<Vec<u8>> = floats
             .iter()
-            .map(|&f| {
-                let mut out = Vec::new();
-                encode_pk_key(2, &[ScalarValue::Float64(f)], &mut out).unwrap();
-                out
-            })
+            .map(|&f| enc_pk(2, &[ScalarValue::Float64(f)]))
             .collect();
-        for w in enc_floats.windows(2) {
-            assert!(w[0] < w[1]);
-        }
-        let mut neg_zero = Vec::new();
-        encode_pk_key(2, &[ScalarValue::Float64(-0.0)], &mut neg_zero).unwrap();
-        assert_eq!(neg_zero, enc_floats[6]);
-        let mut sig_nan = Vec::new();
-        encode_pk_key(
-            2,
-            &[ScalarValue::Float64(f64::from_bits(0xFFF8_0000_0000_1234))],
-            &mut sig_nan,
-        )
-        .unwrap();
-        assert_eq!(sig_nan, *enc_floats.first().unwrap());
+        assert!(enc_floats.windows(2).all(|w| w[0] < w[1]));
+        assert_eq!(enc_pk(2, &[ScalarValue::Float64(-0.0)]), enc_floats[6]);
+        assert_eq!(
+            enc_pk(
+                2,
+                &[ScalarValue::Float64(f64::from_bits(0xFFF8_0000_0000_1234))]
+            ),
+            enc_floats[0]
+        );
 
         let pairs: &[(&str, &str)] = &[
             ("", "z"),
@@ -1478,30 +1439,27 @@ mod tests {
         let enc_pairs: Vec<Vec<u8>> = pairs
             .iter()
             .map(|&(a, b)| {
-                let mut out = Vec::new();
-                encode_pk_key(
+                enc_pk(
                     3,
                     &[ScalarValue::Utf8(a.into()), ScalarValue::Utf8(b.into())],
-                    &mut out,
                 )
-                .unwrap();
-                out
             })
             .collect();
-        for w in enc_pairs.windows(2) {
-            assert!(w[0] < w[1]);
-        }
+        assert!(enc_pairs.windows(2).all(|w| w[0] < w[1]));
         for (&(a, b), enc) in pairs.iter().zip(&enc_pairs) {
-            let (tid, vals) = decode_pk_key(enc, &[LogicalType::Utf8, LogicalType::Utf8]).unwrap();
-            assert_eq!(tid, 3);
             assert_eq!(
-                vals,
-                vec![ScalarValue::Utf8(a.into()), ScalarValue::Utf8(b.into())]
+                decode_pk_key(enc, &[LogicalType::Utf8, LogicalType::Utf8]).unwrap(),
+                (
+                    3,
+                    vec![ScalarValue::Utf8(a.into()), ScalarValue::Utf8(b.into())]
+                )
             );
         }
 
-        let k10 = mvcc_key(&enc_ints[3], 10).unwrap();
-        let k20 = mvcc_key(&enc_ints[3], 20).unwrap();
+        let (k10, k20) = (
+            mvcc_key(&enc_ints[3], 10).unwrap(),
+            mvcc_key(&enc_ints[3], 20).unwrap(),
+        );
         assert!(k20 < k10);
         assert_eq!(split_mvcc_key(&k20).unwrap(), (enc_ints[3].as_slice(), 20));
         assert_eq!(split_mvcc_key(&k10).unwrap(), (enc_ints[3].as_slice(), 10));
@@ -1510,26 +1468,14 @@ mod tests {
     #[test]
     fn row_payload_leaf_value_and_oom_bounds() {
         let cols = vec![
-            ColumnSpec {
-                name: "id".into(),
-                logical_type: LogicalType::Int64,
-                nullable: false,
-            },
-            ColumnSpec {
-                name: "name".into(),
-                logical_type: LogicalType::Utf8,
-                nullable: true,
-            },
-            ColumnSpec {
-                name: "score".into(),
-                logical_type: LogicalType::Float64,
-                nullable: true,
-            },
-            ColumnSpec {
-                name: "meta".into(),
-                logical_type: LogicalType::List(Box::new(LogicalType::Int32)),
-                nullable: true,
-            },
+            col("id", LogicalType::Int64, false),
+            col("name", LogicalType::Utf8, true),
+            col("score", LogicalType::Float64, true),
+            col(
+                "meta",
+                LogicalType::List(Box::new(LogicalType::Int32)),
+                true,
+            ),
         ];
         let row = vec![
             ScalarValue::Int64(42),
@@ -1557,16 +1503,13 @@ mod tests {
             Err(DbError::SchemaMismatch(_))
         ));
 
-        let mut c = LeCursor::new(&[14, 0, 0, 16, 0], DbError::CorruptWalInterior);
-        assert!(matches!(
-            decode_scalar_rec(&mut c, 0),
-            Err(DbError::CorruptWalInterior(_))
-        ));
-        let mut c2 = LeCursor::new(&[15, 0, 0, 16, 0], DbError::CorruptWalInterior);
-        assert!(matches!(
-            decode_scalar_rec(&mut c2, 0),
-            Err(DbError::CorruptWalInterior(_))
-        ));
+        for raw in [&[14, 0, 0, 16, 0][..], &[15, 0, 0, 16, 0]] {
+            let mut c = LeCursor::new(raw, DbError::CorruptWalInterior);
+            assert!(matches!(
+                decode_scalar_rec(&mut c, 0),
+                Err(DbError::CorruptWalInterior(_))
+            ));
+        }
         let mut c3 = LeCursor::new(&[13, 0xFF, 0xFF], DbError::CorruptManifest);
         assert!(matches!(
             decode_logical_type(&mut c3, 0),
@@ -1574,8 +1517,10 @@ mod tests {
         ));
 
         let lb = LeafValue::encode_sty(5, 17).unwrap();
-        assert_eq!(lb.len(), 16);
-        assert_eq!(LeafValue::decode(&lb).unwrap().row_ordinal, 17);
+        assert_eq!(
+            (lb.len(), LeafValue::decode(&lb).unwrap().row_ordinal),
+            (16, 17)
+        );
 
         let ptr = VLogPtr {
             vlog_file_id: 9,
@@ -1584,7 +1529,9 @@ mod tests {
             expected_payload_crc32c_masked: compute_masked_crc(b"payload"),
         };
         let lb = LeafValue::encode_vlog(ptr).unwrap();
-        assert_eq!(lb.len(), 40);
-        assert_eq!(LeafValue::decode(&lb).unwrap().vlog_ptr, Some(ptr));
+        assert_eq!(
+            (lb.len(), LeafValue::decode(&lb).unwrap().vlog_ptr),
+            (40, Some(ptr))
+        );
     }
 }

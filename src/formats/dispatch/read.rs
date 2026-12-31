@@ -409,30 +409,10 @@ fn with_doc_tape_dyn(
             invoke(&t, None)
         }
         #[cfg(all(feature = "fmt-yaml", feature = "cst"))]
-        F::Yaml => {
-            let schema = opts
-                .yaml_schema
-                .map(fmts::yaml::YamlSchema::from_u8)
-                .unwrap_or_default();
-            let dups = yaml_dup_policy(opts);
-            let tree = fmts::yaml::cst::parse_yaml_cst_with_depth_offset(
-                source_buf(fmt, bytes)?,
-                opts.max_depth.unwrap_or(128),
-            )
-            .map_err(|(e, off)| ed_at(fmt, e, off))?;
-            let (t, fa, _) =
-                fmts::yaml::cst::project_yaml_document_tape_with_schema(&tree, 0, dups, schema)
-                    .map_err(|e| {
-                        if dups == fmts::yaml::cst::DuplicateKeyPolicy::Refuse
-                            && e == crate::model::diag::EditError::SyntaxError
-                        {
-                            se(fmt, K::Corrupt, "duplicate key in YAML mapping")
-                        } else {
-                            ed(fmt, e)
-                        }
-                    })?;
-            invoke(&t, fa.as_ref())
-        }
+        F::Yaml => for_each_yaml_cst_doc(bytes, fmt, opts, true, |t, fa| {
+            invoke(t, fa)?;
+            Ok(false)
+        }),
         #[cfg(feature = "fmt-html")]
         F::Html => {
             let mut ho = fmts::html::HtmlParseOptions::default();
@@ -832,40 +812,56 @@ fn for_each_doc_tape_dyn(
             })
         }
         #[cfg(all(feature = "fmt-yaml", feature = "cst"))]
-        F::Yaml => {
-            use fmts::yaml::cst as yc;
-            let schema = opts
-                .yaml_schema
-                .map(fmts::yaml::YamlSchema::from_u8)
-                .unwrap_or_default();
-            let dups = yaml_dup_policy(opts);
-            let tree = yc::parse_yaml_cst_with_depth_offset(
-                source_buf(fmt, bytes)?,
-                opts.max_depth.unwrap_or(128),
-            )
-            .map_err(|(e, off)| ed_at(fmt, e, off))?;
-            for i in 0..yc::document_nodes(&tree).len() {
-                let (t, fa, _) = yc::project_yaml_document_tape_with_schema(&tree, i, dups, schema)
-                    .map_err(|e| {
-                        if dups == yc::DuplicateKeyPolicy::Refuse
-                            && e == crate::model::diag::EditError::SyntaxError
-                        {
-                            se(fmt, K::Corrupt, "duplicate key in YAML mapping")
-                        } else {
-                            ed(fmt, e)
-                        }
-                    })?;
-                check_tape_limits(fmt, opts, &t)?;
-                if !cb(&t, fa.as_ref()) {
-                    return Ok(());
-                }
-            }
-            Ok(())
-        }
+        F::Yaml => for_each_yaml_cst_doc(bytes, fmt, opts, false, |t, fa| {
+            check_tape_limits(fmt, opts, t)?;
+            Ok(cb(t, fa))
+        }),
         _ => with_doc_tape_dyn(bytes, fmt, opts, &mut |t, fa| {
             let _ = cb(t, fa);
         }),
     }
+}
+
+#[cfg(all(feature = "fmt-yaml", feature = "cst"))]
+fn for_each_yaml_cst_doc(
+    bytes: &[u8],
+    fmt: F,
+    opts: &ReadOptions,
+    first_only: bool,
+    mut on_doc: impl FnMut(&TreeTape<'_>, Option<&TreeFacts>) -> Result<bool, SourceError>,
+) -> Result<(), SourceError> {
+    use fmts::yaml::cst as yc;
+    let schema = opts
+        .yaml_schema
+        .map(fmts::yaml::YamlSchema::from_u8)
+        .unwrap_or_default();
+    let dups = yaml_dup_policy(opts);
+    let tree = yc::parse_yaml_cst_with_depth_offset(
+        source_buf(fmt, bytes)?,
+        opts.max_depth.unwrap_or(128),
+    )
+    .map_err(|(e, off)| ed_at(fmt, e, off))?;
+    let n_docs = if first_only {
+        1
+    } else {
+        yc::document_nodes(&tree).len()
+    };
+    for i in 0..n_docs {
+        let (t, fa, _) = yc::project_yaml_document_tape_with_schema(&tree, i, dups, schema)
+            .map_err(|e| {
+                if dups == yc::DuplicateKeyPolicy::Refuse
+                    && e == crate::model::diag::EditError::SyntaxError
+                {
+                    se(fmt, K::Corrupt, "duplicate key in YAML mapping")
+                } else {
+                    ed(fmt, e)
+                }
+            })?;
+        if !on_doc(&t, fa.as_ref())? {
+            break;
+        }
+    }
+    Ok(())
 }
 
 /// Streams zero or more documents in `fmt` as [`TreeTape`]s into `f` (multi-doc for `Ndjson`,

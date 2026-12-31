@@ -11,7 +11,7 @@ import random
 import re
 import tempfile
 import time
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from .common import Env, ReproRecorder, SuiteResult, normalize_value, run_cli, same_value, strict_json_loads
 
@@ -39,6 +39,27 @@ def _check_matches_fmt(env: Env, fmt: str, raw: bytes, fmt_ok: bool, cid: str, r
         res.note_failure(f"check_{fmt}:{cid}", "check_fmt_mismatch", f"check_rc={crc} fmt_ok={fmt_ok}", rp)
         return False
     return True
+
+
+def _verify_parser_oracle(
+    env: Env, repro: ReproRecorder, res: SuiteResult, tag: str, cid: str, stury_fmt: str,
+    oracle_name: str, kind_prefix: str, artifact_name: str, raw: bytes, oracle_ok: bool, oracle_val: Any,
+    *, oracle_err: str = "", extra: Optional[list[str]] = None, check_fmt: bool = True,
+    on_value_mismatch: Optional[Callable[[Any, Any], bool]] = None,
+) -> None:
+    st_ok, st_val = _stury_to_json(env, stury_fmt, raw, extra=extra)
+    full_id = f"{tag}:{cid}"
+    if oracle_ok != st_ok:
+        err_part = f" ({oracle_err or oracle_val})" if (oracle_err or (not oracle_ok and oracle_val is not None)) else ""
+        rp = repro.save("parsers", full_id, f"{kind_prefix}_validity_mismatch", f"{oracle_name}={oracle_ok}{err_part} stury={st_ok} ({st_val})", artifacts={artifact_name: raw})
+        res.note_failure(full_id, f"{kind_prefix}_validity_mismatch", f"{oracle_name}={oracle_ok} stury={st_ok}", rp)
+    elif oracle_ok and not same_value(oracle_val, st_val):
+        if on_value_mismatch is not None and on_value_mismatch(st_val, oracle_val):
+            return
+        rp = repro.save("parsers", full_id, f"{kind_prefix}_value_mismatch", f"{oracle_name}={oracle_val!r} stury={st_val!r}", artifacts={artifact_name: raw})
+        res.note_failure(full_id, f"{kind_prefix}_value_mismatch", f"{oracle_name}={oracle_val!r} stury={st_val!r}", rp)
+    elif not check_fmt or _check_matches_fmt(env, stury_fmt, raw, st_ok, cid, repro, res):
+        res.passed += 1
 
 
 _JSON_EDGE_CASES: list[tuple[str, bytes]] = [
@@ -274,7 +295,6 @@ def _run_yaml_diff(env: Env, cases: int, extended: bool, rng: random.Random, rep
     for cid, text in yaml_cases:
         raw = text.encode("utf-8")
         if yq_bin:
-            st_ok, st_val = _stury_to_json(env, "yaml", raw)
             rc, out_b, _ = run_cli(yq_bin, ["-p", "yaml", "-o", "json", "-I", "0"], input_bytes=raw, timeout=8.0)
             yq_ok, yq_val = (rc == 0), None
             if yq_ok:
@@ -282,38 +302,25 @@ def _run_yaml_diff(env: Env, cases: int, extended: bool, rng: random.Random, rep
                     yq_val = json.loads(out_b.decode("utf-8"))
                 except Exception:
                     yq_ok = False
-            if st_ok != yq_ok:
-                rp = repro.save("parsers", f"yaml_yq:{cid}", "yaml_validity_mismatch", f"yq={yq_ok} stury={st_ok} ({st_val})", artifacts={"input.yaml": raw})
-                res.note_failure(f"yaml_yq:{cid}", "yaml_validity_mismatch", f"yq={yq_ok} stury={st_ok}", rp)
-            elif st_ok and not same_value(st_val, yq_val):
-                rp = repro.save("parsers", f"yaml_yq:{cid}", "yaml_value_mismatch", f"yq={yq_val!r} stury={st_val!r}", artifacts={"input.yaml": raw})
-                res.note_failure(f"yaml_yq:{cid}", "yaml_value_mismatch", f"yq={yq_val!r} stury={st_val!r}", rp)
-            elif _check_matches_fmt(env, "yaml", raw, st_ok, cid, repro, res):
-                res.passed += 1
+            _verify_parser_oracle(env, repro, res, "yaml_yq", cid, "yaml", "yq", "yaml", "input.yaml", raw, yq_ok, yq_val)
 
         if yaml_mod is not None:
-            st_ok, st_val = _stury_to_json(env, "yaml", raw, extra=["--yaml-schema", "1.1"])
             try:
                 py_ok, py_val = True, normalize_value(yaml_mod.load(text, Loader=yaml_mod.SafeLoader))
             except Exception as e:
                 py_ok, py_val = False, f"{type(e).__name__}: {e}"
-            if st_ok != py_ok:
-                rp = repro.save("parsers", f"yaml_py:{cid}", "pyyaml_validity_mismatch", f"pyyaml={py_ok} ({py_val}) stury={st_ok} ({st_val})", artifacts={"input.yaml": raw})
-                res.note_failure(f"yaml_py:{cid}", "pyyaml_validity_mismatch", f"pyyaml={py_ok} stury={st_ok}", rp)
-            elif st_ok and not same_value(st_val, py_val):
+
+            def _allow_pyyaml_yn(st_v: Any, py_v: Any) -> bool:
                 def _norm_yn(v: Any) -> Any:
                     if isinstance(v, dict):
                         return {("true" if k in ("y", "Y") else "false" if k in ("n", "N") else k): _norm_yn(x) for k, x in v.items()}
-                    if isinstance(v, list):
-                        return [_norm_yn(x) for x in v]
-                    return True if v in ("y", "Y") else False if v in ("n", "N") else v
-                if _has_unquoted_yn(text) and same_value(st_val, _norm_yn(py_val)):
+                    return [_norm_yn(x) for x in v] if isinstance(v, list) else (True if v in ("y", "Y") else False if v in ("n", "N") else v)
+                if _has_unquoted_yn(text) and same_value(st_v, _norm_yn(py_v)):
                     res.note_ledger("pyyaml omits single-letter YAML 1.1 y/Y/n/N booleans")
-                else:
-                    rp = repro.save("parsers", f"yaml_py:{cid}", "pyyaml_value_mismatch", f"pyyaml={py_val!r} stury={st_val!r}", artifacts={"input.yaml": raw})
-                    res.note_failure(f"yaml_py:{cid}", "pyyaml_value_mismatch", f"pyyaml={py_val!r} stury={st_val!r}", rp)
-            else:
-                res.passed += 1
+                    return True
+                return False
+
+            _verify_parser_oracle(env, repro, res, "yaml_py", cid, "yaml", "pyyaml", "pyyaml", "input.yaml", raw, py_ok, py_val, extra=["--yaml-schema", "1.1"], check_fmt=False, on_value_mismatch=_allow_pyyaml_yn)
 
 
 _TOML_CASES: list[tuple[str, str]] = [
@@ -360,15 +367,7 @@ def _run_toml_diff(env: Env, cases: int, extended: bool, rng: random.Random, rep
             py_ok, py_val, py_err = True, tomllib.loads(text), ""
         except Exception as e:
             py_ok, py_val, py_err = False, None, str(e)
-        st_ok, st_val = _stury_to_json(env, "toml1.0", raw)
-        if py_ok != st_ok:
-            rp = repro.save("parsers", f"toml:{cid}", "toml_validity_mismatch", f"tomllib={py_ok} ({py_err}) stury={st_ok} ({st_val})", artifacts={"input.toml": raw})
-            res.note_failure(f"toml:{cid}", "toml_validity_mismatch", f"tomllib={py_ok} stury={st_ok}", rp)
-        elif py_ok and not same_value(py_val, st_val):
-            rp = repro.save("parsers", f"toml:{cid}", "toml_value_mismatch", f"tomllib={py_val!r} stury={st_val!r}", artifacts={"input.toml": raw})
-            res.note_failure(f"toml:{cid}", "toml_value_mismatch", f"tomllib={py_val!r} stury={st_val!r}", rp)
-        elif _check_matches_fmt(env, "toml1.0", raw, st_ok, cid, repro, res):
-            res.passed += 1
+        _verify_parser_oracle(env, repro, res, "toml", cid, "toml1.0", "tomllib", "toml", "input.toml", raw, py_ok, py_val, oracle_err=py_err)
 
 
 def _run_cbor_diff(env: Env, rng: random.Random, repro: ReproRecorder, res: SuiteResult) -> None:
@@ -405,15 +404,7 @@ def _run_cbor_diff(env: Env, rng: random.Random, repro: ReproRecorder, res: Suit
             py_ok, py_val = True, normalize_value(cbor2.loads(raw), cbor2_mod=cbor2)
         except Exception as e:
             py_ok, py_val = False, f"{type(e).__name__}: {e}"
-        st_ok, st_val = _stury_to_json(env, "cbor", raw)
-        if py_ok != st_ok:
-            rp = repro.save("parsers", f"cbor:{cid}", "cbor_validity_mismatch", f"cbor2={py_ok} ({py_val}) stury={st_ok} ({st_val})", artifacts={"input.cbor": raw})
-            res.note_failure(f"cbor:{cid}", "cbor_validity_mismatch", f"cbor2={py_ok} stury={st_ok}", rp)
-        elif py_ok and not same_value(py_val, st_val):
-            rp = repro.save("parsers", f"cbor:{cid}", "cbor_value_mismatch", f"cbor2={py_val!r} stury={st_val!r}", artifacts={"input.cbor": raw})
-            res.note_failure(f"cbor:{cid}", "cbor_value_mismatch", f"cbor2={py_val!r} stury={st_val!r}", rp)
-        elif _check_matches_fmt(env, "cbor", raw, st_ok, cid, repro, res):
-            res.passed += 1
+        _verify_parser_oracle(env, repro, res, "cbor", cid, "cbor", "cbor2", "cbor", "input.cbor", raw, py_ok, py_val)
 
     for cid, raw, want_out in [("seq_empty", b"", b""), ("seq_two_ints", b"\x01\x02", b"1\n2\n")]:
         crc, _, _ = run_cli(env.stury_bin, ["check", "--from", "cbor"], input_bytes=raw, timeout=8.0)
@@ -444,15 +435,7 @@ def _run_msgpack_diff(env: Env, rng: random.Random, repro: ReproRecorder, res: S
             py_ok, py_val = True, normalize_value(msgpack.unpackb(raw, raw=False, strict_map_key=False))
         except Exception as e:
             py_ok, py_val = False, f"{type(e).__name__}: {e}"
-        st_ok, st_val = _stury_to_json(env, "msgpack", raw)
-        if py_ok != st_ok:
-            rp = repro.save("parsers", f"msgpack:{cid}", "msgpack_validity_mismatch", f"msgpack={py_ok} ({py_val}) stury={st_ok}", artifacts={"input.msgpack": raw})
-            res.note_failure(f"msgpack:{cid}", "msgpack_validity_mismatch", f"msgpack={py_ok} stury={st_ok}", rp)
-        elif py_ok and not same_value(py_val, st_val):
-            rp = repro.save("parsers", f"msgpack:{cid}", "msgpack_value_mismatch", f"msgpack={py_val!r} stury={st_val!r}", artifacts={"input.msgpack": raw})
-            res.note_failure(f"msgpack:{cid}", "msgpack_value_mismatch", f"msgpack={py_val!r} stury={st_val!r}", rp)
-        elif _check_matches_fmt(env, "msgpack", raw, st_ok, cid, repro, res):
-            res.passed += 1
+        _verify_parser_oracle(env, repro, res, "msgpack", cid, "msgpack", "msgpack", "msgpack", "input.msgpack", raw, py_ok, py_val)
 
 
 def _run_parquet_diff(env: Env, repro: ReproRecorder, res: SuiteResult) -> None:

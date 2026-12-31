@@ -1883,12 +1883,19 @@ fn sort_dense_indices_parallel_with_threshold(
 #[cfg(test)]
 mod tests {
     use super::super::cmp_multi_keys;
+    use super::super::merge::{sort_batches, sort_batches_with_budget};
     use super::*;
-    use crate::engine::test_util::{col_f64, col_i64, col_u64, make_outline_utf8_col, total_rows};
+    use crate::engine::test_util::{
+        col_f64, col_i64, col_u64, i64_batch, i64_batch_seq, make_outline_utf8_col,
+        make_outline_utf8_col_val, total_rows, xorshift64,
+    };
+    use crate::host::{MemSpillIo, NeverCancel};
     use crate::model::columnar::{
-        BufferBacking, BufferBackingList, LogicalType, StringView, ValidityBitmap,
+        BufferBacking, BufferBackingList, DictKeys, LogicalType, OwnedBatch, ScalarValue,
+        StringView, ValidityBitmap,
     };
     use alloc::string::String;
+    use alloc::sync::Arc;
 
     struct StridedFallbackExecutor {
         reported: usize,
@@ -1929,10 +1936,8 @@ mod tests {
 
     #[test]
     fn string_view_8b_prefix_radix_matches_comparison_sort_all_edges() {
-        let mut arena = Vec::new();
-        let mut views = Vec::new();
-        let mut sec = Vec::new();
-        let mut valid = Vec::new();
+        let (mut arena, mut views, mut sec, mut valid) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let samples: &[Option<&[u8]>] = &[
             Some(b""),
             Some(b"\0"),
@@ -1980,8 +1985,7 @@ mod tests {
             },
             Some(bm),
         );
-        let col1 = ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(sec));
-        let batch = VectorBatch::dense(vec![col0, col1], n, 0);
+        let batch = VectorBatch::dense(vec![col0, col_i64(sec)], n, 0);
 
         for mode in [CmpMode::Sql3vl, CmpMode::JqTotalOrder] {
             for desc in [false, true] {
@@ -1993,12 +1997,7 @@ mod tests {
                     };
                     for keys in [vec![k0], vec![k0, SortKey::asc(1)]] {
                         let got = sort_dense_indices(&batch, &keys, mode).unwrap();
-                        assert_eq!(got.len(), n);
-                        for w in got.windows(2) {
-                            let ord =
-                                cmp_multi_keys(&batch, w[0] as usize, w[1] as usize, &keys, mode);
-                            assert_ne!(ord, core::cmp::Ordering::Greater);
-                        }
+                        assert_valid_sorted_perm(&batch, &got, &keys, mode);
                     }
                 }
             }
@@ -2008,12 +2007,6 @@ mod tests {
     #[test]
     fn onesweep_radix_sort_pairs_all_byte_counts() {
         let mut seed = 0xDEAD_BEEF_CAFE_BABEu64;
-        let mut next = || {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            seed
-        };
         let mut scratch = Vec::new();
         for mask in [
             0u64,
@@ -2024,7 +2017,7 @@ mod tests {
             u64::MAX,
         ] {
             let mut pairs: Vec<(u64, u32)> = (0..500u32)
-                .map(|i| ((next() & mask) ^ 0x1234_0000_0000_0000, i))
+                .map(|i| ((xorshift64(&mut seed) & mask) ^ 0x1234_0000_0000_0000, i))
                 .collect();
             let mut expected = pairs.clone();
             expected.sort_by_key(|&(k, _)| k);
@@ -2060,37 +2053,22 @@ mod tests {
 
             let mut almost_sorted: Vec<i64> = (0..256i64).collect();
             almost_sorted[250] = -1;
-            let b_unsorted = VectorBatch::dense(
-                vec![ColumnVector::new(
-                    LogicalType::Int64,
-                    ColumnData::FlatI64(almost_sorted),
-                )],
-                256,
-                0,
-            );
+            let b_unsorted = i64_batch(almost_sorted);
             assert!(!is_batches_sorted(
                 core::slice::from_ref(&b_unsorted),
                 256,
                 &[SortKey::asc(0)],
                 CmpMode::Sql3vl,
-                &exec,
+                &exec
             ));
 
-            let multi: Vec<VectorBatch<'_>> = (0..6u64)
+            let multi: Vec<OwnedBatch> = (0..6u64)
                 .map(|bi| {
-                    let base = (bi as i64) * 32;
-                    let mut v: Vec<i64> = (0..32i64).map(|i| base + i).collect();
+                    let mut v: Vec<i64> = (0..32i64).map(|i| (bi as i64) * 32 + i).collect();
                     if bi == 5 {
                         v[30] = -999;
                     }
-                    VectorBatch::dense(
-                        vec![ColumnVector::new(
-                            LogicalType::Int64,
-                            ColumnData::FlatI64(v),
-                        )],
-                        32,
-                        bi,
-                    )
+                    i64_batch_seq(v, bi)
                 })
                 .collect();
             assert!(!is_batches_sorted(
@@ -2098,14 +2076,16 @@ mod tests {
                 6 * 32,
                 &[SortKey::asc(0)],
                 CmpMode::Sql3vl,
-                &exec,
+                &exec
             ));
 
             let n = 192usize;
             let mut bm = ValidityBitmap::all_valid(n);
-            let mut i64s = Vec::with_capacity(n);
-            let mut u64s = Vec::with_capacity(n);
-            let mut i128s = Vec::with_capacity(n);
+            let (mut i64s, mut u64s, mut i128s) = (
+                Vec::with_capacity(n),
+                Vec::with_capacity(n),
+                Vec::with_capacity(n),
+            );
             for i in 0..n {
                 if i.is_multiple_of(19) {
                     bm.set_null(i);
@@ -2153,9 +2133,6 @@ mod tests {
 
     #[test]
     fn sel_vector_flat_f64_preserves_neg_zero_and_signed_nan_payload() {
-        use super::super::merge::sort_batches;
-        use crate::host::NeverCancel;
-
         let signed_nan = f64::from_bits(0xFFF8_0000_0000_0042);
         let vals: Vec<f64> = (0..96usize)
             .map(|i| match i {
@@ -2195,7 +2172,7 @@ mod tests {
             .iter()
             .flat_map(|b| {
                 (0..b.len()).map(move |r| match b.columns[0].slice_row_scalar(r) {
-                    crate::model::columnar::ScalarValue::Float64(v) => v.to_bits(),
+                    ScalarValue::Float64(v) => v.to_bits(),
                     _ => unreachable!(),
                 })
             })
@@ -2206,9 +2183,6 @@ mod tests {
 
     #[test]
     fn mixed_physical_flat_storage_for_same_logical_type_sorts_correctly() {
-        use super::super::merge::sort_batches;
-        use crate::host::NeverCancel;
-
         let dec_ty = LogicalType::Decimal {
             precision: 9,
             scale: 2,
@@ -2241,7 +2215,7 @@ mod tests {
             .iter()
             .flat_map(|b| {
                 (0..b.len()).map(move |r| match b.columns[0].slice_row_typed_scalar(r) {
-                    crate::model::columnar::ScalarValue::Decimal128 { value, .. } => value,
+                    ScalarValue::Decimal128 { value, .. } => value,
                     _ => unreachable!(),
                 })
             })
@@ -2251,41 +2225,27 @@ mod tests {
 
     #[test]
     fn all_constant_neg_zero_vs_pos_zero_and_dict_u16_gather_variants() {
-        use super::super::merge::{sort_batches, sort_batches_with_budget};
-        use crate::host::{MemSpillIo, NeverCancel};
-        use crate::model::columnar::{DictKeys, ScalarValue};
-        use alloc::sync::Arc;
-
-        let b0 = VectorBatch::dense(
-            vec![
-                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![2, 0])),
-                ColumnVector::new(
-                    LogicalType::Float64,
-                    ColumnData::Constant {
-                        value: ScalarValue::Float64(-0.0),
-                        len: 2,
-                    },
-                ),
-            ],
-            2,
-            0,
-        );
-        let b1 = VectorBatch::dense(
-            vec![
-                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![3, 1])),
-                ColumnVector::new(
-                    LogicalType::Float64,
-                    ColumnData::Constant {
-                        value: ScalarValue::Float64(0.0),
-                        len: 2,
-                    },
-                ),
-            ],
-            2,
-            1,
-        );
+        let mk_const_b = |ks: Vec<i64>, v: f64, seq: u64| {
+            VectorBatch::dense(
+                vec![
+                    col_i64(ks),
+                    ColumnVector::new(
+                        LogicalType::Float64,
+                        ColumnData::Constant {
+                            value: ScalarValue::Float64(v),
+                            len: 2,
+                        },
+                    ),
+                ],
+                2,
+                seq,
+            )
+        };
         let out = sort_batches(
-            &[b0, b1],
+            &[
+                mk_const_b(vec![2, 0], -0.0, 0),
+                mk_const_b(vec![3, 1], 0.0, 1),
+            ],
             &[SortKey::asc(0)],
             CmpMode::Sql3vl,
             &InlineExecutor,
@@ -2296,13 +2256,13 @@ mod tests {
             .iter()
             .flat_map(|b| {
                 (0..b.len()).map(move |r| {
-                    let ScalarValue::Int64(k) = b.columns[0].slice_row_scalar(r) else {
-                        unreachable!()
-                    };
-                    let ScalarValue::Float64(v) = b.columns[1].slice_row_scalar(r) else {
-                        unreachable!()
-                    };
-                    (k, v.to_bits())
+                    match (
+                        b.columns[0].slice_row_scalar(r),
+                        b.columns[1].slice_row_scalar(r),
+                    ) {
+                        (ScalarValue::Int64(k), ScalarValue::Float64(v)) => (k, v.to_bits()),
+                        _ => unreachable!(),
+                    }
                 })
             })
             .collect();
@@ -2312,35 +2272,28 @@ mod tests {
                 (0, (-0.0f64).to_bits()),
                 (1, (0.0f64).to_bits()),
                 (2, (-0.0f64).to_bits()),
-                (3, (0.0f64).to_bits()),
+                (3, (0.0f64).to_bits())
             ]
         );
 
-        let make_inline_dict = |prefix: &str| {
-            let views: Vec<StringView> = (0..8)
-                .map(|i| {
-                    StringView::try_new_inline(alloc::format!("{prefix}{i}").as_bytes()).unwrap()
-                })
-                .collect();
-            Arc::new(ColumnVector::new(
+        let mk_dict_vals =
+            |fmt: fn(usize) -> String| Arc::new(make_outline_utf8_col((0..8).map(fmt)));
+        let (shared, d_a, d_b, out_d) = (
+            mk_dict_vals(|i| alloc::format!("sh_{i}")),
+            mk_dict_vals(|i| alloc::format!("da_{i}")),
+            mk_dict_vals(|i| alloc::format!("db_{i}")),
+            mk_dict_vals(|i| alloc::format!("ol_long_outline_string_{i:02}")),
+        );
+        let mk_dc = |ks: Vec<u16>, values: Arc<ColumnVector<'static>>| {
+            ColumnVector::new(
                 LogicalType::Utf8,
-                ColumnData::StringView {
-                    views,
-                    buffers: BufferBackingList::Empty,
+                ColumnData::Dictionary {
+                    keys: DictKeys::U16(ks),
+                    values,
                 },
-            ))
+            )
         };
-        let make_outline_dict = |prefix: &str| {
-            Arc::new(make_outline_utf8_col(
-                (0..8).map(|i| alloc::format!("{prefix}_long_outline_string_{i:02}")),
-            ))
-        };
-        let shared = make_inline_dict("sh_");
-        let d_a = make_inline_dict("da_");
-        let d_b = make_inline_dict("db_");
-        let out_d = make_outline_dict("ol");
-        // Exercise >=20 batches so AllDictU16Flat (packed contiguous keys) AND AllDictU16InlineSv both trigger.
-        let batches: Vec<VectorBatch<'_>> = (0..20u64)
+        let batches: Vec<OwnedBatch> = (0..20u64)
             .map(|bi| {
                 let ks: Vec<u16> = (0..4).map(|i| ((bi as usize + i) % 8) as u16).collect();
                 let keys_i: Vec<i64> = (0..4).map(|i| 100 - (bi as i64 * 4 + i as i64)).collect();
@@ -2351,28 +2304,10 @@ mod tests {
                 };
                 VectorBatch::dense(
                     vec![
-                        ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(keys_i)),
-                        ColumnVector::new(
-                            LogicalType::Utf8,
-                            ColumnData::Dictionary {
-                                keys: DictKeys::U16(ks.clone()),
-                                values: Arc::clone(&shared),
-                            },
-                        ),
-                        ColumnVector::new(
-                            LogicalType::Utf8,
-                            ColumnData::Dictionary {
-                                keys: DictKeys::U16(ks.clone()),
-                                values: d_dist,
-                            },
-                        ),
-                        ColumnVector::new(
-                            LogicalType::Utf8,
-                            ColumnData::Dictionary {
-                                keys: DictKeys::U16(ks),
-                                values: Arc::clone(&out_d),
-                            },
-                        ),
+                        col_i64(keys_i),
+                        mk_dc(ks.clone(), Arc::clone(&shared)),
+                        mk_dc(ks.clone(), d_dist),
+                        mk_dc(ks, Arc::clone(&out_d)),
                     ],
                     4,
                     bi,
@@ -2387,71 +2322,52 @@ mod tests {
             &NeverCancel,
         )
         .unwrap();
-        let rows: Vec<(i64, String, String, String)> = dout
+        let rows: Vec<_> = dout
             .iter()
             .flat_map(|b| {
                 (0..b.len()).map(move |r| {
-                    let ScalarValue::Int64(k) = b.columns[0].slice_row_scalar(r) else {
-                        unreachable!()
-                    };
-                    let ScalarValue::Utf8(s1) = b.columns[1].slice_row_scalar(r) else {
-                        unreachable!()
-                    };
-                    let ScalarValue::Utf8(s2) = b.columns[2].slice_row_scalar(r) else {
-                        unreachable!()
-                    };
-                    let ScalarValue::Utf8(s3) = b.columns[3].slice_row_scalar(r) else {
-                        unreachable!()
-                    };
-                    (k, s1, s2, s3)
+                    (0..4)
+                        .map(|c| b.columns[c].slice_row_scalar(r))
+                        .collect::<Vec<_>>()
                 })
             })
             .collect();
         assert_eq!(rows.len(), 80);
-        // Smallest key is 100 - (19*4 + 3) = 21 from batch 19 (odd -> db_), slot 3 -> (19+3)%8 = 6.
         assert_eq!(
             rows[0],
-            (
-                21,
-                "sh_6".into(),
-                "db_6".into(),
-                "ol_long_outline_string_06".into()
-            )
+            vec![
+                ScalarValue::Int64(21),
+                ScalarValue::Utf8("sh_6".into()),
+                ScalarValue::Utf8("db_6".into()),
+                ScalarValue::Utf8("ol_long_outline_string_06".into())
+            ]
         );
-        // Largest key is 100 from batch 0 (even -> da_), slot 0 -> 0.
         assert_eq!(
             rows[79],
-            (
-                100,
-                "sh_0".into(),
-                "da_0".into(),
-                "ol_long_outline_string_00".into()
-            )
+            vec![
+                ScalarValue::Int64(100),
+                ScalarValue::Utf8("sh_0".into()),
+                ScalarValue::Utf8("da_0".into()),
+                ScalarValue::Utf8("ol_long_outline_string_00".into())
+            ]
         );
 
-        // Tight budget without SpillIo returns OutOfMemory cleanly; with SpillIo succeeds.
-        let big = VectorBatch::dense(
-            vec![ColumnVector::new(
-                LogicalType::Int64,
-                ColumnData::FlatI64((0..512i64).rev().collect()),
-            )],
-            512,
-            0,
-        );
+        let big = i64_batch((0..512i64).rev().collect());
         let oom_pool = BudgetPool::new(512 * 8, None);
-        let err = sort_batches_with_budget(
-            core::slice::from_ref(&big),
-            &[SortKey::asc(0)],
-            CmpMode::Sql3vl,
-            Some(&oom_pool),
-            &InlineExecutor,
-            &NeverCancel,
-        );
-        assert!(matches!(err, Err(EngineError::OutOfMemory)));
+        assert!(matches!(
+            sort_batches_with_budget(
+                core::slice::from_ref(&big),
+                &[SortKey::asc(0)],
+                CmpMode::Sql3vl,
+                Some(&oom_pool),
+                &InlineExecutor,
+                &NeverCancel
+            ),
+            Err(EngineError::OutOfMemory)
+        ));
         assert_eq!(oom_pool.used(), 0);
 
-        let spill = Arc::new(MemSpillIo::new(4 << 20));
-        let spill_pool = BudgetPool::new(512 * 8, Some(spill));
+        let spill_pool = BudgetPool::new(512 * 8, Some(Arc::new(MemSpillIo::new(4 << 20))));
         let ok = sort_batches_with_budget(
             core::slice::from_ref(&big),
             &[SortKey::asc(0)],
@@ -2461,8 +2377,7 @@ mod tests {
             &NeverCancel,
         )
         .unwrap();
-        assert_eq!(total_rows(&ok), 512);
-        assert_eq!(spill_pool.used(), 0);
+        assert_eq!((total_rows(&ok), spill_pool.used()), (512, 0));
     }
 
     #[cfg(feature = "std")]
@@ -2470,50 +2385,40 @@ mod tests {
     fn parallel_quantile_radix_and_psrs_match_serial_sort() {
         let n = if cfg!(miri) { 96 } else { 4_096 };
         let mut seed = 0x1234_5678_9ABC_DEF0u64;
-        let mut next = || {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            seed
-        };
-        let i64s: Vec<i64> = (0..n).map(|_| (next() % 500) as i64 - 250).collect();
+        let i64s: Vec<i64> = (0..n)
+            .map(|_| (xorshift64(&mut seed) % 500) as i64 - 250)
+            .collect();
         let f64s: Vec<f64> = (0..n)
             .map(|i| match i {
                 0 => -0.0,
                 1 => f64::NAN,
                 2 => f64::NEG_INFINITY,
                 3 => f64::INFINITY,
-                _ => ((next() % 100_000) as f64) / 100.0,
+                _ => ((xorshift64(&mut seed) % 100_000) as f64) / 100.0,
             })
             .collect();
-        let i128s: Vec<i128> = (0..n).map(|_| (next() as i64) as i128).collect();
-        let (mut arena, mut views, mut bm) = (
-            Vec::new(),
-            Vec::with_capacity(n),
-            ValidityBitmap::all_valid(n),
-        );
-        for i in 0..n {
-            if i.is_multiple_of(17) {
-                bm.set_null(i);
-                views.push(StringView::EMPTY);
-            } else {
-                let s = alloc::format!("prefix_{:03}_{:05}", (next() % 13), (next() % 10_000));
-                let off = arena.len() as u32;
-                arena.extend_from_slice(s.as_bytes());
-                views.push(StringView::new_outline(s.as_bytes(), 0, off));
-            }
-        }
+        let i128s: Vec<i128> = (0..n)
+            .map(|_| (xorshift64(&mut seed) as i64) as i128)
+            .collect();
+        let mut bm = ValidityBitmap::all_valid(n);
+        let strs: Vec<String> = (0..n)
+            .map(|i| {
+                if i.is_multiple_of(17) {
+                    bm.set_null(i);
+                    String::new()
+                } else {
+                    alloc::format!(
+                        "prefix_{:03}_{:05}",
+                        xorshift64(&mut seed) % 13,
+                        xorshift64(&mut seed) % 10_000
+                    )
+                }
+            })
+            .collect();
         let batch = VectorBatch::dense(
             vec![
                 col_i64(i64s),
-                ColumnVector::with_validity(
-                    LogicalType::Utf8,
-                    ColumnData::StringView {
-                        views,
-                        buffers: BufferBackingList::One(BufferBacking::from_vec(arena)),
-                    },
-                    Some(bm),
-                ),
+                make_outline_utf8_col_val(&strs, Some(bm)),
                 ColumnVector::new(
                     LogicalType::Decimal {
                         precision: 38,
@@ -2548,21 +2453,12 @@ mod tests {
     #[cfg(feature = "std")]
     #[test]
     fn multi_batch_skew_compact8_full12_and_neg_zero_parity() {
-        use super::super::merge::sort_batches;
-        use crate::host::NeverCancel;
-
         let batch_sizes: &[usize] = if cfg!(miri) {
             &[19, 25, 0, 20]
         } else {
             &[311, 512, 0, 197, 400, 380]
         };
         let mut seed = 0xCAFE_BABE_1234_5678u64;
-        let mut next = || {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            seed
-        };
         let (mut batches, mut gid) = (Vec::new(), 0i64);
         for (bi, &len) in batch_sizes.iter().enumerate() {
             let (mut ids, mut hi_ids, mut vals) = (
@@ -2573,7 +2469,7 @@ mod tests {
             for i in 0..len {
                 ids.push(gid);
                 hi_ids.push(if i.is_multiple_of(5) {
-                    (next() % 50_000) as i64
+                    (xorshift64(&mut seed) % 50_000) as i64
                 } else {
                     42
                 });
@@ -2583,16 +2479,12 @@ mod tests {
                     2 => f64::NAN,
                     3 => f64::NEG_INFINITY,
                     4 => f64::INFINITY,
-                    _ => ((next() % 100_000) as f64) / 100.0,
+                    _ => ((xorshift64(&mut seed) % 100_000) as f64) / 100.0,
                 });
                 gid += 1;
             }
             batches.push(VectorBatch::dense(
-                vec![
-                    ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(ids)),
-                    ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(hi_ids)),
-                    ColumnVector::new(LogicalType::Float64, ColumnData::FlatF64(vals)),
-                ],
+                vec![col_i64(ids), col_i64(hi_ids), col_f64(vals)],
                 len,
                 bi as u64,
             ));
@@ -2602,6 +2494,27 @@ mod tests {
         let total = gid as usize;
         let (codec, got_total) = RowAddrCodec::try_for_batches(&batches).unwrap();
         assert_eq!(got_total, total);
+
+        let collect = |bs: &[OwnedBatch]| -> Vec<(i64, i64, u64)> {
+            bs.iter()
+                .flat_map(|b| {
+                    (0..b.len()).map(move |r| {
+                        match (
+                            b.columns[0].slice_row_scalar(r),
+                            b.columns[1].slice_row_scalar(r),
+                            b.columns[2].slice_row_scalar(r),
+                        ) {
+                            (
+                                ScalarValue::Int64(id),
+                                ScalarValue::Int64(hi),
+                                ScalarValue::Float64(v),
+                            ) => (id, hi, v.to_bits()),
+                            _ => unreachable!(),
+                        }
+                    })
+                })
+                .collect()
+        };
 
         for keys in [
             vec![SortKey::desc(2), SortKey::asc(0)],
@@ -2623,44 +2536,23 @@ mod tests {
             if keys[0].col == 2 {
                 assert!(sr.primary_reconstruct().is_none());
             }
-
-            let out_1t = sort_batches(
-                &batches,
-                &keys,
-                CmpMode::Sql3vl,
-                &InlineExecutor,
-                &NeverCancel,
-            )
-            .unwrap();
-            let out_par =
-                sort_batches(&batches, &keys, CmpMode::Sql3vl, &exec_par, &NeverCancel).unwrap();
-            let collect = |bs: &[crate::model::columnar::OwnedBatch]| -> Vec<(i64, i64, u64)> {
-                bs.iter()
-                    .flat_map(|b| {
-                        (0..b.len()).map(move |r| {
-                            let crate::model::columnar::ScalarValue::Int64(id) =
-                                b.columns[0].slice_row_scalar(r)
-                            else {
-                                unreachable!()
-                            };
-                            let crate::model::columnar::ScalarValue::Int64(hi) =
-                                b.columns[1].slice_row_scalar(r)
-                            else {
-                                unreachable!()
-                            };
-                            let crate::model::columnar::ScalarValue::Float64(v) =
-                                b.columns[2].slice_row_scalar(r)
-                            else {
-                                unreachable!()
-                            };
-                            (id, hi, v.to_bits())
-                        })
-                    })
-                    .collect()
-            };
-            let (r1, rp) = (collect(&out_1t), collect(&out_par));
-            assert_eq!(r1.len(), total);
-            assert_eq!(r1, rp, "1t vs parallel parity mismatch for keys={keys:?}");
+            let (r1, rp) = (
+                collect(
+                    &sort_batches(
+                        &batches,
+                        &keys,
+                        CmpMode::Sql3vl,
+                        &InlineExecutor,
+                        &NeverCancel,
+                    )
+                    .unwrap(),
+                ),
+                collect(
+                    &sort_batches(&batches, &keys, CmpMode::Sql3vl, &exec_par, &NeverCancel)
+                        .unwrap(),
+                ),
+            );
+            assert_eq!((r1.len(), &r1), (total, &rp));
             assert!(rp.iter().any(|&(_, _, bits)| bits == (-0.0f64).to_bits()));
         }
     }

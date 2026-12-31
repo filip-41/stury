@@ -553,11 +553,7 @@ fn splat_packed_row(
     let src = &arena.batch(bi).columns[col_idx];
     let (is_null, is_abs) = col_row_null_absent(src, pi);
     if is_null {
-        let mut dst = VectorBatch::new_with_schema(core::slice::from_ref(ty), count)
-            .columns
-            .pop()
-            .unwrap()
-            .data;
+        let mut dst = ColumnVector::new_empty(ty.clone(), count).data;
         let val = Some(ValidityBitmap::all_null(count));
         let abs = is_abs.then(|| Box::new(ValidityBitmap::all_valid(count)));
         for _ in 0..count {
@@ -640,11 +636,7 @@ fn splat_packed_row(
         ));
     }
 
-    let mut dst = VectorBatch::new_with_schema(core::slice::from_ref(ty), count)
-        .columns
-        .pop()
-        .unwrap()
-        .data;
+    let mut dst = ColumnVector::new_empty(ty.clone(), count).data;
     let mut str_arena = Vec::new();
     for _ in 0..count {
         copy_non_null_row_budgeted(src, pi, &mut dst, &mut str_arena, budget)?;
@@ -1694,6 +1686,16 @@ fn execute_range_generic(
 
     let collected: Result<_, Option<EngineError>> = (|| {
         let mut extra_bytes = 0usize;
+        let track_extra = |res: &mut MemoryReservation,
+                           total: &mut usize,
+                           extra: usize|
+         -> Result<(), Option<EngineError>> {
+            if extra > 0 {
+                res.track_add(extra).map_err(|_| None)?;
+                *total = total.saturating_add(extra);
+            }
+            Ok(())
+        };
         let mut l_items: Vec<(PackedRowRef, ScalarValue)> = Vec::new();
         for (bi, b) in l_arena.batches().iter().enumerate() {
             if cancel.is_cancelled() {
@@ -1705,11 +1707,7 @@ fn execute_range_generic(
                 if validate_generic_order_scalar(&sv, &mut runtime_cat, &mut runtime_tz, None)
                     .map_err(Some)?
                 {
-                    let extra = sv.heap_bytes();
-                    if extra > 0 {
-                        sweep_res.track_add(extra).map_err(|_| None)?;
-                        extra_bytes = extra_bytes.saturating_add(extra);
-                    }
+                    track_extra(sweep_res, &mut extra_bytes, sv.heap_bytes())?;
                     l_items.push((PackedRowRef::pack(bi as u32, p as u32), sv));
                 }
                 Ok::<(), Option<EngineError>>(())
@@ -1761,10 +1759,7 @@ fn execute_range_generic(
                     let extra = lo
                         .heap_bytes()
                         .saturating_add(hi_opt.as_ref().map_or(0, ScalarValue::heap_bytes));
-                    if extra > 0 {
-                        sweep_res.track_add(extra).map_err(|_| None)?;
-                        extra_bytes = extra_bytes.saturating_add(extra);
-                    }
+                    track_extra(sweep_res, &mut extra_bytes, extra)?;
                     r_items.push((PackedRowRef::pack(bi as u32, p as u32), lo, hi_opt));
                 }
                 Ok::<(), Option<EngineError>>(())
@@ -1788,24 +1783,22 @@ fn execute_range_generic(
     sweep_res.set_usage(actual)?;
     sweep_res.shrink_to_fit();
 
-    l_items.sort_unstable_by(|a, b| {
+    let cmp_item = |arena: &PinnedBatchArena<'_>,
+                    keys: &[usize],
+                    ar: PackedRowRef,
+                    asv: &ScalarValue,
+                    br: PackedRowRef,
+                    bsv: &ScalarValue| {
         let eq = if has_eq {
-            cmp_eq_rows_exact(l_arena, a.0, b.0, &spec.left_keys, cmp_mode)
+            cmp_eq_rows_exact(arena, ar, br, keys, cmp_mode)
         } else {
             Ordering::Equal
         };
-        eq.then_with(|| cmp_order_scalars_strict(&a.1, &b.1, date_as_nanos))
-            .then_with(|| a.0.0.cmp(&b.0.0))
-    });
-    r_items.sort_unstable_by(|a, b| {
-        let eq = if has_eq {
-            cmp_eq_rows_exact(r_arena, a.0, b.0, &spec.right_keys, cmp_mode)
-        } else {
-            Ordering::Equal
-        };
-        eq.then_with(|| cmp_order_scalars_strict(&a.1, &b.1, date_as_nanos))
-            .then_with(|| a.0.0.cmp(&b.0.0))
-    });
+        eq.then_with(|| cmp_order_scalars_strict(asv, bsv, date_as_nanos))
+            .then_with(|| ar.0.cmp(&br.0))
+    };
+    l_items.sort_unstable_by(|a, b| cmp_item(l_arena, &spec.left_keys, a.0, &a.1, b.0, &b.1));
+    r_items.sort_unstable_by(|a, b| cmp_item(r_arena, &spec.right_keys, a.0, &a.1, b.0, &b.1));
 
     let mut l_refs_buf: Vec<PackedRowRef> = Vec::new();
     let mut r_refs_buf: Vec<PackedRowRef> = Vec::new();

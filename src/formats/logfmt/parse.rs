@@ -61,7 +61,7 @@ pub(crate) enum QuotedSpan {
 }
 
 #[derive(Clone, Copy)]
-enum ValRef {
+pub(super) enum ValRef {
     Bool(bool),
     Null,
     Raw {
@@ -116,49 +116,11 @@ pub fn is_valid_logfmt_key(key: &[u8]) -> bool {
 #[inline]
 #[must_use]
 pub fn is_strict_json_number(tok: &[u8]) -> bool {
-    if tok.is_empty() || !matches!(tok[0], b'-' | b'0'..=b'9') {
-        return false;
-    }
-    let s = tok.strip_prefix(b"-").unwrap_or(tok);
-    if s.is_empty() {
-        return false;
-    }
-    let (mut i, n) = (0usize, s.len());
-    if s[i] == b'0' {
-        i += 1;
-    } else if s[i].is_ascii_digit() {
-        while i < n && s[i].is_ascii_digit() {
-            i += 1;
-        }
-    } else {
-        return false;
-    }
-    if i < n && s[i] == b'.' {
-        i += 1;
-        if i >= n || !s[i].is_ascii_digit() {
-            return false;
-        }
-        while i < n && s[i].is_ascii_digit() {
-            i += 1;
-        }
-    }
-    if i < n && matches!(s[i], b'e' | b'E') {
-        i += 1;
-        if i < n && matches!(s[i], b'+' | b'-') {
-            i += 1;
-        }
-        if i >= n || !s[i].is_ascii_digit() {
-            return false;
-        }
-        while i < n && s[i].is_ascii_digit() {
-            i += 1;
-        }
-    }
-    i == n
+    crate::model::num::classify_strict_json_number(tok).is_some()
 }
 
 #[inline]
-fn is_hws(b: u8) -> bool {
+pub(super) fn is_hws(b: u8) -> bool {
     matches!(b, b' ' | b'\t')
 }
 
@@ -710,7 +672,7 @@ fn emit_key_cb<S: DemandSink>(
 }
 
 #[inline]
-fn emit_val_cb<S: DemandSink>(
+pub(super) fn emit_val_cb<S: DemandSink>(
     base_off: usize,
     key_off: usize,
     val_end: usize,
@@ -776,14 +738,14 @@ fn emit_val_cb<S: DemandSink>(
     }
 }
 
-enum EmitFlow {
+pub(super) enum EmitFlow {
     Continue,
     SkipRest,
     Stop(usize),
 }
 
 #[inline]
-fn close_obj<S: DemandSink>(
+pub(super) fn close_obj<S: DemandSink>(
     sink: &mut S,
     regs: &mut S::Regs,
     line_end: usize,

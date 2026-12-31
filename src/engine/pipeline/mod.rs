@@ -29,7 +29,10 @@ mod tests {
     use super::spool::MultiSpoolSource;
     use super::*;
     use crate::engine::budget::estimate_batch_untracked_bytes;
-    use crate::engine::test_util::{col_f64, col_i64, make_outline_utf8_col, total_rows};
+    use crate::engine::test_util::{
+        col_f64, col_i64, i64_batch_seq as i64_batch, make_outline_utf8_col, total_rows,
+        wide_i64_batch,
+    };
     use crate::engine::{BudgetPool, EngineConfig, EngineError, StageCancel};
     use crate::host::{CancelToken, Executor, InlineExecutor, NeverCancel, NoopClock};
     use crate::ir::{
@@ -48,27 +51,44 @@ mod tests {
     use core::any::Any;
     use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-    fn i64_batch(vals: Vec<i64>, seq: u64) -> OwnedBatch {
-        let len = vals.len();
-        VectorBatch::dense(vec![col_i64(vals)], len, seq)
-    }
-
     fn i64_f64_batch(ks: Vec<i64>, vs: Vec<f64>) -> OwnedBatch {
         let len = ks.len();
         VectorBatch::dense(vec![col_i64(ks), col_f64(vs)], len, 0)
     }
 
-    fn wide_i64_batch(ncols: usize, keys: &[i64], mult: i64) -> OwnedBatch {
-        let cols = (0..ncols)
-            .map(|c| {
-                col_i64(
-                    keys.iter()
-                        .map(|&k| if c == 0 { k } else { k * mult + c as i64 })
-                        .collect(),
-                )
-            })
-            .collect();
-        VectorBatch::dense(cols, keys.len(), 0)
+    struct FnMorselSource<F> {
+        count: usize,
+        par: usize,
+        next: AtomicUsize,
+        schema: [LogicalType; 1],
+        f: F,
+    }
+
+    impl<F: Fn(usize, &mut VectorBatch<'static>) -> bool + Send + Sync> MorselSource<'static>
+        for FnMorselSource<F>
+    {
+        type Morsel = Option<usize>;
+        type WorkerState = ();
+        fn schema(&self) -> &[LogicalType] {
+            &self.schema
+        }
+        fn suggested_parallelism(&self) -> usize {
+            self.par
+        }
+        fn claim_morsel(&self) -> Option<Self::Morsel> {
+            let i = self.next.fetch_add(1, Ordering::Relaxed);
+            (i < self.count).then_some(Some(i))
+        }
+        fn new_worker_state(&self) {}
+        fn next_batch(
+            &self,
+            morsel: &mut Self::Morsel,
+            _: &mut (),
+            out: &mut VectorBatch<'static>,
+            _: &dyn CancelToken,
+        ) -> Result<bool, crate::model::SourceError> {
+            Ok(morsel.take().is_some_and(|i| (self.f)(i, out)))
+        }
     }
 
     fn dup_jq_prog() -> Arc<JqProgram> {
@@ -86,33 +106,33 @@ mod tests {
         ))
     }
 
+    fn flat_rows<T>(batches: &[OwnedBatch], mut f: impl FnMut(&OwnedBatch, usize) -> T) -> Vec<T> {
+        let mut out = Vec::new();
+        for b in batches {
+            for r in 0..b.len() {
+                out.push(f(b, r));
+            }
+        }
+        out
+    }
+
     fn i64_col_vals(batches: &[OwnedBatch], col: usize) -> Vec<i64> {
-        batches
-            .iter()
-            .flat_map(|b| {
-                (0..b.len()).map(|r| match b.columns[col].slice_row_scalar(r) {
-                    ScalarValue::Int64(v) => v,
-                    other => panic!("expected i64, got {other:?}"),
-                })
-            })
-            .collect()
+        flat_rows(batches, |b, r| match b.columns[col].slice_row_scalar(r) {
+            ScalarValue::Int64(v) => v,
+            other => panic!("expected i64, got {other:?}"),
+        })
     }
 
     fn i64_pair_vals(batches: &[OwnedBatch]) -> Vec<(i64, i64)> {
-        batches
-            .iter()
-            .flat_map(|b| {
-                (0..b.len()).map(|r| {
-                    match (
-                        b.columns[0].slice_row_scalar(r),
-                        b.columns[1].slice_row_scalar(r),
-                    ) {
-                        (ScalarValue::Int64(a), ScalarValue::Int64(c)) => (a, c),
-                        other => panic!("unexpected row {other:?}"),
-                    }
-                })
-            })
-            .collect()
+        flat_rows(batches, |b, r| {
+            match (
+                b.columns[0].slice_row_scalar(r),
+                b.columns[1].slice_row_scalar(r),
+            ) {
+                (ScalarValue::Int64(a), ScalarValue::Int64(c)) => (a, c),
+                other => panic!("unexpected row {other:?}"),
+            }
+        })
     }
 
     fn ge_i64_filter(col: u32, rhs: i64) -> (Arc<ExprArena>, crate::ir::ExprId) {
@@ -208,18 +228,13 @@ mod tests {
         assert_eq!(profile.ops[3].rows_out, 3);
         assert!(profile.format_explain_analyze().contains("HashAggregate"));
 
-        let mut rows: Vec<_> = out
-            .iter()
-            .flat_map(|batch| {
-                (0..batch.len()).map(|r| {
-                    (
-                        batch.columns[0].slice_row_scalar(r),
-                        batch.columns[1].slice_row_scalar(r),
-                        batch.columns[2].slice_row_scalar(r),
-                    )
-                })
-            })
-            .collect();
+        let mut rows = flat_rows(&out, |b, r| {
+            (
+                b.columns[0].slice_row_scalar(r),
+                b.columns[1].slice_row_scalar(r),
+                b.columns[2].slice_row_scalar(r),
+            )
+        });
         rows.sort_by_key(|r| match r.0 {
             ScalarValue::Int64(k) => k,
             _ => 0,
@@ -318,17 +333,12 @@ mod tests {
         let (out, _) = graph
             .execute(&src, &InlineExecutor, &NeverCancel, &NoopClock)
             .unwrap();
-        let rows: Vec<_> = out
-            .iter()
-            .flat_map(|ob| {
-                (0..ob.len()).map(|r| {
-                    (
-                        ob.columns[0].slice_row_scalar(r),
-                        ob.columns[1].slice_row_scalar(r),
-                    )
-                })
-            })
-            .collect();
+        let rows = flat_rows(&out, |ob, r| {
+            (
+                ob.columns[0].slice_row_scalar(r),
+                ob.columns[1].slice_row_scalar(r),
+            )
+        });
         assert_eq!(
             rows,
             vec![
@@ -373,7 +383,7 @@ mod tests {
             .with_sink(Sink::Window(spec))
             .execute(&src, &InlineExecutor, &NeverCancel, &NoopClock)
             .unwrap();
-        assert_eq!(out.iter().map(VectorBatch::len).sum::<usize>(), n);
+        assert_eq!(total_rows(&out), n);
         assert_eq!(pool.used(), 0);
         assert!(pool.peak() <= limit);
     }
@@ -430,7 +440,7 @@ mod tests {
         let (out, prof) = graph
             .execute(&src, &InlineExecutor, &NeverCancel, &NoopClock)
             .unwrap();
-        assert_eq!(out.iter().map(VectorBatch::len).sum::<usize>(), 6);
+        assert_eq!(total_rows(&out), 6);
         assert_eq!(prof.ops[0].batches, 3);
     }
 
@@ -473,8 +483,7 @@ mod tests {
             .with_sink(Sink::Limit(10))
             .execute(&src, &exec, &NeverCancel, &NoopClock)
             .unwrap();
-        let total_rows: usize = out.iter().map(VectorBatch::len).sum();
-        assert_eq!(total_rows, 10);
+        assert_eq!(total_rows(&out), 10);
 
         // Parallel 1:N VM expansion preserves deterministic composite BatchSeq order.
         let vm_batches: Vec<_> = (0..16u64)
@@ -562,69 +571,40 @@ mod tests {
             }
         }
 
-        struct SlotFilteredSource {
-            batches: Vec<OwnedBatch>,
-            schema: [LogicalType; 1],
-            slot: Arc<DynamicFilterSlot>,
-            next: AtomicUsize,
-        }
-        impl MorselSource<'static> for SlotFilteredSource {
-            type Morsel = Option<usize>;
-            type WorkerState = Vec<u32>;
-            fn schema(&self) -> &[LogicalType] {
-                &self.schema
-            }
-            fn suggested_parallelism(&self) -> usize {
-                1
-            }
-            fn claim_morsel(&self) -> Option<Self::Morsel> {
-                let i = self.next.fetch_add(1, Ordering::Relaxed);
-                (i < self.batches.len()).then_some(Some(i))
-            }
-            fn new_worker_state(&self) -> Self::WorkerState {
-                Vec::new()
-            }
-            fn next_batch(
-                &self,
-                morsel: &mut Self::Morsel,
-                sel: &mut Vec<u32>,
-                out: &mut VectorBatch<'static>,
-                _: &dyn CancelToken,
-            ) -> Result<bool, crate::model::SourceError> {
-                let Some(i) = morsel.take() else {
-                    return Ok(false);
-                };
-                let mut b = self.batches[i].clone();
-                if let Some(pred) = self.slot.snapshot() {
+        let mk_slot_src = |batches: Vec<OwnedBatch>, slot: Arc<DynamicFilterSlot>| FnMorselSource {
+            count: batches.len(),
+            par: 1,
+            next: AtomicUsize::new(0),
+            schema: [LogicalType::Int64],
+            f: move |i: usize, out: &mut VectorBatch<'static>| {
+                let mut b: OwnedBatch = batches[i].clone();
+                if let Some(pred) = slot.snapshot() {
+                    let mut sel = Vec::new();
                     for p in pred.predicates() {
                         crate::model::columnar::eval_column_predicate(
                             &b.columns[p.col],
                             &p.op,
                             b.sel.as_deref(),
                             b.raw_len,
-                            sel,
+                            &mut sel,
                         );
                         b.apply_selection(sel.clone());
                     }
                 }
                 *out = b;
-                Ok(!out.is_empty())
-            }
-        }
+                !out.is_empty()
+            },
+        };
 
         let dyn_slot = Arc::new(DynamicFilterSlot::new());
-        let build_src = SlotFilteredSource {
-            batches: vec![i64_batch(vec![10, 20], 0)],
-            schema: [LogicalType::Int64],
-            slot: Arc::new(DynamicFilterSlot::new()),
-            next: AtomicUsize::new(0),
-        };
-        let probe_src = SlotFilteredSource {
-            batches: vec![i64_batch(vec![5, 10, 15, 20, 25], 0)],
-            schema: [LogicalType::Int64],
-            slot: Arc::clone(&dyn_slot),
-            next: AtomicUsize::new(0),
-        };
+        let build_src = mk_slot_src(
+            vec![i64_batch(vec![10, 20], 0)],
+            Arc::new(DynamicFilterSlot::new()),
+        );
+        let probe_src = mk_slot_src(
+            vec![i64_batch(vec![5, 10, 15, 20, 25], 0)],
+            Arc::clone(&dyn_slot),
+        );
 
         let mut g = PipelineGraph::empty(EngineConfig::default());
         let s_build = g.add_source_stage(
@@ -652,52 +632,6 @@ mod tests {
     #[cfg(feature = "std")]
     #[test]
     fn parallel_limit_sink_preserves_batch_seq_order_and_resets_cleanly() {
-        struct DelayedSeq0Source {
-            schema: [LogicalType; 1],
-            next: AtomicUsize,
-            late_done: AtomicUsize,
-        }
-        impl MorselSource<'static> for DelayedSeq0Source {
-            type Morsel = Option<u64>;
-            type WorkerState = ();
-            fn schema(&self) -> &[LogicalType] {
-                &self.schema
-            }
-            fn suggested_parallelism(&self) -> usize {
-                4
-            }
-            fn claim_morsel(&self) -> Option<Self::Morsel> {
-                let seq = self.next.fetch_add(1, Ordering::Relaxed);
-                (seq < 8).then_some(Some(seq as u64))
-            }
-            fn new_worker_state(&self) {}
-            fn next_batch(
-                &self,
-                morsel: &mut Self::Morsel,
-                _: &mut (),
-                out: &mut VectorBatch<'static>,
-                _: &dyn CancelToken,
-            ) -> Result<bool, crate::model::SourceError> {
-                let Some(seq) = morsel.take() else {
-                    return Ok(false);
-                };
-                if seq == 0 {
-                    // Let other workers reach LimitSink ahead of seq 0.
-                    for _ in 0..10_000 {
-                        if self.late_done.load(Ordering::Acquire) > 0 {
-                            break;
-                        }
-                        core::hint::spin_loop();
-                    }
-                } else {
-                    self.late_done.fetch_add(1, Ordering::Release);
-                }
-                let base = (seq as i64) * 10;
-                *out = i64_batch((base..base + 5).collect(), seq);
-                Ok(true)
-            }
-        }
-
         let exec = crate::host::ThreadPoolExecutor::new(4);
         let limit_sink = Arc::new(LimitSink::new(5));
         let (arena, filter) = ge_i64_filter(0, 0);
@@ -712,10 +646,28 @@ mod tests {
             .with_pipeline_sink(Arc::clone(&limit_sink) as Arc<dyn PipelineSink>);
 
         for _ in 0..2 {
-            let src = DelayedSeq0Source {
-                schema: [LogicalType::Int64],
+            let late_done = AtomicUsize::new(0);
+            let src = FnMorselSource {
+                count: 8,
+                par: 4,
                 next: AtomicUsize::new(0),
-                late_done: AtomicUsize::new(0),
+                schema: [LogicalType::Int64],
+                f: move |seq, out: &mut VectorBatch<'static>| {
+                    if seq == 0 {
+                        // Let other workers reach LimitSink ahead of seq 0.
+                        for _ in 0..10_000 {
+                            if late_done.load(Ordering::Acquire) > 0 {
+                                break;
+                            }
+                            core::hint::spin_loop();
+                        }
+                    } else {
+                        late_done.fetch_add(1, Ordering::Release);
+                    }
+                    let base = (seq as i64) * 10;
+                    *out = i64_batch((base..base + 5).collect(), seq as u64);
+                    true
+                },
             };
             let (out, _) = graph
                 .execute(&src, &exec, &NeverCancel, &NoopClock)
@@ -783,22 +735,16 @@ mod tests {
 
         // 2. End-to-end 2-stage DAG reports spool spill in QueryProfile and validates output_stage.
         let pool = Arc::new(BudgetPool::new(16 * 1024, Some(Arc::clone(&spill_io) as _)));
-        let mut batches = Vec::new();
-        for b_idx in 0..20u64 {
-            let base = (b_idx as i64) * 32;
-            let mut b = VectorBatch::new_with_schema(
-                &[LogicalType::Int64, LogicalType::Int64, LogicalType::Int64],
-                32,
-            );
-            for col in &mut b.columns {
-                if let ColumnData::FlatI64(v) = &mut col.data {
-                    v.extend(base..base + 32);
-                }
-            }
-            b.raw_len = 32;
-            b.batch_seq = b_idx;
-            batches.push(b);
-        }
+        let batches: Vec<_> = (0..20u64)
+            .map(|b_idx| {
+                let vals: Vec<i64> = ((b_idx as i64) * 32..(b_idx as i64) * 32 + 32).collect();
+                VectorBatch::dense(
+                    vec![col_i64(vals.clone()), col_i64(vals.clone()), col_i64(vals)],
+                    32,
+                    b_idx,
+                )
+            })
+            .collect();
         let src = BatchSliceSource::from_batches(&batches);
         let cfg = EngineConfig {
             budget_pool: Some(Arc::clone(&pool)),
@@ -845,7 +791,7 @@ mod tests {
         let (out, _) = graph
             .execute(&src, &InlineExecutor, &NeverCancel, &NoopClock)
             .unwrap();
-        assert_eq!(out.iter().map(VectorBatch::len).sum::<usize>(), 6);
+        assert_eq!(total_rows(&out), 6);
 
         // LIMIT 0 cancels before scanning any morsel, and batch_seq == u64::MAX is preserved.
         let max_arr = [i64_batch(vec![7, 8], u64::MAX)];
@@ -854,7 +800,7 @@ mod tests {
             .with_sink(Sink::Limit(1))
             .execute(&max_src, &InlineExecutor, &NeverCancel, &NoopClock)
             .unwrap();
-        assert_eq!(kept_max.iter().map(VectorBatch::len).sum::<usize>(), 1);
+        assert_eq!(total_rows(&kept_max), 1);
         assert_eq!(
             kept_max[0].columns[0].slice_row_scalar(0),
             ScalarValue::Int64(7)
@@ -878,33 +824,25 @@ mod tests {
         let big = vec![b'x'; 4096];
         for _ in 0..5 {
             let mut bufs = crate::model::columnar::BufferBackingList::Empty;
-            let mut views = Vec::with_capacity(32);
-            let mut payload = Vec::with_capacity(32 * big.len());
-            for _ in 0..32 {
-                payload.extend_from_slice(&big);
-            }
+            let payload = big.repeat(32);
             let bk =
                 crate::model::columnar::BufferBacking::from_vec_with_budget(payload, Some(&acct))
                     .expect("tracked buffer fits after spool flushes");
             let bi = bufs.push(bk);
-            for i in 0..32 {
-                views.push(StringView::new_outline(&big, bi, (i * big.len()) as u32));
-            }
-            let b = OwnedBatch {
-                columns: vec![crate::model::columnar::ColumnVector::new(
+            let views = (0..32)
+                .map(|i| StringView::new_outline(&big, bi, (i * big.len()) as u32))
+                .collect();
+            let b = VectorBatch::dense(
+                vec![crate::model::columnar::ColumnVector::new(
                     LogicalType::Utf8,
                     ColumnData::StringView {
                         views,
                         buffers: bufs,
                     },
                 )],
-                sel: None,
-                raw_len: 32,
-                batch_seq: 0,
-                batch_sub_seq: 0,
-                outlier_mask: None,
-                outlier_rows: None,
-            };
+                32,
+                0,
+            );
             spool.push(b, Some(&spilled)).unwrap();
         }
         assert!(spool.is_spilled() && spilled.load(Ordering::Relaxed) > 0);
@@ -1028,7 +966,6 @@ mod tests {
                 .chain(2000..2236)
                 .collect::<Vec<_>>()
         );
-        let _ = total_rows(&out2);
     }
 
     #[cfg(feature = "std")]

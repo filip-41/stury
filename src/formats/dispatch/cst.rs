@@ -9,7 +9,7 @@ use crate::formats as fmts;
 use crate::model::SourceError;
 use crate::model::cst::driver::CstEditDriver;
 use crate::model::cst::source::SourceBuf;
-use crate::model::cst::tree::ChildId;
+use crate::model::cst::tree::{ChildId, CstTree};
 use crate::model::diag::EditError;
 use crate::model::format::FormatId as F;
 use crate::model::write::{FactsPolicy, WriteOptions};
@@ -27,6 +27,18 @@ impl From<SourceError> for CstFormatError {
     fn from(e: SourceError) -> Self {
         Self::Source(e)
     }
+}
+
+fn render_cst_with_trailing_nl(tree: &CstTree) -> Vec<u8> {
+    let mut out = if tree.is_clean() {
+        tree.source().as_bytes().to_vec()
+    } else {
+        tree.render()
+    };
+    if !out.is_empty() && !out.ends_with(b"\n") {
+        out.push(b'\n');
+    }
+    out
 }
 
 pub(super) fn source_buf(fmt: F, bytes: &[u8]) -> Result<SourceBuf, SourceError> {
@@ -110,15 +122,7 @@ pub(crate) fn try_format_json_cst(
         }
         Err(e) => return Err(CstFormatError::Edit(to, e)),
     }
-    let mut out = if tree.is_clean() {
-        tree.source().as_bytes().to_vec()
-    } else {
-        tree.render()
-    };
-    if !out.is_empty() && !out.ends_with(b"\n") {
-        out.push(b'\n');
-    }
-    Ok(Some(out))
+    Ok(Some(render_cst_with_trailing_nl(&tree)))
 }
 
 /// Formats `bytes` losslessly via the Layer-5 CST driver's `CstEditDriver::reflow_root`.
@@ -145,13 +149,5 @@ pub fn format_cst_bytes(
         Err(EditError::LayoutConflict) => return Ok(None),
         Err(e) => return Err(ed(fmt, e)),
     }
-    let mut out = if tree.is_clean() {
-        tree.source().as_bytes().to_vec()
-    } else {
-        tree.render()
-    };
-    if !out.is_empty() && !out.ends_with(b"\n") {
-        out.push(b'\n');
-    }
-    Ok(Some(out))
+    Ok(Some(render_cst_with_trailing_nl(&tree)))
 }

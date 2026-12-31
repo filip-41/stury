@@ -25,7 +25,7 @@ use stury::ops::query::{
 };
 
 use super::RunExit;
-use super::args::{ArgBinding, CliDupsPolicy, CliOptions};
+use super::args::{ArgBinding, CliDupsPolicy, CliOptions, QueryLang};
 use super::baseline::CiSession;
 use super::cancel;
 use super::config::{ProjectConfig, resolve_opt_for_file};
@@ -1318,21 +1318,8 @@ pub(crate) fn scan_table_to_scalar_rows(
     lbl: &str,
     out: &mut Vec<ScalarValue>,
 ) -> Result<(), E> {
-    let bs = tbl
-        .scan(None, &[], ex, cancel::token())
-        .map_err(|e| map_engine_err(lbl, e))?;
-    let names: Vec<String> = tbl
-        .table_schema()
-        .columns
-        .into_iter()
-        .map(|c| c.name)
-        .collect();
-    for b in &bs {
-        for r in 0..b.len() {
-            out.push(batch_row_struct(b, r, &names));
-        }
-    }
-    Ok(())
+    let mut used = 0;
+    scan_table_bounded(tbl, ex, lbl, out, &mut used, None)
 }
 
 pub(crate) fn emit_analyze(o: &CliOptions, lbl: &str, d: &str, t0: Instant) {
@@ -1349,6 +1336,83 @@ pub(crate) fn existing_file_filter_hint(o: &CliOptions, flt: &str) -> Option<Str
     (o.filter_file.is_none() && o.files.is_empty() && Path::new(flt).is_file()).then(|| {
         format!("'{flt}' is an existing file; pass a filter before the file (e.g. stury '.' {flt}) or use -f {flt} for a script file")
     })
+}
+
+pub(crate) fn cross_dialect_hint(o: &CliOptions, src: &str, current: QueryLang) -> Option<String> {
+    if let Some(h) = existing_file_filter_hint(o, src) {
+        return Some(h);
+    }
+    if o.explicit_lang {
+        return None;
+    }
+    if current == QueryLang::Jq {
+        let t = src.trim();
+        if !o.files.is_empty()
+            && !t.is_empty()
+            && t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            const SUBS: &[&str] = &[
+                "check",
+                "validate",
+                "fmt",
+                "edit",
+                "diff",
+                "patch",
+                "merge",
+                "inspect",
+                "schema",
+                "db",
+                "config",
+                "completions",
+                "help",
+                "repl",
+                "serve",
+                "mcp",
+            ];
+            if let Some(sub) = stury::lang::did_you_mean(t, SUBS.iter().copied()) {
+                return Some(format!(
+                    "did you mean the '{sub}' subcommand (e.g. stury {sub} {})?",
+                    o.files[0]
+                ));
+            }
+        }
+    }
+    let t = src.trim_start();
+    let b1_alpha = t.as_bytes().get(1).is_some_and(u8::is_ascii_alphabetic);
+    let up = t.to_ascii_uppercase();
+    let msg = if up.starts_with("SELECT ") || up.starts_with("WITH ") {
+        "query looks like SQL; pass --sql"
+    } else if t.starts_with("$.") || t.starts_with("$[") {
+        "query looks like JSONPath; pass --jsonpath"
+    } else if t.starts_with("//") || (t.starts_with('/') && b1_alpha) {
+        "query looks like XPath; pass --xpath"
+    } else if current == QueryLang::Jq
+        && (t.starts_with("for ")
+            || t.starts_with("from ")
+            || t.starts_with("input.")
+            || t.starts_with("input[")
+            || t.starts_with("check ")
+            || t.starts_with("check{")
+            || t.starts_with("update ")
+            || t.starts_with("update{")
+            || t.starts_with("shape ")
+            || t.starts_with("let ")
+            || (t.starts_with("def ") && t.contains('=')))
+    {
+        "expression looks like sq; pass --sq (or set defaults.query_lang = \"sq\" in stury.toml)"
+    } else if current == QueryLang::Sq
+        && (t == "."
+            || t.starts_with(".[]")
+            || t.starts_with(".[")
+            || (t.starts_with('.') && b1_alpha)
+            || t.contains("| select(")
+            || t.starts_with("map("))
+    {
+        "expression looks like jq; pass --jq"
+    } else {
+        return None;
+    };
+    Some(msg.to_owned())
 }
 
 pub(crate) fn resolve_filter(o: &CliOptions) -> Result<(String, String), E> {
@@ -2072,15 +2136,7 @@ mod tests {
 
     #[test]
     fn proto_bundle_import_jail_comments_and_canonical_dedup() {
-        let dir = std::env::temp_dir().join(format!(
-            "stury_proto_jail_{}_{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::cli::test_util::TempDir::new("proto_jail");
         let common = dir.join("common.proto");
         std::fs::write(
             &common,
@@ -2161,7 +2217,5 @@ mod tests {
             ..Default::default()
         };
         assert!(read_opts_from_cli(&o).is_err());
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

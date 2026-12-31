@@ -1,6 +1,9 @@
 //! Conformance, lossless CST round-trip, surgical editing, writer round-trip, and external
 //! differential test suite for TOML 1.0/1.1 and HCL2 (`fmt-config`).
 
+use crate::common::cst::{idx, item, k, member, vraw, vstr};
+use crate::common::mocks::run_ref_stury_json as run_ref_stury;
+
 use stury::formats::hcl::{
     self, HclAlignmentPolicy, HclCstAdapter, HclLimits, HclWriter, parse_hcl_cst,
     parse_hcl_cst_with_limits, project_hcl_tape, write_hcl,
@@ -12,9 +15,8 @@ use stury::formats::toml::{
     parse_toml_number, parse_toml_tape, parse_toml_tape_with_options, project_toml_tape,
     validate_with_options, write_toml,
 };
-use stury::model::cst::driver::{
-    EditStep, FactEdit, FactSelector, InsertSpec, Position, ValueSpec,
-};
+use stury::model::cst::CstTree;
+use stury::model::cst::driver::{FactEdit, FactSelector, Position, ValueSpec};
 use stury::model::cst::editor::apply_edits;
 use stury::model::cst::layout::EditError;
 use stury::model::cst::source::SourceBuf;
@@ -24,6 +26,14 @@ use stury::model::format::FormatId;
 use stury::model::write::{FormatWriter, WriteError, WriteOptions};
 use stury::model::{NodeKind, TreeTape};
 
+fn src_buf(src: impl AsRef<[u8]>) -> SourceBuf {
+    SourceBuf::from_utf8(src.as_ref().to_vec()).unwrap()
+}
+
+fn render_str(tree: &CstTree) -> String {
+    String::from_utf8(tree.render()).expect("utf8")
+}
+
 fn tape_to_json(tape: &TreeTape<'_>) -> String {
     let mut out = Vec::new();
     let mut w =
@@ -32,36 +42,12 @@ fn tape_to_json(tape: &TreeTape<'_>) -> String {
     String::from_utf8(out).expect("utf8").trim_end().to_owned()
 }
 
-fn parse_toml_str(s: &str, spec: TomlSpec) -> Result<stury::model::cst::CstTree, EditError> {
+fn parse_toml_str(s: &str, spec: TomlSpec) -> Result<CstTree, EditError> {
     parse_toml_cst_with_spec(SourceBuf::from_utf8(s.as_bytes().to_vec())?, spec)
 }
 
-fn parse_hcl_str(s: &str) -> Result<stury::model::cst::CstTree, EditError> {
+fn parse_hcl_str(s: &str) -> Result<CstTree, EditError> {
     parse_hcl_cst(SourceBuf::from_utf8(s.as_bytes().to_vec())?)
-}
-
-fn run_ref_stury(fmt: &str, input: &str) -> Option<String> {
-    let bin = std::env::var_os("STURY_ODIN_BIN")?;
-    if !std::path::Path::new(&bin).exists() {
-        return None;
-    }
-    use std::io::Write;
-    use std::process::{Command, Stdio};
-    let mut child = Command::new(&bin)
-        .args(["--from", fmt, "-c"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .ok()?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(input.as_bytes()).ok()?;
-    }
-    let out = child.wait_with_output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    Some(String::from_utf8(out.stdout).ok()?.trim_end().to_owned())
 }
 
 // ================================================================================================
@@ -286,7 +272,7 @@ name = "banana"
     let deep = "a = [[[[[1]]]]]\n";
     assert!(
         parse_toml_cst_with_limits(
-            SourceBuf::from_utf8(deep.as_bytes().to_vec()).unwrap(),
+            src_buf(deep),
             TomlSpec::V1_1,
             TomlLimits {
                 max_depth: 3,
@@ -297,7 +283,7 @@ name = "banana"
     );
     assert!(
         parse_toml_cst_with_limits(
-            SourceBuf::from_utf8(b"a = 1\nb = 2\nc = 3\n".to_vec()).unwrap(),
+            src_buf(b"a = 1\nb = 2\nc = 3\n"),
             TomlSpec::V1_1,
             TomlLimits {
                 max_depth: 64,
@@ -329,50 +315,37 @@ name = \"apple\"
 color = \"red\"
 ";
     let adapter = TomlCstAdapter::new(TomlSpec::V1_1);
-    let mut tree = adapter
-        .parse_tree(SourceBuf::from_utf8(src.as_bytes().to_vec()).unwrap())
-        .expect("parse");
+    let mut tree = adapter.parse_tree(src_buf(src)).expect("parse");
 
     // 1. Set scalar preserving single-quote style, inline comment, and hex radix style.
     adapter
-        .set_path(
-            &mut tree,
-            &[EditStep::Key("title")],
-            ValueSpec::String("Stury App".into()),
-        )
+        .set_path(&mut tree, &[k("title")], vstr("Stury App"))
         .expect("set title");
     adapter
-        .set_path(&mut tree, &[EditStep::Key("port")], ValueSpec::Int(8080))
+        .set_path(&mut tree, &[k("port")], ValueSpec::Int(8080))
         .expect("set port");
 
     // 2. Insert into `[server]` preserving 2-space indentation and staying before `# Fruits array`!
     adapter
         .insert_at(
             &mut tree,
-            &[EditStep::Key("server")],
+            &[k("server")],
             Position::Last,
-            InsertSpec::Member {
-                key: "tls".into(),
-                value: ValueSpec::Bool(true),
-            },
+            member("tls", ValueSpec::Bool(true)),
         )
         .expect("insert tls");
 
     // 3. Rename `workers` -> `threads` in `[server]`.
     adapter
-        .rename_path(
-            &mut tree,
-            &[EditStep::Key("server"), EditStep::Key("workers")],
-            "threads",
-        )
+        .rename_path(&mut tree, &[k("server"), k("workers")], "threads")
         .expect("rename workers");
 
     // 4. Append new `[[fruits]]` element strictly after `[fruits.physical]`!
     adapter
         .append_at(
             &mut tree,
-            &[EditStep::Key("fruits")],
-            ValueSpec::Object(vec![("name".into(), ValueSpec::String("pear".into()))]),
+            &[k("fruits")],
+            ValueSpec::Object(vec![("name".into(), vstr("pear"))]),
         )
         .expect("append fruits");
 
@@ -380,12 +353,12 @@ color = \"red\"
     adapter
         .delete_path(
             &mut tree,
-            &[EditStep::Key("server"), EditStep::Key("host")],
+            &[k("server"), k("host")],
             CommentPolicy::PreserveDetached,
         )
         .expect("delete host");
 
-    let rendered = String::from_utf8(tree.render()).expect("utf8");
+    let rendered = render_str(&tree);
     // Also verify minimal-diff TextEdit application matches `tree.render()` byte-for-byte!
     let edits = tree.render_edits();
     assert_eq!(
@@ -596,7 +569,7 @@ one_line "lbl" { enabled = true }
     // Depth and node budgets.
     assert!(
         parse_hcl_cst_with_limits(
-            SourceBuf::from_utf8(b"a { b { c { d = 1 } } }\n".to_vec()).unwrap(),
+            src_buf(b"a { b { c { d = 1 } } }\n"),
             HclLimits {
                 max_depth: 2,
                 max_nodes: 0,
@@ -606,7 +579,7 @@ one_line "lbl" { enabled = true }
     );
     assert!(
         parse_hcl_cst_with_limits(
-            SourceBuf::from_utf8(b"a = 1\nb = 2\nc = 3\n".to_vec()).unwrap(),
+            src_buf(b"a = 1\nb = 2\nc = 3\n"),
             HclLimits {
                 max_depth: 64,
                 max_nodes: 2,
@@ -632,42 +605,23 @@ EOF
     // 1. MinimalDiff alignment: inserting a shorter key matches sibling `=` column without touching
     //    any untouched sibling line or heredoc!
     let minimal = HclCstAdapter::new(HclAlignmentPolicy::MinimalDiff);
-    let mut tree = minimal
-        .parse_tree(SourceBuf::from_utf8(src.as_bytes().to_vec()).unwrap())
-        .expect("parse");
+    let mut tree = minimal.parse_tree(src_buf(src)).expect("parse");
 
     minimal
         .set_path(
             &mut tree,
-            &[
-                EditStep::Key("resource"),
-                EditStep::Key("aws_instance"),
-                EditStep::Key("web"),
-                EditStep::Key("ami"),
-            ],
-            ValueSpec::String("ami-222".into()),
+            &[k("resource"), k("aws_instance"), k("web"), k("ami")],
+            vstr("ami-222"),
         )
         .expect("set ami");
 
     let target_block = minimal
-        .resolve_path(
-            &tree,
-            &[
-                EditStep::Key("resource"),
-                EditStep::Key("aws_instance"),
-                EditStep::Key("web"),
-            ],
-        )
+        .resolve_path(&tree, &[k("resource"), k("aws_instance"), k("web")])
         .expect("resolve web block");
     let ami_node = minimal
         .resolve_path(
             &tree,
-            &[
-                EditStep::Key("resource"),
-                EditStep::Key("aws_instance"),
-                EditStep::Key("web"),
-                EditStep::Key("ami"),
-            ],
+            &[k("resource"), k("aws_instance"), k("web"), k("ami")],
         )
         .expect("resolve ami");
     let ami_attr = stury::model::cst::NodeId(tree.node(ami_node).unwrap().parent);
@@ -675,21 +629,14 @@ EOF
     minimal
         .insert_at(
             &mut tree,
-            &[
-                EditStep::Key("resource"),
-                EditStep::Key("aws_instance"),
-                EditStep::Key("web"),
-            ],
+            &[k("resource"), k("aws_instance"), k("web")],
             Position::After(stury::model::cst::ChildId::node(ami_attr).unwrap()),
-            InsertSpec::Member {
-                key: "az".into(),
-                value: ValueSpec::String("us-east-1a".into()),
-            },
+            member("az", vstr("us-east-1a")),
         )
         .expect("insert az");
     let _ = target_block;
 
-    let out_min = String::from_utf8(tree.render()).expect("utf8");
+    let out_min = render_str(&tree);
     let edits = tree.render_edits();
     assert_eq!(apply_edits(src.as_bytes(), &edits), out_min.as_bytes());
     assert!(out_min.contains("  ami           = \"ami-222\" # base image\n"));
@@ -698,37 +645,23 @@ EOF
 
     // 2. CanonicalGroupFmt alignment: inserting a longer key re-pads ONLY the contiguous group!
     let canon = HclCstAdapter::new(HclAlignmentPolicy::CanonicalGroupFmt);
-    let mut tree2 = canon
-        .parse_tree(SourceBuf::from_utf8(src.as_bytes().to_vec()).unwrap())
-        .expect("parse");
+    let mut tree2 = canon.parse_tree(src_buf(src)).expect("parse");
     let ami_val2 = canon
         .resolve_path(
             &tree2,
-            &[
-                EditStep::Key("resource"),
-                EditStep::Key("aws_instance"),
-                EditStep::Key("web"),
-                EditStep::Key("ami"),
-            ],
+            &[k("resource"), k("aws_instance"), k("web"), k("ami")],
         )
         .unwrap();
     let ami_attr2 = stury::model::cst::NodeId(tree2.node(ami_val2).unwrap().parent);
     canon
         .insert_at(
             &mut tree2,
-            &[
-                EditStep::Key("resource"),
-                EditStep::Key("aws_instance"),
-                EditStep::Key("web"),
-            ],
+            &[k("resource"), k("aws_instance"), k("web")],
             Position::After(stury::model::cst::ChildId::node(ami_attr2).unwrap()),
-            InsertSpec::Member {
-                key: "availability_zone".into(),
-                value: ValueSpec::String("us-west-2a".into()),
-            },
+            member("availability_zone", vstr("us-west-2a")),
         )
         .expect("insert long key");
-    let out_canon = String::from_utf8(tree2.render()).expect("utf8");
+    let out_canon = render_str(&tree2);
     assert!(out_canon.contains("  ami               = \"ami-111\" # base image\n"));
     assert!(out_canon.contains("  availability_zone = \"us-west-2a\"\n"));
     assert!(out_canon.contains("  instance_type     = \"t3.micro\"\n"));
@@ -740,10 +673,10 @@ EOF
         .rename_path(
             &mut tree2,
             &[
-                EditStep::Key("resource"),
-                EditStep::Key("aws_instance"),
-                EditStep::Key("web"),
-                EditStep::Key("instance_type"),
+                k("resource"),
+                k("aws_instance"),
+                k("web"),
+                k("instance_type"),
             ],
             "size",
         )
@@ -752,43 +685,37 @@ EOF
         .delete_path(
             &mut tree2,
             &[
-                EditStep::Key("resource"),
-                EditStep::Key("aws_instance"),
-                EditStep::Key("web"),
-                EditStep::Key("availability_zone"),
+                k("resource"),
+                k("aws_instance"),
+                k("web"),
+                k("availability_zone"),
             ],
             CommentPolicy::PreserveDetached,
         )
         .expect("delete");
-    let out_final = String::from_utf8(tree2.render()).expect("utf8");
+    let out_final = render_str(&tree2);
     assert!(out_final.contains("size"));
     assert!(!out_final.contains("availability_zone"));
     assert!(hcl::validate(out_final.as_bytes()).is_ok());
 
     // 4. Fact deletion on inline comment preserves newline invariant (never merges lines!).
     let lc_src = "a = 1 # inline comment\nb = 2\n";
-    let mut lc_tree = minimal
-        .parse_tree(SourceBuf::from_utf8(lc_src.as_bytes().to_vec()).unwrap())
-        .unwrap();
+    let mut lc_tree = minimal.parse_tree(src_buf(lc_src)).unwrap();
     minimal
-        .delete_fact_at(
-            &mut lc_tree,
-            &[EditStep::Key("a")],
-            FactSelector::InlineComment,
-        )
+        .delete_fact_at(&mut lc_tree, &[k("a")], FactSelector::InlineComment)
         .expect("delete inline comment");
-    let lc_out = String::from_utf8(lc_tree.render()).unwrap();
+    let lc_out = render_str(&lc_tree);
     assert_eq!(lc_out, "a = 1\nb = 2\n");
     assert!(hcl::validate(lc_out.as_bytes()).is_ok());
 
     minimal
         .set_fact_at(
             &mut lc_tree,
-            &[EditStep::Key("a")],
+            &[k("a")],
             FactEdit::InlineComment("updated".into()),
         )
         .expect("set inline comment");
-    let lc_out2 = String::from_utf8(lc_tree.render()).unwrap();
+    let lc_out2 = render_str(&lc_tree);
     assert_eq!(lc_out2, "a = 1 # updated\nb = 2\n");
     assert!(hcl::validate(lc_out2.as_bytes()).is_ok());
 }
@@ -1002,24 +929,18 @@ fn toml_cst_edits_comments_aot_cascade_raw_validation_and_dup_keys() {
     let adapter = TomlCstAdapter::new(TomlSpec::V1_1);
 
     // 1. HeadComment and InlineComment on resolved value attach to owning entry, never after `=`.
-    let mut t1 = adapter
-        .parse_tree(SourceBuf::from_utf8(b"a = 1\nb = 2\n".to_vec()).unwrap())
-        .unwrap();
+    let mut t1 = adapter.parse_tree(src_buf(b"a = 1\nb = 2\n")).unwrap();
     adapter
-        .set_fact_at(
-            &mut t1,
-            &[EditStep::Key("a")],
-            FactEdit::HeadComment("top note".into()),
-        )
+        .set_fact_at(&mut t1, &[k("a")], FactEdit::HeadComment("top note".into()))
         .expect("head comment on entry");
     adapter
         .set_fact_at(
             &mut t1,
-            &[EditStep::Key("b")],
+            &[k("b")],
             FactEdit::InlineComment("side note".into()),
         )
         .expect("inline comment on entry");
-    let r1 = String::from_utf8(t1.render()).unwrap();
+    let r1 = render_str(&t1);
     assert_eq!(r1, "# top note\na = 1\nb = 2 # side note\n");
     toml::validate(r1.as_bytes()).expect("valid toml after comments");
 
@@ -1040,17 +961,15 @@ name = \"banana\"
 [fruits.physical]
 color = \"yellow\"
 ";
-    let mut t2 = adapter
-        .parse_tree(SourceBuf::from_utf8(aot_src.as_bytes().to_vec()).unwrap())
-        .unwrap();
+    let mut t2 = adapter.parse_tree(src_buf(aot_src)).unwrap();
     adapter
         .delete_path(
             &mut t2,
-            &[EditStep::Key("fruits"), EditStep::Index(0)],
+            &[k("fruits"), idx(0)],
             CommentPolicy::PreserveDetached,
         )
         .expect("delete first AoT element");
-    let r2 = String::from_utf8(t2.render()).unwrap();
+    let r2 = render_str(&t2);
     let rep2 = parse_toml_str(&r2, TomlSpec::V1_1).expect("valid toml after AoT delete");
     let (tape2, _, _) = project_toml_tape(&rep2).unwrap();
     assert_eq!(
@@ -1059,13 +978,11 @@ color = \"yellow\"
     );
 
     // 3. `replace_raw` and nested `ValueSpec::Raw` reject injection payloads.
-    let mut t3 = adapter
-        .parse_tree(SourceBuf::from_utf8(b"a = 1\n".to_vec()).unwrap())
-        .unwrap();
+    let mut t3 = adapter.parse_tree(src_buf(b"a = 1\n")).unwrap();
     for bad in ["1\nb = 2", "1 # comment", "1\n", "1\r\nb = 2", ""] {
         assert!(
             adapter
-                .set_path(&mut t3, &[EditStep::Key("a")], ValueSpec::Raw(bad.into()))
+                .set_path(&mut t3, &[k("a")], ValueSpec::Raw(bad.into()))
                 .is_err(),
             "should reject raw payload {bad:?}"
         );
@@ -1073,7 +990,7 @@ color = \"yellow\"
             adapter
                 .set_path(
                     &mut t3,
-                    &[EditStep::Key("a")],
+                    &[k("a")],
                     ValueSpec::Array(vec![ValueSpec::Raw(bad.into())]),
                 )
                 .is_err(),
@@ -1081,28 +998,16 @@ color = \"yellow\"
         );
     }
     adapter
-        .set_path(
-            &mut t3,
-            &[EditStep::Key("a")],
-            ValueSpec::Raw("0xff".into()),
-        )
+        .set_path(&mut t3, &[k("a")], vraw("0xff"))
         .expect("valid single raw value");
-    assert_eq!(String::from_utf8(t3.render()).unwrap(), "a = 0xff\n");
+    assert_eq!(render_str(&t3), "a = 0xff\n");
 
     // 4. Duplicate key rejection on insert and rename.
     let mut t4 = adapter
-        .parse_tree(SourceBuf::from_utf8(b"a = 1\nb = 2\n[sec]\nx = 1\n".to_vec()).unwrap())
+        .parse_tree(src_buf(b"a = 1\nb = 2\n[sec]\nx = 1\n"))
         .unwrap();
     assert_eq!(
-        adapter.insert_at(
-            &mut t4,
-            &[],
-            Position::Last,
-            InsertSpec::Member {
-                key: "a".into(),
-                value: ValueSpec::Int(3)
-            },
-        ),
+        adapter.insert_at(&mut t4, &[], Position::Last, member("a", ValueSpec::Int(3)),),
         Err(EditError::BadName)
     );
     assert_eq!(
@@ -1110,34 +1015,21 @@ color = \"yellow\"
             &mut t4,
             &[],
             Position::Last,
-            InsertSpec::Member {
-                key: "sec".into(),
-                value: ValueSpec::Int(3)
-            },
+            member("sec", ValueSpec::Int(3)),
         ),
         Err(EditError::BadName)
     );
     assert_eq!(
-        adapter.rename_path(&mut t4, &[EditStep::Key("b")], "a"),
+        adapter.rename_path(&mut t4, &[k("b")], "a"),
         Err(EditError::BadName)
     );
 
     // 5. Inserting into a comment-only document keeps the file header comment above the new entry.
-    let mut t5 = adapter
-        .parse_tree(SourceBuf::from_utf8(b"# header comment\n".to_vec()).unwrap())
-        .unwrap();
+    let mut t5 = adapter.parse_tree(src_buf(b"# header comment\n")).unwrap();
     adapter
-        .insert_at(
-            &mut t5,
-            &[],
-            Position::Last,
-            InsertSpec::Member {
-                key: "a".into(),
-                value: ValueSpec::Int(1),
-            },
-        )
+        .insert_at(&mut t5, &[], Position::Last, member("a", ValueSpec::Int(1)))
         .expect("insert into comment-only doc");
-    let r5 = String::from_utf8(t5.render()).unwrap();
+    let r5 = render_str(&t5);
     assert_eq!(r5, "# header comment\na = 1\n");
     toml::validate(r5.as_bytes()).expect("valid toml");
 }
@@ -1147,37 +1039,26 @@ fn hcl_cst_edits_heredocs_comments_raw_validation_and_dup_keys() {
     let minimal = HclCstAdapter::new(HclAlignmentPolicy::MinimalDiff);
 
     // 1. HeadComment on resolved attribute attaches above the attribute, never after `=`.
-    let mut t1 = minimal
-        .parse_tree(SourceBuf::from_utf8(b"a = 1\n".to_vec()).unwrap())
-        .unwrap();
+    let mut t1 = minimal.parse_tree(src_buf(b"a = 1\n")).unwrap();
     minimal
-        .set_fact_at(
-            &mut t1,
-            &[EditStep::Key("a")],
-            FactEdit::HeadComment("doc".into()),
-        )
+        .set_fact_at(&mut t1, &[k("a")], FactEdit::HeadComment("doc".into()))
         .expect("head comment");
-    let r1 = String::from_utf8(t1.render()).unwrap();
+    let r1 = render_str(&t1);
     assert_eq!(r1, "# doc\na = 1\n");
     hcl::validate(r1.as_bytes()).expect("valid hcl");
 
     // 2. Inserting after a heredoc inside an object or array keeps closing marker clean.
     let obj_src = "x = {\n  a = <<EOF\nhi\nEOF\n}\n";
-    let mut t2 = minimal
-        .parse_tree(SourceBuf::from_utf8(obj_src.as_bytes().to_vec()).unwrap())
-        .unwrap();
+    let mut t2 = minimal.parse_tree(src_buf(obj_src)).unwrap();
     minimal
         .insert_at(
             &mut t2,
-            &[EditStep::Key("x")],
+            &[k("x")],
             Position::Last,
-            InsertSpec::Member {
-                key: "b".into(),
-                value: ValueSpec::Int(2),
-            },
+            member("b", ValueSpec::Int(2)),
         )
         .expect("insert after heredoc in object");
-    let r2 = String::from_utf8(t2.render()).unwrap();
+    let r2 = render_str(&t2);
     assert!(
         !r2.contains("EOF,"),
         "comma must never land on heredoc marker:\n{r2}"
@@ -1187,18 +1068,11 @@ fn hcl_cst_edits_heredocs_comments_raw_validation_and_dup_keys() {
     assert_eq!(tape_to_json(&tape2), r#"{"x":{"a":"hi\n","b":2}}"#);
 
     let arr_src = "x = [\n  <<EOF\nhi\nEOF\n]\n";
-    let mut t3 = minimal
-        .parse_tree(SourceBuf::from_utf8(arr_src.as_bytes().to_vec()).unwrap())
-        .unwrap();
+    let mut t3 = minimal.parse_tree(src_buf(arr_src)).unwrap();
     minimal
-        .insert_at(
-            &mut t3,
-            &[EditStep::Key("x")],
-            Position::Last,
-            InsertSpec::Item(ValueSpec::Int(2)),
-        )
+        .insert_at(&mut t3, &[k("x")], Position::Last, item(ValueSpec::Int(2)))
         .expect("insert after heredoc in array");
-    let r3 = String::from_utf8(t3.render()).unwrap();
+    let r3 = render_str(&t3);
     assert!(
         !r3.contains("EOF,"),
         "comma must never land on heredoc marker:\n{r3}"
@@ -1209,25 +1083,19 @@ fn hcl_cst_edits_heredocs_comments_raw_validation_and_dup_keys() {
 
     // 3. InlineComment on a heredoc attribute is rejected as LayoutConflict.
     let mut t4 = minimal
-        .parse_tree(SourceBuf::from_utf8(b"a = <<EOF\nhi\nEOF\n".to_vec()).unwrap())
+        .parse_tree(src_buf(b"a = <<EOF\nhi\nEOF\n"))
         .unwrap();
     assert_eq!(
-        minimal.set_fact_at(
-            &mut t4,
-            &[EditStep::Key("a")],
-            FactEdit::InlineComment("bad".into())
-        ),
+        minimal.set_fact_at(&mut t4, &[k("a")], FactEdit::InlineComment("bad".into())),
         Err(EditError::LayoutConflict)
     );
 
     // 4. `replace_raw` and nested `ValueSpec::Raw` reject injection payloads.
-    let mut t5 = minimal
-        .parse_tree(SourceBuf::from_utf8(b"a = 1\n".to_vec()).unwrap())
-        .unwrap();
+    let mut t5 = minimal.parse_tree(src_buf(b"a = 1\n")).unwrap();
     for bad in ["1\nb = 2", "1 # comment", "1\n2", ""] {
         assert!(
             minimal
-                .set_path(&mut t5, &[EditStep::Key("a")], ValueSpec::Raw(bad.into()))
+                .set_path(&mut t5, &[k("a")], ValueSpec::Raw(bad.into()))
                 .is_err(),
             "should reject raw payload {bad:?}"
         );
@@ -1235,7 +1103,7 @@ fn hcl_cst_edits_heredocs_comments_raw_validation_and_dup_keys() {
             minimal
                 .set_path(
                     &mut t5,
-                    &[EditStep::Key("a")],
+                    &[k("a")],
                     ValueSpec::Array(vec![ValueSpec::Raw(bad.into())]),
                 )
                 .is_err(),
@@ -1243,31 +1111,16 @@ fn hcl_cst_edits_heredocs_comments_raw_validation_and_dup_keys() {
         );
     }
     minimal
-        .set_path(
-            &mut t5,
-            &[EditStep::Key("a")],
-            ValueSpec::Raw("var.x + 1".into()),
-        )
+        .set_path(&mut t5, &[k("a")], vraw("var.x + 1"))
         .expect("valid single raw expr");
-    assert_eq!(String::from_utf8(t5.render()).unwrap(), "a = var.x + 1\n");
+    assert_eq!(render_str(&t5), "a = var.x + 1\n");
 
     // 5. Duplicate names rejected on insert & rename in bodies and objects.
     let mut t6 = minimal
-        .parse_tree(
-            SourceBuf::from_utf8(b"a = 1\nb = 2\nblk {}\no = { k1 = 1, k2 = 2 }\n".to_vec())
-                .unwrap(),
-        )
+        .parse_tree(src_buf(b"a = 1\nb = 2\nblk {}\no = { k1 = 1, k2 = 2 }\n"))
         .unwrap();
     assert_eq!(
-        minimal.insert_at(
-            &mut t6,
-            &[],
-            Position::Last,
-            InsertSpec::Member {
-                key: "a".into(),
-                value: ValueSpec::Int(9)
-            },
-        ),
+        minimal.insert_at(&mut t6, &[], Position::Last, member("a", ValueSpec::Int(9)),),
         Err(EditError::BadName)
     );
     assert_eq!(
@@ -1275,51 +1128,42 @@ fn hcl_cst_edits_heredocs_comments_raw_validation_and_dup_keys() {
             &mut t6,
             &[],
             Position::Last,
-            InsertSpec::Member {
-                key: "blk".into(),
-                value: ValueSpec::Int(9)
-            },
+            member("blk", ValueSpec::Int(9)),
         ),
         Err(EditError::BadName)
     );
     assert_eq!(
-        minimal.rename_path(&mut t6, &[EditStep::Key("b")], "a"),
+        minimal.rename_path(&mut t6, &[k("b")], "a"),
         Err(EditError::BadName)
     );
     assert_eq!(
         minimal.insert_at(
             &mut t6,
-            &[EditStep::Key("o")],
+            &[k("o")],
             Position::Last,
-            InsertSpec::Member {
-                key: "k1".into(),
-                value: ValueSpec::Int(9)
-            },
+            member("k1", ValueSpec::Int(9)),
         ),
         Err(EditError::BadName)
     );
     assert_eq!(
-        minimal.rename_path(&mut t6, &[EditStep::Key("o"), EditStep::Key("k2")], "k1"),
+        minimal.rename_path(&mut t6, &[k("o"), k("k2")], "k1"),
         Err(EditError::BadName)
     );
 
     // 6. CanonicalGroupFmt preserves inline block comments between key and `=`.
     let canon = HclCstAdapter::new(HclAlignmentPolicy::CanonicalGroupFmt);
     let mut t7 = canon
-        .parse_tree(SourceBuf::from_utf8(b"a /* keep */ = 1\nb = 2\n".to_vec()).unwrap())
+        .parse_tree(src_buf(b"a /* keep */ = 1\nb = 2\n"))
         .unwrap();
     canon
         .insert_at(
             &mut t7,
             &[],
             Position::Last,
-            InsertSpec::Member {
-                key: "very_long_key".into(),
-                value: ValueSpec::Int(3),
-            },
+            member("very_long_key", ValueSpec::Int(3)),
         )
         .expect("insert with canonical alignment");
-    let r7 = String::from_utf8(t7.render()).unwrap();
+    let r7 = render_str(&t7);
     assert!(r7.contains("/* keep */"), "block comment lost:\n{r7}");
     hcl::validate(r7.as_bytes()).expect("valid hcl after canonical align");
 }
@@ -1562,40 +1406,18 @@ name = \"gala\"
 name = \"fuji\"
 ";
     let tdrv = TomlCstAdapter::new(TomlSpec::V1_1);
-    let ttree = tdrv
-        .parse_tree(SourceBuf::from_utf8(toml_src.as_bytes().to_vec()).unwrap())
-        .unwrap();
+    let ttree = tdrv.parse_tree(src_buf(toml_src)).unwrap();
     for (path, want) in [
+        (&[k("p"), k("q"), k("r")][..], b"1".as_slice()),
+        (&[k("t"), k("x"), k("y")][..], b"2"),
+        (&[k("a"), k("b"), k("c")][..], b"3"),
+        (&[k("a"), k("y")][..], b"4"),
         (
-            &[EditStep::Key("p"), EditStep::Key("q"), EditStep::Key("r")][..],
-            b"1".as_slice(),
-        ),
-        (
-            &[EditStep::Key("t"), EditStep::Key("x"), EditStep::Key("y")][..],
-            b"2",
-        ),
-        (
-            &[EditStep::Key("a"), EditStep::Key("b"), EditStep::Key("c")][..],
-            b"3",
-        ),
-        (&[EditStep::Key("a"), EditStep::Key("y")][..], b"4"),
-        (
-            &[
-                EditStep::Key("fruits"),
-                EditStep::Index(0),
-                EditStep::Key("physical"),
-                EditStep::Key("color"),
-            ][..],
+            &[k("fruits"), idx(0), k("physical"), k("color")][..],
             b"\"red\"",
         ),
         (
-            &[
-                EditStep::Key("fruits"),
-                EditStep::Index(0),
-                EditStep::Key("varieties"),
-                EditStep::Index(1),
-                EditStep::Key("name"),
-            ][..],
+            &[k("fruits"), idx(0), k("varieties"), idx(1), k("name")][..],
             b"\"fuji\"",
         ),
     ] {
@@ -1620,18 +1442,11 @@ ingress {
 }
 ";
     let hdrv = HclCstAdapter::default();
-    let htree = hdrv
-        .parse_tree(SourceBuf::from_utf8(hcl_src.as_bytes().to_vec()).unwrap())
-        .unwrap();
+    let htree = hdrv.parse_tree(src_buf(hcl_src)).unwrap();
     let db_ami = hdrv
         .resolve_path(
             &htree,
-            &[
-                EditStep::Key("resource"),
-                EditStep::Key("aws_instance"),
-                EditStep::Key("db"),
-                EditStep::Key("ami"),
-            ],
+            &[k("resource"), k("aws_instance"), k("db"), k("ami")],
         )
         .expect("hcl labeled block resolve_path");
     assert_eq!(
@@ -1640,14 +1455,7 @@ ingress {
     );
 
     let port2 = hdrv
-        .resolve_path(
-            &htree,
-            &[
-                EditStep::Key("ingress"),
-                EditStep::Index(1),
-                EditStep::Key("port"),
-            ],
-        )
+        .resolve_path(&htree, &[k("ingress"), idx(1), k("port")])
         .expect("hcl repeated block resolve_path");
     assert_eq!(htree.token_bytes(htree.first_token(port2).unwrap()), b"443");
 }
@@ -1661,19 +1469,11 @@ fn toml_and_hcl_comment_facts_reject_synthetic_segments_and_same_line_conflicts(
     for src in ["[a.b]\nx = 1\n", "a.b = 1\n"] {
         let mut tree = parse_toml_str(src, TomlSpec::V1_1).unwrap();
         assert_eq!(
-            tdrv.set_fact_at(
-                &mut tree,
-                &[EditStep::Key("a")],
-                FactEdit::HeadComment("note".into())
-            ),
+            tdrv.set_fact_at(&mut tree, &[k("a")], FactEdit::HeadComment("note".into())),
             Err(EditError::InvalidTarget)
         );
         assert_eq!(
-            tdrv.set_fact_at(
-                &mut tree,
-                &[EditStep::Key("a")],
-                FactEdit::InlineComment("side".into())
-            ),
+            tdrv.set_fact_at(&mut tree, &[k("a")], FactEdit::InlineComment("side".into())),
             Err(EditError::InvalidTarget)
         );
     }
@@ -1683,22 +1483,18 @@ fn toml_and_hcl_comment_facts_reject_synthetic_segments_and_same_line_conflicts(
         FactEdit::InlineComment("side".into()),
     ] {
         assert_eq!(
-            hdrv.set_fact_at(
-                &mut hblk,
-                &[EditStep::Key("resource"), EditStep::Key("aws")],
-                fact
-            ),
+            hdrv.set_fact_at(&mut hblk, &[k("resource"), k("aws")], fact),
             Err(EditError::InvalidTarget)
         );
     }
 
     // InlineComment must reject targets followed by another token on the same line.
     let mut tarr = parse_toml_str("a = [1, 2]\n", TomlSpec::V1_1).unwrap();
-    for idx in [0, 1] {
+    for i in [0, 1] {
         assert_eq!(
             tdrv.set_fact_at(
                 &mut tarr,
-                &[EditStep::Key("a"), EditStep::Index(idx)],
+                &[k("a"), idx(i)],
                 FactEdit::InlineComment("oops".into())
             ),
             Err(EditError::LayoutConflict)
@@ -1708,7 +1504,7 @@ fn toml_and_hcl_comment_facts_reject_synthetic_segments_and_same_line_conflicts(
     assert_eq!(
         tdrv.set_fact_at(
             &mut ttbl,
-            &[EditStep::Key("t"), EditStep::Key("a")],
+            &[k("t"), k("a")],
             FactEdit::InlineComment("oops".into())
         ),
         Err(EditError::LayoutConflict)
@@ -1718,45 +1514,28 @@ fn toml_and_hcl_comment_facts_reject_synthetic_segments_and_same_line_conflicts(
     let mut tsec = parse_toml_str("[server]\nhost = \"x\" # keep me\n", TomlSpec::V1_1).unwrap();
     tdrv.set_fact_at(
         &mut tsec,
-        &[EditStep::Key("server")],
+        &[k("server")],
         FactEdit::InlineComment("sec".into()),
     )
     .expect("inline comment on section header");
-    let rendered = String::from_utf8(tsec.render()).unwrap();
+    let rendered = render_str(&tsec);
     assert_eq!(rendered, "[server] # sec\nhost = \"x\" # keep me\n");
     toml::validate(rendered.as_bytes()).unwrap();
-    tdrv.delete_fact_at(
-        &mut tsec,
-        &[EditStep::Key("server")],
-        FactSelector::InlineComment,
-    )
-    .expect("delete inline comment on section header");
-    assert_eq!(
-        String::from_utf8(tsec.render()).unwrap(),
-        "[server]\nhost = \"x\" # keep me\n"
-    );
+    tdrv.delete_fact_at(&mut tsec, &[k("server")], FactSelector::InlineComment)
+        .expect("delete inline comment on section header");
+    assert_eq!(render_str(&tsec), "[server]\nhost = \"x\" # keep me\n");
 
     // InlineComment at EOF (no following token) remains allowed.
     let mut teof = parse_toml_str("a = 1", TomlSpec::V1_1).unwrap();
-    tdrv.set_fact_at(
-        &mut teof,
-        &[EditStep::Key("a")],
-        FactEdit::InlineComment("end".into()),
-    )
-    .expect("inline comment at EOF");
-    assert_eq!(String::from_utf8(teof.render()).unwrap(), "a = 1 # end");
+    tdrv.set_fact_at(&mut teof, &[k("a")], FactEdit::InlineComment("end".into()))
+        .expect("inline comment at EOF");
+    assert_eq!(render_str(&teof), "a = 1 # end");
 
     // HCL single-line flow items, members, and one-line block attributes reject InlineComment.
     for (src, path) in [
-        ("a = [1, 2]\n", vec![EditStep::Key("a"), EditStep::Index(0)]),
-        (
-            "a = { x = 1, y = 2 }\n",
-            vec![EditStep::Key("a"), EditStep::Key("x")],
-        ),
-        (
-            "b { a = 1 }\n",
-            vec![EditStep::Key("b"), EditStep::Key("a")],
-        ),
+        ("a = [1, 2]\n", vec![k("a"), idx(0)]),
+        ("a = { x = 1, y = 2 }\n", vec![k("a"), k("x")]),
+        ("b { a = 1 }\n", vec![k("b"), k("a")]),
     ] {
         let mut tree = parse_hcl_str(src).unwrap();
         assert_eq!(
@@ -1773,26 +1552,14 @@ fn hcl_heredoc_insert_and_replace_raw_preserve_valid_layout() {
 
     // (a) Inserting a heredoc into single-line/empty arrays and objects emits a trailing newline.
     for (src, spec) in [
-        (
-            "x = [1]\n",
-            InsertSpec::Item(ValueSpec::Raw("<<EOF\nhi\nEOF".into())),
-        ),
-        (
-            "x = []\n",
-            InsertSpec::Item(ValueSpec::Raw("<<EOF\nhi\nEOF".into())),
-        ),
-        (
-            "x = { a = 1 }\n",
-            InsertSpec::Member {
-                key: "b".into(),
-                value: ValueSpec::Raw("<<EOF\nhi\nEOF".into()),
-            },
-        ),
+        ("x = [1]\n", item(vraw("<<EOF\nhi\nEOF"))),
+        ("x = []\n", item(vraw("<<EOF\nhi\nEOF"))),
+        ("x = { a = 1 }\n", member("b", vraw("<<EOF\nhi\nEOF"))),
     ] {
         let mut tree = parse_hcl_str(src).unwrap();
-        hdrv.insert_at(&mut tree, &[EditStep::Key("x")], Position::Last, spec)
+        hdrv.insert_at(&mut tree, &[k("x")], Position::Last, spec)
             .expect("insert heredoc");
-        let rendered = String::from_utf8(tree.render()).unwrap();
+        let rendered = render_str(&tree);
         let reparsed = parse_hcl_str(&rendered)
             .unwrap_or_else(|e| panic!("invalid HCL after heredoc insert ({e:?}):\n{rendered}"));
         let (tape, _, _) = project_hcl_tape(&reparsed).unwrap();
@@ -1803,12 +1570,12 @@ fn hcl_heredoc_insert_and_replace_raw_preserve_valid_layout() {
     let mut t_mid = parse_hcl_str("x = [\n  <<EOF\nhi\nEOF\n  ,\n  3\n]\n").unwrap();
     hdrv.insert_at(
         &mut t_mid,
-        &[EditStep::Key("x")],
+        &[k("x")],
         Position::At(1),
-        InsertSpec::Item(ValueSpec::Int(2)),
+        item(ValueSpec::Int(2)),
     )
     .expect("insert after heredoc");
-    let r_mid = String::from_utf8(t_mid.render()).unwrap();
+    let r_mid = render_str(&t_mid);
     let p_mid = parse_hcl_str(&r_mid)
         .unwrap_or_else(|e| panic!("invalid HCL after mid insert ({e:?}):\n{r_mid}"));
     let (tape_mid, _, _) = project_hcl_tape(&p_mid).unwrap();
@@ -1817,21 +1584,13 @@ fn hcl_heredoc_insert_and_replace_raw_preserve_valid_layout() {
     // (c) replace_raw with a heredoc rejects inline comments and adds a newline before `}`.
     let mut t_cm = parse_hcl_str("a = 1 # note\n").unwrap();
     assert_eq!(
-        hdrv.set_path(
-            &mut t_cm,
-            &[EditStep::Key("a")],
-            ValueSpec::Raw("<<EOF\nhi\nEOF".into())
-        ),
+        hdrv.set_path(&mut t_cm, &[k("a")], vraw("<<EOF\nhi\nEOF")),
         Err(EditError::LayoutConflict)
     );
     let mut t_one = parse_hcl_str("b { a = 1 }\n").unwrap();
-    hdrv.set_path(
-        &mut t_one,
-        &[EditStep::Key("b"), EditStep::Key("a")],
-        ValueSpec::Raw("<<EOF\nhi\nEOF".into()),
-    )
-    .expect("replace one-line block attr with heredoc");
-    let r_one = String::from_utf8(t_one.render()).unwrap();
+    hdrv.set_path(&mut t_one, &[k("b"), k("a")], vraw("<<EOF\nhi\nEOF"))
+        .expect("replace one-line block attr with heredoc");
+    let r_one = render_str(&t_one);
     let p_one = parse_hcl_str(&r_one)
         .unwrap_or_else(|e| panic!("invalid HCL after replace_raw ({e:?}):\n{r_one}"));
     let (tape_one, _, _) = project_hcl_tape(&p_one).unwrap();
@@ -1845,25 +1604,17 @@ fn toml_section_rename_checks_entry_collisions_and_nested_aot_append_targets_par
     // Section rename collides with root entries and parent-section entries.
     let mut t1 = parse_toml_str("a = 1\n[b]\nx = 2\n", TomlSpec::V1_1).unwrap();
     assert_eq!(
-        tdrv.rename_path(&mut t1, &[EditStep::Key("b")], "a"),
+        tdrv.rename_path(&mut t1, &[k("b")], "a"),
         Err(EditError::BadName)
     );
     let mut t2 = parse_toml_str("[a]\nb = 1\n[a.c]\nx = 2\n", TomlSpec::V1_1).unwrap();
     assert_eq!(
-        tdrv.rename_path(&mut t2, &[EditStep::Key("a"), EditStep::Key("c")], "b"),
+        tdrv.rename_path(&mut t2, &[k("a"), k("c")], "b"),
         Err(EditError::BadName)
     );
     let mut t3 = parse_toml_str("[[fruits]]\nb = 1\n[fruits.c]\nx = 2\n", TomlSpec::V1_1).unwrap();
     assert_eq!(
-        tdrv.rename_path(
-            &mut t3,
-            &[
-                EditStep::Key("fruits"),
-                EditStep::Index(0),
-                EditStep::Key("c")
-            ],
-            "b"
-        ),
+        tdrv.rename_path(&mut t3, &[k("fruits"), idx(0), k("c")], "b"),
         Err(EditError::BadName)
     );
 
@@ -1881,15 +1632,11 @@ id = 2
     let mut tn = parse_toml_str(nested_src, TomlSpec::V1_1).unwrap();
     tdrv.append_at(
         &mut tn,
-        &[
-            EditStep::Key("fruits"),
-            EditStep::Index(0),
-            EditStep::Key("items"),
-        ],
+        &[k("fruits"), idx(0), k("items")],
         ValueSpec::Object(vec![("id".into(), ValueSpec::Int(99))]),
     )
     .expect("append to fruits[0].items");
-    let rendered = String::from_utf8(tn.render()).unwrap();
+    let rendered = render_str(&tn);
     let reparsed = parse_toml_str(&rendered, TomlSpec::V1_1).expect("reparse nested AoT");
     let (tape, _, _) = project_toml_tape(&reparsed).unwrap();
     assert_eq!(
@@ -1972,7 +1719,7 @@ fn toml_deep_inline_tables_seal_linearly_and_hcl_expr_keys_and_parens() {
     }
     deep.push('\n');
     let tree = parse_toml_cst_with_limits(
-        SourceBuf::from_utf8(deep.into_bytes()).unwrap(),
+        src_buf(&deep),
         TomlSpec::V1_1,
         TomlLimits {
             max_depth: 4_096,
@@ -2604,7 +2351,7 @@ fn hcl_template_escape_preservation_label_depth_and_rescan_guards() {
     // 3. Block label count is charged against `HclLimits::max_depth`.
     let lbls_ok = "blk \"l1\" \"l2\" \"l3\" \"l4\" \"l5\" \"l6\" \"l7\" {}\n";
     parse_hcl_cst_with_limits(
-        SourceBuf::from_utf8(lbls_ok.as_bytes().to_vec()).unwrap(),
+        src_buf(lbls_ok),
         HclLimits {
             max_depth: 8,
             max_nodes: 0,
@@ -2614,7 +2361,7 @@ fn hcl_template_escape_preservation_label_depth_and_rescan_guards() {
     let lbls_over = "blk \"l1\" \"l2\" \"l3\" \"l4\" \"l5\" \"l6\" \"l7\" \"l8\" {}\n";
     assert_eq!(
         parse_hcl_cst_with_limits(
-            SourceBuf::from_utf8(lbls_over.as_bytes().to_vec()).unwrap(),
+            src_buf(lbls_over),
             HclLimits {
                 max_depth: 8,
                 max_nodes: 0,
@@ -2636,7 +2383,7 @@ fn hcl_template_escape_preservation_label_depth_and_rescan_guards() {
     }
     rollback_bomb.push('\n');
     assert_eq!(
-        parse_hcl_cst(SourceBuf::from_utf8(rollback_bomb.into_bytes()).unwrap()).unwrap_err(),
+        parse_hcl_cst(src_buf(&rollback_bomb)).unwrap_err(),
         EditError::Limit(CstLimitError::NodeLimitExceeded)
     );
 
@@ -2650,7 +2397,7 @@ fn hcl_template_escape_preservation_label_depth_and_rescan_guards() {
     }
     hdoc_bomb.push_str("E0\n");
     assert_eq!(
-        parse_hcl_cst(SourceBuf::from_utf8(hdoc_bomb.into_bytes()).unwrap()).unwrap_err(),
+        parse_hcl_cst(src_buf(&hdoc_bomb)).unwrap_err(),
         EditError::Limit(CstLimitError::NodeLimitExceeded)
     );
 }

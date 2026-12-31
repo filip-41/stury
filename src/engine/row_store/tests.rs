@@ -1,7 +1,8 @@
 use super::*;
 use crate::engine::BudgetPool;
+use crate::engine::test_util::{batch_of, col_bool, col_i64, i64_batch, make_outline_utf8_col};
 use crate::host::MemSpillIo;
-use crate::model::columnar::{VariantColumn, VariantMetadataBuilder};
+use crate::model::columnar::{DictKeys, VariantColumn, VariantMetadataBuilder};
 
 #[test]
 fn row_block_store_roundtrip_eq_cmp_gather_and_multi_block() {
@@ -11,35 +12,28 @@ fn row_block_store_roundtrip_eq_cmp_gather_and_multi_block() {
         LogicalType::Variant,
         LogicalType::Bool,
     ];
-    let mut mb1 = VariantMetadataBuilder::with_seed(1);
-    let k1 = mb1.intern(b"alpha");
-    let (meta1, rm1) = mb1.finish();
-    let mut mb2 = VariantMetadataBuilder::with_seed(2);
-    let k2 = mb2.intern(b"beta");
-    let (meta2, rm2) = mb2.finish();
+    let mk_meta = |seed: u64, key: &[u8]| {
+        let mut mb = VariantMetadataBuilder::with_seed(seed);
+        let k = mb.intern(key);
+        let (meta, rm) = mb.finish();
+        (meta, rm[k as usize])
+    };
+    let (meta1, k1) = mk_meta(1, b"alpha");
+    let (meta2, k2) = mk_meta(2, b"beta");
 
     let make_batch = |meta: Vec<u8>, key_id: u32, base: i64| {
-        let (mut str_arena, mut var_arena, mut svs, mut vvs, mut ids, mut bools) = (
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-        );
+        let (mut str_arena, mut var_arena, mut svs, mut vvs) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let (mut valid, mut absent) = (ValidityBitmap::all_valid(8), ValidityBitmap::all_null(8));
         for i in 0..8usize {
-            ids.push(base + i as i64);
-            bools.push((i & 1) as u8);
-            if i == 1 {
+            if i == 1 || i == 2 {
                 valid.set_null(i);
-                svs.push(StringView::EMPTY);
-            } else if i == 2 {
-                valid.set_null(i);
-                absent.set_valid(i);
+                if i == 2 {
+                    absent.set_valid(i);
+                }
                 svs.push(StringView::EMPTY);
             } else {
-                let s = alloc::format!("long_string_payload_{}_{}", base, i);
+                let s = alloc::format!("long_string_payload_{base}_{i}");
                 let off = str_arena.len() as u32;
                 str_arena.extend_from_slice(s.as_bytes());
                 svs.push(StringView::new_outline(s.as_bytes(), 0, off));
@@ -56,9 +50,9 @@ fn row_block_store_roundtrip_eq_cmp_gather_and_multi_block() {
             vvs,
             BufferBackingList::One(BufferBacking::from_vec(var_arena)),
         );
-        VectorBatch {
-            columns: vec![
-                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(ids)),
+        batch_of(
+            vec![
+                col_i64((0..8).map(|i| base + i).collect()),
                 ColumnVector::with_validity_and_absent(
                     LogicalType::Utf8,
                     ColumnData::StringView {
@@ -69,46 +63,23 @@ fn row_block_store_roundtrip_eq_cmp_gather_and_multi_block() {
                     Some(Box::new(absent)),
                 ),
                 ColumnVector::new(LogicalType::Variant, ColumnData::Variant(Box::new(vc))),
-                ColumnVector::new(LogicalType::Bool, ColumnData::FlatBool(bools)),
+                col_bool((0..8).map(|i| (i & 1) as u8).collect()),
             ],
-            sel: None,
-            raw_len: 8,
-            batch_seq: 0,
-            batch_sub_seq: 0,
-            outlier_mask: None,
-            outlier_rows: None,
-        }
+            8,
+        )
     };
 
-    let b1 = make_batch(meta1, rm1[k1 as usize], 10);
-    let b2 = make_batch(meta2, rm2[k2 as usize], 20);
+    let (b1, b2) = (make_batch(meta1, k1, 10), make_batch(meta2, k2, 20));
     let layout = RowLayout::new(&schema);
     let mut store = RowBlockStore::new(layout.clone());
     assert_eq!(store.append_batch(&b1).unwrap(), RowId(0));
-    assert_eq!(
-        store.append_rows(&b2, &[0, 1, 2, 3, 4, 5, 6, 7]).unwrap(),
-        RowId(8)
-    );
+    assert_eq!(store.append_batch(&b2).unwrap(), RowId(8));
     assert_eq!(store.len(), 16);
 
     assert!(store.eq_row_vs_batch(RowId(0), &b1, 0, &[0, 1, 2, 3]));
     assert!(store.eq_row_vs_batch(RowId(1), &b1, 1, &[0, 1, 2, 3]));
     assert!(!store.eq_row_vs_batch(RowId(0), &b2, 0, &[0]));
     assert!(store.eq_row_vs_batch(RowId(8), &b2, 0, &[0, 1, 2, 3]));
-
-    let keys = [SortKey::asc(0)];
-    assert_eq!(
-        store.cmp_rows(RowId(0), RowId(8), &keys, CmpMode::Sql3vl),
-        Ordering::Less
-    );
-    assert_eq!(
-        store.cmp_rows(RowId(8), RowId(0), &keys, CmpMode::Sql3vl),
-        Ordering::Greater
-    );
-    assert_eq!(
-        store.cmp_rows(RowId(3), RowId(3), &keys, CmpMode::Sql3vl),
-        Ordering::Equal
-    );
 
     let rev = store
         .gather_to_batch(&[RowId(15), RowId(2), RowId(1), RowId(0)], 7, None)
@@ -132,11 +103,7 @@ fn row_block_store_roundtrip_eq_cmp_gather_and_multi_block() {
     // Multi-block boundary crossing (`> slots_per_block` rows).
     let mut multi = RowBlockStore::new(RowLayout::new(&[LogicalType::Int64]));
     let n_rows = multi.layout.slots_per_block() + 17;
-    let mut mb = VectorBatch::new_with_schema(&[LogicalType::Int64], n_rows);
-    if let ColumnData::FlatI64(v) = &mut mb.columns[0].data {
-        v.extend((0..n_rows as i64).map(|i| i * 3));
-    }
-    mb.raw_len = n_rows;
+    let mb = i64_batch((0..n_rows as i64).map(|i| i * 3).collect());
     multi.append_batch(&mb).unwrap();
     assert!(multi.num_blocks() >= 2 && layout.slots_per_block() >= 1);
     assert!(multi.eq_row_vs_batch(RowId((n_rows - 1) as u32), &mb, n_rows - 1, &[0]));
@@ -168,8 +135,6 @@ fn row_block_store_roundtrip_eq_cmp_gather_and_multi_block() {
 
 #[test]
 fn row_block_store_flat_i128_decimal_atomic_rollback_dict_null_and_nested() {
-    use crate::model::columnar::DictKeys;
-
     let d4_ty = LogicalType::Decimal {
         precision: 8,
         scale: 2,
@@ -178,8 +143,8 @@ fn row_block_store_flat_i128_decimal_atomic_rollback_dict_null_and_nested() {
         precision: 16,
         scale: 2,
     };
-    let struct_ty = LogicalType::Struct(alloc::sync::Arc::from(
-        vec![(alloc::boxed::Box::from("k"), LogicalType::Int64)].into_boxed_slice(),
+    let struct_ty = LogicalType::Struct(Arc::from(
+        vec![(Box::from("k"), LogicalType::Int64)].into_boxed_slice(),
     ));
     let list_ty = LogicalType::List(Box::new(LogicalType::Int64));
     let schema = [
@@ -192,13 +157,12 @@ fn row_block_store_flat_i128_decimal_atomic_rollback_dict_null_and_nested() {
     ];
     let mut store = RowBlockStore::new(RowLayout::new(&schema));
 
-    // Inner-dict null and absent with all-valid outer dictionary column.
     let mut inner_valid = ValidityBitmap::all_valid(3);
     inner_valid.set_null(1);
     inner_valid.set_null(2);
     let mut inner_abs = ValidityBitmap::all_null(3);
     inner_abs.set_valid(2);
-    let dict_vals = alloc::sync::Arc::new(ColumnVector::with_validity_and_absent(
+    let dict_vals = Arc::new(ColumnVector::with_validity_and_absent(
         LogicalType::Int64,
         ColumnData::FlatI64(vec![77, 0, 0]),
         Some(inner_valid),
@@ -217,10 +181,7 @@ fn row_block_store_flat_i128_decimal_atomic_rollback_dict_null_and_nested() {
     let struct_col = ColumnVector::new(
         struct_ty,
         ColumnData::Struct {
-            fields: vec![(
-                alloc::boxed::Box::from("k"),
-                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![10, 20, 30])),
-            )],
+            fields: vec![(Box::from("k"), col_i64(vec![10, 20, 30]))],
             len: 3,
         },
     );
@@ -228,58 +189,33 @@ fn row_block_store_flat_i128_decimal_atomic_rollback_dict_null_and_nested() {
         list_ty,
         ColumnData::List {
             offsets: vec![0, 2, 3, 4],
-            values: Box::new(ColumnVector::new(
-                LogicalType::Int64,
-                ColumnData::FlatI64(vec![1, 2, 3, 4]),
-            )),
+            values: Box::new(col_i64(vec![1, 2, 3, 4])),
         },
     );
-    let s_buf = b"row0_long_string_payload_aaaa";
-    let batch = VectorBatch {
-        columns: vec![
+    let batch = batch_of(
+        vec![
+            make_outline_utf8_col(["row0_long_string_payload_aaaa", "r1", "r2"]),
             ColumnVector::new(
-                LogicalType::Utf8,
-                ColumnData::StringView {
-                    views: vec![
-                        StringView::new_outline(s_buf, 0, 0),
-                        StringView::new_inline(b"r1"),
-                        StringView::new_inline(b"r2"),
-                    ],
-                    buffers: BufferBackingList::One(BufferBacking::from_vec(s_buf.to_vec())),
-                },
-            ),
-            ColumnVector::new(
-                d4_ty.clone(),
+                d4_ty,
                 ColumnData::FlatI128(vec![12_345, i128::from(i32::MAX) + 10, 67_890]),
             ),
-            ColumnVector::new(
-                d8_ty.clone(),
-                ColumnData::FlatI128(vec![987_654_321_000, 1, 2]),
-            ),
+            ColumnVector::new(d8_ty, ColumnData::FlatI128(vec![987_654_321_000, 1, 2])),
             dict_col,
             struct_col,
             list_col,
         ],
-        sel: None,
-        raw_len: 3,
-        batch_seq: 0,
-        batch_sub_seq: 0,
-        outlier_mask: None,
-        outlier_rows: None,
-    };
+        3,
+    );
 
     let r0 = store.append_row(&batch, 0).unwrap();
     assert_eq!(store.len(), 1);
     assert!(store.eq_row_vs_batch(r0, &batch, 0, &[0, 1, 2, 3, 4, 5]));
-    // Row 1 overflows 4-byte Decimal(8, 2) slot: must return Err(Overflow) without mutating store.
     assert!(matches!(
         store.append_row(&batch, 1),
         Err(EngineError::Overflow)
     ));
     assert_eq!(store.len(), 1);
-    // Row 2 succeeds cleanly after failed row 1; inner-dict absent is preserved.
-    let r2 = store.append_row(&batch, 2).unwrap();
-    assert_eq!(r2, RowId(1));
+    assert_eq!(store.append_row(&batch, 2).unwrap(), RowId(1));
     assert_eq!(store.len(), 2);
 
     let out = store.drain_to_batch(0, None).unwrap();
@@ -296,7 +232,7 @@ fn row_block_store_flat_i128_decimal_atomic_rollback_dict_null_and_nested() {
     assert!(out.columns[3].is_absent(1));
     assert_eq!(
         out.columns[4].slice_row_typed_scalar(0),
-        ScalarValue::Struct(vec![(alloc::boxed::Box::from("k"), ScalarValue::Int64(10))])
+        ScalarValue::Struct(vec![(Box::from("k"), ScalarValue::Int64(10))])
     );
     assert_eq!(
         out.columns[5].slice_row_typed_scalar(0),

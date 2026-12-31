@@ -5,7 +5,6 @@ use alloc::string::String;
 use alloc::{format, vec, vec::Vec};
 
 use crate::ir::{BinaryOp, FrameBound, FrameInterval, NullTreatment, UnaryOp};
-use crate::lang::CompileErrorKind;
 use crate::model::columnar::{LogicalType, ScalarValue, TimeUnit};
 
 use super::super::SqlError;
@@ -421,38 +420,31 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_interval_lit(&mut self) -> Result<FrameInterval, SqlError> {
-        if let Tok::Str(s) = &self.cur().kind {
+        let count = if let Tok::Str(s) = &self.cur().kind {
             let raw = s.clone();
             self.pos += 1;
             let mut toks = raw.split_whitespace();
             let Some(first) = toks.next() else {
                 return Err(self.err_here("empty INTERVAL literal"));
             };
-            if toks.next().is_none() {
-                let c: i64 = first
-                    .parse()
-                    .map_err(|_| self.err_here("invalid INTERVAL numeric value"))?;
-                let (u, _) = self.parse_ident()?;
-                let mut iv = FrameInterval::default();
-                iv.add_unit(&u, c)
-                    .map_err(|m| SqlError::new(self.offset(), CompileErrorKind::Syntax, m))?;
-                return Ok(iv);
+            if toks.next().is_some() {
+                return FrameInterval::parse_str(&raw).map_err(|m| self.err_here(m));
             }
-            return FrameInterval::parse_str(&raw)
-                .map_err(|m| SqlError::new(self.offset(), CompileErrorKind::Syntax, m));
-        }
-        let sign = if self.eat(Tok::Minus) { -1i64 } else { 1 };
-        let Tok::Int(n) = self.cur().kind else {
-            return Err(self.err_here("expected string or integer after INTERVAL"));
+            first
+                .parse::<i64>()
+                .map_err(|_| self.err_here("invalid INTERVAL numeric value"))?
+        } else {
+            let sign = if self.eat(Tok::Minus) { -1i64 } else { 1 };
+            let Tok::Int(n) = self.cur().kind else {
+                return Err(self.err_here("expected string or integer after INTERVAL"));
+            };
+            self.pos += 1;
+            n.checked_mul(sign)
+                .ok_or_else(|| self.err_here("interval overflow"))?
         };
-        self.pos += 1;
         let (unit, _) = self.parse_ident()?;
-        let count = n
-            .checked_mul(sign)
-            .ok_or_else(|| self.err_here("interval overflow"))?;
         let mut iv = FrameInterval::default();
-        iv.add_unit(&unit, count)
-            .map_err(|m| SqlError::new(self.offset(), CompileErrorKind::Syntax, m))?;
+        iv.add_unit(&unit, count).map_err(|m| self.err_here(m))?;
         Ok(iv)
     }
 

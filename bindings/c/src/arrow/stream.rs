@@ -90,6 +90,13 @@ impl BatchSink for VecBatchSink {
     }
 }
 
+enum RecvOutcome {
+    Batch(OwnedBatch),
+    #[cfg_attr(target_family = "wasm", allow(dead_code))]
+    Pending,
+    Eos,
+}
+
 struct StreamState {
     names: Vec<String>,
     schema: Vec<LogicalType>,
@@ -135,65 +142,83 @@ impl StreamState {
         }
     }
 
-    fn ensure_pinned_schema(&mut self) -> Result<(), c_int> {
-        if !self.schema.is_empty() || self.done {
-            return Ok(());
-        }
+    fn recv_next(
+        &mut self,
+        #[cfg_attr(target_family = "wasm", allow(unused_variables))] timeout: Option<Duration>,
+    ) -> Result<RecvOutcome, ArrowFfiError> {
         if let Some(b) = self.pending.pop_front() {
-            return self
-                .pin_from_first_batch(b)
-                .map_err(|msg| self.fail(&msg, ERRNO_EIO));
+            return Ok(RecvOutcome::Batch(b));
         }
         #[cfg(not(target_family = "wasm"))]
-        match self.rx.as_ref().and_then(|rx| rx.recv().ok()) {
-            Some(StreamMsg::Batch(b)) => self
-                .pin_from_first_batch(b)
-                .map_err(|msg| self.fail(&msg, ERRNO_EIO)),
-            Some(StreamMsg::Err(msg)) => Err(self.fail(&msg, ERRNO_EIO)),
-            None => {
-                self.finish_empty_schema();
-                Ok(())
+        {
+            let Some(rx) = self.rx.as_ref() else {
+                return Ok(RecvOutcome::Eos);
+            };
+            let msg = match timeout {
+                None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+                Some(d) => rx.recv_timeout(d),
+            };
+            match msg {
+                Ok(StreamMsg::Batch(b)) => Ok(RecvOutcome::Batch(b)),
+                Ok(StreamMsg::Err(msg)) => {
+                    self.fail(&msg, ERRNO_EIO);
+                    Err(ArrowFfiError::Runtime(msg))
+                }
+                Err(RecvTimeoutError::Timeout) => Ok(RecvOutcome::Pending),
+                Err(RecvTimeoutError::Disconnected) => Ok(RecvOutcome::Eos),
             }
         }
         #[cfg(target_family = "wasm")]
         if let Some(msg) = self.pending_error.take() {
-            Err(self.fail(&msg, ERRNO_EIO))
+            self.fail(&msg, ERRNO_EIO);
+            Err(ArrowFfiError::Runtime(msg))
         } else {
-            self.finish_empty_schema();
-            Ok(())
+            Ok(RecvOutcome::Eos)
         }
     }
 
-    #[cfg(not(target_family = "wasm"))]
-    fn ensure_pinned_schema_timeout(&mut self, timeout: Duration) -> Result<bool, ArrowFfiError> {
+    fn ensure_pinned_schema(&mut self, timeout: Option<Duration>) -> Result<bool, ArrowFfiError> {
         if !self.schema.is_empty() || self.done {
             return Ok(true);
         }
-        if let Some(b) = self.pending.pop_front() {
-            return self.pin_from_first_batch(b).map(|()| true).map_err(|msg| {
-                self.fail(&msg, ERRNO_EIO);
-                ArrowFfiError::Runtime(msg)
-            });
-        }
-        let Some(rx) = self.rx.as_ref() else {
-            self.finish_empty_schema();
-            return Ok(true);
-        };
-        match rx.recv_timeout(timeout) {
-            Ok(StreamMsg::Batch(b)) => self.pin_from_first_batch(b).map(|()| true).map_err(|msg| {
+        match self.recv_next(timeout)? {
+            RecvOutcome::Batch(b) => self.pin_from_first_batch(b).map(|()| true).map_err(|msg| {
                 self.fail(&msg, ERRNO_EIO);
                 ArrowFfiError::Runtime(msg)
             }),
-            Ok(StreamMsg::Err(msg)) => {
-                self.fail(&msg, ERRNO_EIO);
-                Err(ArrowFfiError::Runtime(msg))
-            }
-            Err(RecvTimeoutError::Timeout) => Ok(false),
-            Err(RecvTimeoutError::Disconnected) => {
+            RecvOutcome::Pending => Ok(false),
+            RecvOutcome::Eos => {
                 self.finish_empty_schema();
                 Ok(true)
             }
         }
+    }
+
+    fn pull_aligned_array(
+        &mut self,
+        timeout: Option<Duration>,
+    ) -> Result<StreamNext, ArrowFfiError> {
+        if self.done {
+            return Ok(StreamNext::Eos);
+        }
+        if !self.ensure_pinned_schema(timeout)? {
+            return Ok(StreamNext::Pending);
+        }
+        let batch = match self.recv_next(timeout)? {
+            RecvOutcome::Batch(b) => b,
+            RecvOutcome::Pending => return Ok(StreamNext::Pending),
+            RecvOutcome::Eos => {
+                self.done = true;
+                return Ok(StreamNext::Eos);
+            }
+        };
+        let aligned = self.align_batch(batch).inspect_err(|err| {
+            self.fail(&err.to_string(), err.to_errno());
+        })?;
+        let arr = export_batch_array(aligned).inspect_err(|err| {
+            self.fail(&err.to_string(), err.to_errno());
+        })?;
+        Ok(StreamNext::Batch(arr))
     }
 
     fn align_batch(&self, mut batch: OwnedBatch) -> Result<OwnedBatch, ArrowFfiError> {
@@ -253,8 +278,8 @@ unsafe extern "C" fn stream_get_schema(
         let Some(st) = (unsafe { stream_state_mut(stream) }) else {
             return ERRNO_EINVAL;
         };
-        if let Err(code) = st.ensure_pinned_schema() {
-            return code;
+        if let Err(err) = st.ensure_pinned_schema(None) {
+            return err.to_errno();
         }
         match export_batch_schema_with_tz(&st.names, &st.schema, &st.tz_table) {
             Ok(schema) => {
@@ -282,43 +307,14 @@ unsafe extern "C" fn stream_get_next(stream: *mut ArrowArrayStream, out: *mut Ar
         let Some(st) = (unsafe { stream_state_mut(stream) }) else {
             return ERRNO_EINVAL;
         };
-        if st.done {
-            return 0;
-        }
-        if let Err(code) = st.ensure_pinned_schema() {
-            return code;
-        }
-        let batch = if let Some(b) = st.pending.pop_front() {
-            b
-        } else {
-            #[cfg(not(target_family = "wasm"))]
-            match st.rx.as_ref().and_then(|rx| rx.recv().ok()) {
-                Some(StreamMsg::Batch(b)) => b,
-                Some(StreamMsg::Err(msg)) => return st.fail(&msg, ERRNO_EIO),
-                None => {
-                    st.done = true;
-                    return 0;
-                }
-            }
-            #[cfg(target_family = "wasm")]
-            if let Some(msg) = st.pending_error.take() {
-                return st.fail(&msg, ERRNO_EIO);
-            } else {
-                st.done = true;
-                return 0;
-            }
-        };
-        let aligned = match st.align_batch(batch) {
-            Ok(b) => b,
-            Err(err) => return st.fail(&err.to_string(), err.to_errno()),
-        };
-        match export_batch_array(aligned) {
-            Ok(arr) => {
+        match st.pull_aligned_array(None) {
+            Ok(StreamNext::Batch(arr)) => {
                 // SAFETY: `out` was validated non-NULL above.
                 unsafe { out.write(arr) };
                 0
             }
-            Err(err) => st.fail(&err.to_string(), err.to_errno()),
+            Ok(StreamNext::Eos | StreamNext::Pending) => 0,
+            Err(err) => err.to_errno(),
         }
     })
 }
@@ -414,7 +410,7 @@ impl ArrowArrayStream {
         if self.is_stury_owned() {
             // SAFETY: Verified `self` is a live `stury-c`-owned stream via `is_stury_owned()`.
             let st = unsafe { &mut *self.private_data.cast::<StreamState>() };
-            if !st.ensure_pinned_schema_timeout(timeout)? {
+            if !st.ensure_pinned_schema(Some(timeout))? {
                 return Ok(None);
             }
             return export_batch_schema_with_tz(&st.names, &st.schema, &st.tz_table).map(Some);
@@ -452,39 +448,7 @@ impl ArrowArrayStream {
         if self.is_stury_owned() {
             // SAFETY: Verified `self` is a live `stury-c`-owned stream via `is_stury_owned()`.
             let st = unsafe { &mut *self.private_data.cast::<StreamState>() };
-            if st.done {
-                return Ok(StreamNext::Eos);
-            }
-            if !st.ensure_pinned_schema_timeout(timeout)? {
-                return Ok(StreamNext::Pending);
-            }
-            let batch = if let Some(b) = st.pending.pop_front() {
-                b
-            } else {
-                let Some(rx) = st.rx.as_ref() else {
-                    st.done = true;
-                    return Ok(StreamNext::Eos);
-                };
-                match rx.recv_timeout(timeout) {
-                    Ok(StreamMsg::Batch(b)) => b,
-                    Ok(StreamMsg::Err(msg)) => {
-                        st.fail(&msg, ERRNO_EIO);
-                        return Err(ArrowFfiError::Runtime(msg));
-                    }
-                    Err(RecvTimeoutError::Timeout) => return Ok(StreamNext::Pending),
-                    Err(RecvTimeoutError::Disconnected) => {
-                        st.done = true;
-                        return Ok(StreamNext::Eos);
-                    }
-                }
-            };
-            let aligned = st.align_batch(batch).inspect_err(|err| {
-                st.fail(&err.to_string(), err.to_errno());
-            })?;
-            let arr = export_batch_array(aligned).inspect_err(|err| {
-                st.fail(&err.to_string(), err.to_errno());
-            })?;
-            return Ok(StreamNext::Batch(arr));
+            return st.pull_aligned_array(Some(timeout));
         }
         match self.get_next_safe()? {
             Some(arr) => Ok(StreamNext::Batch(arr)),

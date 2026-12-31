@@ -5,10 +5,10 @@ use alloc::string::String;
 use alloc::{vec, vec::Vec};
 
 use crate::ir::{
-    BinaryOp, BuiltinId, ColId, EvalDialect, ExprArena, ExprId, ExprNode, PlanArena, PlanId,
-    PlanOp, UnaryOp,
+    BuiltinId, ColId, EvalDialect, ExprArena, ExprId, ExprNode, PlanArena, PlanId, PlanOp, UnaryOp,
+    is_ascii_ident as is_id,
 };
-use crate::model::columnar::{CmpOp, LogicalType, PredicateOp, ScalarValue, ScanPredicate};
+use crate::model::columnar::{LogicalType, PredicateOp, ScalarValue, ScanPredicate};
 
 type Path = Vec<String>;
 
@@ -26,14 +26,6 @@ enum Embed {
 
 fn uniq<T: PartialEq>(xs: &mut Vec<T>, x: T) -> bool {
     (!xs.contains(&x)).then(|| xs.push(x)).is_some()
-}
-
-fn is_id(s: &str) -> bool {
-    let b = s.as_bytes();
-    let h = b
-        .first()
-        .is_some_and(|&f| f == b'_' || f.is_ascii_alphabetic());
-    h && b.iter().all(|&c| c == b'_' || c.is_ascii_alphanumeric())
 }
 
 fn parse_path(mut s: &str, jp: bool) -> Option<Path> {
@@ -119,8 +111,8 @@ fn walk_expr(a: &ExprArena, id: ExprId, f: &mut impl FnMut(usize, &[String])) {
     }
 }
 
-fn pred_of(a: &ExprArena, id: ExprId, nul: bool) -> Option<(usize, Path, PredicateOp)> {
-    use {BinaryOp as B, CmpOp as C, PredicateOp as P};
+fn pred_of(a: &ExprArena, id: ExprId) -> Option<(usize, Path, PredicateOp)> {
+    use PredicateOp as P;
     let lit = |e| match a.node(e)? {
         ExprNode::Lit(i) => {
             let v = a.lit(i)?;
@@ -131,33 +123,26 @@ fn pred_of(a: &ExprArena, id: ExprId, nul: bool) -> Option<(usize, Path, Predica
     };
     match a.node(id)? {
         ExprNode::Binary(op, l, r) => {
-            let (t, v, fl) = match (path_of(a, l), lit(r)) {
-                (Some(t), Some(v)) => (t, v, false),
-                _ => (path_of(a, r)?, lit(l)?, true),
+            let ((c, p), v, k) = match (path_of(a, l), lit(r)) {
+                (Some(t), Some(v)) => (t, v, op.to_cmp_op()?),
+                _ => (path_of(a, r)?, lit(l)?, op.flip_cmp()?),
             };
-            let k = match (op, fl) {
-                (B::Eq, _) => C::Eq,
-                (B::Ne, _) => C::Ne,
-                (B::Lt, false) | (B::Gt, true) => C::Lt,
-                (B::Le, false) | (B::Ge, true) => C::Le,
-                (B::Gt, false) | (B::Lt, true) => C::Gt,
-                (B::Ge, false) | (B::Le, true) => C::Ge,
-                _ => return None,
-            };
-            Some((t.0, t.1, P::Cmp(k, v)))
+            Some((c, p, P::Cmp(k, v)))
         }
-        ExprNode::Between(x, lo, hi, li, hi_i) => {
-            let (t, a0, a1) = (path_of(a, x)?, lit(lo)?, lit(hi)?);
-            let op = P::Between {
-                lo: a0,
-                hi: a1,
-                lo_inclusive: li,
-                hi_inclusive: hi_i,
-            };
-            Some((t.0, t.1, op))
+        ExprNode::Between(x, lo, hi, lo_inclusive, hi_inclusive) => {
+            let ((c, p), lo, hi) = (path_of(a, x)?, lit(lo)?, lit(hi)?);
+            Some((
+                c,
+                p,
+                P::Between {
+                    lo,
+                    hi,
+                    lo_inclusive,
+                    hi_inclusive,
+                },
+            ))
         }
         ExprNode::Unary(UnaryOp::IsNotNull, x) => path_of(a, x).map(|(c, p)| (c, p, P::IsNotNull)),
-        ExprNode::Unary(UnaryOp::IsNull, x) if nul => path_of(a, x).map(|(c, p)| (c, p, P::IsNull)),
         ExprNode::Call(BuiltinId::StartsWith, s, 2) => {
             let g = a.args(s, 2);
             let (c, p) = path_of(a, g[0])?;
@@ -233,7 +218,7 @@ fn optimize_embed(
                 let mut cs = Vec::new();
                 a.split_and(predicate, &mut cs);
                 for c in cs {
-                    let Some((rc, rp, op)) = pred_of(a, c, false) else {
+                    let Some((rc, rp, op)) = pred_of(a, c) else {
                         continue;
                     };
                     let (ec, ep) = match pmap {
@@ -387,58 +372,59 @@ pub(crate) fn optimize_cross_boundary_plan(plan: &mut PlanArena) -> CrossBoundar
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ir::ScanSourceId;
+    use crate::ir::{BinaryOp, ScanSourceId};
+    use crate::model::columnar::CmpOp;
+    use LogicalType::{Binary, Int64, Utf8, Variant};
 
-    fn mk_scan(plan: &mut PlanArena, name: &str, cols: &[(&str, LogicalType)]) -> PlanId {
-        mk_scan_limit(plan, name, cols, None)
-    }
-
-    fn mk_scan_limit(
-        plan: &mut PlanArena,
-        name: &str,
-        cols: &[(&str, LogicalType)],
-        limit: Option<usize>,
-    ) -> PlanId {
-        plan.add_named_node(
+    fn add_named(p: &mut PlanArena, op: PlanOp, cols: &[(&str, LogicalType)]) -> PlanId {
+        p.add_named_node(
             EvalDialect::Sql3vl,
-            PlanOp::Scan {
-                source: ScanSourceId::Named(String::from(name)),
-                projection: None,
-                pushed_predicates: Vec::new(),
-                limit,
-            },
+            op,
             cols.iter().map(|(_, t)| t.clone()).collect(),
             cols.iter().map(|(n, _)| String::from(*n)).collect(),
         )
     }
 
-    fn mk_embed(plan: &mut PlanArena, input: PlanId, lang: &str, body: &str) -> PlanId {
-        mk_embed_cols(plan, input, lang, body, &[("value", LogicalType::Variant)])
+    fn mk_scan(
+        p: &mut PlanArena,
+        name: &str,
+        cols: &[(&str, LogicalType)],
+        limit: Option<usize>,
+    ) -> PlanId {
+        add_named(
+            p,
+            PlanOp::Scan {
+                source: ScanSourceId::Named(name.into()),
+                projection: None,
+                pushed_predicates: Vec::new(),
+                limit,
+            },
+            cols,
+        )
     }
 
-    fn mk_embed_cols(
-        plan: &mut PlanArena,
+    fn mk_embed(
+        p: &mut PlanArena,
         input: PlanId,
         lang: &str,
         body: &str,
         out: &[(&str, LogicalType)],
     ) -> PlanId {
-        plan.add_named_node(
-            EvalDialect::Sql3vl,
+        add_named(
+            p,
             PlanOp::Embed {
                 input: Some(input),
                 lang: lang.into(),
                 body: body.into(),
             },
-            out.iter().map(|(_, t)| t.clone()).collect(),
-            out.iter().map(|(n, _)| String::from(*n)).collect(),
+            out,
         )
     }
 
-    fn mk_filter(plan: &mut PlanArena, input: PlanId, predicate: ExprId) -> PlanId {
-        let n = plan.node(input).unwrap();
+    fn mk_filter(p: &mut PlanArena, input: PlanId, predicate: ExprId) -> PlanId {
+        let n = p.node(input).unwrap();
         let (schema, names) = (n.output_schema.clone(), n.output_names.clone());
-        plan.add_named_node(
+        p.add_named_node(
             EvalDialect::Sql3vl,
             PlanOp::Filter { input, predicate },
             schema,
@@ -446,129 +432,190 @@ mod tests {
         )
     }
 
-    fn scan_proj_preds(plan: &PlanArena, sc: PlanId) -> (Option<&[usize]>, &[ScanPredicate]) {
+    fn mk_ab_project(p: &mut PlanArena, input: PlanId) -> PlanId {
+        let e = p.exprs_mut();
+        let (v, sa, sb) = (e.col(ColId(0)), e.intern_sym("a"), e.intern_sym("b"));
+        let exprs = vec![e.path_get(v, &[sa]), e.path_get(v, &[sb])];
+        add_named(
+            p,
+            PlanOp::Project { input, exprs },
+            &[("a", Variant), ("b", Variant)],
+        )
+    }
+
+    fn scan_proj_preds(p: &PlanArena, sc: PlanId) -> (Option<&[usize]>, &[ScanPredicate]) {
         let PlanOp::Scan {
             projection,
             pushed_predicates,
             ..
-        } = &plan.node(sc).unwrap().op
+        } = &p.node(sc).unwrap().op
         else {
             panic!()
         };
         (projection.as_deref(), pushed_predicates.as_slice())
     }
 
-    fn col_cmp_i64(plan: &mut PlanArena, col: u32, op: BinaryOp, val: i64) -> ExprId {
-        let e = plan.exprs_mut();
-        let (c, l) = (e.col(ColId(col)), e.lit_expr(ScalarValue::Int64(val)));
-        e.binary(op, c, l)
+    fn cmp_expr(p: &mut PlanArena, field: Option<&str>, op: BinaryOp, val: i64) -> ExprId {
+        let e = p.exprs_mut();
+        let base = e.col(ColId(0));
+        let lhs = match field {
+            Some(f) => {
+                let s = e.intern_sym(f);
+                e.path_get(base, &[s])
+            }
+            None => base,
+        };
+        let lit = e.lit_expr(ScalarValue::Int64(val));
+        e.binary(op, lhs, lit)
     }
 
     #[test]
-    fn pushes_predicates_and_prunes_cols_across_passthrough_jq_embed() {
+    fn pushes_predicates_and_prunes_cols_across_embeds() {
+        let sp = |col, op, v| ScanPredicate {
+            col,
+            op: PredicateOp::Cmp(op, ScalarValue::Int64(v)),
+        };
+        let val_out = &[("value", Variant)][..];
+        let st = |ep, es| CrossBoundaryStats {
+            embed_predicates_pushed: ep,
+            embed_scans_pruned: es,
+        };
+
+        // 1. Passthrough jq `.` with Filter -> Project(a, b)
         let mut p = PlanArena::new();
         let sc = mk_scan(
             &mut p,
             "t",
-            &[
-                ("a", LogicalType::Int64),
-                ("b", LogicalType::Int64),
-                ("c", LogicalType::Utf8),
-                ("d", LogicalType::Utf8),
-            ],
+            &[("a", Int64), ("b", Int64), ("c", Utf8), ("d", Utf8)],
+            None,
         );
-        let emb = mk_embed(&mut p, sc, "jq", ".");
-        let e = p.exprs_mut();
-        let v = e.col(ColId(0));
-        let (sa, sb) = (e.intern_sym("a"), e.intern_sym("b"));
-        let (va, vb) = (e.path_get(v, &[sa]), e.path_get(v, &[sb]));
-        let ten = e.lit_expr(ScalarValue::Int64(10));
-        let pred = e.binary(BinaryOp::Gt, va, ten);
+        let emb = mk_embed(&mut p, sc, "jq", ".", val_out);
+        let pred = cmp_expr(&mut p, Some("a"), BinaryOp::Gt, 10);
         let flt = mk_filter(&mut p, emb, pred);
-        p.add_named_node(
-            EvalDialect::Sql3vl,
-            PlanOp::Project {
-                input: flt,
-                exprs: vec![va, vb],
+        mk_ab_project(&mut p, flt);
+        assert_eq!(p.optimize_cross_boundary(), st(1, 1));
+        assert_eq!(
+            scan_proj_preds(&p, sc),
+            (Some(&[0, 1][..]), &[sp(0, CmpOp::Gt, 10)][..])
+        );
+
+        // 2. Pushes through Project above Embed
+        let mut p = PlanArena::new();
+        let sc = mk_scan(
+            &mut p,
+            "t",
+            &[("a", Int64), ("b", Int64), ("c", Utf8)],
+            None,
+        );
+        let emb = mk_embed(&mut p, sc, "jq", ".", val_out);
+        let prj = mk_ab_project(&mut p, emb);
+        let pred = cmp_expr(&mut p, None, BinaryOp::Eq, 5);
+        mk_filter(&mut p, prj, pred);
+        assert_eq!(p.optimize_cross_boundary(), st(1, 1));
+
+        // 3. Table-driven single-filter embed cases: jq obj proj, jsonpath prune, scan limit,
+        //    custom 1-col Embed::Id name, multi-col Embed::Obj.
+        struct Case<'a> {
+            cols: &'a [(&'a str, LogicalType)],
+            lim: Option<usize>,
+            lang: &'a str,
+            body: &'a str,
+            out: &'a [(&'a str, LogicalType)],
+            field: Option<&'a str>,
+            op: BinaryOp,
+            val: i64,
+            want: CrossBoundaryStats,
+            proj: Option<&'a [usize]>,
+            pred: Option<ScanPredicate>,
+        }
+        let cases = [
+            Case {
+                cols: &[
+                    ("id", Int64),
+                    ("age", Int64),
+                    ("bio", Utf8),
+                    ("blob", Binary),
+                ],
+                lim: None,
+                lang: "jq",
+                body: "{years: .age}",
+                out: val_out,
+                field: Some("years"),
+                op: BinaryOp::Ge,
+                val: 21,
+                want: st(1, 1),
+                proj: Some(&[0, 1]),
+                pred: Some(sp(1, CmpOp::Ge, 21)),
             },
-            vec![LogicalType::Variant, LogicalType::Variant],
-            vec!["a".into(), "b".into()],
-        );
-
-        let stats = p.optimize_cross_boundary();
-        assert_eq!(stats.embed_predicates_pushed, 1);
-        assert_eq!(stats.embed_scans_pruned, 1);
-        let (proj, preds) = scan_proj_preds(&p, sc);
-        assert_eq!(proj, Some(&[0, 1][..]));
-        assert_eq!(
-            preds,
-            &[ScanPredicate {
-                col: 0,
-                op: PredicateOp::Cmp(CmpOp::Gt, ScalarValue::Int64(10))
-            }]
-        );
-    }
-
-    #[test]
-    fn pushes_across_jq_object_project_and_preserves_row_as_obj_guard() {
-        let mut p = PlanArena::new();
-        let sc = mk_scan(
-            &mut p,
-            "users",
-            &[
-                ("id", LogicalType::Int64),
-                ("age", LogicalType::Int64),
-                ("bio", LogicalType::Utf8),
-                ("blob", LogicalType::Binary),
-            ],
-        );
-        let emb = mk_embed(&mut p, sc, "jq", "{years: .age}");
-        let e = p.exprs_mut();
-        let v = e.col(ColId(0));
-        let sy = e.intern_sym("years");
-        let vy = e.path_get(v, &[sy]);
-        let l21 = e.lit_expr(ScalarValue::Int64(21));
-        let pred = e.binary(BinaryOp::Ge, vy, l21);
-        mk_filter(&mut p, emb, pred);
-
-        let stats = p.optimize_cross_boundary();
-        assert_eq!(stats.embed_predicates_pushed, 1);
-        assert_eq!(stats.embed_scans_pruned, 1);
-        let (proj, preds) = scan_proj_preds(&p, sc);
-        assert_eq!(proj, Some(&[0, 1][..]));
-        assert_eq!(
-            preds,
-            &[ScanPredicate {
-                col: 1,
-                op: PredicateOp::Cmp(CmpOp::Ge, ScalarValue::Int64(21))
-            }]
-        );
-    }
-
-    #[test]
-    fn pushes_across_jsonpath_embed_and_prunes_unused_cols() {
-        let mut p = PlanArena::new();
-        let sc = mk_scan(
-            &mut p,
-            "docs",
-            &[
-                ("payload", LogicalType::Utf8),
-                ("extra_a", LogicalType::Utf8),
-                ("extra_b", LogicalType::Int64),
-            ],
-        );
-        let emb = mk_embed(&mut p, sc, "jsonpath", "$.user.age");
-        let pred = col_cmp_i64(&mut p, 0, BinaryOp::Ge, 18);
-        mk_filter(&mut p, emb, pred);
-
-        let stats = p.optimize_cross_boundary();
-        assert_eq!(stats.embed_predicates_pushed, 0);
-        assert_eq!(stats.embed_scans_pruned, 1);
-        assert_eq!(scan_proj_preds(&p, sc).0, Some(&[0][..]));
+            Case {
+                cols: &[("payload", Utf8), ("extra_a", Utf8), ("extra_b", Int64)],
+                lim: None,
+                lang: "jsonpath",
+                body: "$.user.age",
+                out: val_out,
+                field: None,
+                op: BinaryOp::Ge,
+                val: 18,
+                want: st(0, 1),
+                proj: Some(&[0]),
+                pred: None,
+            },
+            Case {
+                cols: &[("a", Int64), ("b", Int64)],
+                lim: Some(5),
+                lang: "jq",
+                body: ".a",
+                out: val_out,
+                field: None,
+                op: BinaryOp::Gt,
+                val: 1,
+                want: st(0, 0),
+                proj: None,
+                pred: None,
+            },
+            Case {
+                cols: &[("doc", Int64), ("other", Int64)],
+                lim: None,
+                lang: "jq",
+                body: ".",
+                out: &[("doc", Variant)],
+                field: None,
+                op: BinaryOp::Eq,
+                val: 7,
+                want: st(0, 0),
+                proj: None,
+                pred: None,
+            },
+            Case {
+                cols: &[("user_id", Int64), ("x", Int64)],
+                lim: None,
+                lang: "jq",
+                body: "{u: .user_id, x: .x}",
+                out: &[("u", Int64), ("x", Int64)],
+                field: None,
+                op: BinaryOp::Eq,
+                val: 5,
+                want: st(1, 0),
+                proj: None,
+                pred: Some(sp(0, CmpOp::Eq, 5)),
+            },
+        ];
+        for c in cases {
+            let mut p = PlanArena::new();
+            let sc = mk_scan(&mut p, "t", c.cols, c.lim);
+            let emb = mk_embed(&mut p, sc, c.lang, c.body, c.out);
+            let pred = cmp_expr(&mut p, c.field, c.op, c.val);
+            mk_filter(&mut p, emb, pred);
+            assert_eq!(p.optimize_cross_boundary(), c.want, "{}:{}", c.lang, c.body);
+            let (proj, preds) = scan_proj_preds(&p, sc);
+            assert_eq!(proj, c.proj, "{}:{}", c.lang, c.body);
+            assert_eq!(preds, c.pred.as_slice(), "{}:{}", c.lang, c.body);
+        }
     }
 
     #[test]
     fn refuses_unsound_pushdown_for_impure_nonmonotonic_and_is_null_embeds() {
+        let val_out = &[("value", Variant)][..];
         for (lang, body) in [
             ("jq", ".a + 1"),
             ("jq", "now"),
@@ -582,120 +629,26 @@ mod tests {
             let sc = mk_scan(
                 &mut p,
                 "t",
-                &[
-                    ("a", LogicalType::Int64),
-                    ("b", LogicalType::Int64),
-                    ("c", LogicalType::Utf8),
-                ],
+                &[("a", Int64), ("b", Int64), ("c", Utf8)],
+                None,
             );
-            let emb = mk_embed(&mut p, sc, lang, body);
-            let pred = col_cmp_i64(&mut p, 0, BinaryOp::Gt, 10);
+            let emb = mk_embed(&mut p, sc, lang, body, val_out);
+            let pred = cmp_expr(&mut p, None, BinaryOp::Gt, 10);
             mk_filter(&mut p, emb, pred);
-            let stats = p.optimize_cross_boundary();
-            assert_eq!(stats.embed_predicates_pushed, 0, "{lang}:{body}");
-            assert_eq!(stats.embed_scans_pruned, 0, "{lang}:{body}");
-            let (proj, preds) = scan_proj_preds(&p, sc);
-            assert!(proj.is_none() && preds.is_empty(), "{lang}:{body}");
+            assert_eq!(
+                p.optimize_cross_boundary(),
+                CrossBoundaryStats::default(),
+                "{lang}:{body}"
+            );
+            assert_eq!(scan_proj_preds(&p, sc), (None, &[][..]), "{lang}:{body}");
         }
 
         let mut p = PlanArena::new();
-        let sc = mk_scan(
-            &mut p,
-            "t",
-            &[("a", LogicalType::Int64), ("b", LogicalType::Int64)],
-        );
-        let emb = mk_embed(&mut p, sc, "jq", ".a");
+        let sc = mk_scan(&mut p, "t", &[("a", Int64), ("b", Int64)], None);
+        let emb = mk_embed(&mut p, sc, "jq", ".a", val_out);
         let c0 = p.exprs_mut().col(ColId(0));
         let pred = p.exprs_mut().unary(UnaryOp::IsNull, c0);
         mk_filter(&mut p, emb, pred);
         assert_eq!(p.optimize_cross_boundary().embed_predicates_pushed, 0);
-    }
-
-    #[test]
-    fn respects_scan_limit_and_pushes_through_project_above_embed() {
-        let mut p = PlanArena::new();
-        let sc = mk_scan(
-            &mut p,
-            "t",
-            &[
-                ("a", LogicalType::Int64),
-                ("b", LogicalType::Int64),
-                ("c", LogicalType::Utf8),
-            ],
-        );
-        let emb = mk_embed(&mut p, sc, "jq", ".");
-        let e = p.exprs_mut();
-        let v = e.col(ColId(0));
-        let (sa, sb) = (e.intern_sym("a"), e.intern_sym("b"));
-        let (va, vb) = (e.path_get(v, &[sa]), e.path_get(v, &[sb]));
-        let prj = p.add_named_node(
-            EvalDialect::Sql3vl,
-            PlanOp::Project {
-                input: emb,
-                exprs: vec![va, vb],
-            },
-            vec![LogicalType::Variant, LogicalType::Variant],
-            vec!["a".into(), "b".into()],
-        );
-        let pred = col_cmp_i64(&mut p, 0, BinaryOp::Eq, 5);
-        mk_filter(&mut p, prj, pred);
-        let stats = p.optimize_cross_boundary();
-        assert_eq!(stats.embed_predicates_pushed, 1);
-        assert_eq!(stats.embed_scans_pruned, 1);
-
-        let mut p2 = PlanArena::new();
-        let sc_lim = mk_scan_limit(
-            &mut p2,
-            "limited",
-            &[("a", LogicalType::Int64), ("b", LogicalType::Int64)],
-            Some(5),
-        );
-        let emb2 = mk_embed(&mut p2, sc_lim, "jq", ".a");
-        let pred2 = col_cmp_i64(&mut p2, 0, BinaryOp::Gt, 1);
-        mk_filter(&mut p2, emb2, pred2);
-        assert_eq!(p2.optimize_cross_boundary().embed_predicates_pushed, 0);
-
-        // 3. Single-column `Embed::Id` with custom output name `"doc"` must NOT treat `"doc"` as
-        //    an unpacked field name when filtering on bare col 0.
-        let mut p3 = PlanArena::new();
-        let sc3 = mk_scan(
-            &mut p3,
-            "docs",
-            &[("doc", LogicalType::Int64), ("other", LogicalType::Int64)],
-        );
-        let emb3 = mk_embed_cols(&mut p3, sc3, "jq", ".", &[("doc", LogicalType::Variant)]);
-        let pred3 = col_cmp_i64(&mut p3, 0, BinaryOp::Eq, 7);
-        mk_filter(&mut p3, emb3, pred3);
-        assert_eq!(
-            p3.optimize_cross_boundary().embed_predicates_pushed,
-            0,
-            "single-column Embed::Id must not interpret output_names[0] as unpacked key"
-        );
-
-        // 4. Multi-column `Embed::Obj` resolves `en.output_names[ec]` (`u = 5` -> `user_id = 5`).
-        let mut p4 = PlanArena::new();
-        let sc4 = mk_scan(
-            &mut p4,
-            "events",
-            &[("user_id", LogicalType::Int64), ("x", LogicalType::Int64)],
-        );
-        let emb4 = mk_embed_cols(
-            &mut p4,
-            sc4,
-            "jq",
-            "{u: .user_id, x: .x}",
-            &[("u", LogicalType::Int64), ("x", LogicalType::Int64)],
-        );
-        let pred4 = col_cmp_i64(&mut p4, 0, BinaryOp::Eq, 5);
-        mk_filter(&mut p4, emb4, pred4);
-        let st4 = p4.optimize_cross_boundary();
-        assert_eq!(st4.embed_predicates_pushed, 1);
-        assert_eq!(
-            scan_proj_preds(&p4, sc4).1,
-            &[ScanPredicate {
-                col: 0,
-                op: PredicateOp::Cmp(CmpOp::Eq, ScalarValue::Int64(5))
-            }]
-        );
     }
 }

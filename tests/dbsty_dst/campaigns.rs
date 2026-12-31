@@ -11,23 +11,27 @@
 //!    256-entry `ConflictRing`, pinned-VLog GC safety, and zero space/file leak verification.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use stury::host::{Clock, IoError, StoreVfs};
-use stury::model::columnar::{LogicalType, ScalarValue};
-use stury::ops::query::{QueryEngine, TableSource};
+use stury::host::{InlineExecutor, IoError, NeverCancel, StoreVfs};
+use stury::io::checksum::{crc32c, mask_crc32c};
+use stury::model::columnar::{
+    ColumnData, ColumnVector, LogicalType, OwnedBatch, ScalarValue, VARIANT_EMPTY_METADATA,
+    VectorBatch, variant_enc,
+};
+use stury::ops::query::{QueryEngine, ScanHint, TableSource, TextSearchHint};
 use stury::ops::store::{
     ColumnSpec, CommitSeq, DbEngine, DbError, DbOptions, DbTableSource, Durability, EngineState,
-    IndexKind, ReadTx, SearchOptions, TxError,
+    IndexKind, OptimisticTx, ReadTx, SearchOptions, TxError, WriteTx,
 };
 
 use crate::oracle::{ModelOp, ShadowOracle};
 use crate::sim_vfs::{
-    CrashPolicy, CrashTrigger, FaultConfig, FaultRule, FaultSchedule, InjectedFault, OpKind,
-    SectorSize, SimClock, SimRng, SimVfs,
+    CrashPolicy, CrashTrigger, FaultConfig, FaultRule, InjectedFault, OpKind, SimRng, SimVfs,
 };
 
 // ============================================================================
-// Shared Schema & Row Helpers
+// Shared Schema, ModelOp & Transaction Helpers
 // ============================================================================
 
 fn col(name: &str, logical_type: LogicalType, nullable: bool) -> ColumnSpec {
@@ -35,6 +39,52 @@ fn col(name: &str, logical_type: LogicalType, nullable: bool) -> ColumnSpec {
         name: String::from(name),
         logical_type,
         nullable,
+    }
+}
+
+fn s_i64(v: i64) -> ScalarValue {
+    ScalarValue::Int64(v)
+}
+
+fn s_str(v: &str) -> ScalarValue {
+    ScalarValue::Utf8(String::from(v))
+}
+
+fn op_create_table(name: &str, columns: Vec<ColumnSpec>, pk_cols: Vec<usize>) -> ModelOp {
+    ModelOp::CreateTable {
+        name: String::from(name),
+        columns,
+        pk_cols,
+    }
+}
+fn op_drop_table(name: &str) -> ModelOp {
+    ModelOp::DropTable {
+        name: String::from(name),
+    }
+}
+fn op_create_index(table: &str, name: &str, cols: Vec<usize>, kind: IndexKind) -> ModelOp {
+    ModelOp::CreateIndex {
+        table: String::from(table),
+        name: String::from(name),
+        cols,
+        kind,
+    }
+}
+fn op_drop_index(name: &str) -> ModelOp {
+    ModelOp::DropIndex {
+        name: String::from(name),
+    }
+}
+fn op_put(table: &str, row: Vec<ScalarValue>) -> ModelOp {
+    ModelOp::Put {
+        table: String::from(table),
+        row,
+    }
+}
+fn op_del(table: &str, pk: Vec<ScalarValue>) -> ModelOp {
+    ModelOp::Delete {
+        table: String::from(table),
+        pk,
     }
 }
 
@@ -51,14 +101,31 @@ fn open_ro(vfs: &Arc<SimVfs>) -> Result<Arc<DbEngine>, DbError> {
     DbEngine::open_read_only(Arc::clone(vfs) as Arc<dyn StoreVfs>, DbOptions::read_only())
 }
 
-fn put_rows(
-    w: &mut stury::ops::store::WriteTx,
-    table: &str,
-    rows: impl IntoIterator<Item = Vec<ScalarValue>>,
-) {
+fn with_write(db: &Arc<DbEngine>, f: impl FnOnce(&mut WriteTx)) -> CommitSeq {
+    let mut w = db.begin_write().unwrap();
+    f(&mut w);
+    w.commit().unwrap()
+}
+
+fn put_rows(w: &mut WriteTx, table: &str, rows: impl IntoIterator<Item = Vec<ScalarValue>>) {
     for row in rows {
         w.put(table, row).unwrap();
     }
+}
+
+fn commit_opt_tracked(
+    tx: OptimisticTx,
+    oracle: &mut ShadowOracle,
+    durability: Durability,
+    ops: Vec<ModelOp>,
+    ctx: &str,
+) -> CommitSeq {
+    oracle.stage_commit(ops);
+    let seq = tx
+        .commit()
+        .unwrap_or_else(|e| panic!("[{ctx}] OptimisticTx failed: {e}"));
+    oracle.confirm_staged(seq, durability);
+    seq
 }
 
 fn users_cols() -> Vec<ColumnSpec> {
@@ -77,20 +144,41 @@ fn blobs_cols() -> Vec<ColumnSpec> {
     ]
 }
 
+fn emp_cols(with_rank: bool) -> Vec<ColumnSpec> {
+    let mut c = vec![
+        col("id", LogicalType::Int64, false),
+        col("email", LogicalType::Utf8, true),
+        col(
+            if with_rank { "dept" } else { "tag" },
+            LogicalType::Utf8,
+            true,
+        ),
+    ];
+    if with_rank {
+        c.push(col("rank", LogicalType::Int64, true));
+    }
+    c
+}
+
+fn emp(id: i64, email: Option<&str>, dept: Option<&str>, rank: Option<i64>) -> Vec<ScalarValue> {
+    vec![
+        s_i64(id),
+        email.map_or(ScalarValue::Null, s_str),
+        dept.map_or(ScalarValue::Null, s_str),
+        rank.map_or(ScalarValue::Null, s_i64),
+    ]
+}
+
 fn user_row(id: i64, name: Option<&str>, score: Option<f64>) -> Vec<ScalarValue> {
     vec![
-        ScalarValue::Int64(id),
-        name.map_or(ScalarValue::Null, |s| ScalarValue::Utf8(String::from(s))),
+        s_i64(id),
+        name.map_or(ScalarValue::Null, s_str),
         score.map_or(ScalarValue::Null, ScalarValue::Float64),
     ]
 }
 
 fn blob_row(id: i64, tag: &str, payload: &str) -> Vec<ScalarValue> {
-    vec![
-        ScalarValue::Int64(id),
-        ScalarValue::Utf8(String::from(tag)),
-        ScalarValue::Utf8(String::from(payload)),
-    ]
+    vec![s_i64(id), s_str(tag), s_str(payload)]
 }
 
 fn large_payload(tag: &str, len: usize) -> String {
@@ -102,6 +190,25 @@ fn large_payload(tag: &str, len: usize) -> String {
         s.push(pat[(i.wrapping_mul(17).wrapping_add(tag.len())) % pat.len()] as char);
     }
     s
+}
+
+fn find_file(files: &[String], prefix: &str) -> String {
+    files
+        .iter()
+        .find(|n| n.starts_with(prefix))
+        .cloned()
+        .unwrap_or_else(|| panic!("expected {prefix}* file in {files:?}"))
+}
+
+fn assert_corrupt_open_or_verify(vfs: &Arc<SimVfs>, pred: impl Fn(&DbError) -> bool, ctx: &str) {
+    match open_ro(vfs) {
+        Err(ref e) if pred(e) => {}
+        Ok(ro) => match ro.verify() {
+            Err(ref e) if pred(e) => {}
+            other => panic!("[{ctx}] expected corrupt error on open()/verify(), got {other:?}"),
+        },
+        Err(other) => panic!("[{ctx}] unexpected open() error: {other:?}"),
+    }
 }
 
 fn compact_opts(seed: u64, durability: Durability) -> DbOptions {
@@ -119,10 +226,7 @@ fn compact_opts(seed: u64, durability: Durability) -> DbOptions {
     opts
 }
 
-fn apply_model_ops_to_write_tx(
-    tx: &mut stury::ops::store::WriteTx,
-    ops: &[ModelOp],
-) -> Result<(), TxError> {
+fn apply_model_ops_to_write_tx(tx: &mut WriteTx, ops: &[ModelOp]) -> Result<(), TxError> {
     for op in ops {
         match op {
             ModelOp::CreateTable {
@@ -132,9 +236,7 @@ fn apply_model_ops_to_write_tx(
             } => {
                 let _ = tx.create_table(name, columns.clone(), pk_cols.clone())?;
             }
-            ModelOp::DropTable { name } => {
-                tx.drop_table(name)?;
-            }
+            ModelOp::DropTable { name } => tx.drop_table(name)?,
             ModelOp::CreateIndex {
                 table,
                 name,
@@ -143,22 +245,14 @@ fn apply_model_ops_to_write_tx(
             } => {
                 let _ = tx.create_index(table, name, cols.clone(), *kind)?;
             }
-            ModelOp::DropIndex { name } => {
-                tx.drop_index(name)?;
-            }
-            ModelOp::Put { table, row } => {
-                tx.put(table, row.clone())?;
-            }
-            ModelOp::Delete { table, pk } => {
-                tx.delete(table, pk)?;
-            }
+            ModelOp::DropIndex { name } => tx.drop_index(name)?,
+            ModelOp::Put { table, row } => tx.put(table, row.clone())?,
+            ModelOp::Delete { table, pk } => tx.delete(table, pk)?,
         }
     }
     Ok(())
 }
 
-/// Executes a single `WriteTx` tracked by `oracle`. Returns `Ok(seq)` if committed, or
-/// `Err(err)` if aborted or crashed.
 fn exec_tracked_write(
     db: &Arc<DbEngine>,
     oracle: &mut ShadowOracle,
@@ -180,8 +274,6 @@ fn exec_tracked_write(
             Ok(seq)
         }
         Err(e) => {
-            // If engine is still Ready (e.g. StorageFull clean abort before WAL write),
-            // discard staged commit; if poisoned/detached (crash), keep staged as InFlight!
             if db.state() == EngineState::Ready {
                 oracle.discard_staged();
             }
@@ -194,9 +286,6 @@ fn exec_tracked_write(
 // Campaign 1: Exhaustive OnWriteOp(k) & OnSyncOp(k) Crash-Prefix Sweep
 // ============================================================================
 
-/// Runs a rich deterministic lifecycle workload exercising bootstrap, DDL, multi-row inline puts,
-/// large (`>1 KiB`) VLog puts, deletes, savepoint rollback, flush to `SEG-*.sty`, L0 compaction,
-/// VLog GC, and clean shutdown. Returns `true` if the full workload completed without crashing.
 fn run_crash_prefix_workload(
     vfs: &Arc<SimVfs>,
     opts: &DbOptions,
@@ -205,155 +294,79 @@ fn run_crash_prefix_workload(
     let Ok(db) = open_rw(vfs, opts.clone()) else {
         return false;
     };
+    let dur = opts.durability;
 
-    // Commit 1: DDL + multi-row inline puts + >1 KiB VLog put.
     let c1 = vec![
-        ModelOp::CreateTable {
-            name: String::from("users"),
-            columns: users_cols(),
-            pk_cols: vec![0],
-        },
-        ModelOp::CreateTable {
-            name: String::from("blobs"),
-            columns: blobs_cols(),
-            pk_cols: vec![0],
-        },
-        ModelOp::CreateIndex {
-            table: String::from("users"),
-            name: String::from("idx_users_name_uniq"),
-            cols: vec![1],
-            kind: IndexKind::Unique,
-        },
-        ModelOp::CreateIndex {
-            table: String::from("users"),
-            name: String::from("idx_users_name_srch"),
-            cols: vec![1],
-            kind: IndexKind::Search,
-        },
-        ModelOp::CreateIndex {
-            table: String::from("blobs"),
-            name: String::from("idx_blobs_tag"),
-            cols: vec![1],
-            kind: IndexKind::Secondary,
-        },
-        ModelOp::CreateIndex {
-            table: String::from("blobs"),
-            name: String::from("idx_blobs_srch"),
-            cols: vec![1, 2],
-            kind: IndexKind::Search,
-        },
-        ModelOp::Put {
-            table: String::from("users"),
-            row: user_row(1, Some("alice"), Some(10.5)),
-        },
-        ModelOp::Put {
-            table: String::from("users"),
-            row: user_row(2, Some("bob"), None),
-        },
-        ModelOp::Put {
-            table: String::from("users"),
-            row: user_row(3, None, Some(-0.0)),
-        },
-        ModelOp::Put {
-            table: String::from("users"),
-            row: user_row(6, None, Some(6.0)),
-        },
-        ModelOp::Put {
-            table: String::from("blobs"),
-            row: blob_row(100, "v1", &large_payload("b100_v1", 1200)),
-        },
+        op_create_table("users", users_cols(), vec![0]),
+        op_create_table("blobs", blobs_cols(), vec![0]),
+        op_create_index("users", "idx_users_name_uniq", vec![1], IndexKind::Unique),
+        op_create_index("users", "idx_users_name_srch", vec![1], IndexKind::Search),
+        op_create_index("blobs", "idx_blobs_tag", vec![1], IndexKind::Secondary),
+        op_create_index("blobs", "idx_blobs_srch", vec![1, 2], IndexKind::Search),
+        op_put("users", user_row(1, Some("alice"), Some(10.5))),
+        op_put("users", user_row(2, Some("bob"), None)),
+        op_put("users", user_row(3, None, Some(-0.0))),
+        op_put("users", user_row(6, None, Some(6.0))),
+        op_put(
+            "blobs",
+            blob_row(100, "v1", &large_payload("b100_v1", 1200)),
+        ),
     ];
-    if exec_tracked_write(&db, oracle, opts.durability, c1, None).is_err() {
+    if exec_tracked_write(&db, oracle, dur, c1, None).is_err() {
         return false;
     }
 
-    // Commit 2: savepoint rollback + overwrite + second >1 KiB VLog row + delete.
     let c2 = vec![
-        ModelOp::Put {
-            table: String::from("users"),
-            row: user_row(1, Some("alice_v2"), Some(22.25)),
-        },
-        ModelOp::Delete {
-            table: String::from("users"),
-            pk: vec![ScalarValue::Int64(3)],
-        },
-        ModelOp::Put {
-            table: String::from("blobs"),
-            row: blob_row(200, "v1", &large_payload("b200_v1", 1350)),
-        },
+        op_put("users", user_row(1, Some("alice_v2"), Some(22.25))),
+        op_del("users", vec![s_i64(3)]),
+        op_put(
+            "blobs",
+            blob_row(200, "v1", &large_payload("b200_v1", 1350)),
+        ),
     ];
     let rollback_ops = vec![
-        ModelOp::Put {
-            table: String::from("users"),
-            row: user_row(999, Some("ghost_rolled_back"), Some(999.0)),
-        },
-        ModelOp::Delete {
-            table: String::from("users"),
-            pk: vec![ScalarValue::Int64(2)],
-        },
+        op_put(
+            "users",
+            user_row(999, Some("ghost_rolled_back"), Some(999.0)),
+        ),
+        op_del("users", vec![s_i64(2)]),
     ];
-    if exec_tracked_write(&db, oracle, opts.durability, c2, Some(rollback_ops)).is_err() {
-        return false;
-    }
-
-    // Flush #1 -> SEG-*.sty (L0), CoW B+Tree (Pk + SecIdx) atomic update, WAL roll, CURRENT flip.
-    if db.flush_and_checkpoint().is_err() {
+    if exec_tracked_write(&db, oracle, dur, c2, Some(rollback_ops)).is_err()
+        || db.flush_and_checkpoint().is_err()
+    {
         return false;
     }
     oracle.mark_durable_up_to(oracle.head_seq());
 
-    // Commit 3: overwrite blob 100 & delete blob 200 (generating >50% dead VLog bytes) + inline put
-    // reusing "alice" freed by Commit 2 + DropIndex on secondary index!
     let c3 = vec![
-        ModelOp::Put {
-            table: String::from("users"),
-            row: user_row(4, Some("alice"), Some(44.0)),
-        },
-        ModelOp::Put {
-            table: String::from("blobs"),
-            row: blob_row(100, "v2", &large_payload("b100_v2", 1250)),
-        },
-        ModelOp::Delete {
-            table: String::from("blobs"),
-            pk: vec![ScalarValue::Int64(200)],
-        },
-        ModelOp::DropIndex {
-            name: String::from("idx_blobs_tag"),
-        },
-        ModelOp::DropIndex {
-            name: String::from("idx_blobs_srch"),
-        },
+        op_put("users", user_row(4, Some("alice"), Some(44.0))),
+        op_put(
+            "blobs",
+            blob_row(100, "v2", &large_payload("b100_v2", 1250)),
+        ),
+        op_del("blobs", vec![s_i64(200)]),
+        op_drop_index("idx_blobs_tag"),
+        op_drop_index("idx_blobs_srch"),
     ];
-    if exec_tracked_write(&db, oracle, opts.durability, c3, None).is_err() {
-        return false;
-    }
-
-    // Flush #2 -> second L0 SEG-*.sty segment.
-    if db.flush_and_checkpoint().is_err() {
+    if exec_tracked_write(&db, oracle, dur, c3, None).is_err() || db.flush_and_checkpoint().is_err()
+    {
         return false;
     }
     oracle.mark_durable_up_to(oracle.head_seq());
-
-    // Compact all -> L0->L3 merge + VLog GC + PendingFree reclaim + retired unlink.
     if db.compact_all().is_err() {
         return false;
     }
 
-    // Commit 4: post-compaction inline + VLog write.
     let c4 = vec![
-        ModelOp::Put {
-            table: String::from("users"),
-            row: user_row(5, Some("erin"), Some(55.5)),
-        },
-        ModelOp::Put {
-            table: String::from("blobs"),
-            row: blob_row(300, "v1", &large_payload("b300_v1", 1150)),
-        },
+        op_put("users", user_row(5, Some("erin"), Some(55.5))),
+        op_put(
+            "blobs",
+            blob_row(300, "v1", &large_payload("b300_v1", 1150)),
+        ),
     ];
-    if exec_tracked_write(&db, oracle, opts.durability, c4, None).is_err() {
+    if exec_tracked_write(&db, oracle, dur, c4, None).is_err() {
         return false;
     }
-
     db.close().is_ok()
 }
 
@@ -364,7 +377,7 @@ fn verify_crash_point(
     ctx: &str,
 ) -> (bool, bool) {
     let cfg = FaultConfig::default()
-        .with_sector_size(SectorSize::Bytes512)
+        .with_sector_size(512)
         .with_crash_trigger(trigger)
         .with_crash_policy(policy);
     let vfs = Arc::new(SimVfs::with_config(seed, cfg));
@@ -376,11 +389,7 @@ fn verify_crash_point(
     vfs.clear_faults();
 
     let durable_files = vfs.durable_file_names();
-    let has_durable_current = durable_files.iter().any(|n| n == "CURRENT");
-
-    if !has_durable_current {
-        // Crashed during initial bootstrap before CURRENT became durable: reopen must return
-        // a clean typed error (never panic!).
+    if !durable_files.iter().any(|n| n == "CURRENT") {
         let res = reopen_rw(&vfs, opts);
         assert!(
             matches!(
@@ -393,99 +402,92 @@ fn verify_crash_point(
         return (crashed, completed);
     }
 
-    // CURRENT is durable: recovery MUST succeed, preserve all durable commits, pass verify(),
-    // and survive a subsequent write + flush_and_checkpoint + reopen cycle!
     let db_rec = reopen_rw(&vfs, opts).unwrap_or_else(|e| {
-        panic!(
-            "[{ctx}] recovery DbEngine::open failed after crash: {e}; durable_files={durable_files:?}"
-        )
+        panic!("[{ctx}] recovery DbEngine::open failed: {e}; durable_files={durable_files:?}")
     });
     oracle.verify_and_adopt_recovery(&db_rec, ctx);
     ShadowOracle::assert_zero_leaks(&db_rec, &vfs, false, ctx);
 
-    // Post-crash continuation: commit one follow-up row if `users` exists, checkpoint, close,
-    // and reopen read-only to catch any post-recovery manifest/VLog/WAL desync!
     if oracle.latest_snapshot().tables.contains_key("users") {
-        let follow_up = vec![ModelOp::Put {
-            table: String::from("users"),
-            row: user_row(777, Some("post_crash_ok"), Some(7.7)),
-        }];
-        exec_tracked_write(&db_rec, &mut oracle, Durability::Immediate, follow_up, None)
-            .unwrap_or_else(|e| panic!("[{ctx}] post-crash follow-up write failed: {e}"));
+        exec_tracked_write(
+            &db_rec,
+            &mut oracle,
+            Durability::Immediate,
+            vec![op_put(
+                "users",
+                user_row(777, Some("post_crash_ok"), Some(7.7)),
+            )],
+            None,
+        )
+        .unwrap_or_else(|e| panic!("[{ctx}] post-crash follow-up write failed: {e}"));
     }
     db_rec
         .flush_and_checkpoint()
-        .unwrap_or_else(|e| panic!("[{ctx}] post-crash flush_and_checkpoint failed: {e}"));
+        .unwrap_or_else(|e| panic!("[{ctx}] post-crash flush failed: {e}"));
     oracle.mark_durable_up_to(oracle.head_seq());
     db_rec
         .compact_all()
-        .unwrap_or_else(|e| panic!("[{ctx}] post-crash compact_all failed: {e}"));
+        .unwrap_or_else(|e| panic!("[{ctx}] post-crash compact failed: {e}"));
     ShadowOracle::assert_zero_leaks(&db_rec, &vfs, true, ctx);
     db_rec
         .close()
         .unwrap_or_else(|e| panic!("[{ctx}] post-crash close failed: {e}"));
     drop(db_rec);
 
-    let ro =
-        open_ro(&vfs).unwrap_or_else(|e| panic!("[{ctx}] post-crash read-only reopen failed: {e}"));
+    let ro = open_ro(&vfs).unwrap_or_else(|e| panic!("[{ctx}] post-crash RO reopen failed: {e}"));
     oracle.verify_and_adopt_recovery(&ro, ctx);
     ShadowOracle::assert_zero_leaks(&ro, &vfs, true, ctx);
-
     (crashed, completed)
 }
 
-/// Exhaustively crashes the rich workload at EVERY single write op `k = 1..=N_w` and EVERY single
-/// sync op `k = 1..=N_s` across `DropAllUnsynced`, `TearAllUnsynced`, and `ReorderSubset`.
 pub fn run_exhaustive_crash_prefix_sweep() -> (u64, u64, usize) {
-    // Baseline clean run to discover exact write & sync op counts and assert clean invariants.
     let base_vfs = Arc::new(SimVfs::new(0xB45E_1111));
     let base_opts = compact_opts(0xA11C_E001, Durability::Immediate);
     let mut base_oracle = ShadowOracle::new();
-    assert!(
-        run_crash_prefix_workload(&base_vfs, &base_opts, &mut base_oracle),
-        "baseline crash-prefix workload must complete cleanly"
-    );
-    let total_writes = base_vfs.write_op_count();
-    let total_syncs = base_vfs.sync_op_count();
-    assert!(
-        total_writes >= 20,
-        "expected rich write op count, got {total_writes}"
-    );
-    assert!(
-        total_syncs >= 10,
-        "expected rich sync op count, got {total_syncs}"
-    );
+    assert!(run_crash_prefix_workload(
+        &base_vfs,
+        &base_opts,
+        &mut base_oracle
+    ));
+    let (total_writes, total_syncs) = (base_vfs.write_op_count(), base_vfs.sync_op_count());
+    assert!(total_writes >= 20 && total_syncs >= 10);
 
-    // Verify clean baseline reopen & zero leaks.
     let base_ro = open_ro(&base_vfs).expect("baseline read-only reopen");
     base_oracle.verify_and_adopt_recovery(&base_ro, "baseline");
     ShadowOracle::assert_zero_leaks(&base_ro, &base_vfs, true, "baseline");
     drop(base_ro);
 
-    let policies = [
+    let mut crash_points_tested = 0usize;
+    for (p_idx, policy) in [
         CrashPolicy::DropAllUnsynced,
         CrashPolicy::TearAllUnsynced,
         CrashPolicy::ReorderSubset,
-    ];
-    let mut crash_points_tested = 0usize;
-
-    for (p_idx, &policy) in policies.iter().enumerate() {
-        for k in 1..=total_writes {
-            let seed = 0x5701_0000u64 ^ ((p_idx as u64) << 16) ^ k;
-            let ctx = format!("OnWriteOp({k}/{total_writes}) policy={policy:?} seed={seed:#x}");
-            let (crashed, _) = verify_crash_point(CrashTrigger::OnWriteOp(k), policy, seed, &ctx);
-            assert!(crashed, "[{ctx}] expected crash trigger to fire");
-            crash_points_tested += 1;
-        }
-        for k in 1..=total_syncs {
-            let seed = 0x5702_0000u64 ^ ((p_idx as u64) << 16) ^ k;
-            let ctx = format!("OnSyncOp({k}/{total_syncs}) policy={policy:?} seed={seed:#x}");
-            let (crashed, _) = verify_crash_point(CrashTrigger::OnSyncOp(k), policy, seed, &ctx);
-            assert!(crashed, "[{ctx}] expected crash trigger to fire");
-            crash_points_tested += 1;
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for (tag, total, mk_trig) in [
+            (
+                0x5701_0000u64,
+                total_writes,
+                CrashTrigger::OnWriteOp as fn(u64) -> CrashTrigger,
+            ),
+            (
+                0x5702_0000u64,
+                total_syncs,
+                CrashTrigger::OnSyncOp as fn(u64) -> CrashTrigger,
+            ),
+        ] {
+            for k in 1..=total {
+                let seed = tag ^ ((p_idx as u64) << 16) ^ k;
+                let trig = mk_trig(k);
+                let ctx = format!("{trig:?}/{total} policy={policy:?} seed={seed:#x}");
+                let (crashed, _) = verify_crash_point(trig, policy, seed, &ctx);
+                assert!(crashed, "[{ctx}] expected crash trigger to fire");
+                crash_points_tested += 1;
+            }
         }
     }
-
     (total_writes, total_syncs, crash_points_tested)
 }
 
@@ -521,7 +523,7 @@ fn run_single_dst_seed(seed_idx: u64) -> (u64, u64) {
     let seed =
         0xD857_0000_0000_0000u64 ^ seed_idx.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x1234_5678;
     let mut rng = SimRng::new(seed);
-    let clock = SimClock::new(1_000_000);
+    let mut clock_ns = 1_000_000u64;
 
     let durability = if seed_idx.is_multiple_of(4) {
         Durability::Buffered
@@ -529,9 +531,9 @@ fn run_single_dst_seed(seed_idx: u64) -> (u64, u64) {
         Durability::Immediate
     };
     let sector_size = if seed_idx.is_multiple_of(2) {
-        SectorSize::Bytes512
+        512
     } else {
-        SectorSize::Bytes4096
+        4096
     };
     let mut opts = compact_opts(seed ^ 0x55AA, durability);
     opts.page_size_exp = if seed_idx.is_multiple_of(3) { 13 } else { 12 };
@@ -554,72 +556,59 @@ fn run_single_dst_seed(seed_idx: u64) -> (u64, u64) {
     let mut db = open_rw(&vfs, opts.clone())
         .unwrap_or_else(|e| panic!("[{ctx_base}] initial open failed: {e}"));
 
-    // Bootstrap two initial tables (`items` and `blobs`).
-    let init_ops = vec![
-        ModelOp::CreateTable {
-            name: String::from("items"),
-            columns: users_cols(),
-            pk_cols: vec![0],
-        },
-        ModelOp::CreateTable {
-            name: String::from("blobs"),
-            columns: blobs_cols(),
-            pk_cols: vec![0],
-        },
-    ];
-    exec_tracked_write(&db, &mut oracle, durability, init_ops, None)
-        .unwrap_or_else(|e| panic!("[{ctx_base}] init tables failed: {e}"));
+    exec_tracked_write(
+        &db,
+        &mut oracle,
+        durability,
+        vec![
+            op_create_table("items", users_cols(), vec![0]),
+            op_create_table("blobs", blobs_cols(), vec![0]),
+        ],
+        None,
+    )
+    .unwrap_or_else(|e| panic!("[{ctx_base}] init tables failed: {e}"));
     if durability == Durability::Buffered {
         db.flush_and_checkpoint()
             .unwrap_or_else(|e| panic!("[{ctx_base}] initial checkpoint failed: {e}"));
         oracle.mark_durable_up_to(oracle.head_seq());
     }
 
-    let mut pinned: Vec<PinnedSnapshot> = Vec::new();
-    let mut commits_ok = 1u64;
-    let mut crashes_survived = 0u64;
-    let key_space: i64 = 24;
+    let (mut pinned, mut commits_ok, mut crashes_survived, key_space) =
+        (Vec::new(), 1u64, 0u64, 24i64);
 
     for step in 0..34u64 {
         let step_ctx = format!("{ctx_base} step={step}");
 
-        // Periodically inject clock skew (`0`, backward, `+2^32`) and feed monotonic watermark.
         if step.is_multiple_of(7) {
-            match rng.gen_range(3) {
-                0 => clock.set_now_ns(0),
-                1 => clock.set_now_ns(clock.now_ns().saturating_sub(500_000)),
-                _ => clock.set_now_ns(clock.now_ns().saturating_add(1u64 << 32)),
-            }
-            let wm = db.advance_logical_clock(clock.now_ns());
-            assert!(wm >= clock.now_ns() || clock.now_ns() < wm);
+            clock_ns = match rng.gen_range(3) {
+                0 => 0,
+                1 => clock_ns.saturating_sub(500_000),
+                _ => clock_ns.saturating_add(1u64 << 32),
+            };
+            let wm = db.advance_logical_clock(clock_ns);
+            assert!(wm >= clock_ns || clock_ns < wm);
         }
 
-        // Occasionally enable transient ShortIo / WouldBlock faults on reads & writes.
         let transient_faults = step % 9 == 4;
         if transient_faults {
             vfs.set_fault_config(
                 FaultConfig::default()
                     .with_sector_size(sector_size)
                     .with_crash_policy(CrashPolicy::Randomized)
-                    .with_fault_schedule(
-                        FaultSchedule::new()
-                            .with_rule(FaultRule::probabilistic(
-                                OpKind::Write,
-                                250_000,
-                                InjectedFault::ShortIo { max_bytes: 97 },
-                            ))
-                            .with_rule(FaultRule::probabilistic(
-                                OpKind::Read,
-                                250_000,
-                                InjectedFault::ShortIo { max_bytes: 83 },
-                            )),
-                    ),
+                    .with_rule(FaultRule::probabilistic(
+                        OpKind::Write,
+                        250_000,
+                        InjectedFault::ShortIo { max_bytes: 97 },
+                    ))
+                    .with_rule(FaultRule::probabilistic(
+                        OpKind::Read,
+                        250_000,
+                        InjectedFault::ShortIo { max_bytes: 83 },
+                    )),
             );
         }
 
-        let action = rng.gen_range(100);
-        match action {
-            // 0..=39: WriteTx (puts, large VLog puts, deletes, optional savepoint rollback)
+        match rng.gen_range(100) {
             0..=39 => {
                 let n_ops = 1 + rng.gen_range_usize(4);
                 let mut ops = Vec::with_capacity(n_ops);
@@ -628,10 +617,7 @@ fn run_single_dst_seed(seed_idx: u64) -> (u64, u64) {
                     let id = rng.gen_range(key_space as u64) as i64;
                     if is_blob {
                         if rng.chance_ppm(250_000) {
-                            ops.push(ModelOp::Delete {
-                                table: String::from("blobs"),
-                                pk: vec![ScalarValue::Int64(id)],
-                            });
+                            ops.push(op_del("blobs", vec![s_i64(id)]));
                         } else {
                             let len = if rng.chance_ppm(700_000) {
                                 1100 + rng.gen_range_usize(600)
@@ -639,42 +625,30 @@ fn run_single_dst_seed(seed_idx: u64) -> (u64, u64) {
                                 40 + rng.gen_range_usize(120)
                             };
                             let tag = format!("s{step}_k{id}");
-                            ops.push(ModelOp::Put {
-                                table: String::from("blobs"),
-                                row: blob_row(id, &tag, &large_payload(&tag, len)),
-                            });
+                            ops.push(op_put(
+                                "blobs",
+                                blob_row(id, &tag, &large_payload(&tag, len)),
+                            ));
                         }
                     } else if rng.chance_ppm(250_000) {
-                        ops.push(ModelOp::Delete {
-                            table: String::from("items"),
-                            pk: vec![ScalarValue::Int64(id)],
-                        });
+                        ops.push(op_del("items", vec![s_i64(id)]));
                     } else {
-                        let name = if rng.chance_ppm(150_000) {
-                            None
-                        } else {
-                            Some(format!("u{id}_s{step}"))
-                        };
+                        let name = (!rng.chance_ppm(150_000)).then(|| format!("u{id}_s{step}"));
                         let score = match rng.gen_range(5) {
                             0 => None,
                             1 => Some(-0.0),
                             2 => Some(f64::NAN),
                             _ => Some((step as f64) * 1.5 - (id as f64)),
                         };
-                        ops.push(ModelOp::Put {
-                            table: String::from("items"),
-                            row: user_row(id, name.as_deref(), score),
-                        });
+                        ops.push(op_put("items", user_row(id, name.as_deref(), score)));
                     }
                 }
-                let sp_ops = if rng.chance_ppm(300_000) {
-                    Some(vec![ModelOp::Put {
-                        table: String::from("items"),
-                        row: user_row(9000 + step as i64, Some("rolled_back"), Some(-1.0)),
-                    }])
-                } else {
-                    None
-                };
+                let sp_ops = rng.chance_ppm(300_000).then(|| {
+                    vec![op_put(
+                        "items",
+                        user_row(9000 + step as i64, Some("rolled_back"), Some(-1.0)),
+                    )]
+                });
                 match exec_tracked_write(&db, &mut oracle, durability, ops, sp_ops) {
                     Ok(_) => commits_ok += 1,
                     Err(TxError::IoPoisoned) => {
@@ -687,73 +661,52 @@ fn run_single_dst_seed(seed_idx: u64) -> (u64, u64) {
                 }
             }
 
-            // 40..=54: OptimisticTx FCW conflict & non-conflict check
             40..=54 => {
                 let k1 = rng.gen_range(key_space as u64) as i64;
                 let k2 = (k1 + 1) % key_space;
-                let mut o_conflict = db
-                    .begin_optimistic_tx()
-                    .unwrap_or_else(|e| panic!("[{step_ctx}] begin_optimistic_tx failed: {e}"));
-                let mut o_disjoint = db
-                    .begin_optimistic_tx()
-                    .unwrap_or_else(|e| panic!("[{step_ctx}] begin_optimistic_tx 2 failed: {e}"));
-
-                let _ = o_conflict
-                    .get_for_update("items", &[ScalarValue::Int64(k1)])
-                    .unwrap_or_else(|e| panic!("[{step_ctx}] get_for_update failed: {e}"));
+                let mut o_conflict = db.begin_optimistic_tx().unwrap();
+                let mut o_disjoint = db.begin_optimistic_tx().unwrap();
+                let _ = o_conflict.get_for_update("items", &[s_i64(k1)]).unwrap();
                 o_conflict
                     .put(
                         "items",
                         user_row(k1, Some(&format!("opt_lose_{step}")), Some(1.0)),
                     )
                     .unwrap();
-                o_disjoint
-                    .put(
-                        "items",
-                        user_row(k2, Some(&format!("opt_win_{step}")), Some(2.0)),
-                    )
-                    .unwrap();
+                let r_win2 = user_row(k2, Some(&format!("opt_win_{step}")), Some(2.0));
+                o_disjoint.put("items", r_win2.clone()).unwrap();
 
-                // Concurrent WriteTx modifies k1 -> must cause `o_conflict` to fail FCW,
-                // while `o_disjoint` on k2 must still commit!
-                let win_row = user_row(k1, Some(&format!("wt_win_{step}")), Some(3.0));
                 exec_tracked_write(
                     &db,
                     &mut oracle,
                     durability,
-                    vec![ModelOp::Put {
-                        table: String::from("items"),
-                        row: win_row,
-                    }],
+                    vec![op_put(
+                        "items",
+                        user_row(k1, Some(&format!("wt_win_{step}")), Some(3.0)),
+                    )],
                     None,
                 )
-                .unwrap_or_else(|e| panic!("[{step_ctx}] concurrent WriteTx failed: {e}"));
+                .unwrap();
                 commits_ok += 1;
 
                 assert_eq!(
                     o_conflict.commit(),
                     Err(TxError::WriteConflict),
-                    "[{step_ctx}] INVARIANT 3 VIOLATION: overlapping OptimisticTx did not fail with WriteConflict"
+                    "[{step_ctx}] FCW missed"
                 );
-
-                oracle.stage_commit(vec![ModelOp::Put {
-                    table: String::from("items"),
-                    row: user_row(k2, Some(&format!("opt_win_{step}")), Some(2.0)),
-                }]);
-                let seq = o_disjoint
-                    .commit()
-                    .unwrap_or_else(|e| panic!("[{step_ctx}] disjoint OptimisticTx failed: {e}"));
-                oracle.confirm_staged(seq, durability);
+                commit_opt_tracked(
+                    o_disjoint,
+                    &mut oracle,
+                    durability,
+                    vec![op_put("items", r_win2)],
+                    &step_ctx,
+                );
                 commits_ok += 1;
             }
 
-            // 55..=66: Pin or verify & drop a ReadTx snapshot
             55..=66 => {
                 if pinned.len() < 3 && rng.chance_ppm(650_000) {
-                    let rtx = Arc::new(
-                        db.begin_read()
-                            .unwrap_or_else(|e| panic!("[{step_ctx}] begin_read failed: {e}")),
-                    );
+                    let rtx = Arc::new(db.begin_read().unwrap());
                     let seq = rtx.read_seq();
                     oracle.assert_snapshot_matches(&rtx, seq, &step_ctx);
                     pinned.push(PinnedSnapshot { tx: rtx, seq });
@@ -763,38 +716,28 @@ fn run_single_dst_seed(seed_idx: u64) -> (u64, u64) {
                 }
             }
 
-            // 67..=78: Maintenance (step_maintenance, flush_and_checkpoint, or compact_all)
             67..=78 => {
                 match rng.gen_range(3) {
                     0 => {
-                        let budget = 64 + rng.gen_range_usize(16_384);
-                        db.step_maintenance(budget).unwrap_or_else(|e| {
-                            panic!("[{step_ctx}] step_maintenance failed: {e}")
-                        });
+                        db.step_maintenance(64 + rng.gen_range_usize(16_384))
+                            .unwrap();
                     }
                     1 => {
-                        db.flush_and_checkpoint().unwrap_or_else(|e| {
-                            panic!("[{step_ctx}] flush_and_checkpoint failed: {e}")
-                        });
+                        db.flush_and_checkpoint().unwrap();
                         oracle.mark_durable_up_to(oracle.head_seq());
                     }
                     _ => {
-                        db.compact_all()
-                            .unwrap_or_else(|e| panic!("[{step_ctx}] compact_all failed: {e}"));
+                        db.compact_all().unwrap();
                         oracle.mark_durable_up_to(oracle.head_seq());
                     }
                 }
-                // All pinned snapshots MUST remain bit-identical across flush/compaction/VLog GC!
                 verify_pinned_snapshots(&oracle, &pinned, &step_ctx);
             }
 
-            // 79..=84: ENOSPC injection -> verify clean abort & recovery after quota lifted
             79..=84 => {
                 vfs.clear_faults();
-                let cur_bytes = vfs.total_volatile_bytes();
-                vfs.set_byte_quota(Some(cur_bytes.saturating_add(16)));
                 let before_seq = db.status().published_commit_seq;
-
+                vfs.set_byte_quota(Some(vfs.total_volatile_bytes().saturating_add(16)));
                 let mut w = db.begin_write().unwrap();
                 w.put(
                     "blobs",
@@ -803,60 +746,43 @@ fn run_single_dst_seed(seed_idx: u64) -> (u64, u64) {
                 .unwrap();
                 let res = w.commit();
                 vfs.clear_faults();
+                assert_eq!(res, Err(TxError::Db(DbError::Io(IoError::StorageFull))));
                 assert_eq!(
-                    res,
-                    Err(TxError::Db(DbError::Io(IoError::StorageFull))),
-                    "[{step_ctx}] expected StorageFull on tight byte quota, got {res:?}"
-                );
-                assert_eq!(
-                    db.state(),
-                    EngineState::Ready,
-                    "[{step_ctx}] ENOSPC must leave engine Ready (clean abort)"
-                );
-                assert_eq!(
-                    db.status().published_commit_seq,
-                    before_seq,
-                    "[{step_ctx}] ENOSPC must not advance published_commit_seq"
+                    (db.state(), db.status().published_commit_seq),
+                    (EngineState::Ready, before_seq)
                 );
             }
 
-            // 85..=89: FsyncGate injection (only for Immediate durability where sync_data fires)
             85..=89 if durability == Durability::Immediate => {
                 vfs.clear_faults();
                 vfs.push_fault_rule(
                     FaultRule::next_matching(OpKind::SyncData, 1, InjectedFault::FsyncGate)
                         .with_file_prefix("WAL-"),
                 );
-                let ops = vec![ModelOp::Put {
-                    table: String::from("items"),
-                    row: user_row(
-                        rng.gen_range(key_space as u64) as i64,
-                        Some("fsyncgate_row"),
-                        Some(0.5),
+                let row = user_row(
+                    rng.gen_range(key_space as u64) as i64,
+                    Some("fsyncgate_row"),
+                    Some(0.5),
+                );
+                assert_eq!(
+                    exec_tracked_write(
+                        &db,
+                        &mut oracle,
+                        durability,
+                        vec![op_put("items", row)],
+                        None
                     ),
-                }];
-                let res = exec_tracked_write(&db, &mut oracle, durability, ops, None);
-                assert_eq!(
-                    res,
-                    Err(TxError::IoPoisoned),
-                    "[{step_ctx}] fsyncgate on WAL sync_data must return IoPoisoned"
+                    Err(TxError::IoPoisoned)
                 );
-                assert_eq!(
-                    db.state(),
-                    EngineState::IoPoisoned,
-                    "[{step_ctx}] engine must enter IoPoisoned after fsyncgate"
-                );
+                assert_eq!(db.state(), EngineState::IoPoisoned);
                 assert!(matches!(db.begin_write(), Err(TxError::IoPoisoned)));
                 assert!(matches!(db.close(), Err(DbError::IoPoisoned)));
-
-                // Verify pinned snapshots still drop cleanly; reopen on clean disk & verify oracle.
                 pinned.clear();
                 drop(db);
                 db = reopen_after_fault_or_crash(&vfs, &opts, &mut oracle, &step_ctx);
                 crashes_survived += 1;
             }
 
-            // 90..=99 (and Buffered fallback): Mid-flight simulated power loss!
             _ => {
                 vfs.clear_faults();
                 verify_pinned_snapshots(&oracle, &pinned, &step_ctx);
@@ -879,87 +805,61 @@ fn run_single_dst_seed(seed_idx: u64) -> (u64, u64) {
         }
     }
 
-    // Final check: verify all remaining pinned snapshots, drop them, compact, verify zero leaks,
-    // close cleanly, and verify a final read-only reopen!
     vfs.clear_faults();
     verify_pinned_snapshots(&oracle, &pinned, &ctx_base);
     pinned.clear();
 
-    db.compact_all()
-        .unwrap_or_else(|e| panic!("[{ctx_base}] final compact_all failed: {e}"));
+    db.compact_all().unwrap();
     oracle.mark_durable_up_to(oracle.head_seq());
     ShadowOracle::assert_zero_leaks(&db, &vfs, true, &ctx_base);
-
     let final_rtx = Arc::new(db.begin_read().unwrap());
     oracle.assert_snapshot_matches(&final_rtx, oracle.head_seq(), &ctx_base);
     drop(final_rtx);
 
-    db.close()
-        .unwrap_or_else(|e| panic!("[{ctx_base}] final close failed: {e}"));
+    db.close().unwrap();
     drop(db);
-
-    let ro =
-        open_ro(&vfs).unwrap_or_else(|e| panic!("[{ctx_base}] final read-only reopen failed: {e}"));
+    let ro = open_ro(&vfs).unwrap();
     oracle.verify_and_adopt_recovery(&ro, &ctx_base);
     ShadowOracle::assert_zero_leaks(&ro, &vfs, true, &ctx_base);
-
     (commits_ok, crashes_survived)
 }
 
-/// Runs deterministic randomized simulation seeds and returns `(total_commits, total_crashes_survived)`.
 pub fn run_randomized_dst_sweep(num_seeds: u64) -> (u64, u64) {
-    let mut total_commits = 0u64;
-    let mut total_crashes = 0u64;
-    for seed_idx in 0..num_seeds {
-        let (c, k) = run_single_dst_seed(seed_idx);
-        total_commits += c;
-        total_crashes += k;
-    }
-    (total_commits, total_crashes)
+    (0..num_seeds).fold((0, 0), |(tc, tk), i| {
+        let (c, k) = run_single_dst_seed(i);
+        (tc + c, tk + k)
+    })
 }
 
 // ============================================================================
 // Campaign 3: Bit-Rot Corruption Sweep Across Every On-Disk File Type
 // ============================================================================
 
-/// Exercises deterministic bit-rot across `CURRENT` (single-slot ping-pong survival, dual-slot
-/// rejection, equal-generation split-brain), `MANIFEST`, `WAL` (interior vs tail), `VLOG`,
-/// `INDEX`, and `SEG-*.sty`. Verifies ZERO panics and crisp `DbError` detection.
 pub fn run_bit_rot_corruption_sweep() -> usize {
     let base_vfs = Arc::new(SimVfs::new(0xB17A_0701));
     let opts = compact_opts(0xB17A_0701, Durability::Immediate);
     let mut oracle = ShadowOracle::new();
-
     let db = open_rw(&base_vfs, opts.clone()).unwrap();
-    // Commit 1 + flush -> writes Slot 1 (gen 2) so BOTH CURRENT slots (0 and 1) are valid!
+
     exec_tracked_write(
         &db,
         &mut oracle,
         Durability::Immediate,
         vec![
-            ModelOp::CreateTable {
-                name: String::from("t"),
-                columns: blobs_cols(),
-                pk_cols: vec![0],
-            },
-            ModelOp::CreateIndex {
-                table: String::from("t"),
-                name: String::from("idx_t_srch"),
-                cols: vec![1, 2],
-                kind: IndexKind::Search,
-            },
-            ModelOp::Put {
-                table: String::from("t"),
-                row: blob_row(1, "sty_row", "short_inline_row_in_sty alpha beta gamma"),
-            },
-            ModelOp::Put {
-                table: String::from("t"),
-                row: blob_row(2, "vlog_row", &large_payload("vlog_bitrot_payload", 1200)),
-            },
-            ModelOp::Put {
-                table: String::from("t"),
-                row: blob_row(5, "sty_row_two", "delta epsilon zeta eta theta iota"),
-            },
+            op_create_table("t", blobs_cols(), vec![0]),
+            op_create_index("t", "idx_t_srch", vec![1, 2], IndexKind::Search),
+            op_put(
+                "t",
+                blob_row(1, "sty_row", "short_inline_row_in_sty alpha beta gamma"),
+            ),
+            op_put(
+                "t",
+                blob_row(2, "vlog_row", &large_payload("vlog_bitrot_payload", 1200)),
+            ),
+            op_put(
+                "t",
+                blob_row(5, "sty_row_two", "delta epsilon zeta eta theta iota"),
+            ),
         ],
         None,
     )
@@ -967,74 +867,44 @@ pub fn run_bit_rot_corruption_sweep() -> usize {
     db.flush_and_checkpoint().unwrap();
     oracle.mark_durable_up_to(oracle.head_seq());
 
-    // Commit 2 & Commit 3 stay in active WAL (giving us an interior record + tail record!).
-    exec_tracked_write(
-        &db,
-        &mut oracle,
-        Durability::Immediate,
-        vec![ModelOp::Put {
-            table: String::from("t"),
-            row: blob_row(3, "wal_interior", "wal_record_one"),
-        }],
-        None,
-    )
-    .unwrap();
-    exec_tracked_write(
-        &db,
-        &mut oracle,
-        Durability::Immediate,
-        vec![ModelOp::Put {
-            table: String::from("t"),
-            row: blob_row(4, "wal_tail", "wal_record_two"),
-        }],
-        None,
-    )
-    .unwrap();
-    // Drop without close() so the two WAL commits remain live in the active WAL!
+    for (id, tag, pay) in [
+        (3, "wal_interior", "wal_record_one"),
+        (4, "wal_tail", "wal_record_two"),
+    ] {
+        exec_tracked_write(
+            &db,
+            &mut oracle,
+            Durability::Immediate,
+            vec![op_put("t", blob_row(id, tag, pay))],
+            None,
+        )
+        .unwrap();
+    }
     drop(db);
 
     let files = base_vfs.durable_file_names();
-    let manifest_name = files
-        .iter()
-        .find(|n| n.starts_with("MANIFEST-"))
-        .cloned()
-        .expect("MANIFEST file present");
-    let wal_name = files
-        .iter()
-        .find(|n| n.starts_with("WAL-"))
-        .cloned()
-        .expect("WAL file present");
-    let vlog_name = files
-        .iter()
-        .find(|n| n.starts_with("VLOG-"))
-        .cloned()
-        .expect("VLOG file present");
-    let index_name = files
-        .iter()
-        .find(|n| n.starts_with("INDEX-"))
-        .cloned()
-        .expect("INDEX file present");
-    let sty_name = files
-        .iter()
-        .find(|n| n.starts_with("SEG-"))
-        .cloned()
-        .expect("SEG-.sty file present");
-    let sidx_name = files
-        .iter()
-        .find(|n| n.starts_with("SRCH-"))
-        .cloned()
-        .expect("SRCH-.sidx file present");
-
+    let (manifest_name, wal_name, vlog_name, index_name, sty_name, sidx_name) = (
+        find_file(&files, "MANIFEST-"),
+        find_file(&files, "WAL-"),
+        find_file(&files, "VLOG-"),
+        find_file(&files, "INDEX-"),
+        find_file(&files, "SEG-"),
+        find_file(&files, "SRCH-"),
+    );
     let mut cases_checked = 0usize;
 
-    // 1. CURRENT single-slot corruption -> MUST survive via ping-pong quorum!
+    // 1. CURRENT single-slot & dual-slot corruption.
     {
         let s0 = Arc::new(base_vfs.clone_durable_snapshot());
         s0.corrupt_file_bit("CURRENT", 20, 0x01).unwrap();
         let ro = open_ro(&s0).expect("corrupting inactive slot 0 must survive via slot 1");
-        let rtx = ro.begin_read().unwrap();
-        assert!(rtx.get("t", &[ScalarValue::Int64(4)]).unwrap().is_some());
-        cases_checked += 1;
+        assert!(
+            ro.begin_read()
+                .unwrap()
+                .get("t", &[s_i64(4)])
+                .unwrap()
+                .is_some()
+        );
 
         let s1 = Arc::new(base_vfs.clone_durable_snapshot());
         s1.corrupt_file_bit("CURRENT", 4096 + 20, 0x01).unwrap();
@@ -1044,11 +914,8 @@ pub fn run_bit_rot_corruption_sweep() -> usize {
                 || matches!(
                     res,
                     Err(DbError::MissingLiveSegment(_) | DbError::CorruptWalInterior(_))
-                ),
-            "unexpected result when falling back from slot 1 to slot 0: {:?}",
-            res.err()
+                )
         );
-        cases_checked += 1;
 
         let s_both = Arc::new(base_vfs.clone_durable_snapshot());
         s_both.corrupt_file_bit("CURRENT", 20, 0xFF).unwrap();
@@ -1057,163 +924,114 @@ pub fn run_bit_rot_corruption_sweep() -> usize {
             open_ro(&s_both),
             Err(DbError::CorruptSuperblock(_))
         ));
-        cases_checked += 1;
+        cases_checked += 3;
     }
 
-    // 2. CURRENT ping-pong quorum when BOTH slots share the same live WAL (post-close gen 2 vs gen 3):
+    // 2. CURRENT ping-pong quorum after clean close.
     {
         let v_clean = Arc::new(base_vfs.clone_durable_snapshot());
         let d = reopen_rw(&v_clean, opts.clone()).unwrap();
         d.flush_and_checkpoint().unwrap();
         d.close().unwrap();
         drop(d);
-
         for slot_off in [16u64, 4096 + 16] {
             let v_one = Arc::new(v_clean.clone_durable_snapshot());
             v_one.corrupt_file_bit("CURRENT", slot_off, 0x80).unwrap();
             let ro = open_ro(&v_one);
-            assert!(
-                ro.is_ok() || matches!(ro, Err(DbError::MissingLiveSegment(_))),
-                "single-slot corruption at {slot_off} must not panic: {:?}",
-                ro.err()
-            );
+            assert!(ro.is_ok() || matches!(ro, Err(DbError::MissingLiveSegment(_))));
             cases_checked += 1;
         }
     }
 
-    // 3. MANIFEST bit-rot -> ChecksumMismatch or CorruptManifest (never panic!).
+    // 3. MANIFEST bit-rot.
     for &off in &[0u64, 8, 24, 48] {
         let vm = Arc::new(base_vfs.clone_durable_snapshot());
         if vm.corrupt_file_bit(&manifest_name, off, 0x40).is_ok() {
-            let res = open_ro(&vm);
-            assert!(
-                matches!(
-                    res,
-                    Err(DbError::ChecksumMismatch(_) | DbError::CorruptManifest(_))
-                ),
-                "MANIFEST bit-rot at {off} must return ChecksumMismatch/CorruptManifest, got {:?}",
-                res.err()
-            );
+            assert!(matches!(
+                open_ro(&vm),
+                Err(DbError::ChecksumMismatch(_) | DbError::CorruptManifest(_))
+            ));
             cases_checked += 1;
         }
     }
 
-    // 4. WAL interior bit-rot (in record 1 while record 2 is still CRC-valid) -> CorruptWalInterior!
+    // 4 & 5. WAL interior vs tail bit-rot.
     {
         let vw_int = Arc::new(base_vfs.clone_durable_snapshot());
         vw_int.corrupt_file_bit(&wal_name, 20, 0x01).unwrap();
-        let res = open_ro(&vw_int);
-        assert!(
-            matches!(res, Err(DbError::CorruptWalInterior(_))),
-            "WAL interior corruption must return CorruptWalInterior, got {:?}",
-            res.err()
-        );
-        cases_checked += 1;
-    }
+        assert!(matches!(
+            open_ro(&vw_int),
+            Err(DbError::CorruptWalInterior(_))
+        ));
 
-    // 5. WAL tail bit-rot (corrupt last byte of newest WAL) -> cleanly drops torn tail record 2,
-    //    preserves record 1!
-    {
         let vw_tail = Arc::new(base_vfs.clone_durable_snapshot());
         let wlen = vw_tail.durable_bytes(&wal_name).unwrap().len() as u64;
         vw_tail.corrupt_file_bit(&wal_name, wlen - 2, 0x01).unwrap();
-        let ro =
-            open_ro(&vw_tail).expect("torn tail on newest WAL must recover up to prior commit");
-        let rtx = ro.begin_read().unwrap();
-        assert!(rtx.get("t", &[ScalarValue::Int64(3)]).unwrap().is_some());
-        assert!(rtx.get("t", &[ScalarValue::Int64(4)]).unwrap().is_none());
-        cases_checked += 1;
+        let rtx = open_ro(&vw_tail).unwrap().begin_read().unwrap();
+        assert!(rtx.get("t", &[s_i64(3)]).unwrap().is_some());
+        assert!(rtx.get("t", &[s_i64(4)]).unwrap().is_none());
+        cases_checked += 2;
     }
 
-    // 6. VLOG header & payload bit-rot -> ChecksumMismatch / CorruptVLog on verify() & get()!
+    // 6. VLOG header & payload bit-rot.
     for &off in &[0u64, 16, 48, 200] {
         let vv = Arc::new(base_vfs.clone_durable_snapshot());
         if vv.corrupt_file_bit(&vlog_name, off, 0x10).is_ok() {
-            let ro = open_ro(&vv).expect("read-only open defers VLOG read until get/verify");
-            let vres = ro.verify();
+            let is_vlog_err =
+                |e: &DbError| matches!(e, DbError::ChecksumMismatch(_) | DbError::CorruptVLog(_));
+            let ro = open_ro(&vv).unwrap();
+            assert!(ro.verify().as_ref().is_err_and(is_vlog_err));
             assert!(
-                matches!(
-                    vres,
-                    Err(DbError::ChecksumMismatch(_) | DbError::CorruptVLog(_))
-                ),
-                "VLOG bit-rot at {off} must be caught by verify(), got {:?}",
-                vres
+                ro.begin_read()
+                    .unwrap()
+                    .get("t", &[s_i64(2)])
+                    .as_ref()
+                    .is_err_and(is_vlog_err)
             );
-            let rtx = ro.begin_read().unwrap();
-            let gres = rtx.get("t", &[ScalarValue::Int64(2)]);
-            assert!(
-                matches!(
-                    gres,
-                    Err(DbError::ChecksumMismatch(_) | DbError::CorruptVLog(_))
-                ),
-                "VLOG bit-rot at {off} must be caught by get(), got {:?}",
-                gres
-            );
-            drop(rtx);
             drop(ro);
 
             let orig_len = vv.durable_bytes(&vlog_name).unwrap().len();
-            let rw_res = reopen_rw(&vv, opts.clone());
             assert!(
-                matches!(
-                    rw_res,
-                    Err(DbError::ChecksumMismatch(_) | DbError::CorruptVLog(_))
-                ),
-                "RW open must reject committed VLOG bit-rot at {off}, got {:?}",
-                rw_res.err()
+                reopen_rw(&vv, opts.clone())
+                    .as_ref()
+                    .is_err_and(is_vlog_err)
             );
-            assert_eq!(
-                vv.durable_bytes(&vlog_name).unwrap().len(),
-                orig_len,
-                "RW open must NOT truncate VLOG file on committed interior bit-rot"
-            );
+            assert_eq!(vv.durable_bytes(&vlog_name).unwrap().len(), orig_len);
             cases_checked += 1;
         }
     }
 
-    // 7. INDEX page bit-rot -> ChecksumMismatch / CorruptIndex on open() or verify()!
+    // 7. INDEX page bit-rot.
     let idx_len = base_vfs.durable_bytes(&index_name).unwrap().len() as u64;
     for page_idx in 0..(idx_len / 4096) {
         for &in_page in &[4u64, 64, 512] {
-            let off = page_idx * 4096 + in_page;
             let vi = Arc::new(base_vfs.clone_durable_snapshot());
-            vi.corrupt_file_bit(&index_name, off, 0x20).unwrap();
+            vi.corrupt_file_bit(&index_name, page_idx * 4096 + in_page, 0x20)
+                .unwrap();
             match open_ro(&vi) {
                 Err(DbError::ChecksumMismatch(_) | DbError::CorruptIndex(_)) => {}
                 Ok(ro) => {
                     let _ = ro.verify();
                     if let Ok(rtx) = ro.begin_read() {
-                        let _ = rtx.get("t", &[ScalarValue::Int64(1)]);
+                        let _ = rtx.get("t", &[s_i64(1)]);
                     }
                 }
-                Err(other) => {
-                    panic!("INDEX bit-rot at {off} returned unexpected error: {other:?}")
-                }
+                Err(other) => panic!("INDEX bit-rot unexpected error: {other:?}"),
             }
             cases_checked += 1;
         }
     }
 
-    // 8. SEG-*.sty header, payload, and footer bit-rot -> DbError::Sty(_) on open()/verify()/get()!
+    // 8. SEG-*.sty bit-rot.
     let sty_len = base_vfs.durable_bytes(&sty_name).unwrap().len() as u64;
     for &off in &[0u64, 12, sty_len / 2, sty_len - 16, sty_len - 4] {
         let vs = Arc::new(base_vfs.clone_durable_snapshot());
         vs.corrupt_file_bit(&sty_name, off, 0x80).unwrap();
-        match open_ro(&vs) {
-            Err(DbError::Sty(_)) => {}
-            Ok(ro) => {
-                assert!(
-                    matches!(ro.verify(), Err(DbError::Sty(_))),
-                    "SEG-.sty bit-rot at {off} must be caught by open() or verify()"
-                );
-            }
-            Err(other) => panic!("SEG-.sty bit-rot at {off} returned unexpected error: {other:?}"),
-        }
+        assert_corrupt_open_or_verify(&vs, |e| matches!(e, DbError::Sty(_)), &format!("sty@{off}"));
         cases_checked += 1;
     }
 
-    // 9. SRCH-*.sidx bit-rot across header, SBBF, term dict, trigram dict, postings, and trailer
-    //    (1..=8 bit flips) + forged-CRC doc_count/bound_sty_id mismatch -> CorruptSearch / ChecksumMismatch!
+    // 9. SRCH-*.sidx bit-rot + forged-CRC metadata mismatch.
     let sidx_bytes = base_vfs.durable_bytes(&sidx_name).unwrap();
     let sidx_len = sidx_bytes.len() as u64;
     let tbase = (sidx_len - 64) as usize;
@@ -1235,22 +1053,13 @@ pub fn run_bit_rot_corruption_sweep() -> usize {
     }
     for (idx_i, &off) in sidx_offs.iter().enumerate() {
         let vx = Arc::new(base_vfs.clone_durable_snapshot());
-        let mask = ((1u16 << ((idx_i % 8) + 1)) - 1) as u8;
-        vx.corrupt_file_bit(&sidx_name, off, mask).unwrap();
-        match open_ro(&vx) {
-            Err(DbError::CorruptSearch(_) | DbError::ChecksumMismatch(_)) => {}
-            Ok(ro) => {
-                let vres = ro.verify();
-                assert!(
-                    matches!(
-                        vres,
-                        Err(DbError::CorruptSearch(_) | DbError::ChecksumMismatch(_))
-                    ),
-                    "SRCH-.sidx bit-rot at {off} must be rejected by open() or verify(), got {vres:?}"
-                );
-            }
-            Err(other) => panic!("SRCH-.sidx bit-rot at {off} unexpected error: {other:?}"),
-        }
+        vx.corrupt_file_bit(&sidx_name, off, ((1u16 << ((idx_i % 8) + 1)) - 1) as u8)
+            .unwrap();
+        assert_corrupt_open_or_verify(
+            &vx,
+            |e| matches!(e, DbError::CorruptSearch(_) | DbError::ChecksumMismatch(_)),
+            &format!("sidx@{off}"),
+        );
         cases_checked += 1;
     }
     for (label, off, patch) in [
@@ -1263,20 +1072,18 @@ pub fn run_bit_rot_corruption_sweep() -> usize {
     ] {
         let mut tampered = sidx_bytes.clone();
         tampered[off..off + patch.len()].copy_from_slice(&patch);
-        let crc = stury::io::checksum::mask_crc32c(stury::io::checksum::crc32c(&tampered[..60]));
+        let crc = mask_crc32c(crc32c(&tampered[..60]));
         tampered[60..64].copy_from_slice(&crc.to_le_bytes());
         let vx = Arc::new(base_vfs.clone_durable_snapshot());
         vx.corrupt_durable_bytes(&sidx_name, 0, &tampered).unwrap();
-        let res = open_ro(&vx);
         assert!(
-            matches!(res, Err(DbError::CorruptSearch(_))),
-            "forged-CRC {label} mismatch in SRCH-.sidx must fail with CorruptSearch, got {:?}",
-            res.err()
+            matches!(open_ro(&vx), Err(DbError::CorruptSearch(_))),
+            "forged-CRC {label} escaped"
         );
         cases_checked += 1;
     }
 
-    // 10. Orphan `SRCH-deadbeef00000001.sidx` test: read-only `verify()` rejects, RW reopen P5 sweeps!
+    // 10. Orphan `SRCH-deadbeef00000001.sidx`: RO verify() rejects, RW reopen P5 sweeps.
     {
         let vo = Arc::new(base_vfs.clone_durable_snapshot());
         let d = reopen_rw(&vo, opts.clone()).unwrap();
@@ -1293,17 +1100,11 @@ pub fn run_bit_rot_corruption_sweep() -> usize {
         assert!(vo.durable_file_names().iter().any(|n| n == orphan));
 
         let ro = open_ro(&vo).unwrap();
-        assert!(
-            matches!(ro.verify(), Err(DbError::CorruptManifest(_))),
-            "read-only verify() must reject orphan SRCH-.sidx file"
-        );
+        assert!(matches!(ro.verify(), Err(DbError::CorruptManifest(_))));
         drop(ro);
 
         let rw = reopen_rw(&vo, opts).unwrap();
-        assert!(
-            !vo.durable_file_names().iter().any(|n| n == orphan),
-            "RW reopen P5 must sweep orphan SRCH-.sidx file"
-        );
+        assert!(!vo.durable_file_names().iter().any(|n| n == orphan));
         assert!(rw.verify().unwrap().verified_sidx_segments >= 1);
         rw.close().unwrap();
         cases_checked += 1;
@@ -1316,58 +1117,43 @@ pub fn run_bit_rot_corruption_sweep() -> usize {
 // Campaign 4: MVCC SI, 64-Slot Tracker, FCW > ConflictRing, Pinned VLog GC
 // ============================================================================
 
-/// Stresses strict MVCC Snapshot Isolation, 64-slot `SnapshotTracker` saturation & reuse,
-/// `OptimisticTx` FCW beyond the 256-slot `ConflictRing` fallback path, VLog GC pinned by an
-/// active `ReadTx`, and strict zero space/file leaks after snapshot release + compaction + close.
 pub fn run_mvcc_si_fcw_and_space_leak_campaign() {
     let vfs = Arc::new(SimVfs::new(0x4ACC_5151));
     let opts = compact_opts(0x4ACC_5151, Durability::Immediate);
     let mut oracle = ShadowOracle::new();
     let db = open_rw(&vfs, opts).unwrap();
 
-    // Create table and insert initial inline + >1 KiB VLog rows.
     let v1_blob = large_payload("pinned_v1_blob", 1300);
     exec_tracked_write(
         &db,
         &mut oracle,
         Durability::Immediate,
         vec![
-            ModelOp::CreateTable {
-                name: String::from("kv"),
-                columns: blobs_cols(),
-                pk_cols: vec![0],
-            },
-            ModelOp::Put {
-                table: String::from("kv"),
-                row: blob_row(1, "v1", &v1_blob),
-            },
-            ModelOp::Put {
-                table: String::from("kv"),
-                row: blob_row(2, "inline", "small_v1"),
-            },
+            op_create_table("kv", blobs_cols(), vec![0]),
+            op_put("kv", blob_row(1, "v1", &v1_blob)),
+            op_put("kv", blob_row(2, "inline", "small_v1")),
         ],
         None,
     )
     .unwrap();
 
-    // 1. Pin ReadTx at seq 1 (referencing `v1_blob` in VLog #1).
     let pinned_snap1 = Arc::new(db.begin_read().unwrap());
     assert_eq!(pinned_snap1.read_seq(), 1);
     oracle.assert_snapshot_matches(&pinned_snap1, 1, "mvcc_pin1_initial");
 
-    // 2. Saturate all 64 fast slots of SnapshotTracker and verify overflow slots track accurately.
-    let mut extra_snaps = Vec::with_capacity(70);
-    for _ in 0..63 {
-        extra_snaps.push(db.begin_read().unwrap());
-    }
+    let mut extra_snaps: Vec<_> = (0..63).map(|_| db.begin_read().unwrap()).collect();
     assert_eq!(db.status().active_snapshots, 64);
     let overflow_snap = db
         .begin_read()
-        .expect("65th concurrent snapshot must spill to overflow");
-    assert_eq!(db.status().active_snapshots, 65);
-    assert_eq!(db.status().min_active_snapshot_seq, Some(1));
+        .expect("65th concurrent snapshot spills to overflow");
+    assert_eq!(
+        (
+            db.status().active_snapshots,
+            db.status().min_active_snapshot_seq
+        ),
+        (65, Some(1))
+    );
     drop(overflow_snap);
-    assert_eq!(db.status().active_snapshots, 64);
     extra_snaps.pop();
     assert_eq!(db.status().active_snapshots, 63);
     let reused = db.begin_read().unwrap();
@@ -1376,109 +1162,77 @@ pub fn run_mvcc_si_fcw_and_space_leak_campaign() {
     extra_snaps.clear();
     assert_eq!(db.status().active_snapshots, 1);
 
-    // 3. Overwrite & delete VLog row 1 while `pinned_snap1` is active, then flush & compact!
-    //    VLog GC MUST NOT destroy `v1_blob` while `pinned_snap1` holds seq 1!
-    let v2_blob = large_payload("overwritten_v2_blob", 1400);
     exec_tracked_write(
         &db,
         &mut oracle,
         Durability::Immediate,
-        vec![ModelOp::Put {
-            table: String::from("kv"),
-            row: blob_row(1, "v2", &v2_blob),
-        }],
+        vec![op_put(
+            "kv",
+            blob_row(1, "v2", &large_payload("overwritten_v2_blob", 1400)),
+        )],
         None,
     )
     .unwrap();
     db.flush_and_checkpoint().unwrap();
-
     exec_tracked_write(
         &db,
         &mut oracle,
         Durability::Immediate,
-        vec![ModelOp::Delete {
-            table: String::from("kv"),
-            pk: vec![ScalarValue::Int64(1)],
-        }],
+        vec![op_del("kv", vec![s_i64(1)])],
         None,
     )
     .unwrap();
     db.flush_and_checkpoint().unwrap();
     db.compact_all().unwrap();
-
-    // `pinned_snap1` MUST still read `v1_blob` bit-identically across flush + compaction + VLog GC!
     oracle.assert_snapshot_matches(&pinned_snap1, 1, "mvcc_pin1_after_compaction_and_vlog_gc");
 
-    // 4. Test OptimisticTx FCW BEYOND the 256-slot ConflictRing (fallback to B+Tree/MemTable)!
     let mut opt_conflict_deep = db.begin_optimistic_tx().unwrap();
     let mut opt_clean_deep = db.begin_optimistic_tx().unwrap();
     opt_conflict_deep
         .put("kv", blob_row(2, "opt_stale", "should_conflict"))
         .unwrap();
-    opt_clean_deep
-        .put("kv", blob_row(999, "opt_disjoint", "should_succeed"))
-        .unwrap();
+    let r_disjoint = blob_row(999, "opt_disjoint", "should_succeed");
+    opt_clean_deep.put("kv", r_disjoint.clone()).unwrap();
 
-    // Commit 262 transactions (exceeding CONFLICT_RING_LEN = 256), including one touching PK=2!
     exec_tracked_write(
         &db,
         &mut oracle,
         Durability::Immediate,
-        vec![ModelOp::Put {
-            table: String::from("kv"),
-            row: blob_row(2, "touched_early", "winner_value"),
-        }],
+        vec![op_put("kv", blob_row(2, "touched_early", "winner_value"))],
         None,
     )
     .unwrap();
     for i in 0..261i64 {
-        let mut w = db.begin_write().unwrap();
         let row = blob_row(100 + (i % 8), "churn", &format!("v_{i}"));
-        w.put("kv", row.clone()).unwrap();
-        oracle.stage_commit(vec![ModelOp::Put {
-            table: String::from("kv"),
-            row,
-        }]);
-        let seq = w.commit().unwrap();
-        oracle.confirm_staged(seq, Durability::Immediate);
+        exec_tracked_write(
+            &db,
+            &mut oracle,
+            Durability::Immediate,
+            vec![op_put("kv", row)],
+            None,
+        )
+        .unwrap();
         if i == 120 {
-            // Flush mid-way so key 2 lives in B+Tree (not just MemTable) during fallback FCW check!
             db.flush_and_checkpoint().unwrap();
         }
     }
-
-    assert_eq!(
-        opt_conflict_deep.commit(),
-        Err(TxError::WriteConflict),
-        "FCW beyond 256-entry ConflictRing must still detect conflict on PK=2"
+    assert_eq!(opt_conflict_deep.commit(), Err(TxError::WriteConflict));
+    commit_opt_tracked(
+        opt_clean_deep,
+        &mut oracle,
+        Durability::Immediate,
+        vec![op_put("kv", r_disjoint)],
+        "opt_clean_deep",
     );
-    oracle.stage_commit(vec![ModelOp::Put {
-        table: String::from("kv"),
-        row: blob_row(999, "opt_disjoint", "should_succeed"),
-    }]);
-    let ok_seq = opt_clean_deep
-        .commit()
-        .expect("disjoint OptimisticTx beyond 256-entry ConflictRing must commit cleanly");
-    oracle.confirm_staged(ok_seq, Durability::Immediate);
-
-    // `pinned_snap1` MUST STILL see exact seq 1 after 260+ commits & flushes!
     oracle.assert_snapshot_matches(&pinned_snap1, 1, "mvcc_pin1_after_265_commits");
 
-    // 4b. Create & drop an ephemeral table while `pinned_snap1` is still active; verify DDL SI!
     exec_tracked_write(
         &db,
         &mut oracle,
         Durability::Immediate,
         vec![
-            ModelOp::CreateTable {
-                name: String::from("temp_ddl"),
-                columns: users_cols(),
-                pk_cols: vec![0],
-            },
-            ModelOp::Put {
-                table: String::from("temp_ddl"),
-                row: user_row(1, Some("ephemeral"), Some(1.0)),
-            },
+            op_create_table("temp_ddl", users_cols(), vec![0]),
+            op_put("temp_ddl", user_row(1, Some("ephemeral"), Some(1.0))),
         ],
         None,
     )
@@ -1490,31 +1244,24 @@ pub fn run_mvcc_si_fcw_and_space_leak_campaign() {
         &db,
         &mut oracle,
         Durability::Immediate,
-        vec![ModelOp::DropTable {
-            name: String::from("temp_ddl"),
-        }],
+        vec![op_drop_table("temp_ddl")],
         None,
     )
     .unwrap();
     oracle.assert_snapshot_matches(&mid_ddl_snap, mid_ddl_seq, "mvcc_mid_ddl_after_drop");
     oracle.assert_snapshot_matches(&pinned_snap1, 1, "mvcc_pin1_after_ddl_drop");
-    drop(mid_ddl_snap);
-    drop(pinned_snap1);
+    drop((mid_ddl_snap, pinned_snap1));
 
-    // 5. Now with zero active snapshots, `compact_all` + `close` MUST reclaim all obsolete VLogs,
-    //    `PendingFree` pages, and retired files with ZERO space or file leaks!
     assert_eq!(db.status().active_snapshots, 0);
     db.compact_all().unwrap();
     oracle.mark_durable_up_to(oracle.head_seq());
     ShadowOracle::assert_zero_leaks(&db, &vfs, true, "mvcc_final_clean");
-
     let final_rtx = Arc::new(db.begin_read().unwrap());
     oracle.assert_snapshot_matches(&final_rtx, oracle.head_seq(), "mvcc_final_read");
     drop(final_rtx);
 
     db.close().unwrap();
     drop(db);
-
     let ro = open_ro(&vfs).unwrap();
     oracle.verify_and_adopt_recovery(&ro, "mvcc_final_ro");
     ShadowOracle::assert_zero_leaks(&ro, &vfs, true, "mvcc_final_ro_leaks");
@@ -1524,15 +1271,8 @@ pub fn run_mvcc_si_fcw_and_space_leak_campaign() {
 // Campaign 5: Targeted ACID, Fault, Rollover & Security Invariants
 // ============================================================================
 
-/// Covers key deterministic storage fault-injection scenarios:
-/// 1. `DropTable` + flush + reopen + `compact_all()` (purges dropped table & still compacts higher tids).
-/// 2. `ENOSPC` during `flush_and_checkpoint()` and `compact_all()` (clean abort, no desync/orphans).
-/// 3. `FsyncGate` on `CURRENT`, `MANIFEST-`, `INDEX-`, `VLOG-`, `WAL-`, and `SyncDir`.
-/// 4. `Immediate` <-> `Buffered` durability mode switching across reopens.
-/// 5. `DbTableSource` snapshot-pinned-before-flush `ExactEmpty` handling.
-/// 6. Aggressive `MANIFEST` & `VLOG` rollover under power-loss crashes.
 pub fn run_acid_fault_and_rollover_campaign() {
-    // 1. DropTable + flush + reopen + compact_all() must purge dropped table & compact higher tid.
+    // 1. DropTable + flush + reopen + compact_all() purges dropped table & compacts higher tid.
     {
         let vfs = Arc::new(SimVfs::new(0xD801_0001));
         let opts = compact_opts(0xD801_0001, Durability::Immediate);
@@ -1543,28 +1283,14 @@ pub fn run_acid_fault_and_rollover_campaign() {
             &mut oracle,
             Durability::Immediate,
             vec![
-                ModelOp::CreateTable {
-                    name: String::from("dropped_tbl"),
-                    columns: blobs_cols(),
-                    pk_cols: vec![0],
-                },
-                ModelOp::CreateTable {
-                    name: String::from("live_tbl"),
-                    columns: users_cols(),
-                    pk_cols: vec![0],
-                },
-                ModelOp::Put {
-                    table: String::from("dropped_tbl"),
-                    row: blob_row(1, "v", &large_payload("drop_me", 900)),
-                },
-                ModelOp::Put {
-                    table: String::from("dropped_tbl"),
-                    row: blob_row(2, "s", "inline"),
-                },
-                ModelOp::Put {
-                    table: String::from("live_tbl"),
-                    row: user_row(1, Some("keep1"), Some(1.0)),
-                },
+                op_create_table("dropped_tbl", blobs_cols(), vec![0]),
+                op_create_table("live_tbl", users_cols(), vec![0]),
+                op_put(
+                    "dropped_tbl",
+                    blob_row(1, "v", &large_payload("drop_me", 900)),
+                ),
+                op_put("dropped_tbl", blob_row(2, "s", "inline")),
+                op_put("live_tbl", user_row(1, Some("keep1"), Some(1.0))),
             ],
             None,
         )
@@ -1575,13 +1301,8 @@ pub fn run_acid_fault_and_rollover_campaign() {
             &mut oracle,
             Durability::Immediate,
             vec![
-                ModelOp::Put {
-                    table: String::from("live_tbl"),
-                    row: user_row(2, Some("keep2"), Some(2.0)),
-                },
-                ModelOp::DropTable {
-                    name: String::from("dropped_tbl"),
-                },
+                op_put("live_tbl", user_row(2, Some("keep2"), Some(2.0))),
+                op_drop_table("dropped_tbl"),
             ],
             None,
         )
@@ -1594,40 +1315,35 @@ pub fn run_acid_fault_and_rollover_campaign() {
         let db2 = reopen_rw(&vfs, opts).unwrap();
         oracle.verify_and_adopt_recovery(&db2, "drop_reopen");
         db2.compact_all().unwrap();
-        assert_eq!(db2.status().live_sty_segments, 1);
-        assert_eq!(db2.status().live_vlog_segments, 0);
+        assert_eq!(
+            (
+                db2.status().live_sty_segments,
+                db2.status().live_vlog_segments
+            ),
+            (1, 0)
+        );
         ShadowOracle::assert_zero_leaks(&db2, &vfs, true, "drop_reopen_compact");
         db2.close().unwrap();
     }
 
-    // 2. ENOSPC during flush_and_checkpoint() and compact_all() -> clean abort, Ready, zero desync.
+    // 2. ENOSPC during flush_and_checkpoint() and compact_all().
     {
         let vfs = Arc::new(SimVfs::new(0xD801_0002));
-        let opts = compact_opts(0xD801_0002, Durability::Immediate);
         let mut oracle = ShadowOracle::new();
-        let db = open_rw(&vfs, opts).unwrap();
+        let db = open_rw(&vfs, compact_opts(0xD801_0002, Durability::Immediate)).unwrap();
         exec_tracked_write(
             &db,
             &mut oracle,
             Durability::Immediate,
             vec![
-                ModelOp::CreateTable {
-                    name: String::from("t"),
-                    columns: users_cols(),
-                    pk_cols: vec![0],
-                },
-                ModelOp::Put {
-                    table: String::from("t"),
-                    row: user_row(1, Some("a"), Some(1.0)),
-                },
+                op_create_table("t", users_cols(), vec![0]),
+                op_put("t", user_row(1, Some("a"), Some(1.0))),
             ],
             None,
         )
         .unwrap();
 
-        // Trigger ENOSPC during flush_and_checkpoint().
-        let cur = vfs.total_volatile_bytes();
-        vfs.set_byte_quota(Some(cur + 64));
+        vfs.set_byte_quota(Some(vfs.total_volatile_bytes() + 64));
         assert!(matches!(
             db.flush_and_checkpoint(),
             Err(DbError::Io(IoError::StorageFull))
@@ -1637,23 +1353,18 @@ pub fn run_acid_fault_and_rollover_campaign() {
         db.flush_and_checkpoint().unwrap();
         oracle.mark_durable_up_to(oracle.head_seq());
 
-        // Second segment so compact_all() has real merge work, then fail compact_all() with ENOSPC.
         exec_tracked_write(
             &db,
             &mut oracle,
             Durability::Immediate,
-            vec![ModelOp::Put {
-                table: String::from("t"),
-                row: user_row(2, Some("b"), Some(2.0)),
-            }],
+            vec![op_put("t", user_row(2, Some("b"), Some(2.0)))],
             None,
         )
         .unwrap();
         db.flush_and_checkpoint().unwrap();
         oracle.mark_durable_up_to(oracle.head_seq());
 
-        let cur2 = vfs.total_volatile_bytes();
-        vfs.set_byte_quota(Some(cur2 + 64));
+        vfs.set_byte_quota(Some(vfs.total_volatile_bytes() + 64));
         assert!(matches!(
             db.compact_all(),
             Err(DbError::Io(IoError::StorageFull))
@@ -1665,13 +1376,13 @@ pub fn run_acid_fault_and_rollover_campaign() {
         db.close().unwrap();
     }
 
-    // 3. FsyncGate on CURRENT, MANIFEST-, INDEX-, VLOG-, and SyncDir -> ALL must poison engine!
-    for (idx, (op_kind, prefix, trigger_action)) in [
-        (OpKind::SyncData, Some("CURRENT"), "flush"),
-        (OpKind::SyncData, Some("MANIFEST-"), "flush"),
-        (OpKind::SyncData, Some("INDEX-"), "flush"),
-        (OpKind::SyncData, Some("VLOG-"), "vlog_put"),
-        (OpKind::SyncDir, None, "flush"),
+    // 3. FsyncGate on CURRENT, MANIFEST-, INDEX-, VLOG-, and SyncDir.
+    for (idx, (op_kind, prefix, is_vlog)) in [
+        (OpKind::SyncData, Some("CURRENT"), false),
+        (OpKind::SyncData, Some("MANIFEST-"), false),
+        (OpKind::SyncData, Some("INDEX-"), false),
+        (OpKind::SyncData, Some("VLOG-"), true),
+        (OpKind::SyncDir, None, false),
     ]
     .into_iter()
     .enumerate()
@@ -1686,15 +1397,8 @@ pub fn run_acid_fault_and_rollover_campaign() {
             &mut oracle,
             Durability::Immediate,
             vec![
-                ModelOp::CreateTable {
-                    name: String::from("t"),
-                    columns: blobs_cols(),
-                    pk_cols: vec![0],
-                },
-                ModelOp::Put {
-                    table: String::from("t"),
-                    row: blob_row(1, "init", "small"),
-                },
+                op_create_table("t", blobs_cols(), vec![0]),
+                op_put("t", blob_row(1, "init", "small")),
             ],
             None,
         )
@@ -1706,42 +1410,36 @@ pub fn run_acid_fault_and_rollover_campaign() {
         }
         vfs.push_fault_rule(rule);
 
-        let res = if trigger_action == "vlog_put" {
-            exec_tracked_write(
-                &db,
-                &mut oracle,
-                Durability::Immediate,
-                vec![ModelOp::Put {
-                    table: String::from("t"),
-                    row: blob_row(2, "big", &large_payload("fsync_vlog", 1000)),
-                }],
-                None,
-            )
-            .map(|_| ())
-            .map_err(|e| match e {
-                TxError::IoPoisoned => DbError::IoPoisoned,
-                TxError::Db(d) => d,
-                _ => DbError::InvalidArgument("other"),
-            })
+        if is_vlog {
+            assert_eq!(
+                exec_tracked_write(
+                    &db,
+                    &mut oracle,
+                    Durability::Immediate,
+                    vec![op_put(
+                        "t",
+                        blob_row(2, "big", &large_payload("fsync_vlog", 1000))
+                    )],
+                    None,
+                ),
+                Err(TxError::IoPoisoned)
+            );
         } else {
-            db.flush_and_checkpoint().map(|_| ())
-        };
-        assert_eq!(
-            res,
-            Err(DbError::IoPoisoned),
-            "FsyncGate on ({op_kind:?}, {prefix:?}) must return IoPoisoned"
-        );
+            assert_eq!(db.flush_and_checkpoint(), Err(DbError::IoPoisoned));
+        }
         assert_eq!(db.state(), EngineState::IoPoisoned);
         drop(db);
-
-        let ctx = format!("fsyncgate_{op_kind:?}_{prefix:?}");
-        let db2 = reopen_after_fault_or_crash(&vfs, &opts, &mut oracle, &ctx);
-        db2.close().unwrap();
+        reopen_after_fault_or_crash(
+            &vfs,
+            &opts,
+            &mut oracle,
+            &format!("fsyncgate_{op_kind:?}_{prefix:?}"),
+        )
+        .close()
+        .unwrap();
     }
 
-    // 4. Immediate <-> Buffered reopen switching:
-    //    (a) Immediate -> reopen Buffered -> ReorderSubset crash -> recovers cleanly.
-    //    (b) Buffered -> reopen Immediate -> interior WAL bit-rot -> CorruptWalInterior.
+    // 4. Immediate <-> Buffered reopen switching.
     {
         let vfs = Arc::new(SimVfs::new(0xD801_0200));
         let imm = compact_opts(0xD801_0200, Durability::Immediate);
@@ -1752,15 +1450,8 @@ pub fn run_acid_fault_and_rollover_campaign() {
             &mut oracle,
             Durability::Immediate,
             vec![
-                ModelOp::CreateTable {
-                    name: String::from("t"),
-                    columns: users_cols(),
-                    pk_cols: vec![0],
-                },
-                ModelOp::Put {
-                    table: String::from("t"),
-                    row: user_row(1, Some("imm"), Some(1.0)),
-                },
+                op_create_table("t", users_cols(), vec![0]),
+                op_put("t", user_row(1, Some("imm"), Some(1.0))),
             ],
             None,
         )
@@ -1769,56 +1460,31 @@ pub fn run_acid_fault_and_rollover_campaign() {
         drop(db);
 
         let db_buf = reopen_rw(&vfs, compact_opts(0xD801_0200, Durability::Buffered)).unwrap();
-        exec_tracked_write(
-            &db_buf,
-            &mut oracle,
-            Durability::Buffered,
-            vec![ModelOp::Put {
-                table: String::from("t"),
-                row: user_row(2, Some("buf1"), Some(2.0)),
-            }],
-            None,
-        )
-        .unwrap();
-        exec_tracked_write(
-            &db_buf,
-            &mut oracle,
-            Durability::Buffered,
-            vec![ModelOp::Put {
-                table: String::from("t"),
-                row: user_row(3, Some("buf2"), Some(3.0)),
-            }],
-            None,
-        )
-        .unwrap();
+        for (id, nm) in [(2, "buf1"), (3, "buf2")] {
+            exec_tracked_write(
+                &db_buf,
+                &mut oracle,
+                Durability::Buffered,
+                vec![op_put("t", user_row(id, Some(nm), Some(id as f64)))],
+                None,
+            )
+            .unwrap();
+        }
         vfs.simulate_power_loss_with_policy(0x9999, CrashPolicy::ReorderSubset);
         drop(db_buf);
 
         let db_imm = reopen_rw(&vfs, imm).unwrap();
         oracle.verify_and_adopt_recovery(&db_imm, "buffered_to_immediate_reopen");
-        // Write 2 Immediate WAL records and verify interior corruption is NOW strictly rejected!
-        exec_tracked_write(
-            &db_imm,
-            &mut oracle,
-            Durability::Immediate,
-            vec![ModelOp::Put {
-                table: String::from("t"),
-                row: user_row(10, Some("strict1"), Some(10.0)),
-            }],
-            None,
-        )
-        .unwrap();
-        exec_tracked_write(
-            &db_imm,
-            &mut oracle,
-            Durability::Immediate,
-            vec![ModelOp::Put {
-                table: String::from("t"),
-                row: user_row(11, Some("strict2"), Some(11.0)),
-            }],
-            None,
-        )
-        .unwrap();
+        for (id, nm) in [(10, "strict1"), (11, "strict2")] {
+            exec_tracked_write(
+                &db_imm,
+                &mut oracle,
+                Durability::Immediate,
+                vec![op_put("t", user_row(id, Some(nm), Some(id as f64)))],
+                None,
+            )
+            .unwrap();
+        }
         drop(db_imm);
 
         let wal = vfs
@@ -1834,23 +1500,15 @@ pub fn run_acid_fault_and_rollover_campaign() {
     // 5. DbTableSource snapshot-pinned-before-flush ExactEmpty handling.
     {
         let vfs = Arc::new(SimVfs::new(0xD801_0300));
-        let opts = compact_opts(0xD801_0300, Durability::Immediate);
         let mut oracle = ShadowOracle::new();
-        let db = open_rw(&vfs, opts).unwrap();
+        let db = open_rw(&vfs, compact_opts(0xD801_0300, Durability::Immediate)).unwrap();
         exec_tracked_write(
             &db,
             &mut oracle,
             Durability::Immediate,
             vec![
-                ModelOp::CreateTable {
-                    name: String::from("t"),
-                    columns: users_cols(),
-                    pk_cols: vec![0],
-                },
-                ModelOp::Put {
-                    table: String::from("t"),
-                    row: user_row(1, Some("pre_flush"), Some(1.0)),
-                },
+                op_create_table("t", users_cols(), vec![0]),
+                op_put("t", user_row(1, Some("pre_flush"), Some(1.0))),
             ],
             None,
         )
@@ -1858,13 +1516,12 @@ pub fn run_acid_fault_and_rollover_campaign() {
         let pinned_before_flush = Arc::new(db.begin_read().unwrap());
         db.flush_and_checkpoint().unwrap();
         oracle.mark_durable_up_to(oracle.head_seq());
-        // Oracle Access Path E opens DbTableSource AFTER flush on the pre-flush ReadTx!
         oracle.assert_snapshot_matches(&pinned_before_flush, 1, "pinned_before_flush_sql");
         drop(pinned_before_flush);
         db.close().unwrap();
     }
 
-    // 6. Aggressive MANIFEST & VLOG rollover under TearAllUnsynced + DropAllUnsynced crashes!
+    // 6. Aggressive MANIFEST & VLOG rollover under TearAllUnsynced + DropAllUnsynced crashes.
     for (pidx, policy) in [CrashPolicy::DropAllUnsynced, CrashPolicy::TearAllUnsynced]
         .into_iter()
         .enumerate()
@@ -1872,19 +1529,14 @@ pub fn run_acid_fault_and_rollover_campaign() {
         let seed = 0xD801_0400 + pidx as u64;
         let vfs = Arc::new(SimVfs::new(seed));
         let mut opts = compact_opts(seed, Durability::Immediate);
-        opts.manifest_rollover_bytes = 256; // triggers MANIFEST rollover on every checkpoint!
-        opts.vlog_rollover_bytes = 2048; // triggers VLOG rollover every ~2 large rows!
+        (opts.manifest_rollover_bytes, opts.vlog_rollover_bytes) = (256, 2048);
         let mut oracle = ShadowOracle::new();
         let mut db = open_rw(&vfs, opts.clone()).unwrap();
         exec_tracked_write(
             &db,
             &mut oracle,
             Durability::Immediate,
-            vec![ModelOp::CreateTable {
-                name: String::from("b"),
-                columns: blobs_cols(),
-                pk_cols: vec![0],
-            }],
+            vec![op_create_table("b", blobs_cols(), vec![0])],
             None,
         )
         .unwrap();
@@ -1894,18 +1546,18 @@ pub fn run_acid_fault_and_rollover_campaign() {
                 &mut oracle,
                 Durability::Immediate,
                 vec![
-                    ModelOp::Put {
-                        table: String::from("b"),
-                        row: blob_row(round * 2, "r", &large_payload(&format!("v{round}a"), 1200)),
-                    },
-                    ModelOp::Put {
-                        table: String::from("b"),
-                        row: blob_row(
+                    op_put(
+                        "b",
+                        blob_row(round * 2, "r", &large_payload(&format!("v{round}a"), 1200)),
+                    ),
+                    op_put(
+                        "b",
+                        blob_row(
                             round * 2 + 1,
                             "r",
                             &large_payload(&format!("v{round}b"), 1200),
                         ),
-                    },
+                    ),
                 ],
                 None,
             )
@@ -1933,110 +1585,51 @@ pub fn run_acid_fault_and_rollover_campaign() {
 // Campaign 6: Secondary Unique & Non-Unique Index Concurrency, SQL & MVCC GC
 // ============================================================================
 
-/// Stresses `PageDomain::SecIdx` across:
-/// 1. SQL NULL-distinct uniqueness, self-upsert, key-change freeing, delete-then-reinsert,
-///    savepoint rollback after `UniqueViolation`, and `CreateIndex` backfill collision rejection.
-/// 2. Concurrent `OptimisticTx` unique-constraint races (disjoint PKs, update skew, delete-vs-insert)
-///    across MemTable, flush, and compaction boundaries.
-/// 3. MVCC Snapshot Isolation for `get_by_index` & SQL `WHERE` across `DropIndex` + `compact_all`,
-///    plus zero leaked `SecIdx` pages after snapshot release + purge + reopen.
 pub fn run_secidx_concurrency_and_unique_campaign() {
     let vfs = Arc::new(SimVfs::new(0x5EC1_0001));
     let opts = compact_opts(0x5EC1_0001, Durability::Immediate);
     let mut oracle = ShadowOracle::new();
     let db = open_rw(&vfs, opts.clone()).unwrap();
-
-    // 1. Create table with composite & single-col columns, insert initial rows with duplicate
-    //    email to verify CreateIndex(Unique) aborts cleanly before WAL write.
-    let emp_cols = vec![
-        col("id", LogicalType::Int64, false),
-        col("email", LogicalType::Utf8, true),
-        col("dept", LogicalType::Utf8, true),
-        col("rank", LogicalType::Int64, true),
-    ];
-    let emp = |id: i64, email: Option<&str>, dept: Option<&str>, rank: Option<i64>| {
-        vec![
-            ScalarValue::Int64(id),
-            email.map_or(ScalarValue::Null, |s| ScalarValue::Utf8(String::from(s))),
-            dept.map_or(ScalarValue::Null, |s| ScalarValue::Utf8(String::from(s))),
-            rank.map_or(ScalarValue::Null, ScalarValue::Int64),
-        ]
-    };
+    fn uq_err<T>(idx: &str) -> Result<T, TxError> {
+        Err(TxError::UniqueViolation {
+            index: String::from(idx),
+        })
+    }
 
     exec_tracked_write(
         &db,
         &mut oracle,
         Durability::Immediate,
         vec![
-            ModelOp::CreateTable {
-                name: String::from("emp"),
-                columns: emp_cols,
-                pk_cols: vec![0],
-            },
-            ModelOp::Put {
-                table: String::from("emp"),
-                row: emp(1, Some("dup@x.com"), Some("eng"), Some(1)),
-            },
-            ModelOp::Put {
-                table: String::from("emp"),
-                row: emp(2, Some("dup@x.com"), Some("eng"), Some(2)),
-            },
+            op_create_table("emp", emp_cols(true), vec![0]),
+            op_put("emp", emp(1, Some("dup@x.com"), Some("eng"), Some(1))),
+            op_put("emp", emp(2, Some("dup@x.com"), Some("eng"), Some(2))),
         ],
         None,
     )
     .unwrap();
-
-    // Populated-table CreateIndex(Unique) with duplicate -> UniqueViolation, zero WAL side effects.
     assert_eq!(
         db.create_index("emp", "uq_email", vec![1], IndexKind::Unique),
-        Err(TxError::UniqueViolation {
-            index: String::from("uq_email")
-        })
+        uq_err("uq_email")
     );
     assert_eq!(db.status().published_commit_seq, 1);
 
-    // Fix duplicate, add multiple NULLs (SQL NULL-distinct), then create Unique + Secondary + Composite Unique.
     exec_tracked_write(
         &db,
         &mut oracle,
         Durability::Immediate,
         vec![
-            ModelOp::Put {
-                table: String::from("emp"),
-                row: emp(2, Some("bob@x.com"), Some("eng"), Some(2)),
-            },
-            ModelOp::Put {
-                table: String::from("emp"),
-                row: emp(3, None, Some("ops"), None),
-            },
-            ModelOp::Put {
-                table: String::from("emp"),
-                row: emp(4, None, Some("ops"), None),
-            },
-            ModelOp::CreateIndex {
-                table: String::from("emp"),
-                name: String::from("uq_email"),
-                cols: vec![1],
-                kind: IndexKind::Unique,
-            },
-            ModelOp::CreateIndex {
-                table: String::from("emp"),
-                name: String::from("idx_dept"),
-                cols: vec![2],
-                kind: IndexKind::Secondary,
-            },
-            ModelOp::CreateIndex {
-                table: String::from("emp"),
-                name: String::from("uq_dept_rank"),
-                cols: vec![2, 3],
-                kind: IndexKind::Unique,
-            },
+            op_put("emp", emp(2, Some("bob@x.com"), Some("eng"), Some(2))),
+            op_put("emp", emp(3, None, Some("ops"), None)),
+            op_put("emp", emp(4, None, Some("ops"), None)),
+            op_create_index("emp", "uq_email", vec![1], IndexKind::Unique),
+            op_create_index("emp", "idx_dept", vec![2], IndexKind::Secondary),
+            op_create_index("emp", "uq_dept_rank", vec![2, 3], IndexKind::Unique),
         ],
         None,
     )
     .unwrap();
 
-    // Eager WriteTx::put UniqueViolation + savepoint cleanliness + self-upsert + key-change reuse.
     {
         let mut w = db.begin_write().unwrap();
         let bad_row = emp(5, Some("bob@x.com"), Some("sales"), Some(1));
@@ -2044,158 +1637,115 @@ pub fn run_secidx_concurrency_and_unique_campaign() {
             oracle.latest_snapshot().check_unique_put("emp", &bad_row),
             Some(String::from("uq_email"))
         );
-        assert_eq!(
-            w.put("emp", bad_row),
-            Err(TxError::UniqueViolation {
-                index: String::from("uq_email")
-            })
-        );
-        // Self-upsert keeping same email & changing dept/rank succeeds.
+        assert_eq!(w.put("emp", bad_row), uq_err("uq_email"));
         let r1 = emp(1, Some("dup@x.com"), Some("eng"), Some(10));
         w.put("emp", r1.clone()).unwrap();
-        // Savepoint -> change PK=2 email to "bob2@x.com", reuse "bob@x.com" on PK=5 -> rollback!
         let sp = w.savepoint();
         w.put("emp", emp(2, Some("bob2@x.com"), Some("eng"), Some(2)))
             .unwrap();
         w.put("emp", emp(5, Some("bob@x.com"), Some("sales"), Some(1)))
             .unwrap();
         w.rollback_to(sp);
-        // After rollback, "bob@x.com" is owned by PK=2 again!
         assert_eq!(
             w.put("emp", emp(5, Some("bob@x.com"), Some("sales"), Some(1))),
-            Err(TxError::UniqueViolation {
-                index: String::from("uq_email")
-            })
+            uq_err("uq_email")
         );
-        // Composite unique with one NULL column (SQL NULL-distinct) succeeds twice!
-        let r5 = emp(5, Some("erin@x.com"), Some("eng"), None);
-        let r6 = emp(6, Some("frank@x.com"), Some("eng"), None);
+        let (r5, r6) = (
+            emp(5, Some("erin@x.com"), Some("eng"), None),
+            emp(6, Some("frank@x.com"), Some("eng"), None),
+        );
         w.put("emp", r5.clone()).unwrap();
         w.put("emp", r6.clone()).unwrap();
         oracle.stage_commit(vec![
-            ModelOp::Put {
-                table: String::from("emp"),
-                row: r1,
-            },
-            ModelOp::Put {
-                table: String::from("emp"),
-                row: r5,
-            },
-            ModelOp::Put {
-                table: String::from("emp"),
-                row: r6,
-            },
+            op_put("emp", r1),
+            op_put("emp", r5),
+            op_put("emp", r6),
         ]);
         let seq = w.commit().unwrap();
         oracle.confirm_staged(seq, Durability::Immediate);
     }
 
     let snap_pre_race = Arc::new(db.begin_read().unwrap());
-    let snap_pre_seq = snap_pre_race.read_seq();
-    oracle.assert_snapshot_matches(&snap_pre_race, snap_pre_seq, "secidx_pre_race_mem");
+    oracle.assert_snapshot_matches(
+        &snap_pre_race,
+        snap_pre_race.read_seq(),
+        "secidx_pre_race_mem",
+    );
 
-    // 2. Concurrent OptimisticTx Race A (MemTable): disjoint PKs inserting same unique key!
-    {
-        let mut t1 = db.begin_optimistic_tx().unwrap();
-        let mut t2 = db.begin_optimistic_tx().unwrap();
-        let row_t1 = emp(101, Some("race_mem@x.com"), Some("eng"), Some(101));
-        let row_t2 = emp(102, Some("race_mem@x.com"), Some("ops"), Some(102));
-        t1.put("emp", row_t1.clone()).unwrap();
-        t2.put("emp", row_t2).unwrap();
-
-        oracle.stage_commit(vec![ModelOp::Put {
-            table: String::from("emp"),
-            row: row_t1,
-        }]);
-        let s1 = t1.commit().expect("first optimistic unique insert wins");
-        oracle.confirm_staged(s1, Durability::Immediate);
-
-        assert_eq!(
-            t2.commit(),
-            Err(TxError::UniqueViolation {
-                index: String::from("uq_email")
-            }),
-            "second overlapping OptimisticTx with disjoint PK & same unique key must fail with UniqueViolation"
+    // Race A (MemTable) & Race B (flushed B+Tree): disjoint PKs racing on the same unique key.
+    for (flushed, r1, r2, label) in [
+        (
+            false,
+            emp(101, Some("race_mem@x.com"), Some("eng"), Some(101)),
+            emp(102, Some("race_mem@x.com"), Some("ops"), Some(102)),
+            "race_mem",
+        ),
+        (
+            true,
+            emp(5, Some("moved@x.com"), Some("eng"), Some(50)),
+            emp(6, Some("moved@x.com"), Some("eng"), Some(60)),
+            "race_bt",
+        ),
+    ] {
+        if flushed {
+            db.flush_and_checkpoint().unwrap();
+            oracle.mark_durable_up_to(oracle.head_seq());
+        }
+        let (mut t1, mut t2) = (
+            db.begin_optimistic_tx().unwrap(),
+            db.begin_optimistic_tx().unwrap(),
         );
-    }
-
-    // Flush to PageDomain::SecIdx B+Tree + SEG-*.sty, then run Races B & C across flushed B+Tree!
-    db.flush_and_checkpoint().unwrap();
-    oracle.mark_durable_up_to(oracle.head_seq());
-
-    // Race B (flushed B+Tree): update skew where two disjoint PKs move onto the same unique key.
-    {
-        let mut t1 = db.begin_optimistic_tx().unwrap();
-        let mut t2 = db.begin_optimistic_tx().unwrap();
-        let r1 = emp(5, Some("moved@x.com"), Some("eng"), Some(50));
-        let r2 = emp(6, Some("moved@x.com"), Some("eng"), Some(60));
         t1.put("emp", r1.clone()).unwrap();
         t2.put("emp", r2).unwrap();
-
-        oracle.stage_commit(vec![ModelOp::Put {
-            table: String::from("emp"),
-            row: r1,
-        }]);
-        let s1 = t1.commit().unwrap();
-        oracle.confirm_staged(s1, Durability::Immediate);
-        assert_eq!(
-            t2.commit(),
-            Err(TxError::UniqueViolation {
-                index: String::from("uq_email")
-            })
+        commit_opt_tracked(
+            t1,
+            &mut oracle,
+            Durability::Immediate,
+            vec![op_put("emp", r1)],
+            label,
         );
+        assert_eq!(t2.commit(), uq_err("uq_email"));
     }
 
-    // Race C (flushed B+Tree): delete-vs-insert race on "bob@x.com" (owned by PK=2).
-    // C1: insert commits first while PK=2 still alive -> UniqueViolation.
+    // Race C: delete-vs-insert on "bob@x.com" (owned by PK=2).
     {
         let mut t_ins = db.begin_optimistic_tx().unwrap();
         t_ins
             .put("emp", emp(200, Some("bob@x.com"), Some("ops"), Some(200)))
             .unwrap();
-        assert_eq!(
-            t_ins.commit(),
-            Err(TxError::UniqueViolation {
-                index: String::from("uq_email")
-            })
+        assert_eq!(t_ins.commit(), uq_err("uq_email"));
+
+        let (mut t_del, mut t_ins2) = (
+            db.begin_optimistic_tx().unwrap(),
+            db.begin_optimistic_tx().unwrap(),
+        );
+        t_del.delete("emp", &[s_i64(2)]).unwrap();
+        let r_ins = emp(201, Some("bob@x.com"), Some("ops"), Some(201));
+        t_ins2.put("emp", r_ins.clone()).unwrap();
+        commit_opt_tracked(
+            t_del,
+            &mut oracle,
+            Durability::Immediate,
+            vec![op_del("emp", vec![s_i64(2)])],
+            "race_c_del",
+        );
+        commit_opt_tracked(
+            t_ins2,
+            &mut oracle,
+            Durability::Immediate,
+            vec![op_put("emp", r_ins)],
+            "race_c_ins",
         );
     }
-    // C2: t_del deletes PK=2 and commits BEFORE t_ins (started at same S_snap) commits -> t_ins succeeds!
-    {
-        let mut t_del = db.begin_optimistic_tx().unwrap();
-        let mut t_ins = db.begin_optimistic_tx().unwrap();
-        t_del.delete("emp", &[ScalarValue::Int64(2)]).unwrap();
-        let r_ins = emp(201, Some("bob@x.com"), Some("ops"), Some(201));
-        t_ins.put("emp", r_ins.clone()).unwrap();
 
-        oracle.stage_commit(vec![ModelOp::Delete {
-            table: String::from("emp"),
-            pk: vec![ScalarValue::Int64(2)],
-        }]);
-        let s1 = t_del.commit().unwrap();
-        oracle.confirm_staged(s1, Durability::Immediate);
-
-        oracle.stage_commit(vec![ModelOp::Put {
-            table: String::from("emp"),
-            row: r_ins,
-        }]);
-        let s2 = t_ins
-            .commit()
-            .expect("insert after concurrent delete freed unique key must commit cleanly");
-        oracle.confirm_staged(s2, Durability::Immediate);
-    }
-
-    // Verify P4 WAL redo preserves SecIdx entries cleanly across crash without flush!
     let pre_crash_rtx = Arc::new(db.begin_read().unwrap());
     oracle.assert_snapshot_matches(&pre_crash_rtx, oracle.head_seq(), "secidx_pre_crash");
-    drop(pre_crash_rtx);
-    drop(snap_pre_race);
+    drop((pre_crash_rtx, snap_pre_race));
 
     vfs.simulate_power_loss_with_policy(0x5EC1_C0DE, CrashPolicy::DropAllUnsynced);
     drop(db);
     let db2 = reopen_after_fault_or_crash(&vfs, &opts, &mut oracle, "secidx_wal_redo_reopen");
 
-    // 3. Pin snapshot before DropIndex + flush + compaction -> verify SI then purge!
     let snap_before_drop = Arc::new(db2.begin_read().unwrap());
     let snap_before_drop_seq = snap_before_drop.read_seq();
     oracle.assert_snapshot_matches(
@@ -2209,16 +1759,12 @@ pub fn run_secidx_concurrency_and_unique_campaign() {
         &mut oracle,
         Durability::Immediate,
         vec![
-            ModelOp::DropIndex {
-                name: String::from("idx_dept"),
-            },
-            ModelOp::DropIndex {
-                name: String::from("uq_dept_rank"),
-            },
-            ModelOp::Put {
-                table: String::from("emp"),
-                row: emp(202, Some("post_drop@x.com"), Some("eng"), Some(10)),
-            },
+            op_drop_index("idx_dept"),
+            op_drop_index("uq_dept_rank"),
+            op_put(
+                "emp",
+                emp(202, Some("post_drop@x.com"), Some("eng"), Some(10)),
+            ),
         ],
         None,
     )
@@ -2226,8 +1772,6 @@ pub fn run_secidx_concurrency_and_unique_campaign() {
     db2.flush_and_checkpoint().unwrap();
     oracle.mark_durable_up_to(oracle.head_seq());
     db2.compact_all().unwrap();
-
-    // Pinned snapshot MUST still see dropped indexes & exact rows via get_by_index + SQL!
     oracle.assert_snapshot_matches(
         &snap_before_drop,
         snap_before_drop_seq,
@@ -2235,7 +1779,6 @@ pub fn run_secidx_concurrency_and_unique_campaign() {
     );
     drop(snap_before_drop);
 
-    // Now compact_all with 0 pinned snapshots -> purges dropped index prefixes & reclaims SecIdx pages!
     db2.compact_all().unwrap();
     ShadowOracle::assert_zero_leaks(&db2, &vfs, true, "secidx_final_clean");
     let final_rtx = Arc::new(db2.begin_read().unwrap());
@@ -2244,89 +1787,48 @@ pub fn run_secidx_concurrency_and_unique_campaign() {
     db2.close().unwrap();
 }
 
-/// Covers secondary-index ID persistence, pending DDL, concurrent MVCC GC, and `ENOSPC` atomicity:
-/// - `next_index_id` persisted across `DropIndex` + manifest rollover + reopen (no ID reuse).
-/// - `persist_superblock_flip(..., ckpt = None)` (compaction / `dur_changed`) with pending DDL.
-/// - Multi-threaded concurrent `begin_read` + flush/compaction/VLog-GC stress (zero UAF).
-/// - Unflushed MemTable VLog/SecIdx safety + reopened VLog-only dropped table purge.
-/// - `ENOSPC` atomicity on `tables_mvcc`/`indexes_mvcc` + cross-table `indexes_mvcc` preservation.
-/// - `ReadTx::get_by_index` scalar type/scale/unit validation (`SchemaMismatch`).
-/// - Unique overlay index scaling, delete+reinsert, and multi-unique-index atomicity.
-/// - Concurrent `OptimisticTx::create_index` same-name conflict -> `TxError::WriteConflict`.
-/// - `put_batch` statement atomicity via savepoint/rollback on mid-batch `UniqueViolation`.
 pub fn run_index_id_ddl_mvcc_and_enospc_campaign() {
-    let emp_cols = || {
-        vec![
-            col("id", LogicalType::Int64, false),
-            col("email", LogicalType::Utf8, true),
-            col("tag", LogicalType::Utf8, true),
-        ]
-    };
-
-    // DropIndex + manifest rollover + reopen must NOT reuse index_id = 1!
+    // 1. DropIndex + manifest rollover + reopen must NOT reuse index_id = 1.
     {
         let vfs = Arc::new(SimVfs::new(0x8340_0001));
         let mut opts = compact_opts(0x8340_0001, Durability::Immediate);
-        opts.manifest_rollover_bytes = 1; // force rollover on every flush!
+        opts.manifest_rollover_bytes = 1;
         let db = open_rw(&vfs, opts.clone()).unwrap();
-        let mut w = db.begin_write().unwrap();
-        w.create_table("t1", emp_cols(), vec![0]).unwrap();
-        let iid1 = w
-            .create_index("t1", "i1", vec![1], IndexKind::Unique)
-            .unwrap();
-        assert_eq!(iid1, 1);
-        put_rows(
-            &mut w,
-            "t1",
-            [vec![
-                ScalarValue::Int64(10),
-                ScalarValue::Utf8(String::from("collide@x.com")),
-                ScalarValue::Utf8(String::from("a")),
-            ]],
-        );
-        w.commit().unwrap();
+        with_write(&db, |w| {
+            w.create_table("t1", emp_cols(false), vec![0]).unwrap();
+            assert_eq!(
+                w.create_index("t1", "i1", vec![1], IndexKind::Unique)
+                    .unwrap(),
+                1
+            );
+            w.put("t1", vec![s_i64(10), s_str("collide@x.com"), s_str("a")])
+                .unwrap();
+        });
         db.flush_and_checkpoint().unwrap();
-
         db.drop_index("i1").unwrap();
         db.flush_and_checkpoint().unwrap();
         db.close().unwrap();
         drop(db);
 
         let db2 = reopen_rw(&vfs, opts).unwrap();
-        let mut w2 = db2.begin_write().unwrap();
-        w2.create_table("t2", emp_cols(), vec![0]).unwrap();
-        w2.create_index("t2", "i2", vec![1], IndexKind::Unique)
-            .unwrap();
-        put_rows(
-            &mut w2,
-            "t2",
-            [vec![
-                ScalarValue::Int64(99),
-                ScalarValue::Utf8(String::from("collide@x.com")),
-                ScalarValue::Utf8(String::from("b")),
-            ]],
-        );
-        w2.commit().unwrap();
-        let i2_def = db2
+        with_write(&db2, |w| {
+            w.create_table("t2", emp_cols(false), vec![0]).unwrap();
+            w.create_index("t2", "i2", vec![1], IndexKind::Unique)
+                .unwrap();
+            w.put("t2", vec![s_i64(99), s_str("collide@x.com"), s_str("b")])
+                .unwrap();
+        });
+        let i2 = db2
             .list_indexes()
             .into_iter()
             .find(|i| i.name == "i2")
             .unwrap();
-        assert!(
-            i2_def.index_id >= 2,
-            "index_id reused after DropIndex + rollover + reopen: {}",
-            i2_def.index_id
-        );
+        assert!(i2.index_id >= 2, "index_id reused: {}", i2.index_id);
         let rtx = db2.begin_read().unwrap();
         let hits = rtx
-            .get_by_index(
-                "t2",
-                "i2",
-                &[ScalarValue::Utf8(String::from("collide@x.com"))],
-            )
+            .get_by_index("t2", "i2", &[s_str("collide@x.com")])
             .unwrap();
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0][0], ScalarValue::Int64(99));
+        assert_eq!((hits.len(), &hits[0][0]), (1, &s_i64(99)));
         drop(rtx);
         db2.verify().unwrap();
         db2.compact_all().unwrap();
@@ -2334,46 +1836,35 @@ pub fn run_index_id_ddl_mvcc_and_enospc_campaign() {
         db2.close().unwrap();
     }
 
-    // persist_superblock_flip(..., ckpt = None) via compact_table AND dur_changed with pending DDL.
+    // 2. persist_superblock_flip(..., ckpt = None) via compact_table AND dur_changed with pending DDL.
     {
         let vfs = Arc::new(SimVfs::new(0x8340_0002));
         let mut opts = compact_opts(0x8340_0002, Durability::Immediate);
-        opts.memtable_flush_bytes = 64 * 1024 * 1024;
-        opts.wal_checkpoint_bytes = 64 * 1024 * 1024;
-        opts.l0_compaction_trigger = 2;
-        opts.auto_maintenance_mult = 0;
+        (opts.memtable_flush_bytes, opts.wal_checkpoint_bytes) =
+            (64 * 1024 * 1024, 64 * 1024 * 1024);
         let db = open_rw(&vfs, opts.clone()).unwrap();
 
-        let mut w = db.begin_write().unwrap();
-        w.create_table("t0", users_cols(), vec![0]).unwrap();
-        w.put("t0", user_row(1, Some("a"), Some(1.0))).unwrap();
-        w.commit().unwrap();
+        with_write(&db, |w| {
+            w.create_table("t0", users_cols(), vec![0]).unwrap();
+            w.put("t0", user_row(1, Some("a"), Some(1.0))).unwrap();
+        });
         db.flush_and_checkpoint().unwrap();
-        let mut w = db.begin_write().unwrap();
-        w.put("t0", user_row(2, Some("b"), Some(2.0))).unwrap();
-        w.commit().unwrap();
+        with_write(&db, |w| {
+            w.put("t0", user_row(2, Some("b"), Some(2.0))).unwrap()
+        });
         db.flush_and_checkpoint().unwrap();
-
-        let mut w = db.begin_write().unwrap();
-        w.create_table("t_ddl", emp_cols(), vec![0]).unwrap();
-        w.create_index("t_ddl", "idx_ddl", vec![1], IndexKind::Unique)
+        with_write(&db, |w| {
+            w.create_table("t_ddl", emp_cols(false), vec![0]).unwrap();
+            w.create_index("t_ddl", "idx_ddl", vec![1], IndexKind::Unique)
+                .unwrap();
+            w.put(
+                "t_ddl",
+                vec![s_i64(1), s_str("ddl@x.com"), ScalarValue::Null],
+            )
             .unwrap();
-        w.put(
-            "t_ddl",
-            vec![
-                ScalarValue::Int64(1),
-                ScalarValue::Utf8(String::from("ddl@x.com")),
-                ScalarValue::Null,
-            ],
-        )
-        .unwrap();
-        w.commit().unwrap();
+        });
 
-        let cstats = db.step_maintenance(65_536).unwrap();
-        assert!(
-            cstats.merged_segments >= 2,
-            "expected t0 compaction during step_maintenance"
-        );
+        assert!(db.step_maintenance(65_536).unwrap().merged_segments >= 2);
         db.verify().unwrap();
 
         vfs.simulate_power_loss_with_policy(0x8340_C001, CrashPolicy::DropAllUnsynced);
@@ -2382,18 +1873,14 @@ pub fn run_index_id_ddl_mvcc_and_enospc_campaign() {
         ropts.durability = Durability::Buffered;
         let db2 = reopen_rw(&vfs, ropts.clone()).unwrap();
         db2.verify().unwrap();
-        let rtx = db2.begin_read().unwrap();
         assert_eq!(
-            rtx.get_by_index(
-                "t_ddl",
-                "idx_ddl",
-                &[ScalarValue::Utf8(String::from("ddl@x.com"))],
-            )
-            .unwrap()
-            .len(),
+            db2.begin_read()
+                .unwrap()
+                .get_by_index("t_ddl", "idx_ddl", &[s_str("ddl@x.com")])
+                .unwrap()
+                .len(),
             1
         );
-        drop(rtx);
 
         vfs.simulate_power_loss_with_policy(0x8340_C002, CrashPolicy::DropAllUnsynced);
         drop(db2);
@@ -2402,54 +1889,49 @@ pub fn run_index_id_ddl_mvcc_and_enospc_campaign() {
         db3.close().unwrap();
     }
 
-    // Multi-threaded concurrent begin_read + flush/compaction/VLog-GC stress (zero UAF!).
+    // 3. Multi-threaded concurrent begin_read + flush/compaction/VLog-GC stress.
     {
-        use std::sync::atomic::{AtomicBool, Ordering};
         let vfs = Arc::new(SimVfs::new(0x8340_0004));
         let mut opts = compact_opts(0x8340_0004, Durability::Buffered);
         opts.vlog_threshold_bytes = 64;
-        opts.l0_compaction_trigger = 2;
         let db = open_rw(&vfs, opts).unwrap();
-        {
-            let mut w = db.begin_write().unwrap();
+        with_write(&db, |w| {
             w.create_table("mt", blobs_cols(), vec![0]).unwrap();
             w.create_index("mt", "idx_tag", vec![1], IndexKind::Secondary)
                 .unwrap();
-            for i in 0..20i64 {
-                w.put("mt", blob_row(i, "init", &large_payload("v0", 120)))
-                    .unwrap();
-            }
-            w.commit().unwrap();
-            db.flush_and_checkpoint().unwrap();
-        }
+            put_rows(
+                w,
+                "mt",
+                (0..20i64).map(|i| blob_row(i, "init", &large_payload("v0", 120))),
+            );
+        });
+        db.flush_and_checkpoint().unwrap();
+
         let done = Arc::new(AtomicBool::new(false));
-        let mut handles = Vec::new();
-        for _ in 0..4 {
-            let db_r = Arc::clone(&db);
-            let d = Arc::clone(&done);
-            handles.push(std::thread::spawn(move || {
-                while !d.load(Ordering::Relaxed) {
-                    let rtx = db_r.begin_read().unwrap();
-                    let rows = rtx.scan_rows("mt").unwrap();
-                    assert_eq!(rows.len(), 20);
-                    let _ = rtx.get("mt", &[ScalarValue::Int64(5)]).unwrap();
-                    let _ = rtx
-                        .get_by_index("mt", "idx_tag", &[ScalarValue::Utf8(String::from("tag"))])
-                        .unwrap();
-                }
-            }));
-        }
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let (db_r, d) = (Arc::clone(&db), Arc::clone(&done));
+                std::thread::spawn(move || {
+                    while !d.load(Ordering::Relaxed) {
+                        let rtx = db_r.begin_read().unwrap();
+                        assert_eq!(rtx.scan_rows("mt").unwrap().len(), 20);
+                        let _ = rtx.get("mt", &[s_i64(5)]).unwrap();
+                        let _ = rtx.get_by_index("mt", "idx_tag", &[s_str("tag")]).unwrap();
+                    }
+                })
+            })
+            .collect();
         for round in 0..40u64 {
-            let mut w = db.begin_write().unwrap();
-            for i in 0..5u64 {
-                let k = ((round * 5 + i) % 20) as i64;
-                w.put(
-                    "mt",
-                    blob_row(k, "tag", &large_payload(&format!("r{round}_{k}"), 120)),
-                )
-                .unwrap();
-            }
-            w.commit().unwrap();
+            with_write(&db, |w| {
+                for i in 0..5u64 {
+                    let k = ((round * 5 + i) % 20) as i64;
+                    w.put(
+                        "mt",
+                        blob_row(k, "tag", &large_payload(&format!("r{round}_{k}"), 120)),
+                    )
+                    .unwrap();
+                }
+            });
             if round.is_multiple_of(3) {
                 db.flush_and_checkpoint().unwrap();
             }
@@ -2466,122 +1948,84 @@ pub fn run_index_id_ddl_mvcc_and_enospc_campaign() {
         db.close().unwrap();
     }
 
-    // Unflushed DropTable VLog/SecIdx safety + reopened VLog-only dropped table purge.
+    // 4. Unflushed DropTable VLog/SecIdx safety + reopened VLog-only dropped table purge.
     {
         let vfs = Arc::new(SimVfs::new(0x8340_0011));
         let mut opts = compact_opts(0x8340_0011, Durability::Immediate);
         opts.vlog_threshold_bytes = 64;
-        opts.memtable_flush_bytes = 64 * 1024 * 1024;
-        opts.wal_checkpoint_bytes = 64 * 1024 * 1024;
-        opts.auto_maintenance_mult = 0;
+        (opts.memtable_flush_bytes, opts.wal_checkpoint_bytes) =
+            (64 * 1024 * 1024, 64 * 1024 * 1024);
         let db = open_rw(&vfs, opts.clone()).unwrap();
-        let mut w = db.begin_write().unwrap();
-        w.create_table("vonly", blobs_cols(), vec![0]).unwrap();
-        w.create_index("vonly", "v_idx", vec![1], IndexKind::Secondary)
-            .unwrap();
-        w.put("vonly", blob_row(1, "k1", &large_payload("big1", 200)))
-            .unwrap();
-        w.commit().unwrap();
+        with_write(&db, |w| {
+            w.create_table("vonly", blobs_cols(), vec![0]).unwrap();
+            w.create_index("vonly", "v_idx", vec![1], IndexKind::Secondary)
+                .unwrap();
+            w.put("vonly", blob_row(1, "k1", &large_payload("big1", 200)))
+                .unwrap();
+        });
         db.flush_and_checkpoint().unwrap();
-
-        // Write another VLog row and drop the table in MemTable (not flushed yet).
-        let mut w = db.begin_write().unwrap();
-        w.put("vonly", blob_row(2, "k2", &large_payload("big2", 200)))
-            .unwrap();
-        w.drop_table("vonly").unwrap();
-        w.commit().unwrap();
-        // Step maintenance BEFORE flush: must NOT purge tables_mvcc early!
+        with_write(&db, |w| {
+            w.put("vonly", blob_row(2, "k2", &large_payload("big2", 200)))
+                .unwrap();
+            w.drop_table("vonly").unwrap();
+        });
         db.step_maintenance(65_536).unwrap();
-        // Flush, close, and reopen with a VLog-only dropped table (0 .sty segments!).
         db.flush_and_checkpoint().unwrap();
         db.close().unwrap();
         drop(db);
 
         let db2 = reopen_rw(&vfs, opts).unwrap();
         db2.compact_all().unwrap();
-        assert_eq!(
-            db2.status().live_vlog_segments,
-            0,
-            "reopened VLog-only dropped table leaked VLog segment"
-        );
+        assert_eq!(db2.status().live_vlog_segments, 0);
         ShadowOracle::assert_zero_leaks(&db2, &vfs, true, "vlog_only_dropped_reopen");
         db2.close().unwrap();
     }
 
-    // ENOSPC atomicity, typed index lookup, unique overlay, and put_batch rollback checks.
+    // 5. ENOSPC atomicity, typed index lookup, unique overlay, and put_batch rollback checks.
     {
         let vfs = Arc::new(SimVfs::new(0x8340_0012));
-        let opts = compact_opts(0x8340_0012, Durability::Immediate);
-        let db = open_rw(&vfs, opts).unwrap();
+        let db = open_rw(&vfs, compact_opts(0x8340_0012, Durability::Immediate)).unwrap();
+        let dec_ty = LogicalType::Decimal {
+            precision: 10,
+            scale: 2,
+        };
         let typed_cols = vec![
             col("id", LogicalType::Int64, false),
-            col(
-                "price",
-                LogicalType::Decimal {
-                    precision: 10,
-                    scale: 2,
-                },
-                true,
-            ),
+            col("price", dec_ty.clone(), true),
             col("code", LogicalType::Utf8, true),
         ];
-        let mut w = db.begin_write().unwrap();
-        w.create_table("items", typed_cols.clone(), vec![0])
-            .unwrap();
-        w.create_table("other", typed_cols, vec![0]).unwrap();
-        w.create_index("items", "uq_price", vec![1], IndexKind::Unique)
-            .unwrap();
-        w.create_index("items", "uq_code", vec![2], IndexKind::Unique)
-            .unwrap();
         let dec = |value: i128, scale: i8| ScalarValue::Decimal128 {
             value,
             precision: 10,
             scale,
         };
-        w.put(
-            "items",
-            vec![
-                ScalarValue::Int64(1),
-                dec(1234, 2),
-                ScalarValue::Utf8(String::from("c1")),
-            ],
-        )
-        .unwrap();
-        // Multi-unique-index atomicity: price is new (5678), code collides ("c1") ->
-        // uq_price MUST NOT record 5678 in overlay sec map after failing on uq_code!
-        assert_eq!(
-            w.put(
-                "items",
-                vec![
-                    ScalarValue::Int64(2),
-                    dec(5678, 2),
-                    ScalarValue::Utf8(String::from("c1")),
-                ],
-            ),
-            Err(TxError::UniqueViolation {
-                index: String::from("uq_code")
-            })
-        );
-        // Inserting price=5678 with fresh code "c2" MUST succeed!
-        w.put(
-            "items",
-            vec![
-                ScalarValue::Int64(2),
-                dec(5678, 2),
-                ScalarValue::Utf8(String::from("c2")),
-            ],
-        )
-        .unwrap();
-        w.commit().unwrap();
+        with_write(&db, |w| {
+            w.create_table("items", typed_cols.clone(), vec![0])
+                .unwrap();
+            w.create_table("other", typed_cols, vec![0]).unwrap();
+            w.create_index("items", "uq_price", vec![1], IndexKind::Unique)
+                .unwrap();
+            w.create_index("items", "uq_code", vec![2], IndexKind::Unique)
+                .unwrap();
+            w.put("items", vec![s_i64(1), dec(1234, 2), s_str("c1")])
+                .unwrap();
+            assert_eq!(
+                w.put("items", vec![s_i64(2), dec(5678, 2), s_str("c1")]),
+                Err(TxError::UniqueViolation {
+                    index: String::from("uq_code")
+                })
+            );
+            w.put("items", vec![s_i64(2), dec(5678, 2), s_str("c2")])
+                .unwrap();
+        });
 
-        // ReadTx::get_by_index must reject mismatched types and wrong Decimal scales!
         let rtx = db.begin_read().unwrap();
         assert!(matches!(
             rtx.get_by_index("items", "uq_price", &[dec(1234, 3)]),
             Err(DbError::SchemaMismatch(_))
         ));
         assert!(matches!(
-            rtx.get_by_index("items", "uq_code", &[ScalarValue::Int64(1)]),
+            rtx.get_by_index("items", "uq_code", &[s_i64(1)]),
             Err(DbError::SchemaMismatch(_))
         ));
         assert_eq!(
@@ -2592,23 +2036,16 @@ pub fn run_index_id_ddl_mvcc_and_enospc_campaign() {
         );
         drop(rtx);
 
-        // Delete + reinsert same unique key in same WriteTx + newly created unique index.
-        let mut w = db.begin_write().unwrap();
-        w.delete("items", &[ScalarValue::Int64(1)]).unwrap();
-        w.put(
-            "items",
-            vec![
-                ScalarValue::Int64(10),
-                dec(1234, 2),
-                ScalarValue::Utf8(String::from("c1")),
-            ],
-        )
-        .unwrap();
-        w.commit().unwrap();
+        with_write(&db, |w| {
+            w.delete("items", &[s_i64(1)]).unwrap();
+            w.put("items", vec![s_i64(10), dec(1234, 2), s_str("c1")])
+                .unwrap();
+        });
 
-        // Concurrent OptimisticTx::create_index with same name on disjoint tables -> WriteConflict!
-        let mut o1 = db.begin_optimistic_tx().unwrap();
-        let mut o2 = db.begin_optimistic_tx().unwrap();
+        let (mut o1, mut o2) = (
+            db.begin_optimistic_tx().unwrap(),
+            db.begin_optimistic_tx().unwrap(),
+        );
         o1.create_index("items", "shared_idx_name", vec![2], IndexKind::Secondary)
             .unwrap();
         o2.create_index("other", "shared_idx_name", vec![2], IndexKind::Secondary)
@@ -2616,64 +2053,35 @@ pub fn run_index_id_ddl_mvcc_and_enospc_campaign() {
         o1.commit().unwrap();
         assert_eq!(o2.commit(), Err(TxError::WriteConflict));
 
-        // put_batch statement atomicity on mid-batch UniqueViolation.
-        {
-            use stury::model::columnar::{ColumnData, ColumnVector, VectorBatch};
-            let mut w = db.begin_write().unwrap();
-            // Pre-existing row in same tx BEFORE put_batch must survive batch rollback!
-            w.put(
-                "items",
+        with_write(&db, |w| {
+            w.put("items", vec![s_i64(50), dec(9999, 2), s_str("keep_me")])
+                .unwrap();
+            let bad_batch = VectorBatch::dense(
                 vec![
-                    ScalarValue::Int64(50),
-                    dec(9999, 2),
-                    ScalarValue::Utf8(String::from("keep_me")),
-                ],
-            )
-            .unwrap();
-            let bad_batch = VectorBatch {
-                columns: vec![
                     ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![60, 61])),
-                    ColumnVector::try_from_scalars(
-                        LogicalType::Decimal {
-                            precision: 10,
-                            scale: 2,
-                        },
-                        &[dec(6000, 2), dec(6000, 2)],
-                    )
-                    .unwrap(),
+                    ColumnVector::try_from_scalars(dec_ty, &[dec(6000, 2), dec(6000, 2)]).unwrap(),
                     ColumnVector::try_from_scalars(
                         LogicalType::Utf8,
-                        &[
-                            ScalarValue::Utf8(String::from("b60")),
-                            ScalarValue::Utf8(String::from("b61")),
-                        ],
+                        &[s_str("b60"), s_str("b61")],
                     )
                     .unwrap(),
                 ],
-                sel: None,
-                raw_len: 2,
-                batch_seq: 0,
-                batch_sub_seq: 0,
-                outlier_mask: None,
-                outlier_rows: None,
-            };
+                2,
+                0,
+            );
             assert_eq!(
                 w.put_batch("items", &bad_batch),
                 Err(TxError::UniqueViolation {
                     index: String::from("uq_price")
                 })
             );
-            // Row 60 from the failed batch MUST be rolled back; row 50 MUST remain!
-            assert_eq!(w.get("items", &[ScalarValue::Int64(60)]).unwrap(), None);
-            assert!(w.get("items", &[ScalarValue::Int64(50)]).unwrap().is_some());
-            w.commit().unwrap();
-        }
+            assert_eq!(w.get("items", &[s_i64(60)]).unwrap(), None);
+            assert!(w.get("items", &[s_i64(50)]).unwrap().is_some());
+        });
 
-        // ENOSPC during compact_all with dropped index must keep engine Ready & atomic.
         db.drop_index("shared_idx_name").unwrap();
         db.flush_and_checkpoint().unwrap();
-        let cur = vfs.total_volatile_bytes();
-        vfs.set_byte_quota(Some(cur + 32));
+        vfs.set_byte_quota(Some(vfs.total_volatile_bytes() + 32));
         let _ = db.compact_all();
         vfs.clear_faults();
         assert_eq!(db.state(), EngineState::Ready);
@@ -2683,10 +2091,6 @@ pub fn run_index_id_ddl_mvcc_and_enospc_campaign() {
     }
 }
 
-/// End-to-end campaign for `.sidx` BM25F ranking (weights + tie-break), `CreateIndex(Search)`
-/// backfill on populated multi-segment tables, unified `.sidx` + `MemSearchDelta` + VLog fallback
-/// search, pinned MVCC snapshots across `DropIndex`/`DropTable`/compaction, `ReadTx::search_source`,
-/// and ZERO `.sty` I/O on 0-hit segments (verified directly via `SimVfs::op_trace()`).
 pub fn run_sidx_search_bm25f_sql_zero_io_and_mvcc_campaign() {
     let vfs = Arc::new(SimVfs::new(0x51D7_2026));
     let mut opts = compact_opts(0x51D7_2026, Durability::Immediate);
@@ -2698,48 +2102,39 @@ pub fn run_sidx_search_bm25f_sql_zero_io_and_mvcc_campaign() {
         col("title", LogicalType::Utf8, true),
         col("body", LogicalType::Utf8, true),
     ];
-    let doc = |id: i64, title: &str, body: &str| {
-        vec![
-            ScalarValue::Int64(id),
-            ScalarValue::Utf8(String::from(title)),
-            ScalarValue::Utf8(String::from(body)),
-        ]
-    };
+    let doc = |id: i64, title: &str, body: &str| vec![s_i64(id), s_str(title), s_str(body)];
 
-    // Segment 1 (pre-populated BEFORE Search index exists -> exercises backfill on CreateIndex!).
-    let mut w = db.begin_write().unwrap();
-    w.create_table("docs", cols, vec![0]).unwrap();
-    put_rows(
-        &mut w,
-        "docs",
-        [
-            doc(1, "rust storage", "columnar engine fast"),
-            doc(2, "python notes", "rust rust mentioned in body"),
-            doc(3, "tie doc", "alpha beta"),
-            doc(4, "tie doc", "alpha beta"),
-        ],
-    );
-    w.commit().unwrap();
+    with_write(&db, |w| {
+        w.create_table("docs", cols, vec![0]).unwrap();
+        put_rows(
+            w,
+            "docs",
+            [
+                doc(1, "rust storage", "columnar engine fast"),
+                doc(2, "python notes", "rust rust mentioned in body"),
+                doc(3, "tie doc", "alpha beta"),
+                doc(4, "tie doc", "alpha beta"),
+            ],
+        );
+    });
     db.flush_and_checkpoint().unwrap();
 
-    // Segment 2 (disjoint vocabulary + one VLog row > 256B!).
-    let mut w = db.begin_write().unwrap();
-    put_rows(
-        &mut w,
-        "docs",
-        [
-            doc(5, "zig compiler", "manual memory safety"),
-            doc(
-                6,
-                "vlog giant",
-                &format!("rust columnar {}", "x".repeat(400)),
-            ),
-        ],
-    );
-    w.commit().unwrap();
+    with_write(&db, |w| {
+        put_rows(
+            w,
+            "docs",
+            [
+                doc(5, "zig compiler", "manual memory safety"),
+                doc(
+                    6,
+                    "vlog giant",
+                    &format!("rust columnar {}", "x".repeat(400)),
+                ),
+            ],
+        );
+    });
     db.flush_and_checkpoint().unwrap();
 
-    // Create weighted BM25F Search index (title weight 4.0 = 64, body weight 1.0 = 16) on populated table!
     db.create_index_with_weights(
         "docs",
         "idx_docs_srch",
@@ -2749,20 +2144,27 @@ pub fn run_sidx_search_bm25f_sql_zero_io_and_mvcc_campaign() {
     )
     .unwrap();
     let st = db.status();
-    assert_eq!(st.live_sty_segments, 2);
-    assert_eq!(st.live_sidx_segments, 2);
-    assert_eq!(db.verify().unwrap().verified_sidx_segments, 2);
+    assert_eq!(
+        (
+            st.live_sty_segments,
+            st.live_sidx_segments,
+            db.verify().unwrap().verified_sidx_segments
+        ),
+        (2, 2, 2)
+    );
 
-    // Add an unflushed MemTable row (in MemSearchDelta) + overwrite row 3 (shadowing seg 1 ord 2!).
-    let mut w = db.begin_write().unwrap();
-    w.put("docs", doc(7, "rust memtable", "unflushed delta row"))
-        .unwrap();
-    w.put("docs", doc(3, "updated doc", "completely replaced"))
-        .unwrap();
-    w.commit().unwrap();
+    with_write(&db, |w| {
+        put_rows(
+            w,
+            "docs",
+            [
+                doc(7, "rust memtable", "unflushed delta row"),
+                doc(3, "updated doc", "completely replaced"),
+            ],
+        );
+    });
 
     let rtx = Arc::new(db.begin_read().unwrap());
-    // 1. Weighted BM25F: title-match docs (1, 7) outrank body-only match (2, 6); VLog row 6 included!
     let hits = rtx
         .search("docs", "idx_docs_srch", "rust", &SearchOptions::default())
         .unwrap();
@@ -2774,24 +2176,14 @@ pub fn run_sidx_search_bm25f_sql_zero_io_and_mvcc_campaign() {
         })
         .collect();
     assert_eq!(hit_ids.len(), 4);
-    assert!(
-        hit_ids.contains(&1)
-            && hit_ids.contains(&2)
-            && hit_ids.contains(&6)
-            && hit_ids.contains(&7)
-    );
-    assert!(
-        hits[0].pk[0] == ScalarValue::Int64(1) || hits[0].pk[0] == ScalarValue::Int64(7),
-        "4x title weight must rank title match above body match: {hits:?}"
-    );
-    // 2. Shadowed row 3 must NOT match "alpha" anymore; row 4 still matches!
+    assert!([1, 2, 6, 7].iter().all(|id| hit_ids.contains(id)));
+    assert!(hits[0].pk[0] == s_i64(1) || hits[0].pk[0] == s_i64(7));
+
     let alpha_hits = rtx
         .search("docs", "idx_docs_srch", "alpha", &SearchOptions::default())
         .unwrap();
-    assert_eq!(alpha_hits.len(), 1);
-    assert_eq!(alpha_hits[0].pk[0], ScalarValue::Int64(4));
+    assert_eq!((alpha_hits.len(), &alpha_hits[0].pk[0]), (1, &s_i64(4)));
 
-    // 3. ReadTx::search_source returns `[id, title, body, _score]` queryable by SQL!
     #[allow(clippy::field_reassign_with_default)]
     let sopts = {
         let mut o = SearchOptions::default();
@@ -2806,21 +2198,20 @@ pub fn run_sidx_search_bm25f_sql_zero_io_and_mvcc_campaign() {
         .query_sql_serial("SELECT id, _score FROM s ORDER BY _score DESC, id ASC")
         .unwrap()
         .rows();
-    assert_eq!(srows.len(), 2); // rows 1 (.sidx) and 6 (VLog fallback)!
+    assert_eq!(srows.len(), 2);
 
-    // 4. Pin snapshot `rtx` BEFORE compact_all() & DropIndex — must stay bit-exact!
     db.compact_all().unwrap();
-    let st_after = db.status();
-    assert_eq!(st_after.live_sty_segments, 1);
-    assert_eq!(st_after.live_sidx_segments, 1);
+    assert_eq!(
+        (
+            db.status().live_sty_segments,
+            db.status().live_sidx_segments
+        ),
+        (1, 1)
+    );
 
-    // 5. ZERO `.sty` I/O on 0-hit query (SingleCleanSty after compact + Drop of VLog row 6)!
-    let mut w = db.begin_write().unwrap();
-    w.delete("docs", &[ScalarValue::Int64(6)]).unwrap();
-    w.commit().unwrap();
+    with_write(&db, |w| w.delete("docs", &[s_i64(6)]).unwrap());
     db.flush_and_checkpoint().unwrap();
     db.compact_all().unwrap();
-    // Pinned `rtx` still sees old snapshot including row 6 and old .sidx!
     assert_eq!(
         rtx.search("docs", "idx_docs_srch", "rust", &SearchOptions::default())
             .unwrap()
@@ -2828,11 +2219,10 @@ pub fn run_sidx_search_bm25f_sql_zero_io_and_mvcc_campaign() {
         4
     );
     drop(rtx);
-    // Now gc_horizon advances: compact_all unlinks retired .sidx & .sty!
     db.compact_all().unwrap();
     assert_eq!(db.status().live_sidx_segments, 1);
 
-    // Enable SimVfs tracing and verify ZERO Read ops on `SEG-*.sty` for 0-hit SQL & Regex queries!
+    // Zero `.sty` I/O on 0-hit SQL & Regex queries.
     let rtx2 = Arc::new(db.begin_read().unwrap());
     let src2 = Arc::new(DbTableSource::from_read_tx(Arc::clone(&rtx2), "docs").unwrap());
     let qe2 = QueryEngine::new().with_table("docs", Arc::clone(&src2) as Arc<dyn TableSource>);
@@ -2844,13 +2234,15 @@ pub fn run_sidx_search_bm25f_sql_zero_io_and_mvcc_campaign() {
         "SELECT * FROM docs WHERE title ILIKE '%ZZZZMISSING%'",
         "SELECT * FROM docs WHERE contains(body, 'qqqqabsent')",
     ] {
-        let rows = qe2.query_sql_serial(sql).unwrap().rows();
-        assert!(rows.is_empty(), "expected 0 rows for `{sql}`");
+        assert!(
+            qe2.query_sql_serial(sql).unwrap().rows().is_empty(),
+            "expected 0 rows for `{sql}`"
+        );
     }
-    let mut re_miss = stury::ops::query::ScanHint::default();
+    let mut re_miss = ScanHint::default();
     re_miss.text_hints.push((
         2,
-        stury::ops::query::TextSearchHint::Regex(String::from("qqqqabsent|zzzzmissing")),
+        TextSearchHint::Regex(String::from("qqqqabsent|zzzzmissing")),
     ));
     let re_msrc = src2
         .open_source_with_hint(
@@ -2859,132 +2251,110 @@ pub fn run_sidx_search_bm25f_sql_zero_io_and_mvcc_campaign() {
             None,
             None,
             &re_miss,
-            &stury::host::InlineExecutor,
-            &stury::host::NeverCancel,
+            &InlineExecutor,
+            &NeverCancel,
         )
         .unwrap();
-    let mut re_cur = re_msrc.new_cursor();
-    let mut re_batch = stury::model::columnar::OwnedBatch::new_with_schema(&[], 0);
     assert!(
-        !re_cur
-            .next_batch(&mut re_batch, &stury::host::NeverCancel)
-            .unwrap(),
-        "expected 0 rows for 0-hit TextSearchHint::Regex"
+        !re_msrc
+            .new_cursor()
+            .next_batch(&mut OwnedBatch::new_with_schema(&[], 0), &NeverCancel)
+            .unwrap()
     );
-    let sty_reads: usize = vfs.op_trace()[before_trace..]
+    let sty_reads = vfs.op_trace()[before_trace..]
         .iter()
         .filter(|r| r.op == OpKind::Read && r.file.starts_with("SEG-"))
         .count();
     assert_eq!(
         sty_reads, 0,
-        "0-hit .sidx queries must perform ZERO SEG-*.sty reads, got {sty_reads}"
+        "0-hit .sidx queries must perform ZERO SEG-*.sty reads"
     );
     vfs.set_tracing(false);
 
-    // Positive SQL text_hints queries return exact rows.
-    let q_rust = qe2
-        .query_sql_serial("SELECT id FROM docs WHERE search(title, 'rust') ORDER BY id")
-        .unwrap()
-        .rows();
     assert_eq!(
-        q_rust,
-        vec![vec![ScalarValue::Int64(1)], vec![ScalarValue::Int64(7)]]
+        qe2.query_sql_serial("SELECT id FROM docs WHERE search(title, 'rust') ORDER BY id")
+            .unwrap()
+            .rows(),
+        vec![vec![s_i64(1)], vec![s_i64(7)]]
     );
-    let q_ilike = qe2
-        .query_sql_serial("SELECT id FROM docs WHERE title ILIKE '%ZIG%' ORDER BY id")
-        .unwrap()
-        .rows();
-    assert_eq!(q_ilike, vec![vec![ScalarValue::Int64(5)]]);
-    drop(re_cur);
-    drop(re_msrc);
-    drop(qe2);
-    drop(src2);
-    drop(rtx2);
+    assert_eq!(
+        qe2.query_sql_serial("SELECT id FROM docs WHERE title ILIKE '%ZIG%' ORDER BY id")
+            .unwrap()
+            .rows(),
+        vec![vec![s_i64(5)]]
+    );
+    drop((re_msrc, qe2, src2, rtx2));
 
-    // 6. Variant column Search + SQL pushdown (short len 20, short len 40 with 0xA1 header, long len 160).
+    // Variant column Search + SQL pushdown.
     let var_str = |s: &str| {
         let mut raw = Vec::new();
-        stury::model::columnar::variant_enc::encode_str(&mut raw, s.as_bytes());
-        ScalarValue::variant(&stury::model::columnar::VARIANT_EMPTY_METADATA, &raw)
+        variant_enc::encode_str(&mut raw, s.as_bytes());
+        ScalarValue::variant(&VARIANT_EMPTY_METADATA, &raw)
     };
-    let mut w = db.begin_write().unwrap();
-    w.create_table(
-        "vdocs",
-        vec![
-            col("id", LogicalType::Int64, false),
-            col("payload", LogicalType::Variant, true),
-        ],
-        vec![0],
-    )
-    .unwrap();
     let long_s = format!("omega needle {}", "padding ".repeat(20));
-    put_rows(
-        &mut w,
-        "vdocs",
-        [
-            vec![ScalarValue::Int64(1), var_str("alpha beta gamma 123")],
+    with_write(&db, |w| {
+        w.create_table(
+            "vdocs",
             vec![
-                ScalarValue::Int64(2),
-                var_str("delta needle forty chars variant string!"),
+                col("id", LogicalType::Int64, false),
+                col("payload", LogicalType::Variant, true),
             ],
-            vec![ScalarValue::Int64(3), var_str(&long_s)],
-        ],
-    );
-    w.commit().unwrap();
+            vec![0],
+        )
+        .unwrap();
+        put_rows(
+            w,
+            "vdocs",
+            [
+                vec![s_i64(1), var_str("alpha beta gamma 123")],
+                vec![
+                    s_i64(2),
+                    var_str("delta needle forty chars variant string!"),
+                ],
+                vec![s_i64(3), var_str(&long_s)],
+            ],
+        );
+    });
     db.create_index("vdocs", "idx_vdocs_srch", vec![1], IndexKind::Search)
         .unwrap();
-    // Verify in MemTable BEFORE flush AND after flush+compact (.sidx)!
     for phase in 0..2 {
         if phase == 1 {
             db.flush_and_checkpoint().unwrap();
             db.compact_all().unwrap();
         }
         let vrtx = Arc::new(db.begin_read().unwrap());
-        let vhits = vrtx
+        let mut vpks: Vec<i64> = vrtx
             .search(
                 "vdocs",
                 "idx_vdocs_srch",
                 "needle",
                 &SearchOptions::default(),
             )
-            .unwrap();
-        let vpks: Vec<i64> = vhits
-            .iter()
+            .unwrap()
+            .into_iter()
             .map(|h| match h.pk[0] {
                 ScalarValue::Int64(id) => id,
                 _ => panic!("expected Int64 pk"),
             })
             .collect();
-        let mut vpks_sorted = vpks.clone();
-        vpks_sorted.sort_unstable();
-        assert_eq!(
-            vpks_sorted,
-            vec![2, 3],
-            "Variant search failed at phase {phase}"
-        );
+        vpks.sort_unstable();
+        assert_eq!(vpks, vec![2, 3], "Variant search failed at phase {phase}");
         let vsrc = Arc::new(DbTableSource::from_read_tx(Arc::clone(&vrtx), "vdocs").unwrap());
         let vqe = QueryEngine::new().with_table("vdocs", vsrc as Arc<dyn TableSource>);
-        let sql_ids = vqe
-            .query_sql_serial("SELECT id FROM vdocs WHERE payload LIKE '%needle%' ORDER BY id")
-            .unwrap()
-            .rows();
         assert_eq!(
-            sql_ids,
-            vec![vec![ScalarValue::Int64(2)], vec![ScalarValue::Int64(3)]],
-            "Variant SQL LIKE failed at phase {phase}"
+            vqe.query_sql_serial("SELECT id FROM vdocs WHERE payload LIKE '%needle%' ORDER BY id")
+                .unwrap()
+                .rows(),
+            vec![vec![s_i64(2)], vec![s_i64(3)]]
         );
-        let sql_ilike = vqe
-            .query_sql_serial("SELECT id FROM vdocs WHERE payload ILIKE '%GAMMA%' ORDER BY id")
-            .unwrap()
-            .rows();
         assert_eq!(
-            sql_ilike,
-            vec![vec![ScalarValue::Int64(1)]],
-            "Variant SQL ILIKE failed at phase {phase}"
+            vqe.query_sql_serial("SELECT id FROM vdocs WHERE payload ILIKE '%GAMMA%' ORDER BY id")
+                .unwrap()
+                .rows(),
+            vec![vec![s_i64(1)]]
         );
     }
 
-    // DropIndex + compact_all unlinks SRCH-*.sidx cleanly with zero leaks!
     db.drop_index("idx_docs_srch").unwrap();
     db.drop_index("idx_vdocs_srch").unwrap();
     db.flush_and_checkpoint().unwrap();

@@ -5,8 +5,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use crate::common::cli::{
-    cli_err_code, cli_expect, cli_expect_raw, cli_ok, cli_ok_raw, code_of as code, run_cli,
-    stdout_lossy as stdout_s,
+    cli_err_code, cli_exit_cases, cli_expect, cli_expect_raw, cli_ok, cli_ok_contains, cli_ok_raw,
 };
 use crate::common::mocks::TempDir;
 
@@ -81,6 +80,31 @@ fn load_js(src: &[u8]) -> SchemaDoc {
 fn check_js(doc: &SchemaDoc, input: &[u8]) -> bool {
     let mut sc = ValidateScratch::new();
     validate_json_bytes(doc, input, &ValidateOptions::default(), &mut sc).valid
+}
+
+fn impact_backward(old: &SchemaDoc, new: &SchemaDoc) -> stury::ops::schema::ImpactReport {
+    analyze_impact(
+        old,
+        new,
+        CompatMode::Backward,
+        &SubsumptionOptions::default(),
+    )
+}
+
+fn assert_breaking_rule(old: &[u8], new: &[u8], rule: &str, witness: Option<&str>) {
+    let rep = impact_backward(&load_js(old), &load_js(new));
+    assert_eq!(
+        rep.findings.len(),
+        1,
+        "expected 1 finding for {rule}: {rep:?}"
+    );
+    let SubsumptionVerdict::No(ce) = &rep.findings[0].verdict else {
+        panic!("expected breaking {rule} tightening");
+    };
+    assert_eq!(ce.violated_rule, rule);
+    if let Some(w) = witness {
+        assert_eq!(ce.witness_json, w);
+    }
 }
 
 fn assert_subschema_no_verified(s1: &SchemaDoc, s2: &SchemaDoc, is_xml: bool) {
@@ -750,65 +774,40 @@ fn cli_check_schema_and_schema_subcommands_smoke() {
 
     // check --schema & validate --schema across JSON, NDJSON, YAML, CSV, XML, SQL DDL
     let sp = schema.to_str().unwrap();
-    assert_eq!(
-        code(&run_cli(
-            &["check", "--schema", sp, good_json.to_str().unwrap()],
-            None
-        )),
-        0
-    );
-    assert_eq!(
-        code(&run_cli(
-            &["validate", "--schema", sp, good_json.to_str().unwrap()],
-            None
-        )),
-        0
-    );
-    assert_eq!(
-        code(&run_cli(
-            &["check", "--schema", sp, good_ndjson.to_str().unwrap()],
-            None
-        )),
-        0
-    );
-    assert_eq!(
-        code(&run_cli(
+    let gj = good_json.to_str().unwrap();
+    let gnd = good_ndjson.to_str().unwrap();
+    cli_exit_cases(&[
+        (&["check", "--schema", sp, gj], None, 0),
+        (&["validate", "--schema", sp, gj], None, 0),
+        (&["check", "--schema", sp, gnd], None, 0),
+        (
             &["check", "--schema", sp, good_yaml.to_str().unwrap()],
-            None
-        )),
-        0
-    );
-    assert_eq!(
-        code(&run_cli(
+            None,
+            0,
+        ),
+        (
             &["check", "--schema", sp, good_csv.to_str().unwrap()],
-            None
-        )),
-        0
-    );
-    assert_eq!(
-        code(&run_cli(
+            None,
+            0,
+        ),
+        (
             &[
                 "check",
                 "--schema",
                 xsd.to_str().unwrap(),
-                good_xml.to_str().unwrap()
+                good_xml.to_str().unwrap(),
             ],
-            None
-        )),
-        0
-    );
-    assert_eq!(
-        code(&run_cli(
-            &[
-                "check",
-                "--schema",
-                ddl.to_str().unwrap(),
-                good_json.to_str().unwrap()
-            ],
-            None
-        )),
-        0
-    );
+            None,
+            0,
+        ),
+        (&["check", "--schema", ddl.to_str().unwrap(), gj], None, 0),
+        // broken schema -> exit 2
+        (
+            &["check", "--schema", bad_schema.to_str().unwrap(), gj],
+            None,
+            2,
+        ),
+    ]);
 
     // validation failures -> exit 1 (text & json)
     assert!(
@@ -841,22 +840,8 @@ fn cli_check_schema_and_schema_subcommands_smoke() {
     let fail_errs = jlist(&fail_val, "errors");
     assert_eq!(ju64(&fail_errs[0], "record"), 2);
 
-    // broken schema -> exit 2
-    assert_eq!(
-        code(&run_cli(
-            &[
-                "check",
-                "--schema",
-                bad_schema.to_str().unwrap(),
-                good_json.to_str().unwrap()
-            ],
-            None
-        )),
-        2
-    );
-
     // schema infer (--two-pass, --dialect, --out)
-    let inferred_path = dir.path("out.schema.json");
+    let inferred_s = dir.path_s("out.schema.json");
     cli_ok_raw(
         &[
             "schema",
@@ -865,35 +850,16 @@ fn cli_check_schema_and_schema_subcommands_smoke() {
             "--dialect",
             "json-schema",
             "--out",
-            inferred_path.to_str().unwrap(),
-            good_ndjson.to_str().unwrap(),
+            &inferred_s,
+            gnd,
         ],
         None,
     );
-    assert_eq!(
-        code(&run_cli(
-            &[
-                "check",
-                "--schema",
-                inferred_path.to_str().unwrap(),
-                good_ndjson.to_str().unwrap()
-            ],
-            None
-        )),
-        0
-    );
-    assert!(
-        cli_ok(
-            &[
-                "schema",
-                "infer",
-                "--dialect",
-                "sql-ddl",
-                good_ndjson.to_str().unwrap(),
-            ],
-            None
-        )
-        .contains("CREATE TABLE")
+    cli_ok_raw(&["check", "--schema", &inferred_s, gnd], None);
+    cli_ok_contains(
+        &["schema", "infer", "--dialect", "sql-ddl", gnd],
+        None,
+        &["CREATE TABLE"],
     );
 
     // schema impact (compatible -> 0, breaking -> 1, --format json)
@@ -1051,31 +1017,14 @@ fn cli_fs_resolver_external_ref_and_security_guards() {
     )
     .unwrap();
 
-    let good = root.write("good.json", br#"{"n":15,"s":"abc"}"#);
-    let bad = root.write("bad.json", br#"{"n":5,"s":"ab"}"#);
+    let good_s = root.write_s("good.json", br#"{"n":15,"s":"abc"}"#);
+    let bad_s = root.write_s("bad.json", br#"{"n":5,"s":"ab"}"#);
+    let valid_ref_s = valid_ref_schema.to_str().unwrap();
 
-    assert_eq!(
-        code(&run_cli(
-            &[
-                "check",
-                "--schema",
-                valid_ref_schema.to_str().unwrap(),
-                good.to_str().unwrap()
-            ],
-            None
-        )),
-        0
-    );
+    cli_ok_raw(&["check", "--schema", valid_ref_s, &good_s], None);
     let bad_val = parse_json(
         &cli_expect_raw(
-            &[
-                "check",
-                "--schema",
-                valid_ref_schema.to_str().unwrap(),
-                "--format",
-                "json",
-                bad.to_str().unwrap(),
-            ],
+            &["check", "--schema", valid_ref_s, "--format", "json", &bad_s],
             None,
             1,
         )
@@ -1084,97 +1033,48 @@ fn cli_fs_resolver_external_ref_and_security_guards() {
     assert!(!jbool(&bad_val, "valid"));
     assert_eq!(ju64(&bad_val, "error_count"), 2);
 
-    // Reject file:// URI
-    let file_uri = schemas_dir.join("file_uri.schema.json");
-    fs::write(&file_uri, br#"{"$ref":"file:///etc/passwd"}"#).unwrap();
-    assert_eq!(
-        code(&run_cli(
-            &[
-                "check",
-                "--schema",
-                file_uri.to_str().unwrap(),
-                good.to_str().unwrap()
-            ],
-            None
-        )),
-        2
+    // Reject file:// URI, ../ traversal, and absolute path $ref.
+    let file_uri_s = root.write_s(
+        "schemas/file_uri.schema.json",
+        br#"{"$ref":"file:///etc/passwd"}"#,
     );
-
-    // Reject ../ parent directory traversal even when target exists
-    let trav = schemas_dir.join("trav.schema.json");
-    fs::write(&trav, br#"{"$ref":"../outside.json"}"#).unwrap();
-    assert_eq!(
-        code(&run_cli(
-            &[
-                "check",
-                "--schema",
-                trav.to_str().unwrap(),
-                good.to_str().unwrap()
-            ],
-            None
-        )),
-        2
-    );
-
-    // Reject absolute path $ref
-    let abs_schema = schemas_dir.join("abs.schema.json");
+    let trav_s = root.write_s("schemas/trav.schema.json", br#"{"$ref":"../outside.json"}"#);
     let abs_ref = format!(r#"{{"$ref":"{}"}}"#, outside.to_str().unwrap());
-    fs::write(&abs_schema, abs_ref.as_bytes()).unwrap();
-    assert_eq!(
-        code(&run_cli(
-            &[
-                "check",
-                "--schema",
-                abs_schema.to_str().unwrap(),
-                good.to_str().unwrap()
-            ],
-            None
-        )),
-        2
-    );
+    let abs_s = root.write_s("schemas/abs.schema.json", abs_ref.as_bytes());
+    cli_exit_cases(&[
+        (&["check", "--schema", &file_uri_s, &good_s], None, 2),
+        (&["check", "--schema", &trav_s, &good_s], None, 2),
+        (&["check", "--schema", &abs_s, &good_s], None, 2),
+    ]);
 
     // Reject symlink escaping schema directory
     #[cfg(unix)]
     {
         let escape_link = schemas_dir.join("escape.json");
         std::os::unix::fs::symlink(&outside, &escape_link).expect("create symlink");
-        let sym_schema = schemas_dir.join("sym.schema.json");
-        fs::write(&sym_schema, br#"{"$ref":"escape.json"}"#).unwrap();
-        assert_eq!(
-            code(&run_cli(
-                &[
-                    "check",
-                    "--schema",
-                    sym_schema.to_str().unwrap(),
-                    good.to_str().unwrap()
-                ],
-                None
-            )),
-            2
-        );
+        let sym_s = root.write_s("schemas/sym.schema.json", br#"{"$ref":"escape.json"}"#);
+        cli_expect_raw(&["check", "--schema", &sym_s, &good_s], None, 2);
     }
 
     // Cumulative resolved bytes capped by --max-memory across multiple $refs
     let pad = " ".repeat(200);
     let p1 = format!(r#"{{"type":"integer","description":"{pad}"}}"#);
     let p2 = format!(r#"{{"type":"string","description":"{pad}"}}"#);
-    fs::write(schemas_dir.join("big1.json"), p1.as_bytes()).unwrap();
-    fs::write(schemas_dir.join("big2.json"), p2.as_bytes()).unwrap();
-    let multi_ref = schemas_dir.join("multi_ref.schema.json");
-    fs::write(
-        &multi_ref,
+    root.write("schemas/big1.json", p1.as_bytes());
+    root.write("schemas/big2.json", p2.as_bytes());
+    let multi_ref_s = root.write_s(
+        "schemas/multi_ref.schema.json",
         br#"{"type":"object","properties":{"a":{"$ref":"big1.json"},"b":{"$ref":"big2.json"}}}"#,
-    )
-    .unwrap();
+    );
     // Each ref file is ~235 bytes; cap of 350 allows schema + first ref, rejects cumulative second ref.
     cli_expect_raw(
         &[
             "check",
             "--schema",
-            multi_ref.to_str().unwrap(),
+            &multi_ref_s,
             "--max-memory",
             "350",
-            good.to_str().unwrap(),
+            &good_s,
         ],
         None,
         2,
@@ -1368,11 +1268,10 @@ fn cli_check_schema_piped_stdin_multifile_syntax_and_precedence() {
     assert!(!prec_stderr.is_empty());
 
     // -n / --null-input rejected cleanly with exit 2 (never hangs)
-    assert_eq!(code(&run_cli(&["check", "--schema", sp, "-n"], None)), 2);
-    assert_eq!(
-        code(&run_cli(&["check", "--schema", sp, "--null-input"], None)),
-        2
-    );
+    cli_exit_cases(&[
+        (&["check", "--schema", sp, "-n"], None, 2),
+        (&["check", "--schema", sp, "--null-input"], None, 2),
+    ]);
 }
 
 #[test]
@@ -1390,10 +1289,10 @@ fn cli_schema_infer_two_pass_bounds_stdin_and_formats() {
     assert!(jstr(&stdin_schema_val, "$schema").contains("json-schema.org"));
 
     // Non-JSON --two-pass (YAML and CSV)
-    let yaml_f = dir.write("data.yaml", b"id: 1\nname: ada\n");
-    let csv_f = dir.write("data.csv", b"id,name\n1,ada\n2,bob\n");
-    let yaml_schema = dir.path("yaml.schema.json");
-    let csv_schema = dir.path("csv.schema.json");
+    let yaml_f = dir.write_s("data.yaml", b"id: 1\nname: ada\n");
+    let csv_f = dir.write_s("data.csv", b"id,name\n1,ada\n2,bob\n");
+    let yaml_schema = dir.path_s("yaml.schema.json");
+    let csv_schema = dir.path_s("csv.schema.json");
     cli_ok_raw(
         &[
             "schema",
@@ -1404,23 +1303,12 @@ fn cli_schema_infer_two_pass_bounds_stdin_and_formats() {
             "--max-steps",
             "50000",
             "--out",
-            yaml_schema.to_str().unwrap(),
-            yaml_f.to_str().unwrap(),
+            &yaml_schema,
+            &yaml_f,
         ],
         None,
     );
-    assert_eq!(
-        code(&run_cli(
-            &[
-                "check",
-                "--schema",
-                yaml_schema.to_str().unwrap(),
-                yaml_f.to_str().unwrap()
-            ],
-            None
-        )),
-        0
-    );
+    cli_ok_raw(&["check", "--schema", &yaml_schema, &yaml_f], None);
 
     cli_ok_raw(
         &[
@@ -1428,23 +1316,12 @@ fn cli_schema_infer_two_pass_bounds_stdin_and_formats() {
             "infer",
             "--two-pass",
             "--out",
-            csv_schema.to_str().unwrap(),
-            csv_f.to_str().unwrap(),
+            &csv_schema,
+            &csv_f,
         ],
         None,
     );
-    assert_eq!(
-        code(&run_cli(
-            &[
-                "check",
-                "--schema",
-                csv_schema.to_str().unwrap(),
-                csv_f.to_str().unwrap()
-            ],
-            None
-        )),
-        0
-    );
+    cli_ok_raw(&["check", "--schema", &csv_schema, &csv_f], None);
 
     // Corrupt YAML fails instead of silently swallowing errors
     let bad_yaml = dir.write("corrupt.yaml", b"id: [unclosed\n");
@@ -1713,21 +1590,23 @@ fn cli_schema_invalid_flags_arity_and_help() {
     }
 
     // Help text accuracy
-    let hs = stdout_s(&run_cli(&["help", "schema"], None));
-    for needle in [
-        "--no-serde",
-        "--out",
-        "--table",
-        "--max-nodes",
-        "migrate",
-        "5",
-    ] {
-        assert!(hs.contains(needle), "help schema missing '{needle}':\n{hs}");
-    }
-    let hc = stdout_s(&run_cli(&["help", "check"], None));
-    for needle in ["--max-nodes", "--schema", "EXIT CODES"] {
-        assert!(hc.contains(needle), "help check missing '{needle}':\n{hc}");
-    }
+    cli_ok_contains(
+        &["help", "schema"],
+        None,
+        &[
+            "--no-serde",
+            "--out",
+            "--table",
+            "--max-nodes",
+            "migrate",
+            "5",
+        ],
+    );
+    cli_ok_contains(
+        &["help", "check"],
+        None,
+        &["--max-nodes", "--schema", "EXIT CODES"],
+    );
 }
 
 #[test]
@@ -2034,55 +1913,26 @@ fn json_schema_test_suite_conformance() {
 #[test]
 fn schema_impact_numeric_rule_labels_and_codegen_hygiene() {
     use stury::ops::schema::codegen::{self, CodegenOptions, CodegenTarget};
-    use stury::ops::schema::{CompatMode, SubsumptionOptions, SubsumptionVerdict, analyze_impact};
 
-    // 1. Integer minimum/maximum tightening reports exact rule name (not `multipleOf`).
-    let old_min =
-        load_js(br#"{"type":"object","properties":{"id":{"type":"integer","minimum":0}}}"#);
-    let new_min =
-        load_js(br#"{"type":"object","properties":{"id":{"type":"integer","minimum":1}}}"#);
-    let rep_min = analyze_impact(
-        &old_min,
-        &new_min,
-        CompatMode::Backward,
-        &SubsumptionOptions::default(),
+    // 1. Integer minimum/maximum/multipleOf tightening reports exact rule name.
+    assert_breaking_rule(
+        br#"{"type":"object","properties":{"id":{"type":"integer","minimum":0}}}"#,
+        br#"{"type":"object","properties":{"id":{"type":"integer","minimum":1}}}"#,
+        "minimum",
+        Some("0"),
     );
-    assert_eq!(rep_min.findings.len(), 1);
-    let SubsumptionVerdict::No(ce_min) = &rep_min.findings[0].verdict else {
-        panic!("expected breaking minimum tightening");
-    };
-    assert_eq!(ce_min.witness_json, "0");
-    assert_eq!(ce_min.violated_rule, "minimum");
-
-    let old_max =
-        load_js(br#"{"type":"object","properties":{"id":{"type":"integer","maximum":10}}}"#);
-    let new_max =
-        load_js(br#"{"type":"object","properties":{"id":{"type":"integer","maximum":5}}}"#);
-    let rep_max = analyze_impact(
-        &old_max,
-        &new_max,
-        CompatMode::Backward,
-        &SubsumptionOptions::default(),
+    assert_breaking_rule(
+        br#"{"type":"object","properties":{"id":{"type":"integer","maximum":10}}}"#,
+        br#"{"type":"object","properties":{"id":{"type":"integer","maximum":5}}}"#,
+        "maximum",
+        None,
     );
-    let SubsumptionVerdict::No(ce_max) = &rep_max.findings[0].verdict else {
-        panic!("expected breaking maximum tightening");
-    };
-    assert_eq!(ce_max.violated_rule, "maximum");
-
-    let old_mul =
-        load_js(br#"{"type":"object","properties":{"n":{"type":"integer","multipleOf":2}}}"#);
-    let new_mul =
-        load_js(br#"{"type":"object","properties":{"n":{"type":"integer","multipleOf":4}}}"#);
-    let rep_mul = analyze_impact(
-        &old_mul,
-        &new_mul,
-        CompatMode::Backward,
-        &SubsumptionOptions::default(),
+    assert_breaking_rule(
+        br#"{"type":"object","properties":{"n":{"type":"integer","multipleOf":2}}}"#,
+        br#"{"type":"object","properties":{"n":{"type":"integer","multipleOf":4}}}"#,
+        "multipleOf",
+        None,
     );
-    let SubsumptionVerdict::No(ce_mul) = &rep_mul.findings[0].verdict else {
-        panic!("expected breaking multipleOf tightening");
-    };
-    assert_eq!(ce_mul.violated_rule, "multipleOf");
 
     // 2. Rust codegen omits unused std/alloc imports on simple structs.
     let simple = load_js(br#"{"type":"object","properties":{"id":{"type":"integer"},"ok":{"type":"boolean"}},"required":["id","ok"],"additionalProperties":false}"#);
@@ -2160,12 +2010,7 @@ fn proto_and_avro_schema_doc_impact_and_convert_roundtrips() {
     )
     .expect("load new proto");
     assert_eq!(old_pdoc.dialect, SchemaDialect::Proto);
-    let rep_p = analyze_impact(
-        &old_pdoc,
-        &new_pdoc,
-        CompatMode::Backward,
-        &SubsumptionOptions::default(),
-    );
+    let rep_p = impact_backward(&old_pdoc, &new_pdoc);
     assert_eq!(rep_p.verdict, CompatVerdict::Breaking, "{rep_p:?}");
     assert!(
         rep_p
@@ -2188,12 +2033,7 @@ fn proto_and_avro_schema_doc_impact_and_convert_roundtrips() {
         &EmptyResolver,
     )
     .unwrap();
-    let rep_p_ok = analyze_impact(
-        &p_v1,
-        &p_v2,
-        CompatMode::Backward,
-        &SubsumptionOptions::default(),
-    );
+    let rep_p_ok = impact_backward(&p_v1, &p_v2);
     assert_eq!(rep_p_ok.verdict, CompatVerdict::Compatible, "{rep_p_ok:?}");
 
     // 2. Avro schema impact: adding field without default is breaking; with default is compatible.
@@ -2234,21 +2074,10 @@ fn proto_and_avro_schema_doc_impact_and_convert_roundtrips() {
     let a2_bad = load_avro_schema(avro_v2_break, &SchemaLoadOptions::default()).unwrap();
     assert_eq!(a1.dialect, SchemaDialect::Avro);
     assert_eq!(
-        analyze_impact(
-            &a1,
-            &a2_ok,
-            CompatMode::Backward,
-            &SubsumptionOptions::default()
-        )
-        .verdict,
+        impact_backward(&a1, &a2_ok).verdict,
         CompatVerdict::Compatible
     );
-    let rep_a_bad = analyze_impact(
-        &a1,
-        &a2_bad,
-        CompatMode::Backward,
-        &SubsumptionOptions::default(),
-    );
+    let rep_a_bad = impact_backward(&a1, &a2_bad);
     assert_eq!(rep_a_bad.verdict, CompatVerdict::Breaking, "{rep_a_bad:?}");
     assert!(
         rep_a_bad

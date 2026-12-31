@@ -207,18 +207,9 @@ pub fn outline_markdown_index(
             }
         }
         return OutlineReport {
-            format: String::from("markdown"),
-            kind: OutlineKind::Tree,
             byte_len: Some(bytes.len() as u64),
             record_count: Some(1),
-            record_count_partial: false,
-            sampled_rows: None,
             root_type: Some(String::from("markdown")),
-            column_count: None,
-            entries: Vec::new(),
-            columns: Vec::new(),
-            omitted: 0,
-            truncated: false,
             md_outline: Some(MarkdownOutline {
                 frontmatter_digest: active_fm,
                 lines,
@@ -228,6 +219,7 @@ pub fn outline_markdown_index(
                 shown_headings: 0,
                 folded_headings: 0,
             }),
+            ..OutlineReport::empty("markdown", OutlineKind::Tree)
         };
     }
 
@@ -760,16 +752,10 @@ pub fn outline_markdown_index(
         .collect();
 
     OutlineReport {
-        format: String::from("markdown"),
-        kind: OutlineKind::Tree,
         byte_len: Some(bytes.len() as u64),
         record_count: Some(total_headings as u64),
-        record_count_partial: false,
-        sampled_rows: None,
         root_type: Some(String::from("markdown")),
-        column_count: None,
         entries,
-        columns: Vec::new(),
         omitted: folded_headings as u64,
         truncated,
         md_outline: Some(MarkdownOutline {
@@ -781,6 +767,7 @@ pub fn outline_markdown_index(
             shown_headings,
             folded_headings,
         }),
+        ..OutlineReport::empty("markdown", OutlineKind::Tree)
     }
 }
 

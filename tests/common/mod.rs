@@ -72,6 +72,47 @@ pub fn tab_write_opts() -> stury::model::write::WriteOptions {
     o
 }
 
+pub struct FlagCancel(pub core::sync::atomic::AtomicBool);
+
+impl FlagCancel {
+    pub const fn new(cancelled: bool) -> Self {
+        Self(core::sync::atomic::AtomicBool::new(cancelled))
+    }
+}
+
+impl stury::host::CancelToken for FlagCancel {
+    fn is_cancelled(&self) -> bool {
+        self.0.load(core::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+pub fn encode_utf16(s: &str, be: bool, with_bom: bool) -> Vec<u8> {
+    let mut out = Vec::new();
+    if with_bom {
+        out.extend_from_slice(if be { &[0xFE, 0xFF] } else { &[0xFF, 0xFE] });
+    }
+    for u in s.encode_utf16() {
+        out.extend_from_slice(&if be { u.to_be_bytes() } else { u.to_le_bytes() });
+    }
+    out
+}
+
+pub fn encode_utf32(s: &str, be: bool, with_bom: bool) -> Vec<u8> {
+    let mut out = Vec::new();
+    if with_bom {
+        out.extend_from_slice(if be {
+            &[0x00, 0x00, 0xFE, 0xFF]
+        } else {
+            &[0xFF, 0xFE, 0x00, 0x00]
+        });
+    }
+    for ch in s.chars() {
+        let u = ch as u32;
+        out.extend_from_slice(&if be { u.to_be_bytes() } else { u.to_le_bytes() });
+    }
+    out
+}
+
 #[cfg(all(feature = "std", feature = "fmt-json"))]
 mod json_find_key {
     use stury::formats::json::{ParseOptions, parse_with_tier};

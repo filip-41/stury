@@ -27,10 +27,10 @@ use super::diag::{
 use super::edit::run_cst_edit_loop;
 use super::input::{
     Item, OptExit, PrimaryTable, Res, attach_dbsty_files, attach_sqlite_tables, collect_inputs,
-    drive_inputs, emit_analyze, emit_scalar_report, existing_file_filter_hint, finish_out,
-    for_each_doc, for_each_json, for_each_line, for_each_rs_stream, input_files, into_br,
-    map_write_err, prepare_engine, probe_primary, read_opts_from_cli, resolve_filter,
-    scan_table_to_scalar_rows, ss, su,
+    cross_dialect_hint, drive_inputs, emit_analyze, emit_scalar_report, finish_out, for_each_doc,
+    for_each_json, for_each_line, for_each_rs_stream, input_files, into_br, map_write_err,
+    prepare_engine, probe_primary, read_opts_from_cli, resolve_filter, scan_table_to_scalar_rows,
+    ss, su,
 };
 use super::io::{
     FsModuleLoader as SqLoader, LazyExecutor, open_input_cli, read_text_file, resolve_library_paths,
@@ -42,42 +42,12 @@ use super::report_ci::{CiFinding, CiLevel};
 use super::sql::exec_plan;
 use super::xinclude::maybe_expand_xinclude;
 
-fn cross_dialect_hint(o: &CliOptions, src: &str) -> Option<String> {
-    if let Some(h) = existing_file_filter_hint(o, src) {
-        return Some(h);
-    }
-    if o.explicit_lang {
-        return None;
-    }
-    let t = src.trim_start();
-    let b1_alpha = t.as_bytes().get(1).is_some_and(u8::is_ascii_alphabetic);
-    let up = t.to_ascii_uppercase();
-    let msg = if up.starts_with("SELECT ") || up.starts_with("WITH ") {
-        "query looks like SQL; pass --sql"
-    } else if t.starts_with("$.") || t.starts_with("$[") {
-        "query looks like JSONPath; pass --jsonpath"
-    } else if t.starts_with("//") || (t.starts_with('/') && b1_alpha) {
-        "query looks like XPath; pass --xpath"
-    } else if t == "."
-        || t.starts_with(".[]")
-        || t.starts_with(".[")
-        || (t.starts_with('.') && b1_alpha)
-        || t.contains("| select(")
-        || t.starts_with("map(")
-    {
-        "expression looks like jq; pass --jq"
-    } else {
-        return None;
-    };
-    Some(msg.to_owned())
-}
-
 fn map_sq_err(o: &CliOptions, err: QueryError, src: &str) -> Res {
     match err {
         QueryError::Sq(se) => {
             let off = se.offset;
             let mut cli_err = E::compile(format!("stury: sq error: {se}"), Some(src), Some(off));
-            if let Some(h) = cross_dialect_hint(o, src) {
+            if let Some(h) = cross_dialect_hint(o, src, super::args::QueryLang::Sq) {
                 cli_err = cli_err.with_hint(h);
             }
             Err(cli_err)
@@ -994,9 +964,7 @@ mod tests {
 
     #[test]
     fn sq_for_in_inputs_streams_lazily_via_cli() {
-        let dir = std::env::temp_dir().join(format!("stury_sq_lazy_inputs_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::cli::test_util::TempDir::new("sq_lazy_inputs");
         let nd_path = dir.join("items.ndjson");
         let rows = if cfg!(miri) { 20usize } else { 2_000usize };
         let mut ndjson = String::new();
@@ -1044,7 +1012,5 @@ mod tests {
             "expected source_format() output, got: {}",
             full_lines[0]
         );
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -335,7 +335,6 @@ impl Compiler {
             num_params,
             num_locals: 0,
             num_accs: 0,
-            capture_depth: 0,
         });
         id
     }

@@ -1,85 +1,25 @@
 //! End-to-end stdio integration tests for `stury lsp`.
 
-use std::io::{BufRead, BufReader, Read, Write};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-
 use stury::model::columnar::ScalarValue;
 
-use crate::common::cli::{json_field as field, parse_json_scalar, stury_bin as bin};
+use crate::common::cli::{LspClient, cli_expect_raw, json_field as field, json_path};
 use crate::common::mocks::TempDir;
-
-struct LspClient {
-    child: Child,
-    stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
-}
-
-impl LspClient {
-    fn spawn(args: &[&str]) -> Self {
-        let mut child = Command::new(bin())
-            .args(args)
-            .env_remove("STURY_CONFIG")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn stury lsp");
-        let stdin = child.stdin.take().unwrap();
-        let stdout = BufReader::new(child.stdout.take().unwrap());
-        Self {
-            child,
-            stdin,
-            stdout,
-        }
-    }
-
-    fn send(&mut self, json: &str) {
-        write!(self.stdin, "Content-Length: {}\r\n\r\n{json}", json.len()).unwrap();
-        self.stdin.flush().unwrap();
-    }
-
-    fn recv(&mut self) -> ScalarValue {
-        let mut clen = None;
-        loop {
-            let mut line = String::new();
-            let n = self.stdout.read_line(&mut line).expect("read header line");
-            assert!(n > 0, "unexpected EOF from stury lsp");
-            let trimmed = line.trim_end_matches(['\r', '\n']);
-            if trimmed.is_empty() {
-                break;
-            }
-            if let Some(rest) = trimmed.strip_prefix("Content-Length:") {
-                clen = Some(rest.trim().parse::<usize>().unwrap());
-            }
-        }
-        let len = clen.expect("missing Content-Length header");
-        let mut body = vec![0u8; len];
-        self.stdout.read_exact(&mut body).expect("read body");
-        let body_str = String::from_utf8(body).expect("utf8 lsp body");
-        parse_json_scalar(&body_str)
-    }
-
-    fn wait_code(mut self) -> i32 {
-        drop(self.stdin);
-        self.child.wait().unwrap().code().unwrap_or(-1)
-    }
-}
 
 #[test]
 fn lsp_stdio_lifecycle_diagnostics_symbols_formatting_and_code_actions() {
     let tmp = TempDir::new("main");
-    let schema_path = tmp.write(
+    let schema_path = tmp.write_s(
         "s.json",
         r#"{"type":"object","required":["name"],"properties":{"name":{"type":"string"},"count":{"type":"integer"}}}"#,
     );
 
-    let mut lsp = LspClient::spawn(&["lsp", "--stdio", "--schema", schema_path.to_str().unwrap()]);
+    let mut lsp = LspClient::spawn(&["lsp", "--stdio", "--schema", &schema_path]);
 
     // 1. Initialize.
     lsp.send(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{}}}"#);
     let init = lsp.recv();
     assert_eq!(field(&init, "id"), &ScalarValue::Int64(1));
-    let caps = field(field(&init, "result"), "capabilities");
+    let caps = json_path(&init, &["result", "capabilities"]);
     assert_eq!(
         field(caps, "documentFormattingProvider"),
         &ScalarValue::Bool(true)
@@ -98,7 +38,7 @@ fn lsp_stdio_lifecycle_diagnostics_symbols_formatting_and_code_actions() {
         field(&diag1, "method"),
         &ScalarValue::Utf8("textDocument/publishDiagnostics".into())
     );
-    let ScalarValue::List(ds1) = field(field(&diag1, "params"), "diagnostics") else {
+    let ScalarValue::List(ds1) = json_path(&diag1, &["params", "diagnostics"]) else {
         panic!("expected diagnostics list");
     };
     assert!(!ds1.is_empty(), "expected schema error diagnostics");
@@ -107,10 +47,10 @@ fn lsp_stdio_lifecycle_diagnostics_symbols_formatting_and_code_actions() {
     lsp.send(r#"{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"file:///a.json","version":2},"contentChanges":[{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":15}},"text":"{\"b\":1,\"a\":2,\"name\":\"ok\"}"}]}}"#);
     let diag2 = lsp.recv();
     assert_eq!(
-        field(field(&diag2, "params"), "version"),
+        json_path(&diag2, &["params", "version"]),
         &ScalarValue::Int64(2)
     );
-    let ScalarValue::List(ds2) = field(field(&diag2, "params"), "diagnostics") else {
+    let ScalarValue::List(ds2) = json_path(&diag2, &["params", "diagnostics"]) else {
         panic!("expected diagnostics list");
     };
     assert!(ds2.is_empty(), "expected clean doc after fix, got {ds2:?}");
@@ -138,7 +78,7 @@ fn lsp_stdio_lifecycle_diagnostics_symbols_formatting_and_code_actions() {
     lsp.send(r#"{"jsonrpc":"2.0","id":4,"method":"textDocument/documentSymbol","params":{"textDocument":{"uri":"file:///a.json"}}}"#);
     let cancel_resp = lsp.recv();
     assert_eq!(
-        field(field(&cancel_resp, "error"), "code"),
+        json_path(&cancel_resp, &["error", "code"]),
         &ScalarValue::Int64(-32800)
     );
 
@@ -164,7 +104,7 @@ fn lsp_stdio_lifecycle_diagnostics_symbols_formatting_and_code_actions() {
     lsp.send(r#"{"jsonrpc":"2.0","id":7,"method":"textDocument/documentSymbol","params":{"textDocument":{"uri":"file:///a.json"}}}"#);
     let after_sd = lsp.recv();
     assert_eq!(
-        field(field(&after_sd, "error"), "code"),
+        json_path(&after_sd, &["error", "code"]),
         &ScalarValue::Int64(-32600)
     );
     lsp.send(r#"{"jsonrpc":"2.0","method":"exit","params":null}"#);
@@ -176,9 +116,11 @@ fn lsp_exit_without_shutdown_returns_1_and_no_formatting_disables_cap() {
     let mut lsp = LspClient::spawn(&["lsp", "--stdio", "--no-formatting"]);
     lsp.send(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{}}}"#);
     let init = lsp.recv();
-    let caps = field(field(&init, "result"), "capabilities");
     assert_eq!(
-        field(caps, "documentFormattingProvider"),
+        json_path(
+            &init,
+            &["result", "capabilities", "documentFormattingProvider"]
+        ),
         &ScalarValue::Bool(false)
     );
     lsp.send(r#"{"jsonrpc":"2.0","method":"exit","params":null}"#);
@@ -187,9 +129,5 @@ fn lsp_exit_without_shutdown_returns_1_and_no_formatting_disables_cap() {
 
 #[test]
 fn lsp_rejects_format_flag_with_schema_and_no_format_collision() {
-    let out = Command::new(bin())
-        .args(["lsp", "--schema", "s.json", "--format", "json"])
-        .output()
-        .unwrap();
-    assert_eq!(out.status.code(), Some(2));
+    cli_expect_raw(&["lsp", "--schema", "s.json", "--format", "json"], None, 2);
 }

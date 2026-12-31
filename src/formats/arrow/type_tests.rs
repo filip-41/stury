@@ -8,7 +8,7 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::host::{InlineExecutor, IoError, NeverCancel, OwnedReadAt, ReadAt};
+use crate::host::{CountingReadAt, InlineExecutor, NeverCancel, OwnedReadAt};
 use crate::model::columnar::{
     CmpOp, ColumnData, ColumnVector, LogicalType, PredicateOp, ScalarValue, ScanPredicate,
     TimeUnit, ValidityBitmap, VariantColumn, VariantRef, VectorBatch, variant_enc,
@@ -33,6 +33,42 @@ fn field(name: &str, data_type: ArrowType) -> ArrowField {
     }
 }
 
+fn req_field(name: &str, data_type: ArrowType) -> ArrowField {
+    ArrowField {
+        nullable: false,
+        ..field(name, data_type)
+    }
+}
+
+fn schema(fields: Vec<ArrowField>) -> ArrowSchema {
+    ArrowSchema {
+        fields,
+        big_endian: false,
+    }
+}
+
+fn utf8_col(vals: &[Option<&str>]) -> ColumnVector<'static> {
+    let scalars: Vec<_> = vals
+        .iter()
+        .map(|v| match v {
+            Some(s) => ScalarValue::Utf8(String::from(*s)),
+            None => ScalarValue::Null,
+        })
+        .collect();
+    ColumnVector::try_from_scalars(LogicalType::Utf8, &scalars).unwrap()
+}
+
+fn bin_col(vals: &[Option<Vec<u8>>]) -> ColumnVector<'static> {
+    let scalars: Vec<_> = vals
+        .iter()
+        .map(|v| match v {
+            Some(b) => ScalarValue::Binary(b.clone()),
+            None => ScalarValue::Null,
+        })
+        .collect();
+    ColumnVector::try_from_scalars(LogicalType::Binary, &scalars).unwrap()
+}
+
 fn write_with_schema(
     schema: ArrowSchema,
     batches: &[VectorBatch<'_>],
@@ -49,14 +85,11 @@ fn write_with_schema(
 }
 
 fn roundtrip_both(
-    schema: ArrowSchema,
+    sch: ArrowSchema,
     batch: &VectorBatch<'_>,
-) -> (
-    (ArrowSchema, Vec<VectorBatch<'static>>),
-    (ArrowSchema, Vec<VectorBatch<'static>>),
-) {
+) -> [(ArrowSchema, Vec<VectorBatch<'static>>); 2] {
     let file_bytes = write_with_schema(
-        schema.clone(),
+        sch.clone(),
         core::slice::from_ref(batch),
         ArrowWriteOptions {
             format: ArrowFormat::File,
@@ -64,7 +97,7 @@ fn roundtrip_both(
         },
     );
     let stream_bytes = write_with_schema(
-        schema,
+        sch,
         core::slice::from_ref(batch),
         ArrowWriteOptions {
             format: ArrowFormat::Stream,
@@ -80,23 +113,51 @@ fn roundtrip_both(
     )
     .unwrap();
     let s_res = read_arrow_stream(stream_bytes.as_slice(), ArrowReadOptions::default()).unwrap();
-    (f_res, s_res)
+    [f_res, s_res]
 }
 
-/// Non-slice `ReadAt` wrapper to exercise the scattered read path (`BodyView::Scat`).
-struct UnsharedReadAt(Vec<u8>);
+fn assert_roundtrip_eq(
+    sch: &ArrowSchema,
+    batch: &VectorBatch<'_>,
+) -> [(ArrowSchema, Vec<VectorBatch<'static>>); 2] {
+    let res = roundtrip_both(sch.clone(), batch);
+    for (got_sch, bs) in &res {
+        assert_eq!(got_sch, sch);
+        assert_eq!(bs.len(), 1);
+        let b = &bs[0];
+        assert_eq!(b.raw_len, batch.raw_len);
+        for c in 0..sch.fields.len() {
+            for r in 0..batch.raw_len {
+                assert_eq!(
+                    b.columns[c].is_valid(r),
+                    batch.columns[c].is_valid(r),
+                    "validity mismatch col {c} row {r}"
+                );
+                assert_eq!(
+                    b.columns[c].slice_row_typed_scalar(r),
+                    batch.columns[c].slice_row_typed_scalar(r),
+                    "mismatch col {c} row {r}"
+                );
+            }
+        }
+    }
+    res
+}
 
-impl ReadAt for UnsharedReadAt {
-    fn len(&self) -> u64 {
-        self.0.len() as u64
-    }
-    fn read_exact_at(&self, offset: u64, dst: &mut [u8]) -> Result<(), IoError> {
-        let o = usize::try_from(offset).map_err(|_| IoError::UnexpectedEof)?;
-        let end = o.checked_add(dst.len()).ok_or(IoError::UnexpectedEof)?;
-        let src = self.0.get(o..end).ok_or(IoError::UnexpectedEof)?;
-        dst.copy_from_slice(src);
-        Ok(())
-    }
+fn assert_corrupt(stream: &[u8]) {
+    let res = read_arrow_stream(stream, ArrowReadOptions::default());
+    assert!(matches!(res, Err(ArrowError::Corrupt(_))), "got {res:?}");
+}
+
+fn assert_oom_64k(stream: &[u8]) {
+    let res = read_arrow_stream(
+        stream,
+        ArrowReadOptions {
+            max_buffer_bytes: 64 * 1024,
+            ..ArrowReadOptions::default()
+        },
+    );
+    assert!(matches!(res, Err(ArrowError::OutOfMemory)), "got {res:?}");
 }
 
 fn enc_msg(fb_bytes: &[u8], body: &[u8], out: &mut Vec<u8>) {
@@ -108,11 +169,10 @@ fn enc_msg(fb_bytes: &[u8], body: &[u8], out: &mut Vec<u8>) {
     out.extend_from_slice(body);
 }
 
-fn raw_stream(schema: &ArrowSchema, length: i64, nodes: &[(i64, i64)], bufs: &[&[u8]]) -> Vec<u8> {
+fn raw_stream(sch: &ArrowSchema, length: i64, nodes: &[(i64, i64)], bufs: &[&[u8]]) -> Vec<u8> {
     let mut fb = FbBuilder::new();
     let mut out = Vec::new();
-    let sm = encode_schema_message(&mut fb, schema, &[]);
-    enc_msg(sm, &[], &mut out);
+    enc_msg(encode_schema_message(&mut fb, sch, &[]), &[], &mut out);
 
     let mut nraw = Vec::new();
     for &(l, nc) in nodes {
@@ -146,180 +206,92 @@ fn raw_stream(schema: &ArrowSchema, length: i64, nodes: &[(i64, i64)], bufs: &[&
 
 #[test]
 fn temporal_date64_time32_time64_duration_roundtrip() {
-    let schema = ArrowSchema {
-        fields: vec![
-            field("d64", ArrowType::Date64),
-            field("t32_s", ArrowType::Time32(TimeUnit::Second)),
-            field("t32_ms", ArrowType::Time32(TimeUnit::Millisecond)),
-            field("t64_us", ArrowType::Time64(TimeUnit::Microsecond)),
-            field("t64_ns", ArrowType::Time64(TimeUnit::Nanosecond)),
-            field("dur_s", ArrowType::Duration(TimeUnit::Second)),
-            field("dur_ms", ArrowType::Duration(TimeUnit::Millisecond)),
-            field("dur_us", ArrowType::Duration(TimeUnit::Microsecond)),
-            field("dur_ns", ArrowType::Duration(TimeUnit::Nanosecond)),
-        ],
-        big_endian: false,
-    };
+    let sch = schema(vec![
+        field("d64", ArrowType::Date64),
+        field("t32_s", ArrowType::Time32(TimeUnit::Second)),
+        field("t32_ms", ArrowType::Time32(TimeUnit::Millisecond)),
+        field("t64_us", ArrowType::Time64(TimeUnit::Microsecond)),
+        field("t64_ns", ArrowType::Time64(TimeUnit::Nanosecond)),
+        field("dur_s", ArrowType::Duration(TimeUnit::Second)),
+        field("dur_ms", ArrowType::Duration(TimeUnit::Millisecond)),
+        field("dur_us", ArrowType::Duration(TimeUnit::Microsecond)),
+        field("dur_ns", ArrowType::Duration(TimeUnit::Nanosecond)),
+    ]);
 
     let mut bm = ValidityBitmap::all_valid(3);
     bm.set_null(1);
+    let i32c = |v: Vec<i32>| {
+        ColumnVector::with_validity(LogicalType::Int32, ColumnData::FlatI32(v), Some(bm.clone()))
+    };
+    let i64c = |ty: LogicalType, v: Vec<i64>| {
+        ColumnVector::with_validity(ty, ColumnData::FlatI64(v), Some(bm.clone()))
+    };
 
     let batch = VectorBatch::dense(
         vec![
-            ColumnVector::with_validity(
+            i64c(
                 LogicalType::Timestamp64 {
                     unit: TimeUnit::Millisecond,
                     tz_id: 0,
                 },
-                ColumnData::FlatI64(vec![-86_400_000, 0, 1_700_000_000_000]),
-                Some(bm.clone()),
+                vec![-86_400_000, 0, 1_700_000_000_000],
             ),
-            ColumnVector::with_validity(
-                LogicalType::Int32,
-                ColumnData::FlatI32(vec![3600, 0, 86_399]),
-                Some(bm.clone()),
-            ),
-            ColumnVector::with_validity(
-                LogicalType::Int32,
-                ColumnData::FlatI32(vec![12_345, 0, 86_399_999]),
-                Some(bm.clone()),
-            ),
-            ColumnVector::with_validity(
+            i32c(vec![3600, 0, 86_399]),
+            i32c(vec![12_345, 0, 86_399_999]),
+            i64c(LogicalType::Int64, vec![1_000_000, 0, 86_399_999_999]),
+            i64c(
                 LogicalType::Int64,
-                ColumnData::FlatI64(vec![1_000_000, 0, 86_399_999_999]),
-                Some(bm.clone()),
+                vec![1_000_000_000, 0, 86_399_999_999_999],
             ),
-            ColumnVector::with_validity(
-                LogicalType::Int64,
-                ColumnData::FlatI64(vec![1_000_000_000, 0, 86_399_999_999_999]),
-                Some(bm.clone()),
-            ),
-            ColumnVector::with_validity(
-                LogicalType::Int64,
-                ColumnData::FlatI64(vec![-60, 0, 3600]),
-                Some(bm.clone()),
-            ),
-            ColumnVector::with_validity(
-                LogicalType::Int64,
-                ColumnData::FlatI64(vec![-1500, 0, 2500]),
-                Some(bm.clone()),
-            ),
-            ColumnVector::with_validity(
-                LogicalType::Int64,
-                ColumnData::FlatI64(vec![-999_999, 0, 42_000_000]),
-                Some(bm.clone()),
-            ),
-            ColumnVector::with_validity(
-                LogicalType::Int64,
-                ColumnData::FlatI64(vec![i64::MIN / 2, 0, i64::MAX / 2]),
-                Some(bm),
-            ),
+            i64c(LogicalType::Int64, vec![-60, 0, 3600]),
+            i64c(LogicalType::Int64, vec![-1500, 0, 2500]),
+            i64c(LogicalType::Int64, vec![-999_999, 0, 42_000_000]),
+            i64c(LogicalType::Int64, vec![i64::MIN / 2, 0, i64::MAX / 2]),
         ],
         3,
         0,
     );
 
-    let ((fsch, fbs), (ssch, sbs)) = roundtrip_both(schema.clone(), &batch);
-    for (sch, bs) in [(fsch, fbs), (ssch, sbs)] {
-        assert_eq!(sch, schema);
-        assert_eq!(bs.len(), 1);
-        let b = &bs[0];
-        assert_eq!(b.raw_len, 3);
-        for c in 0..schema.fields.len() {
-            assert!(b.columns[c].is_valid(0));
-            assert!(!b.columns[c].is_valid(1));
-            assert!(b.columns[c].is_valid(2));
-            assert_eq!(
-                b.columns[c].slice_row_typed_scalar(0),
-                batch.columns[c].slice_row_typed_scalar(0)
-            );
-            assert_eq!(
-                b.columns[c].slice_row_typed_scalar(2),
-                batch.columns[c].slice_row_typed_scalar(2)
-            );
-        }
-    }
+    assert_roundtrip_eq(&sch, &batch);
 }
 
 #[test]
 fn fixed_size_binary_inline_outline_zero_and_scattered_roundtrip() {
-    let schema = ArrowSchema {
-        fields: vec![
-            field("id", ArrowType::Int64),
-            field("fsb0", ArrowType::FixedSizeBinary(0)),
-            field("fsb4", ArrowType::FixedSizeBinary(4)),
-            field("fsb12", ArrowType::FixedSizeBinary(12)),
-            field("fsb16", ArrowType::FixedSizeBinary(16)),
-            field("fsb32", ArrowType::FixedSizeBinary(32)),
-        ],
-        big_endian: false,
-    };
+    let sch = schema(vec![
+        field("id", ArrowType::Int64),
+        field("fsb0", ArrowType::FixedSizeBinary(0)),
+        field("fsb4", ArrowType::FixedSizeBinary(4)),
+        field("fsb12", ArrowType::FixedSizeBinary(12)),
+        field("fsb16", ArrowType::FixedSizeBinary(16)),
+        field("fsb32", ArrowType::FixedSizeBinary(32)),
+    ]);
 
-    let c_id = ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![10, 20, 30]));
-    let c0 = ColumnVector::try_from_scalars(
-        LogicalType::Binary,
-        &[
-            ScalarValue::Binary(vec![]),
-            ScalarValue::Null,
-            ScalarValue::Binary(vec![]),
+    let batch = VectorBatch::dense(
+        vec![
+            ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![10, 20, 30])),
+            bin_col(&[Some(vec![]), None, Some(vec![])]),
+            bin_col(&[
+                Some(vec![1, 2, 3, 4]),
+                None,
+                Some(vec![0xDE, 0xAD, 0xBE, 0xEF]),
+            ]),
+            bin_col(&[Some((0u8..12).collect()), None, Some((12u8..24).collect())]),
+            bin_col(&[
+                Some((100u8..116).collect()),
+                None,
+                Some((200u8..216).collect()),
+            ]),
+            bin_col(&[Some((0u8..32).collect()), None, Some((32u8..64).collect())]),
         ],
-    )
-    .unwrap();
-    let c4 = ColumnVector::try_from_scalars(
-        LogicalType::Binary,
-        &[
-            ScalarValue::Binary(vec![1, 2, 3, 4]),
-            ScalarValue::Null,
-            ScalarValue::Binary(vec![0xDE, 0xAD, 0xBE, 0xEF]),
-        ],
-    )
-    .unwrap();
-    let c12 = ColumnVector::try_from_scalars(
-        LogicalType::Binary,
-        &[
-            ScalarValue::Binary((0u8..12).collect()),
-            ScalarValue::Null,
-            ScalarValue::Binary((12u8..24).collect()),
-        ],
-    )
-    .unwrap();
-    let c16 = ColumnVector::try_from_scalars(
-        LogicalType::Binary,
-        &[
-            ScalarValue::Binary((100u8..116).collect()),
-            ScalarValue::Null,
-            ScalarValue::Binary((200u8..216).collect()),
-        ],
-    )
-    .unwrap();
-    let c32 = ColumnVector::try_from_scalars(
-        LogicalType::Binary,
-        &[
-            ScalarValue::Binary((0u8..32).collect()),
-            ScalarValue::Null,
-            ScalarValue::Binary((32u8..64).collect()),
-        ],
-    )
-    .unwrap();
-    let batch = VectorBatch::dense(vec![c_id, c0, c4, c12, c16, c32], 3, 0);
+        3,
+        0,
+    );
 
-    let ((fsch, fbs), (ssch, sbs)) = roundtrip_both(schema.clone(), &batch);
-    for (sch, bs) in [(fsch, fbs), (ssch, sbs)] {
-        assert_eq!(sch, schema);
-        for c in 0..6 {
-            for r in 0..3 {
-                assert_eq!(
-                    bs[0].columns[c].slice_row_typed_scalar(r),
-                    batch.columns[c].slice_row_typed_scalar(r),
-                    "mismatch col {c} row {r}"
-                );
-            }
-        }
-    }
+    assert_roundtrip_eq(&sch, &batch);
 
     // Exercise scattered non-shared ReadAt + predicate pushdown (`id == 30`) on FixedSizeBinary!
     let file_bytes = write_with_schema(
-        schema,
+        sch,
         core::slice::from_ref(&batch),
         ArrowWriteOptions {
             format: ArrowFormat::File,
@@ -328,7 +300,7 @@ fn fixed_size_binary_inline_outline_zero_and_scattered_roundtrip() {
         },
     );
     let src = ArrowFileSource::new(
-        Arc::new(UnsharedReadAt(file_bytes)),
+        Arc::new(CountingReadAt::new(file_bytes)),
         ArrowReadOptions::default(),
     )
     .unwrap()
@@ -358,16 +330,10 @@ fn fixed_size_binary_inline_outline_zero_and_scattered_roundtrip() {
 #[test]
 fn decimal256_exact_roundtrip_and_overflow_values() {
     // 2^255 - 1 and -2^255 exact representations!
-    let i256_max: [u8; 32] = {
-        let mut b = [0xFFu8; 32];
-        b[31] = 0x7F;
-        b
-    };
-    let i256_min: [u8; 32] = {
-        let mut b = [0x00u8; 32];
-        b[31] = 0x80;
-        b
-    };
+    let mut i256_max = [0xFFu8; 32];
+    i256_max[31] = 0x7F;
+    let mut i256_min = [0x00u8; 32];
+    i256_min[31] = 0x80;
     let max_str = i256_format_decimal(&i256_max, 0);
     let min_str = i256_format_decimal(&i256_min, 0);
     assert_eq!(
@@ -383,99 +349,51 @@ fn decimal256_exact_roundtrip_and_overflow_values() {
     assert!(i256_to_i128(&i256_max).is_none());
     assert!(i256_to_i128(&i256_min).is_none());
 
-    let schema = ArrowSchema {
-        fields: vec![
-            field(
-                "d256_pos_scale",
-                ArrowType::Decimal256 {
-                    precision: 76,
-                    scale: 10,
-                },
-            ),
-            field(
-                "d256_zero_scale",
-                ArrowType::Decimal256 {
-                    precision: 76,
-                    scale: 0,
-                },
-            ),
-            field(
-                "d256_neg_scale",
-                ArrowType::Decimal256 {
-                    precision: 76,
-                    scale: -3,
-                },
-            ),
-            field(
-                "d256_huge_scale",
-                ArrowType::Decimal256 {
-                    precision: 76,
-                    scale: 50,
-                },
-            ),
-        ],
-        big_endian: false,
+    let d256 = |name, scale| {
+        field(
+            name,
+            ArrowType::Decimal256 {
+                precision: 76,
+                scale,
+            },
+        )
     };
+    let sch = schema(vec![
+        d256("d256_pos_scale", 10),
+        d256("d256_zero_scale", 0),
+        d256("d256_neg_scale", -3),
+        d256("d256_huge_scale", 50),
+    ]);
 
     let big_pos = "123456789012345678901234567890123456789012345678901234567890123456.1234567890";
     let big_neg = "-98765432109876543210987654321098765432109876543210987654321098765.0000000001";
     let huge_scale_s = "0.00000000000000000000000000000000000000000000000042";
 
-    let c0 = ColumnVector::try_from_scalars(
-        LogicalType::Utf8,
-        &[
-            ScalarValue::Utf8(String::from("123.4500000000")), // fits in i128!
-            ScalarValue::Null,
-            ScalarValue::Utf8(String::from(big_pos)),
-            ScalarValue::Utf8(String::from(big_neg)),
+    let batch = VectorBatch::dense(
+        vec![
+            utf8_col(&[Some("123.4500000000"), None, Some(big_pos), Some(big_neg)]),
+            utf8_col(&[Some(&max_str), None, Some(&min_str), Some("0")]),
+            utf8_col(&[
+                Some("42000"),
+                None,
+                Some("12345678901234567890123456789012345678901234567890000"),
+                Some("-9000"),
+            ]),
+            utf8_col(&[
+                Some(huge_scale_s),
+                None,
+                Some("0.00000000000000000000000000000000000000000000000000"),
+                Some("-12345678901234567890.12345678901234567890123456789012345678901234567890"),
+            ]),
         ],
-    )
-    .unwrap();
-    let c1 = ColumnVector::try_from_scalars(
-        LogicalType::Utf8,
-        &[
-            ScalarValue::Utf8(max_str.clone()),
-            ScalarValue::Null,
-            ScalarValue::Utf8(min_str.clone()),
-            ScalarValue::Utf8(String::from("0")),
-        ],
-    )
-    .unwrap();
-    let c2 = ColumnVector::try_from_scalars(
-        LogicalType::Utf8,
-        &[
-            ScalarValue::Utf8(String::from("42000")),
-            ScalarValue::Null,
-            ScalarValue::Utf8(String::from(
-                "12345678901234567890123456789012345678901234567890000",
-            )),
-            ScalarValue::Utf8(String::from("-9000")),
-        ],
-    )
-    .unwrap();
-    let c3 = ColumnVector::try_from_scalars(
-        LogicalType::Utf8,
-        &[
-            ScalarValue::Utf8(String::from(huge_scale_s)),
-            ScalarValue::Null,
-            ScalarValue::Utf8(String::from(
-                "0.00000000000000000000000000000000000000000000000000",
-            )),
-            ScalarValue::Utf8(String::from(
-                "-12345678901234567890.12345678901234567890123456789012345678901234567890",
-            )),
-        ],
-    )
-    .unwrap();
+        4,
+        0,
+    );
 
-    let batch = VectorBatch::dense(vec![c0, c1, c2, c3], 4, 0);
-    let ((fsch, fbs), (ssch, sbs)) = roundtrip_both(schema.clone(), &batch);
-
-    for (sch, bs) in [(fsch, fbs), (ssch, sbs)] {
-        assert_eq!(sch, schema);
+    for (got_sch, bs) in roundtrip_both(sch.clone(), &batch) {
+        assert_eq!(got_sch, sch);
         let b = &bs[0];
         assert_eq!(b.columns[0].logical_type, LogicalType::Variant);
-        // Row 0 of c0 fits in i128 -> decoded as exact Decimal128 in Variant!
         assert_eq!(
             b.columns[0].slice_row_typed_scalar(0),
             ScalarValue::Decimal128 {
@@ -493,8 +411,6 @@ fn decimal256_exact_roundtrip_and_overflow_values() {
             b.columns[0].slice_row_typed_scalar(3),
             ScalarValue::Utf8(String::from(big_neg))
         );
-
-        // Exact i256::MAX and i256::MIN!
         assert_eq!(
             b.columns[1].slice_row_typed_scalar(0),
             ScalarValue::Utf8(max_str.clone())
@@ -511,8 +427,6 @@ fn decimal256_exact_roundtrip_and_overflow_values() {
                 scale: 0,
             }
         );
-
-        // Negative scale and huge scale (>38)
         assert_eq!(
             b.columns[2].slice_row_typed_scalar(0),
             ScalarValue::Utf8(String::from("42000"))
@@ -530,7 +444,7 @@ fn decimal256_exact_roundtrip_and_overflow_values() {
 
         // Second round-trip from decoded Variant columns directly back to Arrow IPC Decimal256!
         let re_bytes = write_with_schema(
-            schema.clone(),
+            sch.clone(),
             core::slice::from_ref(b),
             ArrowWriteOptions {
                 format: ArrowFormat::Stream,
@@ -552,13 +466,7 @@ fn decimal256_exact_roundtrip_and_overflow_values() {
 
     // Verify big-endian Decimal256 decoding too!
     let be_schema = ArrowSchema {
-        fields: vec![field(
-            "d",
-            ArrowType::Decimal256 {
-                precision: 76,
-                scale: 0,
-            },
-        )],
+        fields: vec![d256("d", 0)],
         big_endian: true,
     };
     let mut be_val = i256_max;
@@ -573,225 +481,145 @@ fn decimal256_exact_roundtrip_and_overflow_values() {
 
 #[test]
 fn fixed_size_list_and_nested_roundtrip() {
-    let fsl_i32 = ArrowType::FixedSizeList(Box::new(field("item", ArrowType::Int32)), 3);
-    let fsl_zero = ArrowType::FixedSizeList(Box::new(field("item", ArrowType::Utf8)), 0);
-    let fsl_nested = ArrowType::FixedSizeList(
-        Box::new(field(
-            "inner",
-            ArrowType::FixedSizeList(Box::new(field("el", ArrowType::Int64)), 2),
-        )),
-        2,
-    );
-    let schema = ArrowSchema {
-        fields: vec![
-            field("f3", fsl_i32),
-            field("f0", fsl_zero),
-            field("fnest", fsl_nested),
-        ],
-        big_endian: false,
-    };
+    let fsl = |name, ty, n| ArrowType::FixedSizeList(Box::new(field(name, ty)), n);
+    let sch = schema(vec![
+        field("f3", fsl("item", ArrowType::Int32, 3)),
+        field("f0", fsl("item", ArrowType::Utf8, 0)),
+        field("fnest", fsl("inner", fsl("el", ArrowType::Int64, 2), 2)),
+    ]);
 
     let mut bm = ValidityBitmap::all_valid(3);
     bm.set_null(1);
-
-    let c_f3 = ColumnVector::with_validity(
-        LogicalType::List(Box::new(LogicalType::Int32)),
-        ColumnData::List {
-            offsets: vec![0, 3, 6, 9],
-            values: Box::new(ColumnVector::new(
-                LogicalType::Int32,
-                ColumnData::FlatI32(vec![1, 2, 3, 0, 0, 0, 7, 8, 9]),
-            )),
-        },
+    let list_col = |offsets: Vec<u32>, values: ColumnVector<'static>, val| {
+        ColumnVector::with_validity(
+            LogicalType::List(Box::new(values.logical_type.clone())),
+            ColumnData::List {
+                offsets,
+                values: Box::new(values),
+            },
+            val,
+        )
+    };
+    let c_f3 = list_col(
+        vec![0, 3, 6, 9],
+        ColumnVector::new(
+            LogicalType::Int32,
+            ColumnData::FlatI32(vec![1, 2, 3, 0, 0, 0, 7, 8, 9]),
+        ),
         Some(bm.clone()),
     );
-    let c_f0 = ColumnVector::with_validity(
-        LogicalType::List(Box::new(LogicalType::Utf8)),
-        ColumnData::List {
-            offsets: vec![0, 0, 0, 0],
-            values: Box::new(ColumnVector::try_from_scalars(LogicalType::Utf8, &[]).unwrap()),
-        },
-        Some(bm.clone()),
+    let c_f0 = list_col(vec![0, 0, 0, 0], utf8_col(&[]), Some(bm.clone()));
+    let inner_col = list_col(
+        vec![0, 2, 4, 6, 8, 10, 12],
+        ColumnVector::new(
+            LogicalType::Int64,
+            ColumnData::FlatI64(vec![10, 20, 30, 40, 0, 0, 0, 0, 50, 60, 70, 80]),
+        ),
+        None,
     );
-    let inner_col = ColumnVector::new(
-        LogicalType::List(Box::new(LogicalType::Int64)),
-        ColumnData::List {
-            offsets: vec![0, 2, 4, 6, 8, 10, 12],
-            values: Box::new(ColumnVector::new(
-                LogicalType::Int64,
-                ColumnData::FlatI64(vec![10, 20, 30, 40, 0, 0, 0, 0, 50, 60, 70, 80]),
-            )),
-        },
-    );
-    let c_fnest = ColumnVector::with_validity(
-        LogicalType::List(Box::new(LogicalType::List(Box::new(LogicalType::Int64)))),
-        ColumnData::List {
-            offsets: vec![0, 2, 4, 6],
-            values: Box::new(inner_col),
-        },
-        Some(bm),
-    );
+    let c_fnest = list_col(vec![0, 2, 4, 6], inner_col, Some(bm));
     let batch = VectorBatch::dense(vec![c_f3, c_f0, c_fnest], 3, 0);
 
-    let ((fsch, fbs), (ssch, sbs)) = roundtrip_both(schema.clone(), &batch);
-    for (sch, bs) in [(fsch, fbs), (ssch, sbs)] {
-        assert_eq!(sch, schema);
-        let b = &bs[0];
-        for c in 0..3 {
-            assert!(b.columns[c].is_valid(0));
-            assert!(!b.columns[c].is_valid(1));
-            assert!(b.columns[c].is_valid(2));
-            assert_eq!(
-                b.columns[c].slice_row_typed_scalar(0),
-                batch.columns[c].slice_row_typed_scalar(0)
-            );
-            assert_eq!(
-                b.columns[c].slice_row_typed_scalar(2),
-                batch.columns[c].slice_row_typed_scalar(2)
-            );
-        }
-    }
+    assert_roundtrip_eq(&sch, &batch);
 }
 
 #[test]
 fn map_sorted_and_unsorted_roundtrip() {
-    let entries_kv = |k: ArrowType, v: ArrowType| ArrowField {
-        name: String::from("entries"),
-        data_type: ArrowType::Struct(vec![
-            ArrowField {
-                name: String::from("key"),
-                data_type: k,
-                nullable: false,
-                dictionary: None,
-            },
-            field("value", v),
-        ]),
-        nullable: false,
-        dictionary: None,
+    let map_ty = |k: ArrowType, v: ArrowType, keys_sorted| ArrowType::Map {
+        entries: Box::new(req_field(
+            "entries",
+            ArrowType::Struct(vec![req_field("key", k), field("value", v)]),
+        )),
+        keys_sorted,
     };
-    let schema = ArrowSchema {
-        fields: vec![
-            field(
-                "m_unsorted",
-                ArrowType::Map {
-                    entries: Box::new(entries_kv(ArrowType::Utf8, ArrowType::Int64)),
-                    keys_sorted: false,
-                },
+    let sch = schema(vec![
+        field(
+            "m_unsorted",
+            map_ty(ArrowType::Utf8, ArrowType::Int64, false),
+        ),
+        field(
+            "m_sorted",
+            map_ty(
+                ArrowType::Int32,
+                ArrowType::Struct(vec![
+                    field("ok", ArrowType::Bool),
+                    field("tag", ArrowType::Utf8),
+                ]),
+                true,
             ),
-            field(
-                "m_sorted",
-                ArrowType::Map {
-                    entries: Box::new(entries_kv(
-                        ArrowType::Int32,
-                        ArrowType::Struct(vec![
-                            field("ok", ArrowType::Bool),
-                            field("tag", ArrowType::Utf8),
-                        ]),
-                    )),
-                    keys_sorted: true,
-                },
-            ),
-        ],
-        big_endian: false,
-    };
+        ),
+    ]);
 
     let mut m_bm = ValidityBitmap::all_valid(3);
     m_bm.set_null(2);
     let mut v_bm = ValidityBitmap::all_valid(3);
     v_bm.set_null(1);
 
-    let keys0 = ColumnVector::try_from_scalars(
-        LogicalType::Utf8,
-        &[
-            ScalarValue::Utf8(String::from("b")),
-            ScalarValue::Utf8(String::from("a")),
-            ScalarValue::Utf8(String::from("c")),
+    let struct_col = |fields: Vec<(Box<str>, ColumnVector<'static>)>, len| {
+        let ty = LogicalType::Struct(
+            fields
+                .iter()
+                .map(|(k, c)| (k.clone(), c.logical_type.clone()))
+                .collect(),
+        );
+        ColumnVector::new(ty, ColumnData::Struct { fields, len })
+    };
+    let entries0 = struct_col(
+        vec![
+            (
+                Box::from("key"),
+                utf8_col(&[Some("b"), Some("a"), Some("c")]),
+            ),
+            (
+                Box::from("value"),
+                ColumnVector::with_validity(
+                    LogicalType::Int64,
+                    ColumnData::FlatI64(vec![10, 0, 30]),
+                    Some(v_bm),
+                ),
+            ),
         ],
-    )
-    .unwrap();
-    let vals0 = ColumnVector::with_validity(
-        LogicalType::Int64,
-        ColumnData::FlatI64(vec![10, 0, 30]),
-        Some(v_bm),
-    );
-    let entries0 = ColumnVector::new(
-        LogicalType::Struct(Arc::from([
-            (Box::from("key"), LogicalType::Utf8),
-            (Box::from("value"), LogicalType::Int64),
-        ])),
-        ColumnData::Struct {
-            fields: vec![(Box::from("key"), keys0), (Box::from("value"), vals0)],
-            len: 3,
-        },
+        3,
     );
     let col0 = ColumnVector::with_validity(
         LogicalType::List(Box::new(entries0.logical_type.clone())),
         ColumnData::List {
-            offsets: vec![0, 2, 3, 3], // row0: 2 entries, row1: 1 entry, row2: null
+            offsets: vec![0, 2, 3, 3],
             values: Box::new(entries0),
         },
         Some(m_bm),
     );
 
-    let keys1 = ColumnVector::new(LogicalType::Int32, ColumnData::FlatI32(vec![1, 2]));
-    let nested_val = ColumnVector::new(
-        LogicalType::Struct(Arc::from([
-            (Box::from("ok"), LogicalType::Bool),
-            (Box::from("tag"), LogicalType::Utf8),
-        ])),
-        ColumnData::Struct {
-            fields: vec![
-                (
-                    Box::from("ok"),
-                    ColumnVector::new(LogicalType::Bool, ColumnData::FlatBool(vec![1, 0])),
-                ),
-                (
-                    Box::from("tag"),
-                    ColumnVector::try_from_scalars(
-                        LogicalType::Utf8,
-                        &[
-                            ScalarValue::Utf8(String::from("alpha")),
-                            ScalarValue::Utf8(String::from("beta")),
-                        ],
-                    )
-                    .unwrap(),
-                ),
-            ],
-            len: 2,
-        },
+    let nested_val = struct_col(
+        vec![
+            (
+                Box::from("ok"),
+                ColumnVector::new(LogicalType::Bool, ColumnData::FlatBool(vec![1, 0])),
+            ),
+            (Box::from("tag"), utf8_col(&[Some("alpha"), Some("beta")])),
+        ],
+        2,
     );
-    let entries1 = ColumnVector::new(
-        LogicalType::Struct(Arc::from([
-            (Box::from("key"), LogicalType::Int32),
-            (Box::from("value"), nested_val.logical_type.clone()),
-        ])),
-        ColumnData::Struct {
-            fields: vec![(Box::from("key"), keys1), (Box::from("value"), nested_val)],
-            len: 2,
-        },
+    let entries1 = struct_col(
+        vec![
+            (
+                Box::from("key"),
+                ColumnVector::new(LogicalType::Int32, ColumnData::FlatI32(vec![1, 2])),
+            ),
+            (Box::from("value"), nested_val),
+        ],
+        2,
     );
     let col1 = ColumnVector::new(
         LogicalType::List(Box::new(entries1.logical_type.clone())),
         ColumnData::List {
-            offsets: vec![0, 0, 2, 2], // row0: empty map, row1: 2 entries, row2: empty map
+            offsets: vec![0, 0, 2, 2],
             values: Box::new(entries1),
         },
     );
 
     let batch = VectorBatch::dense(vec![col0, col1], 3, 0);
-    let ((fsch, fbs), (ssch, sbs)) = roundtrip_both(schema.clone(), &batch);
-    for (sch, bs) in [(fsch, fbs), (ssch, sbs)] {
-        assert_eq!(sch, schema);
-        for c in 0..2 {
-            for r in 0..3 {
-                assert_eq!(
-                    bs[0].columns[c].slice_row_typed_scalar(r),
-                    batch.columns[c].slice_row_typed_scalar(r),
-                    "Map mismatch col {c} row {r}"
-                );
-            }
-        }
-    }
+    assert_roundtrip_eq(&sch, &batch);
 }
 
 #[test]
@@ -812,28 +640,25 @@ fn union_sparse_and_dense_custom_type_ids_and_nested_roundtrip() {
             ArrowType::List(Box::new(field("item", ArrowType::Int32))),
         ),
     ];
-    let schema = ArrowSchema {
-        fields: vec![
-            field("row_id", ArrowType::Int64),
-            field(
-                "u_sparse",
-                ArrowType::Union {
-                    mode: ArrowUnionMode::Sparse,
-                    type_ids: vec![2, 5, 11, 42, 127],
-                    fields: union_fields.clone(),
-                },
-            ),
-            field(
-                "u_dense",
-                ArrowType::Union {
-                    mode: ArrowUnionMode::Dense,
-                    type_ids: vec![0, 1, 2, 3, 4],
-                    fields: union_fields,
-                },
-            ),
-        ],
-        big_endian: false,
-    };
+    let sch = schema(vec![
+        field("row_id", ArrowType::Int64),
+        field(
+            "u_sparse",
+            ArrowType::Union {
+                mode: ArrowUnionMode::Sparse,
+                type_ids: vec![2, 5, 11, 42, 127],
+                fields: union_fields.clone(),
+            },
+        ),
+        field(
+            "u_dense",
+            ArrowType::Union {
+                mode: ArrowUnionMode::Dense,
+                type_ids: vec![0, 1, 2, 3, 4],
+                fields: union_fields,
+            },
+        ),
+    ]);
 
     let row_scalars = vec![
         ScalarValue::Int32(42),
@@ -853,33 +678,34 @@ fn union_sparse_and_dense_custom_type_ids_and_nested_roundtrip() {
     );
     let batch = VectorBatch::dense(vec![id_col, vcol.clone(), vcol], 6, 0);
 
-    let ((fsch, fbs), (ssch, sbs)) = roundtrip_both(schema.clone(), &batch);
-    for (sch, bs) in [(fsch, fbs), (ssch, sbs)] {
-        assert_eq!(sch, schema);
+    let assert_obj_row = |col: &ColumnVector<'_>, row: usize| {
+        let ColumnData::Variant(vc) = &col.data else {
+            panic!("expected Variant column");
+        };
+        let Some(VariantRef::Object(obj)) = vc.value_ref(row) else {
+            panic!("expected VariantRef::Object at row {row}");
+        };
+        assert!(matches!(obj.get(b"a_first"), Some(VariantRef::Bool(true))));
+        assert!(matches!(obj.get(b"z_last"), Some(VariantRef::Int64(999))));
+    };
+
+    for (got_sch, bs) in roundtrip_both(sch.clone(), &batch) {
+        assert_eq!(got_sch, sch);
         let b = &bs[0];
         for col_idx in [1usize, 2] {
-            assert_eq!(b.columns[col_idx].logical_type, LogicalType::Variant);
+            let c = &b.columns[col_idx];
+            assert_eq!(c.logical_type, LogicalType::Variant);
+            assert_eq!(c.slice_row_typed_scalar(0), ScalarValue::Int32(42));
             assert_eq!(
-                b.columns[col_idx].slice_row_typed_scalar(0),
-                ScalarValue::Int32(42)
-            );
-            assert_eq!(
-                b.columns[col_idx].slice_row_typed_scalar(1),
+                c.slice_row_typed_scalar(1),
                 ScalarValue::Utf8(String::from("hello union world!"))
             );
-            assert!(!b.columns[col_idx].is_valid(2));
-            assert_eq!(
-                b.columns[col_idx].slice_row_typed_scalar(3),
-                ScalarValue::Float64(3.25)
-            );
-            let ColumnData::Variant(vc) = &b.columns[col_idx].data else {
+            assert!(!c.is_valid(2));
+            assert_eq!(c.slice_row_typed_scalar(3), ScalarValue::Float64(3.25));
+            assert_obj_row(c, 4);
+            let ColumnData::Variant(vc) = &c.data else {
                 panic!("expected Variant column");
             };
-            let Some(VariantRef::Object(obj)) = vc.value_ref(4) else {
-                panic!("expected VariantRef::Object at row 4");
-            };
-            assert!(matches!(obj.get(b"a_first"), Some(VariantRef::Bool(true))));
-            assert!(matches!(obj.get(b"z_last"), Some(VariantRef::Int64(999))));
             let Some(VariantRef::Array(arr)) = vc.value_ref(5) else {
                 panic!("expected VariantRef::Array at row 5");
             };
@@ -890,7 +716,7 @@ fn union_sparse_and_dense_custom_type_ids_and_nested_roundtrip() {
 
         // Second round-trip directly from decoded Variant columns back to Sparse & Dense Union!
         let re_bytes = write_with_schema(
-            schema.clone(),
+            sch.clone(),
             core::slice::from_ref(b),
             ArrowWriteOptions {
                 format: ArrowFormat::Stream,
@@ -899,13 +725,13 @@ fn union_sparse_and_dense_custom_type_ids_and_nested_roundtrip() {
         );
         let (re_sch, re_bs) =
             read_arrow_stream(re_bytes.as_slice(), ArrowReadOptions::default()).unwrap();
-        assert_eq!(re_sch, schema);
+        assert_eq!(re_sch, sch);
         assert_eq!(re_bs[0].raw_len, 6);
     }
 
     // Predicate pushdown (`row_id == 4`) on Union columns
     let file_bytes = write_with_schema(
-        schema,
+        sch,
         core::slice::from_ref(&batch),
         ArrowWriteOptions {
             format: ArrowFormat::File,
@@ -927,52 +753,37 @@ fn union_sparse_and_dense_custom_type_ids_and_nested_roundtrip() {
     .unwrap();
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].len(), 1);
-    let ColumnData::Variant(vc) = &out[0].columns[1].data else {
-        panic!("expected Variant column");
-    };
-    let Some(VariantRef::Object(obj)) = vc.value_ref(0) else {
-        panic!("expected VariantRef::Object at pushed row");
-    };
-    assert!(matches!(obj.get(b"a_first"), Some(VariantRef::Bool(true))));
-    assert!(matches!(obj.get(b"z_last"), Some(VariantRef::Int64(999))));
+    assert_obj_row(&out[0].columns[1], 0);
 }
 
 #[test]
 fn run_end_encoded_i16_i32_i64_and_nested_roundtrip() {
     let ree = |re_ty: ArrowType, val_ty: ArrowType| ArrowType::RunEndEncoded {
-        run_ends: Box::new(ArrowField {
-            name: String::from("run_ends"),
-            data_type: re_ty,
-            nullable: false,
-            dictionary: None,
-        }),
+        run_ends: Box::new(req_field("run_ends", re_ty)),
         values: Box::new(field("values", val_ty)),
     };
-    let schema = ArrowSchema {
-        fields: vec![
-            field("ree16_i64", ree(ArrowType::Int16, ArrowType::Int64)),
-            field("ree32_str", ree(ArrowType::Int32, ArrowType::Utf8)),
-            field("ree64_f64", ree(ArrowType::Int64, ArrowType::Float64)),
-            field(
-                "ree32_list",
-                ree(
-                    ArrowType::Int32,
-                    ArrowType::List(Box::new(field("item", ArrowType::Int32))),
-                ),
+    let sch = schema(vec![
+        field("ree16_i64", ree(ArrowType::Int16, ArrowType::Int64)),
+        field("ree32_str", ree(ArrowType::Int32, ArrowType::Utf8)),
+        field("ree64_f64", ree(ArrowType::Int64, ArrowType::Float64)),
+        field(
+            "ree32_list",
+            ree(
+                ArrowType::Int32,
+                ArrowType::List(Box::new(field("item", ArrowType::Int32))),
             ),
-            field(
-                "ree32_struct",
-                ree(
-                    ArrowType::Int32,
-                    ArrowType::Struct(vec![
-                        field("k", ArrowType::Int32),
-                        field("v", ArrowType::Utf8),
-                    ]),
-                ),
+        ),
+        field(
+            "ree32_struct",
+            ree(
+                ArrowType::Int32,
+                ArrowType::Struct(vec![
+                    field("k", ArrowType::Int32),
+                    field("v", ArrowType::Utf8),
+                ]),
             ),
-        ],
-        big_endian: false,
-    };
+        ),
+    ]);
 
     let c0 = ColumnVector::try_from_scalars(
         LogicalType::Int64,
@@ -987,19 +798,15 @@ fn run_end_encoded_i16_i32_i64_and_nested_roundtrip() {
         ],
     )
     .unwrap();
-    let c1 = ColumnVector::try_from_scalars(
-        LogicalType::Utf8,
-        &[
-            ScalarValue::Utf8(String::from("long_repeated_run_string_value")),
-            ScalarValue::Utf8(String::from("long_repeated_run_string_value")),
-            ScalarValue::Utf8(String::from("x")),
-            ScalarValue::Utf8(String::from("x")),
-            ScalarValue::Null,
-            ScalarValue::Utf8(String::from("y")),
-            ScalarValue::Utf8(String::from("y")),
-        ],
-    )
-    .unwrap();
+    let c1 = utf8_col(&[
+        Some("long_repeated_run_string_value"),
+        Some("long_repeated_run_string_value"),
+        Some("x"),
+        Some("x"),
+        None,
+        Some("y"),
+        Some("y"),
+    ]);
     // Test -0.0 vs +0.0 bitwise distinction in RLE!
     let c2 = ColumnVector::new(
         LogicalType::Float64,
@@ -1043,22 +850,8 @@ fn run_end_encoded_i16_i32_i64_and_nested_roundtrip() {
     .unwrap();
 
     let batch = VectorBatch::dense(vec![c0, c1, c2, c3, c4], 7, 0);
-    let ((fsch, fbs), (ssch, sbs)) = roundtrip_both(schema.clone(), &batch);
-    for (sch, bs) in [(fsch, fbs), (ssch, sbs)] {
-        assert_eq!(sch, schema);
-        let b = &bs[0];
-        assert_eq!(b.raw_len, 7);
-        for c in 0..5 {
-            for r in 0..7 {
-                assert_eq!(
-                    b.columns[c].slice_row_typed_scalar(r),
-                    batch.columns[c].slice_row_typed_scalar(r),
-                    "REE mismatch col {c} row {r}"
-                );
-            }
-        }
-        // Confirm -0.0 and +0.0 sign bits preserved!
-        let ColumnData::FlatF64(fs) = &b.columns[2].data else {
+    for (_, bs) in assert_roundtrip_eq(&sch, &batch) {
+        let ColumnData::FlatF64(fs) = &bs[0].columns[2].data else {
             panic!("expected FlatF64");
         };
         assert_eq!(fs[0].to_bits(), (-0.0f64).to_bits());
@@ -1067,8 +860,8 @@ fn run_end_encoded_i16_i32_i64_and_nested_roundtrip() {
     }
 
     // Empty 0-row REE round-trip
-    let empty_batch = VectorBatch::new_with_schema(&schema.logical_types(), 0);
-    let ((_, e_fb), (_, e_sb)) = roundtrip_both(schema, &empty_batch);
+    let empty_batch = VectorBatch::new_with_schema(&sch.logical_types(), 0);
+    let [(_, e_fb), (_, e_sb)] = roundtrip_both(sch, &empty_batch);
     assert_eq!(e_fb[0].raw_len, 0);
     assert_eq!(e_sb[0].raw_len, 0);
 }
@@ -1080,18 +873,18 @@ fn anti_dos_nesting_depth_62_ok_63_rejected() {
         for _ in 0..depth {
             f = field("item", ArrowType::FixedSizeList(Box::new(f), 1));
         }
-        ArrowSchema {
-            fields: vec![f],
-            big_endian: false,
-        }
+        schema(vec![f])
     };
 
     // Exactly depth == MAX_NESTING_DEPTH (62) must succeed!
     let ok_schema = make_nested(usize::from(MAX_NESTING_DEPTH));
     let mut fb = FbBuilder::new();
-    let sm = encode_schema_message(&mut fb, &ok_schema, &[]);
     let mut ok_stream = Vec::new();
-    enc_msg(sm, &[], &mut ok_stream);
+    enc_msg(
+        encode_schema_message(&mut fb, &ok_schema, &[]),
+        &[],
+        &mut ok_stream,
+    );
     ok_stream.extend_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0]);
     let (decoded, batches) =
         read_arrow_stream(ok_stream.as_slice(), ArrowReadOptions::default()).unwrap();
@@ -1105,35 +898,31 @@ fn anti_dos_nesting_depth_62_ok_63_rejected() {
         w.begin_arrow_schema(too_deep.clone(), &mut Vec::new())
             .is_err()
     );
-
-    let sm_deep = encode_schema_message(&mut fb, &too_deep, &[]);
     let mut bad_stream = Vec::new();
-    enc_msg(sm_deep, &[], &mut bad_stream);
-    let res = read_arrow_stream(bad_stream.as_slice(), ArrowReadOptions::default());
-    assert!(matches!(res, Err(ArrowError::Corrupt(_))), "got {res:?}");
+    enc_msg(
+        encode_schema_message(&mut fb, &too_deep, &[]),
+        &[],
+        &mut bad_stream,
+    );
+    assert_corrupt(&bad_stream);
 }
 
 #[test]
 fn anti_dos_ree_bombs_and_malformed_run_ends() {
-    let ree_schema = ArrowSchema {
-        fields: vec![field(
+    let ree_schema = |val_ty| {
+        schema(vec![field(
             "r",
             ArrowType::RunEndEncoded {
-                run_ends: Box::new(ArrowField {
-                    name: String::from("run_ends"),
-                    data_type: ArrowType::Int32,
-                    nullable: false,
-                    dictionary: None,
-                }),
-                values: Box::new(field("values", ArrowType::Int64)),
+                run_ends: Box::new(req_field("run_ends", ArrowType::Int32)),
+                values: Box::new(field("values", val_ty)),
             },
-        )],
-        big_endian: false,
+        )])
     };
+    let i64_ree = ree_schema(ArrowType::Int64);
 
     // 1. Run-end explosion bomb: 1 run expanding to 100_000_000 rows (800 MB) under 64 KiB cap!
-    let bomb = raw_stream(
-        &ree_schema,
+    assert_oom_64k(&raw_stream(
+        &i64_ree,
         100_000_000,
         &[(100_000_000, 0), (1, 0), (1, 0)],
         &[
@@ -1142,210 +931,106 @@ fn anti_dos_ree_bombs_and_malformed_run_ends() {
             &[],
             &42i64.to_le_bytes(),
         ],
-    );
-    let res = read_arrow_stream(
-        bomb.as_slice(),
-        ArrowReadOptions {
-            max_buffer_bytes: 64 * 1024,
-            ..ArrowReadOptions::default()
-        },
-    );
-    assert!(matches!(res, Err(ArrowError::OutOfMemory)), "got {res:?}");
+    ));
 
     // 2. Nested List REE bomb: 1 list of 1,000 ints repeated 5,000 times = 5M ints (20 MB) under 64 KiB cap!
-    let list_ree_schema = ArrowSchema {
-        fields: vec![field(
-            "r",
-            ArrowType::RunEndEncoded {
-                run_ends: Box::new(ArrowField {
-                    name: String::from("run_ends"),
-                    data_type: ArrowType::Int32,
-                    nullable: false,
-                    dictionary: None,
-                }),
-                values: Box::new(field(
-                    "values",
-                    ArrowType::List(Box::new(field("item", ArrowType::Int32))),
-                )),
-            },
-        )],
-        big_endian: false,
-    };
-    let mut elems = Vec::with_capacity(4000);
-    for i in 0..1000i32 {
-        elems.extend_from_slice(&i.to_le_bytes());
-    }
-    let mut loffs = Vec::new();
-    loffs.extend_from_slice(&0i32.to_le_bytes());
-    loffs.extend_from_slice(&1000i32.to_le_bytes());
-    let list_bomb = raw_stream(
-        &list_ree_schema,
+    let list_ree = ree_schema(ArrowType::List(Box::new(field("item", ArrowType::Int32))));
+    let elems: Vec<u8> = (0..1000i32).flat_map(i32::to_le_bytes).collect();
+    let loffs: Vec<u8> = [0i32, 1000]
+        .into_iter()
+        .flat_map(i32::to_le_bytes)
+        .collect();
+    assert_oom_64k(&raw_stream(
+        &list_ree,
         5_000,
         &[(5_000, 0), (1, 0), (1, 0), (1000, 0)],
         &[&[], &5_000i32.to_le_bytes(), &[], &loffs, &[], &elems],
-    );
-    let res = read_arrow_stream(
-        list_bomb.as_slice(),
-        ArrowReadOptions {
-            max_buffer_bytes: 64 * 1024,
-            ..ArrowReadOptions::default()
-        },
-    );
-    assert!(matches!(res, Err(ArrowError::OutOfMemory)), "got {res:?}");
+    ));
 
     // 3. Non-monotonic, duplicate, zero, negative, short, and overlong run_ends -> Corrupt!
-    let bad_cases: &[(i64, &[i32])] = &[
-        (5, &[3, 2]),  // decreasing
-        (5, &[3, 3]),  // duplicate (not strictly monotonic)
-        (5, &[0, 5]),  // zero run_end
-        (5, &[-1, 5]), // negative run_end
-        (5, &[3]),     // last run_end < row_count
-        (5, &[6]),     // last run_end > row_count
-    ];
-    for &(rows, ends) in bad_cases {
+    for &(rows, ends) in &[
+        (5i64, &[3i32, 2][..]),
+        (5, &[3, 3]),
+        (5, &[0, 5]),
+        (5, &[-1, 5]),
+        (5, &[3]),
+        (5, &[6]),
+    ] {
         let re_bytes: Vec<u8> = ends.iter().flat_map(|e| e.to_le_bytes()).collect();
         let val_bytes: Vec<u8> = ends.iter().flat_map(|_| 1i64.to_le_bytes()).collect();
         let n = ends.len() as i64;
-        let stream = raw_stream(
-            &ree_schema,
+        assert_corrupt(&raw_stream(
+            &i64_ree,
             rows,
             &[(rows, 0), (n, 0), (n, 0)],
             &[&[], &re_bytes, &[], &val_bytes],
-        );
-        let res = read_arrow_stream(stream.as_slice(), ArrowReadOptions::default());
-        assert!(
-            matches!(res, Err(ArrowError::Corrupt(_))),
-            "expected Corrupt for rows={rows} ends={ends:?}, got {res:?}"
-        );
+        ));
     }
 
     // 4. Null inside run_ends -> Corrupt!
-    let null_re = raw_stream(
-        &ree_schema,
+    assert_corrupt(&raw_stream(
+        &i64_ree,
         3,
         &[(3, 0), (1, 1), (1, 0)],
         &[&[0u8], &3i32.to_le_bytes(), &[], &1i64.to_le_bytes()],
-    );
-    assert!(matches!(
-        read_arrow_stream(null_re.as_slice(), ArrowReadOptions::default()),
-        Err(ArrowError::Corrupt(_))
     ));
 }
 
 #[test]
 fn anti_dos_union_bounds_and_aliasing_bomb() {
-    let dense_schema = ArrowSchema {
-        fields: vec![field(
-            "u",
-            ArrowType::Union {
-                mode: ArrowUnionMode::Dense,
-                type_ids: vec![1, 3],
-                fields: vec![field("s", ArrowType::Utf8), field("i", ArrowType::Int32)],
-            },
-        )],
-        big_endian: false,
-    };
+    let dense_schema = schema(vec![field(
+        "u",
+        ArrowType::Union {
+            mode: ArrowUnionMode::Dense,
+            type_ids: vec![1, 3],
+            fields: vec![field("s", ArrowType::Utf8), field("i", ArrowType::Int32)],
+        },
+    )]);
 
-    // 1. Negative type_id -> Corrupt
-    let neg_tid = raw_stream(
-        &dense_schema,
-        1,
-        &[(1, 0), (1, 0), (0, 0)],
-        &[
-            &[0xFFu8],
-            &0i32.to_le_bytes(),
-            &[],
-            &[0, 0, 0, 0, 1, 0, 0, 0],
-            b"a",
-            &[],
-            &[],
-        ],
-    );
-    assert!(matches!(
-        read_arrow_stream(neg_tid.as_slice(), ArrowReadOptions::default()),
-        Err(ArrowError::Corrupt(_))
-    ));
-
-    // 2. Unmapped type_id (2 is not in [1, 3]) -> Corrupt
-    let bad_tid = raw_stream(
-        &dense_schema,
-        1,
-        &[(1, 0), (1, 0), (0, 0)],
-        &[
-            &[2u8],
-            &0i32.to_le_bytes(),
-            &[],
-            &[0, 0, 0, 0, 1, 0, 0, 0],
-            b"a",
-            &[],
-            &[],
-        ],
-    );
-    assert!(matches!(
-        read_arrow_stream(bad_tid.as_slice(), ArrowReadOptions::default()),
-        Err(ArrowError::Corrupt(_))
-    ));
-
-    // 3. Dense offset OOB (1 >= child_len 1) and negative offset (-1) -> Corrupt
-    for bad_off in [-1i32, 1i32] {
-        let s = raw_stream(
+    // 1-3. Negative type_id, unmapped type_id, dense offset -1 and OOB 1 -> Corrupt
+    for (tid, off) in [(0xFFu8, 0i32), (2, 0), (1, -1), (1, 1)] {
+        assert_corrupt(&raw_stream(
             &dense_schema,
             1,
             &[(1, 0), (1, 0), (0, 0)],
             &[
-                &[1u8],
-                &bad_off.to_le_bytes(),
+                &[tid],
+                &off.to_le_bytes(),
                 &[],
                 &[0, 0, 0, 0, 1, 0, 0, 0],
                 b"a",
                 &[],
                 &[],
             ],
-        );
-        assert!(matches!(
-            read_arrow_stream(s.as_slice(), ArrowReadOptions::default()),
-            Err(ArrowError::Corrupt(_))
         ));
     }
 
     // 4. Dense aliasing bomb: 200 rows all pointing to offset 0 of a 1024-byte string (200 KiB > 64 KiB cap)
     let big_str = vec![b'A'; 1024];
-    let mut str_offs = Vec::new();
-    str_offs.extend_from_slice(&0i32.to_le_bytes());
-    str_offs.extend_from_slice(&1024i32.to_le_bytes());
-    let tids = vec![1u8; 200];
-    let offs = vec![0u8; 200 * 4];
-    let alias_bomb = raw_stream(
+    let str_offs: Vec<u8> = [0i32, 1024]
+        .into_iter()
+        .flat_map(i32::to_le_bytes)
+        .collect();
+    assert_oom_64k(&raw_stream(
         &dense_schema,
         200,
         &[(200, 0), (1, 0), (0, 0)],
-        &[&tids, &offs, &[], &str_offs, &big_str, &[], &[]],
-    );
-    let res = read_arrow_stream(
-        alias_bomb.as_slice(),
-        ArrowReadOptions {
-            max_buffer_bytes: 64 * 1024,
-            ..ArrowReadOptions::default()
-        },
-    );
-    assert!(matches!(res, Err(ArrowError::OutOfMemory)), "got {res:?}");
+        &[&[1u8; 200], &[0u8; 800], &[], &str_offs, &big_str, &[], &[]],
+    ));
 
     // 5. Sparse union child length mismatch -> Corrupt
-    let sparse_schema = ArrowSchema {
-        fields: vec![field(
-            "u",
-            ArrowType::Union {
-                mode: ArrowUnionMode::Sparse,
-                type_ids: vec![0, 1],
-                fields: vec![field("a", ArrowType::Int32), field("b", ArrowType::Int32)],
-            },
-        )],
-        big_endian: false,
-    };
-    let bad_sparse = raw_stream(
+    let sparse_schema = schema(vec![field(
+        "u",
+        ArrowType::Union {
+            mode: ArrowUnionMode::Sparse,
+            type_ids: vec![0, 1],
+            fields: vec![field("a", ArrowType::Int32), field("b", ArrowType::Int32)],
+        },
+    )]);
+    assert_corrupt(&raw_stream(
         &sparse_schema,
         2,
-        &[(2, 0), (2, 0), (1, 0)], // child b has length 1 != 2!
+        &[(2, 0), (2, 0), (1, 0)],
         &[
             &[0u8, 0u8],
             &[],
@@ -1353,169 +1038,86 @@ fn anti_dos_union_bounds_and_aliasing_bomb() {
             &[],
             &[3, 0, 0, 0],
         ],
-    );
-    assert!(matches!(
-        read_arrow_stream(bad_sparse.as_slice(), ArrowReadOptions::default()),
-        Err(ArrowError::Corrupt(_))
     ));
 }
 
 #[test]
 fn anti_dos_fixed_size_and_schema_validation_rejections() {
-    // 1. FixedSizeBinary multiplication overflow (rows = i64::MAX / 4, byte_width = 16)
-    let fsb_schema = ArrowSchema {
-        fields: vec![field("b", ArrowType::FixedSizeBinary(16))],
-        big_endian: false,
-    };
-    let ovf_fsb = raw_stream(&fsb_schema, i64::MAX / 4, &[(i64::MAX / 4, 0)], &[&[], &[]]);
-    assert!(matches!(
-        read_arrow_stream(ovf_fsb.as_slice(), ArrowReadOptions::default()),
-        Err(ArrowError::OutOfMemory | ArrowError::Corrupt(_))
-    ));
-
-    // 2. FixedSizeBinary truncated data buffer
-    let trunc_fsb = raw_stream(&fsb_schema, 2, &[(2, 0)], &[&[], &[0u8; 31]]);
-    assert!(matches!(
-        read_arrow_stream(trunc_fsb.as_slice(), ArrowReadOptions::default()),
-        Err(ArrowError::Corrupt(_))
-    ));
-
-    // 3. FixedSizeList multiplication overflow and child length mismatch
-    let fsl_schema = ArrowSchema {
-        fields: vec![field(
+    // 1-3. FixedSizeBinary/FixedSizeList multiplication overflows & truncation/child-len mismatches
+    let fsb_schema = schema(vec![field("b", ArrowType::FixedSizeBinary(16))]);
+    let fsl_schema = |n| {
+        schema(vec![field(
             "l",
-            ArrowType::FixedSizeList(Box::new(field("item", ArrowType::Int32)), 1000),
-        )],
-        big_endian: false,
+            ArrowType::FixedSizeList(Box::new(field("item", ArrowType::Int32)), n),
+        )])
     };
-    let ovf_fsl = raw_stream(
-        &fsl_schema,
-        i64::MAX / 2,
-        &[(i64::MAX / 2, 0), (0, 0)],
-        &[&[], &[], &[]],
-    );
-    assert!(matches!(
-        read_arrow_stream(ovf_fsl.as_slice(), ArrowReadOptions::default()),
-        Err(ArrowError::OutOfMemory | ArrowError::Corrupt(_))
-    ));
-
-    let fsl_small = ArrowSchema {
-        fields: vec![field(
-            "l",
-            ArrowType::FixedSizeList(Box::new(field("item", ArrowType::Int32)), 3),
-        )],
-        big_endian: false,
-    };
-    let bad_fsl_len = raw_stream(
-        &fsl_small,
+    for ovf in [
+        raw_stream(&fsb_schema, i64::MAX / 4, &[(i64::MAX / 4, 0)], &[&[], &[]]),
+        raw_stream(
+            &fsl_schema(1000),
+            i64::MAX / 2,
+            &[(i64::MAX / 2, 0), (0, 0)],
+            &[&[], &[], &[]],
+        ),
+    ] {
+        assert!(matches!(
+            read_arrow_stream(ovf.as_slice(), ArrowReadOptions::default()),
+            Err(ArrowError::OutOfMemory | ArrowError::Corrupt(_))
+        ));
+    }
+    assert_corrupt(&raw_stream(&fsb_schema, 2, &[(2, 0)], &[&[], &[0u8; 31]]));
+    assert_corrupt(&raw_stream(
+        &fsl_schema(3),
         2,
-        &[(2, 0), (5, 0)], // expected 2 * 3 = 6, got 5
+        &[(2, 0), (5, 0)],
         &[&[], &[], &[0u8; 20]],
-    );
-    assert!(matches!(
-        read_arrow_stream(bad_fsl_len.as_slice(), ArrowReadOptions::default()),
-        Err(ArrowError::Corrupt(_))
     ));
 
-    // 4. Schema validation rejections (negative widths, invalid Time unit/bitWidth, bad Decimal256,
-    //    bad Map entries, duplicate/OOB Union type_ids, bad REE run_ends)
-    let invalid_schemas = vec![
-        ArrowSchema {
-            fields: vec![field("x", ArrowType::FixedSizeBinary(-1))],
-            big_endian: false,
+    // 4. Schema validation rejections
+    let invalid_types = [
+        ArrowType::FixedSizeBinary(-1),
+        ArrowType::FixedSizeList(Box::new(field("item", ArrowType::Int32)), -2),
+        ArrowType::Time32(TimeUnit::Microsecond),
+        ArrowType::Time64(TimeUnit::Second),
+        ArrowType::Decimal256 {
+            precision: 0,
+            scale: 0,
         },
-        ArrowSchema {
-            fields: vec![field(
-                "x",
-                ArrowType::FixedSizeList(Box::new(field("item", ArrowType::Int32)), -2),
-            )],
-            big_endian: false,
+        ArrowType::Decimal256 {
+            precision: 77,
+            scale: 0,
         },
-        ArrowSchema {
-            fields: vec![field("x", ArrowType::Time32(TimeUnit::Microsecond))],
-            big_endian: false,
+        ArrowType::Map {
+            entries: Box::new(field("entries", ArrowType::Int32)),
+            keys_sorted: false,
         },
-        ArrowSchema {
-            fields: vec![field("x", ArrowType::Time64(TimeUnit::Second))],
-            big_endian: false,
+        ArrowType::Union {
+            mode: ArrowUnionMode::Sparse,
+            type_ids: vec![1, 1],
+            fields: vec![field("a", ArrowType::Int32), field("b", ArrowType::Int64)],
         },
-        ArrowSchema {
-            fields: vec![field(
-                "x",
-                ArrowType::Decimal256 {
-                    precision: 0,
-                    scale: 0,
-                },
-            )],
-            big_endian: false,
+        ArrowType::Union {
+            mode: ArrowUnionMode::Dense,
+            type_ids: vec![128],
+            fields: vec![field("a", ArrowType::Int32)],
         },
-        ArrowSchema {
-            fields: vec![field(
-                "x",
-                ArrowType::Decimal256 {
-                    precision: 77,
-                    scale: 0,
-                },
-            )],
-            big_endian: false,
-        },
-        ArrowSchema {
-            fields: vec![field(
-                "x",
-                ArrowType::Map {
-                    entries: Box::new(field("entries", ArrowType::Int32)),
-                    keys_sorted: false,
-                },
-            )],
-            big_endian: false,
-        },
-        ArrowSchema {
-            fields: vec![field(
-                "x",
-                ArrowType::Union {
-                    mode: ArrowUnionMode::Sparse,
-                    type_ids: vec![1, 1],
-                    fields: vec![field("a", ArrowType::Int32), field("b", ArrowType::Int64)],
-                },
-            )],
-            big_endian: false,
-        },
-        ArrowSchema {
-            fields: vec![field(
-                "x",
-                ArrowType::Union {
-                    mode: ArrowUnionMode::Dense,
-                    type_ids: vec![128],
-                    fields: vec![field("a", ArrowType::Int32)],
-                },
-            )],
-            big_endian: false,
-        },
-        ArrowSchema {
-            fields: vec![field(
-                "x",
-                ArrowType::RunEndEncoded {
-                    run_ends: Box::new(field("run_ends", ArrowType::UInt32)),
-                    values: Box::new(field("values", ArrowType::Int64)),
-                },
-            )],
-            big_endian: false,
+        ArrowType::RunEndEncoded {
+            run_ends: Box::new(field("run_ends", ArrowType::UInt32)),
+            values: Box::new(field("values", ArrowType::Int64)),
         },
     ];
 
     let mut fb = FbBuilder::new();
-    for bad_sch in invalid_schemas {
-        // Writer rejects at begin_arrow_schema
+    for bad_ty in invalid_types {
+        let bad_sch = schema(vec![field("x", bad_ty)]);
         let mut w = ArrowBatchWriter::new(ArrowWriteOptions::default());
         assert!(
             w.begin_arrow_schema(bad_sch.clone(), &mut Vec::new())
                 .is_err(),
             "writer should reject {bad_sch:?}"
         );
-        // Reader rejects raw FlatBuffers schema message
-        let sm = encode_schema_message(&mut fb, &bad_sch, &[]);
         let mut s = Vec::new();
-        enc_msg(sm, &[], &mut s);
+        enc_msg(encode_schema_message(&mut fb, &bad_sch, &[]), &[], &mut s);
         let res = read_arrow_stream(s.as_slice(), ArrowReadOptions::default());
         assert!(
             matches!(

@@ -26,25 +26,11 @@ pub(super) fn parse_statement_with_depths(
     stmt_depth: usize,
     max_depth: usize,
 ) -> Result<Stmt, SqlError> {
-    if depth >= max_depth || stmt_depth >= max_depth {
-        return Err(Parser::depth_err(
-            tokens.first().map_or(0, |t| t.offset),
-            "SQL nesting depth exceeded",
-        ));
-    }
-    let mut p = Parser {
-        tokens,
-        pos: 0,
-        depth,
-        stmt_depth,
-        max_depth: max_depth.min(super::MAX_SQL_DEPTH),
-    };
-    let stmt = p.parse_stmt()?;
-    p.eat(Tok::Semicolon);
-    if !p.is_eof() {
-        return Err(p.err_here("unexpected trailing tokens"));
-    }
-    Ok(stmt)
+    Parser::run_with_depths(tokens, depth, stmt_depth, max_depth, true, |p| {
+        let s = p.parse_stmt()?;
+        p.eat(Tok::Semicolon);
+        Ok(s)
+    })
 }
 
 pub(super) fn parse_single_expr_with_depths(
@@ -53,24 +39,9 @@ pub(super) fn parse_single_expr_with_depths(
     stmt_depth: usize,
     max_depth: usize,
 ) -> Result<SqlExpr, SqlError> {
-    if depth >= max_depth {
-        return Err(Parser::depth_err(
-            tokens.first().map_or(0, |t| t.offset),
-            "SQL expression nesting depth exceeded",
-        ));
-    }
-    let mut p = Parser {
-        tokens,
-        pos: 0,
-        depth,
-        stmt_depth,
-        max_depth: max_depth.min(super::MAX_SQL_DEPTH),
-    };
-    let e = p.parse_expr(0)?;
-    if !p.is_eof() {
-        return Err(p.err_here("unexpected trailing tokens in embed target expression"));
-    }
-    Ok(e)
+    Parser::run_with_depths(tokens, depth, stmt_depth, max_depth, false, |p| {
+        p.parse_expr(0)
+    })
 }
 
 #[inline]
@@ -87,6 +58,42 @@ pub(super) struct Parser<'a> {
 }
 
 impl<'a> Parser<'a> {
+    fn run_with_depths<T>(
+        tokens: &'a [Token],
+        depth: usize,
+        stmt_depth: usize,
+        max_depth: usize,
+        is_stmt: bool,
+        parse: impl FnOnce(&mut Self) -> Result<T, SqlError>,
+    ) -> Result<T, SqlError> {
+        let (dmsg, tmsg) = if is_stmt {
+            ("SQL nesting depth exceeded", "unexpected trailing tokens")
+        } else {
+            (
+                "SQL expression nesting depth exceeded",
+                "unexpected trailing tokens in embed target expression",
+            )
+        };
+        if depth >= max_depth || (is_stmt && stmt_depth >= max_depth) {
+            return Err(Self::depth_err(
+                tokens.first().map_or(0, |t| t.offset),
+                dmsg,
+            ));
+        }
+        let mut p = Self {
+            tokens,
+            pos: 0,
+            depth,
+            stmt_depth,
+            max_depth: max_depth.min(super::MAX_SQL_DEPTH),
+        };
+        let out = parse(&mut p)?;
+        if !p.is_eof() {
+            return Err(p.err_here(tmsg));
+        }
+        Ok(out)
+    }
+
     #[inline]
     pub(super) fn cur(&self) -> &'a Token {
         self.tokens

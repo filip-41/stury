@@ -387,7 +387,7 @@ fn collect_json_schema_sites(text: &str, session: &EditSession) -> Vec<SymbolSit
     let mut def_map: NamedDefMap = HashMap::new();
     let mut anchor_map: NamedDefMap = HashMap::new();
     let mut refs: RefOccList = Vec::new();
-    let mut next_group = 1usize;
+    let mut tb = SiteTable::new();
 
     collect_json_defs_and_refs(
         tree,
@@ -398,42 +398,36 @@ fn collect_json_schema_sites(text: &str, session: &EditSession) -> Vec<SymbolSit
         &mut def_map,
         &mut anchor_map,
         &mut refs,
-        &mut next_group,
+        &mut tb,
     );
 
-    let mut sites = Vec::new();
-
     for &(gid, ref name, hit_span, inner_span) in def_map.values() {
-        sites.push(SymbolSite {
+        tb.push(
             hit_span,
-            edit_span: inner_span,
-            def_span: Some(hit_span),
-            name: name.clone(),
-            group_id: gid,
-            kind: SiteKind::JsonDefKey,
-            renameable: true,
-        });
+            inner_span,
+            Some(hit_span),
+            name.clone(),
+            gid,
+            SiteKind::JsonDefKey,
+            true,
+        );
     }
-
     for &(gid, ref name, hit_span, inner_span) in anchor_map.values() {
-        sites.push(SymbolSite {
+        tb.push(
             hit_span,
-            edit_span: inner_span,
-            def_span: Some(hit_span),
-            name: name.clone(),
-            group_id: gid,
-            kind: SiteKind::JsonAnchorValue,
-            renameable: true,
-        });
+            inner_span,
+            Some(hit_span),
+            name.clone(),
+            gid,
+            SiteKind::JsonAnchorValue,
+            true,
+        );
     }
 
     for (ref_val, hit_span, inner_span) in refs {
-        let Some(frag) = ref_val.strip_prefix('#') else {
+        let Some(frag) = ref_val.strip_prefix('#').filter(|f| !f.is_empty()) else {
             continue;
         };
-        if frag.is_empty() {
-            continue;
-        }
         let raw_inner = text.get(inner_span.0..inner_span.1).unwrap_or("");
         if let Some(ptr) = frag.strip_prefix('/') {
             let parts: Vec<&str> = ptr.split('/').collect();
@@ -441,71 +435,59 @@ fn collect_json_schema_sites(text: &str, session: &EditSession) -> Vec<SymbolSit
                 let container_prefix = format!("#/{}/", parts[0]);
                 let raw_name = parts[1];
                 let decoded_name = decode_seg(raw_name).unwrap_or_else(|| raw_name.to_owned());
-                let canonical_key = format!("{container_prefix}{raw_name}");
-                let alt_key = format!("{container_prefix}{decoded_name}");
                 if let Some(&(gid, ref def_name, def_span, _)) = def_map
-                    .get(&canonical_key)
-                    .or_else(|| def_map.get(&alt_key))
+                    .get(&format!("{container_prefix}{raw_name}"))
+                    .or_else(|| def_map.get(&format!("{container_prefix}{decoded_name}")))
                 {
                     let (seg_edit_span, renameable) =
-                        match json_raw_pointer_seg_span(raw_inner, inner_span.0, 1) {
-                            Some(sp) => (sp, true),
-                            None => (inner_span, false),
-                        };
+                        json_raw_pointer_seg_span(raw_inner, inner_span.0, 1)
+                            .map_or((inner_span, false), |sp| (sp, true));
                     let exact_def_span = if parts.len() > 2 {
                         resolve_json_pointer_span(tree, &tape, &prov, ptr).unwrap_or(def_span)
                     } else {
                         def_span
                     };
-
-                    sites.push(SymbolSite {
+                    tb.push(
                         hit_span,
-                        edit_span: seg_edit_span,
-                        def_span: Some(exact_def_span),
-                        name: def_name.clone(),
-                        group_id: gid,
-                        kind: SiteKind::JsonRefPointer,
+                        seg_edit_span,
+                        Some(exact_def_span),
+                        def_name.clone(),
+                        gid,
+                        SiteKind::JsonRefPointer,
                         renameable,
-                    });
+                    );
                     continue;
                 }
             }
             // Arbitrary local JSON pointer: go-to-definition supported, rename disallowed.
             if let Some(target_span) = resolve_json_pointer_span(tree, &tape, &prov, ptr) {
-                let gid = next_group;
-                next_group += 1;
-                sites.push(SymbolSite {
+                let gid = tb.alloc_group();
+                tb.push(
                     hit_span,
-                    edit_span: inner_span,
-                    def_span: Some(target_span),
-                    name: ref_val,
-                    group_id: gid,
-                    kind: SiteKind::JsonRefPointer,
-                    renameable: false,
-                });
+                    inner_span,
+                    Some(target_span),
+                    ref_val,
+                    gid,
+                    SiteKind::JsonRefPointer,
+                    false,
+                );
             }
-        } else {
-            let anchor_key = format!("#{frag}");
-            if let Some(&(gid, ref aname, def_span, _)) = anchor_map.get(&anchor_key) {
-                let (edit_span, renameable) =
-                    match json_raw_after_hash_span(raw_inner, inner_span.0) {
-                        Some(sp) => (sp, true),
-                        None => (inner_span, false),
-                    };
-                sites.push(SymbolSite {
-                    hit_span,
-                    edit_span,
-                    def_span: Some(def_span),
-                    name: aname.clone(),
-                    group_id: gid,
-                    kind: SiteKind::JsonRefAnchor,
-                    renameable,
-                });
-            }
+        } else if let Some(&(gid, ref aname, def_span, _)) = anchor_map.get(&format!("#{frag}")) {
+            let (edit_span, renameable) = json_raw_after_hash_span(raw_inner, inner_span.0)
+                .map_or((inner_span, false), |sp| (sp, true));
+            tb.push(
+                hit_span,
+                edit_span,
+                Some(def_span),
+                aname.clone(),
+                gid,
+                SiteKind::JsonRefAnchor,
+                renameable,
+            );
         }
     }
 
-    sites
+    tb.sites
 }
 
 /// Steps one atomic JSON string character unit (literal UTF-8 char, 2-byte escape like `\/`,
@@ -602,7 +584,7 @@ fn collect_json_defs_and_refs(
     def_map: &mut NamedDefMap,
     anchor_map: &mut NamedDefMap,
     refs: &mut RefOccList,
-    next_group: &mut usize,
+    tb: &mut SiteTable,
 ) {
     if ptr_stack.len() > 64 {
         return;
@@ -631,8 +613,7 @@ fn collect_json_defs_and_refs(
                     let key_owned = key.to_owned();
                     if is_defs_container && let Some((ks, ke)) = prov_byte_span(tree, prov[cur]) {
                         let inner = strip_outer_quotes(tree.source().as_bytes(), (ks, ke));
-                        let gid = *next_group;
-                        *next_group += 1;
+                        let gid = tb.alloc_group();
                         let enc_key = encode_seg(&key_owned);
                         let ptr = format!("#/{}/{enc_key}", ptr_stack[0]);
                         def_map.insert(ptr, (gid, key_owned.clone(), (ks, ke), inner));
@@ -645,8 +626,7 @@ fn collect_json_defs_and_refs(
                         let aname = tape.decode_string_lossy(nodes[val_idx], &mut vbuf);
                         if !aname.is_empty() {
                             let inner = strip_outer_quotes(tree.source().as_bytes(), (vs, ve));
-                            let gid = *next_group;
-                            *next_group += 1;
+                            let gid = tb.alloc_group();
                             anchor_map.insert(format!("#{aname}"), (gid, aname, (vs, ve), inner));
                         }
                     }
@@ -661,7 +641,7 @@ fn collect_json_defs_and_refs(
                     }
                     ptr_stack.push(key_owned);
                     collect_json_defs_and_refs(
-                        tree, tape, prov, val_idx, ptr_stack, def_map, anchor_map, refs, next_group,
+                        tree, tape, prov, val_idx, ptr_stack, def_map, anchor_map, refs, tb,
                     );
                     ptr_stack.pop();
                 }
@@ -675,7 +655,7 @@ fn collect_json_defs_and_refs(
             while cur < end {
                 ptr_stack.push(i.to_string());
                 collect_json_defs_and_refs(
-                    tree, tape, prov, cur, ptr_stack, def_map, anchor_map, refs, next_group,
+                    tree, tape, prov, cur, ptr_stack, def_map, anchor_map, refs, tb,
                 );
                 ptr_stack.pop();
                 cur = tape.next_sibling(cur);
@@ -741,9 +721,8 @@ fn is_aria_idref_attr(name_lc: &str) -> bool {
 fn collect_xml_sites(text: &str, tree: &CstTree) -> Vec<SymbolSite> {
     let src = tree.source().as_bytes();
     let mut defs: HashMap<String, (usize, Span)> = HashMap::new();
-    let mut def_list: Vec<(String, usize, Span)> = Vec::new();
     let mut refs: RefOccList = Vec::new();
-    let mut next_group = 1usize;
+    let mut tb = SiteTable::new();
 
     for idx in 0..tree.nodes().len() {
         let nid = NodeId(idx as u32);
@@ -792,15 +771,16 @@ fn collect_xml_sites(text: &str, tree: &CstTree) -> Vec<SymbolSite> {
             if !trimmed.is_empty() {
                 let lead = val.len() - val.trim_start().len();
                 let sp = (inner.0 + lead, inner.0 + lead + trimmed.len());
-                let gid = if let Some(&(g, _)) = defs.get(trimmed) {
-                    g
-                } else {
-                    let g = next_group;
-                    next_group += 1;
-                    defs.insert(trimmed.to_owned(), (g, sp));
-                    g
-                };
-                def_list.push((trimmed.to_owned(), gid, sp));
+                let gid = tb.get_or_insert_def(&mut defs, trimmed, sp);
+                tb.push(
+                    sp,
+                    sp,
+                    Some(sp),
+                    trimmed.to_owned(),
+                    gid,
+                    SiteKind::XmlIdOrRef,
+                    true,
+                );
             }
         } else if matches!(name_lc.as_str(), "idref" | "for") {
             let trimmed = val.trim();
@@ -829,11 +809,6 @@ fn collect_xml_sites(text: &str, tree: &CstTree) -> Vec<SymbolSite> {
         }
     }
 
-    let mut tb = SiteTable::new();
-    for (name, gid, sp) in def_list {
-        tb.push(sp, sp, Some(sp), name, gid, SiteKind::XmlIdOrRef, true);
-    }
-    tb.next_group = next_group;
     for (name, hit_span, edit_span) in refs {
         tb.push_ref_from_defs(&defs, &name, hit_span, edit_span, SiteKind::XmlIdOrRef);
     }

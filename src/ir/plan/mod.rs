@@ -402,28 +402,15 @@ pub enum AsofTolerance {
 impl AsofTolerance {
     /// Converts a constant scalar literal into a validated [`AsofTolerance`].
     pub fn from_scalar(sv: &ScalarValue) -> Result<Option<Self>, &'static str> {
-        match *sv {
-            ScalarValue::Int32(v) => {
-                if v < 0 {
-                    return Err("ASOF tolerance must be non-negative");
-                }
-                Ok(Some(Self::Int(i128::from(v))))
-            }
-            ScalarValue::Int64(v) => {
-                if v < 0 {
-                    return Err("ASOF tolerance must be non-negative");
-                }
-                Ok(Some(Self::Int(i128::from(v))))
-            }
-            ScalarValue::UInt64(v) => Ok(Some(Self::Int(i128::from(v)))),
-            ScalarValue::Float64(f) => {
-                if f.is_nan() || f.is_infinite() || f < 0.0 {
-                    return Err("ASOF tolerance must be finite and non-negative");
-                }
-                Ok(Some(Self::Float(if f == 0.0 { 0.0 } else { f })))
-            }
-            _ => Ok(None),
-        }
+        let tol = match *sv {
+            ScalarValue::Int32(v) => Self::Int(i128::from(v)),
+            ScalarValue::Int64(v) => Self::Int(i128::from(v)),
+            ScalarValue::UInt64(v) => Self::Int(i128::from(v)),
+            ScalarValue::Float64(f) => Self::Float(if f == 0.0 { 0.0 } else { f }),
+            _ => return Ok(None),
+        };
+        tol.validate()?;
+        Ok(Some(tol))
     }
 
     /// Validates that this tolerance is finite and non-negative.
@@ -433,7 +420,7 @@ impl AsofTolerance {
             Self::Float(v) if v.is_nan() || v.is_infinite() || v < 0.0 => {
                 Err("ASOF tolerance must be finite and non-negative")
             }
-            Self::Interval(iv) if iv.months < 0 || iv.days < 0 || iv.nanos < 0 => {
+            Self::Interval(iv) if iv.is_negative() => {
                 Err("ASOF tolerance interval must be non-negative")
             }
             _ => Ok(()),
@@ -532,6 +519,46 @@ pub struct JoinSpec {
     pub range: Option<RangeJoinSpec>,
 }
 
+macro_rules! dispatch_join_side_cols {
+    ($self:expr, $left:expr, $iter:ident, $opt:ident, |$c:ident| $body:expr) => {
+        if $left {
+            for $c in $self.left_keys.$iter() {
+                $body;
+            }
+            if let Some(AsofSpec { left_col: $c, .. }) = $self.asof.$opt() {
+                $body;
+            }
+            if let Some(
+                RangeJoinSpec::Between { left_col: $c, .. }
+                | RangeJoinSpec::Inequality { left_col: $c, .. },
+            ) = $self.range.$opt()
+            {
+                $body;
+            }
+        } else {
+            for $c in $self.right_keys.$iter() {
+                $body;
+            }
+            if let Some(AsofSpec { right_col: $c, .. }) = $self.asof.$opt() {
+                $body;
+            }
+            if let Some(range) = $self.range.$opt() {
+                match range {
+                    RangeJoinSpec::Between {
+                        right_lo, right_hi, ..
+                    } => {
+                        let $c = right_lo;
+                        $body;
+                        let $c = right_hi;
+                        $body;
+                    }
+                    RangeJoinSpec::Inequality { right_col: $c, .. } => $body,
+                }
+            }
+        }
+    };
+}
+
 impl JoinSpec {
     /// Creates an equi-join [`JoinSpec`] with SQL 3VL semantics and standard `NULL != NULL`.
     #[inline]
@@ -628,67 +655,13 @@ impl JoinSpec {
     /// referenced by equality keys, `asof`, or `range` specs (excluding `residual`).
     #[inline]
     pub fn for_each_side_col_mut(&mut self, left: bool, mut f: impl FnMut(&mut usize)) {
-        if left {
-            self.left_keys.iter_mut().for_each(&mut f);
-            if let Some(ref mut asof) = self.asof {
-                f(&mut asof.left_col);
-            }
-            if let Some(ref mut range) = self.range {
-                match range {
-                    RangeJoinSpec::Between { left_col, .. }
-                    | RangeJoinSpec::Inequality { left_col, .. } => f(left_col),
-                }
-            }
-        } else {
-            self.right_keys.iter_mut().for_each(&mut f);
-            if let Some(ref mut asof) = self.asof {
-                f(&mut asof.right_col);
-            }
-            if let Some(ref mut range) = self.range {
-                match range {
-                    RangeJoinSpec::Between {
-                        right_lo, right_hi, ..
-                    } => {
-                        f(right_lo);
-                        f(right_hi);
-                    }
-                    RangeJoinSpec::Inequality { right_col, .. } => f(right_col),
-                }
-            }
-        }
+        dispatch_join_side_cols!(self, left, iter_mut, as_mut, |c| f(c));
     }
 
     /// Visits every column index on the left or right input referenced by keys, `asof`, or `range`.
     #[inline]
     pub fn for_each_side_col(&self, left: bool, mut f: impl FnMut(usize)) {
-        if left {
-            self.left_keys.iter().copied().for_each(&mut f);
-            if let Some(asof) = self.asof {
-                f(asof.left_col);
-            }
-            if let Some(range) = self.range {
-                match range {
-                    RangeJoinSpec::Between { left_col, .. }
-                    | RangeJoinSpec::Inequality { left_col, .. } => f(left_col),
-                }
-            }
-        } else {
-            self.right_keys.iter().copied().for_each(&mut f);
-            if let Some(asof) = self.asof {
-                f(asof.right_col);
-            }
-            if let Some(range) = self.range {
-                match range {
-                    RangeJoinSpec::Between {
-                        right_lo, right_hi, ..
-                    } => {
-                        f(right_lo);
-                        f(right_hi);
-                    }
-                    RangeJoinSpec::Inequality { right_col, .. } => f(right_col),
-                }
-            }
-        }
+        dispatch_join_side_cols!(self, left, iter, as_ref, |c| f(*c));
     }
 }
 
@@ -1428,6 +1401,44 @@ macro_rules! dispatch_plan_children {
     };
 }
 
+macro_rules! dispatch_plan_exprs {
+    (@reborrow $x:expr, ) => { &*$x };
+    (@reborrow $x:expr, mut) => { &mut *$x };
+    ($self:expr, $plan_exprs:expr, $iter:ident, $opt:ident, [$($m:ident)?], |$arena:ident, $e:ident, $in_plan:ident| $body:expr) => {
+        match $self {
+            Self::Filter { predicate: $e, .. } => {
+                let ($arena, $in_plan) = (dispatch_plan_exprs!(@reborrow $plan_exprs, $($m)?), true);
+                $body;
+            }
+            Self::Project { exprs, .. } => {
+                for $e in exprs.$iter() {
+                    let ($arena, $in_plan) = (dispatch_plan_exprs!(@reborrow $plan_exprs, $($m)?), true);
+                    $body;
+                }
+            }
+            Self::Values { rows } => {
+                for r in rows.$iter() {
+                    for $e in r.$iter() {
+                        let ($arena, $in_plan) = (dispatch_plan_exprs!(@reborrow $plan_exprs, $($m)?), true);
+                        $body;
+                    }
+                }
+            }
+            Self::DependentJoin { residual: Some($e), .. } => {
+                let ($arena, $in_plan) = (dispatch_plan_exprs!(@reborrow $plan_exprs, $($m)?), true);
+                $body;
+            }
+            Self::HashJoin { spec, .. } | Self::DelimJoin { spec, .. } => {
+                if let Some(($arena, $e)) = spec.residual.$opt() {
+                    let $in_plan = false;
+                    $body;
+                }
+            }
+            _ => {}
+        }
+    };
+}
+
 impl PlanOp {
     /// Applies `f` to every child [`PlanId`] inside this operator, returning a transformed copy.
     pub fn try_map_children<E>(
@@ -1450,30 +1461,7 @@ impl PlanOp {
         plan_exprs: &ExprArena,
         f: &mut impl FnMut(&ExprArena, ExprId, bool) -> Result<(), E>,
     ) -> Result<(), E> {
-        match self {
-            Self::Filter { predicate, .. } => f(plan_exprs, *predicate, true)?,
-            Self::Project { exprs, .. } => {
-                for &e in exprs {
-                    f(plan_exprs, e, true)?;
-                }
-            }
-            Self::Values { rows } => {
-                for r in rows {
-                    for &e in r {
-                        f(plan_exprs, e, true)?;
-                    }
-                }
-            }
-            Self::DependentJoin {
-                residual: Some(r), ..
-            } => f(plan_exprs, *r, true)?,
-            Self::HashJoin { spec, .. } | Self::DelimJoin { spec, .. } => {
-                if let Some((ra, rid)) = &spec.residual {
-                    f(ra, *rid, false)?;
-                }
-            }
-            _ => {}
-        }
+        dispatch_plan_exprs!(self, plan_exprs, iter, as_ref, [], |a, e, ip| f(a, *e, ip)?);
         Ok(())
     }
 
@@ -1483,30 +1471,8 @@ impl PlanOp {
         plan_exprs: &mut ExprArena,
         f: &mut impl FnMut(&mut ExprArena, ExprId) -> ExprId,
     ) {
-        match self {
-            Self::Filter { predicate, .. } => *predicate = f(plan_exprs, *predicate),
-            Self::Project { exprs, .. } => {
-                for e in exprs {
-                    *e = f(plan_exprs, *e);
-                }
-            }
-            Self::Values { rows } => {
-                for r in rows {
-                    for e in r {
-                        *e = f(plan_exprs, *e);
-                    }
-                }
-            }
-            Self::DependentJoin {
-                residual: Some(r), ..
-            } => *r = f(plan_exprs, *r),
-            Self::HashJoin { spec, .. } | Self::DelimJoin { spec, .. } => {
-                if let Some((ra, rid)) = &mut spec.residual {
-                    *rid = f(ra, *rid);
-                }
-            }
-            _ => {}
-        }
+        dispatch_plan_exprs!(self, plan_exprs, iter_mut, as_mut, [mut], |a, e, _ip| *e =
+            f(a, *e));
     }
 }
 

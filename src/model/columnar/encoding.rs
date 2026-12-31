@@ -11,6 +11,8 @@
 use alloc::vec::Vec;
 use core::fmt;
 
+use crate::model::wire::{write_uleb128, zigzag_decode_64, zigzag_encode_64};
+
 /// Maximum permitted `DELTA_BINARY_PACKED` block size (`1 Mi` values per block).
 const MAX_DELTA_BLOCK_SIZE: usize = 1 << 20;
 
@@ -51,33 +53,6 @@ pub(crate) const fn bit_width_u32(max_val: u32) -> u8 {
     (32 - max_val.leading_zeros()) as u8
 }
 
-/// Encodes a signed 64-bit integer into an unsigned 64-bit integer using ZigZag coding.
-#[inline(always)]
-#[must_use]
-pub(crate) const fn zigzag_encode(v: i64) -> u64 {
-    crate::model::wire::zigzag_encode_64(v)
-}
-
-/// Decodes a ZigZag-encoded unsigned 64-bit integer back into a signed 64-bit integer.
-#[inline(always)]
-#[must_use]
-pub(crate) const fn zigzag_decode(n: u64) -> i64 {
-    crate::model::wire::zigzag_decode_64(n)
-}
-
-/// Decodes a ZigZag-encoded unsigned 32-bit integer back into a signed 32-bit integer.
-#[inline(always)]
-#[must_use]
-pub(crate) const fn zigzag_decode_i32(n: u32) -> i32 {
-    crate::model::wire::zigzag_decode_32(n)
-}
-
-/// Writes an unsigned 64-bit integer in ULEB128 varint encoding to `out`.
-#[inline(always)]
-pub(crate) fn write_uleb128(v: u64, out: &mut Vec<u8>) {
-    crate::model::wire::write_uleb128(out, v);
-}
-
 /// Reads an unsigned LEB128 varint (`u64`) from `src` starting at `*pos`.
 #[inline(always)]
 pub(crate) fn read_uleb128(src: &[u8], pos: &mut usize) -> Result<u64, EncodingError> {
@@ -93,13 +68,13 @@ pub(crate) fn read_uleb128(src: &[u8], pos: &mut usize) -> Result<u64, EncodingE
 /// Writes a ZigZag-encoded signed 64-bit varint to `out`.
 #[inline(always)]
 pub(crate) fn write_zigzag_i64(v: i64, out: &mut Vec<u8>) {
-    write_uleb128(zigzag_encode(v), out);
+    write_uleb128(out, zigzag_encode_64(v));
 }
 
 /// Reads a ZigZag-encoded signed 64-bit varint from `src` starting at `*pos`.
 #[inline(always)]
 pub(crate) fn read_zigzag_i64(src: &[u8], pos: &mut usize) -> Result<i64, EncodingError> {
-    Ok(zigzag_decode(read_uleb128(src, pos)?))
+    Ok(zigzag_decode_64(read_uleb128(src, pos)?))
 }
 
 /// Unpacks a single `BW`-bit value at lane `LANE` from `src` (length `BW * 4`).
@@ -785,7 +760,7 @@ fn encode_rle_hybrid_driver<T: Copy + Eq>(
                     (run, pos) = (run + 1, pos + 1);
                 }
             }
-            write_uleb128((run as u64) << 1, out);
+            write_uleb128(out, (run as u64) << 1);
             emit_repeat(v, out);
             if g + run_g == n8 {
                 if pos < n {
@@ -828,7 +803,7 @@ pub(crate) fn encode_rle_hybrid(values: &[u32], bit_width: u8, out: &mut Vec<u8>
                 return;
             }
             let groups = sl.len().div_ceil(8);
-            write_uleb128(((groups as u64) << 1) | 1, dst);
+            write_uleb128(dst, ((groups as u64) << 1) | 1);
             if bw <= 16 {
                 match bw {
                     1 => pack_8lanes::<u32, u64>(sl, 1, &mut pack_buf),
@@ -884,7 +859,7 @@ pub(crate) fn encode_rle_hybrid_u8(values: &[u8], bit_width: u8, out: &mut Vec<u
                 return;
             }
             let groups = sl.len().div_ceil(8);
-            write_uleb128(((groups as u64) << 1) | 1, dst);
+            write_uleb128(dst, ((groups as u64) << 1) | 1);
             let (chunks, rem) = sl.as_chunks::<8>();
             match bw {
                 1 => {
@@ -1211,9 +1186,9 @@ pub(crate) fn encode_delta_binary_packed<T: DeltaPackInt>(values: &[T], out: &mu
     const MINIBLOCKS: usize = 4;
     const MINI_SIZE: usize = 32;
 
-    write_uleb128(BLOCK_SIZE as u64, out);
-    write_uleb128(MINIBLOCKS as u64, out);
-    write_uleb128(values.len() as u64, out);
+    write_uleb128(out, BLOCK_SIZE as u64);
+    write_uleb128(out, MINIBLOCKS as u64);
+    write_uleb128(out, values.len() as u64);
     write_zigzag_i64(values.first().copied().unwrap_or(T::ZERO).to_i64(), out);
     if values.len() <= 1 {
         return;
@@ -1408,35 +1383,32 @@ mod tests {
 
     #[test]
     fn bit_width_uleb128_and_zigzag_roundtrips() {
-        assert_eq!(bit_width(0), 0);
-        assert_eq!(bit_width(1), 1);
-        assert_eq!(bit_width(2), 2);
-        assert_eq!(bit_width(255), 8);
-        assert_eq!(bit_width(256), 9);
-        assert_eq!(bit_width(u64::MAX), 64);
-        assert_eq!(bit_width_u32(0), 0);
-        assert_eq!(bit_width_u32(u32::MAX), 32);
-
+        for (v, w) in [(0, 0), (1, 1), (2, 2), (255, 8), (256, 9), (u64::MAX, 64)] {
+            assert_eq!(bit_width(v), w);
+        }
+        assert_eq!((bit_width_u32(0), bit_width_u32(u32::MAX)), (0, 32));
         for v in [0i32, -1, 1, -2, 2, i32::MIN, i32::MAX] {
             assert_eq!(
-                zigzag_decode_i32(crate::model::wire::zigzag_encode_32(v)),
+                crate::model::wire::zigzag_decode_32(crate::model::wire::zigzag_encode_32(v)),
                 v
             );
         }
+        let mut buf = Vec::new();
         for v in [0i64, -1, 1, -2, 2, -123_456_789, i64::MIN, i64::MAX] {
-            assert_eq!(zigzag_decode(zigzag_encode(v)), v);
-            let mut buf = Vec::new();
+            assert_eq!(zigzag_decode_64(zigzag_encode_64(v)), v);
+            buf.clear();
             write_zigzag_i64(v, &mut buf);
             let mut pos = 0;
-            assert_eq!(read_zigzag_i64(&buf, &mut pos).unwrap(), v);
-            assert_eq!(pos, buf.len());
+            assert_eq!(
+                (read_zigzag_i64(&buf, &mut pos).unwrap(), pos),
+                (v, buf.len())
+            );
         }
         for u in [0u64, 1, 127, 128, 16_384, u32::MAX as u64, u64::MAX] {
-            let mut buf = Vec::new();
-            write_uleb128(u, &mut buf);
+            buf.clear();
+            write_uleb128(&mut buf, u);
             let mut pos = 0;
-            assert_eq!(read_uleb128(&buf, &mut pos).unwrap(), u);
-            assert_eq!(pos, buf.len());
+            assert_eq!((read_uleb128(&buf, &mut pos).unwrap(), pos), (u, buf.len()));
         }
         let mut pos = 0;
         assert!(matches!(

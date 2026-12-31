@@ -756,21 +756,6 @@ pub(crate) fn scan_csv_block_quote_free_clamped(
     }
 }
 
-/// Classifies up to 64 bytes of `src` starting at `offset` into CSV structural bitmasks using
-/// `tier` (clamped safely to the current CPU's capabilities).
-#[cfg(test)]
-#[inline]
-#[must_use]
-pub(crate) fn scan_csv_block_with_tier(
-    src: &[u8],
-    offset: usize,
-    delim: u8,
-    quote: u8,
-    tier: IsaTier,
-) -> CsvBlockMasks {
-    scan_csv_block_clamped(src, offset, delim, quote, ClampedTier::new(tier))
-}
-
 /// Counts total occurrences of `quote` in `src` using a tight SIMD accumulation loop on a
 /// pre-clamped [`ClampedTier`].
 #[inline]
@@ -818,14 +803,6 @@ pub(crate) fn scan_csv_quote_parity_clamped(src: &[u8], quote: u8, tier: Clamped
         let _ = tier;
         count_quotes_portable(src, quote)
     }
-}
-
-/// Counts total occurrences of `quote` in `src` using a tight SIMD accumulation loop on `tier`.
-#[cfg(test)]
-#[inline]
-#[must_use]
-pub(crate) fn scan_csv_quote_parity_with_tier(src: &[u8], quote: u8, tier: IsaTier) -> u64 {
-    scan_csv_quote_parity_clamped(src, quote, ClampedTier::new(tier))
 }
 
 #[cfg(test)]
@@ -887,10 +864,21 @@ mod tests {
             let slice = &buf[..len];
             for &(delim, quote) in &[(b',', b'"'), (b'\t', b'"'), (0u8, b'\'')] {
                 for off in [0usize, 1, 15, 31, 63, 64, len.saturating_sub(1), len] {
-                    let want =
-                        scan_csv_block_with_tier(slice, off, delim, quote, IsaTier::Portable);
+                    let want = scan_csv_block_clamped(
+                        slice,
+                        off,
+                        delim,
+                        quote,
+                        ClampedTier::new(IsaTier::Portable),
+                    );
                     for &tier in &supported {
-                        let got = scan_csv_block_with_tier(slice, off, delim, quote, tier);
+                        let got = scan_csv_block_clamped(
+                            slice,
+                            off,
+                            delim,
+                            quote,
+                            ClampedTier::new(tier),
+                        );
                         assert_eq!(
                             got, want,
                             "block mismatch tier={tier:?} len={len} off={off} delim={delim} quote={quote}"
@@ -947,7 +935,7 @@ mod tests {
             let scalar_exact = slice.iter().filter(|&&b| b == b'"').count() as u64;
             for &tier in &supported {
                 assert_eq!(
-                    scan_csv_quote_parity_with_tier(slice, b'"', tier),
+                    scan_csv_quote_parity_clamped(slice, b'"', ClampedTier::new(tier)),
                     scalar_exact,
                     "quote count mismatch tier={tier:?} len={len}"
                 );
@@ -958,7 +946,7 @@ mod tests {
         let all_quotes = alloc::vec![b'"'; all_quotes_len];
         for &tier in &supported {
             assert_eq!(
-                scan_csv_quote_parity_with_tier(&all_quotes, b'"', tier),
+                scan_csv_quote_parity_clamped(&all_quotes, b'"', ClampedTier::new(tier)),
                 all_quotes_len as u64,
                 "all-quote overflow on tier={tier:?}"
             );

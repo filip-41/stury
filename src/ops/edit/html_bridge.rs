@@ -394,21 +394,26 @@ fn insert_member_into(
         if task.elem_depth >= DEFAULT_HTML_MAX_DEPTH {
             return Err(EditError::Limit(CstLimitError::DepthExceeded));
         }
+        let mut insert_elem =
+            |tag: String, text: Option<String>| -> Result<HtmlNodeId, EditError> {
+                let id = editor
+                    .insert_child(
+                        task.parent,
+                        task.pos,
+                        HtmlChildSpec::Element {
+                            tag,
+                            attrs: Vec::new(),
+                            text,
+                        },
+                    )
+                    .map_err(map_html_edit_err)?;
+                if task.record_result {
+                    result_id = encode_html_id(tree, cst_index, id)?;
+                }
+                Ok(id)
+            };
         if let Some(txt) = value_spec_to_string(&task.value, true) {
-            let id = editor
-                .insert_child(
-                    task.parent,
-                    task.pos,
-                    HtmlChildSpec::Element {
-                        tag: task.key,
-                        attrs: Vec::new(),
-                        text: (!txt.is_empty()).then_some(txt),
-                    },
-                )
-                .map_err(map_html_edit_err)?;
-            if task.record_result {
-                result_id = encode_html_id(tree, cst_index, id)?;
-            }
+            insert_elem(task.key, (!txt.is_empty()).then_some(txt))?;
             continue;
         }
         match task.value {
@@ -422,20 +427,7 @@ fn insert_member_into(
                 } else {
                     None
                 };
-                let id = editor
-                    .insert_child(
-                        task.parent,
-                        task.pos,
-                        HtmlChildSpec::Element {
-                            tag: task.key,
-                            attrs: Vec::new(),
-                            text: None,
-                        },
-                    )
-                    .map_err(map_html_edit_err)?;
-                if task.record_result {
-                    result_id = encode_html_id(tree, cst_index, id)?;
-                }
+                let id = insert_elem(task.key, None)?;
                 let child_depth = task.elem_depth + 1;
                 for (mk, mv) in members.into_iter().rev() {
                     let extra = if mk.starts_with('@') || mk == "#text" {
@@ -459,21 +451,8 @@ fn insert_member_into(
                 }
             }
             ValueSpec::Raw(raw) => {
-                let id = editor
-                    .insert_child(
-                        task.parent,
-                        task.pos,
-                        HtmlChildSpec::Element {
-                            tag: task.key,
-                            attrs: Vec::new(),
-                            text: None,
-                        },
-                    )
-                    .map_err(map_html_edit_err)?;
+                let id = insert_elem(task.key, None)?;
                 editor.set_inner_html(id, &raw).map_err(map_html_edit_err)?;
-                if task.record_result {
-                    result_id = encode_html_id(tree, cst_index, id)?;
-                }
             }
             _ => return Err(EditError::UnspellableValue),
         }

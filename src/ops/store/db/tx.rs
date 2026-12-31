@@ -208,6 +208,28 @@ impl Default for TxOverlay {
     }
 }
 
+fn overlay_table_rows<'a>(
+    tid: TableId,
+    base: impl IntoIterator<Item = PkRow>,
+    staged: impl IntoIterator<Item = (&'a Vec<u8>, Option<&'a [ScalarValue]>)>,
+) -> BTreeMap<Vec<u8>, Vec<ScalarValue>> {
+    let mut cur: BTreeMap<_, _> = base.into_iter().collect();
+    let pfx = tid.to_be_bytes();
+    for (k, v) in staged {
+        if k.starts_with(&pfx) {
+            match v {
+                Some(r) => {
+                    cur.insert(k.clone(), r.to_vec());
+                }
+                None => {
+                    cur.remove(k);
+                }
+            }
+        }
+    }
+    cur
+}
+
 impl TxOverlay {
     fn intern_table_name(&mut self, name: &str) -> Arc<str> {
         if let Some(ref cached) = self.last_table_name
@@ -231,14 +253,6 @@ impl TxOverlay {
         name: &str,
     ) -> Result<(&'a TableDef, bool), DbError> {
         self.resolve_table_ref(env, name)
-            .ok_or_else(|| DbError::NotFound(String::from(name)))
-    }
-    fn resolve_table(&self, env: TxEnv<'_>, name: &str) -> Option<(TableDef, bool)> {
-        self.resolve_table_ref(env, name)
-            .map(|(d, is_new)| (d.clone(), is_new))
-    }
-    fn resolve_table_req(&self, env: TxEnv<'_>, name: &str) -> Result<(TableDef, bool), DbError> {
-        self.resolve_table(env, name)
             .ok_or_else(|| DbError::NotFound(String::from(name)))
     }
     fn row_at(&self, op_idx: usize) -> &[ScalarValue] {
@@ -281,31 +295,20 @@ impl TxOverlay {
         tdef: &TableDef,
         load_view: bool,
     ) -> Result<BTreeMap<Vec<u8>, Vec<ScalarValue>>, DbError> {
-        let mut cur: BTreeMap<_, _> = if load_view {
+        let base = if load_view {
             env.view
                 .collect_visible_rows_with_pks(env.vfs, tdef, env.seq, None, &NeverCancel)?
-                .into_iter()
-                .collect()
         } else {
-            BTreeMap::new()
+            Vec::new()
         };
-        let pfx = tdef.table_id.to_be_bytes();
-        self.row_index.with(|idx| {
+        Ok(self.row_index.with(|idx| {
             idx.sync(&self.ops);
-            for (k, v) in &idx.rows {
-                if k.starts_with(&pfx) {
-                    match v {
-                        Some(op_idx) => {
-                            cur.insert(k.clone(), self.row_at(*op_idx).to_vec());
-                        }
-                        None => {
-                            cur.remove(k);
-                        }
-                    }
-                }
-            }
-        });
-        Ok(cur)
+            overlay_table_rows(
+                tdef.table_id,
+                base,
+                idx.rows.iter().map(|(k, v)| (k, v.map(|i| self.row_at(i)))),
+            )
+        }))
     }
     fn next_temp_id<T>(m: &BTreeMap<u32, T>, floor: u32, cur: &mut u32) -> u32 {
         let next = m
@@ -326,7 +329,7 @@ impl TxOverlay {
         pk_cols: Vec<usize>,
     ) -> Result<TableId, TxError> {
         ensure!(
-            self.resolve_table(env, name).is_none(),
+            self.resolve_table_ref(env, name).is_none(),
             TxError::Db(DbError::AlreadyExists(String::from(name)))
         );
         let tid = Self::next_temp_id(
@@ -348,7 +351,9 @@ impl TxOverlay {
         Ok(tid)
     }
     fn drop_table(&mut self, env: TxEnv<'_>, name: &str) -> Result<(), TxError> {
-        let (def, is_new) = self.resolve_table_req(env, name)?;
+        let (tid, is_new) = self
+            .resolve_table_ref_req(env, name)
+            .map(|(d, n)| (d.table_id, n))?;
         let drop_iids: BTreeSet<_> = self
             .live_indexes(env)
             .into_iter()
@@ -357,14 +362,14 @@ impl TxOverlay {
             .collect();
         self.sec
             .retain(|k, _| key_prefix_u32(k).is_none_or(|id| !drop_iids.contains(&id)));
-        let pfx = def.table_id.to_be_bytes();
+        let pfx = tid.to_be_bytes();
         self.row_index.with(|idx| {
             idx.sync(&self.ops);
             idx.rows.retain(|k, _| !k.starts_with(&pfx));
         });
         self.old_base.retain(|k, _| !k.starts_with(&pfx));
         if !is_new {
-            self.write_touched_tables.insert(def.table_id);
+            self.write_touched_tables.insert(tid);
         }
         self.ddl_tables.insert(String::from(name), None);
         self.push_ddl(OverlayOp::DropTable(String::from(name)));
@@ -376,7 +381,9 @@ impl TxOverlay {
         table: &str,
         spec: (&str, Vec<usize>, IndexKind, Vec<u16>),
     ) -> Result<IndexId, TxError> {
-        let (tdef, is_new) = self.resolve_table_req(env, table)?;
+        let (tdef, is_new) = self
+            .resolve_table_ref_req(env, table)
+            .map(|(d, n)| (d.clone(), n))?;
         let (name, cols, kind, col_weights) = spec;
         ensure!(
             self.live_indexes(env)
@@ -501,17 +508,7 @@ impl TxOverlay {
         self.update_unique_sec_with(env, def, is_new, uniq, &uk, Some(&row))?;
         self.track_write(def.table_id, is_new, &uk);
         let tname = self.intern_table_name(&def.name);
-        if !uniq.0.is_empty() {
-            let op_idx = self.ops.len();
-            self.row_index.with(|idx| {
-                idx.sync(&self.ops);
-                idx.rows.insert(uk.clone(), Some(op_idx));
-                idx.dirty_from = op_idx + 1;
-            });
-            self.ops.push(OverlayOp::Put(tname, uk, row));
-        } else {
-            self.ops.push(OverlayOp::Put(tname, uk, row));
-        }
+        self.ops.push(OverlayOp::Put(tname, uk, row));
         Ok(())
     }
     fn put(&mut self, env: TxEnv<'_>, table: &str, row: Vec<ScalarValue>) -> Result<(), TxError> {
@@ -526,8 +523,8 @@ impl TxOverlay {
             self.ops.push(OverlayOp::Put(tname, uk, row));
             return Ok(());
         }
-        let (def, is_new) = self.resolve_table_req(env, table)?;
-        let (idxs, new_iids) = self.uniq_indexes_for(env, &def.name);
+        let (def, is_new) = self.resolve_table_ref_req(env, table)?;
+        let (def, (idxs, new_iids)) = (def.clone(), self.uniq_indexes_for(env, &def.name));
         self.put_with(env, &def, is_new, (&idxs, &new_iids), row)
     }
     fn put_batch(
@@ -536,12 +533,15 @@ impl TxOverlay {
         table: &str,
         batch: &VectorBatch<'_>,
     ) -> Result<usize, TxError> {
-        let (def, is_new) = self.resolve_table_req(env, table)?;
-        let (idxs, new_iids) = if self.has_any_indexes(env) {
-            self.uniq_indexes_for(env, &def.name)
-        } else {
-            (Vec::new(), BTreeSet::new())
-        };
+        let (def, is_new) = self.resolve_table_ref_req(env, table)?;
+        let (def, (idxs, new_iids)) = (
+            def.clone(),
+            if self.has_any_indexes(env) {
+                self.uniq_indexes_for(env, &def.name)
+            } else {
+                (Vec::new(), BTreeSet::new())
+            },
+        );
         let uniq = (idxs.as_slice(), &new_iids);
         let mut put_at = |r| self.put_with(env, &def, is_new, uniq, row_from_batch(batch, r));
         if let Some(sel) = &batch.sel {
@@ -556,25 +556,28 @@ impl TxOverlay {
             Ok(batch.raw_len)
         }
     }
-    fn resolve_pk(
-        &self,
-        env: TxEnv<'_>,
+    fn resolve_pk<'a>(
+        &'a self,
+        env: TxEnv<'a>,
         table: &str,
         pk: &[ScalarValue],
-    ) -> Result<(TableDef, bool, Vec<u8>), DbError> {
-        let (def, is_new) = self.resolve_table_req(env, table)?;
-        validate_pk_len(pk, &def)?;
+    ) -> Result<(&'a TableDef, bool, Vec<u8>), DbError> {
+        let (def, is_new) = self.resolve_table_ref_req(env, table)?;
+        validate_pk_len(pk, def)?;
         let mut uk = Vec::new();
         encode_pk_key(def.table_id, pk, &mut uk)?;
         Ok((def, is_new, uk))
     }
     fn delete(&mut self, env: TxEnv<'_>, table: &str, pk: &[ScalarValue]) -> Result<(), TxError> {
         let (def, is_new, uk) = self.resolve_pk(env, table, pk)?;
-        if self.has_any_indexes(env) {
-            let (idxs, new_iids) = self.uniq_indexes_for(env, &def.name);
+        let tid = def.table_id;
+        let uniq = self
+            .has_any_indexes(env)
+            .then(|| (def.clone(), self.uniq_indexes_for(env, &def.name)));
+        if let Some((def, (idxs, new_iids))) = uniq {
             self.update_unique_sec_with(env, &def, is_new, (&idxs, &new_iids), &uk, None)?;
         }
-        self.track_write(def.table_id, is_new, &uk);
+        self.track_write(tid, is_new, &uk);
         let tname = self.intern_table_name(table);
         self.ops.push(OverlayOp::Delete(tname, uk, pk.to_vec()));
         Ok(())
@@ -661,8 +664,8 @@ macro_rules! impl_tx_overlay_methods {
         #[must_use]
         pub fn table_def(&self, name: &str) -> Option<TableDef> {
             self.overlay
-                .resolve_table(tx_env!(self, $eager), name)
-                .map(|(d, _)| d)
+                .resolve_table_ref(tx_env!(self, $eager), name)
+                .map(|(d, _)| d.clone())
         }
         /// Creates a new table in the database catalog.
         pub fn create_table(
@@ -800,9 +803,12 @@ impl OptimisticTx {
         table: &str,
         pk: &[ScalarValue],
     ) -> Result<Option<Vec<ScalarValue>>, DbError> {
-        let (def, is_new, uk) = self.overlay.resolve_pk(tx_env!(self, false), table, pk)?;
+        let (tid, is_new, uk) = self
+            .overlay
+            .resolve_pk(tx_env!(self, false), table, pk)
+            .map(|(d, n, uk)| (d.table_id, n, uk))?;
         if !is_new {
-            self.overlay.read_lock_tables.insert(def.table_id);
+            self.overlay.read_lock_tables.insert(tid);
             self.overlay.read_lock_keys.insert(uk);
         }
         self.get(table, pk)
@@ -1167,21 +1173,7 @@ impl DbEngine {
         {
             return Ok(());
         }
-        if let Some(ref existing) = ws.rt.active_vlog {
-            self.guard_sync(existing.sync_data())?;
-            let (evid, elen) = (existing.file_id(), existing.len());
-            let edead = ws
-                .catalog
-                .vlogs
-                .get(&evid)
-                .map_or(0, |m| m.dead_bytes)
-                .min(elen);
-            edits.push(VersionEdit::UpdateVLogStats(VLogFileMeta {
-                vlog_id: evid,
-                total_bytes: elen,
-                dead_bytes: edead,
-            }));
-        }
+        self.sync_vlog_stats_edits(ws, true, false, &[], &[], edits)?;
         let vid = ws.alloc_file_id();
         ws.rt.active_vlog = Some(self.create_synced_vlog(vid)?);
         created_vlogs.push(vid);
@@ -1376,32 +1368,22 @@ impl DbEngine {
                         let tdef = st_cat.tables.get(&tid).unwrap().clone();
                         def.validate(&tdef)?;
                         if matches!(def.kind, IndexKind::Unique | IndexKind::Secondary) {
-                            let mut cur: BTreeMap<_, _> = if ws.catalog.tables.contains_key(&tid) {
-                                ws.ctx(self.vfs.as_ref(), idx_cache.as_ref())
-                                    .collect_rows(
-                                        ws.rt.mem_layers.iter().map(Arc::as_ref),
-                                        &tdef,
-                                        cur_pub,
-                                        None,
-                                        &NeverCancel,
-                                    )?
-                                    .into_iter()
-                                    .collect()
+                            let base = if ws.catalog.tables.contains_key(&tid) {
+                                ws.ctx(self.vfs.as_ref(), idx_cache.as_ref()).collect_rows(
+                                    ws.rt.mem_layers.iter().map(Arc::as_ref),
+                                    &tdef,
+                                    cur_pub,
+                                    None,
+                                    &NeverCancel,
+                                )?
                             } else {
-                                BTreeMap::new()
+                                Vec::new()
                             };
-                            for (k, v) in &st_rows {
-                                if k.starts_with(&tid.to_be_bytes()) {
-                                    match v {
-                                        Some(r) => {
-                                            cur.insert(k.clone(), r.clone());
-                                        }
-                                        None => {
-                                            cur.remove(k);
-                                        }
-                                    }
-                                }
-                            }
+                            let cur = overlay_table_rows(
+                                tid,
+                                base,
+                                st_rows.iter().map(|(k, v)| (k, v.as_deref())),
+                            );
                             backfill_sec_index(&def, cur, Some(&mut st_sec))?;
                         }
                         if def.kind == IndexKind::Search {

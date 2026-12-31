@@ -784,29 +784,52 @@ mod tests {
     use crate::model::columnar::CmpOp;
     use alloc::vec;
 
-    fn i64_col() -> ColumnMeta {
+    fn col_meta(
+        name: &str,
+        physical_type: PhysicalType,
+        logical_type: LogicalType,
+        type_length: Option<i32>,
+    ) -> ColumnMeta {
         ColumnMeta {
-            name: String::from("ts"),
+            name: String::from(name),
             file_col_idx: 0,
-            physical_type: PhysicalType::Int64,
-            logical_type: LogicalType::Int64,
-            type_length: None,
+            physical_type,
+            logical_type,
+            type_length,
             max_def_level: 1,
             is_uint32: false,
             is_uint64: false,
         }
     }
 
+    fn rg_with_stats(num_rows: i64, physical_type: PhysicalType, stats: Statistics) -> RowGroup {
+        RowGroup {
+            num_rows,
+            columns: vec![ColumnChunk {
+                meta_data: Some(ColumnMetaData {
+                    physical_type,
+                    codec: CompressionCodec::Uncompressed,
+                    num_values: num_rows,
+                    total_compressed_size: 160,
+                    data_page_offset: 4,
+                    dictionary_page_offset: None,
+                    statistics: Some(stats),
+                    bloom_filter_offset: None,
+                    bloom_filter_length: None,
+                }),
+                ..ColumnChunk::default()
+            }],
+        }
+    }
+
     #[test]
     fn page_index_between_pruning_skips_over_90_percent() {
-        let col = i64_col();
+        let col = col_meta("ts", PhysicalType::Int64, LogicalType::Int64, None);
         let n_pages = 100usize;
         let rows_per_page = 1000i64;
         let mut locations = Vec::with_capacity(n_pages);
-        let mut null_pages = Vec::with_capacity(n_pages);
         let mut min_values = Vec::with_capacity(n_pages);
         let mut max_values = Vec::with_capacity(n_pages);
-        let mut null_counts = Vec::with_capacity(n_pages);
 
         for p in 0..n_pages {
             let first = p as i64 * rows_per_page;
@@ -815,23 +838,20 @@ mod tests {
                 compressed_page_size: 4096,
                 first_row_index: first,
             });
-            null_pages.push(false);
             min_values.push(first.to_le_bytes().to_vec());
             max_values.push((first + rows_per_page - 1).to_le_bytes().to_vec());
-            null_counts.push(0);
         }
 
         let col_idx = ColumnIndex {
-            null_pages,
+            null_pages: vec![false; n_pages],
             min_values,
             max_values,
-            null_counts: Some(null_counts),
+            null_counts: Some(vec![0; n_pages]),
         };
         let off_idx = OffsetIndex {
             page_locations: locations,
         };
 
-        // Selective Between covering only pages 42..=44 (3% of pages).
         let pred = ScanPredicate {
             col: 0,
             op: PredicateOp::Between {
@@ -843,8 +863,7 @@ mod tests {
         };
         let (ranges, total, pruned) =
             prune_column_pages(&col_idx, &off_idx, 100_000, &col, &[&pred]).unwrap();
-        assert_eq!(total, 100);
-        assert_eq!(pruned, 97);
+        assert_eq!((total, pruned), (100, 97));
         assert_eq!(
             ranges,
             vec![RowRange {
@@ -853,7 +872,6 @@ mod tests {
             }]
         );
 
-        // IsNull predicate skips all pages since null_counts == 0 everywhere.
         let null_pred = ScanPredicate {
             col: 0,
             op: PredicateOp::IsNull,
@@ -915,41 +933,18 @@ mod tests {
 
     #[test]
     fn legacy_byte_array_stats_never_prune_non_ascii() {
-        // Legacy writers comparing signed bytes over ["a", "bé", "bz"] can record min="a", max="bz"
-        // (since 0xC3 in "bé" is negative as i8). `WHERE col = 'bé'` must NOT be pruned.
-        let col = ColumnMeta {
-            name: String::from("s"),
-            file_col_idx: 0,
-            physical_type: PhysicalType::ByteArray,
-            logical_type: LogicalType::Utf8,
-            type_length: None,
-            max_def_level: 1,
-            is_uint32: false,
-            is_uint64: false,
-        };
-        let rg = RowGroup {
-            num_rows: 3,
-            columns: vec![ColumnChunk {
-                meta_data: Some(ColumnMetaData {
-                    physical_type: PhysicalType::ByteArray,
-                    codec: CompressionCodec::Uncompressed,
-                    num_values: 3,
-                    total_compressed_size: 16,
-                    data_page_offset: 4,
-                    dictionary_page_offset: None,
-                    statistics: Some(Statistics {
-                        min: Some(b"a".to_vec()),
-                        max: Some(b"bz".to_vec()),
-                        null_count: Some(0),
-                        min_value: None,
-                        max_value: None,
-                    }),
-                    bloom_filter_offset: None,
-                    bloom_filter_length: None,
-                }),
-                ..ColumnChunk::default()
-            }],
-        };
+        let col = col_meta("s", PhysicalType::ByteArray, LogicalType::Utf8, None);
+        let rg = rg_with_stats(
+            3,
+            PhysicalType::ByteArray,
+            Statistics {
+                min: Some(b"a".to_vec()),
+                max: Some(b"bz".to_vec()),
+                null_count: Some(0),
+                min_value: None,
+                max_value: None,
+            },
+        );
         let pred = ScanPredicate {
             col: 0,
             op: PredicateOp::Cmp(CmpOp::Eq, ScalarValue::Utf8(String::from("bé"))),
@@ -959,7 +954,6 @@ mod tests {
 
     #[test]
     fn xxh64_matches_reference_vectors() {
-        // Official XXH64(seed = 0) test vectors from xxHash specification.
         assert_eq!(parquet_xxh64(b""), 0xEF46_DB37_51D8_E999);
         assert_eq!(parquet_xxh64(b"a"), 0xD24E_C4F1_A98C_6E5B);
         assert_eq!(parquet_xxh64(b"abc"), 0x44BC_2CF5_AD77_0999);
@@ -971,16 +965,7 @@ mod tests {
     #[test]
     fn float_double_nan_zone_map_pruning_soundness_rg_and_page_index() {
         for phys in [PhysicalType::Float, PhysicalType::Double] {
-            let col = ColumnMeta {
-                name: String::from("x"),
-                file_col_idx: 0,
-                physical_type: phys,
-                logical_type: LogicalType::Float64,
-                type_length: None,
-                max_def_level: 1,
-                is_uint32: false,
-                is_uint64: false,
-            };
+            let col = col_meta("x", phys, LogicalType::Float64, None);
             let (min_b, max_b) = match phys {
                 PhysicalType::Float => {
                     (1.0f32.to_le_bytes().to_vec(), 5.0f32.to_le_bytes().to_vec())
@@ -990,32 +975,19 @@ mod tests {
                 }
                 _ => unreachable!(),
             };
-            let rg_with_finite = RowGroup {
-                num_rows: 10,
-                columns: vec![ColumnChunk {
-                    meta_data: Some(ColumnMetaData {
-                        physical_type: phys,
-                        codec: CompressionCodec::Uncompressed,
-                        num_values: 10,
-                        total_compressed_size: 80,
-                        data_page_offset: 4,
-                        dictionary_page_offset: None,
-                        statistics: Some(Statistics {
-                            min: None,
-                            max: None,
-                            null_count: Some(0),
-                            min_value: Some(min_b.clone()),
-                            max_value: Some(max_b.clone()),
-                        }),
-                        bloom_filter_offset: None,
-                        bloom_filter_length: None,
-                    }),
-                    ..ColumnChunk::default()
-                }],
-            };
+            let rg_with_finite = rg_with_stats(
+                10,
+                phys,
+                Statistics {
+                    min: None,
+                    max: None,
+                    null_count: Some(0),
+                    min_value: Some(min_b.clone()),
+                    max_value: Some(max_b.clone()),
+                },
+            );
 
-            // Must NOT prune `!=`, `>`, `>=`, `= NaN`, or `IN (99.0, NaN)` because Parquet omits
-            // `NaN` from `[min_value, max_value]` (a RG with `[1.0, 5.0]` may still contain `NaN`).
+            // Must NOT prune `!=`, `>`, `>=`, `= NaN`, or `IN (99.0, NaN)` (Parquet omits NaN).
             for op in [
                 PredicateOp::Cmp(CmpOp::Ne, ScalarValue::Float64(1.0)),
                 PredicateOp::Cmp(CmpOp::Gt, ScalarValue::Float64(5.0)),
@@ -1040,8 +1012,7 @@ mod tests {
                 );
             }
 
-            // Finite `= 99.0`, `< 0.0`, `BETWEEN 10.0 AND 20.0`, and `IS NULL` (null_count = 0)
-            // CAN still safely prune `[1.0, 5.0]` (even with hidden NaN!).
+            // Finite `= 99.0`, `< 0.0`, `BETWEEN 10.0 AND 20.0`, `IS NULL` CAN safely prune.
             for op in [
                 PredicateOp::Cmp(CmpOp::Eq, ScalarValue::Float64(99.0)),
                 PredicateOp::Cmp(CmpOp::Lt, ScalarValue::Float64(0.0)),
@@ -1067,7 +1038,6 @@ mod tests {
                 );
             }
 
-            // PageIndex: page 0 has finite [1.0, 5.0] (may have NaN), page 1 is all-NULL (no NaN).
             let ci = ColumnIndex {
                 null_pages: vec![false, true],
                 min_values: vec![min_b, Vec::new()],
@@ -1094,18 +1064,13 @@ mod tests {
             };
             let (ranges, total, pruned) =
                 prune_column_pages(&ci, &oi, 10, &col, &[&pred_gt]).unwrap();
-            assert_eq!(total, 2);
-            assert_eq!(
-                pruned, 1,
-                "all-NULL page 1 pruned, finite page 0 kept for potential NaN"
-            );
+            assert_eq!((total, pruned), (2, 1));
             assert_eq!(ranges, vec![RowRange { start: 0, end: 5 }]);
         }
     }
 
     #[test]
     fn sbbf_validates_thrift_header_and_probes_single_32b_block() {
-        // Build a 16 KiB (512 blocks) Parquet SBBF preceded by a 17-byte Thrift BloomFilterHeader.
         const PARQUET_SBBF_SALT: [u32; 8] = [
             0x47b6_137b,
             0x4497_4d91,
@@ -1134,23 +1099,20 @@ mod tests {
             }
         }
 
-        // Standard 17-byte Thrift Compact BloomFilterHeader:
-        // field 1 (i32 numBytes = 16384 -> zigzag 32768 = [0x80, 0x80, 0x02]),
-        // field 2 (BLOCK), field 3 (XXHASH), field 4 (UNCOMPRESSED), stop.
         let header: [u8; 17] = [
             0x15, 0x80, 0x80, 0x02, // field 1: i32 = 16384
             0x1C, 0x1C, 0x00, 0x00, // field 2: union { 1: struct {} }
             0x1C, 0x1C, 0x00, 0x00, // field 3: union { 1: struct {} }
             0x1C, 0x1C, 0x00, 0x00, // field 4: union { 1: struct {} }
-            0x00, // struct stop byte
+            0x00,
         ];
-        let mut file = vec![0u8; 128]; // prefix padding
+        let mut file = vec![0u8; 128];
         let bloom_off = file.len() as i64;
         file.extend_from_slice(&header);
         file.extend_from_slice(&bitset);
         let bloom_len = header.len() as i32 + NUM_BYTES as i32;
 
-        let col = i64_col();
+        let col = col_meta("ts", PhysicalType::Int64, LogicalType::Int64, None);
         let col_md = ColumnMetaData {
             physical_type: PhysicalType::Int64,
             codec: CompressionCodec::Uncompressed,
@@ -1167,6 +1129,10 @@ mod tests {
             col: 0,
             op: PredicateOp::Cmp(CmpOp::Eq, ScalarValue::Int64(1337)),
         };
+        let p_miss = ScanPredicate {
+            col: 0,
+            op: PredicateOp::Cmp(CmpOp::Eq, ScalarValue::Int64(99_999_999)),
+        };
         assert!(column_bloom_may_match_slice(
             &file,
             &col_md,
@@ -1174,11 +1140,6 @@ mod tests {
             &[&p_hit],
             &[]
         ));
-
-        let p_miss = ScanPredicate {
-            col: 0,
-            op: PredicateOp::Cmp(CmpOp::Eq, ScalarValue::Int64(99_999_999)),
-        };
         assert!(!column_bloom_may_match_slice(
             &file,
             &col_md,
@@ -1187,7 +1148,6 @@ mod tests {
             &[]
         ));
 
-        // Legacy metadata omitting `bloom_filter_length`.
         let mut legacy_md = col_md.clone();
         legacy_md.bloom_filter_length = None;
         assert!(!column_bloom_may_match_slice(
@@ -1198,7 +1158,6 @@ mod tests {
             &[]
         ));
 
-        // Unknown bloom header union tag MUST conservatively return `true`.
         for bad_union_byte_idx in [5usize, 9, 13] {
             let mut bad_file = file.clone();
             bad_file[bloom_off as usize + bad_union_byte_idx] = 0x2C;
@@ -1208,7 +1167,6 @@ mod tests {
             );
         }
 
-        // Mismatched `bloom_filter_length` MUST conservatively return `true`.
         let mut mismatch_md = col_md.clone();
         mismatch_md.bloom_filter_length = Some(bloom_len + 4);
         assert!(column_bloom_may_match_slice(
@@ -1222,18 +1180,12 @@ mod tests {
 
     #[test]
     fn uuid_stat_decode_tautology_and_row_group_pruning() {
-        use super::super::thrift::ColumnChunk;
-
-        let uuid_col = ColumnMeta {
-            name: String::from("id"),
-            file_col_idx: 0,
-            physical_type: PhysicalType::FixedLenByteArray,
-            logical_type: LogicalType::Utf8,
-            type_length: Some(16),
-            max_def_level: 1,
-            is_uint32: false,
-            is_uint64: false,
-        };
+        let uuid_col = col_meta(
+            "id",
+            PhysicalType::FixedLenByteArray,
+            LogicalType::Utf8,
+            Some(16),
+        );
         let lo_raw = [
             0x10u8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00,
             0x00, 0x01,
@@ -1250,37 +1202,20 @@ mod tests {
         );
         assert_eq!(decode_stat_scalar(&[0u8; 15], &uuid_col), None);
 
-        let rg = RowGroup {
-            columns: vec![ColumnChunk {
-                file_path: None,
-                meta_data: Some(ColumnMetaData {
-                    physical_type: PhysicalType::FixedLenByteArray,
-                    codec: CompressionCodec::Uncompressed,
-                    num_values: 10,
-                    total_compressed_size: 160,
-                    data_page_offset: 4,
-                    dictionary_page_offset: None,
-                    statistics: Some(Statistics {
-                        null_count: Some(0),
-                        min_value: Some(lo_raw.to_vec()),
-                        max_value: Some(hi_raw.to_vec()),
-                        min: None,
-                        max: None,
-                    }),
-                    bloom_filter_offset: None,
-                    bloom_filter_length: None,
-                }),
-                offset_index_offset: None,
-                offset_index_length: None,
-                column_index_offset: None,
-                column_index_length: None,
-            }],
-            num_rows: 10,
-        };
+        let rg = rg_with_stats(
+            10,
+            PhysicalType::FixedLenByteArray,
+            Statistics {
+                null_count: Some(0),
+                min_value: Some(lo_raw.to_vec()),
+                max_value: Some(hi_raw.to_vec()),
+                min: None,
+                max: None,
+            },
+        );
         let schema = [uuid_col];
         let proj = [0usize];
 
-        // Covering RFC 4122 range is a true tautology.
         let p_cover = ScanPredicate {
             col: 0,
             op: PredicateOp::Between {
@@ -1294,7 +1229,6 @@ mod tests {
             &rg, &schema, &proj, &p_cover
         ));
 
-        // Partial range MUST NOT be treated as a tautology.
         let p_partial = ScanPredicate {
             col: 0,
             op: PredicateOp::Between {
@@ -1308,7 +1242,6 @@ mod tests {
             &rg, &schema, &proj, &p_partial
         ));
 
-        // Disjoint range prunes the row group.
         let p_miss = ScanPredicate {
             col: 0,
             op: PredicateOp::Cmp(

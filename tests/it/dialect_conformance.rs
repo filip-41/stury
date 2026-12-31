@@ -14,6 +14,11 @@
 
 use std::sync::Arc;
 
+use crate::common::columnar::{
+    col_bool, col_const, col_f64 as col_f64_vec, col_i32, col_i64, col_u64, col_utf8,
+    variant_col_from_scalars,
+};
+
 use stury::engine::vm::{
     ArenaSlotKind, BigIntVal, ValueHandle, ValueTag, VectorVmOperator, VmStore,
 };
@@ -50,29 +55,107 @@ fn one_row_batch(cols: Vec<ColumnVector<'static>>) -> VectorBatch<'static> {
 }
 
 fn col_i64_valid(v: i64) -> ColumnVector<'static> {
-    ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![v]))
+    col_i64(vec![v])
 }
 
 fn col_i64_null() -> ColumnVector<'static> {
-    let mut c = ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![0]));
+    let mut c = col_i64(vec![0]);
     c.set_null(0);
     c
 }
 
 fn col_i64_absent() -> ColumnVector<'static> {
-    let mut c = ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![0]));
+    let mut c = col_i64(vec![0]);
     c.set_absent(0);
     c
 }
 
 fn col_bool_null() -> ColumnVector<'static> {
-    let mut c = ColumnVector::new(LogicalType::Bool, ColumnData::FlatBool(vec![0]));
+    let mut c = col_bool(vec![false]);
     c.set_null(0);
     c
 }
 
 fn col_f64(v: f64) -> ColumnVector<'static> {
-    ColumnVector::new(LogicalType::Float64, ColumnData::FlatF64(vec![v]))
+    col_f64_vec(vec![v])
+}
+
+fn pack_variant_col(
+    metadata: Vec<u8>,
+    enc_rows: &[Vec<u8>],
+    pad_dead: usize,
+) -> ColumnVector<'static> {
+    let mut pack = Vec::new();
+    let mut views = Vec::with_capacity(enc_rows.len());
+    for bytes in enc_rows {
+        let sv = StringView::try_new_inline(bytes).unwrap_or_else(|| {
+            let off = pack.len() as u32;
+            pack.extend_from_slice(bytes);
+            StringView::new_outline(bytes, 0, off)
+        });
+        views.push(sv);
+    }
+    if pad_dead > 0 {
+        pack.resize(pack.len() + pad_dead, b'X');
+    }
+    let buffers = if pack.is_empty() {
+        BufferBackingList::Empty
+    } else {
+        BufferBackingList::One(BufferBacking::from_vec(pack))
+    };
+    ColumnVector::new(
+        LogicalType::Variant,
+        ColumnData::Variant(Box::new(VariantColumn::from_parts(
+            metadata, views, buffers,
+        ))),
+    )
+}
+
+fn run_vm_one<'a>(
+    prog: &JqProgram,
+    store: VmStore<'a>,
+    input: ValueHandle,
+) -> Result<VectorBatch<'a>, EngineError> {
+    let mut vm = VectorVmOperator::from_program(prog, store);
+    vm.push_input(one_row_batch(vec![col_i64_valid(0)]), vec![input]);
+    Ok(vm.get_output()?.unwrap())
+}
+
+fn run_vm_tape<'a>(
+    prog: &JqProgram,
+    src: &'a [u8],
+    tape: &'a stury::model::TreeTape<'a>,
+) -> (VectorBatch<'a>, bool) {
+    let mut store = VmStore::new(src);
+    let tid = store.attach_tape(tape);
+    let mut vm = VectorVmOperator::from_program(prog, store);
+    vm.push_input(
+        one_row_batch(vec![col_i64_valid(0)]),
+        vec![ValueHandle::from_tree_node(tid, 0)],
+    );
+    let out = vm.get_output().unwrap().unwrap();
+    (out, vm.store.arena.is_empty())
+}
+
+fn run_vm_pipeline(
+    prog: &Arc<JqProgram>,
+    input_col: usize,
+    batches: &[VectorBatch<'static>],
+    sink: Sink,
+) -> Vec<VectorBatch<'static>> {
+    let p = Arc::clone(prog);
+    let (out, _) = PipelineGraph::new()
+        .with_dialect(EvalDialect::Jq2vl)
+        .with_operator_factory(Arc::new(move || Box::new(VmPushOp::new(&p, input_col))))
+        .with_sink(sink)
+        .execute(
+            &BatchSliceSource::from_batches(batches),
+            &InlineExecutor,
+            &NeverCancel,
+            &NoopClock,
+        )
+        .unwrap();
+    out
 }
 
 // ============================================================================
@@ -389,24 +472,7 @@ fn parquet_variant_v1_round_trip_predicate_sort_hash_and_dead_buffer_compaction(
         enc_rows.push(obj);
     }
 
-    let mut pack = Vec::new();
-    let mut views = Vec::with_capacity(enc_rows.len());
-    for bytes in &enc_rows {
-        let sv = StringView::try_new_inline(bytes).unwrap_or_else(|| {
-            let off = pack.len() as u32;
-            pack.extend_from_slice(bytes);
-            StringView::new_outline(bytes, 0, off)
-        });
-        views.push(sv);
-    }
-    // Pad extra dead bytes onto backing buffer so we can verify compact_dead_buffers.
-    pack.resize(pack.len() + 2048, b'X');
-    let vc = VariantColumn::from_parts(
-        metadata.clone(),
-        views,
-        BufferBackingList::One(BufferBacking::from_vec(pack)),
-    );
-    let col = ColumnVector::new(LogicalType::Variant, ColumnData::Variant(Box::new(vc)));
+    let col = pack_variant_col(metadata.clone(), &enc_rows, 2048);
 
     // Verify lossless VariantRef cursor decode across every type.
     let ColumnData::Variant(vcref) = &col.data else {
@@ -639,14 +705,10 @@ fn mersenne_boundaries_unified_hashing_and_cross_batch_promotion() {
         mersenne_residue_decimal128(10, -127)
     );
 
-    let c_i32 = ColumnVector::new(LogicalType::Int32, ColumnData::FlatI32(vec![42]));
-    let c_i64 = ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![42]));
-    let c_f64 = ColumnVector::new(LogicalType::Float64, ColumnData::FlatF64(vec![42.0]));
-    let c_var = merge_and_promote(
-        &c_i64,
-        &ColumnVector::new(LogicalType::Bool, ColumnData::FlatBool(vec![1])),
-        NumericDriftMode::StrictExact,
-    );
+    let c_i32 = col_i32(vec![42]);
+    let c_i64 = col_i64(vec![42]);
+    let c_f64 = col_f64(42.0);
+    let c_var = merge_and_promote(&c_i64, &col_bool(vec![true]), NumericDriftMode::StrictExact);
     let h_scalar = hash_scalar(&ScalarValue::Int64(42), seed);
     assert_eq!(hash_col_row(&c_i32, 0, seed), h_scalar);
     assert_eq!(hash_col_row(&c_i64, 0, seed), h_scalar);
@@ -663,12 +725,9 @@ fn mersenne_boundaries_unified_hashing_and_cross_batch_promotion() {
     );
 
     // Cross-batch numeric drift promotion (`> 2^53` + >12 B string preservation).
-    let safe_ints = ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![1, 1i64 << 53]));
-    let big_ints = ColumnVector::new(
-        LogicalType::Int64,
-        ColumnData::FlatI64(vec![(1i64 << 53) + 1, i64::MAX]),
-    );
-    let floats = ColumnVector::new(LogicalType::Float64, ColumnData::FlatF64(vec![1.5, -0.0]));
+    let safe_ints = col_i64(vec![1, 1i64 << 53]);
+    let big_ints = col_i64(vec![(1i64 << 53) + 1, i64::MAX]);
+    let floats = col_f64_vec(vec![1.5, -0.0]);
     assert!(matches!(
         merge_and_promote(&safe_ints, &floats, NumericDriftMode::Sql3vl).data,
         ColumnData::FlatF64(_)
@@ -681,12 +740,10 @@ fn mersenne_boundaries_unified_hashing_and_cross_batch_promotion() {
     );
 
     // Promoting `> 12 B` Utf8 Constant + Int64 preserves exact `Utf8` type (never corrupts to Variant blob!).
-    let long_const = ColumnVector::new(
+    let long_const = col_const(
         LogicalType::Utf8,
-        ColumnData::Constant {
-            value: ScalarValue::Utf8(String::from("long_utf8_string_preserved_verbatim")),
-            len: 2,
-        },
+        ScalarValue::Utf8(String::from("long_utf8_string_preserved_verbatim")),
+        2,
     );
     let merged_str = merge_and_promote(&long_const, &c_i64, NumericDriftMode::StrictExact);
     assert_eq!(
@@ -726,17 +783,7 @@ fn mersenne_boundaries_unified_hashing_and_cross_batch_promotion() {
 #[test]
 fn arc_dictionary_composition_and_lossless_vm_variant_output() {
     // 1. `ColumnVector::wrap_dictionary` composes keys instead of creating `Dict<Dict<T>>`!
-    let base_vals = Arc::new(ColumnVector::new(
-        LogicalType::Utf8,
-        ColumnData::StringView {
-            views: vec![
-                StringView::new_inline(b"zero"),
-                StringView::new_inline(b"one"),
-                StringView::new_inline(b"two"),
-            ],
-            buffers: BufferBackingList::Empty,
-        },
-    ));
+    let base_vals = Arc::new(col_utf8(&["zero", "one", "two"]));
     let inner_dict = ColumnVector::wrap_dictionary_arc(vec![2, 0, 1], Arc::clone(&base_vals));
     let outer_dict = ColumnVector::wrap_dictionary(vec![1, 0, 2, 1], &inner_dict);
     let ColumnData::Dictionary { keys, values } = &outer_dict.data else {
@@ -785,14 +832,7 @@ fn arc_dictionary_composition_and_lossless_vm_variant_output() {
         EvalDialect::Jq2vl,
     );
     let mut vm_op = VectorVmOperator::from_program(&prog_id, store);
-    let in_batch = VectorBatch::dense(
-        vec![ColumnVector::new(
-            LogicalType::Int64,
-            ColumnData::FlatI64(vec![0, 1, 2, 3, 4, 5]),
-        )],
-        6,
-        0,
-    );
+    let in_batch = VectorBatch::dense(vec![col_i64(vec![0, 1, 2, 3, 4, 5])], 6, 0);
     vm_op.push_input(in_batch, vec![h_date, h_ts, h_dec128, h_big, h_arr, h_obj]);
     let out = vm_op.get_output().unwrap().unwrap();
     let out_col = out.columns.last().unwrap();
@@ -963,14 +1003,7 @@ fn jqvm_multi_chunk_detach_including_consts_compaction_and_safety() {
     let out_pool = Arc::new(BudgetPool::new(512 * 1024, None));
     let mut op = VectorVmOperator::from_program(&prog_compact, st)
         .with_output_budget(Arc::clone(&out_pool) as Arc<dyn BudgetAccount>);
-    let in_batch = VectorBatch::dense(
-        vec![ColumnVector::new(
-            LogicalType::Int64,
-            ColumnData::FlatI64(vec![10, 20]),
-        )],
-        2,
-        0,
-    );
+    let in_batch = VectorBatch::dense(vec![col_i64(vec![10, 20])], 2, 0);
     op.push_input(in_batch, vec![arr0, arr1]);
 
     let tight_pool = BudgetPool::new(256 * 1024, None);
@@ -1037,13 +1070,8 @@ fn jqvm_multi_chunk_detach_including_consts_compaction_and_safety() {
         vec![],
         EvalDialect::Sq,
     );
-    let mut op_sel = VectorVmOperator::from_program(&sel_prog, VmStore::new(b""));
-    op_sel.push_input(
-        one_row_batch(vec![col_i64_valid(0)]),
-        vec![ValueHandle::from_i64(7)],
-    );
     assert!(matches!(
-        op_sel.get_output(),
+        run_vm_one(&sel_prog, VmStore::new(b""), ValueHandle::from_i64(7)),
         Err(EngineError::TypeMismatch(_))
     ));
 
@@ -1059,12 +1087,7 @@ fn jqvm_multi_chunk_detach_including_consts_compaction_and_safety() {
             Vec::new(),
             dialect,
         );
-        let mut op = VectorVmOperator::from_program(&prog, VmStore::new(b""));
-        op.push_input(
-            one_row_batch(vec![col_f64(f64::NAN)]),
-            vec![ValueHandle::from_f64(f64::NAN)],
-        );
-        let out = op.get_output().unwrap().unwrap();
+        let out = run_vm_one(&prog, VmStore::new(b""), ValueHandle::from_f64(f64::NAN)).unwrap();
         assert_eq!(
             out.columns.last().unwrap().slice_row_scalar(0),
             ScalarValue::Bool(false)
@@ -1637,36 +1660,21 @@ fn outlier_preservation_under_fail_fast_filter_and_project() {
 
 #[test]
 fn variant_comparisons_across_all_three_dialects() {
-    let enc_row = |f: fn(&mut Vec<u8>)| {
-        let mut tmp = Vec::new();
-        f(&mut tmp);
-        StringView::try_new_inline(&tmp).unwrap()
-    };
-    let vc_a = VariantColumn::from_parts(
-        VARIANT_EMPTY_METADATA.to_vec(),
-        vec![
-            enc_row(|o| variant_enc::encode_i64(o, 10)),
-            enc_row(|o| variant_enc::encode_i64(o, 20)),
-            VariantColumn::null_view(),
-            enc_row(|o| variant_enc::encode_str(o, b"abc")),
-        ],
-        BufferBackingList::Empty,
-    );
-    let vc_b = VariantColumn::from_parts(
-        VARIANT_EMPTY_METADATA.to_vec(),
-        vec![
-            enc_row(|o| variant_enc::encode_i64(o, 10)),
-            enc_row(|o| variant_enc::encode_i64(o, 15)),
-            VariantColumn::null_view(),
-            enc_row(|o| variant_enc::encode_i64(o, 10)),
-        ],
-        BufferBackingList::Empty,
-    );
     let batch = VectorBatch::dense(
         vec![
-            ColumnVector::new(LogicalType::Variant, ColumnData::Variant(Box::new(vc_a))),
-            ColumnVector::new(LogicalType::Variant, ColumnData::Variant(Box::new(vc_b))),
-            ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![10, 15, 0, 10])),
+            variant_col_from_scalars(&[
+                ScalarValue::Int64(10),
+                ScalarValue::Int64(20),
+                ScalarValue::Null,
+                ScalarValue::Utf8("abc".into()),
+            ]),
+            variant_col_from_scalars(&[
+                ScalarValue::Int64(10),
+                ScalarValue::Int64(15),
+                ScalarValue::Null,
+                ScalarValue::Int64(10),
+            ]),
+            col_i64(vec![10, 15, 0, 10]),
         ],
         4,
         0,
@@ -1729,25 +1737,8 @@ fn cross_batch_variant_object_metadata_merge_sort_topk_and_try_catch() {
         variant_enc::encode_i64(&mut v_enc, val);
         let mut obj = Vec::new();
         variant_enc::encode_object(&mut obj, &[(remap[fid as usize], &v_enc)]);
-        let sv =
-            StringView::try_new_inline(&obj).unwrap_or_else(|| StringView::new_outline(&obj, 0, 0));
-        let v_bufs = if sv.is_inline() {
-            BufferBackingList::Empty
-        } else {
-            BufferBackingList::One(BufferBacking::from_vec(obj))
-        };
         VectorBatch::dense(
-            vec![
-                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![id])),
-                ColumnVector::new(
-                    LogicalType::Variant,
-                    ColumnData::Variant(Box::new(VariantColumn::from_parts(
-                        meta,
-                        vec![sv],
-                        v_bufs,
-                    ))),
-                ),
-            ],
+            vec![col_i64(vec![id]), pack_variant_col(meta, &[obj], 0)],
             1,
             0,
         )
@@ -1902,9 +1893,7 @@ fn cross_batch_variant_object_metadata_merge_sort_topk_and_try_catch() {
         vec![String::from("zeta_field_name")],
         EvalDialect::Jq2vl,
     );
-    let mut vm_field = VectorVmOperator::from_program(&field_prog, store2);
-    vm_field.push_input(one_row_batch(vec![col_i64_valid(0)]), vec![hv1]);
-    let f_out = vm_field.get_output().unwrap().unwrap();
+    let f_out = run_vm_one(&field_prog, store2, hv1).unwrap();
     assert_eq!(
         f_out.columns[1].slice_row_scalar(0),
         ScalarValue::Int64(101)
@@ -1922,9 +1911,7 @@ fn cross_batch_variant_object_metadata_merge_sort_topk_and_try_catch() {
         vec![],
         EvalDialect::Jq2vl,
     );
-    let mut vm_iter = VectorVmOperator::from_program(&iter_prog, store3);
-    vm_iter.push_input(one_row_batch(vec![col_i64_valid(0)]), vec![hv2]);
-    let i_out = vm_iter.get_output().unwrap().unwrap();
+    let i_out = run_vm_one(&iter_prog, store3, hv2).unwrap();
     assert_eq!(
         i_out.columns[1].slice_row_scalar(0),
         ScalarValue::Int64(202)
@@ -2058,12 +2045,12 @@ fn jq_object_key_first_ordering_and_timestamp_unit_normalization() {
         vec![],
         EvalDialect::Jq2vl,
     );
-    let mut vm_ts = VectorVmOperator::from_program(&vm_gt_prog, VmStore::new(b""));
-    vm_ts.push_input(
-        one_row_batch(vec![col_i64_valid(0)]),
-        vec![ValueHandle::from_timestamp64(2, 1, TimeUnit::Second)],
-    );
-    let vm_ts_out = vm_ts.get_output().unwrap().unwrap();
+    let vm_ts_out = run_vm_one(
+        &vm_gt_prog,
+        VmStore::new(b""),
+        ValueHandle::from_timestamp64(2, 1, TimeUnit::Second),
+    )
+    .unwrap();
     assert_eq!(
         vm_ts_out.columns[1].slice_row_scalar(0),
         ScalarValue::Bool(true)
@@ -2167,21 +2154,22 @@ fn bigint_over_128_bit_and_decimal64_overflow_materialization() {
         vec![],
         EvalDialect::Jq2vl,
     );
-    let mut vm = VectorVmOperator::from_program(&id_prog, store);
-    vm.push_input(one_row_batch(vec![col_i64_valid(0)]), vec![h_big]);
-    assert!(matches!(vm.get_output(), Err(EngineError::Overflow)));
+    assert!(matches!(
+        run_vm_one(&id_prog, store, h_big),
+        Err(EngineError::Overflow)
+    ));
     assert_eq!(
         big.to_decimal_string(),
         "1361129467683753853853498429727072845831"
     );
 
     // Decimal64 with precision <= 9 whose value overflows i32 must widen to FlatI64 (never truncate).
-    let mut vm_dec = VectorVmOperator::from_program(&id_prog, VmStore::new(b""));
-    vm_dec.push_input(
-        one_row_batch(vec![col_i64_valid(0)]),
-        vec![ValueHandle::from_decimal64(5_000_000_000, 9, 2)],
-    );
-    let dec_out = vm_dec.get_output().unwrap().unwrap();
+    let dec_out = run_vm_one(
+        &id_prog,
+        VmStore::new(b""),
+        ValueHandle::from_decimal64(5_000_000_000, 9, 2),
+    )
+    .unwrap();
     assert!(matches!(dec_out.columns[1].data, ColumnData::FlatI64(_)));
     assert_eq!(
         dec_out.columns[1].slice_row_typed_scalar(0),
@@ -2208,12 +2196,12 @@ fn bigint_over_128_bit_and_decimal64_overflow_materialization() {
         vec![],
         EvalDialect::Sql3vl,
     );
-    let mut vm_add = VectorVmOperator::from_program(&add_prog, VmStore::new(b""));
-    vm_add.push_input(
-        one_row_batch(vec![col_i64_valid(0)]),
-        vec![ValueHandle::from_decimal64(150, 9, 2)],
-    );
-    let add_out = vm_add.get_output().unwrap().unwrap();
+    let add_out = run_vm_one(
+        &add_prog,
+        VmStore::new(b""),
+        ValueHandle::from_decimal64(150, 9, 2),
+    )
+    .unwrap();
     assert_eq!(
         add_out.columns[1].slice_row_typed_scalar(0),
         ScalarValue::Decimal128 {
@@ -2398,30 +2386,12 @@ fn sql3vl_short_circuit_jq_nan_parity_and_null_promotion() {
     assert_eq!(or_res.slice_row_scalar(0), ScalarValue::Bool(true));
 
     // 2. Jq2vl NaN parity between FlatF64 and Variant(Float64).
-    let mut enc_nan = Vec::new();
-    variant_enc::encode_f64(&mut enc_nan, f64::NAN);
-    let mut enc_zero = Vec::new();
-    variant_enc::encode_f64(&mut enc_zero, 0.0);
     let nan_batch = VectorBatch::dense(
         vec![
-            ColumnVector::new(LogicalType::Float64, ColumnData::FlatF64(vec![f64::NAN])),
-            ColumnVector::new(LogicalType::Float64, ColumnData::FlatF64(vec![0.0])),
-            ColumnVector::new(
-                LogicalType::Variant,
-                ColumnData::Variant(Box::new(VariantColumn::from_parts(
-                    VARIANT_EMPTY_METADATA.to_vec(),
-                    vec![StringView::try_new_inline(&enc_nan).unwrap()],
-                    BufferBackingList::Empty,
-                ))),
-            ),
-            ColumnVector::new(
-                LogicalType::Variant,
-                ColumnData::Variant(Box::new(VariantColumn::from_parts(
-                    VARIANT_EMPTY_METADATA.to_vec(),
-                    vec![StringView::try_new_inline(&enc_zero).unwrap()],
-                    BufferBackingList::Empty,
-                ))),
-            ),
+            col_f64(f64::NAN),
+            col_f64(0.0),
+            variant_col_from_scalars(&[ScalarValue::Float64(f64::NAN)]),
+            variant_col_from_scalars(&[ScalarValue::Float64(0.0)]),
         ],
         1,
         0,
@@ -2545,10 +2515,7 @@ fn columnar_uint64_struct_list_dict_keys_and_per_row_variant_meta() {
     let seed = 0x1234_5678_9abc_def0;
     assert_eq!(hash_numeric_u64(42, seed), hash_numeric_i64(42, seed));
     assert_eq!(hash_numeric_u64(0, seed), hash_numeric_f64(-0.0, seed));
-    let ucol = ColumnVector::new(
-        LogicalType::UInt64,
-        ColumnData::FlatU64(vec![u64::MAX, 10, (i64::MAX as u64) + 1]),
-    );
+    let ucol = col_u64(vec![u64::MAX, 10, (i64::MAX as u64) + 1]);
     let mut sel = Vec::new();
     eval_column_predicate(
         &ucol,
@@ -2608,26 +2575,8 @@ fn columnar_uint64_struct_list_dict_keys_and_per_row_variant_meta() {
         struct_ty,
         ColumnData::Struct {
             fields: vec![
-                (
-                    Box::from("id"),
-                    ColumnVector::new(
-                        LogicalType::UInt64,
-                        ColumnData::FlatU64(vec![100, u64::MAX]),
-                    ),
-                ),
-                (
-                    Box::from("tag"),
-                    ColumnVector::new(
-                        LogicalType::Utf8,
-                        ColumnData::StringView {
-                            views: vec![
-                                StringView::new_inline(b"first"),
-                                StringView::new_inline(b"second"),
-                            ],
-                            buffers: BufferBackingList::Empty,
-                        },
-                    ),
-                ),
+                (Box::from("id"), col_u64(vec![100, u64::MAX])),
+                (Box::from("tag"), col_utf8(&["first", "second"])),
             ],
             len: 2,
         },
@@ -2637,10 +2586,7 @@ fn columnar_uint64_struct_list_dict_keys_and_per_row_variant_meta() {
         list_ty,
         ColumnData::List {
             offsets: vec![0, 2, 3],
-            values: Box::new(ColumnVector::new(
-                LogicalType::UInt64,
-                ColumnData::FlatU64(vec![1, 2, u64::MAX]),
-            )),
+            values: Box::new(col_u64(vec![1, 2, u64::MAX])),
         },
     );
     let mut nested_batch = VectorBatch::dense(vec![s_col, l_col], 2, 0);
@@ -2682,13 +2628,7 @@ fn columnar_uint64_struct_list_dict_keys_and_per_row_variant_meta() {
     );
 
     // 3. DictKeys::U16 auto-selection + widening to U32 + zero-copy Arc sharing in CoalesceBatches.
-    let shared_vals = Arc::new(ColumnVector::new(
-        LogicalType::Utf8,
-        ColumnData::StringView {
-            views: vec![StringView::new_inline(b"x"), StringView::new_inline(b"y")],
-            buffers: BufferBackingList::Empty,
-        },
-    ));
+    let shared_vals = Arc::new(col_utf8(&["x", "y"]));
     let d1 = ColumnVector::wrap_dictionary_arc(vec![0, 1], Arc::clone(&shared_vals));
     let d2 = ColumnVector::wrap_dictionary_arc(vec![1, 0], Arc::clone(&shared_vals));
     let merged_d = merge_and_promote(&d1, &d2, NumericDriftMode::StrictExact);
@@ -2892,20 +2832,10 @@ fn dual_arena_builtins_path_get_and_multi_chunk_logic_planes() {
     assert_eq!(plan.root(), Some(proj_node));
 
     // Build Struct column + Variant column + Int64 columns.
-    let name_col = ColumnVector::new(
-        LogicalType::Utf8,
-        ColumnData::StringView {
-            views: vec![
-                StringView::new_inline(b"Alice"),
-                StringView::new_inline(b"Bob"),
-            ],
-            buffers: BufferBackingList::Empty,
-        },
-    );
     let inner_col = ColumnVector::new(
         inner_struct_ty,
         ColumnData::Struct {
-            fields: vec![("name".into(), name_col)],
+            fields: vec![("name".into(), col_utf8(&["Alice", "Bob"]))],
             len: 2,
         },
     );
@@ -2927,23 +2857,9 @@ fn dual_arena_builtins_path_get_and_multi_chunk_logic_planes() {
         variant_enc::encode_object(&mut outer, &[(vrm[ku as usize], &inner)]);
         outer
     };
-    let r0 = make_var_row(b"ada");
-    let r1 = make_var_row(b"grace");
-    let mut vpack = Vec::new();
-    let sv0 = StringView::new_outline(&r0, 0, 0);
-    vpack.extend_from_slice(&r0);
-    let sv1 = StringView::new_outline(&r1, 0, vpack.len() as u32);
-    vpack.extend_from_slice(&r1);
-    let var_col = ColumnVector::new(
-        LogicalType::Variant,
-        ColumnData::Variant(Box::new(VariantColumn::from_parts(
-            vmeta,
-            vec![sv0, sv1],
-            BufferBackingList::One(BufferBacking::from_vec(vpack)),
-        ))),
-    );
-    let num_col = ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![-42, 7]));
-    let mut opt_col = ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![0, 55]));
+    let var_col = pack_variant_col(vmeta, &[make_var_row(b"ada"), make_var_row(b"grace")], 0);
+    let num_col = col_i64(vec![-42, 7]);
+    let mut opt_col = col_i64(vec![0, 55]);
     opt_col.set_null(0);
     let batch = VectorBatch::dense(vec![struct_col, var_col, num_col, opt_col], 2, 0);
 
@@ -3017,9 +2933,7 @@ fn jqvm_reduce_foreach_path_locals_schema_drift_passthrough_cancel_and_tree_tape
         ValueHandle::from_i64(4),
         ValueHandle::from_i64(5),
     ]);
-    let mut vm_red = VectorVmOperator::from_program(&reduce_prog, st_red);
-    vm_red.push_input(one_row_batch(vec![col_i64_valid(0)]), vec![arr]);
-    let out_red = vm_red.get_output().unwrap().unwrap();
+    let out_red = run_vm_one(&reduce_prog, st_red, arr).unwrap();
     assert_eq!(out_red.len(), 1);
     assert_eq!(
         out_red.columns[1].slice_row_scalar(0),
@@ -3049,9 +2963,7 @@ fn jqvm_reduce_foreach_path_locals_schema_drift_passthrough_cancel_and_tree_tape
         ValueHandle::from_i64(20),
         ValueHandle::from_i64(30),
     ]);
-    let mut vm_fe = VectorVmOperator::from_program(&foreach_prog, st_fe);
-    vm_fe.push_input(one_row_batch(vec![col_i64_valid(0)]), vec![arr_fe]);
-    let out_fe = vm_fe.get_output().unwrap().unwrap();
+    let out_fe = run_vm_one(&foreach_prog, st_fe, arr_fe).unwrap();
     assert_eq!(out_fe.len(), 3);
     let fe_vals: Vec<_> = (0..3)
         .map(|r| out_fe.columns[1].slice_row_scalar(r))
@@ -3082,14 +2994,7 @@ fn jqvm_reduce_foreach_path_locals_schema_drift_passthrough_cancel_and_tree_tape
         vec![String::from("items"), String::from("val")],
         EvalDialect::Jq2vl,
     );
-    let mut st_path = VmStore::new(json_src);
-    let tid = st_path.attach_tape(&tape);
-    let mut vm_path = VectorVmOperator::from_program(&path_prog, st_path);
-    vm_path.push_input(
-        one_row_batch(vec![col_i64_valid(0)]),
-        vec![ValueHandle::from_tree_node(tid, 0)],
-    );
-    let out_path = vm_path.get_output().unwrap().unwrap();
+    let (out_path, _) = run_vm_tape(&path_prog, json_src, &tape);
     assert_eq!(out_path.len(), 3);
     let ColumnData::Variant(vc_p) = &out_path.columns[1].data else {
         panic!("expected Variant path arrays");
@@ -3124,16 +3029,9 @@ fn jqvm_reduce_foreach_path_locals_schema_drift_passthrough_cancel_and_tree_tape
         vec![String::from("items"), String::from("val")],
         EvalDialect::Jq2vl,
     );
-    let mut st_tree = VmStore::new(json_src);
-    let tid2 = st_tree.attach_tape(&tape);
-    let mut vm_tree = VectorVmOperator::from_program(&tree_query, st_tree);
-    vm_tree.push_input(
-        one_row_batch(vec![col_i64_valid(0)]),
-        vec![ValueHandle::from_tree_node(tid2, 0)],
-    );
-    let out_tree = vm_tree.get_output().unwrap().unwrap();
+    let (out_tree, tree_arena_empty) = run_vm_tape(&tree_query, json_src, &tape);
     assert!(
-        vm_tree.store.arena.is_empty(),
+        tree_arena_empty,
         "TreeTape traversal must not clone DOM containers into ValueArena"
     );
     assert_eq!(out_tree.columns[1].logical_type, LogicalType::Int64);
@@ -3159,15 +3057,8 @@ fn jqvm_reduce_foreach_path_locals_schema_drift_passthrough_cancel_and_tree_tape
         vec![String::from("items")],
         EvalDialect::Jq2vl,
     );
-    let mut st_tobj = VmStore::new(json_src);
-    let tid3 = st_tobj.attach_tape(&tape);
-    let mut vm_tobj = VectorVmOperator::from_program(&tree_obj_prog, st_tobj);
-    vm_tobj.push_input(
-        one_row_batch(vec![col_i64_valid(0)]),
-        vec![ValueHandle::from_tree_node(tid3, 0)],
-    );
-    let out_tobj = vm_tobj.get_output().unwrap().unwrap();
-    assert!(vm_tobj.store.arena.is_empty());
+    let (out_tobj, tobj_arena_empty) = run_vm_tape(&tree_obj_prog, json_src, &tape);
+    assert!(tobj_arena_empty);
     let ColumnData::Variant(vc_tobj) = &out_tobj.columns[1].data else {
         panic!("expected Variant objects from TreeNode");
     };
@@ -3179,27 +3070,11 @@ fn jqvm_reduce_foreach_path_locals_schema_drift_passthrough_cancel_and_tree_tape
 
     // 5. Schema-drift fix + passthrough_cols across mixed-type batches into Collect, Sort, HashAgg.
     let make_var_batch = |vals: &[ScalarValue], ids: &[i64], scores: &[i64], seq: u64| {
-        let mut vc = VariantColumn::with_capacity(vals.len());
-        let mut pack = Vec::new();
-        for (i, v) in vals.iter().enumerate() {
-            let mut raw = Vec::new();
-            variant_enc::encode_scalar(&mut raw, v);
-            vc.metadata.push_row_meta(i, &VARIANT_EMPTY_METADATA);
-            let sv = StringView::try_new_inline(&raw).unwrap_or_else(|| {
-                let off = pack.len() as u32;
-                pack.extend_from_slice(&raw);
-                StringView::new_outline(&raw, 0, off)
-            });
-            vc.values.push(sv);
-        }
-        if !pack.is_empty() {
-            let _ = vc.buffers.push(BufferBacking::from_vec(pack));
-        }
         VectorBatch::dense(
             vec![
-                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(ids.to_vec())),
-                ColumnVector::new(LogicalType::Variant, ColumnData::Variant(Box::new(vc))),
-                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(scores.to_vec())),
+                col_i64(ids.to_vec()),
+                variant_col_from_scalars(vals),
+                col_i64(scores.to_vec()),
             ],
             vals.len(),
             seq,
@@ -3234,18 +3109,7 @@ fn jqvm_reduce_foreach_path_locals_schema_drift_passthrough_cancel_and_tree_tape
         .with_passthrough_cols(vec![0, 2]),
     );
     // Collect: exact 3 columns ([col0, col2, Variant_vm_out]) with zero schema drift!
-    let p1 = Arc::clone(&pinned_prog);
-    let (collected, _) = PipelineGraph::new()
-        .with_dialect(EvalDialect::Jq2vl)
-        .with_operator_factory(Arc::new(move || Box::new(VmPushOp::new(&p1, 1))))
-        .with_sink(Sink::Collect)
-        .execute(
-            &BatchSliceSource::from_batches(&mixed_batches),
-            &InlineExecutor,
-            &NeverCancel,
-            &NoopClock,
-        )
-        .unwrap();
+    let collected = run_vm_pipeline(&pinned_prog, 1, &mixed_batches, Sink::Collect);
     assert_eq!(collected.len(), 3);
     for b in &collected {
         assert_eq!(b.columns.len(), 3, "passthrough_cols=[0, 2] + 1 VM col");
@@ -3261,18 +3125,12 @@ fn jqvm_reduce_foreach_path_locals_schema_drift_passthrough_cancel_and_tree_tape
     }
 
     // Sort on the Variant VM output column across mixed batches succeeds without schema drift!
-    let p2 = Arc::clone(&pinned_prog);
-    let (sorted, _) = PipelineGraph::new()
-        .with_dialect(EvalDialect::Jq2vl)
-        .with_operator_factory(Arc::new(move || Box::new(VmPushOp::new(&p2, 1))))
-        .with_sink(Sink::Sort(vec![SortKey::asc(2)]))
-        .execute(
-            &BatchSliceSource::from_batches(&mixed_batches),
-            &InlineExecutor,
-            &NeverCancel,
-            &NoopClock,
-        )
-        .unwrap();
+    let sorted = run_vm_pipeline(
+        &pinned_prog,
+        1,
+        &mixed_batches,
+        Sink::Sort(vec![SortKey::asc(2)]),
+    );
     let sorted_vals: Vec<_> = sorted
         .iter()
         .flat_map(|b| (0..b.len()).map(|r| b.columns[2].slice_row_scalar(r)))
@@ -3289,22 +3147,16 @@ fn jqvm_reduce_foreach_path_locals_schema_drift_passthrough_cancel_and_tree_tape
     );
 
     // HashAgg grouped by passthrough col 0 counting VM Variant output column!
-    let p3 = Arc::clone(&pinned_prog);
-    let (agged, _) = PipelineGraph::new()
-        .with_dialect(EvalDialect::Jq2vl)
-        .with_operator_factory(Arc::new(move || Box::new(VmPushOp::new(&p3, 1))))
-        .with_sink(Sink::HashAggregate(AggregateSpec {
+    let agged = run_vm_pipeline(
+        &pinned_prog,
+        1,
+        &mixed_batches,
+        Sink::HashAggregate(AggregateSpec {
             group_by: vec![0],
             aggs: vec![AggOp::CountStar, AggOp::Count(2), AggOp::Sum(1)],
             grouping_sets: Vec::new(),
-        }))
-        .execute(
-            &BatchSliceSource::from_batches(&mixed_batches),
-            &InlineExecutor,
-            &NeverCancel,
-            &NoopClock,
-        )
-        .unwrap();
+        }),
+    );
     let total_groups: usize = agged.iter().map(VectorBatch::len).sum();
     assert_eq!(total_groups, 2);
 

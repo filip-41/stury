@@ -870,25 +870,9 @@ impl<'a, 'w> MarkupSerializer<'a, 'w> {
                         })
                     };
                     if !has_collision(primary) {
-                        self.write_prefix();
-                        self.out.push_str(primary);
-                        self.write_line_sep();
-                        if !body.is_empty() {
-                            self.write_prefixed_lines(body.strip_suffix('\n').unwrap_or(&body));
-                        }
-                        self.write_prefix();
-                        self.out.push_str(primary);
-                        self.write_line_sep();
+                        self.emit_delimited_fm(primary, primary, &body);
                     } else if lang == b"json" && !has_collision("---") {
-                        self.write_prefix();
-                        self.out.push_str("---json");
-                        self.write_line_sep();
-                        if !body.is_empty() {
-                            self.write_prefixed_lines(body.strip_suffix('\n').unwrap_or(&body));
-                        }
-                        self.write_prefix();
-                        self.out.push_str("---");
-                        self.write_line_sep();
+                        self.emit_delimited_fm("---json", "---", &body);
                     } else {
                         // Never silently drop `<frontmatter>`; emit as safe HTML comment.
                         let lang_s = core::str::from_utf8(lang).unwrap_or("yaml");
@@ -1294,12 +1278,24 @@ impl<'a, 'w> MarkupSerializer<'a, 'w> {
         }
     }
 
-    fn collect_row_cells(
+    fn emit_delimited_fm(&mut self, open: &str, close: &str, body: &str) {
+        self.write_prefix();
+        self.out.push_str(open);
+        self.write_line_sep();
+        if !body.is_empty() {
+            self.write_prefixed_lines(body.strip_suffix('\n').unwrap_or(body));
+        }
+        self.write_prefix();
+        self.out.push_str(close);
+        self.write_line_sep();
+    }
+
+    fn for_each_row_cell(
         &self,
         rv: ElemView<'a>,
         depth: usize,
         scratch: &mut String,
-        out: &mut Vec<String>,
+        mut f: impl FnMut(ElemView<'a>, &str),
     ) {
         let mut cc = rv.children_start;
         while cc < rv.end {
@@ -1308,10 +1304,20 @@ impl<'a, 'w> MarkupSerializer<'a, 'w> {
             {
                 scratch.clear();
                 self.render_inlines_into(cv.children_start, cv.end, depth, false, scratch);
-                out.push(String::from(scratch.trim()));
+                f(cv, scratch.trim());
             }
             cc = self.next_child(cc);
         }
+    }
+
+    fn collect_row_cells(
+        &self,
+        rv: ElemView<'a>,
+        depth: usize,
+        scratch: &mut String,
+        out: &mut Vec<String>,
+    ) {
+        self.for_each_row_cell(rv, depth, scratch, |_, text| out.push(String::from(text)));
     }
 
     fn collect_header_cells_check_th(
@@ -1322,20 +1328,10 @@ impl<'a, 'w> MarkupSerializer<'a, 'w> {
         out: &mut Vec<(String, &'static str)>,
     ) -> bool {
         let mut has_th = false;
-        let mut cc = rv.children_start;
-        while cc < rv.end {
-            if let Some(cv) = self.elem_view(cc)
-                && tag_is_any(cv.tag, &[b"th", b"td"])
-            {
-                if cv.tag.eq_ignore_ascii_case(b"th") {
-                    has_th = true;
-                }
-                scratch.clear();
-                self.render_inlines_into(cv.children_start, cv.end, depth, false, scratch);
-                out.push((String::from(scratch.trim()), self.align_sep(cv)));
-            }
-            cc = self.next_child(cc);
-        }
+        self.for_each_row_cell(rv, depth, scratch, |cv, text| {
+            has_th |= cv.tag.eq_ignore_ascii_case(b"th");
+            out.push((String::from(text), self.align_sep(cv)));
+        });
         has_th
     }
 
@@ -1662,42 +1658,27 @@ impl<'a, 'w> MarkupSerializer<'a, 'w> {
                 }
                 Some(NodeKind::Element) => {
                     if let Some(ev) = self.elem_view(cur) {
-                        if ev.tag.eq_ignore_ascii_case(b"br") {
-                            buf.push_str("  \n");
-                        } else if tag_is_any(ev.tag, &[b"em", b"i"]) {
-                            let m = if self.style_of(cur) == Some(FactStyle::Underscore) {
+                        let delim_wrap = if tag_is_any(ev.tag, &[b"em", b"i"]) {
+                            Some(if self.style_of(cur) == Some(FactStyle::Underscore) {
                                 "_"
                             } else {
                                 "*"
-                            };
-                            buf.push_str(m);
-                            self.render_inlines_inner(
-                                ev.children_start,
-                                ev.end,
-                                depth + 1,
-                                in_link_label,
-                                last_cross_close,
-                                buf,
-                            );
-                            buf.push_str(m);
+                            })
                         } else if tag_is_any(ev.tag, &[b"strong", b"b"]) {
-                            let m = if self.style_of(cur) == Some(FactStyle::Underscore) {
+                            Some(if self.style_of(cur) == Some(FactStyle::Underscore) {
                                 "__"
                             } else {
                                 "**"
-                            };
-                            buf.push_str(m);
-                            self.render_inlines_inner(
-                                ev.children_start,
-                                ev.end,
-                                depth + 1,
-                                in_link_label,
-                                last_cross_close,
-                                buf,
-                            );
-                            buf.push_str(m);
+                            })
                         } else if tag_is_any(ev.tag, &[b"del", b"s"]) {
-                            buf.push_str("~~");
+                            Some("~~")
+                        } else {
+                            None
+                        };
+                        if ev.tag.eq_ignore_ascii_case(b"br") {
+                            buf.push_str("  \n");
+                        } else if let Some(m) = delim_wrap {
+                            buf.push_str(m);
                             self.render_inlines_inner(
                                 ev.children_start,
                                 ev.end,
@@ -1706,7 +1687,7 @@ impl<'a, 'w> MarkupSerializer<'a, 'w> {
                                 last_cross_close,
                                 buf,
                             );
-                            buf.push_str("~~");
+                            buf.push_str(m);
                         } else if ev.tag.eq_ignore_ascii_case(b"code") {
                             let body = self.collect_raw_text(ev.children_start, ev.end);
                             let ticks = max_run_len(body.as_bytes(), b'`') + 1;
@@ -1743,13 +1724,8 @@ impl<'a, 'w> MarkupSerializer<'a, 'w> {
                                 buf.push_str(label);
                                 buf.push(']');
                             } else {
-                                let href = self
-                                    .attr_get(ev, b"href")
-                                    .and_then(|b| core::str::from_utf8(b).ok())
-                                    .unwrap_or("");
-                                let title = self
-                                    .attr_get(ev, b"title")
-                                    .and_then(|b| core::str::from_utf8(b).ok());
+                                let href = self.attr_str(ev, b"href").unwrap_or("");
+                                let title = self.attr_str(ev, b"title");
                                 buf.push('[');
                                 self.render_inlines_inner(
                                     ev.children_start,
@@ -1759,37 +1735,15 @@ impl<'a, 'w> MarkupSerializer<'a, 'w> {
                                     None,
                                     buf,
                                 );
-                                buf.push_str("](");
-                                push_md_url(buf, href, title.is_some());
-                                if let Some(t) = title {
-                                    buf.push_str(" \"");
-                                    push_escaped_title_quoted(buf, t, '"');
-                                    buf.push('"');
-                                }
-                                buf.push(')');
+                                push_md_link_dest(buf, href, title);
                             }
                         } else if ev.tag.eq_ignore_ascii_case(b"img") {
-                            let src = self
-                                .attr_get(ev, b"src")
-                                .and_then(|b| core::str::from_utf8(b).ok())
-                                .unwrap_or("");
-                            let alt = self
-                                .attr_get(ev, b"alt")
-                                .and_then(|b| core::str::from_utf8(b).ok())
-                                .unwrap_or("");
-                            let title = self
-                                .attr_get(ev, b"title")
-                                .and_then(|b| core::str::from_utf8(b).ok());
+                            let src = self.attr_str(ev, b"src").unwrap_or("");
+                            let alt = self.attr_str(ev, b"alt").unwrap_or("");
+                            let title = self.attr_str(ev, b"title");
                             buf.push_str("![");
                             push_escaped_alt(buf, alt);
-                            buf.push_str("](");
-                            push_md_url(buf, src, title.is_some());
-                            if let Some(t) = title {
-                                buf.push_str(" \"");
-                                push_escaped_title_quoted(buf, t, '"');
-                                buf.push('"');
-                            }
-                            buf.push(')');
+                            push_md_link_dest(buf, src, title);
                         } else {
                             self.render_inlines_inner(
                                 ev.children_start,
@@ -1806,6 +1760,11 @@ impl<'a, 'w> MarkupSerializer<'a, 'w> {
             }
             cur = self.next_child(cur);
         }
+    }
+
+    fn attr_str(&self, ev: ElemView<'a>, key: &[u8]) -> Option<&'a str> {
+        self.attr_get(ev, key)
+            .and_then(|b| core::str::from_utf8(b).ok())
     }
 
     fn collect_raw_text(&self, start: usize, end: usize) -> String {
@@ -2392,6 +2351,17 @@ pub(super) fn push_md_url(out: &mut String, url: &str, has_title: bool) {
     } else {
         out.push_str(url);
     }
+}
+
+fn push_md_link_dest(buf: &mut String, dest: &str, title: Option<&str>) {
+    buf.push_str("](");
+    push_md_url(buf, dest, title.is_some());
+    if let Some(t) = title {
+        buf.push_str(" \"");
+        push_escaped_title_quoted(buf, t, '"');
+        buf.push('"');
+    }
+    buf.push(')');
 }
 
 fn is_entity_leading_amp(bytes: &[u8], i: usize) -> bool {

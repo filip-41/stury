@@ -418,15 +418,7 @@ fn oracle_batch_source(tmodel: &TableModel) -> BatchTableSource {
                 ColumnVector::try_from_scalars(c.logical_type.clone(), &vals).unwrap()
             })
             .collect();
-        vec![VectorBatch {
-            columns: cols,
-            sel: None,
-            raw_len: rows.len(),
-            batch_seq: 0,
-            batch_sub_seq: 0,
-            outlier_mask: None,
-            outlier_rows: None,
-        }]
+        vec![VectorBatch::dense(cols, rows.len(), 0)]
     };
     BatchTableSource::new(schema, batches)
 }
@@ -1001,6 +993,7 @@ impl ShadowOracle {
                             .collect::<BTreeSet<_>>()
                             .into_iter()
                             .collect();
+                        let mut or_hits_len = 0;
                         for req_all in [false, true] {
                             #[allow(clippy::field_reassign_with_default)]
                             let sopts = {
@@ -1012,6 +1005,9 @@ impl ShadowOracle {
                                 rtx.search(tname, &idx.name, q, &sopts).unwrap_or_else(|e| {
                                     panic!("[{ctx}] search({}, `{q}`) failed: {e}", idx.name)
                                 });
+                            if !req_all {
+                                or_hits_len = hits.len();
+                            }
                             let exp_scores = oracle_bm25f_scores(
                                 tmodel,
                                 &idx.cols,
@@ -1061,10 +1057,7 @@ impl ShadowOracle {
                             .query_sql_serial("SELECT * FROM hits")
                             .unwrap()
                             .rows();
-                        let hits = rtx
-                            .search(tname, &idx.name, q, &SearchOptions::default())
-                            .unwrap();
-                        assert_eq!(srows.len(), hits.len());
+                        assert_eq!(srows.len(), or_hits_len);
                     }
                     let col0 = &def.columns[idx.cols[0]];
                     if matches!(

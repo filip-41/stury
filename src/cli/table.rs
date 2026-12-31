@@ -173,6 +173,20 @@ pub(crate) struct TableRenderer {
     show_header: bool,
 }
 
+fn compute_header_widths(headers: &[String], is_md: bool) -> Vec<usize> {
+    headers
+        .iter()
+        .map(|h| {
+            let w = if is_md {
+                display_width(&escape_md_cell(h))
+            } else {
+                display_width(h)
+            };
+            if is_md { w.max(3) } else { w }
+        })
+        .collect()
+}
+
 impl TableRenderer {
     #[cfg(test)]
     pub(crate) fn new(headers: Vec<String>, color: bool) -> Self {
@@ -187,19 +201,7 @@ impl TableRenderer {
         show_header: bool,
     ) -> Self {
         let is_md = style == TableStyle::Markdown;
-        let widths = headers
-            .iter()
-            .map(|h| {
-                let esc;
-                let w = display_width(if is_md {
-                    esc = escape_md_cell(h);
-                    &esc
-                } else {
-                    h.as_str()
-                });
-                if is_md { w.max(3) } else { w }
-            })
-            .collect();
+        let widths = compute_header_widths(&headers, is_md);
         let borders = if is_md {
             Borders {
                 ellip: "…",
@@ -228,20 +230,7 @@ impl TableRenderer {
         if self.started {
             return;
         }
-        let is_md = self.style == TableStyle::Markdown;
-        self.widths = headers
-            .iter()
-            .map(|h| {
-                let esc;
-                let w = display_width(if is_md {
-                    esc = escape_md_cell(h);
-                    &esc
-                } else {
-                    h.as_str()
-                });
-                if is_md { w.max(3) } else { w }
-            })
-            .collect();
+        self.widths = compute_header_widths(&headers, self.style == TableStyle::Markdown);
         self.headers = headers;
     }
 

@@ -8,7 +8,7 @@ use alloc::borrow::Cow;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::model::cst::helpers::{LINEAR_NAME_LIMIT, NameIndex};
+use crate::model::cst::helpers::AdaptiveNameIndex;
 use crate::model::cst::layout::EditError;
 use crate::model::cst::source::{SourceBuf, SpanRef};
 use crate::model::cst::tree::{
@@ -49,9 +49,9 @@ fwd! {
         let mut p = HclParser::new(ValidateSink(src), limits);
         p.parse_root().map_err(|e| (e, p.st.pos))
     }
-    #[derive(Clone, Copy)] struct KeyEntry(u32, u32, u32, u8, bool);
+    #[derive(Clone, Copy)] struct KeyEntry(u32, u32, u32, bool);
     impl KeyEntry {
-        #[inline(always)] fn bytes<'a>(self, src: &'a [u8], arena: &'a [u8]) -> &'a [u8] { let base = if self.4 { arena } else { src }; &base[self.0 as usize..self.0 as usize + self.1 as usize] }
+        #[inline(always)] fn bytes<'a>(self, src: &'a [u8], arena: &'a [u8]) -> &'a [u8] { let base = if self.3 { arena } else { src }; &base[self.0 as usize..self.0 as usize + self.1 as usize] }
     }
     #[derive(Clone, Copy)] struct ExprSnap<Snap: Copy>(usize, usize, u32, u32, Snap);
 }
@@ -69,43 +69,25 @@ impl NameTable {
         }
     }
     #[inline]
-    fn find(&self, src: &[u8], start: usize, idx: Option<&NameIndex>, key: &[u8]) -> Option<u32> {
-        if let Some(i) = idx {
-            return i
-                .find(key, |ei| self.entries[ei as usize].bytes(src, &self.arena))
-                .map(|ei| self.entries[ei as usize].2);
-        }
-        let first = key.first().copied().unwrap_or(0);
-        self.entries[start..].iter().find_map(|&e| {
-            (e.1 as usize == key.len() && e.3 == first && e.bytes(src, &self.arena) == key)
-                .then_some(e.2)
+    fn find(&self, src: &[u8], start: usize, idx: &AdaptiveNameIndex, key: &[u8]) -> Option<u32> {
+        idx.find_from(start, self.entries.len(), key, |i| {
+            self.entries[i].bytes(src, &self.arena)
         })
+        .map(|i| self.entries[i].2)
     }
     #[inline]
-    fn push(&mut self, src: &[u8], start: usize, idx: &mut Option<NameIndex>, e: KeyEntry) {
-        let ei = self.entries.len() as u32;
+    fn push(&mut self, src: &[u8], start: usize, idx: &mut AdaptiveNameIndex, e: KeyEntry) {
         self.entries.push(e);
-        let n = self.entries.len() - start;
-        if let Some(i) = idx.as_mut() {
-            if n * 2 > i.len() {
-                *i = NameIndex::build(start, self.entries.len(), |k| {
-                    self.entries[k as usize].bytes(src, &self.arena)
-                });
-            } else {
-                i.insert_slot(ei, e.bytes(src, &self.arena));
-            }
-        } else if n > LINEAR_NAME_LIMIT {
-            *idx = Some(NameIndex::build(start, self.entries.len(), |k| {
-                self.entries[k as usize].bytes(src, &self.arena)
-            }));
-        }
+        idx.record_from(start, self.entries.len(), |k| {
+            self.entries[k].bytes(src, &self.arena)
+        });
     }
     #[inline]
     fn push_src(
         &mut self,
         src: &[u8],
         start: usize,
-        idx: &mut Option<NameIndex>,
+        idx: &mut AdaptiveNameIndex,
         s: usize,
         e: usize,
         tag: u32,
@@ -114,7 +96,7 @@ impl NameTable {
             src,
             start,
             idx,
-            KeyEntry(s as u32, (e - s) as u32, tag, src[s], false),
+            KeyEntry(s as u32, (e - s) as u32, tag, false),
         );
     }
     fn intern_obj_key(
@@ -125,30 +107,17 @@ impl NameTable {
         ke: usize,
     ) -> Result<KeyEntry, EditError> {
         if ktk != TK::STRING {
-            return Ok(KeyEntry(
-                ks as u32,
-                (ke - ks) as u32,
-                ATTR_TAG,
-                src[ks],
-                false,
-            ));
+            return Ok(KeyEntry(ks as u32, (ke - ks) as u32, ATTR_TAG, false));
         }
         Ok(match decode_hcl_string(&src[ks..ke])? {
-            Cow::Borrowed(s) => KeyEntry(
-                (ks + 1) as u32,
-                (ke - ks - 2) as u32,
-                ATTR_TAG,
-                s.as_bytes().first().copied().unwrap_or(0),
-                false,
-            ),
+            Cow::Borrowed(_) => KeyEntry((ks + 1) as u32, (ke - ks - 2) as u32, ATTR_TAG, false),
             Cow::Owned(s) => {
                 let off = u32::try_from(self.arena.len())
                     .map_err(|_| EditError::Limit(CstLimitError::SourceTooLarge))?;
                 let len = u32::try_from(s.len())
                     .map_err(|_| EditError::Limit(CstLimitError::SourceTooLarge))?;
-                let first = s.as_bytes().first().copied().unwrap_or(0);
                 self.arena.extend_from_slice(s.as_bytes());
-                KeyEntry(off, len, ATTR_TAG, first, true)
+                KeyEntry(off, len, ATTR_TAG, true)
             }
         })
     }
@@ -394,14 +363,14 @@ pub(crate) fn parse_hcl_cst_with_limits_offset(
 }
 
 enum ParseFrame<S: HclParseSink> {
-    Body(bool, usize, Option<NameIndex>, bool, usize),
+    Body(bool, usize, AdaptiveNameIndex, bool, usize),
     Tuple(bool, bool, bool, usize, ExprSnap<S::Snap>),
     Object(
         bool,
         bool,
         usize,
         usize,
-        Option<NameIndex>,
+        AdaptiveNameIndex,
         Option<usize>,
         usize,
         ExprSnap<S::Snap>,
@@ -438,11 +407,11 @@ impl HclState {
         &mut self,
         src: &[u8],
         es: usize,
-        idx: &mut Option<NameIndex>,
+        idx: &mut AdaptiveNameIndex,
         s: usize,
         e: usize,
     ) -> Result<(), EditError> {
-        if self.names.find(src, es, idx.as_ref(), &src[s..e]).is_some() {
+        if self.names.find(src, es, idx, &src[s..e]).is_some() {
             return Err(EditError::SyntaxError);
         }
         self.names.push_src(src, es, idx, s, e, ATTR_TAG);
@@ -453,14 +422,14 @@ impl HclState {
         &mut self,
         src: &[u8],
         es: usize,
-        idx: &mut Option<NameIndex>,
+        idx: &mut AdaptiveNameIndex,
         s: usize,
         e: usize,
         arity: usize,
         depth: usize,
     ) -> Result<usize, EditError> {
         let next_depth = depth.saturating_add(1).saturating_add(arity);
-        match self.names.find(src, es, idx.as_ref(), &src[s..e]) {
+        match self.names.find(src, es, idx, &src[s..e]) {
             Some(ATTR_TAG) => return Err(EditError::SyntaxError),
             Some(p) if p as usize != arity => return Err(EditError::SyntaxError),
             None => self.names.push_src(src, es, idx, s, e, arity as u32),
@@ -474,7 +443,7 @@ impl HclState {
         &mut self,
         src: &[u8],
         es: usize,
-        idx: &mut Option<NameIndex>,
+        idx: &mut AdaptiveNameIndex,
         c: u8,
         depth: usize,
     ) -> Result<(TK, u8, usize, usize), EditError> {
@@ -492,12 +461,7 @@ impl HclState {
         let ke_entry = self.names.intern_obj_key(src, ktk, ks, ke)?;
         if self
             .names
-            .find(
-                src,
-                es,
-                idx.as_ref(),
-                ke_entry.bytes(src, &self.names.arena),
-            )
+            .find(src, es, idx, ke_entry.bytes(src, &self.names.arena))
             .is_some()
         {
             return Err(EditError::SyntaxError);
@@ -559,7 +523,13 @@ impl<S: HclParseSink> HclParser<S> {
             self.st.pos = 3;
             has_bom = true;
         }
-        let mut stack = vec![ParseFrame::Body(false, 0, None, false, 0)];
+        let mut stack = vec![ParseFrame::Body(
+            false,
+            0,
+            AdaptiveNameIndex::new(),
+            false,
+            0,
+        )];
         while !stack.is_empty() {
             let (frame_idx, parent_in_blk) = (stack.len() - 1, stack.len() >= 3);
             match stack.last_mut().unwrap() {
@@ -678,7 +648,7 @@ impl<S: HclParseSink> HclParser<S> {
                         stack.push(ParseFrame::Body(
                             true,
                             self.st.names.entries.len(),
-                            None,
+                            AdaptiveNameIndex::new(),
                             false,
                             next_depth,
                         ));
@@ -818,7 +788,7 @@ impl<S: HclParseSink> HclParser<S> {
                     ab,
                     self.st.names.entries.len(),
                     self.st.names.arena.len(),
-                    None,
+                    AdaptiveNameIndex::new(),
                     None,
                     d,
                     snap,

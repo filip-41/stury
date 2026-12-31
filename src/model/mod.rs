@@ -22,6 +22,8 @@ pub mod format_validate;
 pub mod glob;
 #[cfg(any(feature = "fmt-html", feature = "fmt-markdown"))]
 pub(crate) mod html_entities;
+#[allow(dead_code)]
+pub(crate) mod num;
 #[doc(hidden)]
 pub mod pointer;
 #[cfg(feature = "__sketches")]

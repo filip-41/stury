@@ -179,12 +179,9 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_format_kind(&mut self, name: &str, off: usize) -> PResult<JqFormatKind> {
-        const FORMATS: &[&str] = &[
-            "text", "json", "uri", "urid", "csv", "tsv", "html", "sh", "base64", "base64d",
-            "base32", "base32d",
-        ];
         JqFormatKind::from_name(name).ok_or_else(|| {
-            let msg = match crate::lang::did_you_mean(name, FORMATS.iter().copied()) {
+            let msg = match crate::lang::did_you_mean(name, JqFormatKind::ALL_NAMES.iter().copied())
+            {
                 Some(s) => format!("@{name} is not a valid format (did you mean @{s}?)"),
                 None => format!("@{name} is not a valid format"),
             };
@@ -945,7 +942,7 @@ fn write_const_json(
                     .key
                     .as_static_str()
                     .ok_or_else(|| nc("Module metadata keys must be constant strings"))?;
-                write_json_escaped(k, out);
+                crate::model::write::write_json_escaped_str_sink(k.as_bytes(), false, out);
                 out.push(':');
                 let v = ent
                     .value
@@ -1010,10 +1007,4 @@ fn binop_prec(tok: &T) -> Option<(u8, Assoc, BinKind)> {
         T::Op(op @ (B::Mul | B::Div | B::Mod)) => (8, A::Left, BK::Bin(*op)),
         _ => return None,
     })
-}
-
-pub(crate) fn write_json_escaped(s: &str, out: &mut String) {
-    let mut buf = alloc::vec::Vec::with_capacity(s.len() + 2);
-    crate::model::write::write_json_escaped_str(s.as_bytes(), false, &mut buf);
-    out.push_str(core::str::from_utf8(&buf).unwrap());
 }

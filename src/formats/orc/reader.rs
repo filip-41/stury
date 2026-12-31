@@ -760,13 +760,9 @@ impl<'a> StripeDecodeCtx<'a> {
                         .stream(type_id, StreamKind::Data)
                         .ok_or(OrcError::Corrupt("missing ORC BYTE DATA stream"))?;
                     let decoded = decode_byte_rle(raw, non_null)?;
-                    let mut di = 0usize;
-                    for (r, slot) in vals.iter_mut().enumerate() {
-                        if is_row_valid(validity.as_ref(), r) {
-                            *slot = i32::from(decoded[di] as i8);
-                            di += 1;
-                        }
-                    }
+                    let Ok(()) = scatter_present_try(&mut vals, validity.as_ref(), |di| {
+                        Ok::<i32, core::convert::Infallible>(i32::from(decoded[di] as i8))
+                    });
                 }
                 ColumnData::FlatI32(vals)
             }
@@ -778,23 +774,17 @@ impl<'a> StripeDecodeCtx<'a> {
                         .stream(type_id, StreamKind::Data)
                         .ok_or(OrcError::Corrupt("missing ORC INT/DATE DATA stream"))?;
                     let decoded = decode_ints(raw, non_null, true, is_v2)?;
-                    let mut di = 0usize;
-                    for (r, slot) in vals.iter_mut().enumerate() {
-                        if is_row_valid(validity.as_ref(), r) {
-                            let v = decoded[di];
-                            if is_short {
-                                let s = i16::try_from(v).map_err(|_| {
-                                    OrcError::Corrupt("ORC SHORT value overflows i16")
-                                })?;
-                                *slot = i32::from(s);
-                            } else {
-                                *slot = i32::try_from(v).map_err(|_| {
-                                    OrcError::Corrupt("ORC INT/DATE value overflows i32")
-                                })?;
-                            }
-                            di += 1;
+                    scatter_present_try(&mut vals, validity.as_ref(), |di| {
+                        let v = decoded[di];
+                        if is_short {
+                            i16::try_from(v)
+                                .map(i32::from)
+                                .map_err(|_| OrcError::Corrupt("ORC SHORT value overflows i16"))
+                        } else {
+                            i32::try_from(v)
+                                .map_err(|_| OrcError::Corrupt("ORC INT/DATE value overflows i32"))
                         }
-                    }
+                    })?;
                 }
                 ColumnData::FlatI32(vals)
             }
@@ -819,20 +809,15 @@ impl<'a> StripeDecodeCtx<'a> {
                         .checked_mul(4)
                         .filter(|&n| n <= raw.len())
                         .ok_or(OrcError::Corrupt("truncated ORC FLOAT DATA stream"))?;
-                    let mut di = 0usize;
-                    for (r, slot) in vals.iter_mut().enumerate() {
-                        if is_row_valid(validity.as_ref(), r) {
-                            let off = di * 4;
-                            let v = f32::from_le_bytes([
-                                raw[off],
-                                raw[off + 1],
-                                raw[off + 2],
-                                raw[off + 3],
-                            ]);
-                            *slot = f64::from(v);
-                            di += 1;
-                        }
-                    }
+                    let Ok(()) = scatter_present_try(&mut vals, validity.as_ref(), |di| {
+                        let off = di * 4;
+                        Ok::<f64, core::convert::Infallible>(f64::from(f32::from_le_bytes([
+                            raw[off],
+                            raw[off + 1],
+                            raw[off + 2],
+                            raw[off + 3],
+                        ])))
+                    });
                 }
                 ColumnData::FlatF64(vals)
             }
@@ -846,17 +831,13 @@ impl<'a> StripeDecodeCtx<'a> {
                         .checked_mul(8)
                         .filter(|&n| n <= raw.len())
                         .ok_or(OrcError::Corrupt("truncated ORC DOUBLE DATA stream"))?;
-                    let mut di = 0usize;
-                    for (r, slot) in vals.iter_mut().enumerate() {
-                        if is_row_valid(validity.as_ref(), r) {
-                            let off = di * 8;
-                            let arr: [u8; 8] = raw[off..off + 8]
-                                .try_into()
-                                .map_err(|_| OrcError::Corrupt("truncated ORC DOUBLE"))?;
-                            *slot = f64::from_le_bytes(arr);
-                            di += 1;
-                        }
-                    }
+                    scatter_present_try(&mut vals, validity.as_ref(), |di| {
+                        let off = di * 8;
+                        let arr: [u8; 8] = raw[off..off + 8]
+                            .try_into()
+                            .map_err(|_| OrcError::Corrupt("truncated ORC DOUBLE"))?;
+                        Ok::<f64, OrcError>(f64::from_le_bytes(arr))
+                    })?;
                 }
                 ColumnData::FlatF64(vals)
             }
@@ -871,26 +852,20 @@ impl<'a> StripeDecodeCtx<'a> {
                         .ok_or(OrcError::Corrupt("missing ORC TIMESTAMP SECONDARY stream"))?;
                     let secs = decode_ints(sec_raw, non_null, true, is_v2)?;
                     let nano_enc = decode_ints(nano_raw, non_null, false, is_v2)?;
-                    let mut di = 0usize;
-                    for (r, slot) in vals.iter_mut().enumerate() {
-                        if is_row_valid(validity.as_ref(), r) {
-                            let orc_sec = secs[di];
-                            let unix_sec = orc_sec
-                                .checked_add(ORC_EPOCH_SECONDS)
-                                .ok_or(OrcError::Corrupt("ORC timestamp seconds overflow"))?;
-                            let ns = decode_orc_nanos(nano_enc[di] as u64)?;
-                            let total_ns = i128::from(unix_sec)
-                                .checked_mul(1_000_000_000)
-                                // Apache ORC v0.12 stores `unix_sec` floored toward -inf and
-                                // `nanos` always as a non-negative offset `[0, 1_000_000_000)`.
-                                .and_then(|v| v.checked_add(i128::from(ns)))
-                                .ok_or(OrcError::Corrupt("ORC timestamp nanoseconds overflow"))?;
-                            *slot = i64::try_from(total_ns).map_err(|_| {
-                                OrcError::Corrupt("ORC timestamp exceeds i64 ns range")
-                            })?;
-                            di += 1;
-                        }
-                    }
+                    scatter_present_try(&mut vals, validity.as_ref(), |di| {
+                        let unix_sec = secs[di]
+                            .checked_add(ORC_EPOCH_SECONDS)
+                            .ok_or(OrcError::Corrupt("ORC timestamp seconds overflow"))?;
+                        let ns = decode_orc_nanos(nano_enc[di] as u64)?;
+                        // Apache ORC v0.12 stores `unix_sec` floored toward -inf and
+                        // `nanos` always as a non-negative offset `[0, 1_000_000_000)`.
+                        let total_ns = i128::from(unix_sec)
+                            .checked_mul(1_000_000_000)
+                            .and_then(|v| v.checked_add(i128::from(ns)))
+                            .ok_or(OrcError::Corrupt("ORC timestamp nanoseconds overflow"))?;
+                        i64::try_from(total_ns)
+                            .map_err(|_| OrcError::Corrupt("ORC timestamp exceeds i64 ns range"))
+                    })?;
                 }
                 ColumnData::FlatI64(vals)
             }
@@ -909,41 +884,14 @@ impl<'a> StripeDecodeCtx<'a> {
             }
             OrcTypeKind::List => {
                 let child_id = ty.subtypes[0] as usize;
-                let off_len = rows.checked_add(1).ok_or(OrcError::OutOfMemory)?;
-                let off_bytes = off_len.checked_mul(4).ok_or(OrcError::OutOfMemory)?;
-                self.lease
-                    .borrow_mut()
-                    .try_grow_or(off_bytes, OrcError::OutOfMemory)?;
-                let mut offsets = Vec::new();
-                offsets
-                    .try_reserve_exact(off_len)
-                    .map_err(|_| OrcError::OutOfMemory)?;
-                offsets.push(0u32);
-                let mut total_elems = 0usize;
-                if non_null > 0 {
-                    let len_raw = self
-                        .stream(type_id, StreamKind::Length)
-                        .ok_or(OrcError::Corrupt("missing ORC LIST LENGTH stream"))?;
-                    let lengths = decode_ints(len_raw, non_null, false, is_v2)?;
-                    let mut di = 0usize;
-                    for r in 0..rows {
-                        if is_row_valid(validity.as_ref(), r) {
-                            let l = usize::try_from(lengths[di] as u64)
-                                .map_err(|_| OrcError::Corrupt("ORC list length overflow"))?;
-                            total_elems = total_elems
-                                .checked_add(l)
-                                .filter(|&e| e <= MAX_LIST_ELEMS)
-                                .ok_or(OrcError::Corrupt("ORC list total length exceeds limit"))?;
-                            di += 1;
-                        }
-                        offsets.push(
-                            u32::try_from(total_elems)
-                                .map_err(|_| OrcError::Corrupt("ORC list offset exceeds u32"))?,
-                        );
-                    }
-                } else {
-                    offsets.resize(rows + 1, 0);
-                }
+                let (offsets, total_elems) = self.decode_len_offsets(
+                    type_id,
+                    rows,
+                    non_null,
+                    validity.as_ref(),
+                    is_v2,
+                    "missing ORC LIST LENGTH stream",
+                )?;
                 let values = self.decode_column(child_id, total_elems)?;
                 ColumnData::List {
                     offsets,
@@ -966,41 +914,14 @@ impl<'a> StripeDecodeCtx<'a> {
             OrcTypeKind::Map => {
                 let key_id = ty.subtypes[0] as usize;
                 let val_id = ty.subtypes[1] as usize;
-                let off_len = rows.checked_add(1).ok_or(OrcError::OutOfMemory)?;
-                let off_bytes = off_len.checked_mul(4).ok_or(OrcError::OutOfMemory)?;
-                self.lease
-                    .borrow_mut()
-                    .try_grow_or(off_bytes, OrcError::OutOfMemory)?;
-                let mut offsets = Vec::new();
-                offsets
-                    .try_reserve_exact(off_len)
-                    .map_err(|_| OrcError::OutOfMemory)?;
-                offsets.push(0u32);
-                let mut total_entries = 0usize;
-                if non_null > 0 {
-                    let len_raw = self
-                        .stream(type_id, StreamKind::Length)
-                        .ok_or(OrcError::Corrupt("missing ORC MAP LENGTH stream"))?;
-                    let lengths = decode_ints(len_raw, non_null, false, is_v2)?;
-                    let mut di = 0usize;
-                    for r in 0..rows {
-                        if is_row_valid(validity.as_ref(), r) {
-                            let l = usize::try_from(lengths[di] as u64)
-                                .map_err(|_| OrcError::Corrupt("ORC map length overflow"))?;
-                            total_entries = total_entries
-                                .checked_add(l)
-                                .filter(|&e| e <= MAX_LIST_ELEMS)
-                                .ok_or(OrcError::Corrupt("ORC map total length exceeds limit"))?;
-                            di += 1;
-                        }
-                        offsets.push(
-                            u32::try_from(total_entries)
-                                .map_err(|_| OrcError::Corrupt("ORC map offset exceeds u32"))?,
-                        );
-                    }
-                } else {
-                    offsets.resize(rows + 1, 0);
-                }
+                let (offsets, total_entries) = self.decode_len_offsets(
+                    type_id,
+                    rows,
+                    non_null,
+                    validity.as_ref(),
+                    is_v2,
+                    "missing ORC MAP LENGTH stream",
+                )?;
                 let keys = self.decode_column(key_id, total_entries)?;
                 let vals = self.decode_column(val_id, total_entries)?;
                 let entry_lt = LogicalType::Struct(Arc::from([
@@ -1026,6 +947,55 @@ impl<'a> StripeDecodeCtx<'a> {
         };
 
         Ok(make_col_vec(lt, data, validity))
+    }
+
+    fn decode_len_offsets(
+        &self,
+        type_id: usize,
+        rows: usize,
+        non_null: usize,
+        validity: Option<&ValidityBitmap>,
+        is_v2: bool,
+        missing_msg: &'static str,
+    ) -> Result<(Vec<u32>, usize), OrcError> {
+        let off_len = rows.checked_add(1).ok_or(OrcError::OutOfMemory)?;
+        let off_bytes = off_len.checked_mul(4).ok_or(OrcError::OutOfMemory)?;
+        self.lease
+            .borrow_mut()
+            .try_grow_or(off_bytes, OrcError::OutOfMemory)?;
+        let mut offsets = Vec::new();
+        offsets
+            .try_reserve_exact(off_len)
+            .map_err(|_| OrcError::OutOfMemory)?;
+        offsets.push(0u32);
+        let mut total = 0usize;
+        if non_null > 0 {
+            let len_raw = self
+                .stream(type_id, StreamKind::Length)
+                .ok_or(OrcError::Corrupt(missing_msg))?;
+            let lengths = decode_ints(len_raw, non_null, false, is_v2)?;
+            let mut di = 0usize;
+            for r in 0..rows {
+                if is_row_valid(validity, r) {
+                    let l = usize::try_from(lengths[di] as u64)
+                        .map_err(|_| OrcError::Corrupt("ORC collection length overflow"))?;
+                    total = total
+                        .checked_add(l)
+                        .filter(|&e| e <= MAX_LIST_ELEMS)
+                        .ok_or(OrcError::Corrupt(
+                            "ORC collection total length exceeds limit",
+                        ))?;
+                    di += 1;
+                }
+                offsets.push(
+                    u32::try_from(total)
+                        .map_err(|_| OrcError::Corrupt("ORC collection offset exceeds u32"))?,
+                );
+            }
+        } else {
+            offsets.resize(rows + 1, 0);
+        }
+        Ok((offsets, total))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1094,29 +1064,21 @@ impl<'a> StripeDecodeCtx<'a> {
             };
             if precision <= 9 {
                 let mut out = try_alloc_vec(rows, 0i32, &self.lease)?;
-                for (r, slot) in out.iter_mut().enumerate() {
-                    if is_row_valid(validity.as_ref(), r) {
-                        *slot = i32::try_from(next_rescaled()?)
-                            .map_err(|_| OrcError::Corrupt("ORC decimal overflows i32"))?;
-                    }
-                }
+                scatter_present_try(&mut out, validity.as_ref(), |_| {
+                    i32::try_from(next_rescaled()?)
+                        .map_err(|_| OrcError::Corrupt("ORC decimal overflows i32"))
+                })?;
                 ColumnData::FlatI32(out)
             } else if precision <= 18 {
                 let mut out = try_alloc_vec(rows, 0i64, &self.lease)?;
-                for (r, slot) in out.iter_mut().enumerate() {
-                    if is_row_valid(validity.as_ref(), r) {
-                        *slot = i64::try_from(next_rescaled()?)
-                            .map_err(|_| OrcError::Corrupt("ORC decimal overflows i64"))?;
-                    }
-                }
+                scatter_present_try(&mut out, validity.as_ref(), |_| {
+                    i64::try_from(next_rescaled()?)
+                        .map_err(|_| OrcError::Corrupt("ORC decimal overflows i64"))
+                })?;
                 ColumnData::FlatI64(out)
             } else {
                 let mut out = try_alloc_vec(rows, 0i128, &self.lease)?;
-                for (r, slot) in out.iter_mut().enumerate() {
-                    if is_row_valid(validity.as_ref(), r) {
-                        *slot = next_rescaled()?;
-                    }
-                }
+                scatter_present_try(&mut out, validity.as_ref(), |_| next_rescaled())?;
                 ColumnData::FlatI128(out)
             }
         };
@@ -1340,18 +1302,14 @@ impl<'a> StripeDecodeCtx<'a> {
                 .stream(type_id, StreamKind::Data)
                 .ok_or(OrcError::Corrupt("missing ORC UNION tag DATA stream"))?;
             let decoded = decode_byte_rle(tag_raw, non_null)?;
-            let mut di = 0usize;
-            for (r, slot) in tags.iter_mut().enumerate() {
-                if is_row_valid(validity.as_ref(), r) {
-                    let t = decoded[di];
-                    di += 1;
-                    if usize::from(t) >= subtypes.len() {
-                        return Err(OrcError::Corrupt("ORC UNION tag out of bounds"));
-                    }
-                    child_counts[usize::from(t)] += 1;
-                    *slot = t;
+            scatter_present_try(&mut tags, validity.as_ref(), |di| {
+                let t = decoded[di];
+                if usize::from(t) >= subtypes.len() {
+                    return Err(OrcError::Corrupt("ORC UNION tag out of bounds"));
                 }
-            }
+                child_counts[usize::from(t)] += 1;
+                Ok(t)
+            })?;
         }
         let mut children = Vec::with_capacity(subtypes.len());
         for (i, &sub) in subtypes.iter().enumerate() {
@@ -1447,6 +1405,28 @@ fn decode_orc_nanos(enc: u64) -> Result<u32, OrcError> {
 #[inline]
 fn is_row_valid(validity: Option<&ValidityBitmap>, row: usize) -> bool {
     validity.is_none_or(|v| v.is_valid(row))
+}
+
+#[inline(always)]
+fn scatter_present_try<T: Copy, E>(
+    dst: &mut [T],
+    validity: Option<&ValidityBitmap>,
+    mut next: impl FnMut(usize) -> Result<T, E>,
+) -> Result<(), E> {
+    if let Some(bm) = validity {
+        let mut di = 0usize;
+        for (r, slot) in dst.iter_mut().enumerate() {
+            if bm.is_valid(r) {
+                *slot = next(di)?;
+                di += 1;
+            }
+        }
+    } else {
+        for (di, slot) in dst.iter_mut().enumerate() {
+            *slot = next(di)?;
+        }
+    }
+    Ok(())
 }
 
 fn scatter_present<T: Copy>(dst: &mut [T], validity: Option<&ValidityBitmap>, src: &[T]) {

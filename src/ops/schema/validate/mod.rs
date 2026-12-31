@@ -1009,40 +1009,10 @@ impl T1Sink<'_> {
             self.patch_paths(prev);
             return;
         };
-        let po = ParseOptions {
-            max_depth: self.opts.max_depth.saturating_sub(self.frames.len()).max(1),
-            ..ParseOptions::default()
-        };
-        let tape = match json::build_with_options_capped(sub, po, self.opts.max_nodes) {
-            Ok(t) => t,
-            Err(e)
-                // Defense-in-depth if a spooled subtree hits the node cap independently of T1Sink.
-                if self.opts.max_nodes.is_some() && e.kind == ParseErrorKind::NodeLimitExceeded =>
-            {
-                let off = s0.saturating_add(usize::try_from(e.offset).unwrap_or(0));
-                self.node_limit_overflow(off);
-                return;
-            }
-            Err(e) if e.kind == ParseErrorKind::DepthExceeded => {
-                let off = s0.saturating_add(usize::try_from(e.offset).unwrap_or(0));
-                let prev = self.diag.details.len();
-                self.diag
-                    .trunc_err("max-depth", sid, Some((off, 1)), "max depth exceeded");
-                self.patch_paths(prev);
-                return;
-            }
-            Err(e) => {
-                let off = s0.saturating_add(usize::try_from(e.offset).unwrap_or(0));
-                let prev = self.diag.details.len();
-                self.diag.trunc_err(
-                    "syntax",
-                    sid,
-                    Some((off, 1)),
-                    &format!("JSON syntax error in spooled subtree: {e}"),
-                );
-                self.patch_paths(prev);
-                return;
-            }
+        let Some(tape) =
+            self.parse_spooled_tape(sub, s0, sid, None, "JSON syntax error in spooled subtree")
+        else {
+            return;
         };
         let mut so = self.diag.sub_opts(self.opts, Some(self.stats.steps));
         so.max_depth = self.opts.max_depth.saturating_sub(self.frames.len());
@@ -1113,6 +1083,57 @@ impl T1Sink<'_> {
         self.scratch.unique_elems.push(cur);
     }
     #[cold]
+    fn parse_spooled_tape<'b>(
+        &mut self,
+        sub: &'b [u8],
+        base_off: usize,
+        sid: Id,
+        depth_err_off: Option<usize>,
+        syntax_prefix: &str,
+    ) -> Option<TreeTape<'b>> {
+        let po = ParseOptions {
+            max_depth: self.opts.max_depth.saturating_sub(self.frames.len()).max(1),
+            ..ParseOptions::default()
+        };
+        match json::build_with_options_capped(sub, po, self.opts.max_nodes) {
+            Ok(t) => Some(t),
+            Err(e)
+                if self.opts.max_nodes.is_some() && e.kind == ParseErrorKind::NodeLimitExceeded =>
+            {
+                self.node_limit_overflow(
+                    base_off.saturating_add(usize::try_from(e.offset).unwrap_or(0)),
+                );
+                None
+            }
+            Err(e) if e.kind == ParseErrorKind::DepthExceeded => {
+                if let Some(off) = depth_err_off {
+                    self.diag.truncated = true;
+                    self.err("max-depth", sid, off);
+                } else {
+                    let off = base_off.saturating_add(usize::try_from(e.offset).unwrap_or(0));
+                    let prev = self.diag.details.len();
+                    self.diag
+                        .trunc_err("max-depth", sid, Some((off, 1)), "max depth exceeded");
+                    self.patch_paths(prev);
+                }
+                None
+            }
+            Err(e) => {
+                let off = base_off.saturating_add(usize::try_from(e.offset).unwrap_or(0));
+                let prev = self.diag.details.len();
+                self.diag.trunc_err(
+                    "syntax",
+                    sid,
+                    Some((off, 1)),
+                    &format!("{syntax_prefix}: {e}"),
+                );
+                self.patch_paths(prev);
+                None
+            }
+        }
+    }
+
+    #[cold]
     fn finish_unique_large_or_container(
         &mut self,
         arr_sid: Id,
@@ -1135,43 +1156,14 @@ impl T1Sink<'_> {
                 return;
             };
             let rem = self.opts.max_depth.saturating_sub(self.frames.len()).max(1);
-            let po = ParseOptions {
-                max_depth: rem,
-                ..ParseOptions::default()
-            };
-            let tape = match json::build_with_options_capped(sub, po, self.opts.max_nodes) {
-                Ok(t) => t,
-                Err(e)
-                    // Defense-in-depth if uniqueItems tape rebuild hits the node cap independently.
-                    if self.opts.max_nodes.is_some()
-                        && e.kind == ParseErrorKind::NodeLimitExceeded =>
-                {
-                    let off = uq
-                        .arr_start
-                        .saturating_add(usize::try_from(e.offset).unwrap_or(0));
-                    self.node_limit_overflow(off);
-                    return;
-                }
-                Err(e) if e.kind == ParseErrorKind::DepthExceeded => {
-                    self.diag.truncated = true;
-                    self.err("max-depth", arr_sid, close_off);
-                    return;
-                }
-                Err(e) => {
-                    self.diag.truncated = true;
-                    let off = uq
-                        .arr_start
-                        .saturating_add(usize::try_from(e.offset).unwrap_or(0));
-                    let prev = self.diag.details.len();
-                    self.diag.err(
-                        "syntax",
-                        arr_sid,
-                        Some((off, 1)),
-                        &format!("JSON syntax error: {e}"),
-                    );
-                    self.patch_paths(prev);
-                    return;
-                }
+            let Some(tape) = self.parse_spooled_tape(
+                sub,
+                uq.arr_start,
+                arr_sid,
+                Some(close_off),
+                "JSON syntax error",
+            ) else {
+                return;
             };
             let items = tape_children(&tape, 0);
             match tape_find_dup(

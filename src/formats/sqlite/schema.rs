@@ -744,30 +744,23 @@ pub fn parse_create_table_ddl(
                 idx += 2;
                 continue;
             }
-            if is_kw(tok, "GENERATED") {
-                idx += 1;
-                if part.get(idx).is_some_and(|t| is_kw(&t.0, "ALWAYS")) {
+            let is_gen_kw = is_kw(tok, "GENERATED");
+            if is_gen_kw
+                || (is_kw(tok, "AS") && part.get(idx + 1).is_some_and(|t| t.0 == Tok::LParen))
+            {
+                if is_gen_kw {
                     idx += 1;
-                }
-                if part.get(idx).is_some_and(|t| is_kw(&t.0, "AS")) {
-                    idx += 1;
-                    if part.get(idx).is_some_and(|t| t.0 == Tok::LParen) {
-                        idx = skip_balanced_parens(part, idx)?;
-                    }
-                    if part.get(idx).is_some_and(|t| is_kw(&t.0, "STORED")) {
-                        is_virtual_generated = false;
+                    if part.get(idx).is_some_and(|t| is_kw(&t.0, "ALWAYS")) {
                         idx += 1;
-                    } else {
-                        is_virtual_generated = true;
-                        if part.get(idx).is_some_and(|t| is_kw(&t.0, "VIRTUAL")) {
-                            idx += 1;
-                        }
+                    }
+                    if !part.get(idx).is_some_and(|t| is_kw(&t.0, "AS")) {
+                        continue;
                     }
                 }
-                continue;
-            }
-            if is_kw(tok, "AS") && part.get(idx + 1).is_some_and(|t| t.0 == Tok::LParen) {
-                idx = skip_balanced_parens(part, idx + 1)?;
+                idx += 1;
+                if part.get(idx).is_some_and(|t| t.0 == Tok::LParen) {
+                    idx = skip_balanced_parens(part, idx)?;
+                }
                 if part.get(idx).is_some_and(|t| is_kw(&t.0, "STORED")) {
                     is_virtual_generated = false;
                     idx += 1;

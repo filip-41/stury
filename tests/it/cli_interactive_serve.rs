@@ -13,8 +13,9 @@ use std::time::Duration;
 use std::time::Instant;
 
 use crate::common::cli::{
-    cli_err_code, cli_expect, cli_expect_raw, cli_ok, cli_ok_raw, code_of, json_field as field,
-    parse_json_scalar as parse_json, run_cli, stderr_str, stdout_str, stury_bin as bin,
+    LspClient, cli_err_code, cli_expect, cli_expect_raw, cli_ok, cli_ok_raw, code_of,
+    json_field as field, json_path, parse_json_scalar as parse_json, run_cli, stderr_str,
+    stdout_str, stury_bin as bin,
 };
 use crate::common::mocks::TempDir;
 use stury::model::columnar::ScalarValue;
@@ -1382,10 +1383,8 @@ fn mcp_jq_and_nav_and_peg_cross_language_embeds() {
 
 #[test]
 fn lsp_universal_stdio_completions_hover_code_actions_definition_and_rename() {
-    use std::io::Read;
-
     let tmp = TempDir::new("lsp-universal");
-    let schema_p = tmp.write(
+    let schema_p = tmp.write_s(
         "service.schema.json",
         r#"{
             "type": "object",
@@ -1399,74 +1398,28 @@ fn lsp_universal_stdio_completions_hover_code_actions_definition_and_rename() {
         }"#,
     );
 
-    let mut child = Command::new(bin())
-        .args(["lsp", "--stdio", "--schema", schema_p.to_str().unwrap()])
-        .env_remove("STURY_CONFIG")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn stury lsp");
-
-    let mut stdin = child.stdin.take().unwrap();
-    let mut stdout = BufReader::new(child.stdout.take().unwrap());
-
-    let send = |w: &mut std::process::ChildStdin, body: &str| {
-        write!(w, "Content-Length: {}\r\n\r\n{body}", body.len()).unwrap();
-        w.flush().unwrap();
-    };
-    let recv = |r: &mut BufReader<std::process::ChildStdout>| -> ScalarValue {
-        let mut clen = None;
-        loop {
-            let mut line = String::new();
-            let n = r.read_line(&mut line).expect("read header");
-            assert!(n > 0, "unexpected EOF from stury lsp");
-            let t = line.trim_end_matches(['\r', '\n']);
-            if t.is_empty() {
-                break;
-            }
-            if let Some(rest) = t.strip_prefix("Content-Length:") {
-                clen = Some(rest.trim().parse::<usize>().unwrap());
-            }
-        }
-        let mut buf = vec![0u8; clen.expect("Content-Length")];
-        r.read_exact(&mut buf).expect("read body");
-        parse_json(std::str::from_utf8(&buf).unwrap())
-    };
+    let mut lsp = LspClient::spawn(&["lsp", "--stdio", "--schema", &schema_p]);
 
     // 1. Initialize and verify advertised capabilities.
-    send(
-        &mut stdin,
-        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{}}}"#,
-    );
-    let init = recv(&mut stdout);
-    let caps = field(field(&init, "result"), "capabilities");
+    lsp.send(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{}}}"#);
+    let init = lsp.recv();
+    let caps = json_path(&init, &["result", "capabilities"]);
     assert_eq!(field(caps, "hoverProvider"), &ScalarValue::Bool(true));
     assert_eq!(field(caps, "codeActionProvider"), &ScalarValue::Bool(true));
     assert_eq!(field(caps, "definitionProvider"), &ScalarValue::Bool(true));
     assert_eq!(
-        field(field(caps, "renameProvider"), "prepareProvider"),
+        json_path(caps, &["renameProvider", "prepareProvider"]),
         &ScalarValue::Bool(true)
     );
-    send(
-        &mut stdin,
-        r#"{"jsonrpc":"2.0","method":"initialized","params":{}}"#,
-    );
+    lsp.send(r#"{"jsonrpc":"2.0","method":"initialized","params":{}}"#);
 
     // 2. YAML: schema hover, enum completion, and lossless comment-preserving quick-fixes.
-    send(
-        &mut stdin,
-        r##"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///svc.yaml","languageId":"yaml","version":1,"text":"# keep banner\nhost: localhost # host note\nport: \"8080\" # port note\nextra: true\n"}}}"##,
-    );
-    let _diag_yaml = recv(&mut stdout);
+    lsp.send(r##"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///svc.yaml","languageId":"yaml","version":1,"text":"# keep banner\nhost: localhost # host note\nport: \"8080\" # port note\nextra: true\n"}}}"##);
+    let _diag_yaml = lsp.recv();
 
-    send(
-        &mut stdin,
-        r#"{"jsonrpc":"2.0","id":2,"method":"textDocument/hover","params":{"textDocument":{"uri":"file:///svc.yaml"},"position":{"line":1,"character":1}}}"#,
-    );
-    let hover = recv(&mut stdout);
-    let ScalarValue::Utf8(hover_md) = field(field(field(&hover, "result"), "contents"), "value")
-    else {
+    lsp.send(r#"{"jsonrpc":"2.0","id":2,"method":"textDocument/hover","params":{"textDocument":{"uri":"file:///svc.yaml"},"position":{"line":1,"character":1}}}"#);
+    let hover = lsp.recv();
+    let ScalarValue::Utf8(hover_md) = json_path(&hover, &["result", "contents", "value"]) else {
         panic!("expected hover markdown");
     };
     assert!(
@@ -1476,11 +1429,8 @@ fn lsp_universal_stdio_completions_hover_code_actions_definition_and_rename() {
         "{hover_md}"
     );
 
-    send(
-        &mut stdin,
-        r#"{"jsonrpc":"2.0","id":3,"method":"textDocument/codeAction","params":{"textDocument":{"uri":"file:///svc.yaml"},"range":{"start":{"line":0,"character":0},"end":{"line":4,"character":0}},"context":{"diagnostics":[]}}}"#,
-    );
-    let ca = recv(&mut stdout);
+    lsp.send(r#"{"jsonrpc":"2.0","id":3,"method":"textDocument/codeAction","params":{"textDocument":{"uri":"file:///svc.yaml"},"range":{"start":{"line":0,"character":0},"end":{"line":4,"character":0}},"context":{"diagnostics":[]}}}"#);
+    let ca = lsp.recv();
     let ScalarValue::List(actions) = field(&ca, "result") else {
         panic!("expected codeAction list");
     };
@@ -1494,107 +1444,60 @@ fn lsp_universal_stdio_completions_hover_code_actions_definition_and_rename() {
     );
 
     // 3. YAML `&anchor` <-> `*alias` go-to-definition & rename.
-    send(
-        &mut stdin,
-        r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///anc.yaml","languageId":"yaml","version":1,"text":"base: &def\n  x: 1\nuse: *def\n"}}}"#,
-    );
-    let _diag_anc = recv(&mut stdout);
-    send(
-        &mut stdin,
-        r#"{"jsonrpc":"2.0","id":4,"method":"textDocument/definition","params":{"textDocument":{"uri":"file:///anc.yaml"},"position":{"line":2,"character":6}}}"#,
-    );
-    let def_y = recv(&mut stdout);
+    lsp.send(r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///anc.yaml","languageId":"yaml","version":1,"text":"base: &def\n  x: 1\nuse: *def\n"}}}"#);
+    let _diag_anc = lsp.recv();
+    lsp.send(r#"{"jsonrpc":"2.0","id":4,"method":"textDocument/definition","params":{"textDocument":{"uri":"file:///anc.yaml"},"position":{"line":2,"character":6}}}"#);
+    let def_y = lsp.recv();
     assert_eq!(
-        field(
-            field(field(field(&def_y, "result"), "range"), "start"),
-            "line"
-        ),
+        json_path(&def_y, &["result", "range", "start", "line"]),
         &ScalarValue::Int64(0)
     );
-    send(
-        &mut stdin,
-        r#"{"jsonrpc":"2.0","id":5,"method":"textDocument/rename","params":{"textDocument":{"uri":"file:///anc.yaml"},"position":{"line":2,"character":6},"newName":"shared"}}"#,
-    );
-    let ren_y = recv(&mut stdout);
-    let ScalarValue::List(ren_edits) = field(
-        field(field(&ren_y, "result"), "changes"),
-        "file:///anc.yaml",
-    ) else {
+    lsp.send(r#"{"jsonrpc":"2.0","id":5,"method":"textDocument/rename","params":{"textDocument":{"uri":"file:///anc.yaml"},"position":{"line":2,"character":6},"newName":"shared"}}"#);
+    let ren_y = lsp.recv();
+    let ScalarValue::List(ren_edits) =
+        json_path(&ren_y, &["result", "changes", "file:///anc.yaml"])
+    else {
         panic!("expected rename edits");
     };
     assert_eq!(ren_edits.len(), 2, "{ren_edits:?}");
 
     // 4. HCL `locals` <-> `local.name` go-to-definition & prepareRename.
-    send(
-        &mut stdin,
-        r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///main.tf","languageId":"hcl","version":1,"text":"locals {\n  region = \"us-east-1\"\n}\noutput \"r\" {\n  value = local.region\n}\n"}}}"#,
-    );
-    let _diag_hcl = recv(&mut stdout);
-    send(
-        &mut stdin,
-        r#"{"jsonrpc":"2.0","id":6,"method":"textDocument/definition","params":{"textDocument":{"uri":"file:///main.tf"},"position":{"line":4,"character":16}}}"#,
-    );
-    let def_hcl = recv(&mut stdout);
+    lsp.send(r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///main.tf","languageId":"hcl","version":1,"text":"locals {\n  region = \"us-east-1\"\n}\noutput \"r\" {\n  value = local.region\n}\n"}}}"#);
+    let _diag_hcl = lsp.recv();
+    lsp.send(r#"{"jsonrpc":"2.0","id":6,"method":"textDocument/definition","params":{"textDocument":{"uri":"file:///main.tf"},"position":{"line":4,"character":16}}}"#);
+    let def_hcl = lsp.recv();
     assert_eq!(
-        field(
-            field(field(field(&def_hcl, "result"), "range"), "start"),
-            "line"
-        ),
+        json_path(&def_hcl, &["result", "range", "start", "line"]),
         &ScalarValue::Int64(1)
     );
-    send(
-        &mut stdin,
-        r#"{"jsonrpc":"2.0","id":7,"method":"textDocument/prepareRename","params":{"textDocument":{"uri":"file:///main.tf"},"position":{"line":4,"character":16}}}"#,
-    );
-    let prep_hcl = recv(&mut stdout);
+    lsp.send(r#"{"jsonrpc":"2.0","id":7,"method":"textDocument/prepareRename","params":{"textDocument":{"uri":"file:///main.tf"},"position":{"line":4,"character":16}}}"#);
+    let prep_hcl = lsp.recv();
     assert_eq!(
-        field(field(&prep_hcl, "result"), "placeholder"),
+        json_path(&prep_hcl, &["result", "placeholder"]),
         &ScalarValue::Utf8("region".into())
     );
 
     // 5. XML `id` <-> `idref` go-to-definition.
-    send(
-        &mut stdin,
-        r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///doc.xml","languageId":"xml","version":1,"text":"<r><a id=\"k1\"/><b idref=\"k1\"/></r>"}}}"#,
-    );
-    let _diag_xml = recv(&mut stdout);
-    send(
-        &mut stdin,
-        r#"{"jsonrpc":"2.0","id":8,"method":"textDocument/definition","params":{"textDocument":{"uri":"file:///doc.xml"},"position":{"line":0,"character":26}}}"#,
-    );
-    let def_xml = recv(&mut stdout);
+    lsp.send(r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///doc.xml","languageId":"xml","version":1,"text":"<r><a id=\"k1\"/><b idref=\"k1\"/></r>"}}}"#);
+    let _diag_xml = lsp.recv();
+    lsp.send(r#"{"jsonrpc":"2.0","id":8,"method":"textDocument/definition","params":{"textDocument":{"uri":"file:///doc.xml"},"position":{"line":0,"character":26}}}"#);
+    let def_xml = lsp.recv();
     assert_eq!(
-        field(
-            field(field(field(&def_xml, "result"), "range"), "start"),
-            "character"
-        ),
+        json_path(&def_xml, &["result", "range", "start", "character"]),
         &ScalarValue::Int64(10)
     );
 
     // 6. Clean shutdown & exit.
-    send(
-        &mut stdin,
-        r#"{"jsonrpc":"2.0","id":9,"method":"shutdown","params":null}"#,
-    );
-    let sd = recv(&mut stdout);
-    assert_eq!(field(&sd, "result"), &ScalarValue::Null);
-    send(
-        &mut stdin,
-        r#"{"jsonrpc":"2.0","method":"exit","params":null}"#,
-    );
-    drop(stdin);
-    assert_eq!(child.wait().unwrap().code(), Some(0));
+    lsp.shutdown_and_exit(9);
 }
 
 #[test]
 fn lsp_stdio_jails_schema_ref_to_initialize_workspace_root() {
-    use std::io::Read;
-
     let tmp = TempDir::new("lsp-schema-jail");
     let ws = tmp.path("ws");
     fs::create_dir_all(ws.join("sub")).unwrap();
     fs::create_dir_all(ws.join("schemas")).unwrap();
-    let in_ws_schema = tmp.write(
+    let _in_ws_schema = tmp.write(
         "ws/schemas/app.schema.json",
         r#"{"type":"object","required":["port"],"properties":{"port":{"type":"integer","description":"In-workspace port"}}}"#,
     );
@@ -1602,61 +1505,23 @@ fn lsp_stdio_jails_schema_ref_to_initialize_workspace_root() {
         "outside.schema.json",
         r#"{"type":"object","required":["secret"],"properties":{"secret":{"type":"string","description":"OUTSIDE SECRET"}}}"#,
     );
-    let _ = in_ws_schema;
 
-    let mut child = Command::new(bin())
-        .args(["lsp", "--stdio"])
-        .env_remove("STURY_CONFIG")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn stury lsp");
-
-    let mut stdin = child.stdin.take().unwrap();
-    let mut stdout = BufReader::new(child.stdout.take().unwrap());
-
-    let send = |w: &mut std::process::ChildStdin, body: &str| {
-        write!(w, "Content-Length: {}\r\n\r\n{body}", body.len()).unwrap();
-        w.flush().unwrap();
-    };
-    let recv = |r: &mut BufReader<std::process::ChildStdout>| -> ScalarValue {
-        let mut clen = None;
-        loop {
-            let mut line = String::new();
-            let n = r.read_line(&mut line).expect("read header");
-            assert!(n > 0, "unexpected EOF from stury lsp");
-            let t = line.trim_end_matches(['\r', '\n']);
-            if t.is_empty() {
-                break;
-            }
-            if let Some(rest) = t.strip_prefix("Content-Length:") {
-                clen = Some(rest.trim().parse::<usize>().unwrap());
-            }
-        }
-        let mut buf = vec![0u8; clen.expect("Content-Length")];
-        r.read_exact(&mut buf).expect("read body");
-        parse_json(std::str::from_utf8(&buf).unwrap())
-    };
+    let mut lsp = LspClient::spawn(&["lsp", "--stdio"]);
 
     // Initialize with `rootUri` pointing strictly at `ws/`.
-    let init_msg = format!(
+    lsp.send(&format!(
         r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"rootUri":"file://{}","capabilities":{{}}}}}}"#,
         ws.display()
-    );
-    send(&mut stdin, &init_msg);
-    let _init = recv(&mut stdout);
+    ));
+    let _init = lsp.recv();
 
     // 1. Escaping `$schema` (`../../outside.schema.json`) MUST NOT load schema diagnostics/hover!
     let esc_uri = format!("file://{}", ws.join("sub/esc.json").display());
-    send(
-        &mut stdin,
-        &format!(
-            r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{esc_uri}","languageId":"json","version":1,"text":"{{\"$schema\":\"../../outside.schema.json\",\"secret\":123}}"}}}}}}"#
-        ),
-    );
-    let diag_esc = recv(&mut stdout);
-    let ScalarValue::List(esc_diags) = field(field(&diag_esc, "params"), "diagnostics") else {
+    lsp.send(&format!(
+        r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{esc_uri}","languageId":"json","version":1,"text":"{{\"$schema\":\"../../outside.schema.json\",\"secret\":123}}"}}}}}}"#
+    ));
+    let diag_esc = lsp.recv();
+    let ScalarValue::List(esc_diags) = json_path(&diag_esc, &["params", "diagnostics"]) else {
         panic!("expected diagnostics list");
     };
     assert!(
@@ -1666,15 +1531,12 @@ fn lsp_stdio_jails_schema_ref_to_initialize_workspace_root() {
 
     // 2. Absolute `$schema` pointing outside MUST NOT load!
     let abs_uri = format!("file://{}", ws.join("sub/abs.json").display());
-    send(
-        &mut stdin,
-        &format!(
-            r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{abs_uri}","languageId":"json","version":1,"text":"{{\"$schema\":\"{}\",\"secret\":123}}"}}}}}}"#,
-            outside_schema.display()
-        ),
-    );
-    let diag_abs = recv(&mut stdout);
-    let ScalarValue::List(abs_diags) = field(field(&diag_abs, "params"), "diagnostics") else {
+    lsp.send(&format!(
+        r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{abs_uri}","languageId":"json","version":1,"text":"{{\"$schema\":\"{}\",\"secret\":123}}"}}}}}}"#,
+        outside_schema.display()
+    ));
+    let diag_abs = lsp.recv();
+    let ScalarValue::List(abs_diags) = json_path(&diag_abs, &["params", "diagnostics"]) else {
         panic!("expected diagnostics list");
     };
     assert!(
@@ -1684,14 +1546,11 @@ fn lsp_stdio_jails_schema_ref_to_initialize_workspace_root() {
 
     // 3. Valid relative `$schema` inside workspace (`../schemas/app.schema.json`) DOES load!
     let ok_uri = format!("file://{}", ws.join("sub/ok.json").display());
-    send(
-        &mut stdin,
-        &format!(
-            r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{ok_uri}","languageId":"json","version":1,"text":"{{\"$schema\":\"../schemas/app.schema.json\",\"port\":\"bad\"}}"}}}}}}"#
-        ),
-    );
-    let diag_ok = recv(&mut stdout);
-    let ScalarValue::List(ok_diags) = field(field(&diag_ok, "params"), "diagnostics") else {
+    lsp.send(&format!(
+        r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{ok_uri}","languageId":"json","version":1,"text":"{{\"$schema\":\"../schemas/app.schema.json\",\"port\":\"bad\"}}"}}}}}}"#
+    ));
+    let diag_ok = lsp.recv();
+    let ScalarValue::List(ok_diags) = json_path(&diag_ok, &["params", "diagnostics"]) else {
         panic!("expected diagnostics list");
     };
     assert!(
@@ -1699,15 +1558,5 @@ fn lsp_stdio_jails_schema_ref_to_initialize_workspace_root() {
         "in-workspace relative $schema should validate and report type mismatch"
     );
 
-    send(
-        &mut stdin,
-        r#"{"jsonrpc":"2.0","id":2,"method":"shutdown","params":null}"#,
-    );
-    let _ = recv(&mut stdout);
-    send(
-        &mut stdin,
-        r#"{"jsonrpc":"2.0","method":"exit","params":null}"#,
-    );
-    drop(stdin);
-    assert_eq!(child.wait().unwrap().code(), Some(0));
+    lsp.shutdown_and_exit(2);
 }

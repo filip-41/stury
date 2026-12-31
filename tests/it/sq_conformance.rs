@@ -5,9 +5,10 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 
-use stury::host::{CancelToken, Clock, InlineExecutor, NeverCancel, NoopClock};
+use crate::common::FlagCancel;
+use stury::host::{Clock, InlineExecutor, NeverCancel, NoopClock};
 use stury::lang::ModuleLoader;
 use stury::lang::sq::{
     ShadowingPolicy, SqCompileOptions, SqErrorKind, compile_sq, compile_sq_with_options,
@@ -38,12 +39,27 @@ impl Clock for FixedClock {
     }
 }
 
-struct FlagCancel(AtomicBool);
+fn sq_update(prog: &str, src: &[u8], fmt: FormatId) -> String {
+    let res = QueryEngine::new()
+        .update_doc_sq(
+            prog,
+            src,
+            fmt,
+            EditOptions::default(),
+            &SqRunOptions::default(),
+        )
+        .unwrap_or_else(|e| panic!("sq_update failed for `{prog}`: {e}"));
+    String::from_utf8(res.bytes).unwrap()
+}
 
-impl CancelToken for FlagCancel {
-    fn is_cancelled(&self) -> bool {
-        self.0.load(Ordering::Relaxed)
-    }
+fn sq_update_json(prog: &str, src: &str) -> String {
+    sq_update(prog, src.as_bytes(), FormatId::Json)
+}
+
+fn sq_check(prog: &str, src: &[u8], fmt: FormatId) -> stury::model::diag::SqCheckResult {
+    QueryEngine::new()
+        .check_sq_doc(prog, src, fmt, &SqRunOptions::default())
+        .unwrap_or_else(|e| panic!("sq_check failed for `{prog}`: {e}"))
 }
 
 fn scalar_to_json(v: &ScalarValue) -> String {
@@ -1329,16 +1345,10 @@ import "std/net" as net;
 fn cst_update_all_verbs_snapshot_swap_set_optional_and_conflicts() {
     let eng = QueryEngine::new();
     let opts = SqRunOptions::default();
-    let upd = |prog: &str, src: &[u8], fmt: FormatId| -> String {
-        let res = eng
-            .update_doc_sq(prog, src, fmt, EditOptions::default(), &opts)
-            .unwrap();
-        String::from_utf8(res.bytes).unwrap()
-    };
 
     // All verbs + JSONC comment preservation
     let jsonc = "{\n  // keep this header comment\n  \"title\": \"old\",\n  \"temp\": 1,\n  \"old\": \"x\",\n  \"tags\": [\"a\", \"b\"],\n  \"labels\": {\"env\": \"dev\"}\n}\n";
-    let out_str = upd(
+    let out_str = sq_update(
         r#"
 update {
     set input.title = 'new'
@@ -1366,10 +1376,9 @@ update {
 
     // Snapshot swap (`set a = b; set b = a`), `set?` vs `set` absent, same-anchor order, autovivify
     assert_eq!(
-        upd(
+        sq_update_json(
             "update { set input.a = input.b; set input.b = input.a }",
-            br#"{"a":1,"b":2}"#,
-            FormatId::Json
+            r#"{"a":1,"b":2}"#,
         ),
         r#"{"a":2,"b":1}"#
     );
@@ -1384,14 +1393,13 @@ update {
         .is_err(),
         "set x = absent must error"
     );
-    let skip_str = upd(
+    let skip_str = sq_update_json(
         "update { set? input.a = absent; set input.b = 2 }",
-        br#"{"a":1}"#,
-        FormatId::Json,
+        r#"{"a":1}"#,
     );
     assert!(skip_str.contains("\"a\":1") && skip_str.contains("\"b\":2"));
 
-    let anchor = upd(
+    let anchor = sq_update_json(
         r#"
 update {
     insert 'x' before input.tags[1]
@@ -1404,15 +1412,14 @@ update {
     prepend input.tags = 'Q'
 }
 "#,
-        br#"{"tags":["a","b"]}"#,
-        FormatId::Json,
+        r#"{"tags":["a","b"]}"#,
     );
     assert_eq!(
         eval_one("input.tags", &anchor),
         r#"["P","Q","a","p","q","x","y","b","A","B"]"#
     );
 
-    let auto = upd("update { set input.a.b = 7 }", br#"{}"#, FormatId::Json);
+    let auto = sq_update_json("update { set input.a.b = 7 }", "{}");
     assert_eq!(eval_one("input.a.b", &auto), "7");
 
     // 3-pass conflict validator rejections
@@ -1437,7 +1444,7 @@ update {
     }
 
     // YAML & XML lossless CST round-trips preserving comments
-    let yaml_out = upd(
+    let yaml_out = sq_update(
         "update { set input.replicas = 5 }",
         b"# service config\nname: api\nreplicas: 2\n",
         FormatId::Yaml,
@@ -1447,7 +1454,7 @@ update {
         "{yaml_out}"
     );
 
-    let xml_out = upd(
+    let xml_out = sq_update(
         "update { set input.root.port = '443' }",
         b"<!-- cfg --><root><port>80</port></root>",
         FormatId::Xml,
@@ -1754,63 +1761,31 @@ fn sq_plan_vs_vm_parity_and_executor_forwarding() {
 fn sq_update_paths_sentinel_in_memory_and_edit_anchors() {
     let eng = QueryEngine::new();
 
-    // 3a. `for item in input.items[*]` preserves real element paths.
-    let c1 = eng
-        .update_doc_sq(
+    // 3a-3c. `for item in input.items[*]`, `let u = input.user`, and literal sentinel `"__sq_absent_rhs__"`.
+    for (prog, src, want) in [
+        (
             "update { for item in input.items[*] { set item.x = 99 } }",
-            br#"{"items":[{"x":1},{"x":2}]}"#,
-            FormatId::Json,
-            EditOptions::default(),
-            &SqRunOptions::default(),
-        )
-        .expect("project-all update existing");
-    assert_eq!(
-        String::from_utf8_lossy(&c1.bytes),
-        r#"{"items":[{"x":99},{"x":99}]}"#
-    );
-    let c2 = eng
-        .update_doc_sq(
+            r#"{"items":[{"x":1},{"x":2}]}"#,
+            r#"{"items":[{"x":99},{"x":99}]}"#,
+        ),
+        (
             "update { for item in input.items[*] { set item.y = 99 } }",
-            br#"{"items":[{"x":1}]}"#,
-            FormatId::Json,
-            EditOptions::default(),
-            &SqRunOptions::default(),
-        )
-        .expect("project-all update new key");
-    assert_eq!(
-        String::from_utf8_lossy(&c2.bytes),
-        r#"{"items":[{"x":1,"y":99}]}"#
-    );
-
-    // 3b. `let u = input.user; set u.new_k = 1` writes under `user`, not root.
-    let c3 = eng
-        .update_doc_sq(
+            r#"{"items":[{"x":1}]}"#,
+            r#"{"items":[{"x":1,"y":99}]}"#,
+        ),
+        (
             "update { let u = input.user; set u.new_k = 1 }",
-            br#"{"user":{"name":"Alice"}}"#,
-            FormatId::Json,
-            EditOptions::default(),
-            &SqRunOptions::default(),
-        )
-        .expect("let path propagation");
-    assert_eq!(
-        String::from_utf8_lossy(&c3.bytes),
-        r#"{"user":{"name":"Alice","new_k":1}}"#
-    );
-
-    // 3c. Literal `"__sq_absent_rhs__"` is treated as a normal string, never hijacked.
-    let c4 = eng
-        .update_doc_sq(
+            r#"{"user":{"name":"Alice"}}"#,
+            r#"{"user":{"name":"Alice","new_k":1}}"#,
+        ),
+        (
             r#"update { set input.x = "__sq_absent_rhs__"; append input.xs = "__sq_absent_rhs__" }"#,
-            br#"{"x":"old","xs":[]}"#,
-            FormatId::Json,
-            EditOptions::default(),
-            &SqRunOptions::default(),
-        )
-        .expect("sentinel string literal");
-    assert_eq!(
-        String::from_utf8_lossy(&c4.bytes),
-        r#"{"x":"__sq_absent_rhs__","xs":["__sq_absent_rhs__"]}"#
-    );
+            r#"{"x":"old","xs":[]}"#,
+            r#"{"x":"__sq_absent_rhs__","xs":["__sq_absent_rhs__"]}"#,
+        ),
+    ] {
+        assert_eq!(sq_update_json(prog, src), want, "{prog}");
+    }
     assert!(
         eng.update_doc_sq(
             "update { set input.x = absent }",
@@ -1823,31 +1798,30 @@ fn sq_update_paths_sentinel_in_memory_and_edit_anchors() {
     );
 
     // 3d. In-memory `doc update` supports `insert` and `move` (`before`/`after`).
-    expect_one(
-        "let xs = [1, 2, 3]; xs update { move xs[2] before xs[0] }",
-        "null",
-        "[3,1,2]",
-    );
-    expect_one(
-        "let xs = [1, 2, 3]; xs update { move xs[0] after xs[1] }",
-        "null",
-        "[2,1,3]",
-    );
-    expect_one(
-        "let xs = [1, 2]; xs update { insert 99 after xs[0] }",
-        "null",
-        "[1,99,2]",
-    );
-    expect_one(
-        "let o = { a: 1, b: 2, c: 3 }; o update { move o.c before o.a }",
-        "null",
-        r#"{"c":3,"a":1,"b":2}"#,
-    );
-    expect_one(
-        "let o = { a: 1, c: 3 }; o update { insert b = 2 after o.a }",
-        "null",
-        r#"{"a":1,"b":2,"c":3}"#,
-    );
+    for (prog, want) in [
+        (
+            "let xs = [1, 2, 3]; xs update { move xs[2] before xs[0] }",
+            "[3,1,2]",
+        ),
+        (
+            "let xs = [1, 2, 3]; xs update { move xs[0] after xs[1] }",
+            "[2,1,3]",
+        ),
+        (
+            "let xs = [1, 2]; xs update { insert 99 after xs[0] }",
+            "[1,99,2]",
+        ),
+        (
+            "let o = { a: 1, b: 2, c: 3 }; o update { move o.c before o.a }",
+            r#"{"c":3,"a":1,"b":2}"#,
+        ),
+        (
+            "let o = { a: 1, c: 3 }; o update { insert b = 2 after o.a }",
+            r#"{"a":1,"b":2,"c":3}"#,
+        ),
+    ] {
+        expect_one(prog, "null", want);
+    }
 
     // 8. `update_doc_sq` honors `edit_opts.edit_anchors`.
     let yaml_doc = b"base: &b\n  x: 1\nref: *b\n";
@@ -1884,45 +1858,32 @@ fn sq_update_paths_sentinel_in_memory_and_edit_anchors() {
 fn sq_shape_validation_limits_group_absent_and_module_visit() {
     let eng = QueryEngine::new();
 
-    // 4a. `date` / `time` / `datetime` validated in shapes.
-    let bad_dt = eng
-        .check_sq_doc(
+    // 4a-4b. `date`/`time`/`datetime` and unions starting with `{` or `[`.
+    for (prog, doc, want_ok) in [
+        (
             "shape Ev { d: date, t: time, ts: datetime } input: Ev; check {}",
-            br#"{"d":123,"t":true,"ts":[]}"#,
-            FormatId::Json,
-            &SqRunOptions::default(),
-        )
-        .expect("check bad temporal");
-    assert!(bad_dt.error_count >= 1);
-    let ok_dt = eng
-        .check_sq_doc(
+            &br#"{"d":123,"t":true,"ts":[]}"#[..],
+            false,
+        ),
+        (
             "shape Ev { d: date, t: time, ts: datetime } input: Ev; check {}",
             br#"{"d":"2026-01-15","t":"12:34:56","ts":"2026-01-15T12:34:56Z"}"#,
-            FormatId::Json,
-            &SqRunOptions::default(),
-        )
-        .expect("check valid temporal");
-    assert_eq!(ok_dt.error_count, 0);
-
-    // 4b. Unions starting with `{` or `[` split cleanly.
-    let ok_u_obj = eng
-        .check_sq_doc(
+            true,
+        ),
+        (
             "shape U { x: { a: int } | { b: string } } input: U; check {}",
             br#"{"x":{"b":"hi"}}"#,
-            FormatId::Json,
-            &SqRunOptions::default(),
-        )
-        .expect("union obj valid");
-    assert_eq!(ok_u_obj.error_count, 0);
-    let bad_u_arr = eng
-        .check_sq_doc(
+            true,
+        ),
+        (
             "shape U { x: [int] | [string] } input: U; check {}",
             br#"{"x":[true]}"#,
-            FormatId::Json,
-            &SqRunOptions::default(),
-        )
-        .expect("union arr invalid");
-    assert!(bad_u_arr.error_count >= 1);
+            false,
+        ),
+    ] {
+        let rep = sq_check(prog, doc, FormatId::Json);
+        assert_eq!(rep.error_count == 0, want_ok, "{prog}");
+    }
 
     // 4c. Recursive shape depth > 64 fails instead of silently passing.
     let mut deep = String::new();
@@ -1933,14 +1894,11 @@ fn sq_shape_validation_limits_group_absent_and_module_visit() {
     for _ in 0..70 {
         deep.push('}');
     }
-    let deep_res = eng
-        .check_sq_doc(
-            "shape Node { next?: Node, val: int } input: Node; check {}",
-            deep.as_bytes(),
-            FormatId::Json,
-            &SqRunOptions::default(),
-        )
-        .expect("check deep recursive");
+    let deep_res = sq_check(
+        "shape Node { next?: Node, val: int } input: Node; check {}",
+        deep.as_bytes(),
+        FormatId::Json,
+    );
     assert!(deep_res.error_count >= 1);
 
     // 5a. Nested f-string respects `max_depth`.
@@ -2075,14 +2033,11 @@ fn sq_scalar_yield_xml_loc_and_bom_utf16() {
         scalar_to_json(&loc_res.values[0]),
         r#"{"offset":9,"length":8,"line":2,"column":3,"format":"xml"}"#
     );
-    let chk = eng
-        .check_sq_doc(
-            "assert on input.root.a: text(input.root.a) == '1' else 'bad a'",
-            xml,
-            FormatId::Xml,
-            &SqRunOptions::default(),
-        )
-        .expect("xml check");
+    let chk = sq_check(
+        "assert on input.root.a: text(input.root.a) == '1' else 'bad a'",
+        xml,
+        FormatId::Xml,
+    );
     assert_eq!(chk.error_count, 1);
     let fl = chk.findings[0].loc.as_ref().expect("xml finding loc");
     assert_eq!((fl.offset, fl.line, fl.column), (9, Some(2), Some(3)));
@@ -2096,30 +2051,16 @@ fn sq_scalar_yield_xml_loc_and_bom_utf16() {
         .expect("bom jsonc query");
     assert_eq!(scalar_to_json(&q_res.values[0]), "1");
 
-    let bom_chk = eng
-        .check_sq_doc(
-            "assert input.a == 1",
-            bom_jsonc,
-            FormatId::Jsonc,
-            &SqRunOptions::default(),
-        )
-        .expect("bom jsonc check");
-    assert_eq!(bom_chk.error_count, 0);
+    assert_eq!(
+        sq_check("assert input.a == 1", bom_jsonc, FormatId::Jsonc).error_count,
+        0
+    );
 
-    let mut utf16_le = vec![0xFFu8, 0xFEu8];
-    for u in r#"{"a": 1}"#.encode_utf16() {
-        utf16_le.extend_from_slice(&u.to_le_bytes());
-    }
-    let u16_upd = eng
-        .update_doc_sq(
-            "set input.a = 2",
-            &utf16_le,
-            FormatId::Json,
-            EditOptions::default(),
-            &SqRunOptions::default(),
-        )
-        .expect("utf16 update_doc_sq");
-    assert_eq!(String::from_utf8_lossy(&u16_upd.bytes), r#"{"a": 2}"#);
+    let utf16_le = crate::common::encode_utf16(r#"{"a": 1}"#, false, true);
+    assert_eq!(
+        sq_update("set input.a = 2", &utf16_le, FormatId::Json),
+        r#"{"a": 2}"#
+    );
 }
 
 #[test]
@@ -2148,12 +2089,8 @@ fn fast_json_check_surgical_update_and_line_tape_builtins() {
         }
     "#;
     for doc in docs {
-        let fast = eng
-            .check_sq_doc(check_q, doc, FormatId::Json, &opts)
-            .expect("fast json check");
-        let cst = eng
-            .check_sq_doc(check_q, doc, FormatId::Jsonc, &opts)
-            .expect("cst jsonc check");
+        let fast = sq_check(check_q, doc, FormatId::Json);
+        let cst = sq_check(check_q, doc, FormatId::Jsonc);
         assert_eq!(fast.error_count, cst.error_count);
         assert_eq!(fast.warning_count, cst.warning_count);
         assert_eq!(fast.findings.len(), cst.findings.len());

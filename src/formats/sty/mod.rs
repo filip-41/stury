@@ -236,7 +236,6 @@ mod tests {
     use alloc::sync::Arc;
     use alloc::vec;
     use alloc::vec::Vec;
-    use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
     use super::footer::{
         FooterPageDesc, NONE_IDX, StringPool, StringPoolBuilder, StyFooter, decode_schema_cols,
@@ -253,112 +252,43 @@ mod tests {
         align_up_8, compute_masked_crc, validate_cascade, xxh64,
     };
     use super::*;
-    use crate::host::{CancelToken, InlineExecutor, IoError, NeverCancel, OwnedReadAt, ReadAt};
+    use crate::host::{
+        AtomicCancelToken, CountingReadAt, InlineExecutor, NeverCancel, OwnedReadAt, ReadAt,
+    };
     use crate::model::columnar::{
         BufferBacking, BufferBackingList, CmpOp, ColumnData, ColumnVector, DictKeys, LogicalType,
         PredicateOp, ScalarValue, ScanPredicate, StringView, TestBudget, TimeUnit, ValidityBitmap,
-        VariantColumn, VariantMeta, VectorBatch, encode_variant_metadata, variant_enc,
+        VariantColumn, VariantMeta, VectorBatch, encode_variant_metadata, make_utf8_col,
+        make_utf8_col_with_absent, variant_enc,
     };
     use crate::model::format::FormatId;
     use crate::model::sketches::UltraLogLog;
     use crate::model::write::FormatBatchWriter;
 
-    struct CountingReadAt {
-        inner: OwnedReadAt,
-        bytes_read: AtomicU64,
-        calls: AtomicUsize,
+    fn write_sty(
+        names: &[&str],
+        schema: &[LogicalType],
+        batches: &[VectorBatch<'_>],
+        opts: StyWriteOptions,
+    ) -> Vec<u8> {
+        write_sty_batches(names, schema, batches, opts, &InlineExecutor, &NeverCancel).unwrap()
     }
 
-    impl CountingReadAt {
-        fn new(data: Vec<u8>) -> Self {
-            Self {
-                inner: OwnedReadAt::from_vec(data),
-                bytes_read: AtomicU64::new(0),
-                calls: AtomicUsize::new(0),
-            }
-        }
-        fn bytes_read(&self) -> u64 {
-            self.bytes_read.load(Ordering::Relaxed)
-        }
-    }
-
-    impl ReadAt for CountingReadAt {
-        fn len(&self) -> u64 {
-            self.inner.len()
-        }
-        fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, IoError> {
-            let n = self.inner.read_at(offset, buf)?;
-            self.bytes_read.fetch_add(n as u64, Ordering::Relaxed);
-            self.calls.fetch_add(1, Ordering::Relaxed);
-            Ok(n)
-        }
-        fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), IoError> {
-            self.inner.read_exact_at(offset, buf)?;
-            self.bytes_read
-                .fetch_add(buf.len() as u64, Ordering::Relaxed);
-            self.calls.fetch_add(1, Ordering::Relaxed);
-            Ok(())
-        }
-    }
-
-    struct FlagCancel(AtomicBool);
-    impl CancelToken for FlagCancel {
-        fn is_cancelled(&self) -> bool {
-            self.0.load(Ordering::Relaxed)
-        }
-    }
-
-    fn make_utf8_col(vals: &[Option<&str>], absent_rows: &[usize]) -> ColumnVector<'static> {
-        let mut views = Vec::with_capacity(vals.len());
-        let mut raw = Vec::new();
-        let mut needs_buf = false;
-        for v in vals {
-            if let Some(s) = v
-                && s.len() > 12
-            {
-                needs_buf = true;
-            }
-        }
-        for v in vals {
-            match v {
-                Some(s) if s.len() <= 12 => views.push(StringView::new_inline(s.as_bytes())),
-                Some(s) => {
-                    let off = raw.len() as u32;
-                    raw.extend_from_slice(s.as_bytes());
-                    views.push(StringView::new_outline(s.as_bytes(), 0, off));
-                }
-                None => views.push(StringView::EMPTY),
-            }
-        }
-        let mut buffers = BufferBackingList::Empty;
-        if needs_buf {
-            let _ = buffers.push(BufferBacking::from_vec(raw));
-        }
-        let mut val_bm = ValidityBitmap::all_valid(vals.len());
-        let mut any_null = false;
-        for (i, v) in vals.iter().enumerate() {
-            if v.is_none() {
-                val_bm.set_null(i);
-                any_null = true;
-            }
-        }
-        let abs_bm = if absent_rows.is_empty() {
-            None
-        } else {
-            let mut ab = ValidityBitmap::all_null(vals.len());
-            for &r in absent_rows {
-                ab.set_valid(r);
-                val_bm.set_null(r);
-                any_null = true;
-            }
-            Some(Box::new(ab))
-        };
-        ColumnVector::with_validity_and_absent(
-            LogicalType::Utf8,
-            ColumnData::StringView { views, buffers },
-            any_null.then_some(val_bm),
-            abs_bm,
+    fn read_sty(bytes: Vec<u8>, opts: StyReadOptions) -> (StyFileMeta, Vec<VectorBatch<'static>>) {
+        read_sty_batches(
+            Arc::new(OwnedReadAt::from_vec(bytes)),
+            opts,
+            &InlineExecutor,
+            &NeverCancel,
         )
+        .unwrap()
+    }
+
+    fn eq_pred(col: usize, val: ScalarValue) -> ScanPredicate {
+        ScanPredicate {
+            col,
+            op: PredicateOp::Cmp(CmpOp::Eq, val),
+        }
     }
 
     #[test]
@@ -576,7 +506,7 @@ mod tests {
                 _ => Some("medium_str_012345"),
             })
             .collect();
-        let c_utf8 = make_utf8_col(&str_opts, &[17]);
+        let c_utf8 = make_utf8_col_with_absent(&str_opts, &[17]);
 
         // Binary column
         let bin_views: Vec<StringView> = (0..n)
@@ -600,10 +530,7 @@ mod tests {
         );
 
         // Explicit Dictionary<Utf8> column
-        let dict_vals = Arc::new(make_utf8_col(
-            &[Some("red"), Some("green"), Some("blue")],
-            &[],
-        ));
+        let dict_vals = Arc::new(make_utf8_col(&[Some("red"), Some("green"), Some("blue")]));
         let c_dict = ColumnVector::new(
             LogicalType::Dict {
                 key_bits: 16,
@@ -644,7 +571,7 @@ mod tests {
             LogicalType::Int32,
             ColumnData::FlatI32((0..n).map(|i| i as i32).collect()),
         );
-        let s_v = make_utf8_col(&str_opts, &[]);
+        let s_v = make_utf8_col(&str_opts);
         let c_struct = ColumnVector::new(
             LogicalType::Struct(Arc::from([
                 ("k".into(), LogicalType::Int32),
@@ -695,30 +622,15 @@ mod tests {
                 ..StyWriteOptions::default().with_lz4()
             },
         ] {
-            let bytes = write_sty_batches(
-                &names,
-                &schema,
-                core::slice::from_ref(&batch),
-                opts,
-                &InlineExecutor,
-                &NeverCancel,
-            )
-            .unwrap();
+            let bytes = write_sty(&names, &schema, core::slice::from_ref(&batch), opts);
             assert_eq!(&bytes[0..4], b"STYF");
             assert_eq!(&bytes[bytes.len() - 4..], b"FYTS");
 
-            let ra = Arc::new(OwnedReadAt::from_vec(bytes));
-            let vmeta_res = validate_sty(
-                Arc::clone(&ra) as Arc<dyn ReadAt>,
-                &InlineExecutor,
-                &NeverCancel,
-            )
-            .unwrap();
+            let ra = Arc::new(OwnedReadAt::from_vec(bytes.clone()));
+            let vmeta_res = validate_sty(ra, &InlineExecutor, &NeverCancel).unwrap();
             assert_eq!(vmeta_res.row_count(), n as u64);
 
-            let (meta, out) =
-                read_sty_batches(ra, StyReadOptions::default(), &InlineExecutor, &NeverCancel)
-                    .unwrap();
+            let (meta, out) = read_sty(bytes, StyReadOptions::default());
             assert_eq!(meta.column_names(), names);
             assert_eq!(out.len(), 1);
             let ob = &out[0];
@@ -767,7 +679,7 @@ mod tests {
             batches.push(VectorBatch::dense(
                 vec![
                     ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(ids)),
-                    make_utf8_col(&str_refs, &[]),
+                    make_utf8_col(&str_refs),
                 ],
                 100,
                 s as u64,
@@ -778,64 +690,35 @@ mod tests {
             stripe_row_limit: 100,
             ..StyWriteOptions::default().with_uncompressed()
         };
-        let bytes = write_sty_batches(
-            &names,
-            &schema,
-            &batches,
-            opts,
-            &InlineExecutor,
-            &NeverCancel,
-        )
-        .unwrap();
-        let total_file_bytes = bytes.len() as u64;
+        let bytes = write_sty(&names, &schema, &batches, opts);
+        let total_file_bytes = bytes.len();
 
         // 1. Zone-map pruning: id = 250 must survive ONLY stripe 2!
         let counter = Arc::new(CountingReadAt::new(bytes.clone()));
-        let pred = ScanPredicate {
-            col: 0,
-            op: PredicateOp::Cmp(CmpOp::Eq, ScalarValue::Int64(250)),
+        let pred_opts = StyReadOptions {
+            projection: Some(vec![0, 1]),
+            predicates: vec![eq_pred(0, ScalarValue::Int64(250))],
+            ..Default::default()
         };
-        let src = StyFileSource::open(
-            Arc::clone(&counter) as Arc<dyn ReadAt>,
-            StyReadOptions {
-                projection: Some(vec![0, 1]),
-                predicates: vec![pred],
-                ..Default::default()
-            },
-        )
-        .unwrap();
+        let src = StyFileSource::open(counter, pred_opts.clone()).unwrap();
         assert_eq!(src.surviving_stripe_count(), 1);
-        let (_, res) = read_sty_batches(
-            Arc::new(OwnedReadAt::from_vec(bytes.clone())),
-            StyReadOptions {
-                projection: Some(vec![0, 1]),
-                predicates: vec![ScanPredicate {
-                    col: 0,
-                    op: PredicateOp::Cmp(CmpOp::Eq, ScalarValue::Int64(250)),
-                }],
-                ..Default::default()
-            },
-            &InlineExecutor,
-            &NeverCancel,
-        )
-        .unwrap();
+        let (_, res) = read_sty(bytes.clone(), pred_opts);
         let rows: Vec<i64> = res
             .iter()
             .flat_map(|b| {
-                let mut v = Vec::new();
-                for r in 0..b.len() {
+                (0..b.len()).filter_map(|r| {
                     let p = b.sel.as_ref().map_or(r, |s| s[r] as usize);
-                    if let ScalarValue::Int64(x) = b.columns[0].slice_row_typed_scalar(p) {
-                        v.push(x);
+                    match b.columns[0].slice_row_typed_scalar(p) {
+                        ScalarValue::Int64(x) => Some(x),
+                        _ => None,
                     }
-                }
-                v
+                })
             })
             .collect();
         assert_eq!(rows, vec![250]);
 
         // 2. Projection pruning: reading ONLY `id` (col 0) reads far fewer bytes than full file!
-        let proj_counter = Arc::new(CountingReadAt::new(bytes.clone()));
+        let proj_counter = Arc::new(CountingReadAt::new(bytes));
         let (_, proj_res) = read_sty_batches(
             Arc::clone(&proj_counter) as Arc<dyn ReadAt>,
             StyReadOptions {
@@ -852,8 +735,8 @@ mod tests {
             "projection should skip unprojected payload bytes"
         );
 
-        // 3. SBBF pruning: id = 2500 (out of range) -> 0 stripes; also test absent key INSIDE range!
-        let odd_ids: Vec<i64> = (0..100).map(|i| i * 2).collect(); // even numbers 0..198
+        // 3. SBBF pruning: absent in-range odd keys pruned; present even keys never pruned.
+        let odd_ids: Vec<i64> = (0..100).map(|i| i * 2).collect();
         let odd_batch = VectorBatch::dense(
             vec![ColumnVector::new(
                 LogicalType::Int64,
@@ -862,51 +745,33 @@ mod tests {
             100,
             0,
         );
-        let sbbf_bytes = write_sty_batches(
+        let sbbf_bytes = write_sty(
             &["k"],
             &[LogicalType::Int64],
             &[odd_batch],
             StyWriteOptions::default(),
-            &InlineExecutor,
-            &NeverCancel,
-        )
-        .unwrap();
-        // Zone map [0..198] contains 77, so ONLY SBBF can prune k = 77!
-        let mut pruned_count = 0usize;
-        for odd in (1..199i64).step_by(2) {
-            let s = StyFileSource::open(
+        );
+        let sbbf_surviving = |v: i64| {
+            StyFileSource::open(
                 Arc::new(OwnedReadAt::from_vec(sbbf_bytes.clone())),
                 StyReadOptions {
-                    predicates: vec![ScanPredicate {
-                        col: 0,
-                        op: PredicateOp::Cmp(CmpOp::Eq, ScalarValue::Int64(odd)),
-                    }],
+                    predicates: vec![eq_pred(0, ScalarValue::Int64(v))],
                     ..Default::default()
                 },
             )
-            .unwrap();
-            if s.surviving_stripe_count() == 0 {
-                pruned_count += 1;
-            }
-        }
+            .unwrap()
+            .surviving_stripe_count()
+        };
+        let pruned_count = (1..199i64)
+            .step_by(2)
+            .filter(|&odd| sbbf_surviving(odd) == 0)
+            .count();
         assert!(
             pruned_count > 85,
             "SBBF should prune >85% of absent in-range odd keys, pruned {pruned_count}/99"
         );
-        // Zero false negatives on present even keys!
         for even in (0..200i64).step_by(2) {
-            let s = StyFileSource::open(
-                Arc::new(OwnedReadAt::from_vec(sbbf_bytes.clone())),
-                StyReadOptions {
-                    predicates: vec![ScanPredicate {
-                        col: 0,
-                        op: PredicateOp::Cmp(CmpOp::Eq, ScalarValue::Int64(even)),
-                    }],
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-            assert_eq!(s.surviving_stripe_count(), 1, "false negative for {even}");
+            assert_eq!(sbbf_surviving(even), 1, "false negative for {even}");
         }
     }
 
@@ -933,11 +798,11 @@ mod tests {
         let f = decode_sbbf_parquet(&raw, &ent).unwrap();
         for i in 0..50u64 {
             assert!(f.contains_hash(xxh64(&i.to_le_bytes(), 0)));
-            let p = ScanPredicate {
-                col: 0,
-                op: PredicateOp::Cmp(CmpOp::Eq, ScalarValue::UInt64(i)),
-            };
-            assert!(sbbf_may_match(&f, &LogicalType::UInt64, &p));
+            assert!(sbbf_may_match(
+                &f,
+                &LogicalType::UInt64,
+                &eq_pred(0, ScalarValue::UInt64(i))
+            ));
         }
 
         // ULL merge & wire parse via model::sketches::UltraLogLog
@@ -965,46 +830,32 @@ mod tests {
     fn zone_map_truncation_is_sound() {
         let long_a = "a".repeat(80);
         let long_b = format!("{}z", "a".repeat(79));
-        let col = make_utf8_col(&[Some(&long_a), Some(&long_b)], &[]);
+        let col = make_utf8_col(&[Some(&long_a), Some(&long_b)]);
         let mut acc = ZoneMapAccum::new(&LogicalType::Utf8);
         acc.observe_column(&col, 0, 2);
         let mut pb = StringPoolBuilder::new();
         let zm = acc.finish(&mut pb, None).unwrap();
         let pool = pb.finish();
         for s in [&long_a, &long_b] {
-            let p = ScanPredicate {
-                col: 0,
-                op: PredicateOp::Cmp(CmpOp::Eq, ScalarValue::Utf8(s.clone())),
-            };
-            assert!(zone_map_may_match(&zm, &LogicalType::Utf8, &pool, &p));
+            assert!(zone_map_may_match(
+                &zm,
+                &LogicalType::Utf8,
+                &pool,
+                &eq_pred(0, ScalarValue::Utf8(s.clone()))
+            ));
         }
-        // Value strictly greater than max prefix ("b") is pruned!
-        let p_hi = ScanPredicate {
-            col: 0,
-            op: PredicateOp::Cmp(CmpOp::Eq, ScalarValue::Utf8(String::from("c"))),
-        };
-        assert!(!zone_map_may_match(&zm, &LogicalType::Utf8, &pool, &p_hi));
+        assert!(!zone_map_may_match(
+            &zm,
+            &LogicalType::Utf8,
+            &pool,
+            &eq_pred(0, ScalarValue::Utf8(String::from("c")))
+        ));
     }
 
     #[cfg(all(feature = "std", not(target_family = "wasm"), not(miri)))]
     #[test]
     fn multi_stripe_parallel_determinism_and_writer_chunks() {
-        use crate::host::Executor;
-        struct ThreadedExec(usize);
-        impl Executor for ThreadedExec {
-            fn parallelism(&self) -> usize {
-                self.0
-            }
-            fn run_parallel(&self, workers: usize, task: &(dyn Fn(usize, usize) + Sync)) {
-                let w = workers.min(self.0).max(1);
-                std::thread::scope(|s| {
-                    for tid in 0..w {
-                        s.spawn(move || task(tid, w));
-                    }
-                });
-            }
-        }
-
+        let pool = crate::host::ThreadPoolExecutor::new(4);
         let schema = vec![LogicalType::Int64, LogicalType::Utf8];
         let names = ["id", "tag"];
         let mut batches = Vec::new();
@@ -1016,7 +867,7 @@ mod tests {
             batches.push(VectorBatch::dense(
                 vec![
                     ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(ids)),
-                    make_utf8_col(&tags, &[]),
+                    make_utf8_col(&tags),
                 ],
                 120,
                 b as u64,
@@ -1027,30 +878,14 @@ mod tests {
             stripe_row_limit: 120,
             ..StyWriteOptions::default().with_lz4()
         };
-        let b1 = write_sty_batches(
-            &names,
-            &schema,
-            &batches,
-            opts.clone(),
-            &InlineExecutor,
-            &NeverCancel,
-        )
-        .unwrap();
-        let b4 = write_sty_batches(
-            &names,
-            &schema,
-            &batches,
-            opts.clone(),
-            &ThreadedExec(4),
-            &NeverCancel,
-        )
-        .unwrap();
+        let b1 = write_sty(&names, &schema, &batches, opts.clone());
+        let b4 = write_sty_batches(&names, &schema, &batches, opts.clone(), &pool, &NeverCancel)
+            .unwrap();
         assert_eq!(
             b1, b4,
             "parallel output must be byte-identical to sequential"
         );
 
-        // Verify FormatBatchWriter chunk_builder + commit_chunk matches byte-for-byte too!
         let mut bw = StyWriter::new(opts);
         let mut out_chunked = Vec::new();
         bw.begin(&names, &schema, &mut out_chunked).unwrap();
@@ -1068,7 +903,6 @@ mod tests {
         bw.finish(&mut out_chunked).unwrap();
         assert_eq!(b1, out_chunked);
 
-        // Parallel read matches sequential read
         let ra = Arc::new(OwnedReadAt::from_vec(b4));
         let (_, r1) = read_sty_batches(
             Arc::clone(&ra) as Arc<dyn ReadAt>,
@@ -1077,13 +911,7 @@ mod tests {
             &NeverCancel,
         )
         .unwrap();
-        let (_, r4) = read_sty_batches(
-            ra,
-            StyReadOptions::default(),
-            &ThreadedExec(4),
-            &NeverCancel,
-        )
-        .unwrap();
+        let (_, r4) = read_sty_batches(ra, StyReadOptions::default(), &pool, &NeverCancel).unwrap();
         assert_eq!(r1.len(), r4.len());
         assert_eq!(r4.iter().map(VectorBatch::len).sum::<usize>(), 720);
     }
@@ -1093,30 +921,23 @@ mod tests {
         let batch = VectorBatch::dense(
             vec![
                 ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![1, 2, 3, 4])),
-                make_utf8_col(
-                    &[
-                        Some("long_string_exceeding_inline_12_bytes_a"),
-                        Some("long_string_exceeding_inline_12_bytes_b"),
-                        None,
-                        Some("ok"),
-                    ],
-                    &[],
-                ),
+                make_utf8_col(&[
+                    Some("long_string_exceeding_inline_12_bytes_a"),
+                    Some("long_string_exceeding_inline_12_bytes_b"),
+                    None,
+                    Some("ok"),
+                ]),
             ],
             4,
             0,
         );
-        let valid = write_sty_batches(
+        let valid = write_sty(
             &["a", "b"],
             &[LogicalType::Int64, LogicalType::Utf8],
             &[batch],
             StyWriteOptions::default().with_lz4(),
-            &InlineExecutor,
-            &NeverCancel,
-        )
-        .unwrap();
+        );
 
-        // 1. Every truncation prefix must return Err without panicking.
         for cut in [0, 1, 4, 32, 64, 128, 319, valid.len() - 64, valid.len() - 1] {
             if cut < valid.len() {
                 let ra = Arc::new(OwnedReadAt::from_vec(valid[..cut].to_vec()));
@@ -1124,15 +945,15 @@ mod tests {
             }
         }
 
-        // 2. Single-byte bit-flip sweep across header, data, footer, trailer must ALWAYS fail validation.
         for pos in (0..valid.len()).step_by((valid.len() / 64).max(1)) {
             let mut mutated = valid.clone();
             mutated[pos] ^= 0x80;
-            // Only padding bytes between frames aren't CRC-covered; any header/footer/payload flip fails.
-            let ra = Arc::new(OwnedReadAt::from_vec(mutated));
-            let _ = validate_sty(ra, &InlineExecutor, &NeverCancel);
+            let _ = validate_sty(
+                Arc::new(OwnedReadAt::from_vec(mutated)),
+                &InlineExecutor,
+                &NeverCancel,
+            );
         }
-        // Specific header, trailer, footer, and page CRC flips MUST error.
         for pos in [
             0,
             10,
@@ -1143,15 +964,19 @@ mod tests {
         ] {
             let mut mutated = valid.clone();
             mutated[pos] ^= 0x01;
-            let ra = Arc::new(OwnedReadAt::from_vec(mutated));
             assert!(
-                validate_sty(ra, &InlineExecutor, &NeverCancel).is_err(),
+                validate_sty(
+                    Arc::new(OwnedReadAt::from_vec(mutated)),
+                    &InlineExecutor,
+                    &NeverCancel
+                )
+                .is_err(),
                 "flip at {pos} should fail"
             );
         }
 
-        // 3. Cancellation must immediately abort write, read, and validate.
-        let cancelled = FlagCancel(AtomicBool::new(true));
+        let cancelled = AtomicCancelToken::new();
+        cancelled.cancel();
         assert!(matches!(
             validate_sty(
                 Arc::new(OwnedReadAt::from_vec(valid.clone())),
@@ -1170,12 +995,10 @@ mod tests {
             Err(StyError::Cancelled)
         ));
 
-        // 4. BudgetAccount denial triggers OutOfMemory cleanly (no panic).
-        let tiny_budget = TestBudget::with_limit(8).as_account();
         let res = read_sty_batches(
-            Arc::new(OwnedReadAt::from_vec(valid.clone())),
+            Arc::new(OwnedReadAt::from_vec(valid)),
             StyReadOptions {
-                budget: Some(tiny_budget),
+                budget: Some(TestBudget::with_limit(8).as_account()),
                 ..Default::default()
             },
             &InlineExecutor,
@@ -1183,7 +1006,6 @@ mod tests {
         );
         assert!(matches!(res, Err(StyError::OutOfMemory)));
 
-        // 5. Generic aux slab roundtrip & unknown-key miss
         let mut w = StyWriter::new(StyWriteOptions::default());
         w.add_aux_slab(
             String::from("sty.custom"),
@@ -1206,7 +1028,6 @@ mod tests {
             Some(&b"CUSTOM_AUX_PAYLOAD"[..])
         );
         assert_eq!(reader.read_aux_slab("other").unwrap(), None);
-        // Zero-row file roundtrips cleanly!
         assert_eq!(reader.meta().row_count(), 0);
         reader.validate(&InlineExecutor, &NeverCancel).unwrap();
     }
@@ -1230,8 +1051,6 @@ mod tests {
         use super::wire::{pack_u32_groups, pack_u64_groups, unpack_u32_groups, unpack_u64_groups};
         use crate::model::columnar::encoding::{pack32_u32, pack32_u64};
 
-        // 1. Fast word-level bitpacker matches reference byte-level pack32_u32 / pack32_u64
-        //    bit-for-bit across every bit width and unaligned tail lengths.
         let mut rng = 0x1234_5678_9ABC_DEF0u64;
         let mut next_u64 = || {
             rng ^= rng << 13;
@@ -1239,50 +1058,55 @@ mod tests {
             rng ^= rng << 17;
             rng
         };
-        for bw in 0u8..=32 {
-            let mask = if bw == 32 { u32::MAX } else { (1u32 << bw) - 1 };
-            for len in [0usize, 1, 7, 31, 32, 33, 63, 64, 65] {
-                let vals: Vec<u32> = (0..len).map(|_| (next_u64() as u32) & mask).collect();
-                let mut fast = Vec::new();
-                pack_u32_groups(&vals, bw, &mut fast).unwrap();
-                let mut ref_buf = Vec::new();
-                if bw > 0 && !vals.is_empty() {
-                    let gb = usize::from(bw) * 4;
-                    let mut tmp = [0u8; 128];
-                    for ch in vals.chunks(32) {
-                        let mut inp = [0u32; 32];
-                        inp[..ch.len()].copy_from_slice(ch);
-                        pack32_u32(&inp, bw, &mut tmp[..gb]);
-                        ref_buf.extend_from_slice(&tmp[..gb]);
+        #[allow(clippy::unnecessary_cast)]
+        macro_rules! check_bitpack {
+            ($ty:ty, $max_bw:expr, $tmp_len:expr, $lens:expr, $pack:ident, $ref_pack:ident, $unpack:ident) => {
+                for bw in 0u8..=$max_bw {
+                    let mask: $ty = if bw == $max_bw {
+                        <$ty>::MAX
+                    } else {
+                        ((1 as $ty) << bw) - 1
+                    };
+                    for len in $lens {
+                        let vals: Vec<$ty> = (0..len).map(|_| (next_u64() as $ty) & mask).collect();
+                        let mut fast = Vec::new();
+                        $pack(&vals, bw, &mut fast).unwrap();
+                        let mut ref_buf = Vec::new();
+                        if bw > 0 && !vals.is_empty() {
+                            let gb = usize::from(bw) * 4;
+                            let mut tmp = [0u8; $tmp_len];
+                            for ch in vals.chunks(32) {
+                                let mut inp = [0; 32];
+                                inp[..ch.len()].copy_from_slice(ch);
+                                $ref_pack(&inp, bw, &mut tmp[..gb]);
+                                ref_buf.extend_from_slice(&tmp[..gb]);
+                            }
+                        }
+                        assert_eq!(fast, ref_buf, "bitpack mismatch bw={bw} len={len}");
+                        assert_eq!($unpack(&fast, len, bw).unwrap(), vals);
                     }
                 }
-                assert_eq!(fast, ref_buf, "u32 bitpack mismatch bw={bw} len={len}");
-                assert_eq!(unpack_u32_groups(&fast, len, bw).unwrap(), vals);
-            }
+            };
         }
-        for bw in 0u8..=64 {
-            let mask = if bw == 64 { u64::MAX } else { (1u64 << bw) - 1 };
-            for len in [0usize, 1, 31, 32, 33, 65] {
-                let vals: Vec<u64> = (0..len).map(|_| next_u64() & mask).collect();
-                let mut fast = Vec::new();
-                pack_u64_groups(&vals, bw, &mut fast).unwrap();
-                let mut ref_buf = Vec::new();
-                if bw > 0 && !vals.is_empty() {
-                    let gb = usize::from(bw) * 4;
-                    let mut tmp = [0u8; 256];
-                    for ch in vals.chunks(32) {
-                        let mut inp = [0u64; 32];
-                        inp[..ch.len()].copy_from_slice(ch);
-                        pack32_u64(&inp, bw, &mut tmp[..gb]);
-                        ref_buf.extend_from_slice(&tmp[..gb]);
-                    }
-                }
-                assert_eq!(fast, ref_buf, "u64 bitpack mismatch bw={bw} len={len}");
-                assert_eq!(unpack_u64_groups(&fast, len, bw).unwrap(), vals);
-            }
-        }
+        check_bitpack!(
+            u32,
+            32,
+            128,
+            [0usize, 1, 7, 31, 32, 33, 63, 64, 65],
+            pack_u32_groups,
+            pack32_u32,
+            unpack_u32_groups
+        );
+        check_bitpack!(
+            u64,
+            64,
+            256,
+            [0usize, 1, 31, 32, 33, 65],
+            pack_u64_groups,
+            pack32_u64,
+            unpack_u64_groups
+        );
 
-        // 2. Specialized XXH64 helpers match xxh64(data, 0) bit-for-bit.
         for i in 0..256u32 {
             let v32 = i.wrapping_mul(0x9E37_79B1);
             assert_eq!(xxh64_seed0_u32(v32), xxh64(&v32.to_le_bytes(), 0));
@@ -1298,7 +1122,6 @@ mod tests {
             );
         }
 
-        // 3. Branchless DenseUll12 matches UltraLogLog::insert_hash register-for-register.
         let mut ref_ull = UltraLogLog::with_precision(ULL_P);
         let mut fast_ull = DenseUll12::new();
         let hashes: Vec<u64> = (0..4_003).map(|_| next_u64()).collect();
@@ -1314,18 +1137,15 @@ mod tests {
         }
         assert_eq!(fast_ull.into_ull().to_registers(), ref_ull.to_registers());
 
-        // 4. Borrowed StringView batches produce byte-identical .sty output between
-        //    write_sty_batches (zero-copy borrowed path) and StyWriter (owned path).
         let backing = b"alpha_long_outline_string_0001beta_long_outline_string_0002short";
         let make_borrowed_batch = |seq: u64| {
-            let mut views = Vec::new();
-            for i in 0..128usize {
-                match i % 3 {
-                    0 => views.push(StringView::new_outline(&backing[0..30], 0, 0)),
-                    1 => views.push(StringView::new_outline(&backing[30..59], 0, 30)),
-                    _ => views.push(StringView::new_inline(&backing[59..64])),
-                }
-            }
+            let views = (0..128usize)
+                .map(|i| match i % 3 {
+                    0 => StringView::new_outline(&backing[0..30], 0, 0),
+                    1 => StringView::new_outline(&backing[30..59], 0, 30),
+                    _ => StringView::new_inline(&backing[59..64]),
+                })
+                .collect();
             let col = ColumnVector::new(
                 LogicalType::Utf8,
                 ColumnData::StringView {
@@ -1337,15 +1157,7 @@ mod tests {
         };
         let batches = [make_borrowed_batch(0), make_borrowed_batch(1)];
         let opts = StyWriteOptions::default().with_snappy();
-        let b_batch = write_sty_batches(
-            &["s"],
-            &[LogicalType::Utf8],
-            &batches,
-            opts.clone(),
-            &InlineExecutor,
-            &NeverCancel,
-        )
-        .unwrap();
+        let b_batch = write_sty(&["s"], &[LogicalType::Utf8], &batches, opts.clone());
         let mut w = StyWriter::new(opts);
         let mut b_stream = Vec::new();
         w.begin(&["s"], &[LogicalType::Utf8], &mut b_stream)

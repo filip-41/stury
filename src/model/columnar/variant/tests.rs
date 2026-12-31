@@ -64,13 +64,49 @@ fn dict_u16_col(
     )
 }
 
+fn list_col(
+    elem_ty: LogicalType,
+    offsets: Vec<u32>,
+    values: ColumnVector<'static>,
+) -> ColumnVector<'static> {
+    ColumnVector::new(
+        LogicalType::List(Box::new(elem_ty)),
+        ColumnData::List {
+            offsets,
+            values: Box::new(values),
+        },
+    )
+}
+
+fn as_variant<'a, 'src>(col: &'a ColumnVector<'src>) -> &'a VariantColumn<'src> {
+    let ColumnData::Variant(vc) = &col.data else {
+        panic!("expected Variant")
+    };
+    vc
+}
+
+fn assert_obj_i64(v: Option<VariantRef<'_>>, key: &[u8], want: i64) {
+    let Some(VariantRef::Object(o)) = v else {
+        panic!("expected Object")
+    };
+    let got = match o.get(key) {
+        Some(VariantRef::Int8(x)) => i64::from(x),
+        Some(VariantRef::Int16(x)) => i64::from(x),
+        Some(VariantRef::Int32(x)) => i64::from(x),
+        Some(VariantRef::Int64(x)) => x,
+        other => panic!(
+            "expected int for {:?}, got {other:?}",
+            core::str::from_utf8(key)
+        ),
+    };
+    assert_eq!(got, want);
+}
+
 #[test]
 fn variant_hash_commutes_unsorted_objects_and_normalizes_timestamp_units() {
     let seed = 0x1234_5678_9abc_def0u64;
-
-    // Build two unsorted metadata dictionaries with reversed key orders: ["beta", "alpha"] vs ["alpha", "beta"].
     let build_unsorted_meta = |keys: &[&[u8]]| -> Vec<u8> {
-        let mut out = vec![0x01, keys.len() as u8, 0]; // version=1, sorted=0, offset_size=1
+        let mut out = vec![0x01, keys.len() as u8, 0];
         let mut off = 0u8;
         for k in keys {
             off += k.len() as u8;
@@ -97,7 +133,6 @@ fn variant_hash_commutes_unsorted_objects_and_normalizes_timestamp_units() {
     assert_eq!(ref_ab.cmp_jq_total(&ref_ba), Ordering::Equal);
     assert_eq!(ref_ab.hash(seed), ref_ba.hash(seed));
 
-    // Cross-unit equal Timestamp64 instants must hash identically.
     let ts_ref = |ticks, unit| VariantRef::Timestamp64 {
         ticks,
         unit,
@@ -113,7 +148,6 @@ fn variant_hash_commutes_unsorted_objects_and_normalizes_timestamp_units() {
     assert_eq!(ts_us.hash(seed), ts_ns.hash(seed));
     assert_eq!(ts_ms.hash(seed), ts_ns.hash(seed));
 
-    // Temporal VariantRef must not compare numerically against Int32 / Int64 scalars.
     assert_eq!(
         VariantRef::Date32(10).cmp_vs_scalar(&ScalarValue::Int32(10)),
         None
@@ -135,21 +169,17 @@ fn variant_hash_commutes_unsorted_objects_and_normalizes_timestamp_units() {
 
 #[test]
 fn dictionary_variant_promote_framing_timestamp_hash_and_validity_invariants() {
-    // 1. Strict decode_variant_framed rejects unframed bytes.
     assert!(decode_variant_framed(&[0x00]).is_none());
     assert!(decode_variant_framed(&[0xFF, 0xFF, 0xFF, 0x7F]).is_none());
 
-    // 2. encode_timestamp64 checked overflow returns false instead of saturating.
     let mut raw_ts = Vec::new();
     assert!(!variant_enc::encode_timestamp64(
         &mut raw_ts,
         i64::MAX,
         0,
-        TimeUnit::Second,
+        TimeUnit::Second
     ));
 
-    // 2b. Non-strict encode_scalar and encode_col_row_into fall back to i64 ticks for
-    // overflowing Timestamp64 (flat, Constant, Dictionary, Struct, List), while strict_decode fails.
     let ov_ts = ScalarValue::Timestamp64 {
         ticks: i64::MAX,
         tz_id: 0,
@@ -168,13 +198,7 @@ fn dictionary_variant_promote_framing_timestamp_hash_and_validity_invariants() {
     let flat_ts = ColumnVector::new(ts_lt.clone(), ColumnData::FlatI64(vec![i64::MAX]));
     let const_ts = const_col(ts_lt.clone(), ov_ts, 1);
     let dict_ts = dict_u16_col(ts_lt.clone(), vec![0], flat_ts.clone());
-    let list_ts = ColumnVector::new(
-        LogicalType::List(Box::new(ts_lt.clone())),
-        ColumnData::List {
-            offsets: vec![0, 1],
-            values: Box::new(flat_ts.clone()),
-        },
-    );
+    let list_ts = list_col(ts_lt.clone(), vec![0, 1], flat_ts.clone());
     let struct_ts = ColumnVector::new(
         LogicalType::Struct(Arc::from([(Box::from("t"), ts_lt)])),
         ColumnData::Struct {
@@ -184,12 +208,11 @@ fn dictionary_variant_promote_framing_timestamp_hash_and_validity_invariants() {
     );
     let mut enc = VariantSubtreeEncoder::new();
     let (mut meta_out, mut val_out) = (Vec::new(), Vec::new());
-    let mut enc_row =
-        |col: &ColumnVector<'_>, strict: bool, meta: &mut Vec<u8>, val: &mut Vec<u8>| -> bool {
-            enc.reset(false);
-            encode_col_row_into(&mut enc, col, 0, 0, MAX_VARIANT_DEPTH, strict);
-            enc.finish_into(meta, val)
-        };
+    let mut enc_row = |col: &ColumnVector<'_>, strict: bool, m: &mut Vec<u8>, v: &mut Vec<u8>| {
+        enc.reset(false);
+        encode_col_row_into(&mut enc, col, 0, 0, MAX_VARIANT_DEPTH, strict);
+        enc.finish_into(m, v)
+    };
     for col in [&flat_ts, &const_ts, &dict_ts] {
         assert!(enc_row(col, false, &mut meta_out, &mut val_out));
         assert!(matches!(
@@ -204,60 +227,51 @@ fn dictionary_variant_promote_framing_timestamp_hash_and_validity_invariants() {
         Some(VariantRef::Array(a)) if a.len() == 1 && matches!(a.get(0), Some(VariantRef::Int64(i64::MAX)))
     ));
     assert!(enc_row(&struct_ts, false, &mut meta_out, &mut val_out));
-    assert!(matches!(
-        VariantRef::decode(&meta_out, &val_out),
-        Some(VariantRef::Object(o)) if matches!(o.get(b"t"), Some(VariantRef::Int64(i64::MAX)))
-    ));
+    assert_obj_i64(VariantRef::decode(&meta_out, &val_out), b"t", i64::MAX);
 
-    // 3. Dictionary validity/absent lifting + Constant Null/Absent predicates never lie.
     let mut inner = i64_col(vec![10, 0, 0]);
-    let mut vbm = ValidityBitmap::all_valid(3);
+    let (mut vbm, mut abm) = (ValidityBitmap::all_valid(3), ValidityBitmap::all_null(3));
     vbm.set_null(1);
     vbm.set_null(2);
-    let mut abm = ValidityBitmap::all_null(3);
     abm.set_valid(2);
     inner.set_validity_and_absent(Some(vbm), Some(Box::new(abm)));
     let dict = ColumnVector::wrap_dictionary_arc(vec![0, 1, 2, 0], Arc::new(inner));
     assert!(!dict.is_fast_all_valid() && dict.is_valid(0) && dict.is_valid(3));
-    assert!(dict.is_null(1) && !dict.is_absent(1));
-    assert!(dict.is_absent(2) && !dict.is_null(2));
+    assert!(dict.is_null(1) && !dict.is_absent(1) && dict.is_absent(2) && !dict.is_null(2));
 
     let c_null = const_col(LogicalType::Null, ScalarValue::Null, 2);
     assert!(!c_null.is_fast_all_valid() && c_null.is_null(0) && !c_null.is_valid(0));
     let c_abs = const_col(LogicalType::Null, ScalarValue::Absent, 2);
     assert!(!c_abs.is_fast_all_valid() && c_abs.is_absent(0) && !c_abs.is_null(0));
 
-    // 4. hash_col_row and hash_scalar normalize Timestamp64 across units to match VariantRef::hash.
     let seed = 0xCAFE_BABEu64;
-    let mk_ts_col = |unit, v| {
+    let mk_ts = |unit, v| {
         ColumnVector::new(
             LogicalType::Timestamp64 { unit, tz_id: 0 },
             ColumnData::FlatI64(vec![v]),
         )
     };
-    let h_s = hash_col_row(&mk_ts_col(TimeUnit::Second, 1), 0, seed);
-    let h_ns = hash_col_row(&mk_ts_col(TimeUnit::Nanosecond, 1_000_000_000), 0, seed);
+    let h_s = hash_col_row(&mk_ts(TimeUnit::Second, 1), 0, seed);
+    let h_ns = hash_col_row(&mk_ts(TimeUnit::Nanosecond, 1_000_000_000), 0, seed);
     let h_var = VariantRef::Timestamp64 {
         ticks: 1_000,
         unit: TimeUnit::Millisecond,
         tz_id: 0,
     }
     .hash(seed);
-    assert_eq!(h_s, h_ns);
-    assert_eq!(h_s, h_var);
+    assert_eq!((h_s, h_s), (h_ns, h_var));
     assert_eq!(
         hash_scalar(
             &ScalarValue::Timestamp64 {
                 ticks: 1,
                 tz_id: 0,
-                unit: TimeUnit::Second,
+                unit: TimeUnit::Second
             },
-            seed,
+            seed
         ),
         h_ns
     );
 
-    // 5. merge_and_promote_into with Dictionary<Variant> transitions metadata cleanly.
     let make_dict_var = |key: &[u8], val: i64| -> ColumnVector<'static> {
         let (meta, obj) = encode_kv_obj(11, key, val);
         let mut bufs = BufferBackingList::Empty;
@@ -272,38 +286,16 @@ fn dictionary_variant_promote_framing_timestamp_hash_and_validity_invariants() {
     let src_col = make_dict_var(b"second_key", 22);
     let merged_dict = merge_and_promote(&dst_col, &src_col, NumericDriftMode::Sql3vl);
     let ColumnData::Dictionary { keys, values } = &merged_dict.data else {
-        panic!("expected Dictionary<Variant>");
+        panic!("expected Dict<Variant>")
     };
-    let ColumnData::Variant(vc) = &values.data else {
-        panic!("expected inner Variant column");
-    };
+    let vc = as_variant(values);
     assert!(!vc.metadata.is_shared());
-    let VariantRef::Object(o0) = vc.value_ref(keys.get(0)).unwrap() else {
-        panic!("expected Object at row 0");
-    };
-    let VariantRef::Object(o2) = vc.value_ref(keys.get(2)).unwrap() else {
-        panic!("expected Object at row 2");
-    };
-    assert!(matches!(
-        o0.get(b"first_key"),
-        Some(VariantRef::Int8(11) | VariantRef::Int64(11))
-    ));
-    assert!(matches!(
-        o2.get(b"second_key"),
-        Some(VariantRef::Int8(22) | VariantRef::Int64(22))
-    ));
+    assert_obj_i64(vc.value_ref(keys.get(0)), b"first_key", 11);
+    assert_obj_i64(vc.value_ref(keys.get(2)), b"second_key", 22);
 
     let promoted = merge_and_promote(&dst_col, &i64_col(vec![77]), NumericDriftMode::Sql3vl);
-    let ColumnData::Variant(vc2) = &promoted.data else {
-        panic!("expected promoted flat Variant column");
-    };
-    let VariantRef::Object(p0) = vc2.value_ref(0).unwrap() else {
-        panic!("expected Object at row 0");
-    };
-    assert!(matches!(
-        p0.get(b"first_key"),
-        Some(VariantRef::Int8(11) | VariantRef::Int64(11))
-    ));
+    let vc2 = as_variant(&promoted);
+    assert_obj_i64(vc2.value_ref(0), b"first_key", 11);
     assert!(matches!(
         vc2.value_ref(2),
         Some(VariantRef::Int8(77) | VariantRef::Int64(77))
@@ -340,35 +332,23 @@ fn try_append_same_type_is_atomic_on_struct_and_list_failure() {
     };
     let mut dst = make_struct(vec![1, 2], vec![10], vec![0, 0]);
     let src = make_struct(vec![3], vec![20], vec![0]);
-    // Distinct dictionary Arcs force failure on field 1; field 0 must stay untouched.
     assert!(!try_append_same_type(&mut dst, &src));
     assert_eq!(dst.len(), 2);
     let ColumnData::Struct { fields, .. } = &dst.data else {
-        panic!("expected Struct");
+        panic!("expected Struct")
     };
     assert_eq!((fields[0].1.len(), fields[1].1.len()), (2, 2));
 
-    // Same atomicity for List<Struct>.
-    let list_ty = LogicalType::List(Box::new(struct_ty));
-    let mk_list = |off, v| {
-        ColumnVector::new(
-            list_ty.clone(),
-            ColumnData::List {
-                offsets: off,
-                values: Box::new(v),
-            },
-        )
-    };
-    let mut ldst = mk_list(vec![0, 2], dst.clone());
-    let lsrc = mk_list(vec![0, 1], src);
+    let mut ldst = list_col(struct_ty.clone(), vec![0, 2], dst.clone());
+    let lsrc = list_col(struct_ty, vec![0, 1], src);
     assert!(!try_append_same_type(&mut ldst, &lsrc));
     assert_eq!(ldst.len(), 1);
     let ColumnData::List { offsets, values } = &ldst.data else {
-        panic!("expected List");
+        panic!("expected List")
     };
     assert_eq!(offsets, &[0, 2]);
     let ColumnData::Struct { fields, .. } = &values.data else {
-        panic!("expected inner Struct");
+        panic!("expected inner Struct")
     };
     assert_eq!(fields[0].1.len(), 2);
 }
@@ -386,16 +366,7 @@ fn null_merge_and_variant_promotion_preserve_struct_list_and_nested_variant_meta
                 (Box::from("x"), i64_col(vec![10, 20])),
                 (
                     Box::from("y"),
-                    ColumnVector::new(
-                        LogicalType::Utf8,
-                        ColumnData::StringView {
-                            views: vec![
-                                StringView::new_inline(b"hi"),
-                                StringView::new_inline(b"yo"),
-                            ],
-                            buffers: BufferBackingList::Empty,
-                        },
-                    ),
+                    super::super::make_utf8_col(&[Some("hi"), Some("yo")]),
                 ),
             ],
             len: 2,
@@ -403,7 +374,6 @@ fn null_merge_and_variant_promotion_preserve_struct_list_and_nested_variant_meta
     );
     let null_col = const_col(LogicalType::Null, ScalarValue::Null, 2);
 
-    // Null + Struct and Struct + Null both preserve typed Struct columns.
     let ns = merge_and_promote(&null_col, &s_col, NumericDriftMode::Sql3vl);
     assert_eq!(ns.logical_type, struct_ty);
     assert!(ns.is_null(0) && ns.is_null(1) && ns.is_valid(2) && ns.is_valid(3));
@@ -419,14 +389,7 @@ fn null_merge_and_variant_promotion_preserve_struct_list_and_nested_variant_meta
         s_col.slice_row_typed_scalar(1)
     );
 
-    // Null + List and List + Null preserve typed List columns.
-    let l_col = ColumnVector::new(
-        LogicalType::List(Box::new(LogicalType::Int64)),
-        ColumnData::List {
-            offsets: vec![0, 2, 3],
-            values: Box::new(i64_col(vec![1, 2, 3])),
-        },
-    );
+    let l_col = list_col(LogicalType::Int64, vec![0, 2, 3], i64_col(vec![1, 2, 3]));
     let nl = merge_and_promote(&null_col, &l_col, NumericDriftMode::Sql3vl);
     assert_eq!(nl.logical_type, l_col.logical_type);
     assert!(nl.is_null(0) && nl.is_null(1));
@@ -442,28 +405,18 @@ fn null_merge_and_variant_promotion_preserve_struct_list_and_nested_variant_meta
     );
     assert!(ln.is_null(2) && ln.is_null(3));
 
-    // Struct promoted to Variant encodes objects with full metadata and matches hash_col_row.
     let int_col = i64_col(vec![99]);
     let promoted_s = merge_and_promote(&s_col, &int_col, NumericDriftMode::Sql3vl);
-    let ColumnData::Variant(vc_s) = &promoted_s.data else {
-        panic!("expected Variant");
-    };
-    let VariantRef::Object(o0) = vc_s.value_ref(0).unwrap() else {
-        panic!("expected Object at row 0");
-    };
-    assert!(matches!(o0.get(b"x"), Some(VariantRef::Int64(10))));
-    assert!(matches!(o0.get(b"y"), Some(VariantRef::Str(b"hi"))));
+    let v0 = as_variant(&promoted_s).value_ref(0);
+    assert_obj_i64(v0, b"x", 10);
+    assert!(
+        matches!(v0, Some(VariantRef::Object(o)) if matches!(o.get(b"y"), Some(VariantRef::Str(b"hi"))))
+    );
 
-    // Hash parity across typed Struct/List, ScalarValue::Struct/List, and promoted Variant.
     let seed = 0x517c_c1b7_2722_0a95u64;
-    assert_eq!(
-        hash_col_row(&s_col, 0, seed),
-        hash_col_row(&promoted_s, 0, seed)
-    );
-    assert_eq!(
-        hash_col_row(&s_col, 0, seed),
-        hash_scalar(&s_col.slice_row_typed_scalar(0), seed)
-    );
+    let h_s0 = hash_col_row(&s_col, 0, seed);
+    assert_eq!(h_s0, hash_col_row(&promoted_s, 0, seed));
+    assert_eq!(h_s0, hash_scalar(&s_col.slice_row_typed_scalar(0), seed));
     let s_rev = ScalarValue::Struct(vec![
         (Box::from("y"), ScalarValue::Utf8(String::from("hi"))),
         (Box::from("x"), ScalarValue::Int64(10)),
@@ -473,25 +426,12 @@ fn null_merge_and_variant_promotion_preserve_struct_list_and_nested_variant_meta
         hash_col_row(&promoted_s, 0, seed)
     );
 
-    // Nested List<Struct> hash parity with promoted Variant.
-    let ls_col = ColumnVector::new(
-        LogicalType::List(Box::new(struct_ty)),
-        ColumnData::List {
-            offsets: vec![0, 2],
-            values: Box::new(s_col),
-        },
-    );
+    let ls_col = list_col(struct_ty, vec![0, 2], s_col);
     let promoted_ls = merge_and_promote(&ls_col, &int_col, NumericDriftMode::Sql3vl);
-    assert_eq!(
-        hash_col_row(&ls_col, 0, seed),
-        hash_col_row(&promoted_ls, 0, seed)
-    );
-    assert_eq!(
-        hash_col_row(&ls_col, 0, seed),
-        hash_scalar(&ls_col.slice_row_typed_scalar(0), seed)
-    );
+    let h_ls0 = hash_col_row(&ls_col, 0, seed);
+    assert_eq!(h_ls0, hash_col_row(&promoted_ls, 0, seed));
+    assert_eq!(h_ls0, hash_scalar(&ls_col.slice_row_typed_scalar(0), seed));
 
-    // List<Variant> and Constant(List<Variant>) preserve nested object metadata.
     let (framed_a, framed_b) = (framed_kv_obj(5, b"alpha", 1), framed_kv_obj(5, b"beta", 2));
     let mut inner_vc = VariantColumn::with_capacity(2);
     let mut b0 = BufferBackingList::Empty;
@@ -501,31 +441,20 @@ fn null_merge_and_variant_promotion_preserve_struct_list_and_nested_variant_meta
         inner_vc.values.push(view_for(r, &mut b0));
     }
     inner_vc.buffers = b0;
-    let list_var = ColumnVector::new(
-        LogicalType::List(Box::new(LogicalType::Variant)),
-        ColumnData::List {
-            offsets: vec![0, 2],
-            values: Box::new(ColumnVector::new(
-                LogicalType::Variant,
-                ColumnData::Variant(Box::new(inner_vc)),
-            )),
-        },
+    let list_var = list_col(
+        LogicalType::Variant,
+        vec![0, 2],
+        ColumnVector::new(
+            LogicalType::Variant,
+            ColumnData::Variant(Box::new(inner_vc)),
+        ),
     );
     let prom_lv = merge_and_promote(&list_var, &int_col, NumericDriftMode::Sql3vl);
-    let ColumnData::Variant(vc_lv) = &prom_lv.data else {
-        panic!("expected Variant");
+    let VariantRef::Array(arr) = as_variant(&prom_lv).value_ref(0).unwrap() else {
+        panic!("expected Array")
     };
-    let VariantRef::Array(arr) = vc_lv.value_ref(0).unwrap() else {
-        panic!("expected Array");
-    };
-    assert!(matches!(
-        arr.get(0),
-        Some(VariantRef::Object(e0)) if matches!(e0.get(b"alpha"), Some(VariantRef::Int64(1)))
-    ));
-    assert!(matches!(
-        arr.get(1),
-        Some(VariantRef::Object(e1)) if matches!(e1.get(b"beta"), Some(VariantRef::Int64(2)))
-    ));
+    assert_obj_i64(arr.get(0), b"alpha", 1);
+    assert_obj_i64(arr.get(1), b"beta", 2);
 
     let const_lv = const_col(
         LogicalType::List(Box::new(LogicalType::Variant)),
@@ -536,19 +465,14 @@ fn null_merge_and_variant_promotion_preserve_struct_list_and_nested_variant_meta
         2,
     );
     let prom_clv = merge_and_promote(&const_lv, &int_col, NumericDriftMode::Sql3vl);
-    let ColumnData::Variant(vc_clv) = &prom_clv.data else {
-        panic!("expected Variant");
+    let VariantRef::Array(carr) = as_variant(&prom_clv).value_ref(1).unwrap() else {
+        panic!("expected Array")
     };
-    assert!(matches!(
-        vc_clv.value_ref(1),
-        Some(VariantRef::Array(carr))
-            if matches!(carr.get(1), Some(VariantRef::Object(ce1)) if matches!(ce1.get(b"beta"), Some(VariantRef::Int64(2))))
-    ));
+    assert_obj_i64(carr.get(1), b"beta", 2);
 }
 
 #[test]
 fn dict_outer_null_stays_null_and_empty_dict_null_merge_is_safe() {
-    // Inner dict entry 0 is Absent; outer row 0 is explicit Null with dummy key 0.
     let mut inner = i64_col(vec![0, 42]);
     inner.set_absent(0);
     let mut bm = ValidityBitmap::all_valid(3);
@@ -565,11 +489,14 @@ fn dict_outer_null_stays_null_and_empty_dict_null_merge_is_safe() {
         Some(bm),
         None,
     );
-    assert!(dict.is_null(0) && !dict.is_absent(0));
-    assert!(dict.is_absent(1) && !dict.is_null(1));
-    assert!(dict.is_valid(2));
+    assert!(
+        dict.is_null(0)
+            && !dict.is_absent(0)
+            && dict.is_absent(1)
+            && !dict.is_null(1)
+            && dict.is_valid(2)
+    );
 
-    // Merging non-empty Null batch with 0-row empty Dictionary must not emit OOB key 0.
     let empty_dict = dict_u16_col(LogicalType::Int64, Vec::new(), i64_col(Vec::new()));
     let nulls = const_col(LogicalType::Null, ScalarValue::Null, 2);
     let merged = merge_and_promote(&nulls, &empty_dict, NumericDriftMode::Sql3vl);
@@ -603,14 +530,15 @@ fn subtree_encoder_wide_dedup_and_dead_subtree_skip() {
 
         let (mut meta, mut val) = (Vec::new(), Vec::new());
         assert!(enc.finish_into(&mut meta, &mut val));
-        let VariantRef::Object(obj) = VariantRef::decode(&meta, &val).unwrap() else {
-            panic!("expected Object");
+        let vref = VariantRef::decode(&meta, &val);
+        let Some(VariantRef::Object(obj)) = vref else {
+            panic!("expected Object")
         };
         assert_eq!(obj.len(), 32);
         if keep_first {
             assert!(matches!(obj.get(b"k05"), Some(VariantRef::Array(a)) if a.len() == 20));
         } else {
-            assert!(matches!(obj.get(b"k05"), Some(VariantRef::Int16(777))));
+            assert_obj_i64(vref, b"k05", 777);
             assert!(enc.val_slab.len() <= val.len() + 4);
         }
     }

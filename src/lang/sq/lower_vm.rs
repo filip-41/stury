@@ -9,8 +9,8 @@ use alloc::{vec, vec::Vec};
 
 use crate::ir::{
     AggregateSpec, EvalDialect, FACT_ATTR, Instr, JqBinOp, JqEmbedSpec, JqFuncMeta, JqProgram, Op,
-    STEP_OPT, SqFastCheckSpec, SqFastMsgPart, SqGroupSpec, SqPatternKind, SqPatternSpec,
-    SqPrimType, SqSortDir, SqSpecs, SqStructPat, SqTypeSpec, SqWindowSpec,
+    STEP_OPT, SqFastCheckSpec, SqFastMsgPart, SqGroupSpec, SqPatternKind, SqPatternSpec, SqSortDir,
+    SqSpecs, SqStructPat, SqTypeSpec, SqWindowSpec,
 };
 use crate::model::columnar::ScalarValue;
 
@@ -222,7 +222,6 @@ impl<'a> VmCompiler<'a> {
             num_params,
             num_locals: num_params,
             num_accs: 0,
-            capture_depth: 0,
         });
         fid
     }
@@ -246,49 +245,28 @@ impl<'a> VmCompiler<'a> {
         }
     }
 
+    fn cur_locals_mut(&mut self) -> &mut BTreeMap<String, (u16, bool)> {
+        self.frames.last_mut().unwrap().locals.last_mut().unwrap()
+    }
+
     fn bind_local(&mut self, name: String, slot: u16) {
-        self.frames
-            .last_mut()
-            .unwrap()
-            .locals
-            .last_mut()
-            .unwrap()
-            .insert(name, (slot, false));
+        self.cur_locals_mut().insert(name, (slot, false));
     }
 
     fn cur_block_slot(&mut self, name: &str) -> u16 {
-        self.frames
-            .last()
-            .unwrap()
-            .locals
-            .last()
-            .unwrap()
+        self.cur_locals_mut()
             .get(name)
             .map(|&(s, _)| s)
             .unwrap_or_else(|| self.alloc_local(String::from(name)))
     }
 
     fn mark_seq_local(&mut self, name: String) {
-        if let Some(entry) = self
-            .frames
-            .last_mut()
-            .unwrap()
-            .locals
-            .last_mut()
-            .unwrap()
-            .get_mut(&name)
-        {
+        if let Some(entry) = self.cur_locals_mut().get_mut(&name) {
             entry.1 = true;
             return;
         }
         let s = self.alloc_temp();
-        self.frames
-            .last_mut()
-            .unwrap()
-            .locals
-            .last_mut()
-            .unwrap()
-            .insert(name, (s, true));
+        self.cur_locals_mut().insert(name, (s, true));
     }
 
     fn is_seq_local(&self, name: &str) -> bool {
@@ -1019,125 +997,107 @@ impl<'a> VmCompiler<'a> {
         c.op_r(Op::AccStep, acc);
     }
 
+    fn try_compile_stream_agg(&mut self, name: &str, a0: &Expr) -> bool {
+        match name {
+            "first" | "last" => self.compile_stream_fold(
+                a0,
+                ScalarValue::Absent,
+                name == "first",
+                |c, acc, lbl| {
+                    c.op_r(Op::AccStep, acc);
+                    if let Some(l) = lbl {
+                        c.op_r(Op::Break, l);
+                    }
+                },
+                Self::fold_acc_load,
+            ),
+            "count" => self.compile_stream_fold(
+                a0,
+                ScalarValue::Int64(0),
+                false,
+                |c, acc, _| {
+                    c.op(Op::Pop);
+                    let _ = c.inc_acc(acc);
+                },
+                Self::fold_acc_load,
+            ),
+            "sum" => self.compile_stream_fold(
+                a0,
+                ScalarValue::Absent,
+                false,
+                |c, acc, _| Self::fold_step_builtin(c, acc, "__sq_sum_step"),
+                |c, acc| {
+                    c.op_r(Op::AccLoad, acc);
+                    c.builtin("__sq_sum_fin", 1);
+                },
+            ),
+            "min" | "max" => {
+                let bi = if name == "min" {
+                    "__sq_min_step"
+                } else {
+                    "__sq_max_step"
+                };
+                self.compile_stream_fold(
+                    a0,
+                    ScalarValue::Null,
+                    false,
+                    |c, acc, _| Self::fold_step_builtin(c, acc, bi),
+                    Self::fold_acc_load,
+                );
+            }
+            "avg" | "mean" => {
+                let cnt_acc = self.acc_init(ScalarValue::Int64(0));
+                self.compile_stream_fold(
+                    a0,
+                    ScalarValue::Float64(0.0),
+                    false,
+                    |c, sum_acc, _| {
+                        let item = c.store_temp();
+                        c.op_r(Op::AccLoad, sum_acc);
+                        c.load(item);
+                        c.k_str(name);
+                        c.builtin("__sq_avg_step", 3);
+                        let j_skip2 = c.j_if_absent();
+                        c.op_r(Op::AccStep, sum_acc);
+                        let _ = c.inc_acc(cnt_acc);
+                        c.patch_here(j_skip2);
+                    },
+                    |c, sum_acc| {
+                        c.op_r(Op::AccLoad, sum_acc);
+                        c.op_r(Op::AccLoad, cnt_acc);
+                        c.builtin("__sq_avg_fin", 2);
+                    },
+                );
+            }
+            "any" | "all" => {
+                let is_any = name == "any";
+                self.compile_stream_fold(
+                    a0,
+                    ScalarValue::Bool(!is_any),
+                    true,
+                    |c, acc, lbl| {
+                        c.builtin("__sq_bool_elem", 1);
+                        if !is_any {
+                            c.op(Op::Not);
+                        }
+                        let j_skip2 = c.op(Op::JumpIfFalse);
+                        c.k(ScalarValue::Bool(is_any));
+                        c.op_r(Op::AccStep, acc);
+                        c.op_r(Op::Break, lbl.unwrap());
+                        c.patch_here(j_skip2);
+                    },
+                    Self::fold_acc_load,
+                );
+            }
+            _ => return false,
+        }
+        true
+    }
+
     fn compile_call(&mut self, callee: &Expr, args: &[Expr]) {
         if let Some(name) = self.resolve_static_call_name(callee) {
-            if args.len() == 1 {
-                let a0 = &args[0];
-                match name.as_str() {
-                    "first" => {
-                        self.compile_stream_fold(
-                            a0,
-                            ScalarValue::Absent,
-                            true,
-                            |c, acc, lbl| {
-                                c.op_r(Op::AccStep, acc);
-                                c.op_r(Op::Break, lbl.unwrap());
-                            },
-                            Self::fold_acc_load,
-                        );
-                        return;
-                    }
-                    "last" => {
-                        self.compile_stream_fold(
-                            a0,
-                            ScalarValue::Absent,
-                            false,
-                            |c, acc, _| {
-                                c.op_r(Op::AccStep, acc);
-                            },
-                            Self::fold_acc_load,
-                        );
-                        return;
-                    }
-                    "count" => {
-                        self.compile_stream_fold(
-                            a0,
-                            ScalarValue::Int64(0),
-                            false,
-                            |c, acc, _| {
-                                c.op(Op::Pop);
-                                let _ = c.inc_acc(acc);
-                            },
-                            Self::fold_acc_load,
-                        );
-                        return;
-                    }
-                    "sum" => {
-                        self.compile_stream_fold(
-                            a0,
-                            ScalarValue::Absent,
-                            false,
-                            |c, acc, _| Self::fold_step_builtin(c, acc, "__sq_sum_step"),
-                            |c, acc| {
-                                c.op_r(Op::AccLoad, acc);
-                                c.builtin("__sq_sum_fin", 1);
-                            },
-                        );
-                        return;
-                    }
-                    "min" | "max" => {
-                        let step_bi = if name == "min" {
-                            "__sq_min_step"
-                        } else {
-                            "__sq_max_step"
-                        };
-                        self.compile_stream_fold(
-                            a0,
-                            ScalarValue::Null,
-                            false,
-                            |c, acc, _| Self::fold_step_builtin(c, acc, step_bi),
-                            Self::fold_acc_load,
-                        );
-                        return;
-                    }
-                    "avg" | "mean" => {
-                        let cnt_acc = self.acc_init(ScalarValue::Int64(0));
-                        self.compile_stream_fold(
-                            a0,
-                            ScalarValue::Float64(0.0),
-                            false,
-                            |c, sum_acc, _| {
-                                let item = c.store_temp();
-                                c.op_r(Op::AccLoad, sum_acc);
-                                c.load(item);
-                                c.k_str(&name);
-                                c.builtin("__sq_avg_step", 3);
-                                let j_skip2 = c.j_if_absent();
-                                c.op_r(Op::AccStep, sum_acc);
-                                let _ = c.inc_acc(cnt_acc);
-                                c.patch_here(j_skip2);
-                            },
-                            |c, sum_acc| {
-                                c.op_r(Op::AccLoad, sum_acc);
-                                c.op_r(Op::AccLoad, cnt_acc);
-                                c.builtin("__sq_avg_fin", 2);
-                            },
-                        );
-                        return;
-                    }
-                    "any" | "all" => {
-                        let is_any = name == "any";
-                        self.compile_stream_fold(
-                            a0,
-                            ScalarValue::Bool(!is_any),
-                            true,
-                            |c, acc, lbl| {
-                                c.builtin("__sq_bool_elem", 1);
-                                if !is_any {
-                                    c.op(Op::Not);
-                                }
-                                let j_skip2 = c.op(Op::JumpIfFalse);
-                                c.k(ScalarValue::Bool(is_any));
-                                c.op_r(Op::AccStep, acc);
-                                c.op_r(Op::Break, lbl.unwrap());
-                                c.patch_here(j_skip2);
-                            },
-                            Self::fold_acc_load,
-                        );
-                        return;
-                    }
-                    _ => {}
-                }
+            if args.len() == 1 && self.try_compile_stream_agg(&name, &args[0]) {
+                return;
             }
             if let Some(&fid) = self.def_ids.get(&name) {
                 let mask = def_seq_mask(&self.def_meta[&name]);
@@ -1397,30 +1357,18 @@ impl<'a> VmCompiler<'a> {
         let user_vars = vars.clone();
         // Evaluate `order_by` / `yield` window columns BEFORE `finalize_rows` and attach them to
         // each row object so sorting and `limit`/`offset` preserve exact per-row window alignment.
-        let mut win_fields: Vec<(usize, String)> = Vec::new();
-        if !post_wins.is_empty() {
-            let mut wcols = Vec::with_capacity(post_wins.len());
-            for (sp, w) in &post_wins {
-                if !win_fields.iter().any(|(s, _)| s == sp) {
-                    let warr = self.compile_window_col(rows, &vars, w);
-                    let wname = alloc::format!("__win_{sp}");
-                    win_fields.push((*sp, wname.clone()));
-                    wcols.push((wname, warr));
-                }
-            }
-            for (wname, _) in &wcols {
-                vars.push(wname.clone());
-            }
-            let idx_acc = self.acc_init(ScalarValue::Int64(0));
+        let (wcols, idx_acc) = self.eval_window_cols(rows, &vars, &post_wins);
+        let win_fields: Vec<(usize, String)> = wcols
+            .iter()
+            .map(|&(sp, _)| (sp, alloc::format!("__win_{sp}")))
+            .collect();
+        if let Some(ia) = idx_acc {
+            vars.extend(win_fields.iter().map(|(_, n)| n.clone()));
             self.collect_fork_into(rows, |c| {
                 c.iter_rows(rows, &user_vars);
-                let i_slot = c.inc_acc(idx_acc);
-                for (wname, warr) in &wcols {
-                    c.load(*warr);
-                    c.load(i_slot);
-                    c.op(Op::Index);
-                    c.store_local(wname.clone());
-                }
+                c.for_each_window_elem(ia, &wcols, |c, idx, _| {
+                    c.store_local(win_fields[idx].1.clone());
+                });
                 c.pack_row_obj(&vars);
             });
         }
@@ -1473,15 +1421,35 @@ impl<'a> VmCompiler<'a> {
         self.patch_here(j_done);
     }
 
-    fn finalize_rows(
+    fn eval_window_cols(
         &mut self,
         rows: u16,
         vars: &[String],
-        order_by: &[OrderKey],
-        off: Option<u16>,
-        lim: Option<u16>,
+        wins: &[(usize, &WindowExpr)],
+    ) -> (Vec<(usize, u16)>, Option<u16>) {
+        let mut wcols: Vec<(usize, u16)> = Vec::with_capacity(wins.len());
+        for &(sp, w) in wins {
+            if !wcols.iter().any(|&(s, _)| s == sp) {
+                wcols.push((sp, self.compile_window_col(rows, vars, w)));
+            }
+        }
+        let idx_acc = (!wcols.is_empty()).then(|| self.acc_init(ScalarValue::Int64(0)));
+        (wcols, idx_acc)
+    }
+
+    fn for_each_window_elem(
+        &mut self,
+        idx_acc: u16,
+        wcols: &[(usize, u16)],
+        mut f: impl FnMut(&mut Self, usize, usize),
     ) {
-        self.finalize_rows_with_wins(rows, vars, &[], order_by, off, lim);
+        let i_slot = self.inc_acc(idx_acc);
+        for (idx, &(sp, warr)) in wcols.iter().enumerate() {
+            self.load(warr);
+            self.load(i_slot);
+            self.op(Op::Index);
+            f(self, idx, sp);
+        }
     }
 
     fn finalize_rows_with_wins(
@@ -1619,23 +1587,15 @@ impl<'a> VmCompiler<'a> {
         }
         let mut cl_wins = Vec::new();
         collect_clause_windows(cl, &mut cl_wins);
-        let wcols: Vec<(usize, u16)> = cl_wins
-            .iter()
-            .map(|(sp, w)| (*sp, self.compile_window_col(rows, vars, w)))
-            .collect();
-        let idx_acc = (!wcols.is_empty()).then(|| self.acc_init(ScalarValue::Int64(0)));
+        let (wcols, idx_acc) = self.eval_window_cols(rows, vars, &cl_wins);
         self.collect_fork_into(rows, |c| {
             c.iter_rows(rows, vars);
             let saved = idx_acc.map(|ia| {
-                let i_slot = c.inc_acc(ia);
                 let s = core::mem::take(&mut c.win_slots);
-                for &(sp, warr) in &wcols {
-                    c.load(warr);
-                    c.load(i_slot);
-                    c.op(Op::Index);
+                c.for_each_window_elem(ia, &wcols, |c, _, sp| {
                     let ws = c.store_temp();
                     c.win_slots.insert(sp, ws);
-                }
+                });
                 s
             });
             c.compile_streaming_clause(cl);
@@ -1786,7 +1746,7 @@ impl<'a> VmCompiler<'a> {
             c.pack_row_obj(&g_vars);
         });
 
-        self.finalize_rows(grows, &g_vars, &gb.order_by, off_s, lim_s);
+        self.finalize_rows_with_wins(grows, &g_vars, &[], &gb.order_by, off_s, lim_s);
 
         self.in_block(|c| {
             c.iter_rows(grows, &g_vars);
@@ -2164,17 +2124,7 @@ fn lower_fields(fields: &[ShapeField], open: bool, pool: &mut Vec<SqTypeSpec>) -
 
 fn lower_type_expr(ty: &TypeExpr, pool: &mut Vec<SqTypeSpec>) -> u32 {
     let spec = match ty {
-        TypeExpr::Prim(p) => SqTypeSpec::Prim(match p {
-            PrimType::Bool => SqPrimType::Bool,
-            PrimType::Int => SqPrimType::Int,
-            PrimType::Float => SqPrimType::Float,
-            PrimType::Number => SqPrimType::Number,
-            PrimType::String => SqPrimType::String,
-            PrimType::Bytes => SqPrimType::Bytes,
-            PrimType::Date => SqPrimType::Date,
-            PrimType::Time => SqPrimType::Time,
-            PrimType::DateTime => SqPrimType::DateTime,
-        }),
+        TypeExpr::Prim(p) => SqTypeSpec::Prim(*p),
         TypeExpr::Any | TypeExpr::Seq => SqTypeSpec::Any,
         TypeExpr::Named { alias, name } => SqTypeSpec::Named(
             alias

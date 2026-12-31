@@ -289,6 +289,52 @@ fn parse_bool_str(s: &str) -> Option<bool> {
     }
 }
 
+#[inline(always)]
+fn seq_exactness(target: SeqTarget, expected: SeqTarget, is_exact: bool) -> Exactness {
+    if target != expected {
+        Exactness::Lax
+    } else if is_exact {
+        Exactness::Exact
+    } else {
+        Exactness::Strict
+    }
+}
+
+fn validate_py_temporal_str<'py>(
+    obj: &Bound<'py, PyAny>,
+    py: Python<'py>,
+    cls: &Bound<'py, PyAny>,
+    is_strict: bool,
+    err_code: &'static str,
+    parse: fn(Python<'py>, &str) -> Result<Bound<'py, PyAny>, &'static str>,
+) -> TemporalMatch<'py> {
+    if obj.is_instance(cls)? {
+        return Ok(Ok(Some(ValidationMatch::exact(obj.clone()))));
+    }
+    if !is_strict && let Ok(s) = obj.cast::<PyString>() {
+        return Ok(match parse(py, &s.to_cow()?) {
+            Ok(v) => Ok(Some(ValidationMatch::lax(v))),
+            Err(m) => Err((err_code, m)),
+        });
+    }
+    Ok(Ok(None))
+}
+
+fn validate_cap_temporal_str<'py>(
+    val: &CapturedVal,
+    py: Python<'py>,
+    err_code: &'static str,
+    parse: fn(Python<'py>, &str) -> Result<Bound<'py, PyAny>, &'static str>,
+) -> TemporalMatch<'py> {
+    let CapturedVal::Str(s) = val else {
+        return Ok(Ok(None));
+    };
+    Ok(match parse(py, s) {
+        Ok(v) => Ok(Some(ValidationMatch::strict(v))),
+        Err(m) => Err((err_code, m)),
+    })
+}
+
 impl<'py> ValInput<'py> for Bound<'py, PyAny> {
     const KIND: InputKind = InputKind::Python;
     type Item<'a>
@@ -524,114 +570,85 @@ impl<'py> ValInput<'py> for Bound<'py, PyAny> {
 
     fn validate_date(&self, py: Python<'py>, is_strict: bool) -> TemporalMatch<'py> {
         let dt = cached_import(py, &DATETIME_MOD, "datetime", None)?;
-        let dt_cls = dt.getattr("datetime")?;
-        let date_cls = dt.getattr("date")?;
         // Check `datetime` strictly BEFORE `date`!
-        if self.is_instance(&dt_cls)? {
-            if is_strict {
-                return Ok(Ok(None));
-            }
-            return Ok(Ok(Some(ValidationMatch::lax(self.call_method0("date")?))));
+        if self.is_instance(&dt.getattr("datetime")?)? {
+            return if is_strict {
+                Ok(Ok(None))
+            } else {
+                Ok(Ok(Some(ValidationMatch::lax(self.call_method0("date")?))))
+            };
         }
-        if self.is_instance(&date_cls)? {
-            return Ok(Ok(Some(ValidationMatch::exact(self.clone()))));
-        }
-        if !is_strict && let Ok(s) = self.cast::<PyString>() {
-            return Ok(match parse_date_py(py, &s.to_cow()?) {
-                Ok(d) => Ok(Some(ValidationMatch::lax(d))),
-                Err(m) => Err(("date_from_datetime_parsing", m)),
-            });
-        }
-        Ok(Ok(None))
+        validate_py_temporal_str(
+            self,
+            py,
+            &dt.getattr("date")?,
+            is_strict,
+            "date_from_datetime_parsing",
+            parse_date_py,
+        )
     }
 
     fn validate_datetime(&self, ctx: &ValCtx<'_, 'py>, is_strict: bool) -> TemporalMatch<'py> {
-        let py = ctx.py;
-        let dt = cached_import(py, &DATETIME_MOD, "datetime", None)?;
-        let dt_cls = dt.getattr("datetime")?;
-        if self.is_instance(&dt_cls)? {
-            return Ok(Ok(Some(ValidationMatch::exact(self.clone()))));
-        }
-        if !is_strict && let Ok(s) = self.cast::<PyString>() {
-            return Ok(match parse_datetime_py(py, &s.to_cow()?) {
-                Ok(d) => Ok(Some(ValidationMatch::lax(d))),
-                Err(m) => Err(("datetime_from_date_parsing", m)),
-            });
-        }
-        Ok(Ok(None))
+        let dt = cached_import(ctx.py, &DATETIME_MOD, "datetime", None)?;
+        validate_py_temporal_str(
+            self,
+            ctx.py,
+            &dt.getattr("datetime")?,
+            is_strict,
+            "datetime_from_date_parsing",
+            parse_datetime_py,
+        )
     }
 
     fn validate_time(&self, py: Python<'py>, is_strict: bool) -> TemporalMatch<'py> {
         let dt = cached_import(py, &DATETIME_MOD, "datetime", None)?;
-        let time_cls = dt.getattr("time")?;
-        if self.is_instance(&time_cls)? {
-            return Ok(Ok(Some(ValidationMatch::exact(self.clone()))));
-        }
-        if !is_strict && let Ok(s) = self.cast::<PyString>() {
-            return Ok(match parse_time_py(py, &s.to_cow()?) {
-                Ok(t) => Ok(Some(ValidationMatch::lax(t))),
-                Err(m) => Err(("time_parsing", m)),
-            });
-        }
-        Ok(Ok(None))
+        validate_py_temporal_str(
+            self,
+            py,
+            &dt.getattr("time")?,
+            is_strict,
+            "time_parsing",
+            parse_time_py,
+        )
     }
 
     fn validate_timedelta(&self, py: Python<'py>, is_strict: bool) -> TemporalMatch<'py> {
-        let dt = cached_import(py, &DATETIME_MOD, "datetime", None)?;
-        let td_cls = dt.getattr("timedelta")?;
-        if self.is_instance(&td_cls)? {
-            return Ok(Ok(Some(ValidationMatch::exact(self.clone()))));
-        }
-        if !is_strict {
-            if let Ok(s) = self.cast::<PyString>() {
-                return Ok(match parse_timedelta_str(py, &s.to_cow()?) {
-                    Ok(td) => Ok(Some(ValidationMatch::lax(td))),
-                    Err(m) => Err(("time_delta_parsing", m)),
-                });
-            }
-            if !self.is_instance_of::<PyBool>()
-                && (self.is_instance_of::<PyInt>() || self.is_instance_of::<PyFloat>())
+        let td_cls = cached_import(py, &DATETIME_MOD, "datetime", None)?.getattr("timedelta")?;
+        match validate_py_temporal_str(
+            self,
+            py,
+            &td_cls,
+            is_strict,
+            "time_delta_parsing",
+            parse_timedelta_str,
+        )? {
+            Ok(None)
+                if !is_strict
+                    && !self.is_instance_of::<PyBool>()
+                    && (self.is_instance_of::<PyInt>() || self.is_instance_of::<PyFloat>()) =>
             {
                 let td = self
                     .extract::<f64>()
                     .ok()
                     .filter(|secs| secs.is_finite())
                     .and_then(|secs| td_cls.call1((0, secs)).ok());
-                return Ok(match td {
+                Ok(match td {
                     Some(td) => Ok(Some(ValidationMatch::lax(td))),
                     None => Err(("time_delta_parsing", "Input should be a valid duration")),
-                });
+                })
             }
+            other => Ok(other),
         }
-        Ok(Ok(None))
     }
 
     fn validate_uuid(&self, py: Python<'py>, is_strict: bool) -> TemporalMatch<'py> {
         let cls = cached_import(py, &UUID_CLS, "uuid", Some("UUID"))?;
-        if self.is_instance(&cls)? {
-            return Ok(Ok(Some(ValidationMatch::exact(self.clone()))));
-        }
-        if !is_strict && let Ok(s) = self.cast::<PyString>() {
-            return Ok(match parse_uuid_py(py, &s.to_cow()?) {
-                Ok(u) => Ok(Some(ValidationMatch::lax(u))),
-                Err(m) => Err(("uuid_parsing", m)),
-            });
-        }
-        Ok(Ok(None))
+        validate_py_temporal_str(self, py, &cls, is_strict, "uuid_parsing", parse_uuid_py)
     }
 
     fn validate_path(&self, py: Python<'py>, is_strict: bool) -> TemporalMatch<'py> {
         let pure = cached_import(py, &PURE_PATH_CLS, "pathlib", Some("PurePath"))?;
-        if self.is_instance(&pure)? {
-            return Ok(Ok(Some(ValidationMatch::exact(self.clone()))));
-        }
-        if !is_strict && let Ok(s) = self.cast::<PyString>() {
-            return Ok(match parse_path_py(py, &s.to_cow()?) {
-                Ok(p) => Ok(Some(ValidationMatch::lax(p))),
-                Err(m) => Err(("path_type", m)),
-            });
-        }
-        Ok(Ok(None))
+        validate_py_temporal_str(self, py, &pure, is_strict, "path_type", parse_path_py)
     }
 
     fn matches_literal(&self, lv: &LiteralValue) -> bool {
@@ -664,55 +681,41 @@ impl<'py> ValInput<'py> for Bound<'py, PyAny> {
 
     fn as_seq_items<'a>(&'a self, target: SeqTarget) -> Option<(Vec<Self::Item<'a>>, Exactness)> {
         if let Ok(list) = self.cast::<PyList>() {
-            let ex = match target {
-                SeqTarget::List => {
-                    if self.is_exact_instance_of::<PyList>() {
-                        Exactness::Exact
-                    } else {
-                        Exactness::Strict
-                    }
-                }
-                SeqTarget::Tuple | SeqTarget::Set | SeqTarget::FrozenSet => Exactness::Lax,
-            };
-            return Some((list.iter().map(OwnedItem).collect(), ex));
+            return Some((
+                list.iter().map(OwnedItem).collect(),
+                seq_exactness(
+                    target,
+                    SeqTarget::List,
+                    self.is_exact_instance_of::<PyList>(),
+                ),
+            ));
         }
         if let Ok(tup) = self.cast::<PyTuple>() {
-            let ex = match target {
-                SeqTarget::Tuple => {
-                    if self.is_exact_instance_of::<PyTuple>() {
-                        Exactness::Exact
-                    } else {
-                        Exactness::Strict
-                    }
-                }
-                SeqTarget::List | SeqTarget::Set | SeqTarget::FrozenSet => Exactness::Lax,
-            };
-            return Some((tup.iter().map(OwnedItem).collect(), ex));
+            return Some((
+                tup.iter().map(OwnedItem).collect(),
+                seq_exactness(
+                    target,
+                    SeqTarget::Tuple,
+                    self.is_exact_instance_of::<PyTuple>(),
+                ),
+            ));
         }
         if matches!(target, SeqTarget::Set | SeqTarget::FrozenSet) {
             if let Ok(set) = self.cast::<PySet>() {
-                let ex = if target == SeqTarget::Set {
-                    if self.is_exact_instance_of::<PySet>() {
-                        Exactness::Exact
-                    } else {
-                        Exactness::Strict
-                    }
-                } else {
-                    Exactness::Lax
-                };
-                return Some((set.iter().map(OwnedItem).collect(), ex));
+                return Some((
+                    set.iter().map(OwnedItem).collect(),
+                    seq_exactness(target, SeqTarget::Set, self.is_exact_instance_of::<PySet>()),
+                ));
             }
             if let Ok(fset) = self.cast::<PyFrozenSet>() {
-                let ex = if target == SeqTarget::FrozenSet {
-                    if self.is_exact_instance_of::<PyFrozenSet>() {
-                        Exactness::Exact
-                    } else {
-                        Exactness::Strict
-                    }
-                } else {
-                    Exactness::Lax
-                };
-                return Some((fset.iter().map(OwnedItem).collect(), ex));
+                return Some((
+                    fset.iter().map(OwnedItem).collect(),
+                    seq_exactness(
+                        target,
+                        SeqTarget::FrozenSet,
+                        self.is_exact_instance_of::<PyFrozenSet>(),
+                    ),
+                ));
             }
         }
         None
@@ -994,52 +997,37 @@ impl<'py> ValInput<'py> for CapturedVal {
     }
 
     fn validate_date(&self, py: Python<'py>, _is_strict: bool) -> TemporalMatch<'py> {
-        match self {
-            Self::Date32(d) => Ok(Ok(Some(ValidationMatch::exact(date32_to_py(py, *d)?)))),
-            Self::Str(s) => Ok(match parse_date_py(py, s) {
-                Ok(d) => Ok(Some(ValidationMatch::strict(d))),
-                Err(m) => Err(("date_from_datetime_parsing", m)),
-            }),
-            _ => Ok(Ok(None)),
+        if let Self::Date32(d) = self {
+            return Ok(Ok(Some(ValidationMatch::exact(date32_to_py(py, *d)?))));
         }
+        validate_cap_temporal_str(self, py, "date_from_datetime_parsing", parse_date_py)
     }
 
     fn validate_datetime(&self, ctx: &ValCtx<'_, 'py>, _is_strict: bool) -> TemporalMatch<'py> {
-        let py = ctx.py;
-        match self {
-            Self::Timestamp64 { ticks, tz_id, unit } => {
-                let tz_name = ctx.tz_table.and_then(|t| t.resolve(*tz_id));
-                Ok(Ok(Some(ValidationMatch::exact(ts64_to_py(
-                    py, *ticks, *tz_id, *unit, tz_name,
-                )?))))
-            }
-            Self::Str(s) => Ok(match parse_datetime_py(py, s) {
-                Ok(d) => Ok(Some(ValidationMatch::strict(d))),
-                Err(m) => Err(("datetime_from_date_parsing", m)),
-            }),
-            _ => Ok(Ok(None)),
+        if let Self::Timestamp64 { ticks, tz_id, unit } = self {
+            let tz_name = ctx.tz_table.and_then(|t| t.resolve(*tz_id));
+            return Ok(Ok(Some(ValidationMatch::exact(ts64_to_py(
+                ctx.py, *ticks, *tz_id, *unit, tz_name,
+            )?))));
         }
+        validate_cap_temporal_str(
+            self,
+            ctx.py,
+            "datetime_from_date_parsing",
+            parse_datetime_py,
+        )
     }
 
     fn validate_time(&self, py: Python<'py>, _is_strict: bool) -> TemporalMatch<'py> {
-        match self {
-            Self::Str(s) => Ok(match parse_time_py(py, s) {
-                Ok(t) => Ok(Some(ValidationMatch::strict(t))),
-                Err(m) => Err(("time_parsing", m)),
-            }),
-            _ => Ok(Ok(None)),
-        }
+        validate_cap_temporal_str(self, py, "time_parsing", parse_time_py)
     }
 
     fn validate_timedelta(&self, py: Python<'py>, is_strict: bool) -> TemporalMatch<'py> {
+        if matches!(self, Self::Str(_)) {
+            return validate_cap_temporal_str(self, py, "time_delta_parsing", parse_timedelta_str);
+        }
         let dt = cached_import(py, &DATETIME_MOD, "datetime", None)?;
         let res = match self {
-            Self::Str(s) => {
-                return Ok(match parse_timedelta_str(py, s) {
-                    Ok(td) => Ok(Some(ValidationMatch::strict(td))),
-                    Err(m) => Err(("time_delta_parsing", m)),
-                });
-            }
             Self::Int(n) if !is_strict => dt.getattr("timedelta")?.call1((0, *n)).ok(),
             Self::Uint(n) if !is_strict => dt.getattr("timedelta")?.call1((0, *n)).ok(),
             Self::Float(f) if !is_strict && f.is_finite() => {
@@ -1060,23 +1048,11 @@ impl<'py> ValInput<'py> for CapturedVal {
     }
 
     fn validate_uuid(&self, py: Python<'py>, _is_strict: bool) -> TemporalMatch<'py> {
-        match self {
-            Self::Str(s) => Ok(match parse_uuid_py(py, s) {
-                Ok(u) => Ok(Some(ValidationMatch::strict(u))),
-                Err(m) => Err(("uuid_parsing", m)),
-            }),
-            _ => Ok(Ok(None)),
-        }
+        validate_cap_temporal_str(self, py, "uuid_parsing", parse_uuid_py)
     }
 
     fn validate_path(&self, py: Python<'py>, _is_strict: bool) -> TemporalMatch<'py> {
-        match self {
-            Self::Str(s) => Ok(match parse_path_py(py, s) {
-                Ok(p) => Ok(Some(ValidationMatch::strict(p))),
-                Err(m) => Err(("path_type", m)),
-            }),
-            _ => Ok(Ok(None)),
-        }
+        validate_cap_temporal_str(self, py, "path_type", parse_path_py)
     }
 
     fn matches_literal(&self, lv: &LiteralValue) -> bool {

@@ -945,12 +945,15 @@ mod config {
     type KvSepStyle = (Option<&'static [u8]>, Vec<u8>, Vec<u8>);
 
     /// Adaptive linear-to-hash key index that promotes to [`NameIndex`] past [`LINEAR_NAME_LIMIT`].
+    #[derive(Default)]
     pub(crate) struct AdaptiveNameIndex(Option<NameIndex>);
     impl AdaptiveNameIndex {
         crate_helpers!(
             #[inline] fn new() -> Self = Self(None);
-            #[inline] fn find<'a>(&self, len: usize, key: &[u8], get: impl Fn(usize) -> &'a [u8]) -> Option<usize> = match &self.0 { Some(ni) => ni.find(key, |i| get(i as usize)).map(|i| i as usize), None => (0..len).find(|&i| get(i) == key) };
-            #[inline] fn record<'a>(&mut self, new_len: usize, get: impl Fn(usize) -> &'a [u8]) = if let Some(ref mut ni) = self.0 { if new_len * 2 > ni.len() { *ni = NameIndex::build(0, new_len, |i| get(i as usize)); } else { ni.insert_slot((new_len - 1) as u32, get(new_len - 1)); } } else if new_len > LINEAR_NAME_LIMIT { self.0 = Some(NameIndex::build(0, new_len, |i| get(i as usize))); };
+            #[inline] fn find_from<'a>(&self, start: usize, len: usize, key: &[u8], get: impl Fn(usize) -> &'a [u8]) -> Option<usize> = match &self.0 { Some(ni) => ni.find(key, |i| get(i as usize)).map(|i| i as usize), None => (start..len).find(|&i| get(i) == key) };
+            #[inline] fn find<'a>(&self, len: usize, key: &[u8], get: impl Fn(usize) -> &'a [u8]) -> Option<usize> = self.find_from(0, len, key, get);
+            #[inline] fn record_from<'a>(&mut self, start: usize, new_len: usize, get: impl Fn(usize) -> &'a [u8]) = { let n = new_len - start; if let Some(ref mut ni) = self.0 { if n * 2 > ni.len() { *ni = NameIndex::build(start, new_len, |i| get(i as usize)); } else { ni.insert_slot((new_len - 1) as u32, get(new_len - 1)); } } else if n > LINEAR_NAME_LIMIT { self.0 = Some(NameIndex::build(start, new_len, |i| get(i as usize))); } };
+            #[inline] fn record<'a>(&mut self, new_len: usize, get: impl Fn(usize) -> &'a [u8]) = self.record_from(0, new_len, get);
         );
     }
 

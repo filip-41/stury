@@ -968,59 +968,48 @@ mod tests {
             NavOp::Filter(NavPred::AttrMatch { name, .. }) if name.ns_any && name.ascii_ci
         ));
 
-        // Balanced reduction avoids stack overflow on 50k items inside `:is(...)`.
-        let mut big = String::with_capacity(100_016);
-        big.push_str(":is(a");
-        for _ in 1..50_000 {
-            big.push_str(",a");
+        // Balanced reduction avoids stack overflow on 50k items in `:is()`, compound preds, and `:has()`.
+        for (prefix, rep, count, label) in [
+            (":is(a", ",a", 49_999, "50k :is()"),
+            (":is(div", ".a", 50_000, "50k compound preds"),
+            (":has(a", ",a", 49_999, "50k :has()"),
+        ] {
+            let mut big = String::with_capacity(prefix.len() + rep.len() * count + 1);
+            big.push_str(prefix);
+            for _ in 0..count {
+                big.push_str(rep);
+            }
+            big.push(')');
+            assert!(!compile(&big).expect(label).ops.is_empty(), "{label}");
         }
-        big.push(')');
-        let big_plan = compile(&big).expect("50k :is() must compile without stack overflow");
-        assert!(!big_plan.ops.is_empty());
-
-        // Balanced folding in `compound_to_pred` and `:has(...)`.
-        let mut big_compound = String::with_capacity(100_016);
-        big_compound.push_str(":is(div");
-        for _ in 0..50_000 {
-            big_compound.push_str(".a");
-        }
-        big_compound.push(')');
-        let big_compound_plan =
-            compile(&big_compound).expect("50k compound preds must compile without stack overflow");
-        assert!(!big_compound_plan.ops.is_empty());
-
-        let mut big_has = String::with_capacity(100_016);
-        big_has.push_str(":has(a");
-        for _ in 1..50_000 {
-            big_has.push_str(",a");
-        }
-        big_has.push(')');
-        let big_has_plan =
-            compile(&big_has).expect("50k :has() items must compile without stack overflow");
-        assert!(!big_has_plan.ops.is_empty());
     }
 
     #[test]
     fn split_css_trailing_embeds_skips_matches_regex_literals() {
-        let (sel, embeds) = split_css_trailing_embeds("section:matches(/a\\/*b/) ~jq{.}", 16)
-            .expect("escaped slash and comment-like sequence inside :matches regex");
-        assert_eq!(sel, "section:matches(/a\\/*b/)");
-        assert_eq!(embeds.len(), 1);
-
-        let (sel, embeds) = split_css_trailing_embeds("section:matches(/a/*b/) ~jq{.}", 16)
-            .expect("comment-like sequence inside :matches regex");
-        assert_eq!(sel, "section:matches(/a/*b/)");
-        assert_eq!(embeds.len(), 1);
-
-        let (sel, embeds) =
-            split_css_trailing_embeds("section:matches(/*note*/ /don't/) ~jq{.}", 16)
-                .expect("comment and quote inside :matches regex");
-        assert_eq!(sel, "section:matches(/*note*/ /don't/)");
-        assert_eq!(embeds.len(), 1);
-
-        let (sel, embeds) = split_css_trailing_embeds("section:matches(/*c*/ /foo) ~jq{bar}/)", 16)
-            .expect("comment, paren, and embed-like sequence inside :matches regex");
-        assert_eq!(sel, "section:matches(/*c*/ /foo) ~jq{bar}/)");
-        assert!(embeds.is_empty());
+        for (src, want_sel, want_n) in [
+            (
+                r"section:matches(/a\/*b/) ~jq{.}",
+                r"section:matches(/a\/*b/)",
+                1,
+            ),
+            (
+                "section:matches(/a/*b/) ~jq{.}",
+                "section:matches(/a/*b/)",
+                1,
+            ),
+            (
+                "section:matches(/*note*/ /don't/) ~jq{.}",
+                "section:matches(/*note*/ /don't/)",
+                1,
+            ),
+            (
+                "section:matches(/*c*/ /foo) ~jq{bar}/)",
+                "section:matches(/*c*/ /foo) ~jq{bar}/)",
+                0,
+            ),
+        ] {
+            let (sel, embeds) = split_css_trailing_embeds(src, 16).expect(src);
+            assert_eq!((sel, embeds.len()), (want_sel, want_n), "{src}");
+        }
     }
 }

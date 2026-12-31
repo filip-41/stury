@@ -19,6 +19,10 @@
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
+use crate::common::columnar::{
+    col_bool, col_bytes_view as make_string_col, col_const, col_dict_u16, col_dict_u32, col_f64,
+    col_i64, col_u64, col_utf8,
+};
 use crate::common::mocks::{CountingReadAt, FlagCancel};
 
 use stury::formats::sty::{
@@ -41,41 +45,6 @@ use stury::model::write::FormatBatchWriter;
 
 fn dense_batch(cols: Vec<ColumnVector<'static>>, raw_len: usize, seq: u64) -> VectorBatch<'static> {
     VectorBatch::dense(cols, raw_len, seq)
-}
-
-fn make_string_col(ty: LogicalType, items: &[Option<&[u8]>]) -> ColumnVector<'static> {
-    let mut views = Vec::with_capacity(items.len());
-    let mut backing = Vec::new();
-    let mut validity = ValidityBitmap::all_valid(items.len());
-    let mut any_null = false;
-    for (i, item) in items.iter().enumerate() {
-        match item {
-            Some(b) => {
-                if let Some(sv) = StringView::try_new_inline(b) {
-                    views.push(sv);
-                } else {
-                    let off = backing.len() as u32;
-                    backing.extend_from_slice(b);
-                    views.push(StringView::new_outline(b, 0, off));
-                }
-            }
-            None => {
-                any_null = true;
-                validity.set_null(i);
-                views.push(StringView::EMPTY);
-            }
-        }
-    }
-    let buffers = if backing.is_empty() {
-        BufferBackingList::Empty
-    } else {
-        BufferBackingList::One(BufferBacking::from_vec(backing))
-    };
-    ColumnVector::with_validity(
-        ty,
-        ColumnData::StringView { views, buffers },
-        any_null.then_some(validity),
-    )
 }
 
 fn make_shredded_variant_col(
@@ -236,14 +205,8 @@ fn roundtrip_all_column_data_variants_and_codecs() {
         Some(i32_valid),
         Some(Box::new(i32_absent)),
     );
-    let col_i64 = ColumnVector::new(
-        LogicalType::Int64,
-        ColumnData::FlatI64((0..n as i64).map(|i| 1_000_000_000 + i * 17).collect()),
-    );
-    let col_u64 = ColumnVector::new(
-        LogicalType::UInt64,
-        ColumnData::FlatU64((0..n as u64).map(|i| u64::MAX - i * 11).collect()),
-    );
+    let col_i64 = col_i64((0..n as i64).map(|i| 1_000_000_000 + i * 17).collect());
+    let col_u64 = col_u64((0..n as u64).map(|i| u64::MAX - i * 11).collect());
 
     // ALP financial decimals with special IEEE-754 edge bit patterns mixed in!
     let special_bits: [u64; 8] = [
@@ -293,13 +256,10 @@ fn roundtrip_all_column_data_variants_and_codecs() {
             f64::from_bits((exp << 52) | (x & ((1u64 << 52) - 1)))
         })
         .collect();
-    let col_alprd_f64 = ColumnVector::new(LogicalType::Float64, ColumnData::FlatF64(alprd_f64));
+    let col_alprd_f64 = col_f64(alprd_f64);
 
     // Booleans, Utf8 (inline + outline + nulls), Binary, Dictionary.
-    let col_bool = ColumnVector::new(
-        LogicalType::Bool,
-        ColumnData::FlatBool((0..n).map(|i| u8::from(i % 3 == 0)).collect()),
-    );
+    let col_bool = col_bool((0..n).map(|i| i % 3 == 0).collect());
     let utf8_owned: Vec<Option<String>> = (0..n)
         .map(|i| {
             if i % 15 == 0 {
@@ -343,23 +303,11 @@ fn roundtrip_all_column_data_variants_and_codecs() {
     let bin_refs: Vec<Option<&[u8]>> = bin_owned.iter().map(|o| o.as_deref()).collect();
     let col_bin = make_string_col(LogicalType::Binary, &bin_refs);
 
-    let dict_vals = make_string_col(
-        LogicalType::Utf8,
-        &[
-            Some(b"alpha"),
-            Some(b"beta"),
-            Some(b"gamma-outline-dict-entry"),
-        ],
-    );
-    let col_dict = ColumnVector::new(
-        LogicalType::Dict {
-            key_bits: 16,
-            value_type: Box::new(LogicalType::Utf8),
-        },
-        ColumnData::Dictionary {
-            keys: DictKeys::U16((0..n).map(|i| (i % 3) as u16).collect()),
-            values: Arc::new(dict_vals),
-        },
+    let dict_vals =
+        crate::common::columnar::col_utf8(&["alpha", "beta", "gamma-outline-dict-entry"]);
+    let col_dict = col_dict_u16(
+        (0..n).map(|i| (i % 3) as u16).collect(),
+        Arc::new(dict_vals),
     );
 
     // Decimals (all 3 physical widths: 4B, 8B, 16B), Date32, Timestamp64.
@@ -419,10 +367,7 @@ fn roundtrip_all_column_data_variants_and_codecs() {
         LogicalType::List(Box::new(LogicalType::Int64)),
         ColumnData::List {
             offsets: list_offs,
-            values: Box::new(ColumnVector::new(
-                LogicalType::Int64,
-                ColumnData::FlatI64(list_elems),
-            )),
+            values: Box::new(crate::common::columnar::col_i64(list_elems)),
         },
     );
 
@@ -441,10 +386,7 @@ fn roundtrip_all_column_data_variants_and_codecs() {
             fields: vec![
                 (
                     Box::from("a"),
-                    ColumnVector::new(
-                        LogicalType::Int32,
-                        ColumnData::FlatI32((0..n as i32).collect()),
-                    ),
+                    crate::common::columnar::col_i32((0..n as i32).collect()),
                 ),
                 (
                     Box::from("b"),
@@ -455,13 +397,7 @@ fn roundtrip_all_column_data_variants_and_codecs() {
         },
     );
 
-    let col_const = ColumnVector::new(
-        LogicalType::Int64,
-        ColumnData::Constant {
-            value: ScalarValue::Int64(42),
-            len: n,
-        },
-    );
+    let col_const = col_const(LogicalType::Int64, ScalarValue::Int64(42), n);
     let col_variant = make_shredded_variant_col(n, true, 10);
 
     let names = [
@@ -2224,10 +2160,7 @@ fn multi_col_predicate_and_page_zone_map_pruning_soundness() {
 fn stripe_accum_logical_type_compat_and_dict_key_widening() {
     // Batch 0: Decimal(9, 2) + Utf8 + Dict<U16, Utf8>
     // Batch 1: Decimal(9, 4) + Binary(non-UTF8) + Dict<U32, Utf8> (shared dict values)
-    let shared_dict_vals = Arc::new(make_string_col(
-        LogicalType::Utf8,
-        &[Some(b"alpha-shared-dict"), Some(b"beta-shared-dict")],
-    ));
+    let shared_dict_vals = Arc::new(col_utf8(&["alpha-shared-dict", "beta-shared-dict"]));
     let b0 = dense_batch(
         vec![
             ColumnVector::new(
@@ -2237,20 +2170,8 @@ fn stripe_accum_logical_type_compat_and_dict_key_widening() {
                 },
                 ColumnData::FlatI32(vec![100, 250]),
             ),
-            make_string_col(
-                LogicalType::Utf8,
-                &[Some(b"hello-utf8-value"), Some(b"world-utf8-value")],
-            ),
-            ColumnVector::new(
-                LogicalType::Dict {
-                    key_bits: 16,
-                    value_type: Box::new(LogicalType::Utf8),
-                },
-                ColumnData::Dictionary {
-                    keys: DictKeys::U16(vec![0, 1]),
-                    values: Arc::clone(&shared_dict_vals),
-                },
-            ),
+            col_utf8(&["hello-utf8-value", "world-utf8-value"]),
+            col_dict_u16(vec![0, 1], Arc::clone(&shared_dict_vals)),
         ],
         2,
         0,
@@ -2271,16 +2192,7 @@ fn stripe_accum_logical_type_compat_and_dict_key_widening() {
                     Some(b"\x00\x01\xFF\xFE-raw-binary-1"),
                 ],
             ),
-            ColumnVector::new(
-                LogicalType::Dict {
-                    key_bits: 32,
-                    value_type: Box::new(LogicalType::Utf8),
-                },
-                ColumnData::Dictionary {
-                    keys: DictKeys::U32(vec![1, 0]),
-                    values: Arc::clone(&shared_dict_vals),
-                },
-            ),
+            col_dict_u32(vec![1, 0], Arc::clone(&shared_dict_vals)),
         ],
         2,
         1,
@@ -2365,10 +2277,7 @@ fn stripe_accum_logical_type_compat_and_dict_key_widening() {
 #[test]
 fn dictionary_zonemap_nan_count_and_null_dict_slot() {
     // 1. Dictionary<Float64> with 5 repeated NaN rows + 1 outer null + 2 finite rows.
-    let f64_vals = Arc::new(ColumnVector::new(
-        LogicalType::Float64,
-        ColumnData::FlatF64(vec![1.5, f64::NAN, 4.25]),
-    ));
+    let f64_vals = Arc::new(col_f64(vec![1.5, f64::NAN, 4.25]));
     let mut outer_val = ValidityBitmap::all_valid(8);
     outer_val.set_null(3);
     let col_f64_dict = ColumnVector::with_validity(
@@ -2388,16 +2297,7 @@ fn dictionary_zonemap_nan_count_and_null_dict_slot() {
         LogicalType::Utf8,
         &[None, Some(b"mango"), Some(b"zebra")],
     ));
-    let col_small_str_dict = ColumnVector::new(
-        LogicalType::Dict {
-            key_bits: 16,
-            value_type: Box::new(LogicalType::Utf8),
-        },
-        ColumnData::Dictionary {
-            keys: DictKeys::U16(vec![1, 0, 2, 1, 0, 2, 1, 2]),
-            values: small_str_vals,
-        },
-    );
+    let col_small_str_dict = col_dict_u16(vec![1, 0, 2, 1, 0, 2, 1, 2], small_str_vals);
 
     // 3. Large Dictionary<StringView> (vlen > 4096) with a NULL slot inside `values`.
     let mut big_items: Vec<Option<String>> = vec![None];
@@ -2407,16 +2307,7 @@ fn dictionary_zonemap_nan_count_and_null_dict_slot() {
         .map(|o| o.as_deref().map(str::as_bytes))
         .collect();
     let big_str_vals = Arc::new(make_string_col(LogicalType::Utf8, &big_refs));
-    let col_big_str_dict = ColumnVector::new(
-        LogicalType::Dict {
-            key_bits: 16,
-            value_type: Box::new(LogicalType::Utf8),
-        },
-        ColumnData::Dictionary {
-            keys: DictKeys::U16(vec![10, 0, 200, 0, 50, 0, 4100, 10]),
-            values: big_str_vals,
-        },
-    );
+    let col_big_str_dict = col_dict_u16(vec![10, 0, 200, 0, 50, 0, 4100, 10], big_str_vals);
 
     let batch = dense_batch(
         vec![col_f64_dict, col_small_str_dict, col_big_str_dict],

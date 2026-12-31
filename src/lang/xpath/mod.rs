@@ -917,33 +917,25 @@ mod tests {
         assert_eq!(err.kind, CompileErrorKind::Depth);
 
         // Unbound prefix error offset points at `a:b`, not the next token.
-        let ns_err = compile("namespace::a:b").expect_err("unbound prefix must fail");
-        assert_eq!(ns_err.offset, "namespace::".len());
-        let el_err = compile("//a:b/c").expect_err("unbound prefix must fail");
-        assert_eq!(el_err.offset, 2);
+        for (src, want_off) in [("namespace::a:b", "namespace::".len()), ("//a:b/c", 2)] {
+            assert_eq!(compile(src).expect_err(src).offset, want_off, "{src}");
+        }
 
         // `parse_unary` restores depth across sibling operands.
-        let sibling_neg = format!("{}1 + {}1", "-".repeat(100), "-".repeat(100));
-        assert!(compile(&sibling_neg).is_ok());
+        assert!(compile(&format!("{}1 + {}1", "-".repeat(100), "-".repeat(100))).is_ok());
 
         // `self.depth + neg_count` carries into later `|` union branches (both parenthesized and
         // direct inside `parse_unary`'s `|` loop).
-        let union_neg = format!(
-            "{}(a | {}b{})",
-            "-".repeat(120),
-            "(".repeat(16),
-            ")".repeat(16)
-        );
-        let err = compile(&union_neg).expect_err("union branch must hit depth limit");
-        assert_eq!(err.kind, CompileErrorKind::Depth);
-
-        let direct_union_neg = format!(
-            "{}a | {}b{}",
-            "-".repeat(120),
-            "(".repeat(16),
-            ")".repeat(16)
-        );
-        let err = compile(&direct_union_neg).expect_err("direct union branch must hit depth limit");
-        assert_eq!(err.kind, CompileErrorKind::Depth);
+        let (negs, lp, rp) = ("-".repeat(120), "(".repeat(16), ")".repeat(16));
+        for src in [
+            format!("{negs}(a | {lp}b{rp})"),
+            format!("{negs}a | {lp}b{rp}"),
+        ] {
+            assert_eq!(
+                compile(&src).expect_err(&src).kind,
+                CompileErrorKind::Depth,
+                "{src}"
+            );
+        }
     }
 }

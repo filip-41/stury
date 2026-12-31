@@ -133,106 +133,118 @@ fn format_id_aliases_and_header_validation() {
     assert!(SqliteReader::open(OwnedReadAt::from_vec(giant)).is_err());
 }
 
+fn assert_open_err(db: Vec<u8>, needle: Option<&str>) -> String {
+    let err = SqliteReader::open(OwnedReadAt::from_vec(db))
+        .err()
+        .expect("expected SqliteReader::open error");
+    let msg = alloc::format!("{err}");
+    if let Some(sub) = needle {
+        assert!(msg.contains(sub), "expected '{sub}' in: {msg}");
+    }
+    msg
+}
+
+fn push_payloads(
+    builder: &mut SqliteBatchBuilder,
+    tbl: &SqliteTableInfo,
+    proj: &RowProjection,
+    payloads: &[&[u8]],
+) {
+    for &payload in payloads {
+        builder
+            .push_cell(
+                BtreeCellRef {
+                    rowid: None,
+                    payload,
+                },
+                tbl,
+                SqliteEncoding::Utf8,
+                proj,
+            )
+            .unwrap();
+    }
+}
+
+fn ddlless_table() -> SqliteTableInfo {
+    SqliteTableInfo {
+        name: "nosql".into(),
+        root_page: 2,
+        is_internal: false,
+        is_virtual: false,
+        without_rowid: false,
+        strict: false,
+        columns: Vec::new(),
+        rowid_alias_col: None,
+        storage_to_ddl: Vec::new(),
+    }
+}
+
 #[test]
 fn adversarial_corrupt_btree_and_overflow_chains() {
     // Truncated header.
-    assert!(SqliteReader::open(OwnedReadAt::from_vec(b"SQLite format 3\0".to_vec())).is_err());
+    assert_open_err(b"SQLite format 3\0".to_vec(), None);
 
     // OOB cell pointer on page 1.
     let mut oob = minimal_db(512);
-    oob[103..105].copy_from_slice(&1u16.to_be_bytes()); // cell_count = 1
-    oob[105..107].copy_from_slice(&500u16.to_be_bytes()); // content start
-    oob[108..110].copy_from_slice(&511u16.to_be_bytes()); // points to last byte -> truncated
-    assert!(SqliteReader::open(OwnedReadAt::from_vec(oob)).is_err());
+    oob[103..105].copy_from_slice(&1u16.to_be_bytes());
+    oob[105..107].copy_from_slice(&500u16.to_be_bytes());
+    oob[108..110].copy_from_slice(&511u16.to_be_bytes());
+    assert_open_err(oob, None);
 
     // Overlapping cell pointer array and content area.
     let mut overlap = minimal_db(512);
-    overlap[103..105].copy_from_slice(&2u16.to_be_bytes()); // ptr_array_end = 112
-    overlap[105..107].copy_from_slice(&110u16.to_be_bytes()); // overlaps ptr array!
-    assert!(SqliteReader::open(OwnedReadAt::from_vec(overlap)).is_err());
+    overlap[103..105].copy_from_slice(&2u16.to_be_bytes());
+    overlap[105..107].copy_from_slice(&110u16.to_be_bytes());
+    assert_open_err(overlap, None);
 
     // Self-referential interior B-tree page cycle on page 1.
     let mut cycle = minimal_db(512);
     cycle[100] = btree::PAGE_INTERIOR_TABLE;
-    cycle[103..105].copy_from_slice(&0u16.to_be_bytes()); // 0 cells
+    cycle[103..105].copy_from_slice(&0u16.to_be_bytes());
     cycle[105..107].copy_from_slice(&512u16.to_be_bytes());
-    cycle[108..112].copy_from_slice(&1u32.to_be_bytes()); // right_child = page 1!
-    let err = SqliteReader::open(OwnedReadAt::from_vec(cycle))
-        .err()
-        .expect("cycle must error");
-    assert!(alloc::format!("{err}").contains("cycle"), "got: {err}");
+    cycle[108..112].copy_from_slice(&1u32.to_be_bytes());
+    assert_open_err(cycle, Some("cycle"));
 
-    // Overflow chain cycle on page 2 referenced from page 1.
-    let mut ovf = vec![0u8; 1024];
-    ovf[..512].copy_from_slice(&minimal_db(512));
-    ovf[28..32].copy_from_slice(&2u32.to_be_bytes()); // page_count = 2
-    ovf[103..105].copy_from_slice(&1u16.to_be_bytes()); // 1 cell
-    ovf[105..107].copy_from_slice(&120u16.to_be_bytes()); // content start
-    ovf[108..110].copy_from_slice(&120u16.to_be_bytes()); // cell ptr -> 120
-    // Cell at 120: payload_len=540 (> 477 usable-35), rowid=1.
-    // varint(540) = [0x84, 0x1C], varint(1) = [0x01].
-    // For U=512, P=540: M=39, K=39+((540-39)%508)=532>477 -> local=39, remaining=501.
-    // Max possible overflow for 2-page DB is (2-1)*508 = 508 >= 501; page 2 self-cycles on hop 2?
-    // Wait: use 3 pages with remaining=961 so hop 1 succeeds and hop 2 hits the cycle.
-    let mut ovf3 = vec![0u8; 1536];
-    ovf3[..512].copy_from_slice(&minimal_db(512));
-    ovf3[28..32].copy_from_slice(&3u32.to_be_bytes()); // page_count = 3
-    ovf3[103..105].copy_from_slice(&1u16.to_be_bytes());
-    ovf3[105..107].copy_from_slice(&120u16.to_be_bytes());
-    ovf3[108..110].copy_from_slice(&120u16.to_be_bytes());
-    // payload_len = 1000 -> varint [0x87, 0x68], local = 39, remaining = 961 <= 2*508=1016.
-    ovf3[120] = 0x87;
-    ovf3[121] = 0x68;
-    ovf3[122] = 0x01;
-    let ovf_ptr_off = 123 + 39;
-    ovf3[ovf_ptr_off..ovf_ptr_off + 4].copy_from_slice(&2u32.to_be_bytes());
-    ovf3[512..516].copy_from_slice(&2u32.to_be_bytes()); // page 2 -> page 2 cycle
-    let err = SqliteReader::open(OwnedReadAt::from_vec(ovf3))
-        .err()
-        .expect("overflow cycle must error");
-    let msg = alloc::format!("{err}");
+    // Overflow chain cycle on page 2 referenced from page 1 (3 pages so hop 1 succeeds, hop 2 cycles).
+    let make_ovf_db = |ovf_target: u32| {
+        let mut db = vec![0u8; 1536];
+        db[..512].copy_from_slice(&minimal_db(512));
+        db[28..32].copy_from_slice(&3u32.to_be_bytes());
+        db[103..105].copy_from_slice(&1u16.to_be_bytes());
+        db[105..107].copy_from_slice(&120u16.to_be_bytes());
+        db[108..110].copy_from_slice(&120u16.to_be_bytes());
+        db[120] = 0x87;
+        db[121] = 0x68;
+        db[122] = 0x01;
+        db[162..166].copy_from_slice(&ovf_target.to_be_bytes());
+        db
+    };
+    let mut ovf3 = make_ovf_db(2);
+    ovf3[512..516].copy_from_slice(&2u32.to_be_bytes());
+    let msg = assert_open_err(ovf3, None);
     assert!(
         msg.contains("cycle") || msg.contains("shared"),
         "got: {msg}"
     );
 
     // 512-byte file claiming payload_len = 2_000_000_000 must reject immediately without OOM.
-    let mut bomb = vec![0u8; 512];
-    bomb[..512].copy_from_slice(&minimal_db(512));
+    let mut bomb = minimal_db(512);
     bomb[103..105].copy_from_slice(&1u16.to_be_bytes());
     bomb[105..107].copy_from_slice(&120u16.to_be_bytes());
     bomb[108..110].copy_from_slice(&120u16.to_be_bytes());
-    // varint(2_000_000_000) = [0x87, 0xBC, 0xD3, 0xEA, 0x00]
-    let p_varint = [0x87u8, 0xBC, 0xD3, 0xEA, 0x00];
-    bomb[120..125].copy_from_slice(&p_varint);
-    bomb[125] = 0x01; // rowid = 1
-    let err = SqliteReader::open(OwnedReadAt::from_vec(bomb))
-        .err()
-        .expect("giant payload_len bomb must error");
-    assert!(alloc::format!("{err}").contains("capacity"), "got: {err}");
+    bomb[120..125].copy_from_slice(&[0x87u8, 0xBC, 0xD3, 0xEA, 0x00]);
+    bomb[125] = 0x01;
+    assert_open_err(bomb, Some("capacity"));
 
     // Self-referencing overflow page (page 1 cell points overflow directly to page 1).
-    let mut self_ovf = vec![0u8; 1536];
-    self_ovf[..512].copy_from_slice(&minimal_db(512));
-    self_ovf[28..32].copy_from_slice(&3u32.to_be_bytes());
-    self_ovf[103..105].copy_from_slice(&1u16.to_be_bytes());
-    self_ovf[105..107].copy_from_slice(&120u16.to_be_bytes());
-    self_ovf[108..110].copy_from_slice(&120u16.to_be_bytes());
-    self_ovf[120] = 0x87;
-    self_ovf[121] = 0x68;
-    self_ovf[122] = 0x01;
-    self_ovf[ovf_ptr_off..ovf_ptr_off + 4].copy_from_slice(&1u32.to_be_bytes());
-    let err = SqliteReader::open(OwnedReadAt::from_vec(self_ovf))
-        .err()
-        .expect("self-referencing overflow page must error");
-    assert!(alloc::format!("{err}").contains("cycle"), "got: {err}");
+    assert_open_err(make_ovf_db(1), Some("cycle"));
 
     // Cell pointer inside unallocated gap (between ptr_array_end and cell_content_start).
     let mut gap = minimal_db(512);
     gap[103..105].copy_from_slice(&1u16.to_be_bytes());
     gap[105..107].copy_from_slice(&400u16.to_be_bytes());
-    gap[108..110].copy_from_slice(&200u16.to_be_bytes()); // < 400!
-    assert!(SqliteReader::open(OwnedReadAt::from_vec(gap)).is_err());
+    gap[108..110].copy_from_slice(&200u16.to_be_bytes());
+    assert_open_err(gap, None);
 
     // Shared overflow page chain bomb across 2 cells.
     let mut shared = vec![0u8; 2048];
@@ -242,28 +254,21 @@ fn adversarial_corrupt_btree_and_overflow_chains() {
     shared[105..107].copy_from_slice(&120u16.to_be_bytes());
     shared[108..110].copy_from_slice(&120u16.to_be_bytes());
     shared[110..112].copy_from_slice(&200u16.to_be_bytes());
-    // Both cells point to overflow page 2 with payload_len=540 (local=39, remaining=501).
-    // Cell 1 is a valid 5-column sqlite_schema 'view' row so cell 2 is reached and triggers
-    // the shared overflow page check.
     let schema_rec: [u8; 12] = [6, 21, 15, 15, 8, 0, b'v', b'i', b'e', b'w', b'v', b'v'];
     for (base, rid) in [(120usize, 1u8), (200usize, 2u8)] {
         shared[base] = 0x84;
         shared[base + 1] = 0x1C;
         shared[base + 2] = rid;
         shared[base + 3..base + 3 + schema_rec.len()].copy_from_slice(&schema_rec);
-        let op = base + 3 + 39;
-        shared[op..op + 4].copy_from_slice(&2u32.to_be_bytes());
+        shared[base + 42..base + 46].copy_from_slice(&2u32.to_be_bytes());
     }
-    let err = SqliteReader::open(OwnedReadAt::from_vec(shared))
-        .err()
-        .expect("shared overflow page must error");
-    assert!(alloc::format!("{err}").contains("shared"), "got: {err}");
+    assert_open_err(shared, Some("shared"));
 
     // Stale page_count header (file_change_counter != version_valid_for) derives from file_len.
     let mut stale = minimal_db(512);
-    stale[24..28].copy_from_slice(&99u32.to_be_bytes()); // file_change_counter
-    stale[92..96].copy_from_slice(&1u32.to_be_bytes()); // version_valid_for (mismatch!)
-    stale[28..32].copy_from_slice(&u32::MAX.to_be_bytes()); // stale giant page_count
+    stale[24..28].copy_from_slice(&99u32.to_be_bytes());
+    stale[92..96].copy_from_slice(&1u32.to_be_bytes());
+    stale[28..32].copy_from_slice(&u32::MAX.to_be_bytes());
     let h = SqliteHeader::parse(&stale).unwrap();
     assert_eq!(h.effective_page_count(stale.len() as u64).unwrap(), 1);
 
@@ -286,18 +291,12 @@ fn adversarial_corrupt_btree_and_overflow_chains() {
     let last_base = (n_pages - 1) as usize * 512;
     deep[last_base] = btree::PAGE_LEAF_TABLE;
     deep[last_base + 5..last_base + 7].copy_from_slice(&512u16.to_be_bytes());
-    let err = SqliteReader::open(OwnedReadAt::from_vec(deep))
-        .err()
-        .expect("excessive B-tree depth must error");
-    assert!(alloc::format!("{err}").contains("depth"), "got: {err}");
+    assert_open_err(deep, Some("depth"));
 
     // sqlite_schema table claiming root_page == 1 (sqlite_schema itself) must be rejected.
     let mut rp1 = minimal_db(512);
     write_schema_row(&mut rp1, 512, "t", 1, "CREATE TABLE t (a INT)");
-    let err = SqliteReader::open(OwnedReadAt::from_vec(rp1))
-        .err()
-        .expect("rootpage 1 must error");
-    assert!(alloc::format!("{err}").contains("page 1"), "got: {err}");
+    assert_open_err(rp1, Some("page 1"));
 }
 
 #[test]
@@ -790,22 +789,11 @@ fn adaptive_col_preserves_int_float_variant_fidelity() {
 
     // Case 1: [Int(1), Float(2.5), Text("x")]
     let mut b1 = SqliteBatchBuilder::new_adaptive(1, 8, None);
-    let r_int1 = [2u8, 9]; // st=9 -> integer 1
+    let r_int1 = [2u8, 9];
     let mut r_f25 = alloc::vec![2u8, 7];
     r_f25.extend_from_slice(&2.5f64.to_be_bytes());
-    let r_tx = [2u8, 15, b'x']; // st=15 -> 1-byte text "x"
-    for p in [&r_int1[..], &r_f25[..], &r_tx[..]] {
-        b1.push_cell(
-            BtreeCellRef {
-                rowid: None,
-                payload: p,
-            },
-            &tbl,
-            SqliteEncoding::Utf8,
-            &proj,
-        )
-        .unwrap();
-    }
+    let r_tx = [2u8, 15, b'x'];
+    push_payloads(&mut b1, &tbl, &proj, &[&r_int1, &r_f25, &r_tx]);
     let out1 = b1.finish(0).unwrap();
     assert_eq!(out1.columns[0].logical_type, LogicalType::Variant);
     assert_eq!(
@@ -824,20 +812,9 @@ fn adaptive_col_preserves_int_float_variant_fidelity() {
     // Case 2: [Float(2.5), Int(1), Int((1<<53)+1)]
     let big = (1i64 << 53) + 1;
     let mut b2 = SqliteBatchBuilder::new_adaptive(1, 8, None);
-    let mut r_big = alloc::vec![2u8, 6]; // st=6 -> 8-byte int
+    let mut r_big = alloc::vec![2u8, 6];
     r_big.extend_from_slice(&big.to_be_bytes());
-    for p in [&r_f25[..], &r_int1[..], &r_big[..]] {
-        b2.push_cell(
-            BtreeCellRef {
-                rowid: None,
-                payload: p,
-            },
-            &tbl,
-            SqliteEncoding::Utf8,
-            &proj,
-        )
-        .unwrap();
-    }
+    push_payloads(&mut b2, &tbl, &proj, &[&r_f25, &r_int1, &r_big]);
     let out2 = b2.finish(0).unwrap();
     assert_eq!(out2.columns[0].logical_type, LogicalType::Variant);
     assert_eq!(
@@ -856,44 +833,10 @@ fn adaptive_col_preserves_int_float_variant_fidelity() {
 
 #[test]
 fn fixed_schema_builder_caps_wider_ddlless_rows() {
-    let tbl = SqliteTableInfo {
-        name: "nosql".into(),
-        root_page: 2,
-        is_internal: false,
-        is_virtual: false,
-        without_rowid: false,
-        strict: false,
-        columns: Vec::new(),
-        rowid_alias_col: None,
-        storage_to_ddl: Vec::new(),
-    };
+    let tbl = ddlless_table();
     let proj = RowProjection::new(&tbl, None);
-    // Row 0 has 1 column, row 1 has 3 columns.
-    let r0 = [2u8, 9];
-    let r1 = [4u8, 9, 1, 1, 20, 30];
     let mut fixed = SqliteBatchBuilder::new(&[LogicalType::Variant], 4, None);
-    fixed
-        .push_cell(
-            BtreeCellRef {
-                rowid: None,
-                payload: &r0,
-            },
-            &tbl,
-            SqliteEncoding::Utf8,
-            &proj,
-        )
-        .unwrap();
-    fixed
-        .push_cell(
-            BtreeCellRef {
-                rowid: None,
-                payload: &r1,
-            },
-            &tbl,
-            SqliteEncoding::Utf8,
-            &proj,
-        )
-        .unwrap();
+    push_payloads(&mut fixed, &tbl, &proj, &[&[2, 9], &[4, 9, 1, 1, 20, 30]]);
     let batch = fixed.finish(0).unwrap();
     assert_eq!(batch.columns.len(), 1);
     assert_eq!(batch.len(), 2);
@@ -901,32 +844,7 @@ fn fixed_schema_builder_caps_wider_ddlless_rows() {
 
 #[test]
 fn read_ahead_slab_non_slice_hit_miss_eof_64k_error_and_retained() {
-    use crate::host::{IoError, ReadAt};
-    use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-
-    struct NonSliceReader {
-        data: Vec<u8>,
-        reads: AtomicUsize,
-        fail_next: AtomicBool,
-    }
-
-    impl ReadAt for NonSliceReader {
-        fn len(&self) -> u64 {
-            self.data.len() as u64
-        }
-
-        fn read_exact_at(&self, offset: u64, dst: &mut [u8]) -> Result<(), IoError> {
-            self.reads.fetch_add(1, Ordering::Relaxed);
-            if self.fail_next.swap(false, Ordering::Relaxed) {
-                return Err(IoError::Other);
-            }
-            let start = usize::try_from(offset).map_err(|_| IoError::UnexpectedEof)?;
-            let end = start.checked_add(dst.len()).ok_or(IoError::UnexpectedEof)?;
-            let slice = self.data.get(start..end).ok_or(IoError::UnexpectedEof)?;
-            dst.copy_from_slice(slice);
-            Ok(())
-        }
-    }
+    use crate::host::CountingReadAt;
 
     // 1. Small DB (4 pages x 512 B = 2 KiB): slab resizes only to `avail` (2 KiB), not 128 KiB,
     //    and sequential leaf reads hit the slab without extra `read_exact_at` calls.
@@ -948,17 +866,9 @@ fn read_ahead_slab_non_slice_hit_miss_eof_64k_error_and_retained() {
     write_table_leaf_cell(&mut db, ps, 4, 2, &[2, 9]);
 
     let hdr = SqliteHeader::parse(&db).unwrap();
-    let reader = NonSliceReader {
-        data: db,
-        reads: AtomicUsize::new(0),
-        fail_next: AtomicBool::new(false),
-    };
+    let reader = CountingReadAt::new(db.clone());
     let mut cur = OwnedBtreeCursor::open(&reader, hdr, 4, 2, false).unwrap();
-    assert_eq!(
-        reader.reads.load(Ordering::Relaxed),
-        1,
-        "slab refill reads tail once"
-    );
+    assert_eq!(reader.calls(), 1, "slab refill reads tail once");
     assert!(
         cur.retained_bytes() < 128 * 1024,
         "tiny file slab must not allocate 128 KiB, got {}",
@@ -970,7 +880,7 @@ fn read_ahead_slab_non_slice_hit_miss_eof_64k_error_and_retained() {
     assert_eq!(r2.rowid, Some(2));
     assert!(cur.next_cell_ref().unwrap().is_none());
     assert_eq!(
-        reader.reads.load(Ordering::Relaxed),
+        reader.calls(),
         1,
         "pages 2, 3, and 4 must all hit the single slab refill"
     );
@@ -980,15 +890,15 @@ fn read_ahead_slab_non_slice_hit_miss_eof_64k_error_and_retained() {
     //    misses the slab and fails with an injected error, setting `valid_len = 0`; resetting to
     //    page 4 afterward must re-read from `reader` instead of serving stale slab bytes.
     let mut cur_inv = OwnedBtreeCursor::open(&reader, hdr, 4, 3, false).unwrap();
-    let reads_before = reader.reads.load(Ordering::Relaxed);
+    let reads_before = reader.calls();
     assert_eq!(reads_before, 2);
-    reader.fail_next.store(true, Ordering::Relaxed);
+    reader.set_fail_next(true);
     assert!(cur_inv.reset_root(1).is_err());
-    assert_eq!(reader.reads.load(Ordering::Relaxed), reads_before + 1);
+    assert_eq!(reader.calls(), reads_before + 1);
     cur_inv.reset_root(4).unwrap();
     assert_eq!(cur_inv.next_cell_ref().unwrap().unwrap().rowid, Some(2));
     assert_eq!(
-        reader.reads.load(Ordering::Relaxed),
+        reader.calls(),
         reads_before + 2,
         "failed refill must invalidate slab so previously cached page 4 re-reads"
     );
@@ -1000,15 +910,11 @@ fn read_ahead_slab_non_slice_hit_miss_eof_64k_error_and_retained() {
     db64[28..32].copy_from_slice(&2u32.to_be_bytes());
     write_table_leaf_cell(&mut db64, ps64, 2, 7, &[2, 9]);
     let hdr64 = SqliteHeader::parse(&db64).unwrap();
-    let reader64 = NonSliceReader {
-        data: db64,
-        reads: AtomicUsize::new(0),
-        fail_next: AtomicBool::new(false),
-    };
+    let reader64 = CountingReadAt::new(db64);
     let mut cur64 = OwnedBtreeCursor::open(&reader64, hdr64, 2, 2, false).unwrap();
     assert_eq!(cur64.next_cell_ref().unwrap().unwrap().rowid, Some(7));
     assert!(cur64.next_cell_ref().unwrap().is_none());
-    assert_eq!(reader64.reads.load(Ordering::Relaxed), 1);
+    assert_eq!(reader64.calls(), 1);
     assert!(cur64.retained_bytes() >= ps64);
     // Page buffer (64 KiB) + slab clamped to EOF tail (64 KiB) + small metadata << 192 KiB.
     assert!(
@@ -1019,33 +925,19 @@ fn read_ahead_slab_non_slice_hit_miss_eof_64k_error_and_retained() {
 
     // 4. EOF tail clamping with trailing partial bytes (`< ps`): slab reads up to EOF cleanly.
     let mut db_tail = vec![0u8; ps * 4 + 256];
-    db_tail[..ps * 4].copy_from_slice(&reader.data);
-    let reader_tail = NonSliceReader {
-        data: db_tail,
-        reads: AtomicUsize::new(0),
-        fail_next: AtomicBool::new(false),
-    };
+    db_tail[..ps * 4].copy_from_slice(&db);
+    let reader_tail = CountingReadAt::new(db_tail);
     let mut cur_tail = OwnedBtreeCursor::open(&reader_tail, hdr, 4, 2, false).unwrap();
     assert_eq!(cur_tail.next_cell_ref().unwrap().unwrap().rowid, Some(1));
     assert_eq!(cur_tail.next_cell_ref().unwrap().unwrap().rowid, Some(2));
     assert!(cur_tail.next_cell_ref().unwrap().is_none());
-    assert_eq!(reader_tail.reads.load(Ordering::Relaxed), 1);
+    assert_eq!(reader_tail.calls(), 1);
     assert!(cur_tail.retained_bytes() < 128 * 1024);
 }
 
 #[test]
 fn row_projection_ddlless_oob_slot_is_safe() {
-    let tbl = SqliteTableInfo {
-        name: "nosql".into(),
-        root_page: 2,
-        is_internal: false,
-        is_virtual: false,
-        without_rowid: false,
-        strict: false,
-        columns: Vec::new(),
-        rowid_alias_col: None,
-        storage_to_ddl: Vec::new(),
-    };
+    let tbl = ddlless_table();
     let proj = RowProjection::new(&tbl, Some(&[0, usize::MAX, record::MAX_RECORD_COLUMNS]));
     assert!(proj.has_non_storage_out);
     assert_eq!(proj.out_storage_slot, vec![0, u32::MAX, u32::MAX]);

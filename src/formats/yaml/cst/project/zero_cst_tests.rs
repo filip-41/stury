@@ -240,18 +240,62 @@ fn assert_node_and_byte_limits_err(src: &[u8], max_nodes: usize, max_byte_nodes:
     }
 }
 
+type TapeSnapshot = (
+    Vec<crate::model::Node>,
+    Vec<Option<Vec<u8>>>,
+    Vec<(u32, u32)>,
+    u64,
+);
+
+fn snapshot_tape(tape: &TreeTape<'_>) -> TapeSnapshot {
+    let nodes = tape.nodes().to_vec();
+    let raw = nodes
+        .iter()
+        .map(|&n| tape.raw_bytes(n).map(<[u8]>::to_vec))
+        .collect();
+    let lens = (0..nodes.len() as u32)
+        .filter_map(|idx| tape.container_len(idx).map(|c| (idx, c)))
+        .collect();
+    (nodes, raw, lens, tape.root_close())
+}
+
+fn assert_tag_bytes_boundary(src: &[u8], exact_bytes: usize, extra_under: &[usize]) {
+    let exact = YamlProjectionLimits {
+        max_expanded_tag_bytes: exact_bytes,
+        ..YamlProjectionLimits::for_source_len(src.len())
+    };
+    let unders: Vec<_> = core::iter::once(exact_bytes - 1)
+        .chain(extra_under.iter().copied())
+        .map(|b| YamlProjectionLimits {
+            max_expanded_tag_bytes: b,
+            ..exact
+        })
+        .collect();
+    assert_limit_boundary(src, exact, &unders);
+}
+
+type TagLimitCase = (String, fn(&mut YamlProjectionLimits));
+
+fn build_tag_limit_docs(prefix: &str) -> [TagLimitCase; 2] {
+    let mut many = String::from(prefix);
+    for i in 0..65 {
+        writeln!(many, "%TAG !t{i}! tag:example.com,2000:app{i}/").unwrap();
+    }
+    many.push_str("---\nfoo: bar\n");
+    let long = format!(
+        "{prefix}%TAG !e! tag:example.com,2000:{}/\n---\nfoo: bar\n",
+        "a".repeat(4075)
+    );
+    [
+        (many, |l| l.max_tag_handles = 65),
+        (long, |l| l.max_tag_prefix_bytes = 4097),
+    ]
+}
+
 fn assert_yaml_zero_cst_matches_cst(src: &[u8], policy: DuplicateKeyPolicy) {
     let mut fast_docs = Vec::new();
     let fast_res = for_each_yaml_doc_tape::<EE>(src, DEFAULT_YAML_MAX_DEPTH, policy, |tape| {
-        let nodes = tape.nodes().to_vec();
-        let raw: Vec<Option<Vec<u8>>> = nodes
-            .iter()
-            .map(|&n| tape.raw_bytes(n).map(<[u8]>::to_vec))
-            .collect();
-        let lens: Vec<(u32, u32)> = (0..nodes.len() as u32)
-            .filter_map(|idx| tape.container_len(idx).map(|c| (idx, c)))
-            .collect();
-        fast_docs.push((nodes, raw, lens, tape.root_close()));
+        fast_docs.push(snapshot_tape(tape));
         Ok(())
     });
 
@@ -283,15 +327,7 @@ fn assert_yaml_zero_cst_matches_cst(src: &[u8], policy: DuplicateKeyPolicy) {
                 let mut docs = Vec::new();
                 for i in 0..document_nodes(&tree).len() {
                     let (tape, _, _) = project_yaml_document_tape(&tree, i, policy)?;
-                    let nodes = tape.nodes().to_vec();
-                    let raw: Vec<Option<Vec<u8>>> = nodes
-                        .iter()
-                        .map(|&n| tape.raw_bytes(n).map(<[u8]>::to_vec))
-                        .collect();
-                    let lens: Vec<(u32, u32)> = (0..nodes.len() as u32)
-                        .filter_map(|idx| tape.container_len(idx).map(|c| (idx, c)))
-                        .collect();
-                    docs.push((nodes, raw, lens, tape.root_close()));
+                    docs.push(snapshot_tape(&tape));
                 }
                 Ok(docs)
             });
@@ -550,27 +586,8 @@ fn yaml_security_scoping_and_complex_key_regressions() {
         assert_all_paths_err(tag_dir_src, lim, None, true, true);
     }
 
-    let mut many_handles = String::new();
-    for i in 0..65 {
-        writeln!(many_handles, "%TAG !t{i}! tag:example.com,2000:app{i}/").unwrap();
-    }
-    many_handles.push_str("---\nfoo: bar\n");
-    let long_prefix = format!(
-        "%TAG !e! tag:example.com,2000:{}/\n---\nfoo: bar\n",
-        "a".repeat(4075)
-    );
-    for (src, raise) in [
-        (
-            many_handles.as_bytes(),
-            (|l: &mut YamlProjectionLimits| l.max_tag_handles = 65)
-                as fn(&mut YamlProjectionLimits),
-        ),
-        (
-            long_prefix.as_bytes(),
-            (|l: &mut YamlProjectionLimits| l.max_tag_prefix_bytes = 4097)
-                as fn(&mut YamlProjectionLimits),
-        ),
-    ] {
+    for (doc, raise) in build_tag_limit_docs("") {
+        let src = doc.as_bytes();
         let def = YamlProjectionLimits::for_source_len(src.len());
         let mut raised = def;
         raise(&mut raised);
@@ -605,8 +622,10 @@ fn yaml_security_scoping_and_complex_key_regressions() {
         .expect("seeded parse B");
         let td = parse_lim(src, DuplicateKeyPolicy::Refuse, lim).expect("default parse");
         assert_eq!(ta.container_len(0), Some(24));
-        assert_eq!(ta.nodes().len(), td.nodes().len());
-        assert_eq!(tb.nodes().len(), td.nodes().len());
+        assert_eq!(
+            (ta.nodes().len(), tb.nodes().len()),
+            (td.nodes().len(), td.nodes().len())
+        );
 
         let mut dup = base_doc;
         dup.push_str(dup_line);
@@ -629,33 +648,16 @@ fn yaml_security_scoping_and_complex_key_regressions() {
                 opts_with_seed(DuplicateKeyPolicy::Last, dlim, 0x0FED_CBA9_8765_4321),
             )
             .expect("Last dedup B");
-            assert_eq!(la.container_len(0), Some(24));
-            assert_eq!(la.nodes().len(), lb.nodes().len());
+            assert_eq!(
+                (la.container_len(0), la.nodes().len()),
+                (Some(24), lb.nodes().len())
+            );
         }
     }
 
     // Raising max_tag_handles / max_tag_prefix_bytes on Doc 1 after Doc 0 emitted via DirectTapeSink.
-    let mut doc2_handles = String::from("first: 1\n...\n");
-    for i in 0..65 {
-        writeln!(doc2_handles, "%TAG !t{i}! tag:example.com,2000:app{i}/").unwrap();
-    }
-    doc2_handles.push_str("---\nfoo: bar\n");
-    let doc2_prefix = format!(
-        "first: 1\n...\n%TAG !e! tag:example.com,2000:{}/\n---\nfoo: bar\n",
-        "a".repeat(4075)
-    );
-    for (src, raise) in [
-        (
-            doc2_handles.as_bytes(),
-            (|l: &mut YamlProjectionLimits| l.max_tag_handles = 65)
-                as fn(&mut YamlProjectionLimits),
-        ),
-        (
-            doc2_prefix.as_bytes(),
-            (|l: &mut YamlProjectionLimits| l.max_tag_prefix_bytes = 4097)
-                as fn(&mut YamlProjectionLimits),
-        ),
-    ] {
+    for (doc, raise) in build_tag_limit_docs("first: 1\n...\n") {
+        let src = doc.as_bytes();
         let def = YamlProjectionLimits::for_source_len(src.len());
         let mut raised = def;
         raise(&mut raised);
@@ -1180,15 +1182,7 @@ fn yaml_merge_tags_nested_seq_shadowed_complex_key_and_seq_budget() {
             28,
         ),
     ] {
-        let exact = YamlProjectionLimits {
-            max_expanded_tag_bytes: exact_bytes,
-            ..YamlProjectionLimits::for_source_len(src.len())
-        };
-        let under = YamlProjectionLimits {
-            max_expanded_tag_bytes: exact_bytes - 1,
-            ..exact
-        };
-        assert_limit_boundary(src, exact, &[under]);
+        assert_tag_bytes_boundary(src, exact_bytes, &[]);
     }
 
     // 3. Shadowed tagged complex keys reject invalid tags under all 4 policies.
@@ -1264,25 +1258,10 @@ fn yaml_complex_key_nested_tags_aliases_and_shadowed_values_validated() {
     }
 
     // Nested complex-key tags charge `max_expanded_tag_bytes` once (28 + 28 == 56).
-    let nested_ckey_tags =
-        b"%TAG !e! tag:example.com,2000:app/\n---\n? [!e!foo 1, !e!bar 2]\n: 10\n";
-    let exact_56 = YamlProjectionLimits {
-        max_expanded_tag_bytes: 56,
-        ..YamlProjectionLimits::for_source_len(nested_ckey_tags.len())
-    };
-    assert_limit_boundary(
-        nested_ckey_tags,
-        exact_56,
-        &[
-            YamlProjectionLimits {
-                max_expanded_tag_bytes: 28,
-                ..exact_56
-            },
-            YamlProjectionLimits {
-                max_expanded_tag_bytes: 55,
-                ..exact_56
-            },
-        ],
+    assert_tag_bytes_boundary(
+        b"%TAG !e! tag:example.com,2000:app/\n---\n? [!e!foo 1, !e!bar 2]\n: 10\n",
+        56,
+        &[28],
     );
 
     // Under `First`, later shadowed entries must also be validated.
@@ -1308,18 +1287,7 @@ fn yaml_alias_key_and_complex_key_single_charging() {
     // 1. Alias-to-scalar key charges expanded tag bytes ONCE on alias use (28 + 28 == 56).
     let alias_scalar_key =
         b"%TAG !e! tag:example.com,2000:app/\n---\na: &k !e!foo x\nb: { *k : 1 }\n";
-    let exact_56 = YamlProjectionLimits {
-        max_expanded_tag_bytes: 56,
-        ..YamlProjectionLimits::for_source_len(alias_scalar_key.len())
-    };
-    assert_limit_boundary(
-        alias_scalar_key,
-        exact_56,
-        &[YamlProjectionLimits {
-            max_expanded_tag_bytes: 55,
-            ..exact_56
-        }],
-    );
+    assert_tag_bytes_boundary(alias_scalar_key, 56, &[]);
     assert_yaml_zero_cst_matches_cst(alias_scalar_key, DuplicateKeyPolicy::Last);
 
     // 1b. Expanded alias-to-scalar key matches expanded alias-to-scalar value cost (5 nodes + 7B).
@@ -1510,27 +1478,12 @@ fn yaml_inline_merge_nested_shadowed_values_validated() {
     }
 
     for tag_case in [
-        b"%TAG !e! tag:example.com,2000:app/\n---\n<<:\n  x:\n    y: !e!foo 1\n    y: 2\n"
-            .as_slice(),
-        b"%TAG !e! tag:example.com,2000:app/\n---\na: &a\n  <<:\n    x:\n      y: !e!foo 1\n      y: 2\nb: *a\n"
-            .as_slice(),
-        b"%TAG !e! tag:example.com,2000:app/\n---\na: &a\n  y: !e!foo 1\n  y: 2\nb:\n  <<:\n    x: *a\n"
-            .as_slice(),
-        b"%TAG !e! tag:example.com,2000:app/\n---\na: &a\n  y: !e!foo 1\n  y: 2\nb:\n  <<:\n    x:\n      <<: *a\n"
-            .as_slice(),
+        b"%TAG !e! tag:example.com,2000:app/\n---\n<<:\n  x:\n    y: !e!foo 1\n    y: 2\n".as_slice(),
+        b"%TAG !e! tag:example.com,2000:app/\n---\na: &a\n  <<:\n    x:\n      y: !e!foo 1\n      y: 2\nb: *a\n",
+        b"%TAG !e! tag:example.com,2000:app/\n---\na: &a\n  y: !e!foo 1\n  y: 2\nb:\n  <<:\n    x: *a\n",
+        b"%TAG !e! tag:example.com,2000:app/\n---\na: &a\n  y: !e!foo 1\n  y: 2\nb:\n  <<:\n    x:\n      <<: *a\n",
     ] {
-        let exact = YamlProjectionLimits {
-            max_expanded_tag_bytes: 28,
-            ..YamlProjectionLimits::for_source_len(tag_case.len())
-        };
-        assert_limit_boundary(
-            tag_case,
-            exact,
-            &[YamlProjectionLimits {
-                max_expanded_tag_bytes: 27,
-                ..exact
-            }],
-        );
+        assert_tag_bytes_boundary(tag_case, 28, &[]);
     }
 
     #[cfg(feature = "cst")]
