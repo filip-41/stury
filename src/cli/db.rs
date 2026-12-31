@@ -455,45 +455,57 @@ fn run_db_import(o: &CliOptions) -> Res {
                 }
             }
         }
-        let mut tx = db.begin_write().map_err(&rt)?;
-        if created_table {
-            tx.create_table(
-                table,
-                target_def.columns.clone(),
-                target_def.pk_cols.clone(),
-            )
-            .map_err(&rt)?;
-        }
-        let ms = src
-            .open_source(None, &[], None, None, ex.select(None), cancel::token())
-            .map_err(|e| map_engine_err(file_path, e))?;
-        let (mut cursor, mut batch) = (
-            ms.new_cursor(),
-            VectorBatch::new_with_schema(ms.schema(), 0),
-        );
-        let (mut rows_imported, mut chunk_rows, mut chunk_bytes) = (0u64, 0usize, 0usize);
-        while cursor
-            .next_batch(&mut batch, cancel::token())
-            .map_err(|e| map_source_err(file_path, e))?
-        {
-            for r in 0..batch.len() {
-                let row = coerce_row(&batch, batch_phys(&batch, r))?;
-                let est = estimate_row_bytes(&row);
-                if chunk_rows > 0
-                    && (chunk_rows >= IMPORT_CHUNK_MAX_ROWS
-                        || chunk_bytes.saturating_add(est) > IMPORT_CHUNK_MAX_BYTES)
-                {
-                    tx.commit().map_err(&rt)?;
-                    tx = db.begin_write().map_err(&rt)?;
-                    (chunk_rows, chunk_bytes) = (0, 0);
+        let load_res: Result<(u64, u64), E> = (|| {
+            let mut tx = db.begin_write().map_err(&rt)?;
+            if created_table {
+                tx.create_table(
+                    table,
+                    target_def.columns.clone(),
+                    target_def.pk_cols.clone(),
+                )
+                .map_err(&rt)?;
+            }
+            let ms = src
+                .open_source(None, &[], None, None, ex.select(None), cancel::token())
+                .map_err(|e| map_engine_err(file_path, e))?;
+            let (mut cursor, mut batch) = (
+                ms.new_cursor(),
+                VectorBatch::new_with_schema(ms.schema(), 0),
+            );
+            let (mut rows_imported, mut chunk_rows, mut chunk_bytes) = (0u64, 0usize, 0usize);
+            while cursor
+                .next_batch(&mut batch, cancel::token())
+                .map_err(|e| map_source_err(file_path, e))?
+            {
+                for r in 0..batch.len() {
+                    let row = coerce_row(&batch, batch_phys(&batch, r))?;
+                    let est = estimate_row_bytes(&row);
+                    if chunk_rows > 0
+                        && (chunk_rows >= IMPORT_CHUNK_MAX_ROWS
+                            || chunk_bytes.saturating_add(est) > IMPORT_CHUNK_MAX_BYTES)
+                    {
+                        tx.commit().map_err(&rt)?;
+                        tx = db.begin_write().map_err(&rt)?;
+                        (chunk_rows, chunk_bytes) = (0, 0);
+                    }
+                    tx.put(table, row).map_err(&rt)?;
+                    rows_imported = rows_imported.saturating_add(1);
+                    chunk_rows += 1;
+                    chunk_bytes = chunk_bytes.saturating_add(est);
                 }
-                tx.put(table, row).map_err(&rt)?;
-                rows_imported = rows_imported.saturating_add(1);
-                chunk_rows += 1;
-                chunk_bytes = chunk_bytes.saturating_add(est);
+            }
+            Ok((rows_imported, tx.commit().map_err(&rt)?))
+        })();
+        match load_res {
+            Ok((rows_imported, commit_seq)) => Ok((rows_imported, commit_seq, created_table)),
+            Err(err) => {
+                if created_table && let Ok(mut cleanup) = db.begin_write() {
+                    let _ = cleanup.drop_table(table);
+                    let _ = cleanup.commit();
+                }
+                Err(err)
             }
         }
-        Ok((rows_imported, tx.commit().map_err(&rt)?, created_table))
     })?;
     emit_obj(
         o,

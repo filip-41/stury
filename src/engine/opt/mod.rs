@@ -500,10 +500,31 @@ fn agg_s(op: &AggOp, ns: &[String]) -> String {
         A::StringAgg { col: c, sep } => {
             return format!("STRING_AGG({}, {})", col(ns, c), col(ns, sep));
         }
+        A::StringAggExt {
+            col: c,
+            sep,
+            distinct,
+            ..
+        } => {
+            let d = if distinct { "DISTINCT " } else { "" };
+            return format!("STRING_AGG({d}{}, {})", col(ns, c), col(ns, sep));
+        }
         A::ArrayAgg { col: c, filter_col } => {
             return match filter_col {
                 Some(fc) => format!("ARRAY_AGG({} FILTER {})", col(ns, c), col(ns, fc)),
                 None => format!("ARRAY_AGG({})", col(ns, c)),
+            };
+        }
+        A::ArrayAggExt {
+            col: c,
+            filter_col,
+            distinct,
+            ..
+        } => {
+            let d = if distinct { "DISTINCT " } else { "" };
+            return match filter_col {
+                Some(fc) => format!("ARRAY_AGG({d}{} FILTER {})", col(ns, c), col(ns, fc)),
+                None => format!("ARRAY_AGG({d}{})", col(ns, c)),
             };
         }
         A::ArgMin {
@@ -579,6 +600,7 @@ fn win_s(op: &WindowOp, ns: &[String]) -> String {
         W::Sum(c) => ("SUM(", c),
         W::Avg(c) => ("AVG(", c),
         W::Count(c) => ("COUNT(", c),
+        W::CountDistinct(c) => ("COUNT(DISTINCT ", c),
         W::Min(c) => ("MIN(", c),
         W::Max(c) => ("MAX(", c),
     };

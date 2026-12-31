@@ -433,7 +433,7 @@ pub(crate) fn validate_option_matrix(o: &mut CliOptions) -> Result<(), CliError>
     let has_sf = o.schema_dialect.is_some()
         || o.schema_two_pass
         || o.schema_mode.is_some()
-        || o.schema_table.is_some()
+        || (o.schema_table.is_some() && o.schema_path.is_none())
         || o.schema_target.is_some()
         || o.schema_name.is_some()
         || o.schema_serde.is_some()

@@ -697,7 +697,7 @@ define_builtin_ids!(
     SQ_BI_MATCHES => "matches", SQ_BI_REGEX_MATCH => "regex_match",
     SQ_BI_REGEX_CAPTURE => "regex_capture", SQ_BI_REGEX_REPLACE => "regex_replace",
     SQ_BI_REGEX_REPLACE_ALL => "regex_replace_all", SQ_BI_PARSE => "parse",
-    SQ_BI_TRY_PARSE => "try_parse", SQ_BI_SEARCH => "search",
+    SQ_BI_TRY_PARSE => "try_parse", SQ_BI_SEARCH => "search", SQ_BI_RANGE => "range",
     // Facts & provenance
     SQ_BI_FACT => "fact", SQ_BI_ATTR => "attr", SQ_BI_FACTS => "facts",
     SQ_BI_COPY_FACTS => "copy_facts", SQ_BI_LOC => "loc", SQ_BI_RAW => "raw",

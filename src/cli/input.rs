@@ -701,7 +701,7 @@ pub(crate) fn xml_read_opts(o: &CliOptions) -> XmlReadOptions {
     let mut xo = XmlReadOptions {
         arrays: o.xml_arrays.clone(),
         mixed_mode: o.xml_mixed.unwrap_or_default(),
-        with_attrs: o.xml_with_attrs,
+        with_attrs: o.xml_with_attrs || !o.xml_arrays.is_empty(),
         ..Default::default()
     };
     if let Some(d) = o.max_depth {

@@ -835,6 +835,25 @@ impl CsvReadAtSource {
         self
     }
 
+    /// Drops any idle cached chunk slabs back to the attached [`BudgetAccount`].
+    pub(crate) fn release_idle_memory(&self) {
+        if let ReadAtMode::Speculative(spec) = &self.mode {
+            spec.slab_pool.drain_free();
+        }
+    }
+
+    /// Returns budget-aware suggested parallelism so concurrent scan slabs stay within budget.
+    pub(crate) fn budgeted_parallelism(&self) -> usize {
+        let base = self.num_morsels().max(1);
+        match &self.budget {
+            Some(acct) if acct.budget_limit() < usize::MAX => {
+                let per_worker = self.eff_chunk.saturating_mul(4).max(1);
+                base.min((acct.budget_limit() / per_worker).max(1))
+            }
+            _ => base,
+        }
+    }
+
     csv_source_common_methods!(OwnedBatch);
 
     /// Returns the total number of parallel chunks (morsels) planned for this source.

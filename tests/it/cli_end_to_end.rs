@@ -543,3 +543,396 @@ fn sql_sq_and_peg_behavior() {
         "join missing-column diagnostic misattributed: {err}"
     );
 }
+
+#[test]
+fn mixed_integer_precision_csv_headers_yaml_toml_xml_fmt_and_tags() {
+    let tmp = TmpDir::new("precision_fmt");
+
+    // 1. Mixed u64/i64/negative NDJSON & > u64::MAX values stay exact across CSV, SQL, Parquet, Arrow, STY, ORC, Avro.
+    let mixed = tmp.path().join("mixed.ndjson");
+    fs::write(
+        &mixed,
+        b"{\"a\":18446744073709551615}\n{\"a\":1}\n{\"a\":-5}\n{\"a\":18446744073709551616}\n",
+    )
+    .unwrap();
+    let (rc, out, err) = run_stury(
+        &[
+            "fmt",
+            "--from",
+            "ndjson",
+            "--to",
+            "csv",
+            mixed.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(rc, 0, "mixed ndjson -> csv failed: {err}");
+    let csv_s = String::from_utf8_lossy(&out);
+    assert!(csv_s.contains("18446744073709551615"), "{csv_s}");
+    assert!(csv_s.contains("18446744073709551616"), "{csv_s}");
+    assert!(csv_s.contains("-5"), "{csv_s}");
+
+    // CSV inference round-trip preserves > u64::MAX exact integer.
+    let csv_in = tmp.path().join("big.csv");
+    fs::write(&csv_in, csv_s.as_bytes()).unwrap();
+    let (rc, out, err) = run_stury(
+        &[
+            "fmt",
+            "--from",
+            "csv",
+            "--to",
+            "ndjson",
+            csv_in.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(rc, 0, "csv -> ndjson failed: {err}");
+    let back = String::from_utf8_lossy(&out);
+    assert!(back.contains("18446744073709551615"), "{back}");
+    assert!(back.contains("18446744073709551616"), "{back}");
+
+    for ext in ["parquet", "arrow", "sty", "orc", "avro"] {
+        let p = tmp.path().join(format!("mixed.{ext}"));
+        let (rc, _, err) = run_stury(
+            &[
+                "fmt",
+                "--from",
+                "ndjson",
+                "--to",
+                ext,
+                mixed.to_str().unwrap(),
+                "-o",
+                p.to_str().unwrap(),
+            ],
+            None,
+        );
+        assert_eq!(rc, 0, "mixed ndjson -> {ext} failed: {err}");
+        let (rc, out, err) = run_stury(
+            &["fmt", "--from", ext, "--to", "ndjson", p.to_str().unwrap()],
+            None,
+        );
+        assert_eq!(rc, 0, "{ext} -> ndjson failed: {err}");
+        let s = String::from_utf8_lossy(&out);
+        assert!(
+            s.contains("18446744073709551615"),
+            "{ext} lost u64::MAX: {s}"
+        );
+        assert!(s.contains("18446744073709551616"), "{ext} lost i128: {s}");
+        assert!(s.contains("-5"), "{ext} lost negative: {s}");
+    }
+
+    // 2. CSV duplicate headers are deterministically deduplicated so JSON and SQL succeed.
+    let dup = tmp.path().join("dup.csv");
+    fs::write(&dup, b"a,a\n1,2\n").unwrap();
+    let (rc, out, err) = run_stury(
+        &["--sql", "SELECT * FROM input", dup.to_str().unwrap()],
+        None,
+    );
+    assert_eq!(rc, 0, "sql on dup CSV headers failed: {err}");
+    let dup_s = String::from_utf8_lossy(&out);
+    assert!(
+        dup_s.contains("\"a\"") && dup_s.contains("\"a_1\""),
+        "{dup_s}"
+    );
+
+    // 3. Same-format YAML, TOML, XML fmt --check preserves BOM/CRLF/merge/decl/spacing.
+    let y = tmp.path().join("keep.yaml");
+    fs::write(&y, b"\xef\xbb\xbfa: &x\r\n  k: 1\r\nb:\r\n  <<: *x\r\n").unwrap();
+    let (rc, _, err) = run_stury(&["fmt", "--check", y.to_str().unwrap()], None);
+    assert_eq!(rc, 0, "yaml fmt --check failed: {err}");
+
+    let x = tmp.path().join("keep.xml");
+    fs::write(
+        &x,
+        b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<root><a/></root>\n",
+    )
+    .unwrap();
+    let (rc, _, err) = run_stury(&["fmt", "--check", x.to_str().unwrap()], None);
+    assert_eq!(rc, 0, "xml fmt --check failed: {err}");
+
+    let t = tmp.path().join("keep.toml");
+    fs::write(&t, b"a   = 1   # keep spacing\n").unwrap();
+    let (rc, _, err) = run_stury(&["fmt", "--check", t.to_str().unwrap()], None);
+    assert_eq!(rc, 0, "toml fmt --check failed: {err}");
+
+    // 4. XML --xml-arrays preserves element attributes; --to clf is explicitly rejected.
+    let (rc, out, err) = run_stury(
+        &[
+            "fmt",
+            "--from",
+            "xml",
+            "--to",
+            "json",
+            "--xml-arrays",
+            "item",
+        ],
+        Some(b"<root><item id=\"1\">a</item></root>"),
+    );
+    assert_eq!(rc, 0, "xml --xml-arrays failed: {err}");
+    assert!(
+        String::from_utf8_lossy(&out).contains("\"@id\""),
+        "{}",
+        String::from_utf8_lossy(&out)
+    );
+
+    let (rc, _, err) = run_stury(
+        &["fmt", "--from", "json", "--to", "clf"],
+        Some(b"{\"a\":1}\n"),
+    );
+    assert_eq!(rc, 2, "expected usage error for --to clf");
+    assert!(err.contains("--to clf"), "{err}");
+
+    // 5. CBOR --show-tags works under --facts-policy strict.
+    let cbor = tmp.path().join("tag.cbor");
+    fs::write(&cbor, [0xc1u8, 0x18, 0x2a]).unwrap();
+    let (rc, out, err) = run_stury(
+        &[
+            "fmt",
+            "--from",
+            "cbor",
+            "--to",
+            "json",
+            "--show-tags",
+            "--facts-policy",
+            "strict",
+            cbor.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(
+        rc, 0,
+        "cbor --show-tags --facts-policy strict failed: {err}"
+    );
+    assert!(
+        String::from_utf8_lossy(&out).contains("\"$tag\""),
+        "{}",
+        String::from_utf8_lossy(&out)
+    );
+}
+
+#[test]
+fn ddl_checks_multitable_schema_locations_and_ordered_sql_sq_peg() {
+    let tmp = TmpDir::new("schema_query");
+
+    // 1. SQL DDL CHECK bitwise ops, substr/LIKE/IN/BETWEEN, and multi-table --table selection.
+    let ddl = tmp.path().join("multi.sql");
+    fs::write(
+        &ddl,
+        br#"
+        CREATE TABLE users (
+            qty INT CHECK (qty & 1 = 0 AND qty BETWEEN 2 AND 10),
+            name TEXT CHECK (substr(name, 1, 1) = 'A' AND name LIKE 'A%')
+        );
+        CREATE TABLE orders (
+            order_id INT NOT NULL,
+            status TEXT CHECK (status IN ('open', 'closed'))
+        );
+        "#,
+    )
+    .unwrap();
+    let ok_user = tmp.path().join("ok_user.json");
+    let bad_bit = tmp.path().join("bad_bit.json");
+    let bad_sub = tmp.path().join("bad_sub.json");
+    let ok_ord = tmp.path().join("ok_ord.json");
+    let bad_ord = tmp.path().join("bad_ord.json");
+    fs::write(&ok_user, b"{\"qty\":4,\"name\":\"Alice\"}\n").unwrap();
+    fs::write(&bad_bit, b"{\"qty\":3,\"name\":\"Alice\"}\n").unwrap();
+    fs::write(&bad_sub, b"{\"qty\":4,\"name\":\"Zed\"}\n").unwrap();
+    fs::write(&ok_ord, b"{\"order_id\":7,\"status\":\"open\"}\n").unwrap();
+    fs::write(&bad_ord, b"{\"order_id\":7,\"status\":\"pending\"}\n").unwrap();
+
+    assert_eq!(
+        run_stury(
+            &[
+                "check",
+                "--no-config",
+                "--schema",
+                ddl.to_str().unwrap(),
+                ok_user.to_str().unwrap()
+            ],
+            None
+        )
+        .0,
+        0
+    );
+    assert_eq!(
+        run_stury(
+            &[
+                "check",
+                "--no-config",
+                "--schema",
+                ddl.to_str().unwrap(),
+                bad_bit.to_str().unwrap()
+            ],
+            None
+        )
+        .0,
+        1
+    );
+    assert_eq!(
+        run_stury(
+            &[
+                "check",
+                "--no-config",
+                "--schema",
+                ddl.to_str().unwrap(),
+                bad_sub.to_str().unwrap()
+            ],
+            None
+        )
+        .0,
+        1
+    );
+    assert_eq!(
+        run_stury(
+            &[
+                "check",
+                "--no-config",
+                "--schema",
+                ddl.to_str().unwrap(),
+                "--table",
+                "orders",
+                ok_ord.to_str().unwrap()
+            ],
+            None
+        )
+        .0,
+        0
+    );
+    assert_eq!(
+        run_stury(
+            &[
+                "check",
+                "--no-config",
+                "--schema",
+                ddl.to_str().unwrap(),
+                "--table",
+                "orders",
+                bad_ord.to_str().unwrap()
+            ],
+            None
+        )
+        .0,
+        1
+    );
+
+    // 2. JSON and YAML schema diagnostics emit real line/column and RFC 6901 schema_path.
+    let sc = tmp.path().join("s.json");
+    let bad_j = tmp.path().join("bad.json");
+    let bad_y = tmp.path().join("bad.yaml");
+    fs::write(
+        &sc,
+        br#"{"type":"object","properties":{"name":{"type":"string"},"age":{"type":"integer","minimum":0}}}"#,
+    )
+    .unwrap();
+    fs::write(&bad_j, b"{\n  \"name\": \"ok\",\n  \"age\": -5\n}\n").unwrap();
+    fs::write(&bad_y, b"name: ok\nother: hi\nage: -5\n").unwrap();
+    let (rc, out, _) = run_stury(
+        &[
+            "check",
+            "--no-config",
+            "--schema",
+            sc.to_str().unwrap(),
+            "--report",
+            "json",
+            bad_j.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(rc, 1);
+    let jr = String::from_utf8_lossy(&out);
+    assert!(
+        jr.contains("\"line\": 3") && jr.contains("\"schema_path\": \"#/properties/age\""),
+        "{jr}"
+    );
+
+    let (rc, out, _) = run_stury(
+        &[
+            "check",
+            "--no-config",
+            "--schema",
+            sc.to_str().unwrap(),
+            "--report",
+            "json",
+            bad_y.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(rc, 1);
+    let yr = String::from_utf8_lossy(&out);
+    assert!(
+        yr.contains("\"line\": 3") && yr.contains("\"schema_path\": \"#/properties/age\""),
+        "{yr}"
+    );
+
+    // 3. SQL ordered/distinct STRING_AGG, ARRAY_AGG, and COUNT(DISTINCT ...) OVER (...).
+    let (rc, out, err) = run_stury(
+        &[
+            "--sql",
+            "SELECT ARRAY_AGG(x ORDER BY y DESC) AS a1, ARRAY_AGG(DISTINCT x ORDER BY x ASC) AS a2, STRING_AGG(x, '-' ORDER BY y) AS s1, STRING_AGG(DISTINCT x, ',' ORDER BY x DESC) AS s2 FROM (VALUES ('b',2),('a',1),('b',3),('c',0)) AS t(x,y)",
+        ],
+        Some(b"{}"),
+    );
+    assert_eq!(rc, 0, "ordered/distinct SQL aggs failed: {err}");
+    let agg_s = String::from_utf8_lossy(&out);
+    assert!(
+        agg_s.contains("\"c-a-b-b\"") && agg_s.contains("\"c,b,a\""),
+        "{agg_s}"
+    );
+
+    let (rc, out, err) = run_stury(
+        &[
+            "--sql",
+            "SELECT id, COUNT(DISTINCT x) OVER (PARTITION BY g) AS dc, COUNT(DISTINCT x) OVER () AS total_dc FROM (VALUES (1,1,10),(2,1,10),(3,1,20),(4,2,20),(5,2,30)) AS t(id,g,x) ORDER BY id",
+        ],
+        Some(b"{}"),
+    );
+    assert_eq!(rc, 0, "window count(distinct) failed: {err}");
+    let w_s = String::from_utf8_lossy(&out);
+    assert!(
+        w_s.contains("\"dc\": 2") && w_s.contains("\"total_dc\": 3"),
+        "{w_s}"
+    );
+
+    // 4. sq range(), string indexing (literals AND document TreeNode fields), raw glob delimiters, and CSV vs JSON window row order parity.
+    let (rc, out, err) = run_stury(
+        &[
+            "--sq",
+            "[collect(range(4)), collect(range(2, 6)), collect(range(10, 0, -3)), \"abc\"[0], \"abc\"[-1], input.name[0], input.name[-1], count([for m in search(\"a/b c/d a/z\", ~g#{a/*}#) { yield m.value }])]",
+        ],
+        Some("{\"name\":\"héllo\"}".as_bytes()),
+    );
+    assert_eq!(rc, 0, "sq range/index/raw-glob failed: {err}");
+    let sq_s = String::from_utf8_lossy(&out).replace(char::is_whitespace, "");
+    assert_eq!(
+        sq_s,
+        "[[0,1,2,3],[2,3,4,5],[10,7,4,1],\"a\",\"c\",\"h\",\"o\",2]"
+    );
+
+    let wcsv = tmp.path().join("w.csv");
+    let wjson = tmp.path().join("w.json");
+    fs::write(&wcsv, b"id,g,v\n1,b,10\n2,a,20\n3,b,30\n4,a,40\n").unwrap();
+    fs::write(
+        &wjson,
+        b"[{\"id\":1,\"g\":\"b\",\"v\":10},{\"id\":2,\"g\":\"a\",\"v\":20},{\"id\":3,\"g\":\"b\",\"v\":30},{\"id\":4,\"g\":\"a\",\"v\":40}]\n",
+    )
+    .unwrap();
+    let wq = "for r in input { yield { id: r.id, s: sum(r.v) over (partition by r.g) } }";
+    let (rc1, o1, e1) = run_stury(&["--sq", wq, "-c", wcsv.to_str().unwrap()], None);
+    let (rc2, o2, e2) = run_stury(&["--sq", wq, "-c", wjson.to_str().unwrap()], None);
+    assert_eq!((rc1, rc2), (0, 0), "csv={e1} json={e2}");
+    assert_eq!(o1, o2, "sq window order diverged between CSV and JSON");
+
+    // 5. --peg rejects trailing unmatched input by default.
+    let (rc, _, _) = run_stury(
+        &["-R", "--peg", "pair <- k:[a-z]+ '=' v:[0-9]+ :int"],
+        Some(b"a=1\n"),
+    );
+    assert_eq!(rc, 0);
+    let (rc, _, err) = run_stury(
+        &["-R", "--peg", "pair <- k:[a-z]+ '=' v:[0-9]+ :int"],
+        Some(b"a=1 extra\n"),
+    );
+    assert_ne!(rc, 0, "expected --peg to reject prefix-only match");
+    assert!(err.contains("expected <eof>"), "{err}");
+}

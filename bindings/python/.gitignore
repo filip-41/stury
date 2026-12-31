@@ -1,6 +1,5 @@
 # Build, wheel, and test artifacts
 /target/
-/Cargo.lock
 /.pytest_cache/
 /dist/
 /build/

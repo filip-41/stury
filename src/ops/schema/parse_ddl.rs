@@ -654,6 +654,7 @@ fn lower_table_to_schema(
     }
     for col in &table.columns {
         doc.check_node_budget(opts.max_nodes)?;
+        let col_start_idx = doc.nodes.len();
         let mut cs = vec![lower_sql_type(&mut doc, &col.sql_type)?];
         let mut rejects_null = col.not_null;
         for (raw, toks) in &col.checks {
@@ -692,6 +693,16 @@ fn lower_table_to_schema(
             let nl = doc.push_type(SchemaType::NULL)?;
             doc.push_list_node(NodeKind::AnyOf, SchemaType::ANY_JSON, &[nl, core_id])?
         };
+        let esc_col = col.name.replace('~', "~0").replace('/', "~1");
+        let col_ptr = doc.intern(&format!("/properties/{esc_col}"));
+        for raw_idx in col_start_idx..doc.nodes.len() {
+            doc.node_pointers
+                .entry(SchemaNodeId(raw_idx as u32))
+                .or_insert(col_ptr);
+        }
+        for &cid in &cs {
+            doc.node_pointers.entry(cid).or_insert(col_ptr);
+        }
         doc.nodes[col_id.0 as usize].flags |= (u32::from(col.primary_key)
             * node_flags::PRIMARY_KEY)
             | (u32::from(col.unique) * node_flags::UNIQUE_COLUMN);

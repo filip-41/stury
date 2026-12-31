@@ -142,6 +142,7 @@ impl<'a> Parser<'a> {
                         args: vec![lhs, *rhs],
                         star: false,
                         distinct: false,
+                        order_by: None,
                         null_treatment: NullTreatment::RespectNulls,
                         filter: None,
                         over: None,
@@ -151,6 +152,7 @@ impl<'a> Parser<'a> {
                         args: vec![lhs, *rhs],
                         star: false,
                         distinct: false,
+                        order_by: None,
                         null_treatment: NullTreatment::RespectNulls,
                         filter: None,
                         over: None,
@@ -160,6 +162,7 @@ impl<'a> Parser<'a> {
                         args: vec![lhs, *rhs],
                         star: false,
                         distinct: false,
+                        order_by: None,
                         null_treatment: NullTreatment::RespectNulls,
                         filter: None,
                         over: None,
@@ -169,6 +172,7 @@ impl<'a> Parser<'a> {
                         args: vec![lhs, *rhs],
                         star: false,
                         distinct: false,
+                        order_by: None,
                         null_treatment: NullTreatment::RespectNulls,
                         filter: None,
                         over: None,
@@ -266,6 +270,7 @@ impl<'a> Parser<'a> {
                     args: vec![hay, needle],
                     star: false,
                     distinct: false,
+                    order_by: None,
                     null_treatment: NullTreatment::RespectNulls,
                     filter: None,
                     over: None,
@@ -377,7 +382,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_call_tail(&mut self, name: String, off: usize) -> Result<SqlExpr, SqlError> {
-        let (mut star, mut distinct, mut args) = (false, false, Vec::new());
+        let (mut star, mut distinct, mut args, mut order_by) = (false, false, Vec::new(), None);
         let mut null_treatment = NullTreatment::RespectNulls;
         if !self.eat(Tok::RParen) {
             if self.eat(Tok::Star) {
@@ -385,6 +390,9 @@ impl<'a> Parser<'a> {
             } else {
                 distinct = self.eat_kw("distinct");
                 args = self.parse_comma_list(|p| p.parse_expr(0))?;
+                if self.is_kw("order") {
+                    order_by = Some(Box::new(CallOrderBy(self.parse_order_by()?)));
+                }
             }
             self.parse_opt_null_treatment(&mut null_treatment)?;
             self.expect(Tok::RParen, "')'")?;
@@ -403,12 +411,12 @@ impl<'a> Parser<'a> {
             .eat_kw("over")
             .then(|| {
                 if self.cur().kind == Tok::LParen {
-                    self.parse_window_spec_parens()
+                    self.parse_window_spec_parens().map(Box::new)
                 } else {
-                    Ok(WindowClause {
+                    Ok(Box::new(WindowClause {
                         base_name: Some(self.parse_ident()?.0),
                         ..WindowClause::default()
-                    })
+                    }))
                 }
             })
             .transpose()?;
@@ -419,6 +427,7 @@ impl<'a> Parser<'a> {
                 args,
                 star,
                 distinct,
+                order_by,
                 null_treatment,
                 filter,
                 over,

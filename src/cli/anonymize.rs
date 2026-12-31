@@ -350,7 +350,7 @@ fn anonymize_delimited(
     };
     let (schema, batches) = stury::formats::csv::read_csv_batches(
         input,
-        opts,
+        opts.clone(),
         None,
         Vec::new(),
         &stury::host::InlineExecutor,
@@ -361,13 +361,30 @@ fn anonymize_delimited(
         other => CliError::with_code(EXIT_RUNTIME, format!("stury: anonymize CSV error: {other}")),
     })?;
     let headers: Vec<String> = schema.columns.iter().map(|c| c.name.clone()).collect();
-    if dups_refuse {
-        let mut seen = std::collections::BTreeSet::new();
-        for h in &headers {
-            if !seen.insert(h.as_str()) {
-                return Err(map_anon_err(AnonymizeError::DuplicateKey(
-                    format_rule_path(std::slice::from_ref(h)),
-                )));
+    if dups_refuse && schema.data_start > 0 {
+        let mut hdr_opts = opts.clone();
+        hdr_opts.has_header = Some(false);
+        if let Ok((_, hbatches)) = stury::formats::csv::read_csv_batches(
+            &input[..schema.data_start],
+            hdr_opts,
+            None,
+            Vec::new(),
+            &stury::host::InlineExecutor,
+            super::cancel::token(),
+        ) && let Some(hb) = hbatches.first()
+            && !hb.is_empty()
+        {
+            let mut seen = std::collections::BTreeSet::new();
+            for col in &hb.columns {
+                let raw_h = match col.slice_row_scalar(0) {
+                    stury::model::columnar::ScalarValue::Utf8(s) => s,
+                    _ => String::new(),
+                };
+                if !raw_h.is_empty() && !seen.insert(raw_h.clone()) {
+                    return Err(map_anon_err(AnonymizeError::DuplicateKey(
+                        format_rule_path(std::slice::from_ref(&raw_h)),
+                    )));
+                }
             }
         }
     }

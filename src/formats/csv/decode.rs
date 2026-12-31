@@ -1190,6 +1190,28 @@ impl CsvScanPlan {
             LogicalType::Int64 => {
                 parse_prim_col!(FlatI64, 0i64, parse_i64_fast);
             }
+            LogicalType::UInt64 => {
+                parse_prim_col!(FlatU64, 0u64, |b: &[u8]| core::str::from_utf8(b)
+                    .ok()
+                    .and_then(|s| s.parse::<u64>().ok()));
+            }
+            &LogicalType::Decimal { precision, scale } if precision <= 9 => {
+                parse_prim_col!(FlatI32, 0i32, |b: &[u8]| {
+                    crate::model::columnar::parse_num::parse_decimal128_exact(b, precision, scale)
+                        .and_then(|v| i32::try_from(v).ok())
+                });
+            }
+            &LogicalType::Decimal { precision, scale } if precision <= 18 => {
+                parse_prim_col!(FlatI64, 0i64, |b: &[u8]| {
+                    crate::model::columnar::parse_num::parse_decimal128_exact(b, precision, scale)
+                        .and_then(|v| i64::try_from(v).ok())
+                });
+            }
+            &LogicalType::Decimal { precision, scale } => {
+                parse_prim_col!(FlatI128, 0i128, |b: &[u8]| {
+                    crate::model::columnar::parse_num::parse_decimal128_exact(b, precision, scale)
+                });
+            }
             LogicalType::Float64 => {
                 parse_prim_col!(FlatF64, 0.0f64, parse_f64_fast);
             }

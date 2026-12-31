@@ -52,9 +52,26 @@ enum InferredType {
     Empty,
     Bool,
     Int64,
+    Decimal38,
     Float64,
     Date32,
     Utf8,
+}
+
+#[inline]
+fn parse_int_decimal38(cell: &[u8]) -> Option<i128> {
+    if cell.is_empty() || cell.iter().any(|&b| b == b'.' || b == b'e' || b == b'E') {
+        return None;
+    }
+    let s = core::str::from_utf8(cell).ok()?;
+    let digs = s
+        .strip_prefix('-')
+        .or_else(|| s.strip_prefix('+'))
+        .unwrap_or(s);
+    if digs.is_empty() || digs.len() > 38 || !digs.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse::<i128>().ok()
 }
 
 #[inline]
@@ -77,7 +94,12 @@ impl InferredType {
             Self::Empty | Self::Int64 if !leading_zero && parse_i64_fast(cell).is_some() => {
                 Self::Int64
             }
-            Self::Empty | Self::Int64 | Self::Float64
+            Self::Empty | Self::Int64 | Self::Decimal38
+                if !leading_zero && parse_int_decimal38(cell).is_some() =>
+            {
+                Self::Decimal38
+            }
+            Self::Empty | Self::Int64 | Self::Decimal38 | Self::Float64
                 if !leading_zero && parse_f64_fast(cell).is_some_and(f64::is_finite) =>
             {
                 Self::Float64
@@ -91,6 +113,10 @@ impl InferredType {
         match self {
             Self::Bool => LogicalType::Bool,
             Self::Int64 => LogicalType::Int64,
+            Self::Decimal38 => LogicalType::Decimal {
+                precision: 38,
+                scale: 0,
+            },
             Self::Float64 => LogicalType::Float64,
             Self::Date32 => LogicalType::Date32,
             Self::Empty | Self::Utf8 => LogicalType::Utf8,
@@ -651,11 +677,14 @@ fn sniff_csv_inner(
         }
     }
 
+    let mut seen_names: alloc::collections::BTreeSet<String> = alloc::collections::BTreeSet::new();
+    let mut next_suffix: alloc::collections::BTreeMap<String, usize> =
+        alloc::collections::BTreeMap::new();
     let columns = types
         .into_iter()
         .enumerate()
         .map(|(idx, ty)| {
-            let name = if has_header && !rows[0].fields[idx].bytes.is_empty() {
+            let base = if has_header && !rows[0].fields[idx].bytes.is_empty() {
                 let field = &rows[0].fields[idx];
                 match core::str::from_utf8(&field.bytes) {
                     Ok(s) => String::from(s),
@@ -668,6 +697,18 @@ fn sniff_csv_inner(
                 }
             } else {
                 format!("column{idx}")
+            };
+            let name = if seen_names.insert(base.clone()) {
+                base
+            } else {
+                let entry = next_suffix.entry(base.clone()).or_insert(1);
+                loop {
+                    let cand = format!("{base}_{}", *entry);
+                    *entry += 1;
+                    if seen_names.insert(cand.clone()) {
+                        break cand;
+                    }
+                }
             };
             Ok(CsvColumn {
                 name,

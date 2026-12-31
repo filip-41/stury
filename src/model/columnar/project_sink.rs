@@ -890,10 +890,14 @@ impl<'a, 'src, 'rec> ColumnarProjectSink<'a, 'src, 'rec> {
     ) -> DecodedScalar {
         let bytes = match (spec, kind) {
             (ColSpec::UInt64 | ColSpec::Decimal128 { .. }, NodeKind::Number) => Some(raw),
-            (
-                ColSpec::Date32 | ColSpec::Timestamp64 { .. } | ColSpec::Decimal128 { .. },
-                NodeKind::String,
-            ) => Self::decode_maybe_unescaped(raw, flags, &mut self.state.unesc_scratch),
+            (ColSpec::Date32 | ColSpec::Timestamp64 { .. }, NodeKind::String) => {
+                Self::decode_maybe_unescaped(raw, flags, &mut self.state.unesc_scratch)
+            }
+            (ColSpec::Decimal128 { scale, .. }, NodeKind::String)
+                if self.plan.is_strict() || scale != 0 =>
+            {
+                Self::decode_maybe_unescaped(raw, flags, &mut self.state.unesc_scratch)
+            }
             _ => None,
         };
         bytes
@@ -1243,9 +1247,7 @@ impl<'a, 'src, 'rec> ColumnarProjectSink<'a, 'src, 'rec> {
                         enc.push_i64(n);
                         return;
                     }
-                    if self.plan.is_strict()
-                        && let Some(dec) = parse_decimal128_exact(raw, 38, 0)
-                    {
+                    if let Some(dec) = parse_decimal128_exact(raw, 38, 0) {
                         enc.push_scalar_with(|o| variant_enc::encode_decimal(o, dec, 38, 0));
                         return;
                     }

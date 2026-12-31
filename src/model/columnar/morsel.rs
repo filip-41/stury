@@ -39,6 +39,10 @@ pub trait MorselSource<'src>: Send + Sync {
         out: &mut VectorBatch<'src>,
         cancel: &dyn CancelToken,
     ) -> Result<bool, SourceError>;
+
+    /// Releases any idle scan caches (such as reusable chunk slab pools) once scanning completes.
+    #[inline]
+    fn release_idle_memory(&self) {}
 }
 
 /// Object-safe per-worker morsel cursor yielding batches from a [`DynMorselSource`].
@@ -73,6 +77,10 @@ pub trait DynMorselSource<'src>: Send + Sync {
     {
         None
     }
+
+    /// Releases any idle scan caches (such as reusable chunk slab pools) once scanning completes.
+    #[inline]
+    fn release_idle_memory(&self) {}
 }
 
 struct MorselCursor<'src, R, S: MorselSource<'src>> {
@@ -147,6 +155,11 @@ impl<'src, S: MorselSource<'src>> DynMorselSource<'src> for S {
             morsel: None,
             state,
         }))
+    }
+
+    #[inline]
+    fn release_idle_memory(&self) {
+        MorselSource::release_idle_memory(self);
     }
 }
 

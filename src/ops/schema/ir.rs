@@ -1773,6 +1773,8 @@ pub struct SchemaDoc {
     pub(crate) proto_package: Option<String>,
     #[allow(dead_code)]
     pub(crate) proto_field_numbers: BTreeMap<(SchemaNodeId, SymbolId), u32>,
+    /// Optional RFC 6901 JSON Pointer per compiled schema node (for human-readable diagnostics).
+    pub(crate) node_pointers: BTreeMap<SchemaNodeId, SymbolId>,
     /// `true` once [`Self::compile`] has completed sorting, fusion, SCC tiering, and regex build.
     #[doc(hidden)]
     pub compiled: bool,

@@ -320,7 +320,7 @@ fn ci_reporters_sarif_junit_github_json_and_baseline_drift() {
     )
     .0;
     assert!(
-        gh.starts_with("::error file=bad.json,title=schema."),
+        gh.starts_with("::error file=bad.json,line=") && gh.contains(",title=schema."),
         "{gh}"
     );
 

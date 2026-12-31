@@ -159,6 +159,19 @@ pub trait BudgetAccount: Send + Sync {
 
     /// Releases `bytes` previously reserved for a `TrackedBuf`.
     fn release(&self, bytes: usize);
+
+    /// Returns the configured budget limit in bytes (`usize::MAX` when unbounded).
+    #[inline]
+    fn budget_limit(&self) -> usize {
+        usize::MAX
+    }
+
+    /// Returns `true` when the underlying budget is under memory pressure and callers should avoid
+    /// retaining idle cached buffers.
+    #[inline]
+    fn is_under_pressure(&self) -> bool {
+        false
+    }
 }
 
 /// RAII reservation guard charging temporary decode/scan buffers to an optional [`BudgetAccount`].
@@ -709,9 +722,7 @@ pub(crate) fn col_spec_for_logical_type(ty: &LogicalType, adaptive_ints: bool) -
             }
         }
         L::UInt64 => ColSpec::UInt64,
-        &L::Decimal { precision, scale } if !adaptive_ints => {
-            ColSpec::Decimal128 { precision, scale }
-        }
+        &L::Decimal { precision, scale } => ColSpec::Decimal128 { precision, scale },
         L::Float64 => ColSpec::Float64,
         L::Utf8 => ColSpec::Utf8,
         _ => ColSpec::Dynamic,

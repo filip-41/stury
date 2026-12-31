@@ -882,6 +882,16 @@ impl<'src> TreeTape<'src> {
                         .ok()
                         .map(ScalarValue::Int64)
                         .or_else(|| s.parse::<u64>().ok().map(ScalarValue::UInt64))
+                        .or_else(|| {
+                            (s.trim_start_matches('-').len() <= 38)
+                                .then(|| s.parse::<i128>().ok())
+                                .flatten()
+                                .map(|value| ScalarValue::Decimal128 {
+                                    value,
+                                    precision: 38,
+                                    scale: 0,
+                                })
+                        })
                         .or_else(|| s.parse::<f64>().ok().map(ScalarValue::Float64))
                 })
                 .unwrap_or(ScalarValue::Null),

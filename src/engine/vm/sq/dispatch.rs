@@ -539,6 +539,49 @@ pub(crate) fn eval_sq_builtin_id(
         Op::SQ_BI_SEARCH => Ok(SqBuiltinOut::Stream(search::eval_sq_search(
             args, prog, c.st, hooks, limits,
         )?)),
+        Op::SQ_BI_RANGE => {
+            let need_i64 = |h: VH, st: &mut VmStore<'_>| {
+                as_i64(h, st).ok_or_else(|| String::from("range(): arguments must be integers"))
+            };
+            let (start, stop, step) = match args.len() {
+                1 => (0i64, need_i64(args[0], c.st)?, 1i64),
+                2 => (need_i64(args[0], c.st)?, need_i64(args[1], c.st)?, 1i64),
+                3 => (
+                    need_i64(args[0], c.st)?,
+                    need_i64(args[1], c.st)?,
+                    need_i64(args[2], c.st)?,
+                ),
+                _ => return Err(String::from("range(): expected 1 to 3 integer arguments")),
+            };
+            if step == 0 {
+                return Err(String::from("range(): step cannot be 0"));
+            }
+            let count = if step > 0 {
+                if start >= stop {
+                    0u128
+                } else {
+                    (stop as i128 - start as i128 - 1) as u128 / (step as u128) + 1
+                }
+            } else if start <= stop {
+                0u128
+            } else {
+                (start as i128 - stop as i128 - 1) as u128 / (step.unsigned_abs() as u128) + 1
+            };
+            let max_elems = (limits.max_work.min(1_000_000)) as u128;
+            if count > max_elems {
+                return Err(String::from("range(): sequence exceeds step/memory limit"));
+            }
+            let mut out = Vec::with_capacity(count as usize);
+            let mut cur = start as i128;
+            let step128 = step as i128;
+            let mut work = 0usize;
+            for _ in 0..count {
+                limits.check_work(&mut work, "range() exceeded step/memory limit")?;
+                out.push(VH::from_i64(cur as i64));
+                cur += step128;
+            }
+            Ok(SqBuiltinOut::Stream(out))
+        }
         Op::SQ_BI_FACT | Op::SQ_BI_ATTR => one(eval_fact_step(
             args[0],
             &c.s(1)?,

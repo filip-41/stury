@@ -859,3 +859,89 @@ fn textproto_writer_rejects_nested_arrays() {
     let mut w = TextprotoWriter::new(WriteOptions::default());
     assert!(w.write_tree(&tape, None, &mut Vec::new()).is_err());
 }
+
+#[test]
+fn protobuf_editions_2023_and_2024_features_and_presence() {
+    let ed2023 = parse_proto(
+        r#"
+        edition = "2023";
+        package demo;
+        option features.repeated_field_encoding = EXPANDED;
+
+        enum ClosedKind {
+            option features.enum_type = CLOSED;
+            FIRST = 1;
+            SECOND = 2;
+        }
+
+        message Item {
+            int32 explicit_def = 1 [default = 7];
+            int32 implicit_field = 2 [features.field_presence = IMPLICIT];
+            int32 legacy_req = 3 [features.field_presence = LEGACY_REQUIRED];
+            repeated int32 nums = 4;
+            repeated int32 packed_nums = 5 [features.repeated_field_encoding = PACKED];
+            ClosedKind kind = 6;
+        }
+        "#,
+    )
+    .unwrap();
+    let msg = &ed2023.messages[ed2023.find_message("Item").unwrap()];
+    assert!(
+        msg.field_by_name("explicit_def")
+            .unwrap()
+            .has_explicit_presence()
+    );
+    assert!(msg.field_by_name("explicit_def").unwrap().default.is_some());
+    assert!(
+        !msg.field_by_name("implicit_field")
+            .unwrap()
+            .has_explicit_presence()
+    );
+    assert_eq!(
+        msg.field_by_name("legacy_req").unwrap().label,
+        ProtoFieldLabel::Required
+    );
+    assert!(!msg.field_by_name("nums").unwrap().is_packed_default());
+    assert!(
+        msg.field_by_name("packed_nums")
+            .unwrap()
+            .is_packed_default()
+    );
+
+    // Edition 2024 export/local visibility modifiers + DELIMITED on scalars stays false + custom feature value.
+    let ed2024 = parse_proto(
+        r#"
+        edition = "2024";
+        option features.message_encoding = DELIMITED;
+        option features.(custom.ext) = "ok";
+        export message PublicMsg {
+            local enum Inner {
+                INNER_UNSPECIFIED = 0;
+            }
+            message Child { int32 v = 1; }
+            Inner kind = 1;
+            int32 scalar_num = 2 [features.field_presence = IMPLICIT];
+            Child sub = 3;
+        }
+        "#,
+    )
+    .unwrap();
+    let pmsg = &ed2024.messages[ed2024.find_message("PublicMsg").unwrap()];
+    assert!(!pmsg.field_by_name("scalar_num").unwrap().is_group);
+    assert!(
+        !pmsg
+            .field_by_name("scalar_num")
+            .unwrap()
+            .has_explicit_presence()
+    );
+    assert!(pmsg.field_by_name("sub").unwrap().is_group);
+
+    // Invalid edition options and legacy keywords are rejected.
+    assert!(parse_proto(r#"edition = "2023"; message M { optional int32 x = 1; }"#).is_err());
+    assert!(
+        parse_proto(
+            r#"edition = "2023"; message M { int32 x = 1 [features.field_presence = IMPLICIT, default = 1]; }"#
+        )
+        .is_err()
+    );
+}

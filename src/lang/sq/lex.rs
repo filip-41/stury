@@ -346,6 +346,16 @@ impl<'a> Lexer<'a> {
         let start = self.i;
         match (self.peek(1), self.peek(2)) {
             (Some(kind @ (b'r' | b'g')), Some(b'/')) => self.lex_regex_or_glob(kind, start),
+            (Some(b'g'), Some(b'{' | b'#')) => {
+                let sc = scan_embed(self.src, start, self.max_depth).map_err(|e| {
+                    let k = e
+                        .kind
+                        .map(SqErrorKind::Syntax, SqErrorKind::Embed, SqErrorKind::Depth);
+                    SqError::at(self.src, self.file, e.offset, k, e.message)
+                })?;
+                self.i = sc.next_pos;
+                Ok(TokKind::Glob(sc.spec.body))
+            }
             (Some(b'p'), Some(b'{')) => {
                 self.i += 3;
                 Ok(TokKind::StructPatPrefix)

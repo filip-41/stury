@@ -213,11 +213,11 @@ jobs:
           # Build versioned C99/C11 ABI library (staticlib only on musl, cdylib + staticlib elsewhere).
           if [ "$IS_MUSL" = "true" ]; then
             RUSTFLAGS="${base_flags}" \
-              cargo rustc --manifest-path bindings/c/Cargo.toml --release --target "$TARGET" \
+              cargo rustc --locked --manifest-path bindings/c/Cargo.toml --release --target "$TARGET" \
                 --lib --crate-type staticlib
           else
             RUSTFLAGS="${base_flags}" \
-              cargo build --manifest-path bindings/c/Cargo.toml --release --target "$TARGET"
+              cargo build --locked --manifest-path bindings/c/Cargo.toml --release --target "$TARGET"
           fi
 
           mkdir -p build/capi
@@ -521,7 +521,7 @@ jobs:
           working-directory: bindings/python
           target: ${{ matrix.target }}
           manylinux: ${{ matrix.manylinux }}
-          args: --release --out dist --find-interpreter
+          args: --release --locked --out dist --find-interpreter
           sccache: "false"
       - name: Build free-threaded cp314t wheel (Linux manylinux)
         if: matrix.manylinux != ''
@@ -530,7 +530,7 @@ jobs:
           working-directory: bindings/python
           target: ${{ matrix.target }}
           manylinux: ${{ matrix.manylinux }}
-          args: --release --out dist -i /opt/python/cp314-cp314t/bin/python
+          args: --release --locked --out dist -i /opt/python/cp314-cp314t/bin/python
           sccache: "false"
       - name: Fix Linux Docker output ownership
         if: matrix.manylinux != ''
@@ -551,7 +551,7 @@ jobs:
           working-directory: bindings/python
           target: ${{ matrix.target }}
           manylinux: ""
-          args: --release --out dist -i ${{ runner.os == 'Windows' && 'python' || steps.py314t.outputs.python-path }}
+          args: --release --locked --out dist -i ${{ runner.os == 'Windows' && 'python' || steps.py314t.outputs.python-path }}
           sccache: "false"
       - name: Smoke test built Python wheel
         shell: bash

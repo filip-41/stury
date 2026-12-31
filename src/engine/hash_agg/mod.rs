@@ -603,10 +603,50 @@ pub(crate) fn aggregate_output_schema(
                 check_col(sep, n)?;
                 LogicalType::Utf8
             }
+            AggOp::StringAggExt {
+                col,
+                sep,
+                order_keys,
+                order_len,
+                ..
+            } => {
+                if usize::from(order_len) > order_keys.len() {
+                    return Err(EngineError::InvalidPlan(
+                        "STRING_AGG ORDER BY supports at most 4 sort keys",
+                    ));
+                }
+                check_col(col, n)?;
+                check_col(sep, n)?;
+                for &(oc, _) in order_keys.iter().take(order_len as usize) {
+                    check_col(oc as usize, n)?;
+                }
+                LogicalType::Utf8
+            }
             AggOp::ArrayAgg { col, filter_col } => {
                 check_col(col, n)?;
                 if let Some(fc) = filter_col {
                     check_col(fc, n)?;
+                }
+                LogicalType::List(alloc::boxed::Box::new(unwrap_dict_type(&input_schema[col])))
+            }
+            AggOp::ArrayAggExt {
+                col,
+                filter_col,
+                order_keys,
+                order_len,
+                ..
+            } => {
+                if usize::from(order_len) > order_keys.len() {
+                    return Err(EngineError::InvalidPlan(
+                        "ARRAY_AGG ORDER BY supports at most 4 sort keys",
+                    ));
+                }
+                check_col(col, n)?;
+                if let Some(fc) = filter_col {
+                    check_col(fc, n)?;
+                }
+                for &(oc, _) in order_keys.iter().take(order_len as usize) {
+                    check_col(oc as usize, n)?;
                 }
                 LogicalType::List(alloc::boxed::Box::new(unwrap_dict_type(&input_schema[col])))
             }
@@ -1092,8 +1132,11 @@ pub(crate) fn merge_grouped_workers_into_sink(
         }
     }
 
-    let budget_acct: Option<Arc<dyn BudgetAccount>> =
-        (budget.limit() >= 4096).then(|| Arc::new(budget.clone()) as Arc<dyn BudgetAccount>);
+    let budget_acct: Option<Arc<dyn BudgetAccount>> = (budget.limit() >= 4096).then(|| {
+        Arc::new(crate::engine::pipeline::SpillableBudgetAccount(
+            budget.clone(),
+        )) as Arc<dyn BudgetAccount>
+    });
     let mut part_rows = [0usize; NUM_PARTITIONS];
     let mut inmem_parts = Vec::with_capacity(NUM_PARTITIONS);
     let mut spilled_parts = Vec::with_capacity(NUM_PARTITIONS);

@@ -85,7 +85,7 @@ fn push_uniq(v: &mut Vec<usize>, x: usize) {
 fn win_sig_key(e: &SqlExpr, resolved: &WindowClause) -> SqlExpr {
     let mut call = e.clone();
     if let ExprKind::Call { over, .. } = &mut call.kind {
-        *over = Some(resolved.clone());
+        *over = Some(alloc::boxed::Box::new(resolved.clone()));
     }
     canonical_expr(&call)
 }
@@ -103,16 +103,24 @@ fn collect_win_exprs(
         if let ExprKind::Call {
             name,
             distinct,
+            order_by,
             filter,
             over: Some(ov),
             ..
         } = &e.kind
         {
             let lname = name.to_ascii_lowercase();
-            if *distinct {
+            if order_by.as_deref().is_some_and(|ob| !ob.0.is_empty()) {
                 err = Some(sem(
                     e.offset,
-                    "DISTINCT is not supported in window functions",
+                    format!(
+                        "ORDER BY inside window function '{name}' is not supported; use OVER (ORDER BY ...)"
+                    ),
+                ));
+            } else if *distinct && lname != "count" {
+                err = Some(sem(
+                    e.offset,
+                    "DISTINCT is only supported for COUNT(DISTINCT ...) in window functions",
                 ));
             } else if filter.is_some() && !FRAMED_AGG_WIN_FNS.split(' ').any(|f| f == lname) {
                 err = Some(sem(
@@ -431,6 +439,7 @@ impl<'a> Binder<'a> {
             args,
             star,
             distinct,
+            order_by,
             filter,
             ..
         } = &call_expr.kind
@@ -438,6 +447,26 @@ impl<'a> Binder<'a> {
             unreachable!()
         };
         let (lname, offset) = (name.to_ascii_lowercase(), call_expr.offset);
+        let order_by: &[OrderByItem] = order_by.as_deref().map_or(&[], |ob| ob.0.as_slice());
+        if !order_by.is_empty()
+            && !matches!(
+                lname.as_str(),
+                "array_agg" | "list" | "string_agg" | "group_concat"
+            )
+        {
+            return Err(sem(
+                offset,
+                format!(
+                    "ORDER BY inside aggregate '{name}' is only supported for ARRAY_AGG and STRING_AGG"
+                ),
+            ));
+        }
+        if order_by.len() > 4 {
+            return Err(sem(
+                offset,
+                format!("ORDER BY inside aggregate '{name}' supports at most 4 sort keys"),
+            ));
+        }
         if matches!(lname.as_str(), "grouping" | "grouping_id") {
             let (mut mask, mut arr, mut len, mut fits) = (0u64, [0u8; 22], 0usize, true);
             for arg in args {
@@ -478,14 +507,37 @@ impl<'a> Binder<'a> {
         // Explicit `filter_col` for aggregates that must NOT lower FILTER via CASE WHEN
         // (ARRAY_AGG preserves explicit NULLs; ARG_MIN/ARG_MAX must never let filtered rows win).
         if matches!(lname.as_str(), "array_agg" | "list") {
-            check_fixed(1, "1 argument", name)?;
+            if *star || args.len() != 1 {
+                return Err(sem(
+                    offset,
+                    format!("aggregate '{lname}' requires 1 argument"),
+                ));
+            }
             let (arg_eid, arg_ty) = self.bind_expr(&args[0], in_scope)?;
             let col = push_agg_input(pre_exprs, pre_cols, "_agg_in", ai, arg_eid, arg_ty.clone());
             let filter_col =
                 self.bind_agg_filter_col(filter.as_deref(), ai, in_scope, pre_exprs, pre_cols)?;
+            let out_ty = LogicalType::List(alloc::boxed::Box::new(arg_ty.unwrap_dict().clone()));
+            if !*distinct && order_by.is_empty() {
+                return Ok((AggOp::ArrayAgg { col, filter_col }, out_ty));
+            }
+            let mut order_keys = [(0u32, 0u8); 4];
+            for (oi, item) in order_by.iter().enumerate() {
+                let (oeid, oty) = self.bind_expr(&item.expr, in_scope)?;
+                let ocol = push_agg_input(pre_exprs, pre_cols, "_agg_ord", ai * 4 + oi, oeid, oty);
+                let flags = u8::from(item.descending)
+                    | (u8::from(item.nulls_first.unwrap_or(item.descending)) << 1);
+                order_keys[oi] = (ocol as u32, flags);
+            }
             return Ok((
-                AggOp::ArrayAgg { col, filter_col },
-                LogicalType::List(alloc::boxed::Box::new(arg_ty.unwrap_dict().clone())),
+                AggOp::ArrayAggExt {
+                    col,
+                    filter_col,
+                    distinct: *distinct,
+                    order_keys,
+                    order_len: order_by.len() as u8,
+                },
+                out_ty,
             ));
         }
         if matches!(lname.as_str(), "arg_min" | "arg_max") {
@@ -514,7 +566,6 @@ impl<'a> Binder<'a> {
             return Ok((op, val_ty.unwrap_dict().clone()));
         }
         if matches!(lname.as_str(), "string_agg" | "group_concat") {
-            reject_distinct(*distinct, offset, &lname)?;
             if *star || args.is_empty() || args.len() > 2 {
                 return Err(sem(
                     offset,
@@ -535,7 +586,27 @@ impl<'a> Binder<'a> {
             let eff = self.wrap_filtered_expr(filter.as_deref(), val_eid, in_scope)?;
             let col = push_agg_input(pre_exprs, pre_cols, "_agg_in", ai, eff, val_ty);
             let sep = push_agg_input(pre_exprs, pre_cols, "_agg_sep", ai, sep_eid, sep_ty);
-            return Ok((AggOp::StringAgg { col, sep }, LogicalType::Utf8));
+            if !*distinct && order_by.is_empty() {
+                return Ok((AggOp::StringAgg { col, sep }, LogicalType::Utf8));
+            }
+            let mut order_keys = [(0u32, 0u8); 4];
+            for (oi, item) in order_by.iter().enumerate() {
+                let (oeid, oty) = self.bind_expr(&item.expr, in_scope)?;
+                let ocol = push_agg_input(pre_exprs, pre_cols, "_agg_ord", ai * 4 + oi, oeid, oty);
+                let flags = u8::from(item.descending)
+                    | (u8::from(item.nulls_first.unwrap_or(item.descending)) << 1);
+                order_keys[oi] = (ocol as u32, flags);
+            }
+            return Ok((
+                AggOp::StringAggExt {
+                    col,
+                    sep,
+                    distinct: *distinct,
+                    order_keys,
+                    order_len: order_by.len() as u8,
+                },
+                LogicalType::Utf8,
+            ));
         }
         let (arg_eid, arg_ty) = if *star {
             if lname != "count" {
@@ -1032,6 +1103,7 @@ impl<'a> Binder<'a> {
             name,
             args,
             star,
+            distinct,
             null_treatment: nt,
             filter,
             ..
@@ -1040,6 +1112,19 @@ impl<'a> Binder<'a> {
             unreachable!()
         };
         let (lname, offset, nt) = (name.to_ascii_lowercase(), call_expr.offset, *nt);
+        if *distinct && lname == "count" {
+            if *star || args.len() != 1 {
+                return Err(sem(
+                    offset,
+                    "window function 'COUNT(DISTINCT ...)' requires 1 argument",
+                ));
+            }
+            let (a_id, ty) = self.bind_expr(&args[0], scope)?;
+            let eff = self.wrap_filtered_expr(filter.as_deref(), a_id, scope)?;
+            let col =
+                super::expr::materialize_col(&self.plan, eff, ty, scope, extra_exprs, extra_cols);
+            return Ok((WindowOp::CountDistinct(col), LogicalType::Int64));
+        }
         if let Some(pair) = crate::lang::lookup_zero_arg_window_op(&lname) {
             if !args.is_empty() || *star {
                 return Err(sem(

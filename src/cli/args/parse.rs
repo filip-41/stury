@@ -694,6 +694,11 @@ fn parse_args_from_raw(mut p: lexopt::Parser) -> Result<CliOptions, CliError> {
                         o.canonical_jcs = true;
                         OutputFormat::Format(FormatId::Json)
                     }
+                    "clf" | "combined-log" | "access-log" | "logfmt:clf" => {
+                        return Err(uerr(
+                            "--to clf is not supported (CLF/Combined access log is read-only; use --to logfmt for key=value output)",
+                        ));
+                    }
                     low => {
                         if matches!(low, "arrow:stream" | "arrows") {
                             o.arrow_stream = true;
@@ -748,7 +753,7 @@ fn parse_args_from_raw(mut p: lexopt::Parser) -> Result<CliOptions, CliError> {
             Long("emit-merge-patch") => o.emit_merge_patch = true,
             Long("merge-patch") => set_str!(merge_patch, "--merge-patch"),
             Long("table") => {
-                if matches!(o.subcommand, Subcommand::Schema(_)) {
+                if matches!(o.subcommand, Subcommand::Schema(_) | Subcommand::Validate) {
                     set_str!(schema_table, "--table");
                 } else {
                     if o.to.is_some_and(|t| t != OutputFormat::Table) {
@@ -757,6 +762,7 @@ fn parse_args_from_raw(mut p: lexopt::Parser) -> Result<CliOptions, CliError> {
                     o.to = Some(OutputFormat::Table);
                 }
             }
+            Long("schema-table") => set_str!(schema_table, "--schema-table"),
             Short('o') | Long("output") | Long("out") => set_str!(output_file, "-o/--output"),
             Long("schema") => set_str!(schema_path, schema, "--schema"),
             Long("dialect") => set_str!(schema_dialect, "--dialect"),

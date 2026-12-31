@@ -340,6 +340,16 @@ impl BudgetAccount for BudgetPool {
     fn release(&self, bytes: usize) {
         self.release_raw(bytes, false);
     }
+
+    #[inline]
+    fn budget_limit(&self) -> usize {
+        self.limit()
+    }
+
+    #[inline]
+    fn is_under_pressure(&self) -> bool {
+        Self::is_under_pressure(self)
+    }
 }
 
 /// RAII per-operator memory reservation registered against a shared [`BudgetPool`].

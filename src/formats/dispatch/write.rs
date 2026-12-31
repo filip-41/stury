@@ -131,6 +131,7 @@ pub(crate) fn make_tree_writer_for_src(
 ) -> Result<Box<dyn FormatWriter>, WriteError> {
     chk_w(fmt, C::WRITE_TREE, &opts, "tree writer not implemented")?;
     let refuse = opts.facts_policy == FactsPolicy::Refuse;
+    let show_tags = opts.show_tags;
     let _ = (&opts, src_fmt);
     let writer: Result<Box<dyn FormatWriter>, WriteError> = match fmt {
         #[cfg(feature = "fmt-json")]
@@ -180,9 +181,14 @@ pub(crate) fn make_tree_writer_for_src(
     };
     let writer = writer?;
     Ok(if refuse {
+        let mut native_facts = fmt.caps().native_facts;
+        if show_tags && matches!(fmt, F::Json | F::Jsonc | F::Json5 | F::Ndjson | F::Rfc7464) {
+            native_facts =
+                native_facts | FactMask::YAML_TAG | FactMask::CBOR_TAG | FactMask::MSGPACK_EXT;
+        }
         Box::new(RefuseFactsWriter {
             inner: writer,
-            native_facts: fmt.caps().native_facts,
+            native_facts,
         })
     } else {
         writer

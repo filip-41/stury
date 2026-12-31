@@ -1507,6 +1507,16 @@ impl BatchChunkBuilder for StyChunkBuilder {
         batch: &VectorBatch<'_>,
         done: &mut Vec<EncodedChunk>,
     ) -> Result<(), WriteError> {
+        if batch.columns.len() != self.schema.len() {
+            return Err(WriteError::BadOption("batch cols mismatch"));
+        }
+        for (col, exp) in batch.columns.iter().zip(&self.schema) {
+            let ct = col.logical_type.unwrap_dict();
+            let et = exp.unwrap_dict();
+            if ct != et && !(*ct == LogicalType::Null && (0..col.len()).all(|r| col.is_null(r))) {
+                return Err(WriteError::BadOption("batch column logical type mismatch"));
+            }
+        }
         if self.accum.push(batch, &self.opts)
             && let Some(c) = self.finish_chunk()?
         {

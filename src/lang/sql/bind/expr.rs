@@ -354,7 +354,18 @@ impl<'a> Binder<'a> {
                     ty,
                 ))
             }
-            ExprKind::Call { name, args, .. } => {
+            ExprKind::Call {
+                name,
+                args,
+                order_by,
+                ..
+            } => {
+                if order_by.as_deref().is_some_and(|ob| !ob.0.is_empty()) {
+                    return Err(sem(
+                        expr.offset,
+                        format!("ORDER BY is not supported inside scalar function '{name}'"),
+                    ));
+                }
                 if name == "__int_div" && args.len() == 2 {
                     let (l, lty) = self.bind_expr(&args[0], scope)?;
                     let (r, rty) = self.bind_expr(&args[1], scope)?;

@@ -27,6 +27,7 @@ This reference lists every builtin in `sq`, grouped into sequence functions (whi
 | `unsparsify(seq[, fill])` | 1–2 | Uniformly aligns sparse object rows |
 | `union(a, b)`, `intersect(a, b)`, `except(a, b)` | 2 | Set operations on two sequences |
 | `zip(s1, ...)` | 1–64 | Zips 1 to 64 sequences (returns `Sequence`) |
+| `range(stop)` / `range(start, stop[, step])` | 1–3 | Integer sequence generator (returns `Sequence`) |
 | `pivot(seq, row_k, col_k, val)` | 4 | Pivots long rows into wide table |
 | `melt(seq, id_cols[, var_name[, val_name]])` | 2–4 | Unpivots wide columns into long rows |
 

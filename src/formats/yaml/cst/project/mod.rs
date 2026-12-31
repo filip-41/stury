@@ -1125,14 +1125,18 @@ impl<'a, B: YamlBackend<'a>, S: DemandSink> Projector<'a, B, S> {
                 } else {
                     0
                 };
-                self.emit_atom(
-                    !synth && sc.style == YSS::Plain && slice == sc.raw,
-                    sc.off,
-                    slice,
-                    NK::String,
-                    role,
-                    fl,
-                )
+                let (zc, off) = if !synth && sc.style == YSS::Plain && slice == sc.raw {
+                    (true, sc.off)
+                } else if !synth
+                    && matches!(sc.style, YSS::Double | YSS::Single)
+                    && sc.raw.len() >= 2
+                    && &sc.raw[1..sc.raw.len() - 1] == slice
+                {
+                    (true, sc.off + 1)
+                } else {
+                    (false, sc.off)
+                };
+                self.emit_atom(zc, off, slice, NK::String, role, fl)
             }
         }
     }
@@ -3354,6 +3358,11 @@ impl<'a, 'f> DirectTapeSink<'a, 'f> {
                 };
                 if style == YSS::Plain && sl == raw {
                     self.emit_zero_copy(start as u64, sl.len() as u32, NK::String, role, fl)
+                } else if matches!(style, YSS::Double | YSS::Single)
+                    && raw.len() >= 2
+                    && &raw[1..raw.len() - 1] == sl
+                {
+                    self.emit_zero_copy((start + 1) as u64, sl.len() as u32, NK::String, role, fl)
                 } else {
                     self.emit_arena(sl, NK::String, role, fl)
                 }

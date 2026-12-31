@@ -2493,7 +2493,9 @@ fn agg_op_single_col(op: AggOp) -> Option<usize> {
     if matches!(
         op,
         AggOp::StringAgg { .. }
+            | AggOp::StringAggExt { .. }
             | AggOp::ArrayAgg { .. }
+            | AggOp::ArrayAggExt { .. }
             | AggOp::ArgMin { .. }
             | AggOp::ArgMax { .. }
     ) {

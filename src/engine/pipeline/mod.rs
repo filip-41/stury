@@ -17,7 +17,8 @@ pub use sinks::{LimitSink, PipelineSink, Sink, SinkContext, WorkerSink, WriterBa
 pub(crate) use spool::SpoolBatchSink;
 pub use spool::{ArtifactStore, BatchSink, StageArtifact};
 pub(crate) use spool::{
-    BatchSpool, CollectBatchSink, LockedSeqSink, SharedSeqSink, take_to_owned_batch,
+    BatchSpool, CollectBatchSink, LockedSeqSink, SharedSeqSink, SpillableBudgetAccount,
+    take_to_owned_batch,
 };
 
 /// Unique handle identifying a stage node inside a [`PipelineGraph`] DAG.

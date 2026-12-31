@@ -63,12 +63,38 @@ pub enum AggOp {
         /// Separator column index.
         sep: usize,
     },
+    /// Ordered and/or distinct string concatenation (`STRING_AGG([DISTINCT] col, sep [ORDER BY ...])`).
+    StringAggExt {
+        /// Source value column index.
+        col: usize,
+        /// Separator column index.
+        sep: usize,
+        /// Deduplicate non-null values before concatenation.
+        distinct: bool,
+        /// Up to 4 packed `(col_idx, flags)` sort keys (`flags`: bit 0 = descending, bit 1 = nulls_first).
+        order_keys: [(u32, u8); 4],
+        /// Number of active entries in `order_keys`.
+        order_len: u8,
+    },
     /// Order-preserving list aggregation keeping explicit `NULL` elements (`ARRAY_AGG(col)` / `LIST(col)`).
     ArrayAgg {
         /// Source value column index.
         col: usize,
         /// Optional boolean `FILTER (WHERE ...)` column index (applied without masking explicit `NULL` values).
         filter_col: Option<usize>,
+    },
+    /// Ordered and/or distinct list aggregation (`ARRAY_AGG([DISTINCT] col [ORDER BY ...])`).
+    ArrayAggExt {
+        /// Source value column index.
+        col: usize,
+        /// Optional boolean `FILTER (WHERE ...)` column index.
+        filter_col: Option<usize>,
+        /// Deduplicate elements before emitting the list.
+        distinct: bool,
+        /// Up to 4 packed `(col_idx, flags)` sort keys (`flags`: bit 0 = descending, bit 1 = nulls_first).
+        order_keys: [(u32, u8); 4],
+        /// Number of active entries in `order_keys`.
+        order_len: u8,
     },
     /// Value associated with the minimum non-null `ord` (`ARG_MIN(val, ord)`).
     ArgMin {
@@ -159,10 +185,42 @@ impl AggOp {
                 f(col);
                 f(sep);
             }
+            Self::StringAggExt {
+                col,
+                sep,
+                order_keys,
+                order_len,
+                ..
+            } => {
+                f(col);
+                f(sep);
+                for (oc, _) in order_keys.iter_mut().take(*order_len as usize) {
+                    let mut c = *oc as usize;
+                    f(&mut c);
+                    *oc = c as u32;
+                }
+            }
             Self::ArrayAgg { col, filter_col } => {
                 f(col);
                 if let Some(fc) = filter_col {
                     f(fc);
+                }
+            }
+            Self::ArrayAggExt {
+                col,
+                filter_col,
+                order_keys,
+                order_len,
+                ..
+            } => {
+                f(col);
+                if let Some(fc) = filter_col {
+                    f(fc);
+                }
+                for (oc, _) in order_keys.iter_mut().take(*order_len as usize) {
+                    let mut c = *oc as usize;
+                    f(&mut c);
+                    *oc = c as u32;
                 }
             }
             Self::ArgMin {
@@ -198,7 +256,9 @@ impl AggOp {
         matches!(
             self,
             Self::StringAgg { .. }
+                | Self::StringAggExt { .. }
                 | Self::ArrayAgg { .. }
+                | Self::ArrayAggExt { .. }
                 | Self::ArgMin { .. }
                 | Self::ArgMax { .. }
         )
@@ -775,6 +835,8 @@ pub enum WindowOp {
     Avg(usize),
     /// Framed non-null count over column `col` (`COUNT(col) OVER (...)`).
     Count(usize),
+    /// Framed distinct non-null count over column `col` (`COUNT(DISTINCT col) OVER (...)`).
+    CountDistinct(usize),
     /// Framed row count (`COUNT(*) OVER (...)`).
     CountStar,
     /// Framed minimum over column `col` (`MIN(col) OVER (...)`).

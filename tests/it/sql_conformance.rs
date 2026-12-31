@@ -3559,7 +3559,7 @@ fn window_sum_type_filter_distinct_lag_nth_and_diagnostics() {
     );
 
     for (sql, needle) in [
-        ("SELECT count(DISTINCT x) OVER () FROM t", "DISTINCT"),
+        ("SELECT sum(DISTINCT x) OVER () FROM t", "DISTINCT"),
         (
             "SELECT row_number() FILTER (WHERE x > 0) OVER (ORDER BY id) FROM t",
             "FILTER",

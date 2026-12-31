@@ -58,8 +58,8 @@
     "node": ">=18"
   },
   "scripts": {
-    "build:core": "wasm-pack build --release --target web --out-dir pkg --out-name stury_wasm",
-    "build:all": "wasm-pack build --release --target web --out-dir pkg-all --out-name stury_wasm -- --features all",
+    "build:core": "wasm-pack build --release --target web --out-dir pkg --out-name stury_wasm -- --locked",
+    "build:all": "wasm-pack build --release --target web --out-dir pkg-all --out-name stury_wasm -- --locked --features all",
     "build": "npm run build:core && npm run build:all",
     "test": "node test/smoke.mjs"
   }

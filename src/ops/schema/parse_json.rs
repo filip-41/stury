@@ -797,6 +797,7 @@ impl JsonSchemaLoader<'_> {
             assert_format,
             depth: depth + 1,
         };
+        let start_node_len = self.doc.nodes.len();
         let mut compiled = self.compile_lit(ctx, &pointer, val, name_hint.as_deref())?;
         if is_res_root {
             compiled.flags |= node_flags::IS_RESOURCE_ROOT;
@@ -805,6 +806,14 @@ impl JsonSchemaLoader<'_> {
             compiled.flags |= node_flags::HAS_DYNAMIC_ANCHOR;
         }
         self.doc.nodes[placeholder.0 as usize] = compiled;
+        let ptr_sym = self.doc.intern(&pointer);
+        self.doc.node_pointers.entry(placeholder).or_insert(ptr_sym);
+        for raw_idx in start_node_len..self.doc.nodes.len() {
+            self.doc
+                .node_pointers
+                .entry(SchemaNodeId(raw_idx as u32))
+                .or_insert(ptr_sym);
+        }
         if !self.resource_meta[res_id as usize].dyn_anchors_compiled {
             self.resource_meta[res_id as usize].dyn_anchors_compiled = true;
             let extras: Vec<usize> = self.resource_meta[res_id as usize]

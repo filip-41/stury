@@ -536,6 +536,134 @@ struct SchemaBuilder<'r> {
     import_count: usize,
 }
 
+/// Active protobuf edition feature set inherited from file → message/enum → field.
+#[derive(Debug, Clone, Copy)]
+struct EditionFeatures {
+    /// True for `edition = "2023"` / `"2024"`, false for legacy `syntax = "proto2" | "proto3"`.
+    is_edition: bool,
+    /// True for `edition = "2024"` (enables `export` / `local` visibility keywords).
+    edition_2024: bool,
+    /// Default presence for singular fields (`EXPLICIT` / `LEGACY_REQUIRED` vs `IMPLICIT`).
+    explicit_presence: bool,
+    /// True when `features.field_presence = LEGACY_REQUIRED`.
+    legacy_required: bool,
+    /// Default repeated wire encoding (`PACKED` vs `EXPANDED`).
+    packed_repeated: bool,
+    /// Enum openness (`OPEN` requires first value == 0; `CLOSED` allows non-zero first value).
+    open_enum: bool,
+    /// Message encoding (`DELIMITED` maps to group wire encoding).
+    delimited_encoding: bool,
+}
+
+impl EditionFeatures {
+    const fn for_proto2() -> Self {
+        Self {
+            is_edition: false,
+            edition_2024: false,
+            explicit_presence: true,
+            legacy_required: false,
+            packed_repeated: false,
+            open_enum: false,
+            delimited_encoding: false,
+        }
+    }
+
+    const fn for_proto3() -> Self {
+        Self {
+            is_edition: false,
+            edition_2024: false,
+            explicit_presence: false,
+            legacy_required: false,
+            packed_repeated: true,
+            open_enum: true,
+            delimited_encoding: false,
+        }
+    }
+
+    const fn for_edition(edition_2024: bool) -> Self {
+        Self {
+            is_edition: true,
+            edition_2024,
+            explicit_presence: true,
+            legacy_required: false,
+            packed_repeated: true,
+            open_enum: true,
+            delimited_encoding: false,
+        }
+    }
+
+    fn apply_feature(
+        &mut self,
+        opt_name: &str,
+        lex: &mut Lexer<'_>,
+    ) -> Result<bool, ProtobufError> {
+        let Some(feat) = opt_name.strip_prefix("features.") else {
+            return Ok(false);
+        };
+        if !self.is_edition {
+            return Err(lex.err("features.* options require an 'edition' declaration"));
+        }
+        match feat {
+            "field_presence" => {
+                let val = lex.expect_bare_ident()?;
+                match val.as_str() {
+                    "EXPLICIT" => {
+                        self.explicit_presence = true;
+                        self.legacy_required = false;
+                    }
+                    "IMPLICIT" => {
+                        self.explicit_presence = false;
+                        self.legacy_required = false;
+                    }
+                    "LEGACY_REQUIRED" => {
+                        self.explicit_presence = true;
+                        self.legacy_required = true;
+                    }
+                    other => {
+                        return Err(lex.err(format!("invalid features.field_presence '{other}'")));
+                    }
+                }
+            }
+            "repeated_field_encoding" => {
+                let val = lex.expect_bare_ident()?;
+                match val.as_str() {
+                    "PACKED" => self.packed_repeated = true,
+                    "EXPANDED" => self.packed_repeated = false,
+                    other => {
+                        return Err(lex.err(format!(
+                            "invalid features.repeated_field_encoding '{other}'"
+                        )));
+                    }
+                }
+            }
+            "enum_type" => {
+                let val = lex.expect_bare_ident()?;
+                match val.as_str() {
+                    "OPEN" => self.open_enum = true,
+                    "CLOSED" => self.open_enum = false,
+                    other => {
+                        return Err(lex.err(format!("invalid features.enum_type '{other}'")));
+                    }
+                }
+            }
+            "message_encoding" => {
+                let val = lex.expect_bare_ident()?;
+                match val.as_str() {
+                    "LENGTH_PREFIXED" => self.delimited_encoding = false,
+                    "DELIMITED" => self.delimited_encoding = true,
+                    other => {
+                        return Err(lex.err(format!("invalid features.message_encoding '{other}'")));
+                    }
+                }
+            }
+            _ => {
+                skip_option_value(lex)?;
+            }
+        }
+        Ok(true)
+    }
+}
+
 impl SchemaBuilder<'_> {
     fn register_type_name(&mut self, full_name: &str, pos: usize) -> Result<(), ProtobufError> {
         if !self.seen_type_names.insert(full_name.to_string()) {
@@ -564,6 +692,7 @@ impl SchemaBuilder<'_> {
         }
         let mut lex = Lexer::new(src);
         let mut syntax = ProtoSyntax::Proto2;
+        let mut file_feat = EditionFeatures::for_proto2();
         let mut saw_syntax = false;
         let mut saw_package = false;
         let mut saw_decl = false;
@@ -578,9 +707,9 @@ impl SchemaBuilder<'_> {
                     lex.next()?;
                     lex.expect_sym(b'=')?;
                     let s = lex.expect_string()?;
-                    syntax = match s.as_str() {
-                        "proto2" => ProtoSyntax::Proto2,
-                        "proto3" => ProtoSyntax::Proto3,
+                    (syntax, file_feat) = match s.as_str() {
+                        "proto2" => (ProtoSyntax::Proto2, EditionFeatures::for_proto2()),
+                        "proto3" => (ProtoSyntax::Proto3, EditionFeatures::for_proto3()),
                         other => {
                             return Err(lex.err(format!("unsupported proto syntax '{other}'")));
                         }
@@ -595,8 +724,9 @@ impl SchemaBuilder<'_> {
                     lex.next()?;
                     lex.expect_sym(b'=')?;
                     let ed = lex.expect_string()?;
-                    syntax = match ed.as_str() {
-                        "2023" | "2024" => ProtoSyntax::Proto3,
+                    (syntax, file_feat) = match ed.as_str() {
+                        "2023" => (ProtoSyntax::Proto3, EditionFeatures::for_edition(false)),
+                        "2024" => (ProtoSyntax::Proto3, EditionFeatures::for_edition(true)),
                         other => {
                             return Err(lex.err(format!("unsupported proto edition '{other}'")));
                         }
@@ -645,17 +775,36 @@ impl SchemaBuilder<'_> {
                 Some("option") => {
                     saw_decl = true;
                     lex.next()?;
-                    skip_option_stmt(&mut lex)?;
+                    parse_option_stmt(&mut lex, &mut file_feat)?;
+                }
+                Some("export" | "local") if file_feat.edition_2024 => {
+                    saw_decl = true;
+                    lex.next()?;
+                    match lex.peek()?.and_then(Tok::as_ident) {
+                        Some("message") => {
+                            lex.next()?;
+                            self.parse_message(&mut lex, &pkg, syntax, file_feat, None, 0)?;
+                        }
+                        Some("enum") => {
+                            lex.next()?;
+                            self.parse_enum(&mut lex, &pkg, syntax, file_feat, None)?;
+                        }
+                        _ => {
+                            return Err(
+                                lex.err("expected 'message' or 'enum' after visibility modifier")
+                            );
+                        }
+                    }
                 }
                 Some("message") => {
                     saw_decl = true;
                     lex.next()?;
-                    self.parse_message(&mut lex, &pkg, syntax, None, 0)?;
+                    self.parse_message(&mut lex, &pkg, syntax, file_feat, None, 0)?;
                 }
                 Some("enum") => {
                     saw_decl = true;
                     lex.next()?;
-                    self.parse_enum(&mut lex, &pkg, syntax, None)?;
+                    self.parse_enum(&mut lex, &pkg, syntax, file_feat, None)?;
                 }
                 Some("service") => {
                     saw_decl = true;
@@ -689,19 +838,22 @@ impl SchemaBuilder<'_> {
         lex: &mut Lexer<'_>,
         scope: &str,
         syntax: ProtoSyntax,
+        feat: EditionFeatures,
         parent_idx: Option<usize>,
         depth: usize,
     ) -> Result<usize, ProtobufError> {
         let name = lex.expect_bare_ident()?;
-        self.parse_message_body(lex, scope, name, syntax, parent_idx, depth)
+        self.parse_message_body(lex, scope, name, syntax, feat, parent_idx, depth)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn parse_message_body(
         &mut self,
         lex: &mut Lexer<'_>,
         scope: &str,
         name: String,
         syntax: ProtoSyntax,
+        mut feat: EditionFeatures,
         parent_idx: Option<usize>,
         depth: usize,
     ) -> Result<usize, ProtobufError> {
@@ -753,19 +905,45 @@ impl SchemaBuilder<'_> {
                 continue;
             }
             let field = match tok.as_ident() {
+                Some("export" | "local") if feat.edition_2024 => {
+                    lex.next()?;
+                    match lex.peek()?.and_then(Tok::as_ident) {
+                        Some("message") => {
+                            lex.next()?;
+                            self.parse_message(
+                                lex,
+                                &full_name,
+                                syntax,
+                                feat,
+                                Some(msg_idx),
+                                depth + 1,
+                            )?;
+                        }
+                        Some("enum") => {
+                            lex.next()?;
+                            self.parse_enum(lex, &full_name, syntax, feat, Some(msg_idx))?;
+                        }
+                        _ => {
+                            return Err(
+                                lex.err("expected 'message' or 'enum' after visibility modifier")
+                            );
+                        }
+                    }
+                    continue;
+                }
                 Some("message") => {
                     lex.next()?;
-                    self.parse_message(lex, &full_name, syntax, Some(msg_idx), depth + 1)?;
+                    self.parse_message(lex, &full_name, syntax, feat, Some(msg_idx), depth + 1)?;
                     continue;
                 }
                 Some("enum") => {
                     lex.next()?;
-                    self.parse_enum(lex, &full_name, syntax, Some(msg_idx))?;
+                    self.parse_enum(lex, &full_name, syntax, feat, Some(msg_idx))?;
                     continue;
                 }
                 Some("option") => {
                     lex.next()?;
-                    skip_option_stmt(lex)?;
+                    parse_option_stmt(lex, &mut feat)?;
                     continue;
                 }
                 Some("reserved") => {
@@ -786,18 +964,37 @@ impl SchemaBuilder<'_> {
                 }
                 Some("oneof") => {
                     lex.next()?;
-                    self.parse_oneof(lex, msg_idx, syntax, &mut used_numbers, &mut used_names)?;
+                    self.parse_oneof(
+                        lex,
+                        msg_idx,
+                        syntax,
+                        feat,
+                        &mut used_numbers,
+                        &mut used_names,
+                    )?;
                     continue;
                 }
                 Some("map") => {
                     lex.next()?;
-                    parse_map_field(lex, syntax)?
+                    parse_map_field(lex, syntax, feat)?
                 }
                 Some("optional" | "required" | "repeated") => {
                     let lbl_tok = lex.expect_bare_ident()?;
                     let (label, explicit_opt) = match lbl_tok.as_str() {
-                        "optional" => (ProtoFieldLabel::Optional, true),
+                        "optional" => {
+                            if feat.is_edition {
+                                return Err(lex.err(
+                                    "'optional' label is not allowed in editions; use features.field_presence",
+                                ));
+                            }
+                            (ProtoFieldLabel::Optional, true)
+                        }
                         "required" => {
+                            if feat.is_edition {
+                                return Err(lex.err(
+                                    "'required' label is not allowed in editions; use features.field_presence = LEGACY_REQUIRED",
+                                ));
+                            }
                             if syntax == ProtoSyntax::Proto3 {
                                 return Err(lex.err("'required' is not allowed in proto3"));
                             }
@@ -821,6 +1018,7 @@ impl SchemaBuilder<'_> {
                             &full_name,
                             gname.clone(),
                             syntax,
+                            feat,
                             Some(msg_idx),
                             depth + 1,
                         )?;
@@ -846,6 +1044,7 @@ impl SchemaBuilder<'_> {
                             ty,
                             None,
                             syntax,
+                            feat,
                             syntax == ProtoSyntax::Proto2 || explicit_opt,
                         )?
                     }
@@ -857,7 +1056,12 @@ impl SchemaBuilder<'_> {
                         ));
                     }
                     let ty = parse_field_type(lex)?;
-                    parse_field_rest(lex, ProtoFieldLabel::Optional, ty, None, syntax, false)?
+                    let label = if feat.is_edition && feat.legacy_required {
+                        ProtoFieldLabel::Required
+                    } else {
+                        ProtoFieldLabel::Optional
+                    };
+                    parse_field_rest(lex, label, ty, None, syntax, feat, feat.explicit_presence)?
                 }
             };
             validate_and_push_field(
@@ -892,6 +1096,7 @@ impl SchemaBuilder<'_> {
         lex: &mut Lexer<'_>,
         msg_idx: usize,
         syntax: ProtoSyntax,
+        feat: EditionFeatures,
         used_numbers: &mut BTreeSet<u32>,
         used_names: &mut BTreeSet<String>,
     ) -> Result<(), ProtobufError> {
@@ -926,6 +1131,7 @@ impl SchemaBuilder<'_> {
                 ty,
                 Some(oneof_idx),
                 syntax,
+                feat,
                 true,
             )?;
             let f_idx = validate_and_push_field(
@@ -946,7 +1152,8 @@ impl SchemaBuilder<'_> {
         &mut self,
         lex: &mut Lexer<'_>,
         scope: &str,
-        syntax: ProtoSyntax,
+        _syntax: ProtoSyntax,
+        mut feat: EditionFeatures,
         parent_msg: Option<usize>,
     ) -> Result<usize, ProtobufError> {
         if self.schema.enums.len() >= MAX_PROTO_TYPES {
@@ -991,7 +1198,7 @@ impl SchemaBuilder<'_> {
                             return Err(lex.err("allow_alias option must be true or false"));
                         }
                     };
-                } else {
+                } else if !feat.apply_feature(&opt_name, lex)? {
                     skip_option_value(lex)?;
                 }
                 lex.expect_sym(b';')?;
@@ -1014,8 +1221,8 @@ impl SchemaBuilder<'_> {
             lex.expect_sym(b';')?;
             values.push((vname, vnum));
         }
-        if syntax == ProtoSyntax::Proto3 && values.first().is_some_and(|&(_, v)| v != 0) {
-            return Err(lex.err("first enum value in proto3 must be zero"));
+        if feat.open_enum && values.first().is_some_and(|&(_, v)| v != 0) {
+            return Err(lex.err("first enum value in open enums must be zero"));
         }
         if !allow_alias {
             let mut seen = BTreeSet::new();
@@ -1103,6 +1310,9 @@ impl SchemaBuilder<'_> {
             let mut fields = core::mem::take(&mut self.schema.messages[i].fields);
             for f in &mut fields {
                 resolve_one_type(&mut f.ty, &scope, &msg_map, &enum_map)?;
+                if f.is_group && !matches!(f.ty, ProtoFieldType::Message(_)) {
+                    f.is_group = false;
+                }
             }
             self.schema.messages[i].fields = fields;
         }
@@ -1211,7 +1421,11 @@ fn parse_field_type(lex: &mut Lexer<'_>) -> Result<ProtoFieldType, ProtobufError
     Ok(ProtoFieldType::Unresolved(raw))
 }
 
-fn parse_map_field(lex: &mut Lexer<'_>, syntax: ProtoSyntax) -> Result<ProtoField, ProtobufError> {
+fn parse_map_field(
+    lex: &mut Lexer<'_>,
+    syntax: ProtoSyntax,
+    feat: EditionFeatures,
+) -> Result<ProtoField, ProtobufError> {
     lex.expect_sym(b'<')?;
     let key_name = lex.expect_bare_ident()?;
     let key_ty = ProtoScalarType::from_name(&key_name)
@@ -1226,24 +1440,33 @@ fn parse_map_field(lex: &mut Lexer<'_>, syntax: ProtoSyntax) -> Result<ProtoFiel
         ProtoFieldType::Map(key_ty, Box::new(val_ty)),
         None,
         syntax,
+        feat,
         false,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn parse_field_rest(
     lex: &mut Lexer<'_>,
-    label: ProtoFieldLabel,
+    mut label: ProtoFieldLabel,
     ty: ProtoFieldType,
     oneof_index: Option<usize>,
     syntax: ProtoSyntax,
-    explicit_presence: bool,
+    mut feat: EditionFeatures,
+    mut explicit_presence: bool,
 ) -> Result<ProtoField, ProtobufError> {
     let name = lex.expect_bare_ident()?;
     lex.expect_sym(b'=')?;
     let number = lex.expect_u32()?;
-    let mut packed = None;
+    let mut packed = if feat.is_edition && matches!(label, ProtoFieldLabel::Repeated) {
+        Some(feat.packed_repeated)
+    } else {
+        None
+    };
     let mut default = None;
     let mut json_name = to_lower_camel(&name);
+    let mut saw_field_presence_feat = false;
+    let mut saw_repeated_enc_feat = false;
     if lex.peek()?.is_some_and(|t| t.is_sym(b'[')) {
         lex.next()?;
         loop {
@@ -1262,13 +1485,20 @@ fn parse_field_rest(
                     json_name = lex.expect_string()?;
                 }
                 "default" => {
-                    if syntax == ProtoSyntax::Proto3 {
+                    if syntax == ProtoSyntax::Proto3 && !feat.is_edition {
                         return Err(lex.err("explicit default values are not allowed in proto3"));
                     }
                     default = Some(parse_default_value(lex, &ty)?);
                 }
                 _ => {
-                    skip_option_value(lex)?;
+                    if opt_name == "features.field_presence" {
+                        saw_field_presence_feat = true;
+                    } else if opt_name == "features.repeated_field_encoding" {
+                        saw_repeated_enc_feat = true;
+                    }
+                    if !feat.apply_feature(&opt_name, lex)? {
+                        skip_option_value(lex)?;
+                    }
                 }
             }
             if lex.peek()?.is_some_and(|t| t.is_sym(b',')) {
@@ -1278,6 +1508,28 @@ fn parse_field_rest(
             }
         }
         lex.expect_sym(b']')?;
+    }
+    if feat.is_edition {
+        if saw_field_presence_feat
+            && oneof_index.is_none()
+            && !matches!(label, ProtoFieldLabel::Repeated)
+            && !matches!(ty, ProtoFieldType::Map(..))
+        {
+            explicit_presence = feat.explicit_presence;
+            label = if feat.legacy_required {
+                ProtoFieldLabel::Required
+            } else {
+                ProtoFieldLabel::Optional
+            };
+        }
+        if saw_repeated_enc_feat && matches!(label, ProtoFieldLabel::Repeated) {
+            packed = Some(feat.packed_repeated);
+        }
+        if default.is_some() && !explicit_presence {
+            return Err(
+                lex.err("explicit default values are not allowed with IMPLICIT field presence")
+            );
+        }
     }
     lex.expect_sym(b';')?;
     Ok(ProtoField {
@@ -1291,7 +1543,7 @@ fn parse_field_rest(
         oneof_index,
         syntax,
         explicit_presence,
-        is_group: false,
+        is_group: feat.is_edition && feat.delimited_encoding,
     })
 }
 
@@ -1361,6 +1613,15 @@ fn to_lower_camel(s: &str) -> String {
         }
     }
     out
+}
+
+fn parse_option_stmt(lex: &mut Lexer<'_>, feat: &mut EditionFeatures) -> Result<(), ProtobufError> {
+    let opt_name = lex.parse_option_name()?;
+    lex.expect_sym(b'=')?;
+    if !feat.apply_feature(&opt_name, lex)? {
+        skip_option_value(lex)?;
+    }
+    lex.expect_sym(b';')
 }
 
 fn skip_option_stmt(lex: &mut Lexer<'_>) -> Result<(), ProtobufError> {

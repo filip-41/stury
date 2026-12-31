@@ -1081,6 +1081,7 @@ pub(crate) fn load_offline_schema_bytes(
     o: &CliOptions,
 ) -> Result<SchemaDoc, SchemaError> {
     let mut opts = schema_load_opts(o);
+    opts.root_name = o.schema_table.clone().or_else(|| o.proto_message.clone());
     if dialect_name.is_some() {
         opts.dialect = None;
     } else if o.schema_dtd {
@@ -1105,7 +1106,7 @@ fn load_schema_raw(path: &str, o: &CliOptions) -> Result<LoadedRaw, E> {
     let resolver = FsResolver::new(dir, o.max_memory, o.schema_file_refs.unwrap_or(true));
     let mut opts = schema_load_opts(o);
     opts.base_uri = Some(String::from(FS_BASE_URI));
-    opts.root_name = o.proto_message.clone();
+    opts.root_name = o.schema_table.clone().or_else(|| o.proto_message.clone());
     if o.schema_dtd {
         opts.dialect = Some(SchemaDialect::XmlDtd);
     }

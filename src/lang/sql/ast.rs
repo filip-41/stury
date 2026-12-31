@@ -185,6 +185,9 @@ pub(super) struct UnpivotStmt {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub(super) struct CallOrderBy(pub(super) Vec<OrderByItem>);
+
+#[derive(Debug, Clone, PartialEq)]
 pub(super) struct SqlExpr {
     pub kind: ExprKind,
     pub offset: usize,
@@ -229,9 +232,10 @@ pub(super) enum ExprKind {
         args: Vec<SqlExpr>,
         star: bool,
         distinct: bool,
+        order_by: Option<Box<CallOrderBy>>,
         null_treatment: NullTreatment,
         filter: Option<Box<SqlExpr>>,
-        over: Option<WindowClause>,
+        over: Option<Box<WindowClause>>,
     },
     Extract(String, Box<SqlExpr>),
     Subquery(Box<Stmt>),
@@ -286,10 +290,19 @@ macro_rules! walk_expr_children {
                 }
             }
             ExprKind::Call {
-                args, filter, over, ..
+                args,
+                order_by,
+                filter,
+                over,
+                ..
             } => {
                 for c in args.$iter() {
                     $f(c);
+                }
+                if let Some(ob) = order_by.$opt() {
+                    for o in ob.0.$iter() {
+                        $f(o.$oe());
+                    }
                 }
                 if let Some(flt) = filter.$opt() {
                     $f(flt.$b());

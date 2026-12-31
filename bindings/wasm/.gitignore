@@ -3,4 +3,3 @@ pkg/
 pkg-all/
 node_modules/
 *.tgz
-Cargo.lock

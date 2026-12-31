@@ -290,7 +290,7 @@ fn run_peg_parallel_random(
                         };
                         let raw = &slice[pos..lend];
                         chunk_lines += 1;
-                        match peg.parse_to_tape(raw, true, lim, &mut sc) {
+                        match peg.parse_to_tape(raw, false, lim, &mut sc) {
                             Ok(tr_out) if !tr_out.tape.nodes().is_empty() => {
                                 check_tape_node_cap(nm, o.max_nodes, &tr_out.tape)?;
                                 writer
@@ -299,7 +299,7 @@ fn run_peg_parallel_random(
                                 chunk_em += 1;
                             }
                             Ok(_) => {
-                                if let Ok(m) = peg.parse(raw, true, lim, &mut sc) {
+                                if let Ok(m) = peg.parse(raw, false, lim, &mut sc) {
                                     let s = ScalarValue::Utf8(
                                         String::from_utf8_lossy(&raw[..m.end_pos]).into_owned(),
                                     );
@@ -722,7 +722,9 @@ pub(crate) fn run_peg(o: &CliOptions, cfg: Option<&ProjectConfig>) -> Res {
                 if let (Some(eng), Some(hook)) = (&embed_eng, embed_hook.as_mut()) {
                     let range = 0..sql_post_idx.unwrap_or(total_post);
                     let res = eng
-                        .eval_peg_bytes_diag_with_hook(&peg, line, &lim, &mut sc, range, true, hook)
+                        .eval_peg_bytes_diag_with_hook(
+                            &peg, line, &lim, &mut sc, range, false, hook,
+                        )
                         .map_err(|e| map_embed_err(e, format_args!("{nm}:{ln}: peg error")))?;
                     return match res {
                         Ok(vals) if sql_post_idx.is_some() => {
@@ -765,7 +767,7 @@ pub(crate) fn run_peg(o: &CliOptions, cfg: Option<&ProjectConfig>) -> Res {
                         &lim,
                         &mut sc,
                         0..total_post,
-                        true,
+                        false,
                         hook,
                     )
                     .map_err(|e| map_embed_err(e, format_args!("{nm}: peg error")))?;
@@ -828,7 +830,7 @@ fn peg_parse_and_emit(
     em: &mut u64,
     tr: &mut Option<bool>,
 ) -> OptExit {
-    match peg.parse_to_tape(raw, true, lim, sc) {
+    match peg.parse_to_tape(raw, false, lim, sc) {
         Ok(tr_out) if !tr_out.tape.nodes().is_empty() => {
             check_tape_node_cap(nm, o.max_nodes, &tr_out.tape)?;
             match peg_sink {
@@ -857,7 +859,7 @@ fn peg_parse_and_emit(
             Ok(None)
         }
         Ok(_) => {
-            if let Ok(m) = peg.parse(raw, true, lim, sc) {
+            if let Ok(m) = peg.parse(raw, false, lim, sc) {
                 let s = ScalarValue::Utf8(String::from_utf8_lossy(&raw[..m.end_pos]).into_owned());
                 if let Err(e) = peg_sink.emit_values(&[s], out, em, tr) {
                     return map_write_err(e).map(Some);

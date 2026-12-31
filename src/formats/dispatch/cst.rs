@@ -79,7 +79,8 @@ pub(crate) fn cst_driver(fmt: F) -> Option<&'static dyn CstEditDriver> {
     }
 }
 
-/// Formats JSONC/JSON5 inputs via the lossless CST driver when comments/style can be preserved.
+/// Formats JSONC/JSON5/YAML/TOML/XML inputs via the lossless CST driver when comments/style
+/// can be preserved.
 pub(crate) fn try_format_json_cst(
     bytes: &[u8],
     from: F,
@@ -87,16 +88,42 @@ pub(crate) fn try_format_json_cst(
     ro: &ReadOptions,
     opts: &WriteOptions,
 ) -> Result<Option<Vec<u8>>, CstFormatError> {
-    let eligible = matches!(from, F::Jsonc | F::Json5)
-        && matches!(to, F::Jsonc | F::Json5)
-        && from.is_strict_subset_of(to)
-        && ro.preserve_facts
+    let plain_preserve = ro.preserve_facts
         && !(opts.sort_keys
             || opts.ascii
             || opts.color
             || opts.raw_output
             || opts.join_output
             || opts.nul_terminated);
+    if plain_preserve
+        && from == to
+        && matches!(from, F::Yaml | F::Toml | F::Xml)
+        && !opts.compact
+        && let Some(drv) = cst_driver(from)
+    {
+        // Always run full semantic validation (duplicate keys, YAML alias/depth caps,
+        // TOML 1.0 vs 1.1 rules, XML namespaces/entities) before returning preserved bytes.
+        with_doc_tape::<(), SourceError>(bytes, from, ro, |_, _| Ok(()))?;
+        let src = source_buf(from, bytes).map_err(CstFormatError::Source)?;
+        let _tree = drv.parse(src).map_err(|e| CstFormatError::Edit(from, e))?;
+        if opts.indent == 2 && !opts.tab {
+            return Ok(Some(bytes.to_vec()));
+        }
+        if matches!(from, F::Yaml | F::Xml) {
+            let mut tree = _tree;
+            match drv.reflow_root(&mut tree, opts.indent as usize, opts.tab) {
+                Ok(()) => return Ok(Some(render_cst_with_trailing_nl(&tree))),
+                Err(EditError::LayoutConflict) if opts.facts_policy != FactsPolicy::Refuse => {
+                    return Ok(None);
+                }
+                Err(e) => return Err(CstFormatError::Edit(to, e)),
+            }
+        }
+    }
+    let eligible = matches!(from, F::Jsonc | F::Json5)
+        && matches!(to, F::Jsonc | F::Json5)
+        && from.is_strict_subset_of(to)
+        && plain_preserve;
     let Some(drv) = eligible.then(|| cst_driver(from)).flatten() else {
         return Ok(None);
     };

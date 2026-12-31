@@ -335,10 +335,12 @@ impl PlanLowerer<'_> {
             cur = self.add_filter(cur, pred, &scope);
         }
 
+        let preserve_win_order = fb.tail.order_by.is_empty();
         for cl in &fb.tail.clauses {
             match cl {
                 ForClause::Where { cond, .. } => {
-                    let (ncur, nsc, wmap) = self.extract_and_lower_windows(cond, cur, &scope)?;
+                    let (ncur, nsc, wmap) =
+                        self.extract_and_lower_windows(cond, cur, &scope, preserve_win_order)?;
                     let pred = self.lower_expr(cond, &nsc, Some(&wmap))?;
                     cur = self.add_filter(ncur, pred, &nsc);
                     scope = nsc;
@@ -348,7 +350,7 @@ impl PlanLowerer<'_> {
                         return None;
                     };
                     let (ncur, mut nsc, wmap) =
-                        self.extract_and_lower_windows(value, cur, &scope)?;
+                        self.extract_and_lower_windows(value, cur, &scope, preserve_win_order)?;
                     if let ExprKind::Window(_) = &value.kind
                         && let Some(&wcol) = wmap.get(&value.span.start)
                     {
@@ -416,7 +418,8 @@ impl PlanLowerer<'_> {
         }
 
         let wmap = if let ForTerminal::Yield(yexpr) = &fb.terminal {
-            let (ncur, nsc, wm) = self.extract_and_lower_windows(yexpr, cur, &scope)?;
+            let (ncur, nsc, wm) =
+                self.extract_and_lower_windows(yexpr, cur, &scope, preserve_win_order)?;
             (cur, scope) = (ncur, nsc);
             Some(wm)
         } else {
@@ -612,6 +615,7 @@ impl PlanLowerer<'_> {
         yexpr: &Expr,
         mut input: PlanId,
         scope: &RelScope,
+        preserve_order: bool,
     ) -> Option<(PlanId, RelScope, BTreeMap<usize, usize>)> {
         let mut wins = Vec::new();
         collect_window_exprs(yexpr, &mut wins);
@@ -619,6 +623,33 @@ impl PlanLowerer<'_> {
             return Some((input, scope.clone(), BTreeMap::new()));
         }
         let (mut cur_sc, mut map) = (scope.clone(), BTreeMap::new());
+        let needs_restore = preserve_order
+            && wins
+                .iter()
+                .any(|(_, w)| !w.partition_by.is_empty() || !w.order_by.is_empty());
+        let orig_row_col = if needs_restore {
+            let c = cur_sc.push_col(
+                alloc::format!("_sq_orig_row_{}", cur_sc.total_cols),
+                LogicalType::Int64,
+                false,
+            );
+            let rn_spec = WindowSpec::new(
+                Vec::new(),
+                Vec::new(),
+                crate::ir::WindowFrame::default(),
+                vec![WindowOp::RowNumber],
+            );
+            input = self.add(
+                PlanOp::Window {
+                    input,
+                    spec: rn_spec,
+                },
+                &cur_sc,
+            );
+            Some(c)
+        } else {
+            None
+        };
         for (span_start, w) in wins {
             let part_cols: Vec<usize> = w
                 .partition_by
@@ -693,6 +724,19 @@ impl PlanLowerer<'_> {
             let spec = WindowSpec::new(part_cols, ord_keys, frame, vec![wop]);
             input = self.add(PlanOp::Window { input, spec }, &cur_sc);
             map.insert(span_start, out_col);
+        }
+        if let Some(orig_col) = orig_row_col {
+            input = self.add(
+                PlanOp::Sort {
+                    input,
+                    keys: vec![SortKey {
+                        col: orig_col,
+                        descending: false,
+                        nulls_first: false,
+                    }],
+                },
+                &cur_sc,
+            );
         }
         Some((input, cur_sc, map))
     }

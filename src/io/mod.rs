@@ -71,11 +71,32 @@ impl SlabPool {
         slab_size: usize,
         budget: Option<Arc<dyn BudgetAccount>>,
     ) -> Self {
+        let slab_size = slab_size.max(64);
+        let default_max = workers.max(1).saturating_mul(2).saturating_add(2);
+        let max_slabs = match &budget {
+            Some(acct) if acct.budget_limit() < usize::MAX => {
+                (acct.budget_limit() / 8 / slab_size).clamp(1, default_max)
+            }
+            _ => default_max,
+        };
         Self {
-            slab_size: slab_size.max(64),
-            max_slabs: workers.max(1).saturating_mul(2).saturating_add(2),
+            slab_size,
+            max_slabs,
             budget,
             free: SyncLock::new(Vec::new()),
+        }
+    }
+
+    /// Drops all idle slabs cached in the pool and releases their budget reservations.
+    pub(crate) fn drain_free(&self) {
+        let total_reserved = self.free.with(|free| {
+            free.drain(..)
+                .fold(0usize, |acc, (_, r)| acc.saturating_add(r))
+        });
+        if total_reserved > 0
+            && let Some(acct) = &self.budget
+        {
+            acct.release(total_reserved);
         }
     }
 
@@ -125,7 +146,14 @@ impl SlabPool {
     pub(crate) fn release_raw(&self, mut buf: Vec<u8>, reserved: usize) {
         buf.clear();
         let cap = buf.capacity();
-        let keep = cap >= self.slab_size && cap <= self.slab_size.saturating_mul(2);
+        let pressure = self
+            .budget
+            .as_ref()
+            .is_some_and(|acct| acct.is_under_pressure());
+        if pressure {
+            self.drain_free();
+        }
+        let keep = !pressure && cap >= self.slab_size && cap <= self.slab_size.saturating_mul(2);
         let returned = keep
             && self.free.with(|free| {
                 (free.len() < self.max_slabs)
@@ -143,15 +171,7 @@ impl SlabPool {
 
 impl Drop for SlabPool {
     fn drop(&mut self) {
-        let total_reserved = self.free.with(|free| {
-            free.drain(..)
-                .fold(0usize, |acc, (_, r)| acc.saturating_add(r))
-        });
-        if total_reserved > 0
-            && let Some(acct) = &self.budget
-        {
-            acct.release(total_reserved);
-        }
+        self.drain_free();
     }
 }
 

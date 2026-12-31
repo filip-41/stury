@@ -1954,6 +1954,12 @@ fn infer_json_number_type(raw: &[u8]) -> LogicalType {
     match core::str::from_utf8(raw) {
         Ok(s) if s.parse::<i64>().is_ok() => LogicalType::Int64,
         Ok(s) if s.parse::<u64>().is_ok() => LogicalType::UInt64,
+        Ok(s) if s.trim_start_matches('-').len() <= 38 && s.parse::<i128>().is_ok() => {
+            LogicalType::Decimal {
+                precision: 38,
+                scale: 0,
+            }
+        }
         Ok(s) if s.parse::<f64>().is_ok() => LogicalType::Float64,
         _ => LogicalType::Null,
     }

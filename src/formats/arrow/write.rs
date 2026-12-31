@@ -602,6 +602,17 @@ fn write_fixed(ty: &ArrowType, sv: ScalarValue, out: &mut Vec<u8>) {
                 value: x, scale: 0, ..
             },
         ) if x >= 0 && x <= i128::from(u64::MAX) => x as u128,
+        (ArrowType::Decimal128 { scale: 0, .. }, ScalarValue::Int32(x)) => i128::from(x) as u128,
+        (ArrowType::Decimal128 { scale: 0, .. }, ScalarValue::Int64(x)) => i128::from(x) as u128,
+        (ArrowType::Decimal128 { scale: 0, .. }, ScalarValue::UInt64(x)) => i128::from(x) as u128,
+        (
+            ArrowType::Decimal128 { scale: ts, .. },
+            ScalarValue::Decimal128 {
+                value: x,
+                scale: ss,
+                ..
+            },
+        ) if *ts == ss => x as u128,
         (_, ScalarValue::Int32(x) | ScalarValue::Date32(x)) => (x as i64) as u128,
         (_, ScalarValue::Int64(x) | ScalarValue::Timestamp64 { ticks: x, .. }) => x as u128,
         (_, ScalarValue::UInt64(x)) => u128::from(x),

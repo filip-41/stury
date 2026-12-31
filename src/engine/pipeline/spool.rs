@@ -154,7 +154,7 @@ impl BatchSink for SharedSeqSink<'_, '_> {
 
 /// [`BudgetAccount`] adapter charging reloaded spill buffers against the spillable pool bucket
 /// rather than inflating `pinned_bytes`.
-pub(super) struct SpillableBudgetAccount(pub(super) BudgetPool);
+pub(crate) struct SpillableBudgetAccount(pub(crate) BudgetPool);
 
 impl BudgetAccount for SpillableBudgetAccount {
     #[inline]
@@ -164,6 +164,14 @@ impl BudgetAccount for SpillableBudgetAccount {
     #[inline]
     fn release(&self, bytes: usize) {
         self.0.release_raw(bytes, true);
+    }
+    #[inline]
+    fn budget_limit(&self) -> usize {
+        self.0.limit()
+    }
+    #[inline]
+    fn is_under_pressure(&self) -> bool {
+        self.0.is_spillable_under_pressure()
     }
 }
 

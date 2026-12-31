@@ -557,13 +557,61 @@ impl JqVm<'_, '_, '_, '_, '_> {
             })?;
             return Ok(Some((npc, false)));
         }
-        let idx_res = if let Some((tid, nidx)) = tgt.as_tree_node()
+        let idx_res = if self.prog.dialect == crate::ir::EvalDialect::Sq
+            && type_name_of(tgt, self.store) == "string"
+            && let Some(f) = crate::engine::vm::jq_math::handle_as_f64(key, self.store)
+        {
+            if f.is_nan() || f.is_infinite() {
+                Ok(missing)
+            } else {
+                let unboxed = crate::engine::vm::exec::unbox_primitive(tgt, self.store);
+                let raw = self.store.str_bytes(&unboxed);
+                let i = libm::floor(f) as i64;
+                let ch_bytes: Option<[u8; 4]> = if raw.is_ascii() {
+                    let len = raw.len() as i64;
+                    let idx = if i < 0 { len + i } else { i };
+                    usize::try_from(idx)
+                        .ok()
+                        .and_then(|u| raw.get(u).map(|&b| [b, 0, 0, 0]))
+                } else {
+                    let s = core::str::from_utf8(raw).unwrap_or("");
+                    let ch = if i >= 0 {
+                        usize::try_from(i).ok().and_then(|u| s.chars().nth(u))
+                    } else {
+                        usize::try_from(i.unsigned_abs().saturating_sub(1))
+                            .ok()
+                            .and_then(|u| s.chars().rev().nth(u))
+                    };
+                    ch.map(|c| {
+                        let mut b = [0u8; 4];
+                        c.encode_utf8(&mut b);
+                        b
+                    })
+                };
+                match ch_bytes {
+                    Some(b) => {
+                        let len = if b[0] < 0x80 {
+                            1
+                        } else if b[0] & 0xE0 == 0xC0 {
+                            2
+                        } else if b[0] & 0xF0 == 0xE0 {
+                            3
+                        } else {
+                            4
+                        };
+                        Ok(self.store.alloc_owned_str(&b[..len]))
+                    }
+                    None => Ok(missing),
+                }
+            }
+        } else if let Some((tid, nidx)) = tgt.as_tree_node()
             && (self.prog.dialect == crate::ir::EvalDialect::Sq
                 || self.store.tape_facts(tid).is_some())
             && let Some(idx_vh) = {
                 let real_tid = self.resolve_tid(tid);
                 tree_index_preserve(real_tid, nidx, key, self.store)
-            } {
+            }
+        {
             Ok(idx_vh)
         } else if (opt || self.is_error_suppressed())
             && !matches!(

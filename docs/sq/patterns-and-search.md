@@ -19,7 +19,7 @@ All pattern forms compile once with the program:
 | `{ a: p1, b, 'k-1': p2 }` | Object containing keys `a`, `b`, `k-1` whose values match | `b` is shorthand for `b: b`; plus subpattern bindings |
 | `{ a: p1, ...rest }` | Object containing key `a` | `rest` to an object of all remaining keys (or `..._` to ignore extras) |
 | `~r/pattern/flags` | String matching regular expression (anywhere unless anchored with `^`/`$`/`\A`/`\z`). Flags: `i` (case-fold), `m` (multiline `^`/`$`), `s` (`.` matches `\n`), `x` (extended whitespace/comments). Supports compile-time fragment interpolation `%{frag}`, `%{frag:name}`, and `%{frag:name:int\|float\|bool}`. | Named capture groups `(?<name>...)` and `%{frag:name[:type]}` bind directly in `match` arms |
-| `~g/pattern/` | Whole string matching glob (`*`, `?`) | Nothing |
+| `~g/pattern/` / `~g{...}` / `~g#{...}#` | Whole string matching glob (`*`, `?`; raw forms allow `/` and leading `*`) | Nothing |
 | `~p{ ... }` | Structural pattern value (wrapping any pattern above) | Captures when used in `search()` or `match` |
 | `~peg{ ... }` / `~peg#{ ... }#` | Whole string matching a compile-once [PEG grammar](peg.md) | Top-level named fields (`k: e`, `k = lit`, `(?<k>...)`) in the entry rule bind directly in `match` arms |
 

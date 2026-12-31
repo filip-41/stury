@@ -285,7 +285,7 @@ Writing a binary format (`cbor`, `msgpack`, `protobuf`, `parquet`, `orc`, `arrow
 | --- | --- | --- |
 | `--from FORMAT` | All | Force input format (including `toml:1.0` / `toml:1.1`). |
 | `--to FORMAT` | All writable + `table`, `markdown`, `raw` | Force output format (including `arrow:stream`, `arrow:file`). Cannot combine with `--table` unless both select `table`. |
-| `--table` | Display / `schema` | Shorthand for `--to table`. Under `stury schema <infer\|migrate\|codegen>`, `--table NAME` sets the SQL table name instead. |
+| `--table` | Display / `schema` / `check` | Shorthand for `--to table`. Under `stury schema <infer\|migrate\|codegen>` and `stury check --schema` (alias `--schema-table`), `--table NAME` selects the SQL DDL table name instead. |
 | `--max-width N` | `table`, `markdown` | Cap rendered column/table width to `N` display columns (overrides terminal width detection). |
 | `--dups MODE` | JSON / YAML / object formats | Duplicate object/mapping key handling: `default`, `last` (default on JSON), `first`, `refuse` (default on YAML/TOML), or `all`. |
 | `--force` | Binary outputs | Allow writing binary format bytes directly to an interactive TTY. |
@@ -723,7 +723,7 @@ All resource limits take plain positive integers (`>= 1`, no unit suffixes) and 
 | `--max-depth N` | Maximum nesting depth for parsing, schemas, and query compilation/evaluation. |
 | `--max-steps N` | Maximum evaluation steps for `sq`/`jq`/nav queries, `check --sq`, and `check --schema`. |
 | `--max-nodes N` | Maximum tape/tree nodes per document. |
-| `--max-memory N` | Hard memory budget in bytes (bounds file reads, decompression, `--files-from`, baselines, `--follow` carry buffer, XInclude expansion, and `serve`/`mcp` request & cache caps). |
+| `--max-memory N` | Query-engine reservation budget and input-size cap in bytes: triggers disk spilling via `TempSpillIo` on spillable operators (hash aggregates, joins, sorts, windows) and bounds file reads, decompression, `--files-from`, baselines, `--follow` carry buffer, XInclude expansion, and `serve`/`mcp` request & cache caps. Because OS allocations, allocator arenas, and format scan buffers live outside the reservation pool, peak process RSS may exceed `N`. |
 
 ## Builtins beyond jq 1.8.2
 

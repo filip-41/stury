@@ -80,6 +80,7 @@ const BUILTIN_TABLE: &str = "\
 2,2,0,0:starts_with ends_with contains matches pow date_part hmac_sha256 hmac_sha512 ip_in_cidr has nullif deep_merge merge_patch
 3,4,0,0:replace regex_replace regex_replace_all
 2,3,0,1:search
+1,3,0,1:range
 3,3,0,0:clamp
 0,1,0,0:uuid_v7 loc source_format
 4,4,1,0:pivot

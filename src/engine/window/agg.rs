@@ -390,6 +390,122 @@ pub(super) fn eval_op_on_partition(
             };
             eval_framed_value_op(&batch.columns[col], pf, null_treatment, pos)
         }
+        WindowOp::CountDistinct(col_idx) => {
+            let col = &batch.columns[col_idx];
+            // Assign each non-null row in the partition a dense u32 distinct-value ID once
+            // (O(N log N)) with canonical float normalization (-0.0 -> +0.0, canonical NaN).
+            let mut dict: alloc::collections::BTreeMap<Vec<u8>, u32> =
+                alloc::collections::BTreeMap::new();
+            let mut row_ids: Vec<u32> = Vec::with_capacity(n);
+            let mut key_buf = Vec::new();
+            for &r in pf.order {
+                let p = r as usize;
+                if col_row_is_null(col, p) {
+                    row_ids.push(u32::MAX);
+                    continue;
+                }
+                let sc = match col.slice_row_typed_scalar(p) {
+                    ScalarValue::Float64(f) if f.to_bits() == (-0.0f64).to_bits() => {
+                        ScalarValue::Float64(0.0)
+                    }
+                    ScalarValue::Float64(f) if f.is_nan() => ScalarValue::Float64(f64::NAN),
+                    other => other,
+                };
+                key_buf.clear();
+                super::super::spill::encode_scalar_into(&mut key_buf, &sc)?;
+                let next_id = dict.len() as u32;
+                let id = match dict.get(&key_buf) {
+                    Some(&existing) => existing,
+                    None => {
+                        dict.insert(key_buf.clone(), next_id);
+                        next_id
+                    }
+                };
+                row_ids.push(id);
+            }
+            let num_distinct = dict.len();
+            // Fast path: full-partition frame without exclusions (e.g. `OVER (PARTITION BY g)`).
+            if pf.exclude == FrameExclude::NoOthers
+                && pf.bounds.iter().all(|&(lo, hi)| lo == 0 && hi + 1 == n)
+            {
+                return Ok(ColumnVector::new(
+                    LogicalType::Int64,
+                    ColumnData::FlatI64(alloc::vec![num_distinct as i64; n]),
+                ));
+            }
+            // Sliding-window O(N) fast path when frame bounds are monotonically non-decreasing
+            // with `Exclude::NoOthers`.
+            let monotonic = pf.exclude == FrameExclude::NoOthers
+                && pf
+                    .bounds
+                    .windows(2)
+                    .all(|w| w[0].0 <= w[1].0 && w[0].1 <= w[1].1);
+            if monotonic {
+                let mut freq = alloc::vec![0u32; num_distinct];
+                let mut distinct = 0i64;
+                let (mut cur_lo, mut cur_hi_excl) = (0usize, 0usize);
+                let mut out = Vec::with_capacity(n);
+                for &(lo, hi) in pf.bounds {
+                    let target_hi = if lo <= hi { hi + 1 } else { lo };
+                    while cur_hi_excl < target_hi {
+                        let id = row_ids[cur_hi_excl];
+                        if id != u32::MAX {
+                            let c = &mut freq[id as usize];
+                            if *c == 0 {
+                                distinct += 1;
+                            }
+                            *c += 1;
+                        }
+                        cur_hi_excl += 1;
+                    }
+                    while cur_lo < lo.min(cur_hi_excl) {
+                        let id = row_ids[cur_lo];
+                        if id != u32::MAX {
+                            let c = &mut freq[id as usize];
+                            *c -= 1;
+                            if *c == 0 {
+                                distinct -= 1;
+                            }
+                        }
+                        cur_lo += 1;
+                    }
+                    if cur_hi_excl < lo {
+                        cur_lo = lo;
+                        cur_hi_excl = lo;
+                    }
+                    out.push(distinct);
+                }
+                i64_col(out)
+            } else {
+                // General frames (with exclusions or non-monotonic bounds): generation-stamped
+                // flat array avoids per-row heap allocation.
+                let mut seen_gen = alloc::vec![0u32; num_distinct];
+                let mut gen_id = 0u32;
+                let mut out = Vec::with_capacity(n);
+                for (i, &(lo, hi)) in pf.bounds.iter().enumerate() {
+                    gen_id = gen_id.wrapping_add(1);
+                    if gen_id == 0 {
+                        seen_gen.fill(0);
+                        gen_id = 1;
+                    }
+                    let (subs, k) = pf.subranges(i, lo, hi);
+                    let mut cnt = 0i64;
+                    for &(a, b) in &subs[..k] {
+                        for &id in &row_ids[a..=b] {
+                            if id != u32::MAX {
+                                let slot = &mut seen_gen[id as usize];
+                                if *slot != gen_id {
+                                    *slot = gen_id;
+                                    cnt += 1;
+                                }
+                            }
+                        }
+                    }
+                    out.push(cnt);
+                }
+                i64_col(out)
+            }
+        }
         WindowOp::CountStar | WindowOp::Count(_) => {
             let prefix = match *op {
                 WindowOp::Count(col_idx) => {

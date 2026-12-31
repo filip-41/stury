@@ -423,10 +423,46 @@ crate::model::columnar::impl_format_morsel_source!(
     };
     lt = 'src
 );
-crate::model::columnar::impl_format_morsel_source!(
-    CsvReadAtSource, 'static, CsvReadAtMorsel, CsvReadAtWorkerState,
-    |s, m, st, o, c| CsvReadAtSource::next_batch(s, m, st, o, c).map_err(Into::into)
-);
+impl crate::model::columnar::MorselSource<'static> for CsvReadAtSource {
+    type Morsel = CsvReadAtMorsel;
+    type WorkerState = CsvReadAtWorkerState;
+
+    #[inline]
+    fn schema(&self) -> &[crate::model::columnar::LogicalType] {
+        self.projected_types()
+    }
+
+    #[inline]
+    fn suggested_parallelism(&self) -> usize {
+        self.budgeted_parallelism()
+    }
+
+    #[inline]
+    fn claim_morsel(&self) -> Option<Self::Morsel> {
+        Self::claim_morsel(self)
+    }
+
+    #[inline]
+    fn new_worker_state(&self) -> Self::WorkerState {
+        Self::new_worker_state(self)
+    }
+
+    #[inline]
+    fn next_batch(
+        &self,
+        m: &mut Self::Morsel,
+        s: &mut Self::WorkerState,
+        o: &mut crate::model::columnar::VectorBatch<'static>,
+        c: &dyn crate::host::CancelToken,
+    ) -> Result<bool, crate::model::SourceError> {
+        Self::next_batch(self, m, s, o, c).map_err(Into::into)
+    }
+
+    #[inline]
+    fn release_idle_memory(&self) {
+        Self::release_idle_memory(self);
+    }
+}
 
 #[cfg(test)]
 mod tests {

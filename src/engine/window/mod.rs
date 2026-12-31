@@ -77,7 +77,7 @@ pub(crate) fn window_output_schema(
             | WindowOp::Ntile(_)
             | WindowOp::CountStar => LogicalType::Int64,
             WindowOp::PercentRank | WindowOp::CumeDist => LogicalType::Float64,
-            WindowOp::Count(c) => {
+            WindowOp::Count(c) | WindowOp::CountDistinct(c) => {
                 check_col(c, n)?;
                 LogicalType::Int64
             }
@@ -168,6 +168,7 @@ pub(super) fn needs_full_partition_ops(funcs: &[WindowOp]) -> bool {
                 | WindowOp::PercentRank
                 | WindowOp::CumeDist
                 | WindowOp::Ntile(_)
+                | WindowOp::CountDistinct(_)
                 | WindowOp::Lag {
                     null_treatment: NullTreatment::IgnoreNulls,
                     ..

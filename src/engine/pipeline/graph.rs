@@ -779,6 +779,7 @@ fn execute_stage_into_sink<'src>(
     } else {
         exec.run_parallel(workers, &|wid, active_workers| run_one(wid, active_workers));
     }
+    source.release_idle_memory();
     if let Some((_, err)) = first_err.into_inner() {
         return Err(err);
     }
