@@ -872,6 +872,8 @@ fn compile_inline_schema(src: &str, dialect: Option<&str>) -> Result<SchemaDoc, 
 
 #[cfg(test)]
 mod tests {
+    use alloc::string::ToString;
+
     use super::*;
     use crate::host::{InlineExecutor, NeverCancel, NoopClock};
     use crate::model::columnar::{ColumnData, TimeUnit};

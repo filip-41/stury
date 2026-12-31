@@ -1419,17 +1419,26 @@ fn lsp_stdio_jails_schema_ref_to_initialize_workspace_root() {
         r#"{"type":"object","required":["secret"],"properties":{"secret":{"type":"string","description":"OUTSIDE SECRET"}}}"#,
     );
 
+    let to_file_uri = |p: &std::path::Path| -> String {
+        let s = p.to_string_lossy().replace('\\', "/");
+        if s.starts_with('/') {
+            format!("file://{s}")
+        } else {
+            format!("file:///{s}")
+        }
+    };
+
     let mut lsp = LspClient::spawn(&["lsp", "--stdio"]);
 
     // Initialize with `rootUri` pointing strictly at `ws/`.
     lsp.send(&format!(
-        r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"rootUri":"file://{}","capabilities":{{}}}}}}"#,
-        ws.display()
+        r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"rootUri":"{}","capabilities":{{}}}}}}"#,
+        to_file_uri(&ws)
     ));
     let _init = lsp.recv();
 
     // 1. Escaping `$schema` (`../../outside.schema.json`) MUST NOT load schema diagnostics/hover!
-    let esc_uri = format!("file://{}", ws.join("sub/esc.json").display());
+    let esc_uri = to_file_uri(&ws.join("sub/esc.json"));
     let esc_diags = lsp_open_diags(
         &mut lsp,
         &esc_uri,
@@ -1441,13 +1450,13 @@ fn lsp_stdio_jails_schema_ref_to_initialize_workspace_root() {
     );
 
     // 2. Absolute `$schema` pointing outside MUST NOT load!
-    let abs_uri = format!("file://{}", ws.join("sub/abs.json").display());
+    let abs_uri = to_file_uri(&ws.join("sub/abs.json"));
     let abs_diags = lsp_open_diags(
         &mut lsp,
         &abs_uri,
         &format!(
             r#"{{"$schema":"{}","secret":123}}"#,
-            outside_schema.display()
+            outside_schema.to_string_lossy().replace('\\', "/")
         ),
     );
     assert!(
@@ -1456,7 +1465,7 @@ fn lsp_stdio_jails_schema_ref_to_initialize_workspace_root() {
     );
 
     // 3. Valid relative `$schema` inside workspace (`../schemas/app.schema.json`) DOES load!
-    let ok_uri = format!("file://{}", ws.join("sub/ok.json").display());
+    let ok_uri = to_file_uri(&ws.join("sub/ok.json"));
     let ok_diags = lsp_open_diags(
         &mut lsp,
         &ok_uri,

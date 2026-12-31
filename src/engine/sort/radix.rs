@@ -1885,9 +1885,11 @@ mod tests {
     use super::super::cmp_multi_keys;
     use super::super::merge::{sort_batches, sort_batches_with_budget};
     use super::*;
+    #[cfg(feature = "std")]
+    use crate::engine::test_util::make_outline_utf8_col_val;
     use crate::engine::test_util::{
         bm_with_nulls, col_f64, col_i64, col_u64, i64_batch, i64_batch_seq, make_outline_utf8_col,
-        make_outline_utf8_col_val, mk_dict_col, total_rows, xorshift64,
+        mk_dict_col, total_rows, xorshift64,
     };
     use crate::host::{MemSpillIo, NeverCancel};
     use crate::model::columnar::{

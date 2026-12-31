@@ -425,7 +425,7 @@ mod tests {
         assert!(done.load(std::sync::atomic::Ordering::Acquire));
     }
 
-    #[cfg(feature = "std")]
+    #[cfg(all(feature = "std", not(target_family = "wasm")))]
     #[test]
     fn ordered_stream_worker_panic_releases_watermark_via_guard() {
         use std::sync::{

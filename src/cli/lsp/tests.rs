@@ -4,7 +4,7 @@
 #![forbid(unsafe_code)]
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use stury::formats::dispatch::ReadOptions;
 use stury::formats::json as fjson;
@@ -24,8 +24,18 @@ use super::{DocEntry, LineIndex, LspState, MAX_CANCELLED_IDS, PosEncoding};
 use crate::cli::args::CliOptions;
 use crate::cli::diag::EXIT_OK;
 use crate::cli::input::{s_obj, sf, ss};
+use crate::cli::io::canonicalize_no_verbatim;
 use crate::cli::jsonrpc::{s_get, s_str, s_usize};
 use crate::cli::test_util::TempDir;
+
+fn path_to_file_uri(p: &Path) -> String {
+    let s = p.to_string_lossy().replace('\\', "/");
+    if s.starts_with('/') {
+        format!("file://{s}")
+    } else {
+        format!("file:///{s}")
+    }
+}
 
 fn load_test_schema(json: &str) -> SchemaDoc {
     crate::cli::schema::load_schema_bytes(
@@ -1026,16 +1036,16 @@ fn schema_jail_blocks_traversal_absolute_escaping_uri_and_symlinks() {
     fs::create_dir_all(&sub).unwrap();
     let in_ws_schema = base.write("ws/schemas/ok.schema.json", valid_schema);
     let outside = base.write("outside.schema.json", valid_schema);
-    let doc_uri = format!("file://{}", sub.join("cfg.json").display());
+    let doc_uri = path_to_file_uri(&sub.join("cfg.json"));
     let ws_roots = vec![ws];
 
     for bad_ref in [
         "../../../../etc/hosts".to_owned(),
         "../../outside.schema.json".to_owned(),
         "/abs/path.json".to_owned(),
-        outside.display().to_string(),
-        in_ws_schema.display().to_string(),
-        format!("file://{}", outside.display()),
+        outside.to_string_lossy().replace('\\', "/"),
+        in_ws_schema.to_string_lossy().replace('\\', "/"),
+        path_to_file_uri(&outside),
     ] {
         let doc = format!(r#"{{"$schema": "{bad_ref}"}}"#);
         assert_eq!(
@@ -1066,7 +1076,7 @@ fn schema_jail_blocks_traversal_absolute_escaping_uri_and_symlinks() {
             F::Json,
             &ws_roots
         ),
-        Some(fs::canonicalize(&in_ws_schema).unwrap())
+        Some(canonicalize_no_verbatim(&in_ws_schema).unwrap())
     );
     // Without workspace root, fallback jail is doc's parent dir -> parent traversal blocked.
     assert_eq!(
@@ -1387,10 +1397,7 @@ fn lsp_audit_fixes_multiroot_uri_didsave_symbols_and_aria_idrefs() {
         r#"{"type":"object","properties":{"port":{"type":"integer"}}}"#,
     );
     let (r1, r2) = (base.join("root1"), base.join("root2"));
-    let (doc_uri, s2_uri) = (
-        format!("file://{}", d1.display()),
-        format!("file://{}", s2.display()),
-    );
+    let (doc_uri, s2_uri) = (path_to_file_uri(&d1), path_to_file_uri(&s2));
     assert!(
         resolve_jailed_schema_path(&doc_uri, &s2_uri, &[r1.clone(), r2.clone()], None).is_some()
     );

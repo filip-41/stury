@@ -492,6 +492,7 @@ impl CstEditDriver for MarkdownCstAdapter {
 
 #[cfg(test)]
 mod tests {
+    use alloc::borrow::ToOwned;
     use alloc::format;
 
     use super::*;

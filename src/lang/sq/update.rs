@@ -405,6 +405,8 @@ fn fp(path: &[Step]) -> String {
 
 #[cfg(test)]
 mod tests {
+    use alloc::vec;
+
     use super::*;
     use crate::model::columnar::ScalarValue;
 
