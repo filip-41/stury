@@ -6,12 +6,16 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::cmp::Ordering;
 
-pub(crate) use crate::io::checksum::{xxh64_seed0_fast, xxh64_seed0_u32, xxh64_seed0_u64};
+pub(crate) use crate::io::checksum::{
+    hash_scalar_xxh64_parquet_le as hash_scalar_xxh64, xxh64_seed0_fast, xxh64_seed0_u32,
+    xxh64_seed0_u64,
+};
 use crate::model::columnar::encoding::{ByteBounds, MAX_BOUND_PREFIX};
 use crate::model::columnar::hash::mix64;
 use crate::model::columnar::{
-    CmpOp, ColumnData, ColumnStats, ColumnVector, LogicalType, PredicateOp, PruningStats, Sbbf256,
-    ScalarValue, ScanPredicate, eval_stats_may_match,
+    BloomProbePlan, CmpOp, ColumnData, ColumnStats, ColumnVector, LogicalType, PredicateOp,
+    PruningStats, Sbbf256, ScalarValue, ScanPredicate, build_bloom_probe_plan,
+    eval_stats_may_match,
 };
 use crate::model::sketches::UltraLogLog;
 
@@ -838,45 +842,6 @@ fn emit_hash(h: u64, ull: &mut Option<&mut UltraLogLog>, sbbf: &mut Option<&mut 
     }
 }
 
-#[must_use]
-pub(crate) fn hash_scalar_xxh64(val: &ScalarValue, ty: &LogicalType) -> Option<u64> {
-    let h32 = |v: i32| Some(xxh64_seed0(&v.to_le_bytes()));
-    let h64 = |v: u64| Some(xxh64_seed0(&v.to_le_bytes()));
-    match (ty.unwrap_dict(), val) {
-        (LogicalType::Bool, ScalarValue::Bool(b)) => Some(xxh64_seed0(&[u8::from(*b)])),
-        (LogicalType::Int32, ScalarValue::Int32(x))
-        | (LogicalType::Date32, ScalarValue::Date32(x)) => h32(*x),
-        (LogicalType::Int32, ScalarValue::Int64(x)) => i32::try_from(*x).ok().and_then(h32),
-        (LogicalType::Int64, ScalarValue::Int64(x)) => h64(*x as u64),
-        (LogicalType::Int64, ScalarValue::Int32(x)) => h64(i64::from(*x) as u64),
-        (LogicalType::UInt64, ScalarValue::UInt64(x)) => h64(*x),
-        (LogicalType::UInt64, ScalarValue::Int64(x)) => u64::try_from(*x).ok().and_then(h64),
-        (LogicalType::UInt64, ScalarValue::Int32(x)) => u64::try_from(*x).ok().and_then(h64),
-        (
-            LogicalType::Timestamp64 { unit, .. },
-            ScalarValue::Timestamp64 {
-                ticks, unit: su, ..
-            },
-        ) if su == unit => h64(*ticks as u64),
-        (LogicalType::Float64, ScalarValue::Float64(x)) if !x.is_nan() => {
-            h64((if *x == 0.0 { 0.0f64 } else { *x }).to_bits())
-        }
-        (
-            LogicalType::Decimal { precision, scale },
-            ScalarValue::Decimal128 {
-                value, scale: ss, ..
-            },
-        ) if ss == scale => match *precision {
-            0..=9 => i32::try_from(*value).ok().and_then(h32),
-            10..=18 => i64::try_from(*value).ok().and_then(|v| h64(v as u64)),
-            _ => Some(xxh64_seed0(&value.to_le_bytes())),
-        },
-        (LogicalType::Utf8, ScalarValue::Utf8(s)) => Some(xxh64_seed0(s.as_bytes())),
-        (LogicalType::Binary, ScalarValue::Binary(b)) => Some(xxh64_seed0(b.as_slice())),
-        _ => None,
-    }
-}
-
 pub(crate) const SMALL_INT_DOMAIN_MAX: usize = 4096;
 
 /// Hashes deduplicated dictionary byte slices into `ull` and an exact-sized `sbbf` (100% identical
@@ -1426,20 +1391,26 @@ pub(crate) fn zone_map_may_match(
 
 #[must_use]
 pub(crate) fn sbbf_may_match(filter: &Sbbf256, ty: &LogicalType, pred: &ScanPredicate) -> bool {
-    fn check(f: &Sbbf256, ty: &LogicalType, op: &PredicateOp) -> bool {
-        match op {
-            PredicateOp::Cmp(CmpOp::Eq, l) => {
-                hash_scalar_xxh64(l, ty).is_none_or(|h| f.contains_hash(h))
-            }
-            PredicateOp::InList(ls) => ls.iter().any(|l| {
-                !l.is_null_or_absent()
-                    && hash_scalar_xxh64(l, ty).is_none_or(|h| f.contains_hash(h))
-            }),
-            PredicateOp::Or(bs) => bs.iter().any(|b| check(f, ty, b)),
-            _ => true,
+    fn check(f: &Sbbf256, ty: &LogicalType, col: usize, op: &PredicateOp) -> bool {
+        if let PredicateOp::Or(bs) = op {
+            return bs.iter().any(|b| check(f, ty, col, b));
+        }
+        let single = ScanPredicate {
+            col,
+            op: op.clone(),
+        };
+        let preds = [&single];
+        match build_bloom_probe_plan(&preds, &[], Some(ty.unwrap_dict()), |sc| {
+            hash_scalar_xxh64(sc, ty)
+        }) {
+            None => true,
+            Some(BloomProbePlan::AlwaysFalse) => false,
+            Some(BloomProbePlan::Groups(groups)) => groups
+                .iter()
+                .all(|group| group.iter().any(|&h| f.contains_hash(h))),
         }
     }
-    check(filter, ty, &pred.op)
+    check(filter, ty, pred.col, &pred.op)
 }
 
 #[must_use]

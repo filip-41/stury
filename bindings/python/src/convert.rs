@@ -16,11 +16,10 @@ use stury::host::{AtomicCancelToken, Executor, InlineExecutor, ThreadPoolExecuto
 use stury::model::columnar::{ScalarValue, TimeUnit, TimezoneTable};
 use stury::model::write::{FactsPolicy, WriteOptions};
 use stury::{FormatId, ValueSpec};
-use stury_c::ops::scalar_to_json_bytes;
 
 use crate::error::{
     SturyError, SturyInvalidOptionError, SturySyntaxError, SturyTypeError, SturyUnsupportedError,
-    ffi_err,
+    stury_err_detached,
 };
 
 /// Polling interval used to check Python signals (Ctrl-C) during blocking Rust operations.
@@ -488,6 +487,25 @@ pub(crate) fn ts64_to_py<'py>(
     Ok(base)
 }
 
+/// Serializes a single [`ScalarValue`] as compact UTF-8 JSON bytes.
+pub fn scalar_to_json_bytes(val: &ScalarValue) -> PyResult<Vec<u8>> {
+    let mut wo = WriteOptions::default();
+    wo.compact = true;
+    let mut writer = stury::formats::dispatch::make_tree_writer(FormatId::Json, wo)
+        .map_err(|e| stury_err_detached(stury::Error::from(e)))?;
+    let mut out = Vec::new();
+    writer
+        .write_scalar(val, &mut out)
+        .map_err(|e| stury_err_detached(stury::Error::from(e)))?;
+    writer
+        .finish(&mut out)
+        .map_err(|e| stury_err_detached(stury::Error::from(e)))?;
+    if out.ends_with(b"\n") {
+        out.pop();
+    }
+    Ok(out)
+}
+
 /// Converts a [`ScalarValue`] into a native Python object, resolving named non-UTC timestamp
 /// timezones via `tz_table` / `zoneinfo.ZoneInfo` when available.
 pub fn scalar_to_py_with_tz(
@@ -516,7 +534,7 @@ pub fn scalar_to_py_with_tz(
             Ok(ts64_to_py(py, *ticks, *tz_id, *unit as u8, tz_name)?.unbind())
         }
         ScalarValue::Variant(_) => {
-            let json_bytes = scalar_to_json_bytes(val).map_err(ffi_err)?;
+            let json_bytes = scalar_to_json_bytes(val)?;
             let json_str =
                 std::str::from_utf8(&json_bytes).map_err(|e| SturyError::new_err(e.to_string()))?;
             let loads = py.import("json")?.getattr("loads")?;

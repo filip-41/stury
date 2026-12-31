@@ -5,17 +5,15 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use super::super::builders::F64_EXACT_INT_LIMIT;
+use super::super::builders::{ChunkPacker, F64_EXACT_INT_LIMIT};
 use super::super::vector::for_flat_data;
 use super::super::{
     BudgetAccount, BufferBacking, BufferBackingList, ColumnData, ColumnVector, DictKeys,
-    LogicalType, ScalarValue, StringView, ValidityBitmap,
+    LogicalType, MAX_BUFFER_CHUNK_BYTES, ScalarValue, StringView, ValidityBitmap,
 };
-use super::column::flush_pack_buf;
 use super::{
     MAX_VARIANT_DEPTH, NumericDriftMode, VARIANT_EMPTY_METADATA, VariantColumn, VariantMeta,
-    VariantMetadata, VariantRef, VariantSubtreeEncoder, decode_variant_framed, pack_variant_view,
-    variant_enc,
+    VariantMetadata, VariantRef, VariantSubtreeEncoder, decode_variant_framed, variant_enc,
 };
 
 /// Zero-allocation scalar payload passed into [`write_variant_scalar_inline`].
@@ -253,7 +251,7 @@ fn col_uses_subtree_encoder(col: &ColumnVector<'_>) -> bool {
 
 struct VariantPacker<'a, 'src> {
     vc: VariantColumn<'src>,
-    pack: Vec<u8>,
+    packer: ChunkPacker<'src>,
     scratch: Vec<u8>,
     meta_scratch: Vec<u8>,
     enc: Option<VariantSubtreeEncoder>,
@@ -264,7 +262,7 @@ impl<'a, 'src> VariantPacker<'a, 'src> {
     fn new(cap: usize, budget: Option<&'a Arc<dyn BudgetAccount>>) -> Self {
         Self {
             vc: VariantColumn::with_capacity(cap),
-            pack: Vec::new(),
+            packer: ChunkPacker::new(MAX_BUFFER_CHUNK_BYTES),
             scratch: Vec::with_capacity(32),
             meta_scratch: Vec::new(),
             enc: None,
@@ -277,14 +275,20 @@ impl<'a, 'src> VariantPacker<'a, 'src> {
         if let Some(m) = meta {
             self.vc.metadata.push_row_meta(row, m);
         }
-        let sv = pack_variant_view(raw, &mut self.pack, &mut self.vc.buffers, self.budget)
-            .or_else(|| {
-                self.budget
-                    .is_some()
-                    .then(|| pack_variant_view(raw, &mut self.pack, &mut self.vc.buffers, None))
-                    .flatten()
-            })
-            .unwrap_or_else(VariantColumn::null_view);
+        let sv = if raw.len() > MAX_BUFFER_CHUNK_BYTES {
+            VariantColumn::null_view()
+        } else {
+            self.packer
+                .pack_bytes(raw, self.budget)
+                .ok()
+                .or_else(|| {
+                    self.budget
+                        .is_some()
+                        .then(|| self.packer.pack_bytes(raw, None).ok())
+                        .flatten()
+                })
+                .unwrap_or_else(VariantColumn::null_view)
+        };
         self.vc.values.push(sv);
     }
 
@@ -304,9 +308,10 @@ impl<'a, 'src> VariantPacker<'a, 'src> {
     }
 
     fn finish(mut self) -> VariantColumn<'src> {
-        if !flush_pack_buf(&mut self.pack, &mut self.vc.buffers, self.budget) {
-            flush_pack_buf(&mut self.pack, &mut self.vc.buffers, None);
+        if self.packer.flush(self.budget).is_err() {
+            let _ = self.packer.flush(None);
         }
+        self.vc.buffers = self.packer.finish(None).unwrap_or(BufferBackingList::Empty);
         self.vc
     }
 }
@@ -730,7 +735,7 @@ fn prepend_or_append_null_side<'src>(
     ))
 }
 
-fn col_to_variant_column<'src>(
+pub(crate) fn col_to_variant_column<'src>(
     col: &ColumnVector<'src>,
     budget: Option<&Arc<dyn BudgetAccount>>,
 ) -> VariantColumn<'src> {

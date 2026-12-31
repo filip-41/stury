@@ -449,19 +449,15 @@ impl SchemaSynth<'_> {
                 }
             }
             Constraint::AllOf(ids) => {
-                let mut merged_props: Vec<(crate::ops::schema::SymbolId, SchemaNodeId)> =
-                    Vec::new();
-                let mut merged_req: Vec<crate::ops::schema::SymbolId> = Vec::new();
-                let mut any_obj = false;
-                self.collect_allof_object_branches(
+                let collected = self.doc.collect_all_of_object_props(
+                    None,
                     ids,
-                    &mut merged_props,
-                    &mut merged_req,
-                    &mut any_obj,
-                    depth,
+                    Some(self.limits.max_depth.saturating_sub(depth)),
+                    true,
+                    || self.consume_ref(),
                 )?;
-                if any_obj {
-                    self.emit_object_props(&merged_props, &merged_req, depth)?;
+                if collected.any_object {
+                    self.emit_object_props(&collected.props, &collected.required, depth)?;
                 } else if let Some(&first) = ids.first() {
                     self.emit_node(first, depth + 1)?;
                 } else {
@@ -600,56 +596,6 @@ impl SchemaSynth<'_> {
             }
             Constraint::TypeOnly(t) => emit_for_type(t, self.rng, self.limits, self.out),
             _ => emit_for_type(types, self.rng, self.limits, self.out),
-        }
-        Ok(())
-    }
-
-    fn collect_allof_object_branches(
-        &mut self,
-        ids: &[SchemaNodeId],
-        props: &mut Vec<(crate::ops::schema::SymbolId, SchemaNodeId)>,
-        required: &mut Vec<crate::ops::schema::SymbolId>,
-        any_obj: &mut bool,
-        depth: usize,
-    ) -> Result<(), SynthError> {
-        if depth >= self.limits.max_depth {
-            return Ok(());
-        }
-        for &id in ids {
-            match self.doc.constraint(id) {
-                Constraint::Object(obj) => {
-                    *any_obj = true;
-                    for &req in &obj.required {
-                        if !required.contains(&req) {
-                            required.push(req);
-                        }
-                    }
-                    for p in &obj.props {
-                        if let Some(existing) = props.iter_mut().find(|(n, _)| *n == p.name) {
-                            existing.1 = p.schema;
-                        } else {
-                            props.push((p.name, p.schema));
-                        }
-                    }
-                }
-                Constraint::AllOf(sub) => {
-                    self.collect_allof_object_branches(sub, props, required, any_obj, depth + 1)?;
-                }
-                Constraint::StaticRef { target, .. }
-                | Constraint::DynamicRef {
-                    fallback: target, ..
-                } => {
-                    self.consume_ref()?;
-                    self.collect_allof_object_branches(
-                        &[target],
-                        props,
-                        required,
-                        any_obj,
-                        depth + 1,
-                    )?;
-                }
-                _ => {}
-            }
         }
         Ok(())
     }

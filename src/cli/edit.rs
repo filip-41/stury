@@ -25,9 +25,7 @@ use stury::ops::edit::{
     InsertSpec, Position, ValueSpec,
 };
 use stury::ops::query::QueryEngine;
-use stury::ops::schema::{
-    EmptyResolver, SchemaDoc, SchemaLoadOptions, ValidateOptions, ValidateScratch, validate_tape,
-};
+use stury::ops::schema::{SchemaDoc, ValidateOptions, ValidateScratch, validate_tape};
 
 use super::RunExit;
 use super::args::{CliDupsPolicy, CliFactsPolicy, CliOptions, OutputFormat, QueryLang, Subcommand};
@@ -608,19 +606,14 @@ pub(crate) fn compile_verify_schema_bytes(
     dialect: Option<&str>,
     opts: &CliOptions,
 ) -> Result<SchemaDoc, E> {
-    let mut lo = SchemaLoadOptions::default();
-    lo.max_depth = opts.max_depth.unwrap_or(lo.max_depth);
-    lo.max_nodes = opts.max_nodes.unwrap_or(lo.max_nodes);
-    lo.assert_format = opts.schema_format_assert;
-    let resolved = match dialect {
-        Some(other) => stury::ops::schema::SchemaDialect::from_name(other).ok_or_else(|| {
-            E::usage(format!(
-                "stury: unknown verification schema dialect '{other}' (expected json-schema, sql-ddl, xsd, or dtd)"
-            ))
-        })?,
-        None => super::schema::detect_schema_dialect(label, bytes, opts.schema_draft, opts.schema_dtd),
-    };
-    super::schema::load_schema_bytes(bytes, resolved, &lo, &EmptyResolver)
+    if let Some(other) = dialect
+        && stury::ops::schema::SchemaDialect::from_name(other).is_none()
+    {
+        return Err(E::usage(format!(
+            "stury: unknown verification schema dialect '{other}' (expected json-schema, sql-ddl, xsd, or dtd)"
+        )));
+    }
+    super::schema::load_offline_schema_bytes(bytes, dialect, Some(label), opts)
         .map_err(|e| E::rt_at(label, format!("verification schema error: {e}")))
 }
 
@@ -982,11 +975,11 @@ fn run_session_edit(
     eo: EditOptions,
     map_err: impl Fn(EditError) -> E,
     mutate: impl FnOnce(&mut EditSession) -> Result<(), E>,
-) -> Result<Result<CommitResult, RunExit>, E> {
+) -> Result<CommitResult, E> {
     let mut s = EditSession::parse_encoded(raw, None, fmt).map_err(&map_err)?;
     s.set_edit_anchors(eo.edit_anchors);
     mutate(&mut s)?;
-    s.commit(eo).map(Ok).map_err(map_err)
+    s.commit(eo).map_err(map_err)
 }
 
 pub(crate) fn run_cst_edit_loop(
@@ -1518,29 +1511,6 @@ fn edit_ops_to_cell_edits(
     Ok(edits)
 }
 
-pub(crate) fn patch_sheet_with_script(
-    raw: &[u8],
-    nm: &str,
-    script: &str,
-    sheet_opt: Option<&str>,
-    max_memory: Option<usize>,
-) -> Result<Vec<u8>, E> {
-    let ops = parse_edit_script(script)?;
-    let edits = edit_ops_to_cell_edits(raw, nm, &ops, sheet_opt)?;
-    Ok(patch_sheet_commit(raw, nm, &edits, max_memory)?.bytes)
-}
-
-pub(crate) fn patch_sheet_with_diff_ops(
-    raw: &[u8],
-    nm: &str,
-    patch_ops: &[DiffOp],
-    sheet_opt: Option<&str>,
-    max_memory: Option<usize>,
-) -> Result<Vec<u8>, E> {
-    let edits = diff_ops_to_cell_edits(raw, nm, patch_ops, sheet_opt)?;
-    Ok(patch_sheet_commit(raw, nm, &edits, max_memory)?.bytes)
-}
-
 fn apply_edit_ops_to_session(
     s: &mut EditSession,
     nm: &str,
@@ -1611,41 +1581,140 @@ fn apply_edit_ops_to_session(
     Ok(())
 }
 
-pub(crate) fn apply_edit_script_to_session(
-    s: &mut EditSession,
+#[allow(clippy::too_many_arguments)]
+fn commit_edit_ops(
+    raw: &[u8],
+    fmt: F,
     nm: &str,
-    script: &str,
+    ops: &[EditOp],
+    sheet_opt: Option<&str>,
     create: bool,
-) -> Result<(), E> {
-    let ops = parse_edit_script(script)?;
-    apply_edit_ops_to_session(s, nm, &ops, create)
+    max_memory: Option<usize>,
+    eo: EditOptions,
+) -> Result<CommitResult, E> {
+    if matches!(fmt, F::Xlsx | F::Ods) {
+        let edits = edit_ops_to_cell_edits(raw, nm, ops, sheet_opt)?;
+        return patch_sheet_commit(raw, nm, &edits, max_memory);
+    }
+    let ee = |e: EditError| {
+        if e == EditError::AliasUnshare {
+            E::rt_at(nm, format!("{e} (pass --edit-anchors to unshare safely)"))
+        } else {
+            E::rt_at(nm, e)
+        }
+    };
+    if !create
+        && matches!(fmt, F::Json | F::Hcl | F::Html)
+        && let Some(c) = try_fast_edit(fmt, raw, ops, eo).map_err(ee)?
+    {
+        return Ok(c);
+    }
+    run_session_edit(raw, fmt, eo, ee, |s| {
+        apply_edit_ops_to_session(s, nm, ops, create)
+    })
+}
+
+fn commit_json_patch(
+    raw: &[u8],
+    fmt: F,
+    nm: &str,
+    ops: &[DiffOp],
+    sheet_opt: Option<&str>,
+    max_memory: Option<usize>,
+    eo: EditOptions,
+) -> Result<CommitResult, E> {
+    if matches!(fmt, F::Xlsx | F::Ods) {
+        let edits = diff_ops_to_cell_edits(raw, nm, ops, sheet_opt)?;
+        return patch_sheet_commit(raw, nm, &edits, max_memory);
+    }
+    run_session_edit(
+        raw,
+        fmt,
+        eo,
+        |e| E::rt_at(nm, e),
+        |s| apply_patch_to_session(s, ops).map_err(|e| E::rt_at(nm, e)),
+    )
+}
+
+fn commit_merge_patch(
+    raw: &[u8],
+    fmt: F,
+    nm: &str,
+    patch: &DiffValue,
+    eo: EditOptions,
+) -> Result<CommitResult, E> {
+    run_session_edit(
+        raw,
+        fmt,
+        eo,
+        |e| E::rt_at(nm, e),
+        |s| {
+            let cur = {
+                let (t, _, _) = s.project_tape().map_err(|e| E::rt_at(nm, e))?;
+                DiffValue::from_tape(&t, 0)
+            };
+            let ops = merge_patch_to_diff_ops(&cur, patch);
+            apply_patch_to_session(s, &ops).map_err(|e| E::rt_at(nm, e))
+        },
+    )
 }
 
 pub(crate) fn run_edit_cst_ops(o: &CliOptions, script: &str, cfg: Option<&ProjectConfig>) -> Res {
     let ops = parse_edit_script(script)?;
     let (ex, _, _) = run_cst_edit_loop(o, cfg, |nm, raw, fmt, eo| {
-        if matches!(fmt, F::Xlsx | F::Ods) {
-            let edits = edit_ops_to_cell_edits(raw, nm, &ops, o.sheet.as_deref())?;
-            return patch_sheet_commit(raw, nm, &edits, o.max_memory).map(Ok);
-        }
-        let ee = |e: EditError| {
-            if e == EditError::AliasUnshare {
-                E::rt_at(nm, format!("{e} (pass --edit-anchors to unshare safely)"))
-            } else {
-                E::rt_at(nm, e)
-            }
-        };
-        if !o.create
-            && matches!(fmt, F::Json | F::Hcl | F::Html)
-            && let Some(c) = try_fast_edit(fmt, raw, &ops, eo).map_err(ee)?
-        {
-            return Ok(Ok(c));
-        }
-        run_session_edit(raw, fmt, eo, ee, |s| {
-            apply_edit_ops_to_session(s, nm, &ops, o.create)
-        })
+        commit_edit_ops(
+            raw,
+            fmt,
+            nm,
+            &ops,
+            o.sheet.as_deref(),
+            o.create,
+            o.max_memory,
+            eo,
+        )
+        .map(Ok)
     })?;
     Ok(ex)
+}
+
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn apply_json_patch_bytes(
+    raw: &[u8],
+    fmt: F,
+    nm: &str,
+    ops: &[DiffOp],
+    sheet_opt: Option<&str>,
+    max_memory: Option<usize>,
+    eo: EditOptions,
+) -> Result<Vec<u8>, E> {
+    Ok(commit_json_patch(raw, fmt, nm, ops, sheet_opt, max_memory, eo)?.bytes)
+}
+
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn apply_merge_patch_bytes(
+    raw: &[u8],
+    fmt: F,
+    nm: &str,
+    patch: &DiffValue,
+    eo: EditOptions,
+) -> Result<Vec<u8>, E> {
+    Ok(commit_merge_patch(raw, fmt, nm, patch, eo)?.bytes)
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_dot_or_sheet_edit_bytes(
+    raw: &[u8],
+    fmt: F,
+    nm: &str,
+    script: &str,
+    sheet_opt: Option<&str>,
+    create: bool,
+    max_memory: Option<usize>,
+    eo: EditOptions,
+) -> Result<Vec<u8>, E> {
+    let ops = parse_edit_script(script)?;
+    Ok(commit_edit_ops(raw, fmt, nm, &ops, sheet_opt, create, max_memory, eo)?.bytes)
 }
 
 pub(crate) fn run_merge_patch(o: &CliOptions, cfg: Option<&ProjectConfig>) -> Res {
@@ -1658,31 +1727,14 @@ pub(crate) fn run_merge_patch(o: &CliOptions, cfg: Option<&ProjectConfig>) -> Re
         |e| {
             E::compile(
                 format!("stury: {path}: invalid JSON Merge Patch: {}", e.kind),
-                if o.redact.is_empty() {
-                    Some(&raw_patch)
-                } else {
-                    None
-                },
+                o.redact.is_empty().then_some(raw_patch.as_str()),
                 Some(e.offset as usize),
             )
         },
     )?;
     let patch = DiffValue::from_tape(&tape, 0);
     let (ex, _, _) = run_cst_edit_loop(o, cfg, |nm, raw, fmt, eo| {
-        run_session_edit(
-            raw,
-            fmt,
-            eo,
-            |e| E::rt_at(nm, e),
-            |s| {
-                let cur = {
-                    let (t, _, _) = s.project_tape().map_err(|e| E::rt_at(nm, e))?;
-                    DiffValue::from_tape(&t, 0)
-                };
-                let ops = merge_patch_to_diff_ops(&cur, &patch);
-                apply_patch_to_session(s, &ops).map_err(|e| E::rt_at(nm, e))
-            },
-        )
+        commit_merge_patch(raw, fmt, nm, &patch, eo).map(Ok)
     })?;
     Ok(ex)
 }
@@ -1694,8 +1746,7 @@ pub(crate) fn run_patch(o: &CliOptions, cfg: Option<&ProjectConfig>) -> Res {
     let raw_patch = if let Some(ref fp) = o.filter_file {
         read_text_file(fp, o.max_memory)?
     } else if let Some(ref arg) = o.filter {
-        let tr = arg.trim_start();
-        if tr.starts_with('[') {
+        if arg.trim_start().starts_with('[') {
             arg.clone()
         } else {
             read_text_file(arg, o.max_memory)?
@@ -1713,17 +1764,16 @@ pub(crate) fn run_patch(o: &CliOptions, cfg: Option<&ProjectConfig>) -> Res {
         )
     })?;
     let (ex, _, _) = run_cst_edit_loop(o, cfg, |nm, raw, fmt, eo| {
-        if matches!(fmt, F::Xlsx | F::Ods) {
-            let edits = diff_ops_to_cell_edits(raw, nm, &patch_ops, o.sheet.as_deref())?;
-            return patch_sheet_commit(raw, nm, &edits, o.max_memory).map(Ok);
-        }
-        run_session_edit(
+        commit_json_patch(
             raw,
             fmt,
+            nm,
+            &patch_ops,
+            o.sheet.as_deref(),
+            o.max_memory,
             eo,
-            |e| E::rt_at(nm, e),
-            |s| apply_patch_to_session(s, &patch_ops).map_err(|e| E::rt_at(nm, e)),
         )
+        .map(Ok)
     })?;
     Ok(ex)
 }

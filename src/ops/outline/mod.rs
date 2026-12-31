@@ -23,8 +23,6 @@ use crate::model::format::{CapFlags, FormatId};
 pub use markdown::{
     MarkdownOutline, MarkdownOutlineLine, outline_markdown_bytes, outline_markdown_index,
 };
-#[cfg(feature = "query-core")]
-pub(crate) use table::format_logical_type_sql;
 #[cfg(feature = "__columnar")]
 pub use table::outline_batches;
 #[cfg(feature = "query-core")]

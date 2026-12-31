@@ -9,6 +9,7 @@
 
 mod embed;
 mod exec;
+pub mod facade;
 #[doc(hidden)]
 pub mod hive;
 mod jq_wire;
@@ -48,12 +49,15 @@ pub use sources::SheetTableSource;
 pub use sources::SqliteTableSource;
 #[cfg(feature = "fmt-sty")]
 pub use sources::StyTableSource;
+pub(crate) use sources::reconcile_batch_types;
 pub use sources::{
     BatchTableSource, ScanHint, TableSource, TextSearchHint, UnionTableSource,
     table_source_from_bytes, table_source_from_read_at,
 };
 #[cfg(feature = "dbsty")]
-pub(crate) use sources::{DynFilterWorkerState, RowCountMorselSource};
+pub(crate) use sources::{
+    ConcatMorselSource, DynFilterWorkerState, RowCountMorselSource, column_stats_from_sty_meta,
+};
 pub use sq_wire::{SqCheckResult, SqFinding, SqLoc, SqQueryResult, SqRunOptions, SqSeverity};
 
 use alloc::collections::BTreeMap;
@@ -300,6 +304,40 @@ impl QueryResult {
         exec::batches_to_rows(&self.batches)
     }
 
+    /// Converts all output rows into [`ScalarValue::Struct`] objects keyed by
+    /// [`Self::column_names`] (falling back to `"col_<i>"` for empty names).
+    #[must_use]
+    pub fn to_struct_scalars(&self) -> Vec<ScalarValue> {
+        let mut out = Vec::with_capacity(self.row_count());
+        for b in &self.batches {
+            let ncols = b.columns.len().max(self.column_names.len());
+            let keys: Vec<alloc::boxed::Box<str>> = (0..ncols)
+                .map(|i| col_name(&self.column_names, i).into_boxed_str())
+                .collect();
+            for r in 0..b.len() {
+                let phys = b.sel.as_ref().map_or(r, |s| s[r] as usize);
+                let fields = (0..ncols)
+                    .map(|ci| {
+                        let val = b
+                            .columns
+                            .get(ci)
+                            .map_or(ScalarValue::Null, |c| c.slice_row_typed_scalar(phys));
+                        (keys[ci].clone(), val)
+                    })
+                    .collect();
+                out.push(ScalarValue::Struct(fields));
+            }
+        }
+        out
+    }
+
+    /// Consumes this [`QueryResult`] and converts all output rows into [`ScalarValue::Struct`]
+    /// objects keyed by [`Self::column_names`].
+    #[must_use]
+    pub fn into_struct_scalars(self) -> Vec<ScalarValue> {
+        self.to_struct_scalars()
+    }
+
     /// Formats a clean `--explain-analyze` report combining the optimized plan and `QueryProfile`.
     #[must_use]
     pub fn format_explain_analyze(&self, plan: &QueryPlan) -> String {
@@ -462,10 +500,7 @@ impl QueryEngine {
             output_schema,
             param_names,
         } = compile_sql_with_options(sql, &catalog, &self.options.sql)?;
-        let mut optimized = optimize_plan(logical_plan.clone(), &opt_cfg)?;
-        let cb = optimized.plan.optimize_cross_boundary();
-        optimized.stats.predicates_pushed += cb.embed_predicates_pushed;
-        optimized.stats.scans_pruned += cb.embed_scans_pruned;
+        let optimized = optimize_plan(logical_plan.clone(), &opt_cfg)?;
         Ok(QueryPlan {
             logical_plan,
             optimized,
@@ -473,6 +508,30 @@ impl QueryEngine {
             output_schema,
             param_names,
         })
+    }
+
+    /// Clones this engine with `params` bound (stripping any optional leading `$` prefix on
+    /// parameter names), compiles and optimizes `sql` into a [`QueryPlan`], and verifies that
+    /// every `$param` referenced by the query has a binding.
+    pub fn compile_sql_with_params(
+        &self,
+        sql: &str,
+        params: &[(String, ScalarValue)],
+    ) -> Result<(Self, QueryPlan), QueryError> {
+        let mut eng = self.clone();
+        for (name, val) in params {
+            let key = name.strip_prefix('$').unwrap_or(name.as_str());
+            eng = eng.with_param(key, val.clone());
+        }
+        let plan = eng.compile_sql(sql)?;
+        if let Some(missing) = plan
+            .param_names
+            .iter()
+            .find(|n| !eng.params.contains_key(n.as_str()))
+        {
+            return Err(QueryError::MissingParam(missing.clone()));
+        }
+        Ok((eng, plan))
     }
 
     /// Executes a compiled [`QueryPlan`] using explicit [`Executor`], [`CancelToken`], and [`Clock`].

@@ -25,6 +25,113 @@ pub(crate) const DEFAULT_MAX_STEPS: u64 = 10_000_000;
 /// Sentinel indicating an empty arena-linked stack chain in the VM.
 pub(crate) const STACK_EMPTY: u32 = u32::MAX;
 
+/// Flat open-addressed hash table (`slots: Vec<u32>`, 1-based entry indices, 50% max load factor)
+/// shared across `jq` (`group_by`/`unique_by`) and `sq` (`distinct`/`union`/`intersect`/`except`/
+/// `group_by`) VM bucketing.
+pub(super) struct VmHashIndex {
+    slots: Vec<u32>,
+    mask: usize,
+    len: usize,
+}
+
+impl VmHashIndex {
+    #[inline]
+    pub(super) fn with_slots(slots: usize) -> Self {
+        let cap = slots.max(16).next_power_of_two();
+        Self {
+            slots: alloc::vec![0u32; cap],
+            mask: cap - 1,
+            len: 0,
+        }
+    }
+
+    #[inline]
+    pub(super) fn with_capacity(est: usize) -> Self {
+        Self::with_slots(est.saturating_mul(2).min(4096))
+    }
+
+    #[inline(always)]
+    pub(super) fn find<E>(
+        &self,
+        hash: u64,
+        mut eq: impl FnMut(usize) -> Result<bool, E>,
+    ) -> Result<Option<usize>, E> {
+        let mut p = (hash as usize) & self.mask;
+        loop {
+            let raw = self.slots[p];
+            if raw == 0 {
+                return Ok(None);
+            }
+            let idx = (raw - 1) as usize;
+            if eq(idx)? {
+                return Ok(Some(idx));
+            }
+            p = (p + 1) & self.mask;
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn find_or_insert<E>(
+        &mut self,
+        hash: u64,
+        mut eq: impl FnMut(usize) -> Result<bool, E>,
+        mut hash_of: impl FnMut(usize) -> u64,
+    ) -> Result<(usize, bool), E> {
+        let mut p = (hash as usize) & self.mask;
+        loop {
+            let raw = self.slots[p];
+            if raw == 0 {
+                break;
+            }
+            let idx = (raw - 1) as usize;
+            if eq(idx)? {
+                return Ok((idx, false));
+            }
+            p = (p + 1) & self.mask;
+        }
+        if self.len * 2 >= self.slots.len() {
+            p = self.grow_and_probe(hash, &mut hash_of);
+        }
+        let idx = self.len;
+        self.len += 1;
+        self.slots[p] = (idx + 1) as u32;
+        Ok((idx, true))
+    }
+
+    #[inline(always)]
+    pub(super) fn find_or_insert_infallible(
+        &mut self,
+        hash: u64,
+        mut eq: impl FnMut(usize) -> bool,
+        hash_of: impl FnMut(usize) -> u64,
+    ) -> (usize, bool) {
+        match self.find_or_insert::<core::convert::Infallible>(hash, |i| Ok(eq(i)), hash_of) {
+            Ok(v) => v,
+            Err(e) => match e {},
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn grow_and_probe(&mut self, hash: u64, hash_of: &mut impl FnMut(usize) -> u64) -> usize {
+        let new_cap = self.slots.len() * 2;
+        self.mask = new_cap - 1;
+        self.slots = alloc::vec![0u32; new_cap];
+        for idx in 0..self.len {
+            let mut p = (hash_of(idx) as usize) & self.mask;
+            while self.slots[p] != 0 {
+                p = (p + 1) & self.mask;
+            }
+            self.slots[p] = (idx + 1) as u32;
+        }
+        let mut p = (hash as usize) & self.mask;
+        while self.slots[p] != 0 {
+            p = (p + 1) & self.mask;
+        }
+        p
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum ExtractedVariant {
     Handle(VH),

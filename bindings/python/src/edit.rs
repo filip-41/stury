@@ -5,14 +5,23 @@ use std::sync::Mutex;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PySequence};
+use stury::formats::sheet::parse_cell_edits_scalars;
+use stury::ops::edit::{OwnedStep, parse_json_pointer, with_owned_pointer_retry};
 use stury::{EditOptions, EditTarget, InsertSpec, Position};
-use stury_c::edit::{
-    OwnedStep, parse_json_pointer, parse_sheet_edits_scalars, with_owned_pointer_retry,
-};
 
 use crate::convert::{extract_bytes, parse_format, py_to_scalar, py_to_value_spec, resolve_format};
 use crate::db::{pymethods_with_ctx, with_locked_mut};
-use crate::error::{ffi_err, stury_err};
+use crate::error::{SturyInvalidOptionError, stury_err, stury_err_detached};
+
+fn parse_ptr(ptr: &str) -> PyResult<Vec<OwnedStep>> {
+    parse_json_pointer(ptr).map_err(|_| {
+        SturyInvalidOptionError::new_err(format!("invalid RFC 6901 JSON Pointer `{ptr}`"))
+    })
+}
+
+fn edit_err(e: stury::EditError) -> PyErr {
+    stury_err_detached(stury::Error::from(e))
+}
 
 /// Thread-safe lossless CST edit session preserving comments, formatting, and untouched bytes.
 #[pyclass(frozen, module = "stury")]
@@ -57,21 +66,21 @@ pub fn open_edit(
 pymethods_with_ctx!(closeable EditSession {
     #[pyo3(signature = (ptr, value, *, raw_json=false))]
     fn set(&self, py: Python<'_>, ptr: &str, value: &Bound<'_, PyAny>, raw_json: bool) -> PyResult<()> {
-        let (owned, spec) = (parse_json_pointer(ptr).map_err(ffi_err)?, py_to_value_spec(value, raw_json)?);
+        let (owned, spec) = (parse_ptr(ptr)?, py_to_value_spec(value, raw_json)?);
         py.detach(move || {
             self.with_session(|s| {
                 with_owned_pointer_retry(&owned, |steps| s.set(EditTarget::Path(steps), spec.clone()))
-                    .map_err(ffi_err)
+                    .map_err(edit_err)
             })
         })
     }
 
     fn delete(&self, py: Python<'_>, ptr: &str) -> PyResult<()> {
-        let owned = parse_json_pointer(ptr).map_err(ffi_err)?;
+        let owned = parse_ptr(ptr)?;
         py.detach(move || {
             self.with_session(|s| {
                 with_owned_pointer_retry(&owned, |steps| s.delete(EditTarget::Path(steps)))
-                    .map_err(ffi_err)
+                    .map_err(edit_err)
             })
         })
     }
@@ -93,7 +102,7 @@ pymethods_with_ctx!(closeable EditSession {
             Some(i) => return Err(PyValueError::new_err(format!("insert index must be >= -1, got {i}"))),
         };
         let (owned, spec_val, key_owned) = (
-            parse_json_pointer(ptr).map_err(ffi_err)?,
+            parse_ptr(ptr)?,
             py_to_value_spec(value, raw_json)?,
             key.map(str::to_owned),
         );
@@ -105,7 +114,7 @@ pymethods_with_ctx!(closeable EditSession {
                     pos: Position,
                     k: String,
                     spec_val: &stury::ValueSpec,
-                ) -> Result<(), stury_c::error::FfiError> {
+                ) -> Result<(), stury::EditError> {
                     with_owned_pointer_retry(path, |steps| {
                         sess.insert(
                             EditTarget::Path(steps),
@@ -119,7 +128,7 @@ pymethods_with_ctx!(closeable EditSession {
                     .map(|_| ())
                 }
                 if let Some(k) = key_owned {
-                    return ins_member(sess, &owned, pos, k, &spec_val).map_err(ffi_err);
+                    return ins_member(sess, &owned, pos, k, &spec_val).map_err(edit_err);
                 }
                 match with_owned_pointer_retry(&owned, |steps| {
                     sess.insert(
@@ -136,9 +145,9 @@ pymethods_with_ctx!(closeable EditSession {
                             OwnedStep::Index(i) => i.to_string(),
                         };
                         ins_member(sess, parent, Position::Last, k, &spec_val)
-                            .map_err(|_| ffi_err(err))
+                            .map_err(|_| edit_err(err))
                     }
-                    Err(err) => Err(ffi_err(err)),
+                    Err(err) => Err(edit_err(err)),
                 }
             })
         })
@@ -188,7 +197,7 @@ pub fn patch_workbook<'py>(
             .map_err(|_| PyValueError::new_err("each edit must be a dict"))?;
         items.push(py_to_scalar(d.as_any()).map_err(|e| PyValueError::new_err(e.to_string()))?);
     }
-    let parsed = parse_sheet_edits_scalars(items).map_err(|e| PyValueError::new_err(e.message))?;
+    let parsed = parse_cell_edits_scalars(items).map_err(PyValueError::new_err)?;
     let out = py.detach(move || {
         let opts = stury::SheetPatchOptions {
             recalculate,

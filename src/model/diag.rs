@@ -366,6 +366,101 @@ impl SqCheckResult {
     }
 }
 
+/// Implements `Error`, `From<IoError>`, optional `From<CompressError>`, and `From<Self> for SourceError`.
+#[allow(unused_macros)]
+macro_rules! impl_format_error_boilerplate {
+    ($err:path, source_name = $source:literal $(, compress = $ce:path)? $(, io_eof = $eof:expr)? $(, extra_source_kinds = { $($ep:pat => $ek:expr),* $(,)? })? $(,)?) => {
+        $crate::model::diag::impl_format_error_boilerplate!(@inner $err, $source, [yes], [$($ce)?], [$($eof)?], [$($($ep => $ek,)*)?]);
+    };
+    ($err:path, source_name = $source:literal, no_invalid_arg $(, io_eof = $eof:expr)? $(, extra_source_kinds = { $($ep:pat => $ek:expr),* $(,)? })? $(,)?) => {
+        $crate::model::diag::impl_format_error_boilerplate!(@inner $err, $source, [], [], [$($eof)?], [$($($ep => $ek,)*)?]);
+    };
+    (@inner $err:path, $source:literal, [$($has_inv:ident)?], [$($ce:path)?], [$($eof:expr)?], [$($ep:pat => $ek:expr,)*]) => {
+        impl core::error::Error for $err {
+            fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+                match self { Self::Io(e) => Some(e), _ => None }
+            }
+        }
+        impl From<$crate::host::IoError> for $err {
+            #[inline]
+            fn from(err: $crate::host::IoError) -> Self {
+                match err {
+                    $crate::host::IoError::OutOfMemory => Self::OutOfMemory,
+                    $($crate::host::IoError::UnexpectedEof => $eof,)?
+                    other => Self::Io(other),
+                }
+            }
+        }
+        $(impl From<$ce> for $err {
+            #[inline]
+            fn from(err: $ce) -> Self {
+                type _CE = $ce;
+                match err {
+                    _CE::Corrupt(m) => Self::Corrupt(m),
+                    _CE::Unsupported(m) => Self::Unsupported(m),
+                    _CE::OutOfMemory => Self::OutOfMemory,
+                }
+            }
+        })?
+        impl From<$err> for $crate::model::SourceError {
+            fn from(err: $err) -> Self {
+                use $crate::model::SourceErrorKind;
+                type _E = $err;
+                let kind = match &err {
+                    _E::Cancelled => SourceErrorKind::Cancelled,
+                    _E::OutOfMemory => SourceErrorKind::OutOfMemory,
+                    _E::Io(e) => SourceErrorKind::Io(*e),
+                    _E::Unsupported(_) => SourceErrorKind::Unsupported,
+                    _E::Corrupt(_) => SourceErrorKind::Corrupt,
+                    $(_E::InvalidArgument(_) => { let _ = stringify!($has_inv); SourceErrorKind::InvalidArgument },)?
+                    $($ep => $ek,)*
+                };
+                Self::new($source, kind, alloc::format!("{err}"))
+            }
+        }
+    };
+}
+
+/// Defines the standard 6-variant columnar format error enum + `Display` + boilerplate impls.
+#[allow(unused_macros)]
+macro_rules! define_standard_columnar_error {
+    ($(#[$meta:meta])* $vis:vis enum $name:ident, label = $label:literal $(, compress = $ce:path)? $(,)?) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        #[non_exhaustive]
+        $vis enum $name {
+            /// Underlying [`crate::host::ReadAt`] or [`crate::host::ByteWrite`] I/O failure.
+            Io($crate::host::IoError),
+            /// Malformed, truncated, or out-of-bounds container metadata, page, or compressed stream.
+            Corrupt(&'static str),
+            /// Valid format feature unsupported by this implementation or disabled by Cargo features.
+            Unsupported(&'static str),
+            /// Allocation failed or input exceeded configured memory/decompression safety limits.
+            OutOfMemory,
+            /// Caller supplied an invalid projection index, predicate column, or option.
+            InvalidArgument(&'static str),
+            /// Operation was aborted cooperatively via [`crate::host::CancelToken`].
+            Cancelled,
+        }
+        impl core::fmt::Display for $name {
+            fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                match self {
+                    Self::Io(e) => write!(f, concat!($label, " I/O error: {}"), e),
+                    Self::Corrupt(m) => write!(f, concat!("corrupt ", $label, " data: {}"), m),
+                    Self::Unsupported(m) => write!(f, concat!("unsupported ", $label, " feature: {}"), m),
+                    Self::OutOfMemory => f.write_str(concat!($label, " allocation failed or exceeded limit")),
+                    Self::InvalidArgument(m) => write!(f, concat!("invalid ", $label, " argument: {}"), m),
+                    Self::Cancelled => f.write_str(concat!($label, " read cancelled")),
+                }
+            }
+        }
+        $crate::model::diag::impl_format_error_boilerplate!($name, source_name = $label $(, compress = $ce)?);
+    };
+}
+
+#[allow(unused_imports)]
+pub(crate) use {define_standard_columnar_error, impl_format_error_boilerplate};
+
 #[cfg(test)]
 mod tests {
     use super::*;

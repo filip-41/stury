@@ -21,31 +21,7 @@ fn variant_to_captured(vr: VariantRef<'_>, depth: usize) -> PyResult<CapturedVal
             "maximum variant nesting depth exceeded",
         ));
     }
-    Ok(match vr {
-        VariantRef::Null => CapturedVal::Null,
-        VariantRef::Bool(b) => CapturedVal::Bool(b),
-        VariantRef::Int8(n) => CapturedVal::Int(i64::from(n)),
-        VariantRef::Int16(n) => CapturedVal::Int(i64::from(n)),
-        VariantRef::Int32(n) => CapturedVal::Int(i64::from(n)),
-        VariantRef::Int64(n) => CapturedVal::Int(n),
-        VariantRef::Float64(f) => CapturedVal::Float(f),
-        VariantRef::Decimal4 { value, scale } => {
-            CapturedVal::NumText(format_decimal(i128::from(value), scale))
-        }
-        VariantRef::Decimal8 { value, scale } => {
-            CapturedVal::NumText(format_decimal(i128::from(value), scale))
-        }
-        VariantRef::Decimal16 { value, scale } => {
-            CapturedVal::NumText(format_decimal(value, scale))
-        }
-        VariantRef::Date32(d) => CapturedVal::Date32(d),
-        VariantRef::Timestamp64 { ticks, tz_id, unit } => CapturedVal::Timestamp64 {
-            ticks,
-            tz_id,
-            unit: unit as u8,
-        },
-        VariantRef::Str(b) => CapturedVal::Str(String::from_utf8_lossy(b).into_owned()),
-        VariantRef::Binary(b) => CapturedVal::Bytes(b.to_vec()),
+    match vr {
         VariantRef::Array(arr) => {
             let mut items = Vec::with_capacity(arr.len());
             for i in 0..arr.len() {
@@ -55,7 +31,7 @@ fn variant_to_captured(vr: VariantRef<'_>, depth: usize) -> PyResult<CapturedVal
                     items.push(CapturedVal::Null);
                 }
             }
-            CapturedVal::Array(items)
+            Ok(CapturedVal::Array(items))
         }
         VariantRef::Object(obj) => {
             let mut entries = Vec::with_capacity(obj.len());
@@ -67,9 +43,12 @@ fn variant_to_captured(vr: VariantRef<'_>, depth: usize) -> PyResult<CapturedVal
                     ));
                 }
             }
-            CapturedVal::Object(entries)
+            Ok(CapturedVal::Object(entries))
         }
-    })
+        prim => {
+            Ok(scalar_to_captured(prim.to_scalar(&[], true), depth)?.unwrap_or(CapturedVal::Null))
+        }
+    }
 }
 
 fn scalar_to_captured(sv: ScalarValue, depth: usize) -> PyResult<Option<CapturedVal>> {

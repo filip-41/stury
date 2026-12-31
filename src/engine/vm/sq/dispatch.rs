@@ -24,36 +24,6 @@ use super::{
     upsert_entry, vh_display_into_limited, vh_obj_get, vh_str, vh_to_arr, vh_to_obj,
 };
 
-#[rustfmt::skip]
-const fn sq_stdlib_id(id: u16) -> Option<BuiltinId> {
-    Some(match id {
-        Op::SQ_BI_LOWER => BuiltinId::Lower, Op::SQ_BI_UPPER => BuiltinId::Upper,
-        Op::SQ_BI_TRIM => BuiltinId::Trim, Op::SQ_BI_LTRIM => BuiltinId::LTrim,
-        Op::SQ_BI_RTRIM => BuiltinId::RTrim, Op::SQ_BI_REPLACE => BuiltinId::Replace,
-        Op::SQ_BI_SUBSTR => BuiltinId::Substr,
-        Op::SQ_BI_SPLIT => BuiltinId::StringSplit, Op::SQ_BI_ABS => BuiltinId::Abs,
-        Op::SQ_BI_FLOOR => BuiltinId::Floor, Op::SQ_BI_CEIL => BuiltinId::Ceil,
-        Op::SQ_BI_TRUNC => BuiltinId::Trunc,
-        Op::SQ_BI_STARTS_WITH => BuiltinId::StartsWith, Op::SQ_BI_ENDS_WITH => BuiltinId::EndsWith,
-        Op::SQ_BI_CONTAINS => BuiltinId::Contains, Op::SQ_BI_BYTE_LENGTH => BuiltinId::OctetLen,
-        Op::SQ_BI_SQRT => BuiltinId::Sqrt, Op::SQ_BI_SIN => BuiltinId::Sin,
-        Op::SQ_BI_COS => BuiltinId::Cos, Op::SQ_BI_TAN => BuiltinId::Tan,
-        Op::SQ_BI_EXP => BuiltinId::Exp, Op::SQ_BI_LOG => BuiltinId::Ln,
-        Op::SQ_BI_LOG2 => BuiltinId::Log2, Op::SQ_BI_LOG10 => BuiltinId::Log10,
-        Op::SQ_BI_POW => BuiltinId::Pow, Op::SQ_BI_ROUND => BuiltinId::Round,
-        Op::SQ_BI_BASE64_ENCODE => BuiltinId::Base64Encode,
-        Op::SQ_BI_BASE64URL_ENCODE => BuiltinId::Base64UrlEncode,
-        Op::SQ_BI_HEX_ENCODE => BuiltinId::ToHex,
-        Op::SQ_BI_CODEPOINT_LENGTH | Op::SQ_BI_GRAPHEME_LENGTH => BuiltinId::StrLen,
-        Op::SQ_BI_URI_ENCODE | Op::SQ_BI_URL_ENCODE => BuiltinId::UrlEncode,
-        Op::SQ_BI_URI_DECODE | Op::SQ_BI_URL_DECODE => BuiltinId::UrlDecode,
-        Op::SQ_BI_HTML_ESCAPE => BuiltinId::HtmlEscape,
-        Op::SQ_BI_MD5 => BuiltinId::Md5, Op::SQ_BI_SHA256 => BuiltinId::Sha256,
-        Op::SQ_BI_FNV1A64 => BuiltinId::Fnv1a64,
-        _ => return None,
-    })
-}
-
 fn eval_stdlib_sq(
     bid: BuiltinId,
     args: &[VH],
@@ -121,7 +91,7 @@ pub(crate) fn eval_sq_builtin_id(
         st: store,
     };
 
-    if let Some(bid) = sq_stdlib_id(id) {
+    if let Some((bid, _)) = Op::sq_builtin_to_stdlib(id) {
         return eval_stdlib_sq(bid, args, name, c.st);
     }
 

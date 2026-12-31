@@ -158,6 +158,7 @@ mod tests {
             spilled_bytes: &spilled,
             stage_cancel: &cancel,
         };
+        let sink = sink.clone().into_pipeline_sink();
         let mut workers = Vec::with_capacity(worker_batches.len());
         for mb in worker_batches {
             let mut w = sink.new_worker(schema, &ctx).unwrap();

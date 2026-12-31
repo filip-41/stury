@@ -100,6 +100,7 @@ use crate::formats::xml::scan::{XmlEvent, XmlScanError, XmlScanner};
 use crate::host::{CancelToken, IoError};
 use crate::io::compress::CompressError;
 use crate::io::zip::{ZipArchive as IoZipArchive, ZipError, ZipLimits};
+use crate::model::columnar::builders::{BytesColBuilder, PackError, PackGrowth, PrimColBuilder};
 use crate::model::columnar::{
     BATCH_SIZE, BufferBacking, BufferBackingList, ColumnData, ColumnPredicate, ColumnVector,
     LogicalType, MorselSource, OwnedBatch, ScalarValue, ScanPredicate, StringView, TimeUnit,
@@ -116,6 +117,8 @@ use ods::{open_ods_content, parse_ods_content_xml, read_ods_batches_bytes};
 use xlsx::{parse_workbook_meta, read_xlsx_single_sheet, read_xlsx_workbook};
 
 pub use formula::{BinaryOp, CellRef, Expr, UnaryOp, eval_expr, parse_formula};
+#[cfg(feature = "__columnar")]
+pub use write::parse_cell_edits_scalars;
 pub use write::{
     CellEdit, PatchOptions, SheetBatchWriter, SheetTarget, SheetWriteOptions, XlsxWriteOptions,
     patch_ods, patch_workbook, patch_xlsx, patch_xlsx_with_strip_signatures, write_ods_batches,
@@ -1578,37 +1581,7 @@ fn build_column_vector(
     col: u32,
     ty: &LogicalType,
 ) -> ColumnVector<'static> {
-    let as_utf8 = !matches!(
-        ty,
-        LogicalType::Null
-            | LogicalType::Bool
-            | LogicalType::Int64
-            | LogicalType::Float64
-            | LogicalType::Date32
-            | LogicalType::Timestamp64 { .. }
-    );
-    let target = if as_utf8 {
-        LogicalType::Utf8
-    } else {
-        ty.clone()
-    };
-    let scalars: Vec<ScalarValue> = (0..len)
-        .map(|i| match sheet.value_at(start_row + i as u32, col) {
-            CellValue::Empty => ScalarValue::Null,
-            v if as_utf8 => ScalarValue::Utf8(format_cell_value(v, false)),
-            CellValue::Bool(b) => ScalarValue::Bool(*b),
-            CellValue::Int(x) => ScalarValue::Int64(*x),
-            CellValue::Float(x) => ScalarValue::Float64(*x),
-            CellValue::Date(d) => ScalarValue::Date32(*d),
-            CellValue::Timestamp(us) => ScalarValue::Timestamp64 {
-                ticks: *us,
-                unit: TimeUnit::Microsecond,
-                tz_id: 0,
-            },
-            CellValue::Str(s) | CellValue::Error(s) => ScalarValue::Utf8(s.clone()),
-        })
-        .collect();
-    ColumnVector::try_from_scalars(target.clone(), &scalars).unwrap_or_else(|| {
+    let fallback = |target: LogicalType| {
         ColumnVector::new(
             target,
             ColumnData::Constant {
@@ -1616,7 +1589,72 @@ fn build_column_vector(
                 len,
             },
         )
-    })
+    };
+    let build_prim = |target: LogicalType| -> Result<ColumnVector<'static>, PackError> {
+        macro_rules! prim_col {
+            ($elem:ty, $wrap:path, |$v:ident| $map:expr) => {{
+                let mut b = PrimColBuilder::<$elem>::new(len, None)?;
+                for i in 0..len {
+                    match sheet.value_at(start_row + i as u32, col) {
+                        CellValue::Empty => b.push_null(),
+                        $v => b.push($map),
+                    }
+                }
+                Ok(b.finish(target, $wrap))
+            }};
+        }
+        match target {
+            LogicalType::Null => Ok(fallback(LogicalType::Null)),
+            LogicalType::Bool => prim_col!(u8, ColumnData::FlatBool, |v| {
+                u8::from(matches!(v, CellValue::Bool(true)))
+            }),
+            LogicalType::Int64 => prim_col!(i64, ColumnData::FlatI64, |v| match *v {
+                CellValue::Int(x) => x,
+                _ => 0,
+            }),
+            LogicalType::Float64 => prim_col!(f64, ColumnData::FlatF64, |v| match *v {
+                CellValue::Float(x) => x,
+                CellValue::Int(x) => x as f64,
+                _ => 0.0,
+            }),
+            LogicalType::Date32 => prim_col!(i32, ColumnData::FlatI32, |v| match *v {
+                CellValue::Date(d) => d,
+                _ => 0,
+            }),
+            LogicalType::Timestamp64 { unit, .. } => {
+                prim_col!(i64, ColumnData::FlatI64, |v| match *v {
+                    CellValue::Timestamp(us) => TimeUnit::Microsecond
+                        .convert_ticks(us, unit)
+                        .unwrap_or(if us < 0 { i64::MIN } else { i64::MAX }),
+                    CellValue::Date(d) => TimeUnit::Second
+                        .convert_ticks(i64::from(d) * 86_400, unit)
+                        .unwrap_or(if d < 0 { i64::MIN } else { i64::MAX }),
+                    _ => 0,
+                })
+            }
+            _ => {
+                let mut b = BytesColBuilder::new(len, PackGrowth::DEFAULT_FIXED_1M, None)?;
+                for i in 0..len {
+                    match sheet.value_at(start_row + i as u32, col) {
+                        CellValue::Empty => b.push_null(),
+                        CellValue::Str(s) | CellValue::Error(s) => b.push_bytes(s.as_bytes())?,
+                        v => b.push_bytes(format_cell_value(v, false).as_bytes())?,
+                    }
+                }
+                b.finish(LogicalType::Utf8)
+            }
+        }
+    };
+    let target = match ty {
+        LogicalType::Null
+        | LogicalType::Bool
+        | LogicalType::Int64
+        | LogicalType::Float64
+        | LogicalType::Date32
+        | LogicalType::Timestamp64 { .. } => ty.clone(),
+        _ => LogicalType::Utf8,
+    };
+    build_prim(target.clone()).unwrap_or_else(|_| fallback(target))
 }
 
 pub(crate) fn pack_sv(b: &[u8], slab: &mut Vec<u8>) -> StringView {

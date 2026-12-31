@@ -20,7 +20,6 @@ use core::fmt;
 use crate::host::IoError;
 use crate::io::compress::{CompressError, DEFAULT_MAX_DECOMPRESSED_BYTES};
 use crate::model::columnar::{LogicalType, TimeUnit, TimezoneTable};
-use crate::model::{SourceError, SourceErrorKind};
 
 pub use read::{
     ArrowFileSource, ArrowReadOptions, ArrowStreamReader, read_arrow_file, read_arrow_stream,
@@ -396,47 +395,8 @@ impl fmt::Display for ArrowError {
     }
 }
 
-impl core::error::Error for ArrowError {
-    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
-        match self {
-            Self::Io(e) => Some(e),
-            _ => None,
-        }
-    }
-}
-
-impl From<IoError> for ArrowError {
-    #[inline]
-    fn from(e: IoError) -> Self {
-        if matches!(e, IoError::OutOfMemory) {
-            Self::OutOfMemory
-        } else {
-            Self::Io(e)
-        }
-    }
-}
-
-impl From<CompressError> for ArrowError {
-    #[inline]
-    fn from(e: CompressError) -> Self {
-        match e {
-            CompressError::Corrupt(m) => Self::Corrupt(m),
-            CompressError::Unsupported(m) => Self::Unsupported(m),
-            CompressError::OutOfMemory => Self::OutOfMemory,
-        }
-    }
-}
-
-impl From<ArrowError> for SourceError {
-    fn from(err: ArrowError) -> Self {
-        let kind = match &err {
-            ArrowError::Cancelled => SourceErrorKind::Cancelled,
-            ArrowError::OutOfMemory => SourceErrorKind::OutOfMemory,
-            ArrowError::Io(e) => SourceErrorKind::Io(*e),
-            ArrowError::InvalidArgument(_) => SourceErrorKind::InvalidArgument,
-            ArrowError::Unsupported(_) => SourceErrorKind::Unsupported,
-            ArrowError::Corrupt(_) => SourceErrorKind::Corrupt,
-        };
-        Self::new("arrow", kind, alloc::format!("{err}"))
-    }
-}
+crate::model::diag::impl_format_error_boilerplate!(
+    ArrowError,
+    source_name = "arrow",
+    compress = CompressError,
+);

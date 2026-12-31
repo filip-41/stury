@@ -692,7 +692,7 @@ pub(super) fn execute_plan_at_depth(
     let batches = sink.into_batches();
     Ok(QueryResult {
         column_names: res.column_names,
-        schema: infer_batch_schema(&batches, &res.schema),
+        schema: super::reconcile_batch_types(&batches, &res.schema),
         batches,
         profile: res.profile,
     })
@@ -722,13 +722,6 @@ fn substitute_params(
 #[inline]
 fn count_rows(batches: &[OwnedBatch]) -> u64 {
     batches.iter().map(|b| b.len() as u64).sum()
-}
-
-fn infer_batch_schema(batches: &[OwnedBatch], fallback: &[LogicalType]) -> Vec<LogicalType> {
-    batches
-        .first()
-        .map(|b| b.columns.iter().map(|c| c.logical_type.clone()).collect())
-        .unwrap_or_else(|| fallback.to_vec())
 }
 
 fn single_distinct_agg_col(spec: &AggregateSpec) -> Option<usize> {
@@ -2331,7 +2324,7 @@ impl ExecState<'_> {
             let batches = collect.into_batches();
             return Ok((
                 names,
-                infer_batch_schema(&batches, &expected_schema),
+                super::reconcile_batch_types(&batches, &expected_schema),
                 batches,
             ));
         }
@@ -2957,7 +2950,7 @@ impl ExecState<'_> {
                     .map(|(i, ty)| {
                         vec![
                             ScalarValue::Utf8(col_name(&in_node.output_names, i)),
-                            ScalarValue::Utf8(crate::ops::outline::format_logical_type_sql(ty)),
+                            ScalarValue::Utf8(crate::ops::format_logical_type(ty, true, false)),
                             ScalarValue::Utf8(String::from("YES")),
                         ]
                     })
@@ -3576,7 +3569,7 @@ impl ExecState<'_> {
         let t0 = self.clock.now_ns();
         macro_rules! done_inferred {
             ($name:literal, $rin:expr, $out:expr, $sp:expr) => {{
-                let s = infer_batch_schema(&$out, &node.output_schema);
+                let s = super::reconcile_batch_types(&$out, &node.output_schema);
                 self.finish_op($name, $rin, $out, t0, $sp, node.output_names.clone(), s)
             }};
         }
@@ -3769,7 +3762,7 @@ impl ExecState<'_> {
                 )?;
                 Ok((
                     out_names,
-                    infer_batch_schema(&out_batches, &[LogicalType::Variant]),
+                    super::reconcile_batch_types(&out_batches, &[LogicalType::Variant]),
                     out_batches,
                 ))
             }
@@ -3891,7 +3884,7 @@ impl ExecState<'_> {
                 };
                 vec![
                     ScalarValue::Utf8(col_name(in_names, ci)),
-                    ScalarValue::Utf8(crate::ops::outline::format_logical_type_sql(ty)),
+                    ScalarValue::Utf8(crate::ops::format_logical_type(ty, true, false)),
                     fmt_opt(row.get(base + 2)),
                     fmt_opt(row.get(base + 3)),
                     distinct,

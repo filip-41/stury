@@ -4,13 +4,19 @@ use std::sync::Arc;
 
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
+use stury::formats::dispatch::ReadOptions;
+use stury::host::CancelToken;
+use stury::ops::schema::driver::{infer_bytes, validate_bytes};
 use stury::ops::schema::{
-    EmptyResolver, SchemaDialect, SchemaDoc, SchemaLoadOptions, load_schema, sniff_schema_dialect,
+    CodegenOptions, CodegenTarget, EmptyResolver, InferOptions, SchemaDialect, SchemaDoc,
+    SchemaLoadOptions, ValidateOptions, ValidateScratch, codegen_emit, load_schema,
+    sniff_schema_dialect,
 };
-use stury_c::schema::{check_schema_doc, infer_schema_doc};
 
 use crate::convert::{extract_bytes, resolve_format, run_detach_or_cancellable};
-use crate::error::{SturyError, ffi_err, stury_err, validation_err};
+use crate::error::{
+    SturyCancelledError, SturyError, stury_err, stury_err_detached, validation_err,
+};
 
 type Finding = (String, String, String);
 
@@ -48,7 +54,7 @@ impl ValidationResult {
     }
 }
 
-/// Immutable compiled schema (JSON Schema, SQL DDL, XSD 1.0, or XML DTD), safe to share across threads.
+/// Immutable compiled schema (JSON Schema, SQL DDL, XSD 1.0, or XML DTD), thread-safe.
 #[pyclass(frozen, module = "stury")]
 pub struct Schema {
     doc: Arc<SchemaDoc>,
@@ -67,7 +73,7 @@ fn resolve_dialect(src: &[u8], format: Option<&str>) -> PyResult<SchemaDialect> 
         .ok_or_else(|| SturyError::new_err(format!("unknown schema dialect `{name}`")))
 }
 
-/// Compiles a schema source (`json` / JSON Schema, `ddl` / SQL DDL, `xsd` / XML Schema, or `dtd` / XML DTD).
+/// Compiles a schema source (`json` / JSON Schema, `ddl` / SQL DDL, `xsd` / XML Schema, or `dtd`).
 #[pyfunction]
 #[pyo3(signature = (src, format=None))]
 pub fn compile_schema(
@@ -75,19 +81,13 @@ pub fn compile_schema(
     src: &Bound<'_, PyAny>,
     format: Option<&str>,
 ) -> PyResult<Schema> {
-    let bytes = extract_bytes(src)?;
-    let fmt_opt = format.map(str::to_owned);
+    let (bytes, fmt_opt) = (extract_bytes(src)?, format.map(str::to_owned));
     let doc = py
         .detach(move || {
-            let dialect = resolve_dialect(&bytes, fmt_opt.as_deref())?;
+            let d = resolve_dialect(&bytes, fmt_opt.as_deref())?;
             Ok::<_, PyErr>(
-                load_schema(
-                    &bytes,
-                    dialect,
-                    &SchemaLoadOptions::default(),
-                    &EmptyResolver,
-                )
-                .map_err(stury::Error::from),
+                load_schema(&bytes, d, &SchemaLoadOptions::default(), &EmptyResolver)
+                    .map_err(stury::Error::from),
             )
         })?
         .map_err(|e| stury_err(py, e))?;
@@ -104,15 +104,35 @@ impl Schema {
         format: Option<&str>,
         raise_on_error: bool,
     ) -> PyResult<ValidationResult> {
-        let bytes = extract_bytes(data)?;
-        let fmt_opt = format.map(str::to_owned);
-        let doc = Arc::clone(&self.doc);
-
+        let (bytes, fmt_opt, doc) = (
+            extract_bytes(data)?,
+            format.map(str::to_owned),
+            Arc::clone(&self.doc),
+        );
         let (valid, findings) = run_detach_or_cancellable(py, bytes.len(), move |cancel| {
             let fmt = resolve_format(&bytes, fmt_opt.as_deref())?;
-            check_schema_doc(&doc, &bytes, fmt, false, &*cancel).map_err(ffi_err)
+            let mut scratch = ValidateScratch::default();
+            let rep = validate_bytes(
+                &doc,
+                &bytes,
+                fmt,
+                &ValidateOptions::default(),
+                &ReadOptions::default(),
+                &mut scratch,
+                Some(&*cancel),
+            );
+            if rep.cancelled {
+                return Err(SturyCancelledError::new_err("operation cancelled"));
+            }
+            let findings: Vec<_> = rep
+                .result
+                .findings
+                .into_iter()
+                .zip(rep.details)
+                .map(|(f, d)| (d.instance_path, d.schema_path, f.message))
+                .collect();
+            Ok((rep.valid, findings))
         })?;
-
         if !valid && raise_on_error {
             let msg = findings.first().map_or_else(
                 || String::from("schema validation failed"),
@@ -132,11 +152,29 @@ pub fn infer_schema(
     data: &Bound<'_, PyAny>,
     format: Option<&str>,
 ) -> PyResult<String> {
-    let bytes = extract_bytes(data)?;
-    let fmt_opt = format.map(str::to_owned);
+    let (bytes, fmt_opt) = (extract_bytes(data)?, format.map(str::to_owned));
     run_detach_or_cancellable(py, bytes.len(), move |cancel| {
         let fmt = resolve_format(&bytes, fmt_opt.as_deref())?;
-        infer_schema_doc(&bytes, fmt, &*cancel).map_err(ffi_err)
+        let doc = infer_bytes(
+            &bytes,
+            fmt,
+            InferOptions::default(),
+            &ReadOptions::default(),
+            Some(&*cancel),
+        )
+        .map_err(|e| {
+            if cancel.is_cancelled() {
+                SturyCancelledError::new_err("operation cancelled")
+            } else {
+                stury_err_detached(stury::Error::from(e))
+            }
+        })?;
+        codegen_emit(
+            &doc,
+            CodegenTarget::JsonSchema202012,
+            &CodegenOptions::default(),
+        )
+        .map_err(|e| stury_err_detached(stury::Error::from(e)))
     })
 }
 
@@ -146,38 +184,15 @@ mod tests {
 
     #[test]
     fn resolve_dialect_autodetects_xml_dtd_after_prolog_and_comments() {
-        let dtd_decl =
-            b"\xef\xbb\xbf<?xml version=\"1.0\" encoding=\"UTF-8\"?><!-- header -->\n<!ELEMENT root (#PCDATA)>";
-        assert_eq!(
-            resolve_dialect(dtd_decl, None).unwrap(),
-            SchemaDialect::XmlDtd
-        );
-
-        let doctype = b"<!-- leading -->\n<!DOCTYPE note [<!ELEMENT note (#PCDATA)>]>";
-        assert_eq!(
-            resolve_dialect(doctype, None).unwrap(),
-            SchemaDialect::XmlDtd
-        );
-
-        let sql_and_nested_comments =
-            b"-- line comment\n/* outer /* inner */ still outer */\n<!ELEMENT a EMPTY>";
-        assert_eq!(
-            resolve_dialect(sql_and_nested_comments, None).unwrap(),
-            SchemaDialect::XmlDtd
-        );
-
-        let nested_before_sql =
-            b"/* a /* b */ c */ -- trailing\n<?xml version=\"1.0\"?><!doctype x SYSTEM \"x.dtd\">";
-        assert_eq!(
-            resolve_dialect(nested_before_sql, None).unwrap(),
-            SchemaDialect::XmlDtd
-        );
-
-        let xsd_after_nested =
-            b"/* outer /* inner */ */ -- note\n<xs:schema xmlns:xs=\"http://www.w3.org/2001/XMLSchema\"/>";
-        assert_eq!(
-            resolve_dialect(xsd_after_nested, None).unwrap(),
-            SchemaDialect::Xsd10
-        );
+        let cases: &[(&[u8], SchemaDialect)] = &[
+            (b"\xef\xbb\xbf<?xml version=\"1.0\" encoding=\"UTF-8\"?><!-- header -->\n<!ELEMENT root (#PCDATA)>", SchemaDialect::XmlDtd),
+            (b"<!-- leading -->\n<!DOCTYPE note [<!ELEMENT note (#PCDATA)>]>", SchemaDialect::XmlDtd),
+            (b"-- line comment\n/* outer /* inner */ still outer */\n<!ELEMENT a EMPTY>", SchemaDialect::XmlDtd),
+            (b"/* a /* b */ c */ -- trailing\n<?xml version=\"1.0\"?><!doctype x SYSTEM \"x.dtd\">", SchemaDialect::XmlDtd),
+            (b"/* outer /* inner */ */ -- note\n<xs:schema xmlns:xs=\"http://www.w3.org/2001/XMLSchema\"/>", SchemaDialect::Xsd10),
+        ];
+        for &(src, expected) in cases {
+            assert_eq!(resolve_dialect(src, None).unwrap(), expected);
+        }
     }
 }

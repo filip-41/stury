@@ -453,6 +453,18 @@ impl<'src> VectorBatch<'src> {
         self.into_owned_with_budget(None)
             .expect("unbounded into_owned cannot fail")
     }
+
+    /// Remaps all custom [`super::TimezoneTable`] IDs across every column in this batch in place
+    /// using `map` (as returned by [`super::TimezoneTable::merge_from`]).
+    #[allow(dead_code)]
+    pub fn remap_timezones(&mut self, map: &[u16]) {
+        if map.is_empty() {
+            return;
+        }
+        for col in &mut self.columns {
+            col.remap_timezones(map);
+        }
+    }
 }
 
 /// Concatenates one or more [`OwnedBatch`]es with matching column counts into a single dense

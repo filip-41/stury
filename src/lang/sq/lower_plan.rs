@@ -10,7 +10,7 @@ use alloc::{vec, vec::Vec};
 
 use crate::ir::{
     AggOp, BinaryOp, BuiltinId, ColId, EvalDialect, ExprArena, ExprId, ExprNode, JoinKind,
-    JoinSpec, NullTreatment, PlanArena, PlanId, PlanOp, ScanSourceId, SortKey,
+    JoinSpec, NullTreatment, Op, PlanArena, PlanId, PlanOp, ScanSourceId, SortKey,
     UnaryOp as IrUnaryOp, WindowOp, WindowSpec,
 };
 use crate::model::columnar::{LogicalType, ScalarValue};
@@ -989,45 +989,32 @@ impl ExprCtx<'_> {
     }
 }
 
-/// Explicit `sq`-dialect scalar builtin mapping into [`BuiltinId`] so `PlanArena` lowering stays
-/// 100% semantically aligned with `JqVm` (e.g., `log(x)` is natural log `Ln`, `reverse` supports
-/// arrays in VM so it stays on VM, and 4-arg `replace` declines to VM).
+/// Explicit `sq`-dialect scalar builtin mapping into [`BuiltinId`] sourced from
+/// [`Op::sq_builtin_to_stdlib`] so `PlanArena` lowering stays 100% semantically aligned with
+/// `JqVm` (e.g., `log(x)` is natural log `Ln`, `reverse` supports arrays in VM so it stays on VM,
+/// and 4-arg `replace` declines to VM).
 fn sq_plan_builtin(fname: &str, arity: usize) -> Option<BuiltinId> {
-    Some(match (fname, arity) {
-        ("lower", 1) => BuiltinId::Lower,
-        ("upper", 1) => BuiltinId::Upper,
-        ("trim", 1 | 2) => BuiltinId::Trim,
-        ("ltrim", 1 | 2) => BuiltinId::LTrim,
-        ("rtrim", 1 | 2) => BuiltinId::RTrim,
-        ("replace", 3) => BuiltinId::Replace,
-        ("split", 2) => BuiltinId::StringSplit,
-        ("abs", 1) => BuiltinId::Abs,
-        ("starts_with", 2) => BuiltinId::StartsWith,
-        ("ends_with", 2) => BuiltinId::EndsWith,
-        ("contains", 2) => BuiltinId::Contains,
-        ("byte_length", 1) => BuiltinId::OctetLen,
-        ("sqrt", 1) => BuiltinId::Sqrt,
-        ("sin", 1) => BuiltinId::Sin,
-        ("cos", 1) => BuiltinId::Cos,
-        ("tan", 1) => BuiltinId::Tan,
-        ("exp", 1) => BuiltinId::Exp,
-        ("log", 1) => BuiltinId::Ln,
-        ("log2", 1) => BuiltinId::Log2,
-        ("log10", 1) => BuiltinId::Log10,
-        ("pow", 2) => BuiltinId::Pow,
-        ("round", 1 | 2) => BuiltinId::Round,
-        ("coalesce", n) if n >= 1 => BuiltinId::Coalesce,
-        ("base64_encode", 1) => BuiltinId::Base64Encode,
-        ("base64url_encode", 1) => BuiltinId::Base64UrlEncode,
-        ("hex_encode", 1) => BuiltinId::ToHex,
-        ("codepoint_length" | "grapheme_length", 1) => BuiltinId::StrLen,
-        ("uri_encode" | "url_encode", 1) => BuiltinId::UrlEncode,
-        ("uri_decode" | "url_decode", 1) => BuiltinId::UrlDecode,
-        ("html_escape", 1) => BuiltinId::HtmlEscape,
-        ("md5", 1) => BuiltinId::Md5,
-        ("sha256", 1) => BuiltinId::Sha256,
-        _ => return None,
-    })
+    if fname == "coalesce" {
+        return (arity >= 1).then_some(BuiltinId::Coalesce);
+    }
+    let id = Op::sq_builtin_id(fname)?;
+    let (bid, plan_safe) = Op::sq_builtin_to_stdlib(id)?;
+    if !plan_safe {
+        return None;
+    }
+    let ok = match bid {
+        BuiltinId::Trim | BuiltinId::LTrim | BuiltinId::RTrim | BuiltinId::Round => {
+            matches!(arity, 1 | 2)
+        }
+        BuiltinId::StringSplit
+        | BuiltinId::StartsWith
+        | BuiltinId::EndsWith
+        | BuiltinId::Contains
+        | BuiltinId::Pow => arity == 2,
+        BuiltinId::Replace => arity == 3,
+        _ => arity == 1,
+    };
+    ok.then_some(bid)
 }
 
 fn extract_equi_keys(
@@ -1203,24 +1190,28 @@ fn parse_group_agg_op(
         ExprKind::Lit(Literal::Int(v)) => Some(v as f64),
         _ => None,
     };
+    if args.len() == 1 {
+        if fname == "count" && matches!(&args[0].kind, ExprKind::Ident(n) if n == rows_name) {
+            return Some((AggOp::CountStar, LogicalType::Int64));
+        }
+        let (std_name, distinct) = if fname == "count_distinct" {
+            ("count", true)
+        } else {
+            (fname, false)
+        };
+        if let Some(c) = col_of(&args[0])
+            && let Some(res) = crate::lang::bind_standard_agg_op(
+                std_name,
+                c,
+                distinct,
+                &pre_scope.col_types[c],
+                EvalDialect::Sq,
+            )
+        {
+            return Some(res);
+        }
+    }
     match (fname, args.len()) {
-        ("count", 1) if matches!(&args[0].kind, ExprKind::Ident(n) if n == rows_name) => {
-            Some((AggOp::CountStar, LogicalType::Int64))
-        }
-        ("count", 1) => Some((AggOp::Count(col_of(&args[0])?), LogicalType::Int64)),
-        ("sum", 1) => Some((AggOp::Sum(col_of(&args[0])?), LogicalType::Float64)),
-        ("avg", 1) => Some((AggOp::Avg(col_of(&args[0])?), LogicalType::Float64)),
-        ("min", 1) => {
-            let c = col_of(&args[0])?;
-            Some((AggOp::Min(c), pre_scope.col_types[c].clone()))
-        }
-        ("max", 1) => {
-            let c = col_of(&args[0])?;
-            Some((AggOp::Max(c), pre_scope.col_types[c].clone()))
-        }
-        ("count_distinct", 1) => {
-            Some((AggOp::CountDistinct(col_of(&args[0])?), LogicalType::Int64))
-        }
         ("approx_count_distinct", 1) => Some((
             AggOp::ApproxCountDistinct(col_of(&args[0])?),
             LogicalType::UInt64,

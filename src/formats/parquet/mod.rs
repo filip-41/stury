@@ -17,9 +17,6 @@ mod thrift;
 #[doc(hidden)]
 pub mod write;
 
-use core::fmt;
-
-use crate::host::IoError;
 use crate::io::compress::CompressError;
 
 use crate::io::compress::DEFAULT_MAX_DECOMPRESSED_BYTES as DEFAULT_MAX_PAGE_BYTES;
@@ -36,139 +33,26 @@ pub use thrift::PhysicalType;
 pub use thrift::{CompressionCodec, Encoding};
 pub use write::{ParquetBatchWriter, ParquetWriteOptions};
 
-/// Error returned while opening, planning, or decoding an Apache Parquet file.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum ParquetError {
-    /// Underlying [`crate::host::ReadAt`] I/O failure.
-    Io(IoError),
-    /// Malformed or truncated Parquet metadata, Thrift payload, compressed block, or page stream.
-    Corrupt(&'static str),
-    /// Valid Parquet feature outside the currently supported flat-column reader subset.
-    Unsupported(&'static str),
-    /// Allocation failed or an input header exceeded configured memory safety caps.
-    OutOfMemory,
-    /// Caller passed an invalid projection column index or predicate column index.
-    InvalidArgument(&'static str),
-    /// Reading was aborted cooperatively via [`crate::host::CancelToken`].
-    Cancelled,
-}
+crate::model::diag::define_standard_columnar_error!(
+    /// Error returned while opening, planning, or decoding an Apache Parquet file.
+    pub enum ParquetError,
+    label = "parquet",
+    compress = CompressError,
+);
 
-impl fmt::Display for ParquetError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Io(e) => write!(f, "parquet I/O error: {e}"),
-            Self::Corrupt(msg) => write!(f, "corrupt parquet data: {msg}"),
-            Self::Unsupported(msg) => write!(f, "unsupported parquet feature: {msg}"),
-            Self::OutOfMemory => f.write_str("parquet allocation failed or exceeded limit"),
-            Self::InvalidArgument(msg) => write!(f, "invalid parquet argument: {msg}"),
-            Self::Cancelled => f.write_str("parquet read cancelled"),
-        }
-    }
-}
-
-impl core::error::Error for ParquetError {
-    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
-        match self {
-            Self::Io(e) => Some(e),
-            _ => None,
-        }
-    }
-}
-
-impl From<ParquetError> for crate::model::SourceError {
-    fn from(err: ParquetError) -> Self {
-        use crate::model::SourceErrorKind;
-        let kind = match &err {
-            ParquetError::Cancelled => SourceErrorKind::Cancelled,
-            ParquetError::OutOfMemory => SourceErrorKind::OutOfMemory,
-            ParquetError::Io(e) => SourceErrorKind::Io(*e),
-            ParquetError::InvalidArgument(_) => SourceErrorKind::InvalidArgument,
-            ParquetError::Unsupported(_) => SourceErrorKind::Unsupported,
-            ParquetError::Corrupt(_) => SourceErrorKind::Corrupt,
+crate::model::columnar::define_cached_morsel_adapter! {
+    /// [`crate::model::columnar::MorselSource`] adapter wrapping [`ParquetSource`] with cached schema.
+    #[doc(hidden)]
+    pub struct ParquetMorselSource(ParquetSource) {
+        type Morsel = ParquetMorsel;
+        type WorkerState = ParquetWorkerState;
+        suggested_parallelism = |src| src.num_morsels().max(1);
+        next_batch = |src, morsel, state, out, cancel| {
+            if cancel.is_cancelled() {
+                return Err(ParquetError::Cancelled.into());
+            }
+            src.next_batch(morsel, state, out).map_err(Into::into)
         };
-        Self::new("parquet", kind, alloc::format!("{err}"))
-    }
-}
-
-/// [`crate::model::columnar::MorselSource`] adapter wrapping [`ParquetSource`] with cached schema.
-#[doc(hidden)]
-pub struct ParquetMorselSource {
-    inner: ParquetSource,
-    schema: alloc::vec::Vec<crate::model::columnar::LogicalType>,
-}
-
-impl ParquetMorselSource {
-    /// Wraps a constructed [`ParquetSource`] and caches its projected logical schema.
-    #[must_use]
-    pub fn new(inner: ParquetSource) -> Self {
-        let schema = inner.logical_schema();
-        Self { inner, schema }
-    }
-
-    /// Returns a reference to the underlying [`ParquetSource`].
-    #[inline]
-    #[must_use]
-    pub const fn inner(&self) -> &ParquetSource {
-        &self.inner
-    }
-}
-
-impl crate::model::columnar::MorselSource<'static> for ParquetMorselSource {
-    type Morsel = ParquetMorsel;
-    type WorkerState = ParquetWorkerState;
-
-    #[inline]
-    fn schema(&self) -> &[crate::model::columnar::LogicalType] {
-        &self.schema
-    }
-    #[inline]
-    fn suggested_parallelism(&self) -> usize {
-        self.inner.num_morsels().max(1)
-    }
-    #[inline]
-    fn claim_morsel(&self) -> Option<Self::Morsel> {
-        self.inner.claim_morsel()
-    }
-    #[inline]
-    fn new_worker_state(&self) -> Self::WorkerState {
-        self.inner.new_worker_state()
-    }
-    #[inline]
-    fn next_batch(
-        &self,
-        morsel: &mut Self::Morsel,
-        state: &mut Self::WorkerState,
-        out: &mut crate::model::columnar::VectorBatch<'static>,
-        cancel: &dyn crate::host::CancelToken,
-    ) -> Result<bool, crate::model::SourceError> {
-        if cancel.is_cancelled() {
-            return Err(ParquetError::Cancelled.into());
-        }
-        self.inner
-            .next_batch(morsel, state, out)
-            .map_err(Into::into)
-    }
-}
-
-impl From<IoError> for ParquetError {
-    #[inline]
-    fn from(err: IoError) -> Self {
-        match err {
-            IoError::OutOfMemory => Self::OutOfMemory,
-            other => Self::Io(other),
-        }
-    }
-}
-
-impl From<CompressError> for ParquetError {
-    #[inline]
-    fn from(err: CompressError) -> Self {
-        match err {
-            CompressError::Corrupt(msg) => Self::Corrupt(msg),
-            CompressError::Unsupported(msg) => Self::Unsupported(msg),
-            CompressError::OutOfMemory => Self::OutOfMemory,
-        }
     }
 }
 
@@ -201,6 +85,7 @@ pub(crate) fn read_zigzag_i64(src: &[u8], pos: &mut usize) -> Result<i64, Parque
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::host::IoError;
 
     #[test]
     fn parquet_error_source_delegates_io() {

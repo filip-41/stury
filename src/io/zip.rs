@@ -10,7 +10,7 @@
 
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::{String, ToString};
-#[cfg(any(test, not(any(target_family = "wasm", miri))))]
+#[cfg(test)]
 use alloc::vec;
 use alloc::vec::Vec;
 use core::cell::Cell;
@@ -20,6 +20,8 @@ use core::ops::ControlFlow;
 use crate::host::{ByteWrite, IoError};
 use crate::io::checksum::Crc32;
 pub use crate::io::checksum::crc32_ieee;
+#[cfg(any(target_family = "wasm", miri, test))]
+use crate::io::compress::decompress_deflate_raw_portable_exact;
 use crate::io::compress::{
     CompressError, DeflateFlushMode, DeflateStreamPump, compress_deflate_raw,
 };
@@ -399,50 +401,40 @@ impl<'a> ZipArchive<'a> {
         Ok(())
     }
 
+    #[inline]
+    fn charge_inflated(&self, extra: usize) {
+        self.cumulative_inflated
+            .set(self.cumulative_inflated.get().saturating_add(extra));
+    }
+
     #[cfg(any(target_family = "wasm", miri, test))]
+    #[cfg_attr(not(any(target_family = "wasm", miri)), allow(dead_code))]
     fn inflate_entry_miniz(
         &self,
         entry: &ZipEntry,
         budget_cap: usize,
     ) -> Result<Vec<u8>, ZipError> {
         self.check_budget(entry, budget_cap)?;
-        let already = self.cumulative_inflated.get();
-        let charge = |n: usize| self.cumulative_inflated.set(already.saturating_add(n));
-        // `check_budget` guarantees `entry.uncomp_size <= cap - used <= usize::MAX`.
-        let entry_uncomp = entry.uncomp_size as usize;
         let raw = self.raw_entry_bytes(entry);
         let mut out = Vec::new();
-        if let Err(err) =
-            crate::io::compress::decompress_deflate_raw_portable_exact(raw, &mut out, entry_uncomp)
+        if let Err((err, produced)) =
+            decompress_deflate_raw_portable_exact(raw, &mut out, entry.uncomp_size as usize)
         {
-            return match err {
-                CompressError::OutOfMemory => {
-                    charge(out.len());
-                    Err(ZipError::OutOfMemory)
-                }
-                CompressError::Corrupt(msg @ "DEFLATE exceeded declared size") => {
-                    charge(out.len().saturating_add(1).max(raw.len()));
-                    Err(ZipError::Invalid(msg))
-                }
-                other => {
-                    charge(out.len().max(raw.len()));
-                    let msg = match other {
-                        CompressError::Corrupt(msg) => msg,
-                        _ => "raw DEFLATE failed",
-                    };
-                    Err(ZipError::Invalid(msg))
-                }
-            };
+            self.charge_inflated(produced.max(raw.len()));
+            return Err(match err {
+                CompressError::OutOfMemory => ZipError::OutOfMemory,
+                CompressError::Corrupt(m) | CompressError::Unsupported(m) => ZipError::Invalid(m),
+            });
         }
         if out.len() as u64 != entry.uncomp_size {
-            charge(out.len().max(raw.len()));
+            self.charge_inflated(out.len().max(raw.len()));
             return Err(ZipError::Invalid("ZIP entry size mismatches header"));
         }
         if crc32_ieee(&out) != entry.crc32 {
-            charge(out.len().max(raw.len()));
+            self.charge_inflated(out.len().max(raw.len()));
             return Err(ZipError::Invalid("ZIP entry CRC-32 mismatch"));
         }
-        charge(out.len());
+        self.charge_inflated(out.len());
         Ok(out)
     }
 
@@ -453,124 +445,126 @@ impl<'a> ZipArchive<'a> {
         &self,
         entry: &ZipEntry,
         budget_cap: usize,
-        max_carry: usize,
+        #[cfg_attr(any(target_family = "wasm", miri), allow(unused_variables))] max_carry: usize,
         mut on_buf: F,
     ) -> Result<StreamOutcome, E>
     where
         E: From<ZipError>,
         F: FnMut(&[u8], bool) -> Result<ControlFlow<(), usize>, E>,
     {
-        #[cfg(any(target_family = "wasm", miri))]
-        let _ = max_carry;
-        #[cfg(any(target_family = "wasm", miri))]
-        if entry.method == METHOD_DEFLATE {
-            let out = self.inflate_entry_miniz(entry, budget_cap)?;
-            return Ok(match on_buf(&out, true)? {
-                ControlFlow::Continue(_) => StreamOutcome::Completed,
-                ControlFlow::Break(()) => StreamOutcome::Aborted(Some(out)),
-            });
-        }
         self.check_budget(entry, budget_cap)?;
         let raw = self.raw_entry_bytes(entry);
-        let charge_extra = |extra: usize| {
-            self.cumulative_inflated
-                .set(self.cumulative_inflated.get().saturating_add(extra));
-        };
         let (total, crc, tail) = match entry.method {
             METHOD_STORE => {
                 if raw.len() as u64 != entry.uncomp_size {
                     return Err(ZipError::Invalid("STORED entry size mismatches header").into());
                 }
-                charge_extra(raw.len());
+                self.charge_inflated(raw.len());
                 (raw.len(), crc32_ieee(raw), Vec::new())
             }
-            #[cfg(all(not(target_family = "wasm"), not(miri)))]
             METHOD_DEFLATE => {
-                // `check_budget` guarantees `entry.uncomp_size <= cap - used <= usize::MAX`.
-                let cap = entry.uncomp_size as usize;
-                let mut inf = zlib_rs::Inflate::new(false, 15);
-                let mut buf = vec![0u8; 65_536.min(cap.max(1)).min(max_carry.max(1))];
-                let (mut in_pos, mut total, mut carry, mut crc) = (0, 0, 0, Crc32::new());
-                loop {
-                    if carry == buf.len() && total < cap {
-                        if carry >= max_carry {
-                            return Ok(StreamOutcome::Aborted(None));
+                #[cfg(any(target_family = "wasm", miri))]
+                {
+                    let data = self.inflate_entry_miniz(entry, budget_cap)?;
+                    return Ok(match on_buf(&data, true)? {
+                        ControlFlow::Continue(_) => StreamOutcome::Completed,
+                        ControlFlow::Break(()) => StreamOutcome::Aborted(Some(data)),
+                    });
+                }
+                #[cfg(all(not(target_family = "wasm"), not(miri)))]
+                {
+                    // `check_budget` guarantees `entry.uncomp_size <= cap - used <= usize::MAX`.
+                    let cap = entry.uncomp_size as usize;
+                    let mut inf = zlib_rs::Inflate::new(false, 15);
+                    let mut buf = alloc::vec![0u8; 65_536.min(cap.max(1)).min(max_carry.max(1))];
+                    let (mut in_pos, mut total, mut carry, mut crc) = (0, 0, 0, Crc32::new());
+                    loop {
+                        if carry == buf.len() && total < cap {
+                            if carry >= max_carry {
+                                return Ok(StreamOutcome::Aborted(None));
+                            }
+                            let nl = buf.len().saturating_mul(2).min(cap).min(max_carry);
+                            buf.try_reserve(nl - buf.len())
+                                .map_err(|_| ZipError::OutOfMemory)?;
+                            buf.resize(nl, 0);
                         }
-                        let nl = buf.len().saturating_mul(2).min(cap).min(max_carry);
-                        buf.try_reserve(nl - buf.len())
-                            .map_err(|_| ZipError::OutOfMemory)?;
-                        buf.resize(nl, 0);
-                    }
-                    let (bi, bo) = (inf.total_in(), inf.total_out());
-                    let avail = (cap - total).min(buf.len() - carry);
-                    let mut probe = [0u8; 1];
-                    let (dst, probing) = if avail == 0 {
-                        (&mut probe[..], true)
-                    } else {
-                        (&mut buf[carry..carry + avail], false)
-                    };
-                    let status =
-                        match inf.decompress(&raw[in_pos..], dst, zlib_rs::InflateFlush::NoFlush) {
+                        let avail = (cap - total).min(buf.len() - carry);
+                        let mut probe = [0u8; 1];
+                        let (dst, probing) = if avail == 0 {
+                            (&mut probe[..], true)
+                        } else {
+                            (&mut buf[carry..carry + avail], false)
+                        };
+                        let (bi, bo) = (inf.total_in(), inf.total_out());
+                        let status = match inf.decompress(
+                            &raw[in_pos..],
+                            dst,
+                            zlib_rs::InflateFlush::NoFlush,
+                        ) {
                             Ok(s) => s,
                             Err(_) => {
                                 let prod = (inf.total_out() - bo) as usize;
-                                charge_extra(prod.max(raw.len().saturating_sub(total)));
+                                self.charge_inflated(prod.max(raw.len().saturating_sub(total)));
                                 return Err(ZipError::Invalid("raw DEFLATE failed").into());
                             }
                         };
-                    let (prod, cons) = (
-                        (inf.total_out() - bo) as usize,
-                        (inf.total_in() - bi) as usize,
-                    );
-                    in_pos += cons;
-                    if prod > 0 {
-                        if probing {
-                            charge_extra(prod.max(raw.len().saturating_sub(total)));
-                            return Err(ZipError::Invalid("DEFLATE exceeded declared size").into());
-                        }
-                        charge_extra(prod);
-                        crc.update(&buf[carry..carry + prod]);
-                        total += prod;
-                        let filled = carry + prod;
-                        match on_buf(&buf[..filled], false)? {
-                            ControlFlow::Continue(u) => {
-                                let used = u.min(filled);
-                                carry = filled - used;
-                                if carry > 0 && used > 0 {
-                                    buf.copy_within(used..filled, 0);
-                                }
+                        let (cons, prod) = (
+                            (inf.total_in() - bi) as usize,
+                            (inf.total_out() - bo) as usize,
+                        );
+                        in_pos += cons;
+                        if prod > 0 {
+                            if probing {
+                                self.charge_inflated(prod.max(raw.len().saturating_sub(total)));
+                                return Err(
+                                    ZipError::Invalid("DEFLATE exceeded declared size").into()
+                                );
                             }
-                            ControlFlow::Break(()) => return Ok(StreamOutcome::Aborted(None)),
+                            self.charge_inflated(prod);
+                            crc.update(&buf[carry..carry + prod]);
+                            total += prod;
+                            let filled = carry + prod;
+                            match on_buf(&buf[..filled], false)? {
+                                ControlFlow::Continue(u) => {
+                                    let used = u.min(filled);
+                                    carry = filled - used;
+                                    if carry > 0 && used > 0 {
+                                        buf.copy_within(used..filled, 0);
+                                    }
+                                }
+                                ControlFlow::Break(()) => return Ok(StreamOutcome::Aborted(None)),
+                            }
+                        }
+                        if status == zlib_rs::Status::StreamEnd {
+                            if in_pos != raw.len() {
+                                self.charge_inflated(raw.len().saturating_sub(total));
+                                return Err(ZipError::Invalid(
+                                    "trailing bytes after DEFLATE stream",
+                                )
+                                .into());
+                            }
+                            break;
+                        }
+                        if (prod == 0 && cons == 0)
+                            || (status == zlib_rs::Status::BufError && in_pos >= raw.len())
+                        {
+                            self.charge_inflated(raw.len().saturating_sub(total));
+                            return Err(ZipError::Invalid("truncated DEFLATE").into());
                         }
                     }
-                    if status == zlib_rs::Status::StreamEnd {
-                        if in_pos != raw.len() {
-                            charge_extra(raw.len().saturating_sub(total));
-                            return Err(
-                                ZipError::Invalid("trailing bytes after DEFLATE stream").into()
-                            );
-                        }
-                        break;
+                    if total as u64 != entry.uncomp_size {
+                        self.charge_inflated(raw.len().saturating_sub(total));
+                        return Err(ZipError::Invalid("ZIP entry size mismatches header").into());
                     }
-                    if (prod == 0 && cons == 0)
-                        || (status == zlib_rs::Status::BufError && in_pos >= raw.len())
-                    {
-                        charge_extra(raw.len().saturating_sub(total));
-                        return Err(ZipError::Invalid("truncated DEFLATE").into());
-                    }
+                    buf.truncate(carry);
+                    (total, crc.finalize(), buf)
                 }
-                if total as u64 != entry.uncomp_size {
-                    charge_extra(raw.len().saturating_sub(total));
-                    return Err(ZipError::Invalid("ZIP entry size mismatches header").into());
-                }
-                buf.truncate(carry);
-                (total, crc.finalize(), buf)
             }
             _ => return Err(ZipError::Unsupported("unsupported ZIP compression method").into()),
         };
         if crc != entry.crc32 {
             if entry.method == METHOD_DEFLATE {
-                charge_extra(raw.len().saturating_sub(total));
+                self.charge_inflated(raw.len().saturating_sub(total));
             }
             return Err(ZipError::Invalid("ZIP entry CRC-32 mismatch").into());
         }
@@ -816,8 +810,10 @@ fn encode_central_dir(
         } else {
             e.version_needed
         };
-        let name_len = to_u16(e.name.len(), "name > 65535")?;
-        let extra_len = to_u16(cd_extra.len(), "extra > 65535")?;
+        let (name_len, extra_len) = (
+            to_u16(e.name.len(), "name > 65535")?,
+            to_u16(cd_extra.len(), "extra > 65535")?,
+        );
         push_le!(out, SIG_CDFH, e.version_made_by);
         push_common_hdr(
             out,
@@ -893,11 +889,10 @@ fn encode_lfh(e: &mut ZipEntry, lfh_extra_base: &[u8], out: &mut Vec<u8>) -> Res
         );
     }
     e.version_needed = e.version_needed.max(if need_z64 { 45 } else { 20 });
-
     push_le!(out, SIG_LFH);
     let lim = |v: u64| if need_z64 { 0xFFFF_FFFF } else { v as u32 };
     let (crc, comp32, uncomp32) = if (e.flags & FLAG_DATA_DESC) != 0 {
-        (0u32, 0u32, 0u32)
+        (0, 0, 0)
     } else {
         (e.crc32, lim(e.comp_size), lim(e.uncomp_size))
     };
@@ -917,10 +912,7 @@ fn encode_lfh(e: &mut ZipEntry, lfh_extra_base: &[u8], out: &mut Vec<u8>) -> Res
 }
 
 fn encode_data_descriptor(e: &ZipEntry) -> [u8; 16] {
-    debug_assert!(
-        e.comp_size < 0xFFFF_FFFF && e.uncomp_size < 0xFFFF_FFFF,
-        "non-ZIP64 data descriptor requires 32-bit entry sizes"
-    );
+    debug_assert!(e.comp_size < 0xFFFF_FFFF && e.uncomp_size < 0xFFFF_FFFF);
     let mut out = [0u8; 16];
     out[0..4].copy_from_slice(&SIG_DATA_DESC.to_le_bytes());
     out[4..8].copy_from_slice(&e.crc32.to_le_bytes());
@@ -929,8 +921,7 @@ fn encode_data_descriptor(e: &ZipEntry) -> [u8; 16] {
     out
 }
 
-/// Streaming ZIP / ZIP64 archive writer emitting directly to [`ByteWrite`] in bounded RAM,
-/// supporting streaming DEFLATE entries with ZIP data descriptors (`0x0008`) and incremental CRC-32.
+/// Streaming ZIP / ZIP64 archive writer emitting directly to [`ByteWrite`] in bounded RAM.
 #[derive(Default)]
 pub(crate) struct ZipStreamWriter {
     pos: u64,
@@ -944,21 +935,15 @@ impl ZipStreamWriter {
     pub(crate) fn new() -> Self {
         Self::default()
     }
-
     #[inline]
     fn check_err(&self) -> Result<(), ZipError> {
-        if let Some(err) = self.err {
-            return Err(err);
-        }
-        Ok(())
+        self.err.map_or(Ok(()), Err)
     }
-
     #[inline]
     fn poison(&mut self, err: ZipError) -> ZipError {
         self.active = None;
         *self.err.get_or_insert(err)
     }
-
     fn write_bytes(&mut self, bytes: &[u8], out: &mut dyn ByteWrite) -> Result<(), ZipError> {
         if let Err(err) = out.write_all(bytes) {
             return Err(self.poison(ZipError::from(err)));
@@ -1008,7 +993,6 @@ impl ZipStreamWriter {
         Ok(())
     }
 
-    /// Writes an uncompressed (`STORED`) entry directly to `out`.
     pub(crate) fn add_stored(
         &mut self,
         name: &str,
@@ -1017,8 +1001,6 @@ impl ZipStreamWriter {
     ) -> Result<(), ZipError> {
         self.add_entry(name, data, false, out)
     }
-
-    /// Writes a raw-DEFLATE compressed entry directly to `out`.
     pub(crate) fn add_deflated(
         &mut self,
         name: &str,
@@ -1028,7 +1010,6 @@ impl ZipStreamWriter {
         self.add_entry(name, data, true, out)
     }
 
-    /// Opens a streaming DEFLATE entry using ZIP data-descriptor bit `0x0008` and incremental CRC-32.
     pub(crate) fn begin_deflated(
         &mut self,
         name: &str,
@@ -1082,7 +1063,6 @@ impl ZipStreamWriter {
         })
     }
 
-    /// Compresses `chunk` into the currently open streaming DEFLATE entry and writes directly to `out`.
     pub(crate) fn write_chunk(
         &mut self,
         chunk: &[u8],
@@ -1105,21 +1085,20 @@ impl ZipStreamWriter {
             ))?;
         act.crc.update(chunk);
         act.meta.uncomp_size = next_uncomp;
-        let res = Self::pump_entry(&mut self.pos, act, chunk, DeflateFlushMode::None, out);
-        if let Err(err) = res {
+        if let Err(err) = Self::pump_entry(&mut self.pos, act, chunk, DeflateFlushMode::None, out) {
             return Err(self.poison(err));
         }
         Ok(())
     }
 
-    /// Finalizes the active streaming DEFLATE entry, emitting its ZIP data descriptor to `out`.
     pub(crate) fn finish_entry(&mut self, out: &mut dyn ByteWrite) -> Result<(), ZipError> {
         self.check_err()?;
         let Some(mut act) = self.active.take() else {
             return Err(ZipError::Invalid("no active streaming ZIP entry"));
         };
-        let res = Self::pump_entry(&mut self.pos, &mut act, &[], DeflateFlushMode::Finish, out);
-        if let Err(err) = res {
+        if let Err(err) =
+            Self::pump_entry(&mut self.pos, &mut act, &[], DeflateFlushMode::Finish, out)
+        {
             return Err(self.poison(err));
         }
         act.meta.crc32 = act.crc.finalize();
@@ -1129,7 +1108,6 @@ impl ZipStreamWriter {
         Ok(())
     }
 
-    /// Copies an untouched entry from `archive` byte-for-byte without decompressing or recompressing.
     pub(crate) fn copy_raw_entry(
         &mut self,
         archive: &ZipArchive<'_>,
@@ -1157,7 +1135,6 @@ impl ZipStreamWriter {
         Ok(())
     }
 
-    /// Emits the Central Directory + EOCD directly to `out`, returning total archive bytes written.
     pub(crate) fn finish(mut self, out: &mut dyn ByteWrite) -> Result<u64, ZipError> {
         self.check_err()?;
         if self.active.is_some() {
@@ -1170,8 +1147,7 @@ impl ZipStreamWriter {
     }
 }
 
-/// In-memory ZIP / ZIP64 archive writer supporting fresh `STORED`/`DEFLATE` entries and verbatim
-/// raw passthrough copy.
+/// In-memory ZIP / ZIP64 archive writer supporting fresh `STORED`/`DEFLATE` and raw passthrough.
 #[derive(Default)]
 pub(crate) struct ZipWriter {
     buf: Vec<u8>,
@@ -1179,13 +1155,10 @@ pub(crate) struct ZipWriter {
 }
 
 impl ZipWriter {
-    /// Creates a new empty [`ZipWriter`].
     #[must_use]
     pub(crate) fn new() -> Self {
         Self::default()
     }
-
-    /// Creates a new [`ZipWriter`] with pre-allocated output capacity.
     #[must_use]
     pub(crate) fn with_capacity(cap: usize) -> Self {
         Self {
@@ -1193,18 +1166,12 @@ impl ZipWriter {
             inner: ZipStreamWriter::new(),
         }
     }
-
-    /// Appends an uncompressed (`STORED`) entry.
     pub(crate) fn add_stored(&mut self, name: &str, data: &[u8]) -> Result<(), ZipError> {
         self.inner.add_stored(name, data, &mut self.buf)
     }
-
-    /// Appends a raw-DEFLATE compressed entry (automatically falling back to STORED if empty).
     pub(crate) fn add_deflated(&mut self, name: &str, data: &[u8]) -> Result<(), ZipError> {
         self.inner.add_deflated(name, data, &mut self.buf)
     }
-
-    /// Copies an untouched entry from `archive` byte-for-byte without decompressing or recompressing.
     pub(crate) fn copy_raw_entry(
         &mut self,
         archive: &ZipArchive<'_>,
@@ -1212,8 +1179,6 @@ impl ZipWriter {
     ) -> Result<(), ZipError> {
         self.inner.copy_raw_entry(archive, e, &mut self.buf)
     }
-
-    /// Finalizes the Central Directory (and ZIP64 EOCD if needed) and returns the finished ZIP bytes.
     pub(crate) fn finish(mut self) -> Result<Vec<u8>, ZipError> {
         self.inner.finish(&mut self.buf)?;
         Ok(self.buf)
@@ -1236,7 +1201,6 @@ fn push_common_hdr(
         extra_len
     );
 }
-
 #[inline]
 fn to_usize(v: u64, msg: &'static str) -> Result<usize, ZipError> {
     usize::try_from(v).map_err(|_| ZipError::Invalid(msg))
@@ -1261,16 +1225,7 @@ fn rd_u32(b: &[u8], off: usize) -> u32 {
 }
 #[inline]
 fn rd_u64(b: &[u8], off: usize) -> u64 {
-    u64::from_le_bytes([
-        b[off],
-        b[off + 1],
-        b[off + 2],
-        b[off + 3],
-        b[off + 4],
-        b[off + 5],
-        b[off + 6],
-        b[off + 7],
-    ])
+    u64::from_le_bytes(b[off..off + 8].try_into().unwrap())
 }
 
 #[cfg(test)]
@@ -1284,7 +1239,6 @@ mod tests {
             .map(|(i, _)| i)
             .collect()
     }
-
     #[allow(clippy::too_many_arguments)]
     fn push_lfh(
         buf: &mut Vec<u8>,
@@ -1314,7 +1268,6 @@ mod tests {
         buf.extend_from_slice(name);
         buf.extend_from_slice(extra);
     }
-
     #[allow(clippy::too_many_arguments)]
     fn push_cdfh(
         buf: &mut Vec<u8>,
@@ -1349,7 +1302,6 @@ mod tests {
         );
         buf.extend_from_slice(name);
     }
-
     fn push_eocd(buf: &mut Vec<u8>, count: u16, cd_size: u32, cd_off: u32) {
         push_le!(
             buf, SIG_EOCD, 0u16, 0u16, count, count, cd_size, cd_off, 0u16
@@ -1408,11 +1360,19 @@ mod tests {
         .unwrap()
     }
 
+    fn read_entry_portable(
+        arc: &ZipArchive<'_>,
+        entry: &ZipEntry,
+        budget_cap: usize,
+    ) -> Result<Vec<u8>, ZipError> {
+        arc.inflate_entry_miniz(entry, budget_cap)
+    }
+
     fn assert_overshoot_parity(zip: &[u8], name: &str, expected_charge: usize) {
         let err = Err(ZipError::Invalid("DEFLATE exceeded declared size"));
         let a = ZipArchive::open(zip, ZipLimits::default()).unwrap();
         assert_eq!(
-            a.inflate_entry_miniz(a.find_entry(name).unwrap(), usize::MAX),
+            read_entry_portable(&a, a.find_entry(name).unwrap(), usize::MAX),
             err
         );
         assert_eq!(a.cumulative_inflated.get(), expected_charge);
@@ -2237,8 +2197,7 @@ mod tests {
         );
         let arc = ZipArchive::open(&valid_zip, ZipLimits::default()).unwrap();
         assert_eq!(
-            arc.inflate_entry_miniz(arc.find_entry("ok.bin").unwrap(), usize::MAX)
-                .unwrap(),
+            read_entry_portable(&arc, arc.find_entry("ok.bin").unwrap(), usize::MAX).unwrap(),
             payload
         );
         assert_eq!(arc.cumulative_inflated.get(), payload.len());
@@ -2273,7 +2232,7 @@ mod tests {
                 raw_trailing.as_slice(),
                 small_payload.len() as u32,
                 small_crc,
-                "trailing bytes after deflate stream",
+                "trailing bytes after DEFLATE stream",
                 small_payload.len().max(raw_trailing.len()),
             ),
             (
@@ -2288,7 +2247,7 @@ mod tests {
             let zip = make_custom_deflate_zip(name, raw, uncomp, crc);
             let a = ZipArchive::open(&zip, ZipLimits::default()).unwrap();
             assert_eq!(
-                a.inflate_entry_miniz(a.find_entry(name).unwrap(), usize::MAX),
+                read_entry_portable(&a, a.find_entry(name).unwrap(), usize::MAX),
                 Err(ZipError::Invalid(expected_err))
             );
             assert_eq!(a.cumulative_inflated.get(), expected_charge);
@@ -2301,16 +2260,16 @@ mod tests {
         let mc_zip = make_custom_deflate_zip("mc.bin", &mc_raw, (mc_total + 512) as u32, 0);
         let mc_arc = ZipArchive::open(&mc_zip, ZipLimits::default()).unwrap();
         assert_eq!(
-            mc_arc.inflate_entry_miniz(mc_arc.find_entry("mc.bin").unwrap(), usize::MAX),
-            Err(ZipError::Invalid("deflate inflate failed"))
+            read_entry_portable(&mc_arc, mc_arc.find_entry("mc.bin").unwrap(), usize::MAX),
+            Err(ZipError::Invalid("raw DEFLATE failed"))
         );
         assert_eq!(mc_arc.cumulative_inflated.get(), mc_raw.len());
 
         run_shared_deflate_budget_scenarios(
-            |arc, e, cap| arc.inflate_entry_miniz(e, cap),
-            "deflate inflate failed",
-            "deflate inflate failed",
-            "trailing bytes after deflate stream",
+            read_entry_portable,
+            "raw DEFLATE failed",
+            "raw DEFLATE failed",
+            "trailing bytes after DEFLATE stream",
             if cfg!(miri) { 64 } else { 3200 },
             if cfg!(miri) { 128 } else { 4096 },
         );

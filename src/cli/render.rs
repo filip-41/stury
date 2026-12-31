@@ -14,7 +14,7 @@ use stury::lang::sql::TableSchema;
 use stury::model::columnar::{ColumnVector, LogicalType, OwnedBatch, ScalarValue, VectorBatch};
 use stury::model::format::{CapFlags, FormatId};
 use stury::model::write::{FormatBatchWriter, FormatWriter, WriteError, WriteOptions};
-use stury::model::{NodeKind, TreeTape};
+use stury::model::{NodeKind, SourceError, SourceErrorKind, TreeTape};
 use stury::ops::query::{BatchTableSource, TableSource};
 
 use super::args::{CliOptions, OutputFormat};
@@ -24,6 +24,7 @@ use super::out::{
     OutWriter, build_write_options, compact_json_scalar, is_batch_only, is_table_output,
     make_cli_batch_writer, make_cli_tree_writer, resolve_stdout_color, table_style,
 };
+use super::partition_write::PartitionBatchSink;
 use super::table::{
     TableRenderer, TableStyle, project_scalar_rows, write_scalars_as_display_table_styled,
 };
@@ -872,6 +873,168 @@ impl BatchSink for CliBatchSink {
             Self::RawTsv { common: c, .. } => &mut c.out,
         };
         Ok(out.flush_final().map_err(WriteError::Io)?)
+    }
+}
+
+/// Eager or metadata-deferred Hive-partitioned sink state backing [`OutputBatchSink::Partitioned`].
+pub(crate) enum PartitionSinkState {
+    Ready(Box<PartitionBatchSink>),
+    Deferred {
+        out_dir: String,
+        fmt: FormatId,
+        partition_by: Vec<String>,
+        cli_opts: Box<CliOptions>,
+        init_err: Option<EngineError>,
+    },
+}
+
+/// Unified CLI columnar output [`BatchSink`] used by SQL execution, declarative pipelines, and
+/// quarantine writers.
+///
+/// Supports rich [`CliBatchSink`], direct [`WriterBatchSink`] with [`OutWriter::flush_final`],
+/// and eager or metadata-deferred [`PartitionBatchSink`].
+pub(crate) enum OutputBatchSink {
+    Cli(Box<CliBatchSink>),
+    Writer(Box<WriterBatchSink<Box<dyn FormatBatchWriter>, OutWriter>>),
+    Partitioned(PartitionSinkState),
+}
+
+impl OutputBatchSink {
+    pub(crate) fn cli(sink: CliBatchSink) -> Self {
+        Self::Cli(Box::new(sink))
+    }
+
+    pub(crate) fn writer(writer: Box<dyn FormatBatchWriter>, out: OutWriter) -> Self {
+        Self::Writer(Box::new(WriterBatchSink::new(
+            writer,
+            out,
+            Vec::new(),
+            Vec::new(),
+        )))
+    }
+
+    pub(crate) fn partitioned(sink: PartitionBatchSink) -> Self {
+        Self::Partitioned(PartitionSinkState::Ready(Box::new(sink)))
+    }
+
+    pub(crate) fn deferred_partitioned(
+        out_dir: String,
+        fmt: FormatId,
+        partition_by: Vec<String>,
+        cli_opts: CliOptions,
+    ) -> Self {
+        Self::Partitioned(PartitionSinkState::Deferred {
+            out_dir,
+            fmt,
+            partition_by,
+            cli_opts: Box::new(cli_opts),
+            init_err: None,
+        })
+    }
+
+    pub(crate) const fn emitted(&self) -> u64 {
+        match self {
+            Self::Cli(s) => s.emitted(),
+            Self::Writer(w) => w.rows_written(),
+            Self::Partitioned(PartitionSinkState::Ready(p)) => p.emitted(),
+            Self::Partitioned(PartitionSinkState::Deferred { .. }) => 0,
+        }
+    }
+
+    pub(crate) const fn last_truthy(&self) -> Option<bool> {
+        match self {
+            Self::Cli(s) => s.last_truthy(),
+            Self::Writer(w) => {
+                if w.rows_written() > 0 {
+                    Some(true)
+                } else {
+                    None
+                }
+            }
+            Self::Partitioned(PartitionSinkState::Ready(p)) => {
+                if p.emitted() > 0 {
+                    Some(true)
+                } else {
+                    None
+                }
+            }
+            Self::Partitioned(PartitionSinkState::Deferred { .. }) => None,
+        }
+    }
+}
+
+impl BatchSink for OutputBatchSink {
+    fn set_output_meta(&mut self, names: &[String], schema: &[LogicalType]) {
+        match self {
+            Self::Cli(s) => s.set_output_meta(names, schema),
+            Self::Writer(w) => w.set_output_meta(names, schema),
+            Self::Partitioned(PartitionSinkState::Ready(p)) => p.set_output_meta(names, schema),
+            Self::Partitioned(state) => {
+                let res = match state {
+                    PartitionSinkState::Deferred {
+                        out_dir,
+                        fmt,
+                        partition_by,
+                        cli_opts,
+                        ..
+                    } => PartitionBatchSink::new(
+                        out_dir,
+                        *fmt,
+                        partition_by,
+                        names,
+                        schema,
+                        cli_opts,
+                    ),
+                    PartitionSinkState::Ready(_) => unreachable!(),
+                };
+                match res {
+                    Ok(sink) => *state = PartitionSinkState::Ready(Box::new(sink)),
+                    Err(e) => {
+                        if let PartitionSinkState::Deferred { init_err, .. } = state {
+                            *init_err = Some(EngineError::Source(SourceError::new(
+                                "pipeline",
+                                SourceErrorKind::InvalidArgument,
+                                e.message,
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn push_batch(&mut self, batch: OwnedBatch) -> Result<(), EngineError> {
+        match self {
+            Self::Cli(s) => s.push_batch(batch),
+            Self::Writer(w) => w.push_batch(batch),
+            Self::Partitioned(PartitionSinkState::Ready(p)) => p.push_batch(batch),
+            Self::Partitioned(PartitionSinkState::Deferred { init_err, .. }) => {
+                Err(init_err.take().unwrap_or_else(|| {
+                    EngineError::Source(SourceError::new(
+                        "pipeline",
+                        SourceErrorKind::InvalidArgument,
+                        "partition sink was not initialized with output metadata",
+                    ))
+                }))
+            }
+        }
+    }
+
+    fn finish(&mut self) -> Result<(), EngineError> {
+        match self {
+            Self::Cli(s) => s.finish(),
+            Self::Writer(w) => {
+                w.finish()?;
+                w.out_mut().flush_final().map_err(EngineError::Io)
+            }
+            Self::Partitioned(PartitionSinkState::Ready(p)) => p.finish(),
+            Self::Partitioned(PartitionSinkState::Deferred { init_err, .. }) => {
+                match init_err.take() {
+                    Some(err) => Err(err),
+                    None => Ok(()),
+                }
+            }
+        }
     }
 }
 

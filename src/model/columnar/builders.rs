@@ -1,11 +1,4 @@
 //! Canonical non-generic columnar builders shared across formats (`no_std + alloc`, zero `unsafe`).
-//!
-//! Provides:
-//! - [`try_new_inlined_view_fast`]: 13-arm const-generic `0..=12` inline [`StringView`] constructor.
-//! - [`PackGrowth`] & [`StringViewPacker`]: non-generic arena-backed [`StringView`] packer using a
-//!   runtime chunk limit evaluated only on block flushes (never parameterized over `const PACK_LIMIT`).
-//! - [`AdaptiveColStorage`]: non-generic dynamic column widening state machine
-//!   (`AllNull -> Int64 { has_gt_2p53 } -> Float64 { was_int } -> Variant`).
 
 #![forbid(unsafe_code)]
 
@@ -15,60 +8,43 @@ use alloc::vec::Vec;
 
 use super::variant::{VariantColumn, VariantMeta, variant_enc};
 use super::{
-    BudgetAccount, BufferBackingList, ColumnData, ColumnVector, LogicalType, ScalarValue,
-    StringView, ValidityBitmap,
+    BudgetAccount, BudgetLease, BufferBackingList, ColumnData, ColumnVector, LogicalType,
+    ScalarValue, StringView, ValidityBitmap,
 };
 
 /// Exact IEEE-754 `f64` integer magnitude limit (`2^53`).
 pub(crate) const F64_EXACT_INT_LIMIT: u64 = 1u64 << 53;
 
-/// Error returned by [`StringViewPacker`] operations without allocating error strings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(dead_code)]
 pub(crate) enum PackError {
-    /// Byte payload, buffer index, or buffer offset exceeds Arrow `i32::MAX` / configured limit.
     LimitExceeded,
-    /// Allocation or memory-budget reservation failed.
     OutOfMemory,
 }
 
-/// Runtime backing-buffer chunk limit for [`StringViewPacker`].
-///
-/// Kept as a runtime parameter rather than a const generic so the packer struct and all
-/// block-flush logic compile once across all formats.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(dead_code)]
 pub(crate) struct PackGrowth(pub(crate) usize);
 
 #[allow(dead_code)]
 impl PackGrowth {
-    /// Maximum buffer chunk size used for fixed-limit packers (`1 MiB`).
     pub(crate) const DEFAULT_FIXED_1M: Self = Self::fixed(1 << 20);
-
-    /// Creates a fixed maximum chunk size limit (clamped to `i32::MAX` at flush time).
     #[inline]
     pub(crate) const fn fixed(max_chunk: usize) -> Self {
         Self(max_chunk)
     }
-
     #[inline]
     fn limit_for(self) -> usize {
         self.0.min(i32::MAX as usize)
     }
 }
 
-/// Constructs an inline [`StringView`] for a compile-time-known length `LEN <= 12`.
-///
-/// Emits fixed-size register stores without calling `ptr::copy_non_overlapping` for short strings.
 #[inline(always)]
 #[allow(dead_code)]
 fn make_inlined_view<const LEN: usize>(bytes: &[u8]) -> StringView {
-    const {
-        assert!(LEN <= 12);
-    }
+    const { assert!(LEN <= 12) };
     debug_assert_eq!(bytes.len(), LEN);
-    let mut lo = [0u8; 4];
-    let mut hi = [0u8; 8];
+    let (mut lo, mut hi) = ([0u8; 4], [0u8; 8]);
     if LEN <= 4 {
         lo[..LEN].copy_from_slice(&bytes[..LEN]);
     } else {
@@ -78,8 +54,6 @@ fn make_inlined_view<const LEN: usize>(bytes: &[u8]) -> StringView {
     StringView::from_inline_masked(LEN as u32, u32::from_le_bytes(lo), u64::from_le_bytes(hi))
 }
 
-/// Constructs an inline [`StringView`] via the 13-arm const-generic dispatch table (`0..=12`),
-/// returning `None` if `bytes.len() > 12`.
 #[inline]
 #[allow(dead_code)]
 pub(crate) fn try_new_inlined_view_fast(bytes: &[u8]) -> Option<StringView> {
@@ -101,150 +75,148 @@ pub(crate) fn try_new_inlined_view_fast(bytes: &[u8]) -> Option<StringView> {
     })
 }
 
-/// Prepares `buf` for appending `needed` bytes, flushing into `buffers` if adding `needed` would
-/// exceed `limit`. Returns `(buf_idx, offset)` for the upcoming write.
-#[inline]
+/// Reusable chunked byte-buffer packer producing Arrow [`StringView`] handles with fallible
+/// `try_reserve` allocations and [`BudgetLease`] accounting.
 #[allow(dead_code)]
-pub(crate) fn prepare_pack_buf_with_limit(
-    needed: usize,
+pub(crate) struct ChunkPacker<'src> {
+    cur: Vec<u8>,
+    buffers: BufferBackingList<'src>,
     limit: usize,
-    buf: &mut Vec<u8>,
-    buffers: &mut BufferBackingList<'static>,
-    budget: Option<&Arc<dyn BudgetAccount>>,
-) -> Result<(u32, u32), PackError> {
-    let limit = limit.min(i32::MAX as usize);
-    if needed > i32::MAX as usize {
-        return Err(PackError::LimitExceeded);
-    }
-    let will_flush = !buf.is_empty() && buf.len().saturating_add(needed) > limit;
-    let next_bidx = if will_flush {
-        buffers.len().checked_add(1)
-    } else {
-        Some(buffers.len())
-    }
-    .filter(|&i| i <= i32::MAX as usize)
-    .ok_or(PackError::LimitExceeded)?;
-    let next_off = if will_flush { 0 } else { buf.len() };
-    if next_off > i32::MAX as usize {
-        return Err(PackError::LimitExceeded);
-    }
-    if will_flush {
-        flush_pack_buf_inner(buf, buffers, budget)?;
-    }
-    buf.try_reserve(needed)
-        .map_err(|_| PackError::OutOfMemory)?;
-    Ok((next_bidx as u32, next_off as u32))
-}
-
-/// Flushes a non-empty `buf` into `buffers` with optional budget tracking.
-///
-/// Marked `#[inline(never)]` (without `#[cold]`) to keep hot append wrappers compact without
-/// propagating LLVM cold inline-cost penalties upward on Apple Silicon.
-#[inline(never)]
-#[allow(dead_code)]
-fn flush_pack_buf_inner(
-    buf: &mut Vec<u8>,
-    buffers: &mut BufferBackingList<'static>,
-    budget: Option<&Arc<dyn BudgetAccount>>,
-) -> Result<(), PackError> {
-    if buf.is_empty() {
-        return Ok(());
-    }
-    let len = buf.len();
-    let lease = super::BudgetLease::try_acquire(budget, len).ok_or(PackError::OutOfMemory)?;
-    let flushed = core::mem::take(buf);
-    let _ = buffers.push(lease.into_backing(flushed));
-    Ok(())
-}
-
-/// Resolves the bytes referenced by `view` stored in `(cur_buf, buffers)`.
-#[inline]
-#[allow(dead_code)]
-fn resolve_view_bytes<'a>(
-    view: &'a StringView,
-    cur_buf: &'a [u8],
-    buffers: &'a BufferBackingList<'static>,
-) -> &'a [u8] {
-    if let Some(inline) = view.inline_bytes() {
-        return inline;
-    }
-    let bidx = view.buf_idx().expect("outline view has buf_idx") as usize;
-    let off = view.offset().expect("outline view has offset") as usize;
-    let len = view.len();
-    if bidx < buffers.len() {
-        &buffers.as_slice()[bidx].as_slice()[off..off + len]
-    } else {
-        debug_assert_eq!(bidx, buffers.len());
-        &cur_buf[off..off + len]
-    }
-}
-
-/// Non-generic Arrow `StringView`/`BinaryView` packer owning views, active chunk, and completed
-/// backing buffers.
-#[allow(dead_code)]
-pub(crate) struct StringViewPacker {
-    pub(crate) views: Vec<StringView>,
-    pack: Vec<u8>,
-    buffers: BufferBackingList<'static>,
-    growth: PackGrowth,
 }
 
 #[allow(dead_code)]
-impl StringViewPacker {
-    /// Creates an empty packer pre-allocating space for `cap` views.
+impl<'src> ChunkPacker<'src> {
     #[inline]
-    pub(crate) fn with_capacity(cap: usize, growth: PackGrowth) -> Self {
+    pub(crate) fn new(limit: usize) -> Self {
+        Self::from_buffers(BufferBackingList::Empty, limit)
+    }
+
+    #[inline]
+    pub(crate) fn from_buffers(buffers: BufferBackingList<'src>, limit: usize) -> Self {
         Self {
-            views: Vec::with_capacity(cap),
-            pack: Vec::new(),
-            buffers: BufferBackingList::Empty,
-            growth,
+            cur: Vec::new(),
+            buffers,
+            limit: limit.min(i32::MAX as usize),
         }
     }
 
-    /// Appends an empty inline view.
-    #[inline]
-    pub(crate) fn push_empty(&mut self) {
-        self.views.push(StringView::EMPTY);
+    /// Flushes `buf` into `buffers` with [`BudgetLease`] accounting (`#[inline(never)]`, non-cold).
+    #[inline(never)]
+    pub(crate) fn flush_into(
+        buf: &mut Vec<u8>,
+        buffers: &mut BufferBackingList<'src>,
+        budget: Option<&Arc<dyn BudgetAccount>>,
+    ) -> Result<(), PackError> {
+        if buf.is_empty() {
+            return Ok(());
+        }
+        let lease = BudgetLease::try_acquire(budget, buf.len()).ok_or(PackError::OutOfMemory)?;
+        let _ = buffers.push(lease.into_backing(core::mem::take(buf)));
+        Ok(())
     }
 
-    /// Appends `bytes` as either an inline (`0..=12 B`) or outline view.
-    ///
-    /// For payloads larger than the current chunk limit, emits a dedicated exact-sized backing
-    /// buffer so subsequent small strings do not share an oversized chunk.
+    #[inline(always)]
+    pub(crate) fn prepare_buf_into(
+        needed: usize,
+        limit: usize,
+        buf: &mut Vec<u8>,
+        buffers: &mut BufferBackingList<'src>,
+        budget: Option<&Arc<dyn BudgetAccount>>,
+    ) -> Result<(u32, u32), PackError> {
+        let limit = limit.min(i32::MAX as usize);
+        if needed > i32::MAX as usize {
+            return Err(PackError::LimitExceeded);
+        }
+        let will_flush = !buf.is_empty() && buf.len().saturating_add(needed) > limit;
+        let next_bidx = buffers
+            .len()
+            .checked_add(usize::from(will_flush))
+            .filter(|&i| i <= i32::MAX as usize)
+            .ok_or(PackError::LimitExceeded)?;
+        let next_off = if will_flush { 0 } else { buf.len() };
+        if next_off > i32::MAX as usize {
+            return Err(PackError::LimitExceeded);
+        }
+        if will_flush {
+            Self::flush_into(buf, buffers, budget)?;
+        }
+        buf.try_reserve(needed)
+            .map_err(|_| PackError::OutOfMemory)?;
+        Ok((next_bidx as u32, next_off as u32))
+    }
+
+    #[inline(always)]
+    fn append_encoded_into(
+        needed: usize,
+        limit: usize,
+        buf: &mut Vec<u8>,
+        buffers: &mut BufferBackingList<'src>,
+        encode: impl FnOnce(&mut Vec<u8>),
+        budget: Option<&Arc<dyn BudgetAccount>>,
+    ) -> Result<StringView, PackError> {
+        let (bidx, off) = Self::prepare_buf_into(needed, limit, buf, buffers, budget)?;
+        let start = buf.len();
+        encode(buf);
+        match StringView::try_new_outline(&buf[start..], bidx, off) {
+            Some(sv) => Ok(sv),
+            None => {
+                buf.truncate(start);
+                Err(PackError::LimitExceeded)
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn pack_into(
+        bytes: &[u8],
+        limit: usize,
+        buf: &mut Vec<u8>,
+        buffers: &mut BufferBackingList<'src>,
+        budget: Option<&Arc<dyn BudgetAccount>>,
+    ) -> Result<StringView, PackError> {
+        if let Some(sv) = try_new_inlined_view_fast(bytes) {
+            return Ok(sv);
+        }
+        let limit = limit.min(i32::MAX as usize);
+        if bytes.len() > limit {
+            return Err(PackError::LimitExceeded);
+        }
+        let (bidx, off) = Self::prepare_buf_into(bytes.len(), limit, buf, buffers, budget)?;
+        buf.extend_from_slice(bytes);
+        Ok(StringView::new_outline(bytes, bidx, off))
+    }
+
     #[inline]
-    pub(crate) fn push_bytes(
+    pub(crate) fn pack_bytes(
         &mut self,
         bytes: &[u8],
         budget: Option<&Arc<dyn BudgetAccount>>,
-    ) -> Result<(), PackError> {
+    ) -> Result<StringView, PackError> {
         if let Some(sv) = try_new_inlined_view_fast(bytes) {
-            self.views.push(sv);
-            return Ok(());
+            return Ok(sv);
         }
-        self.push_long_encoded(bytes.len(), |dst| dst.extend_from_slice(bytes), budget)
+        self.pack_long_encoded(bytes.len(), |dst| dst.extend_from_slice(bytes), budget)
     }
 
     #[inline(never)]
-    fn push_long_encoded(
+    pub(crate) fn pack_long_encoded(
         &mut self,
         needed: usize,
         encode: impl FnOnce(&mut Vec<u8>),
         budget: Option<&Arc<dyn BudgetAccount>>,
-    ) -> Result<(), PackError> {
+    ) -> Result<StringView, PackError> {
         if needed > i32::MAX as usize {
             return Err(PackError::LimitExceeded);
         }
-        let limit = self.growth.limit_for();
-        if needed > limit {
+        if needed > self.limit {
             let next_idx = self
                 .buffers
                 .len()
-                .checked_add(usize::from(!self.pack.is_empty()))
+                .checked_add(usize::from(!self.cur.is_empty()))
                 .filter(|&i| i <= i32::MAX as usize)
                 .ok_or(PackError::LimitExceeded)? as u32;
             let mut lease =
-                super::BudgetLease::try_acquire(budget, needed).ok_or(PackError::OutOfMemory)?;
+                BudgetLease::try_acquire(budget, needed).ok_or(PackError::OutOfMemory)?;
             let mut owned = Vec::new();
             owned
                 .try_reserve_exact(needed)
@@ -255,26 +227,130 @@ impl StringViewPacker {
             }
             let sv =
                 StringView::try_new_outline(&owned, next_idx, 0).ok_or(PackError::LimitExceeded)?;
-            flush_pack_buf_inner(&mut self.pack, &mut self.buffers, budget)?;
-            let bk = lease.into_backing(owned);
-            let idx = self.buffers.push(bk);
+            Self::flush_into(&mut self.cur, &mut self.buffers, budget)?;
+            let idx = self.buffers.push(lease.into_backing(owned));
             debug_assert_eq!(idx, next_idx);
-            self.views.push(sv);
-            return Ok(());
+            return Ok(sv);
         }
-        let (bidx, off) =
-            prepare_pack_buf_with_limit(needed, limit, &mut self.pack, &mut self.buffers, budget)?;
-        let start = self.pack.len();
-        encode(&mut self.pack);
-        let Some(sv) = StringView::try_new_outline(&self.pack[start..], bidx, off) else {
-            self.pack.truncate(start);
-            return Err(PackError::LimitExceeded);
-        };
+        Self::append_encoded_into(
+            needed,
+            self.limit,
+            &mut self.cur,
+            &mut self.buffers,
+            encode,
+            budget,
+        )
+    }
+
+    #[inline]
+    pub(crate) fn flush(
+        &mut self,
+        budget: Option<&Arc<dyn BudgetAccount>>,
+    ) -> Result<(), PackError> {
+        Self::flush_into(&mut self.cur, &mut self.buffers, budget)
+    }
+
+    #[inline]
+    pub(crate) fn finish(
+        mut self,
+        budget: Option<&Arc<dyn BudgetAccount>>,
+    ) -> Result<BufferBackingList<'src>, PackError> {
+        self.flush(budget)?;
+        Ok(self.buffers)
+    }
+}
+
+#[inline]
+#[allow(dead_code)]
+pub(crate) fn prepare_pack_buf_with_limit(
+    needed: usize,
+    limit: usize,
+    buf: &mut Vec<u8>,
+    buffers: &mut BufferBackingList<'static>,
+    budget: Option<&Arc<dyn BudgetAccount>>,
+) -> Result<(u32, u32), PackError> {
+    ChunkPacker::prepare_buf_into(needed, limit, buf, buffers, budget)
+}
+
+#[inline]
+#[allow(dead_code)]
+fn resolve_view_bytes<'a>(
+    view: &'a StringView,
+    cur_buf: &'a [u8],
+    buffers: &'a BufferBackingList<'static>,
+) -> &'a [u8] {
+    if let Some(inline) = view.inline_bytes() {
+        return inline;
+    }
+    let (bidx, off, len) = (
+        view.buf_idx().unwrap() as usize,
+        view.offset().unwrap() as usize,
+        view.len(),
+    );
+    if bidx < buffers.len() {
+        &buffers.as_slice()[bidx].as_slice()[off..off + len]
+    } else {
+        debug_assert_eq!(bidx, buffers.len());
+        &cur_buf[off..off + len]
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) struct StringViewPacker {
+    pub(crate) views: Vec<StringView>,
+    chunk: ChunkPacker<'static>,
+}
+
+#[allow(dead_code)]
+impl StringViewPacker {
+    #[inline]
+    pub(crate) fn with_capacity(cap: usize, growth: PackGrowth) -> Self {
+        Self {
+            views: Vec::with_capacity(cap),
+            chunk: ChunkPacker::new(growth.limit_for()),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn try_with_capacity(cap: usize, growth: PackGrowth) -> Result<Self, PackError> {
+        let mut views = Vec::new();
+        views
+            .try_reserve_exact(cap)
+            .map_err(|_| PackError::OutOfMemory)?;
+        Ok(Self {
+            views,
+            chunk: ChunkPacker::new(growth.limit_for()),
+        })
+    }
+
+    #[inline]
+    pub(crate) fn push_empty(&mut self) {
+        self.views.push(StringView::EMPTY);
+    }
+
+    #[inline]
+    pub(crate) fn push_bytes(
+        &mut self,
+        bytes: &[u8],
+        budget: Option<&Arc<dyn BudgetAccount>>,
+    ) -> Result<(), PackError> {
+        let sv = self.chunk.pack_bytes(bytes, budget)?;
         self.views.push(sv);
         Ok(())
     }
 
-    /// Appends a UTF-8 string encoded as Parquet VARIANT v1 bytes.
+    #[inline(never)]
+    fn push_long_encoded(
+        &mut self,
+        needed: usize,
+        encode: impl FnOnce(&mut Vec<u8>),
+        budget: Option<&Arc<dyn BudgetAccount>>,
+    ) -> Result<(), PackError> {
+        let sv = self.chunk.pack_long_encoded(needed, encode, budget)?;
+        self.views.push(sv);
+        Ok(())
+    }
+
     #[inline]
     pub(crate) fn push_variant_str(
         &mut self,
@@ -285,14 +361,12 @@ impl StringViewPacker {
             self.views.push(inline);
             return Ok(());
         }
-        let header_len = if bytes.len() <= 63 { 1usize } else { 5usize };
-        let needed = header_len
+        let needed = (if bytes.len() <= 63 { 1usize } else { 5usize })
             .checked_add(bytes.len())
             .ok_or(PackError::LimitExceeded)?;
         self.push_long_encoded(needed, |dst| variant_enc::encode_str(dst, bytes), budget)
     }
 
-    /// Appends a binary slice encoded as Parquet VARIANT v1 bytes.
     #[inline]
     pub(crate) fn push_variant_binary(
         &mut self,
@@ -309,32 +383,23 @@ impl StringViewPacker {
         self.push_long_encoded(needed, |dst| variant_enc::encode_binary(dst, bytes), budget)
     }
 
-    /// Flushes any pending bytes in `pack` into `buffers`.
-    #[inline]
-    fn flush(&mut self, budget: Option<&Arc<dyn BudgetAccount>>) -> Result<(), PackError> {
-        flush_pack_buf_inner(&mut self.pack, &mut self.buffers, budget)
-    }
-
-    /// Finalizes this packer into a [`ColumnVector<'static>`] with `ColumnData::StringView`.
     pub(crate) fn into_column_vector(
-        mut self,
+        self,
         lt: LogicalType,
         validity: Option<ValidityBitmap>,
         budget: Option<&Arc<dyn BudgetAccount>>,
     ) -> Result<ColumnVector<'static>, PackError> {
-        self.flush(budget)?;
+        let buffers = self.chunk.finish(budget)?;
         Ok(ColumnVector::with_validity(
             lt,
             ColumnData::StringView {
                 views: self.views,
-                buffers: self.buffers,
+                buffers,
             },
             validity,
         ))
     }
 
-    /// Finalizes this packer into a [`ColumnVector<'static>`] with `ColumnData::Variant`
-    /// using empty metadata (primitive-only variant values).
     pub(crate) fn into_variant_column(
         self,
         validity: Option<ValidityBitmap>,
@@ -343,28 +408,132 @@ impl StringViewPacker {
         self.into_variant_column_with_meta(VariantMeta::empty(), validity, budget)
     }
 
-    /// Finalizes this packer into a [`ColumnVector<'static>`] with `ColumnData::Variant`
-    /// using caller-provided metadata.
     pub(crate) fn into_variant_column_with_meta(
-        mut self,
+        self,
         meta: VariantMeta,
         validity: Option<ValidityBitmap>,
         budget: Option<&Arc<dyn BudgetAccount>>,
     ) -> Result<ColumnVector<'static>, PackError> {
-        self.flush(budget)?;
+        let buffers = self.chunk.finish(budget)?;
         Ok(ColumnVector::with_validity(
             LogicalType::Variant,
             ColumnData::Variant(Box::new(VariantColumn::from_meta_parts(
-                meta,
-                self.views,
-                self.buffers,
+                meta, self.views, buffers,
             ))),
             validity,
         ))
     }
 }
 
-/// Marks row `row_idx` as null, lazily allocating `valid` as all-valid up to `row_idx`.
+/// Fixed-width primitive column builder with fallible reservation, [`BudgetLease`], and elidable validity.
+#[allow(dead_code)]
+pub(crate) struct PrimColBuilder<T: Default> {
+    vals: Vec<T>,
+    val: ValidityBitmap,
+    has_null: bool,
+    lease: BudgetLease,
+}
+
+#[allow(dead_code)]
+impl<T: Default> PrimColBuilder<T> {
+    #[inline]
+    pub(crate) fn new(
+        cap: usize,
+        budget: Option<&Arc<dyn BudgetAccount>>,
+    ) -> Result<Self, PackError> {
+        let need = cap
+            .checked_mul(core::mem::size_of::<T>())
+            .and_then(|n| n.checked_add(cap.div_ceil(64).saturating_mul(8)))
+            .ok_or(PackError::OutOfMemory)?;
+        let mut lease = BudgetLease::new(budget);
+        lease.try_grow_or(need, PackError::OutOfMemory)?;
+        let mut vals = Vec::new();
+        vals.try_reserve_exact(cap)
+            .map_err(|_| PackError::OutOfMemory)?;
+        Ok(Self {
+            vals,
+            val: ValidityBitmap::with_capacity(cap),
+            has_null: false,
+            lease,
+        })
+    }
+
+    #[inline(always)]
+    pub(crate) fn push(&mut self, v: T) {
+        self.vals.push(v);
+        self.val.push(true);
+    }
+
+    #[inline(always)]
+    pub(crate) fn push_null(&mut self) {
+        self.vals.push(T::default());
+        self.val.push(false);
+        self.has_null = true;
+    }
+
+    #[inline]
+    pub(crate) fn finish(
+        self,
+        lt: LogicalType,
+        wrap: impl FnOnce(Vec<T>) -> ColumnData<'static>,
+    ) -> ColumnVector<'static> {
+        let Self {
+            vals,
+            val,
+            has_null,
+            lease,
+        } = self;
+        drop(lease);
+        ColumnVector::with_validity(lt, wrap(vals), has_null.then_some(val))
+    }
+}
+
+/// Variable-length `Utf8` / `Binary` column builder pairing [`StringViewPacker`] with [`ValidityBitmap`].
+#[allow(dead_code)]
+pub(crate) struct BytesColBuilder {
+    packer: StringViewPacker,
+    val: ValidityBitmap,
+    has_null: bool,
+    budget: Option<Arc<dyn BudgetAccount>>,
+}
+
+#[allow(dead_code)]
+impl BytesColBuilder {
+    #[inline]
+    pub(crate) fn new(
+        cap: usize,
+        growth: PackGrowth,
+        budget: Option<Arc<dyn BudgetAccount>>,
+    ) -> Result<Self, PackError> {
+        Ok(Self {
+            packer: StringViewPacker::try_with_capacity(cap, growth)?,
+            val: ValidityBitmap::with_capacity(cap),
+            has_null: false,
+            budget,
+        })
+    }
+
+    #[inline]
+    pub(crate) fn push_bytes(&mut self, bytes: &[u8]) -> Result<(), PackError> {
+        self.packer.push_bytes(bytes, self.budget.as_ref())?;
+        self.val.push(true);
+        Ok(())
+    }
+
+    #[inline]
+    pub(crate) fn push_null(&mut self) {
+        self.packer.push_empty();
+        self.val.push(false);
+        self.has_null = true;
+    }
+
+    #[inline]
+    pub(crate) fn finish(self, lt: LogicalType) -> Result<ColumnVector<'static>, PackError> {
+        self.packer
+            .into_column_vector(lt, self.has_null.then_some(self.val), self.budget.as_ref())
+    }
+}
+
 #[inline]
 #[allow(dead_code)]
 pub(crate) fn mark_null(valid: &mut Option<ValidityBitmap>, row_idx: usize) {
@@ -373,7 +542,6 @@ pub(crate) fn mark_null(valid: &mut Option<ValidityBitmap>, row_idx: usize) {
     bm.push(false);
 }
 
-/// Marks the next row as valid if `valid` has already been allocated.
 #[inline]
 #[allow(dead_code)]
 pub(crate) fn mark_valid(valid: &mut Option<ValidityBitmap>) {
@@ -382,49 +550,38 @@ pub(crate) fn mark_valid(valid: &mut Option<ValidityBitmap>) {
     }
 }
 
-/// Creates a lazy validity bitmap containing `null_prefix` leading nulls followed by one valid
-/// bit (or `None` when `null_prefix == 0`).
 #[inline]
 #[allow(dead_code)]
 fn all_null_then_valid(null_prefix: usize) -> Option<ValidityBitmap> {
-    if null_prefix == 0 {
-        None
-    } else {
+    (null_prefix > 0).then(|| {
         let mut bm = ValidityBitmap::all_null(null_prefix);
         bm.push(true);
-        Some(bm)
-    }
+        bm
+    })
 }
 
-/// Non-generic dynamic column accumulator tracking `Null -> Int64(has_gt_2p53) -> Float64(was_int)
-/// -> Variant` and `Utf8`/`Binary` widening with lazy null bitmaps.
+/// Non-generic dynamic column accumulator (`AllNull -> Int64 -> Float64 -> Variant` / `Utf8` / `Binary`).
 #[allow(dead_code)]
 pub(crate) enum AdaptiveColStorage {
-    /// All observed rows so far are `NULL`.
     AllNull,
-    /// Homogeneous `i64` column tracking whether any valid value satisfies `|v| > 2^53`.
     Int64 {
         vals: Vec<i64>,
         valid: Option<ValidityBitmap>,
         has_gt_2p53: bool,
     },
-    /// Homogeneous `f64` column with lazy `was_int` bitmap if `Int64` and `Float64` mixed.
     Float64 {
         vals: Vec<f64>,
         valid: Option<ValidityBitmap>,
         was_int: Option<ValidityBitmap>,
     },
-    /// Homogeneous UTF-8 string view column.
     Utf8 {
         packer: StringViewPacker,
         valid: Option<ValidityBitmap>,
     },
-    /// Homogeneous binary view column.
     Binary {
         packer: StringViewPacker,
         valid: Option<ValidityBitmap>,
     },
-    /// Heterogeneous primitive VARIANT v1 column.
     Variant {
         packer: StringViewPacker,
         valid: Option<ValidityBitmap>,
@@ -459,7 +616,6 @@ impl AdaptiveColStorage {
         }
     }
 
-    /// Appends a `NULL` row at `row_idx`.
     #[inline]
     pub(crate) fn push_null(&mut self, row_idx: usize) {
         self.assert_aligned(row_idx);
@@ -491,79 +647,81 @@ impl AdaptiveColStorage {
         }
     }
 
-    /// Promotes any column state into `Self::Variant`, preserving exact integer vs float identity.
     #[inline(never)]
     fn promote_to_variant(
         &mut self,
         row_idx: usize,
         growth: PackGrowth,
         budget: Option<&Arc<dyn BudgetAccount>>,
-    ) -> Result<(), PackError> {
-        if matches!(self, Self::Variant { .. }) {
-            return Ok(());
-        }
-        let mut packer = StringViewPacker::with_capacity(row_idx + 1, growth);
-        // Populate fallible string/binary arms while borrowing `self` so an error preserves the
-        // existing column state instead of leaving `Self::AllNull`.
-        let is_binary = matches!(self, Self::Binary { .. });
-        if let Self::Utf8 { packer: old, valid } | Self::Binary { packer: old, valid } = self {
-            for (i, sv) in old.views.iter().enumerate() {
-                if valid.as_ref().is_none_or(|bm| bm.is_valid(i)) {
-                    let bytes = resolve_view_bytes(sv, &old.pack, &old.buffers);
-                    if is_binary {
-                        packer.push_variant_binary(bytes, budget)?;
-                    } else {
-                        packer.push_variant_str(bytes, budget)?;
-                    }
-                } else {
-                    packer.views.push(VariantColumn::null_view());
-                }
-            }
-            let valid = core::mem::take(valid);
-            *self = Self::Variant { packer, valid };
-            return Ok(());
-        }
-        let valid = match core::mem::replace(self, Self::AllNull) {
-            Self::AllNull => {
-                packer.views.resize(row_idx, VariantColumn::null_view());
-                (row_idx > 0).then(|| ValidityBitmap::all_null(row_idx))
-            }
-            Self::Int64 { vals, valid, .. } => {
-                for (i, &v) in vals.iter().enumerate() {
+    ) -> Result<(&mut StringViewPacker, &mut Option<ValidityBitmap>), PackError> {
+        if !matches!(self, Self::Variant { .. }) {
+            let mut packer = StringViewPacker::with_capacity(row_idx + 1, growth);
+            let is_binary = matches!(self, Self::Binary { .. });
+            let valid = if let Self::Utf8 { packer: old, valid }
+            | Self::Binary { packer: old, valid } = self
+            {
+                for (i, sv) in old.views.iter().enumerate() {
                     if valid.as_ref().is_none_or(|bm| bm.is_valid(i)) {
-                        packer.views.push(variant_enc::int64_view(v));
-                    } else {
-                        packer.views.push(VariantColumn::null_view());
-                    }
-                }
-                valid
-            }
-            Self::Float64 {
-                vals,
-                valid,
-                was_int,
-            } => {
-                for (i, &f) in vals.iter().enumerate() {
-                    if valid.as_ref().is_none_or(|bm| bm.is_valid(i)) {
-                        if was_int.as_ref().is_some_and(|w| w.is_valid(i)) {
-                            packer.views.push(variant_enc::int64_view(f as i64));
+                        let bytes = resolve_view_bytes(sv, &old.chunk.cur, &old.chunk.buffers);
+                        if is_binary {
+                            packer.push_variant_binary(bytes, budget)?;
                         } else {
-                            packer.views.push(variant_enc::f64_view(f));
+                            packer.push_variant_str(bytes, budget)?;
                         }
                     } else {
                         packer.views.push(VariantColumn::null_view());
                     }
                 }
-                valid
-            }
-            Self::Utf8 { .. } | Self::Binary { .. } | Self::Variant { .. } => unreachable!(),
+                core::mem::take(valid)
+            } else {
+                match core::mem::replace(self, Self::AllNull) {
+                    Self::AllNull => {
+                        packer.views.resize(row_idx, VariantColumn::null_view());
+                        (row_idx > 0).then(|| ValidityBitmap::all_null(row_idx))
+                    }
+                    Self::Int64 { vals, valid, .. } => {
+                        for (i, &v) in vals.iter().enumerate() {
+                            packer
+                                .views
+                                .push(if valid.as_ref().is_none_or(|bm| bm.is_valid(i)) {
+                                    variant_enc::int64_view(v)
+                                } else {
+                                    VariantColumn::null_view()
+                                });
+                        }
+                        valid
+                    }
+                    Self::Float64 {
+                        vals,
+                        valid,
+                        was_int,
+                    } => {
+                        for (i, &f) in vals.iter().enumerate() {
+                            packer
+                                .views
+                                .push(if valid.as_ref().is_none_or(|bm| bm.is_valid(i)) {
+                                    if was_int.as_ref().is_some_and(|w| w.is_valid(i)) {
+                                        variant_enc::int64_view(f as i64)
+                                    } else {
+                                        variant_enc::f64_view(f)
+                                    }
+                                } else {
+                                    VariantColumn::null_view()
+                                });
+                        }
+                        valid
+                    }
+                    _ => unreachable!(),
+                }
+            };
+            *self = Self::Variant { packer, valid };
+        }
+        let Self::Variant { packer, valid } = self else {
+            unreachable!()
         };
-        *self = Self::Variant { packer, valid };
-        Ok(())
+        Ok((packer, valid))
     }
 
-    /// Appends a signed 64-bit integer, tracking `|v| > 2^53` and promoting to `Float64` or
-    /// `Variant` as needed.
     #[inline]
     pub(crate) fn push_int(
         &mut self,
@@ -602,26 +760,23 @@ impl AdaptiveColStorage {
             } if !gt => {
                 vals.push(v as f64);
                 mark_valid(valid);
-                let wi = was_int.get_or_insert_with(|| ValidityBitmap::all_null(row_idx));
-                wi.push(true);
+                was_int
+                    .get_or_insert_with(|| ValidityBitmap::all_null(row_idx))
+                    .push(true);
             }
             Self::Variant { packer, valid } => {
                 packer.views.push(variant_enc::int64_view(v));
                 mark_valid(valid);
             }
             _ => {
-                self.promote_to_variant(row_idx, growth, budget)?;
-                if let Self::Variant { packer, valid } = self {
-                    packer.views.push(variant_enc::int64_view(v));
-                    mark_valid(valid);
-                }
+                let (packer, valid) = self.promote_to_variant(row_idx, growth, budget)?;
+                packer.views.push(variant_enc::int64_view(v));
+                mark_valid(valid);
             }
         }
         Ok(())
     }
 
-    /// Appends a 64-bit float, promoting `Int64 -> Float64` only when `!has_gt_2p53` and
-    /// otherwise directly to `Variant`.
     #[inline]
     pub(crate) fn push_float(
         &mut self,
@@ -656,19 +811,15 @@ impl AdaptiveColStorage {
             }
             Self::Int64 {
                 has_gt_2p53: false, ..
-            } => {
-                self.promote_i64_to_f64_and_push(row_idx, f);
-            }
+            } => self.promote_i64_to_f64_and_push(row_idx, f),
             Self::Variant { packer, valid } => {
                 packer.views.push(variant_enc::f64_view(f));
                 mark_valid(valid);
             }
             _ => {
-                self.promote_to_variant(row_idx, growth, budget)?;
-                if let Self::Variant { packer, valid } = self {
-                    packer.views.push(variant_enc::f64_view(f));
-                    mark_valid(valid);
-                }
+                let (packer, valid) = self.promote_to_variant(row_idx, growth, budget)?;
+                packer.views.push(variant_enc::f64_view(f));
+                mark_valid(valid);
             }
         }
         Ok(())
@@ -684,17 +835,17 @@ impl AdaptiveColStorage {
         };
         let mut fvals = Vec::with_capacity(vals.capacity().max(row_idx + 1));
         for (i, &v) in vals.iter().enumerate() {
-            if valid.as_ref().is_none_or(|bm| bm.is_valid(i)) {
-                fvals.push(v as f64);
+            fvals.push(if valid.as_ref().is_none_or(|bm| bm.is_valid(i)) {
+                v as f64
             } else {
-                fvals.push(0.0);
-            }
+                0.0
+            });
         }
         fvals.push(f);
-        let mut wi = match valid.as_ref() {
-            Some(bm) => bm.clone(),
-            None => ValidityBitmap::all_valid(vals.len()),
-        };
+        let mut wi = valid
+            .as_ref()
+            .cloned()
+            .unwrap_or_else(|| ValidityBitmap::all_valid(vals.len()));
         wi.push(false);
         mark_valid(&mut valid);
         *self = Self::Float64 {
@@ -734,7 +885,8 @@ impl AdaptiveColStorage {
                 packer.push_bytes(bytes, budget)?;
                 mark_valid(valid);
             }
-            Self::Variant { packer, valid } => {
+            _ => {
+                let (packer, valid) = self.promote_to_variant(row_idx, growth, budget)?;
                 if IS_BINARY {
                     packer.push_variant_binary(bytes, budget)?;
                 } else {
@@ -742,22 +894,10 @@ impl AdaptiveColStorage {
                 }
                 mark_valid(valid);
             }
-            _ => {
-                self.promote_to_variant(row_idx, growth, budget)?;
-                if let Self::Variant { packer, valid } = self {
-                    if IS_BINARY {
-                        packer.push_variant_binary(bytes, budget)?;
-                    } else {
-                        packer.push_variant_str(bytes, budget)?;
-                    }
-                    mark_valid(valid);
-                }
-            }
         }
         Ok(())
     }
 
-    /// Appends a UTF-8 string payload, promoting to `Variant` on type drift.
     #[inline]
     pub(crate) fn push_str(
         &mut self,
@@ -770,7 +910,6 @@ impl AdaptiveColStorage {
         self.push_bytes_typed::<false>(row_idx, bytes, cap, growth, budget)
     }
 
-    /// Appends a raw binary payload, promoting to `Variant` on type drift.
     #[inline]
     pub(crate) fn push_blob(
         &mut self,
@@ -783,7 +922,6 @@ impl AdaptiveColStorage {
         self.push_bytes_typed::<true>(row_idx, bytes, cap, growth, budget)
     }
 
-    /// Finalizes this accumulator into a [`ColumnVector<'static>`].
     pub(crate) fn finish(
         self,
         rows: usize,
@@ -944,7 +1082,7 @@ mod tests {
         assert!(!encode_called.load(Ordering::Relaxed));
         assert_eq!(budget_impl.used(), 0);
         // Existing in-flight chunk was not flushed on denial.
-        assert_eq!(packer.buffers.len(), 0);
+        assert_eq!(packer.chunk.buffers.len(), 0);
         assert_eq!(packer.views.len(), 1);
     }
 
@@ -990,8 +1128,8 @@ mod tests {
         assert_eq!(in_flight.len(), 20);
         packer.push_bytes(in_flight, Some(&budget)).unwrap();
         assert_eq!(budget_impl.used(), 0);
-        assert_eq!(packer.pack.len(), 20);
-        assert_eq!(packer.buffers.len(), 0);
+        assert_eq!(packer.chunk.cur.len(), 20);
+        assert_eq!(packer.chunk.buffers.len(), 0);
         assert_eq!(packer.views.len(), 1);
 
         // `owned` reservation (40 <= 50) succeeds, but flushing the 20 B `pack` chunk
@@ -1000,11 +1138,11 @@ mod tests {
         assert_eq!(err, Err(PackError::OutOfMemory));
         assert!(budget_impl.was_denied());
         assert_eq!(budget_impl.used(), 0);
-        assert_eq!(packer.pack.as_slice(), in_flight);
-        assert_eq!(packer.buffers.len(), 0);
+        assert_eq!(packer.chunk.cur.as_slice(), in_flight);
+        assert_eq!(packer.chunk.buffers.len(), 0);
         assert_eq!(packer.views.len(), 1);
         assert_eq!(
-            resolve_view_bytes(&packer.views[0], &packer.pack, &packer.buffers),
+            resolve_view_bytes(&packer.views[0], &packer.chunk.cur, &packer.chunk.buffers),
             in_flight
         );
     }
@@ -1087,8 +1225,8 @@ mod tests {
             match &col {
                 AdaptiveColStorage::Utf8 { packer, .. }
                 | AdaptiveColStorage::Binary { packer, .. } => {
-                    assert_eq!(packer.buffers.len(), 1);
-                    assert_eq!(packer.pack.as_slice(), in_pack);
+                    assert_eq!(packer.chunk.buffers.len(), 1);
+                    assert_eq!(packer.chunk.cur.as_slice(), in_pack);
                     assert!(packer.views[0].is_inline());
                 }
                 _ => panic!("expected Utf8/Binary before promotion"),
@@ -1101,21 +1239,23 @@ mod tests {
 
             // Deny promotion (flushing 20 B pack + 20 B variant payload fails against cap = 10).
             let tight_budget = crate::model::columnar::TestBudget::with_limit(10).as_account();
-            let err = col.promote_to_variant(4, growth, Some(&tight_budget));
-            assert_eq!(err, Err(PackError::OutOfMemory));
+            assert_eq!(
+                col.promote_to_variant(4, growth, Some(&tight_budget)).err(),
+                Some(PackError::OutOfMemory)
+            );
 
             // Prior state must be fully preserved (never replaced with `AllNull`).
             match &col {
                 AdaptiveColStorage::Utf8 { packer, valid } if is_utf8 => {
                     assert_eq!(packer.views.len(), 4);
-                    assert_eq!(packer.buffers.len(), 1);
-                    assert_eq!(packer.pack.as_slice(), in_pack);
+                    assert_eq!(packer.chunk.buffers.len(), 1);
+                    assert_eq!(packer.chunk.cur.as_slice(), in_pack);
                     assert!(!valid.as_ref().unwrap().is_valid(1));
                 }
                 AdaptiveColStorage::Binary { packer, valid } if !is_utf8 => {
                     assert_eq!(packer.views.len(), 4);
-                    assert_eq!(packer.buffers.len(), 1);
-                    assert_eq!(packer.pack.as_slice(), in_pack);
+                    assert_eq!(packer.chunk.buffers.len(), 1);
+                    assert_eq!(packer.chunk.cur.as_slice(), in_pack);
                     assert!(!valid.as_ref().unwrap().is_valid(1));
                 }
                 _ => panic!("state clobbered on failed promote_to_variant"),

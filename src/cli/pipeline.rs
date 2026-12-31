@@ -15,9 +15,8 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use stury::engine::{BatchSink, BudgetPool, EngineError, WriterBatchSink};
+use stury::engine::{BudgetPool, EngineError};
 use stury::host::{IoError, MonotonicClock};
-use stury::model::columnar::{LogicalType, OwnedBatch};
 use stury::model::format::{CapFlags, FormatId};
 use stury::model::write::FormatBatchWriter;
 use stury::ops::anonymize::{parse_key_spec, parse_rules_toml};
@@ -39,135 +38,8 @@ use super::io::{LazyExecutor, detect_format_from_path};
 use super::out::{
     OutWriter, build_write_options_for, check_binary_stdout_tty, make_cli_batch_writer,
 };
-use super::partition_write::PartitionBatchSink;
+use super::render::OutputBatchSink;
 use super::schema::{detect_schema_dialect, load_schema_bytes};
-
-/// Thin [`BatchSink`] wrapper around [`WriterBatchSink`] that calls [`OutWriter::flush_final`]
-/// on completion (committing compressed streams and atomic file writes).
-struct FlushingWriterSink(WriterBatchSink<Box<dyn FormatBatchWriter>, OutWriter>);
-
-impl FlushingWriterSink {
-    fn new(writer: Box<dyn FormatBatchWriter>, out: OutWriter) -> Self {
-        Self(WriterBatchSink::new(writer, out, Vec::new(), Vec::new()))
-    }
-}
-
-impl BatchSink for FlushingWriterSink {
-    fn set_output_meta(&mut self, names: &[String], schema: &[LogicalType]) {
-        self.0.set_output_meta(names, schema);
-    }
-
-    fn push_batch(&mut self, batch: OwnedBatch) -> Result<(), EngineError> {
-        self.0.push_batch(batch)
-    }
-
-    fn finish(&mut self) -> Result<(), EngineError> {
-        self.0.finish()?;
-        self.0.out_mut().flush_final().map_err(EngineError::Io)
-    }
-}
-
-/// Deferred [`PartitionBatchSink`] initialized once final output column metadata is known.
-struct DeferredPartitionSink {
-    out_dir: String,
-    fmt: FormatId,
-    partition_by: Vec<String>,
-    cli_opts: CliOptions,
-    inner: Option<PartitionBatchSink>,
-    init_err: Option<EngineError>,
-}
-
-impl DeferredPartitionSink {
-    fn new(
-        out_dir: String,
-        fmt: FormatId,
-        partition_by: Vec<String>,
-        cli_opts: CliOptions,
-    ) -> Self {
-        Self {
-            out_dir,
-            fmt,
-            partition_by,
-            cli_opts,
-            inner: None,
-            init_err: None,
-        }
-    }
-}
-
-impl BatchSink for DeferredPartitionSink {
-    fn set_output_meta(&mut self, names: &[String], schema: &[LogicalType]) {
-        match PartitionBatchSink::new(
-            &self.out_dir,
-            self.fmt,
-            &self.partition_by,
-            names,
-            schema,
-            &self.cli_opts,
-        ) {
-            Ok(sink) => self.inner = Some(sink),
-            Err(e) => {
-                self.init_err = Some(EngineError::Source(stury::model::SourceError::new(
-                    "pipeline",
-                    stury::model::SourceErrorKind::InvalidArgument,
-                    e.message,
-                )));
-            }
-        }
-    }
-
-    fn push_batch(&mut self, batch: OwnedBatch) -> Result<(), EngineError> {
-        if let Some(err) = self.init_err.take() {
-            return Err(err);
-        }
-        let Some(ref mut inner) = self.inner else {
-            return Err(EngineError::Source(stury::model::SourceError::new(
-                "pipeline",
-                stury::model::SourceErrorKind::InvalidArgument,
-                "partition sink was not initialized with output metadata",
-            )));
-        };
-        inner.push_batch(batch)
-    }
-
-    fn finish(&mut self) -> Result<(), EngineError> {
-        if let Some(err) = self.init_err.take() {
-            return Err(err);
-        }
-        if let Some(ref mut inner) = self.inner {
-            inner.finish()?;
-        }
-        Ok(())
-    }
-}
-
-enum PipelineOutSink {
-    Format(Box<FlushingWriterSink>),
-    Partitioned(Box<DeferredPartitionSink>),
-}
-
-impl BatchSink for PipelineOutSink {
-    fn set_output_meta(&mut self, names: &[String], schema: &[LogicalType]) {
-        match self {
-            Self::Format(s) => s.set_output_meta(names, schema),
-            Self::Partitioned(s) => s.set_output_meta(names, schema),
-        }
-    }
-
-    fn push_batch(&mut self, batch: OwnedBatch) -> Result<(), EngineError> {
-        match self {
-            Self::Format(s) => s.push_batch(batch),
-            Self::Partitioned(s) => s.push_batch(batch),
-        }
-    }
-
-    fn finish(&mut self) -> Result<(), EngineError> {
-        match self {
-            Self::Format(s) => s.finish(),
-            Self::Partitioned(s) => s.finish(),
-        }
-    }
-}
 
 fn resolve_rel_path(base_dir: &Path, raw: &str) -> PathBuf {
     let p = Path::new(raw);
@@ -453,7 +325,7 @@ pub(crate) fn run_pipeline(o: &CliOptions, cfg: Option<&ProjectConfig>) -> Res {
                     let q_writer = open_pipeline_batch_writer(qfmt, None, &q_cli)?;
                     resources
                         .quarantine_sinks
-                        .insert(idx, Box::new(FlushingWriterSink::new(q_writer, q_out)));
+                        .insert(idx, Box::new(OutputBatchSink::writer(q_writer, q_out)));
                 }
             }
             _ => {}
@@ -495,16 +367,16 @@ pub(crate) fn run_pipeline(o: &CliOptions, cfg: Option<&ProjectConfig>) -> Res {
         let out_dir = sink_path_resolved.ok_or_else(|| {
             E::usage("stury: pipeline sink.partition_by requires a non-empty sink.path directory")
         })?;
-        PipelineOutSink::Partitioned(Box::new(DeferredPartitionSink::new(
+        OutputBatchSink::deferred_partitioned(
             out_dir,
             out_fmt,
             spec.sink.partition_by.clone(),
             sink_cli,
-        )))
+        )
     } else {
         let out_w = OutWriter::for_options(&sink_cli)?;
         let bw = open_pipeline_batch_writer(out_fmt, spec.sink.table.as_deref(), &sink_cli)?;
-        PipelineOutSink::Format(Box::new(FlushingWriterSink::new(bw, out_w)))
+        OutputBatchSink::writer(bw, out_w)
     };
 
     // 4. Execute in-process under a single shared BudgetPool + CancelToken.

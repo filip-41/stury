@@ -23,39 +23,7 @@ use super::input::{
 use super::io::LazyExecutor;
 use super::out::OutWriter;
 use super::partition_write::PartitionBatchSink;
-use super::render::CliBatchSink;
-
-enum SqlOutSink {
-    Standard(Box<CliBatchSink>),
-    Partitioned(Box<PartitionBatchSink>),
-}
-
-impl stury::engine::BatchSink for SqlOutSink {
-    fn set_output_meta(
-        &mut self,
-        names: &[String],
-        schema: &[stury::model::columnar::LogicalType],
-    ) {
-        match self {
-            Self::Standard(s) => s.set_output_meta(names, schema),
-            Self::Partitioned(s) => s.set_output_meta(names, schema),
-        }
-    }
-
-    fn push_batch(&mut self, batch: stury::model::columnar::OwnedBatch) -> Result<(), EngineError> {
-        match self {
-            Self::Standard(s) => s.push_batch(batch),
-            Self::Partitioned(s) => s.push_batch(batch),
-        }
-    }
-
-    fn finish(&mut self) -> Result<(), EngineError> {
-        match self {
-            Self::Standard(s) => s.finish(),
-            Self::Partitioned(s) => s.finish(),
-        }
-    }
-}
+use super::render::{CliBatchSink, OutputBatchSink};
 
 pub(crate) fn exec_plan(
     o: &CliOptions,
@@ -75,16 +43,16 @@ pub(crate) fn exec_plan(
         let Some(ref out_dir) = o.output_file else {
             return Err(E::usage("stury: --partition-by requires -o <dir>"));
         };
-        SqlOutSink::Partitioned(Box::new(PartitionBatchSink::new(
+        OutputBatchSink::partitioned(PartitionBatchSink::new(
             out_dir,
             fmt,
             &o.partition_by,
             &plan.output_names,
             &plan.output_schema,
             o,
-        )?))
+        )?)
     } else {
-        SqlOutSink::Standard(Box::new(
+        OutputBatchSink::cli(
             CliBatchSink::new(
                 o,
                 OutWriter::for_options(o)?,
@@ -93,7 +61,7 @@ pub(crate) fn exec_plan(
                 scalar,
             )
             .map_err(E::use_err)?,
-        ))
+        )
     };
     let res = match eng.execute_into_sink(plan, ex, cancel::token(), clock, &mut sink) {
         Ok(r) => r,
@@ -110,10 +78,7 @@ pub(crate) fn exec_plan(
         }
         Err(e) => return Err(E::rt(e)),
     };
-    let (em, tr) = match &sink {
-        SqlOutSink::Standard(s) => (s.emitted(), s.last_truthy()),
-        SqlOutSink::Partitioned(s) => (s.emitted(), (s.emitted() > 0).then_some(true)),
-    };
+    let (em, tr) = (sink.emitted(), sink.last_truthy());
     if o.explain_analyze {
         let mut se = io::stderr().lock();
         let _ = writeln!(se, "{}", res.format_explain_analyze(plan));

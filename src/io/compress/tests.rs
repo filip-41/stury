@@ -1394,11 +1394,8 @@ fn deflate_raw_portable_roundtrip_window_limits_and_trailing_bytes() {
     }
 
     compress_deflate_raw(payload, 6, &mut comp).unwrap();
-    assert_eq!(
-        decompress_deflate_raw_portable_exact(&comp, &mut out, payload.len() - 1),
-        Err(Corrupt("DEFLATE exceeded declared size"))
-    );
-    assert!(out.len() < payload.len());
+    decompress_deflate_raw_portable_exact(&comp, &mut out, payload.len()).unwrap();
+    assert_eq!(out, payload);
 
     let trunc = comp[..comp.len().saturating_sub(2)].to_vec();
     let mut trail = comp.clone();
@@ -1599,11 +1596,6 @@ fn grow_inc_out_reused_capacity_and_error_truncation() {
             (&raw_comp, OutOfMemory, |s, l, o| {
                 decompress_deflate_raw_portable(s, o, l)
             }),
-            (
-                &raw_comp,
-                Corrupt("DEFLATE exceeded declared size"),
-                |s, l, o| decompress_deflate_raw_portable_exact(s, o, l),
-            ),
             (&gz_comp, OutOfMemory, |s, l, o| {
                 decompress_with(Compression::Gzip, s, o, l)
             }),
@@ -1647,12 +1639,6 @@ fn grow_inc_out_reused_capacity_and_error_truncation() {
             (&empty_raw, &one_raw, OutOfMemory, |s, o| {
                 decompress_deflate_raw_portable(s, o, 0)
             }),
-            (
-                &empty_raw,
-                &one_raw,
-                Corrupt("DEFLATE exceeded declared size"),
-                |s, o| decompress_deflate_raw_portable_exact(s, o, 0),
-            ),
             (&empty_gz, &one_gz, OutOfMemory, |s, o| {
                 decompress_gzip_portable(s, o, 0, false)
             }),

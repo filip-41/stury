@@ -12,25 +12,28 @@ extern crate alloc;
 use alloc::borrow::ToOwned;
 use alloc::format;
 use alloc::string::{String, ToString};
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
 
 use stury::formats::dispatch::ReadOptions;
-use stury::host::{InlineExecutor, NeverCancel, NoopClock};
-use stury::lang::jq::{CompiledJq, DEFAULT_MAX_JQ_DEPTH, JqCompileOptions};
-use stury::lang::sq::CompiledSq;
+use stury::host::{InlineExecutor, NeverCancel};
+use stury::lang::jq::DEFAULT_MAX_JQ_DEPTH;
 use stury::model::columnar::ScalarValue;
 use stury::model::format::{CapFlags, FormatId};
-use stury::model::write::{WriteOptions, format_scalar_json, write_json_escaped_str};
+use stury::model::write::{WriteOptions, format_scalar_json, push_json_escaped_str};
 use stury::ops::diff::{ConflictStrategy, MergeOptions, MergeResult, merge_cst};
 use stury::ops::outline::{OutlineOptions, PathStyle, outline_bytes};
-use stury::ops::query::{QueryEngine, SqRunOptions, TableSource, table_source_from_bytes};
+use stury::ops::query::QueryError;
+use stury::ops::query::facade::{
+    CompiledQuery as CoreCompiledQuery, QueryCompileOptions, QueryEvalOptions, QueryLang,
+};
 use stury::ops::schema::codegen::{CodegenOptions, CodegenTarget, emit as codegen_emit};
+use stury::ops::schema::driver::{
+    analyze_impact_with_subsumption, infer_bytes, load_schema_auto, validate_bytes,
+};
 use stury::ops::schema::{
-    CompatMode, EmptyResolver, InferOptions, SchemaDialect, SchemaDoc, SchemaInferrer,
-    SchemaLoadOptions, SubsumptionOptions, ValidateOptions, ValidateScratch, analyze_impact,
-    load_schema, sniff_schema_dialect, validate_json_bytes, validate_xml_bytes,
+    CompatMode, EmptyResolver, InferOptions, SchemaDoc, SchemaError, SchemaLoadOptions,
+    SubsumptionOptions, ValidateOptions, ValidateScratch,
 };
 use wasm_bindgen::prelude::*;
 
@@ -44,11 +47,7 @@ pub const MAX_CAP_BYTES: usize = 128 * 1024 * 1024;
 pub const DEFAULT_MAX_DEPTH: usize = 128;
 
 fn push_escaped_str(out: &mut String, s: &str) {
-    let mut buf = Vec::with_capacity(s.len() + 2);
-    write_json_escaped_str(s.as_bytes(), false, &mut buf);
-    if let Ok(escaped) = core::str::from_utf8(&buf) {
-        out.push_str(escaped);
-    }
+    push_json_escaped_str(s, out);
 }
 
 fn err_json(code: &str, msg: &str) -> JsValue {
@@ -138,27 +137,17 @@ fn resolve_depth(max_depth: usize) -> usize {
     }
 }
 
-fn decode_to_scalar(input: &[u8], fmt: FormatId, max_depth: usize) -> Result<ScalarValue, JsValue> {
-    let eff_depth = resolve_depth(max_depth);
-    let mut ro = stury::ReadOptions::default();
-    ro.max_depth = Some(eff_depth);
-    let json_bytes = if fmt == FormatId::Json {
-        input.to_vec()
-    } else {
-        let mut wo = WriteOptions::default();
-        wo.compact = true;
-        stury::convert_with_read_options(input, fmt, FormatId::Json, &ro, &wo)
-            .map_err(|e| map_stury_err(&e))?
-    };
-    let tape = stury::formats::json::build_with_options(
-        &json_bytes,
-        stury::formats::json::ParseOptions {
-            max_depth: eff_depth,
-            ..Default::default()
-        },
-    )
-    .map_err(|e| err_json("parse", &e.to_string()))?;
-    Ok(tape.to_scalar(0))
+fn map_query_err(err: QueryError) -> JsValue {
+    match &err {
+        QueryError::Sql(_) | QueryError::Sq(_) => err_json("compile", &err.to_string()),
+        QueryError::Engine(stury::engine::EngineError::Source(src)) => {
+            map_stury_err(&stury::Error::from(src.clone()))
+        }
+        QueryError::Engine(stury::engine::EngineError::OutOfMemory) => {
+            err_json("limit", &err.to_string())
+        }
+        _ => err_json("runtime", &err.to_string()),
+    }
 }
 
 fn encode_scalars(
@@ -213,29 +202,10 @@ fn encode_scalars(
     Ok(encoded)
 }
 
-fn sql_table_source(
-    input: &[u8],
-    from_fmt: FormatId,
-    max_depth: usize,
-) -> Result<Arc<dyn TableSource>, JsValue> {
-    let mut ro = ReadOptions::default();
-    if max_depth > 0 {
-        ro.max_depth = Some(max_depth);
-    }
-    table_source_from_bytes(input.to_vec(), from_fmt, &ro)
-        .map_err(|e| err_json("parse", &e.to_string()))
-}
-
-enum CompiledQueryInner {
-    Jq(Arc<CompiledJq>),
-    Sq(Arc<CompiledSq>),
-    Sql(String),
-}
-
 /// Pre-compiled reusable query handle (`jq`, `sq`, or `sql`).
 #[wasm_bindgen]
 pub struct CompiledQuery {
-    inner: CompiledQueryInner,
+    inner: CoreCompiledQuery,
 }
 
 #[wasm_bindgen]
@@ -243,39 +213,27 @@ impl CompiledQuery {
     /// Compiles a query in `lang` (`jq`, `sq`, or `sql`).
     #[wasm_bindgen(constructor)]
     pub fn new(lang: &str, expr: &str, max_depth: usize) -> Result<Self, JsValue> {
-        let eng = QueryEngine::new();
-        let depth = if max_depth == 0 {
-            DEFAULT_MAX_JQ_DEPTH
-        } else {
-            max_depth
-        };
-        let inner = match lang.to_ascii_lowercase().as_str() {
-            "jq" => {
-                let opts = JqCompileOptions {
-                    max_depth: depth,
-                    ..Default::default()
-                };
-                let c = eng
-                    .compile_jq_with_options(expr, &opts)
-                    .map_err(|e| err_json("compile", &e.to_string()))?;
-                CompiledQueryInner::Jq(Arc::new(c))
-            }
-            "sq" => {
-                let mut opts = SqRunOptions::default();
-                opts.compile.max_depth = depth;
-                let c = eng
-                    .compile_sq_with_options(expr, &opts.compile)
-                    .map_err(|e| err_json("compile", &e.to_string()))?;
-                CompiledQueryInner::Sq(Arc::new(c))
-            }
-            "sql" => CompiledQueryInner::Sql(expr.to_owned()),
-            other => {
+        let q_lang = match QueryLang::from_name(lang) {
+            Some(l @ (QueryLang::Jq | QueryLang::Sq | QueryLang::Sql)) => l,
+            _ => {
                 return Err(err_json(
                     "usage",
-                    &format!("unsupported query language '{other}' (expected jq, sq, or sql)"),
+                    &format!(
+                        "unsupported query language '{}' (expected jq, sq, or sql)",
+                        lang.to_ascii_lowercase()
+                    ),
                 ));
             }
         };
+        let mut opts = QueryCompileOptions::default();
+        opts.max_depth = Some(if max_depth == 0 {
+            DEFAULT_MAX_JQ_DEPTH
+        } else {
+            max_depth
+        });
+        opts.validate_sql_syntax = false;
+        let inner = CoreCompiledQuery::compile(q_lang, expr, &opts)
+            .map_err(|e| err_json("compile", &e.to_string()))?;
         Ok(Self { inner })
     }
 
@@ -296,64 +254,13 @@ impl CompiledQuery {
         } else {
             parse_format(to)?
         };
-        let eng = QueryEngine::new();
-        let clock = NoopClock;
-        let values = match &self.inner {
-            CompiledQueryInner::Jq(c) => {
-                let sc = decode_to_scalar(input, from_fmt, max_depth)?;
-                let res = eng.eval_jq_scalar_with_runtime(
-                    c,
-                    &sc,
-                    Default::default(),
-                    Some(&clock),
-                    Some(&NeverCancel),
-                );
-                if let Some(err) = res.error {
-                    return Err(err_json("runtime", &err.to_string()));
-                }
-                res.values
-            }
-            CompiledQueryInner::Sq(c) => {
-                let sc = decode_to_scalar(input, from_fmt, max_depth)?;
-                let opts = SqRunOptions {
-                    clock: Some(&clock),
-                    cancel: Some(&NeverCancel),
-                    ..Default::default()
-                };
-                eng.eval_compiled_sq_value(c, sc, &opts)
-                    .map(|r| r.values)
-                    .map_err(|e| err_json("runtime", &e.to_string()))?
-            }
-            CompiledQueryInner::Sql(sql) => {
-                let src = sql_table_source(input, from_fmt, max_depth)?;
-                let se = eng.with_primary(src);
-                let plan = se
-                    .compile_sql(sql)
-                    .map_err(|e| err_json("compile", &e.to_string()))?;
-                let res = se
-                    .execute(&plan, &InlineExecutor, &NeverCancel, &clock)
-                    .map_err(|e| err_json("runtime", &e.to_string()))?;
-                res.rows()
-                    .into_iter()
-                    .map(|row| {
-                        ScalarValue::Struct(
-                            plan.output_names
-                                .iter()
-                                .enumerate()
-                                .map(|(i, n)| {
-                                    let k = if n.is_empty() {
-                                        format!("col_{i}")
-                                    } else {
-                                        n.clone()
-                                    };
-                                    (k.into(), row.get(i).cloned().unwrap_or(ScalarValue::Null))
-                                })
-                                .collect(),
-                        )
-                    })
-                    .collect()
-            }
-        };
+        let mut eval_opts = QueryEvalOptions::default();
+        eval_opts.max_depth = Some(resolve_depth(max_depth));
+        eval_opts.max_output_bytes = Some(resolve_cap(max_output_bytes, DEFAULT_MAX_OUTPUT_BYTES));
+        let values = self
+            .inner
+            .eval_bytes(input, from_fmt, &eval_opts, &InlineExecutor, &NeverCancel)
+            .map_err(map_query_err)?;
         let mut wo = WriteOptions::default();
         wo.compact = true;
         encode_scalars(&values, to_fmt, wo, max_output_bytes)
@@ -368,19 +275,27 @@ pub struct CompiledSchema {
 }
 
 fn load_schema_doc(schema: &[u8], dialect: &str) -> Result<(SchemaDoc, bool), JsValue> {
-    let schema = schema.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(schema);
-    let d = match dialect.trim().to_ascii_lowercase().as_str() {
-        "" | "auto" => sniff_schema_dialect(schema, None),
-        other => SchemaDialect::from_name(other).ok_or_else(|| {
-            err_json(
-                "usage",
-                &format!("unsupported schema dialect '{other}' (expected json, ddl, xsd, or dtd)"),
-            )
-        })?,
-    };
-    let doc = load_schema(schema, d, &SchemaLoadOptions::default(), &EmptyResolver)
-        .map_err(|e| err_json("schema", &e.to_string()))?;
-    Ok((doc, d.is_xml()))
+    let dialect_opt = (!dialect.trim().is_empty()).then_some(dialect);
+    let (doc, resolved) = load_schema_auto(
+        schema,
+        dialect_opt,
+        None,
+        &SchemaLoadOptions::default(),
+        &EmptyResolver,
+    )
+    .map_err(|e| {
+        let code = if matches!(
+            &e,
+            SchemaError::InvalidSchema { message, .. }
+                if message.starts_with("unsupported schema dialect")
+        ) {
+            "usage"
+        } else {
+            "schema"
+        };
+        err_json(code, &e.to_string())
+    })?;
+    Ok((doc, resolved.is_xml()))
 }
 
 #[wasm_bindgen]
@@ -402,19 +317,17 @@ impl CompiledSchema {
     ) -> Result<String, JsValue> {
         check_input_cap(input, max_input_bytes)?;
         let fmt = resolve_format_or_sniff(input, format)?;
-        let opts = ValidateOptions::default();
+        let eff_fmt = if self.is_xml { FormatId::Xml } else { fmt };
         let mut scratch = ValidateScratch::default();
-        let rep = if self.is_xml || fmt == FormatId::Xml {
-            validate_xml_bytes(&self.doc, input, &opts, &mut scratch)
-        } else if fmt == FormatId::Json {
-            validate_json_bytes(&self.doc, input, &opts, &mut scratch)
-        } else {
-            let mut wo = WriteOptions::default();
-            wo.compact = true;
-            let json_bytes =
-                stury::convert(input, fmt, FormatId::Json, &wo).map_err(|e| map_stury_err(&e))?;
-            validate_json_bytes(&self.doc, &json_bytes, &opts, &mut scratch)
-        };
+        let rep = validate_bytes(
+            &self.doc,
+            input,
+            eff_fmt,
+            &ValidateOptions::default(),
+            &ReadOptions::default(),
+            &mut scratch,
+            None,
+        );
         Ok(rep.to_json_string())
     }
 }
@@ -679,24 +592,21 @@ pub fn schema_infer_json(
 ) -> Result<String, JsValue> {
     check_input_cap(input, max_input_bytes)?;
     let fmt = resolve_format_or_sniff(input, format)?;
-    let mut inf = SchemaInferrer::new(InferOptions::default());
-    if fmt == FormatId::Json {
-        inf.observe_json(input)
-            .map_err(|e| err_json("parse", &e.to_string()))?;
-    } else if fmt == FormatId::Ndjson {
-        inf.observe_ndjson(input)
-            .map_err(|e| err_json("parse", &e.to_string()))?;
-    } else {
-        let mut wo = WriteOptions::default();
-        wo.compact = true;
-        let json_bytes =
-            stury::convert(input, fmt, FormatId::Json, &wo).map_err(|e| map_stury_err(&e))?;
-        inf.observe_json(&json_bytes)
-            .map_err(|e| err_json("parse", &e.to_string()))?;
-    }
-    let doc = inf
-        .finish()
-        .map_err(|e| err_json("schema", &e.to_string()))?;
+    let doc = infer_bytes(
+        input,
+        fmt,
+        InferOptions::default(),
+        &ReadOptions::default(),
+        None,
+    )
+    .map_err(|e| {
+        let code = if matches!(e, SchemaError::Syntax { .. }) {
+            "parse"
+        } else {
+            "schema"
+        };
+        err_json(code, &e.to_string())
+    })?;
     codegen_emit(
         &doc,
         CodegenTarget::JsonSchema202012,
@@ -768,13 +678,15 @@ pub fn schema_diff_json(
             )
         })?
     };
-    let rep = analyze_impact(&old_doc, &new_doc, compat, &SubsumptionOptions::default());
-    Ok(rep.to_json_string(None))
+    let rep =
+        analyze_impact_with_subsumption(&old_doc, &new_doc, compat, &SubsumptionOptions::default());
+    Ok(rep.report.to_json_string(None))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{SchemaDialect, load_schema_doc, sniff_schema_dialect};
+    use super::load_schema_doc;
+    use stury::ops::schema::{SchemaDialect, sniff_schema_dialect};
 
     #[test]
     fn sniff_schema_dialect_strips_bom_and_comments() {

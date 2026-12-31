@@ -1687,50 +1687,44 @@ fn fold_child_flags(
     Ok((n, ab))
 }
 
-/// Attempts to lower a single non-`And` arena conjunct into a [`ScanPredicate`].
-fn try_lower_arena_conjunct(arena: &ExprArena, id: ExprId) -> Option<ScanPredicate> {
-    let pred = |col: ColId, op| {
-        Some(ScanPredicate {
-            col: col.0 as usize,
-            op,
-        })
-    };
+/// Lowers a single non-`And` arena conjunct targeting an arbitrary caller-extracted target `T`
+/// (e.g., a bare [`ColId`] or a `(col, path)` pair for cross-embed pushdown).
+pub(crate) fn try_lower_arena_conjunct_target<T: PartialEq>(
+    arena: &ExprArena,
+    id: ExprId,
+    target_of: &impl Fn(&ExprArena, ExprId) -> Option<T>,
+) -> Option<(T, PredicateOp)> {
     match arena.node(id)? {
         ExprNode::Binary(BinaryOp::Or, lhs, rhs) => {
-            let (mut branches, mut col, mut stack) = (Vec::new(), None, alloc::vec![rhs, lhs]);
+            let (mut branches, mut target, mut stack) = (Vec::new(), None, alloc::vec![rhs, lhs]);
             while let Some(cur) = stack.pop() {
                 if let Some(ExprNode::Binary(BinaryOp::Or, l, r)) = arena.node(cur) {
                     stack.extend_from_slice(&[r, l]);
                     continue;
                 }
-                let p = try_lower_arena_conjunct(arena, cur)?;
-                if matches!(p.op, PredicateOp::IsNull | PredicateOp::Or(_))
-                    || col.is_some_and(|c| c != p.col)
+                let (t, op) = try_lower_arena_conjunct_target(arena, cur, target_of)?;
+                if matches!(op, PredicateOp::IsNull | PredicateOp::Or(_))
+                    || target.as_ref().is_some_and(|prev| prev != &t)
                 {
                     return None;
                 }
-                col = Some(p.col);
-                branches.push(p.op);
+                target = Some(t);
+                branches.push(op);
             }
-            Some(ScanPredicate {
-                col: col?,
-                op: PredicateOp::Or(branches),
-            })
+            Some((target?, PredicateOp::Or(branches)))
         }
-        ExprNode::Binary(op, lhs, rhs) => match (arena.node(lhs)?, arena.node(rhs)?) {
-            (ExprNode::Col(col), ExprNode::Lit(li)) => pred(
-                col,
-                PredicateOp::Cmp(op.to_cmp_op()?, arena.lit(li)?.clone()),
-            ),
-            (ExprNode::Lit(li), ExprNode::Col(col)) => pred(
-                col,
-                PredicateOp::Cmp(op.flip_cmp()?, arena.lit(li)?.clone()),
-            ),
-            _ => None,
-        },
+        ExprNode::Binary(op, lhs, rhs) => {
+            if let (Some(t), Some(v)) = (target_of(arena, lhs), arena.lit_of(rhs)) {
+                Some((t, PredicateOp::Cmp(op.to_cmp_op()?, v.clone())))
+            } else if let (Some(v), Some(t)) = (arena.lit_of(lhs), target_of(arena, rhs)) {
+                Some((t, PredicateOp::Cmp(op.flip_cmp()?, v.clone())))
+            } else {
+                None
+            }
+        }
         ExprNode::Call(bi @ (BuiltinId::StartsWith | BuiltinId::Like), s, 2) => {
             let args = arena.args(s, 2);
-            let col = arena.col_of(args[0])?;
+            let t = target_of(arena, args[0])?;
             let ScalarValue::Utf8(pat) = arena.lit_of(args[1])? else {
                 return None;
             };
@@ -1739,36 +1733,45 @@ fn try_lower_arena_conjunct(arena: &ExprArena, id: ExprId) -> Option<ScanPredica
             } else {
                 pat.strip_suffix('%').filter(|p| !p.contains(['%', '_']))?
             };
-            pred(col, PredicateOp::Prefix(String::from(pfx)))
+            Some((t, PredicateOp::Prefix(String::from(pfx))))
         }
-        ExprNode::Between(arg, lo, hi, lo_inclusive, hi_inclusive) => pred(
-            arena.col_of(arg)?,
+        ExprNode::Between(arg, lo, hi, lo_inclusive, hi_inclusive) => Some((
+            target_of(arena, arg)?,
             PredicateOp::Between {
                 lo: arena.lit_of(lo)?.clone(),
                 hi: arena.lit_of(hi)?.clone(),
                 lo_inclusive,
                 hi_inclusive,
             },
-        ),
+        )),
         ExprNode::InList(arg, s, n) => {
-            let col = arena.col_of(arg)?;
+            let t = target_of(arena, arg)?;
             let vals = arena
                 .args(s, n)
                 .iter()
                 .map(|&item| arena.lit_of(item).cloned())
                 .collect::<Option<Vec<_>>>()?;
-            pred(col, PredicateOp::InList(vals))
+            Some((t, PredicateOp::InList(vals)))
         }
-        ExprNode::Unary(op @ (UnaryOp::IsNull | UnaryOp::IsNotNull), arg) => pred(
-            arena.col_of(arg)?,
+        ExprNode::Unary(op @ (UnaryOp::IsNull | UnaryOp::IsNotNull), arg) => Some((
+            target_of(arena, arg)?,
             if op == UnaryOp::IsNull {
                 PredicateOp::IsNull
             } else {
                 PredicateOp::IsNotNull
             },
-        ),
+        )),
         _ => None,
     }
+}
+
+/// Attempts to lower a single non-`And` arena conjunct into a [`ScanPredicate`].
+fn try_lower_arena_conjunct(arena: &ExprArena, id: ExprId) -> Option<ScanPredicate> {
+    let (col, op) = try_lower_arena_conjunct_target(arena, id, &|a, e| a.col_of(e))?;
+    Some(ScanPredicate {
+        col: col.0 as usize,
+        op,
+    })
 }
 
 /// Returns `true` if `scalar` can be handled natively by SQL 3VL [`ScanPredicate`] evaluation

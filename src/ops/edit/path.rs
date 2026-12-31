@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+use alloc::string::{String, ToString as _};
 use alloc::vec::Vec;
 
 use crate::model::cst::driver::{CstEditDriver, UnshareEvent};
@@ -18,6 +19,90 @@ pub enum EditTarget<'a> {
     Node(ChildId),
     /// Logical path from the document root value.
     Path(&'a [EditStep<'a>]),
+}
+
+/// Owned RFC 6901 JSON Pointer path segment convertible into borrowed [`EditStep`] slices.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OwnedStep {
+    /// Object or mapping key segment.
+    Key(String),
+    /// Non-negative array index segment.
+    Index(usize),
+}
+
+/// Parses an RFC 6901 JSON Pointer (`""` or `"/..."`) into owned path segments.
+///
+/// Returns [`EditError::InvalidTarget`] if `ptr_str` is neither empty nor `/`-prefixed or
+/// contains an invalid RFC 6901 `~` escape sequence.
+pub fn parse_json_pointer(ptr_str: &str) -> Result<Vec<OwnedStep>, EditError> {
+    if !ptr_str.is_empty() && !ptr_str.starts_with('/') {
+        return Err(EditError::InvalidTarget);
+    }
+    let segs = crate::model::pointer::parse_segments(ptr_str).ok_or(EditError::InvalidTarget)?;
+    Ok(segs
+        .into_iter()
+        .map(|s| match crate::model::pointer::parse_array_index(&s) {
+            Some(idx) => OwnedStep::Index(idx),
+            None => OwnedStep::Key(s),
+        })
+        .collect())
+}
+
+/// Converts owned pointer segments into borrowed [`EditStep`]s.
+#[must_use]
+pub fn as_edit_steps(owned: &[OwnedStep]) -> Vec<EditStep<'_>> {
+    owned
+        .iter()
+        .map(|s| match s {
+            OwnedStep::Key(k) => EditStep::Key(k.as_str()),
+            OwnedStep::Index(i) => EditStep::Index(*i),
+        })
+        .collect()
+}
+
+fn as_key_only_steps<'a>(owned: &'a [OwnedStep], key_bufs: &'a [String]) -> Vec<EditStep<'a>> {
+    owned
+        .iter()
+        .zip(key_bufs.iter())
+        .map(|(s, kb)| match s {
+            OwnedStep::Key(k) => EditStep::Key(k.as_str()),
+            OwnedStep::Index(_) => EditStep::Key(kb.as_str()),
+        })
+        .collect()
+}
+
+/// Runs an edit operation along already-parsed RFC 6901 JSON Pointer steps, retrying with numeric
+/// segments treated as string object keys (e.g. `{"0": {}}` via `"/0"`) when the index-typed path
+/// fails.
+pub fn with_owned_pointer_retry<T>(
+    owned: &[OwnedStep],
+    mut op: impl FnMut(&[EditStep<'_>]) -> Result<T, EditError>,
+) -> Result<T, EditError> {
+    let steps = as_edit_steps(owned);
+    match op(&steps) {
+        Ok(v) => Ok(v),
+        Err(err) if owned.iter().any(|s| matches!(s, OwnedStep::Index(_))) => {
+            let key_bufs: Vec<String> = owned
+                .iter()
+                .map(|s| match s {
+                    OwnedStep::Index(i) => i.to_string(),
+                    OwnedStep::Key(_) => String::new(),
+                })
+                .collect();
+            let ksteps = as_key_only_steps(owned, &key_bufs);
+            op(&ksteps).map_err(|_| err)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Parses an RFC 6901 JSON Pointer and runs `op` via [`with_owned_pointer_retry`].
+pub fn with_pointer_retry<T>(
+    ptr_str: &str,
+    op: impl FnMut(&[EditStep<'_>]) -> Result<T, EditError>,
+) -> Result<T, EditError> {
+    let owned = parse_json_pointer(ptr_str)?;
+    with_owned_pointer_retry(&owned, op)
 }
 
 /// Returns `true` if `nid` is live and reachable from `tree.root()`.

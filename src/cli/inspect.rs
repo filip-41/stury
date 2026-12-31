@@ -1,25 +1,31 @@
-//! Zero-scan `stury inspect [FILE...]` subcommand reporting O(1) container metadata,
-//! schema, compression, encoding, and sniffer diagnostics across all formats.
+//! Zero-scan `stury inspect [FILE...]` subcommand and shared `serve`/`mcp` shape inspection.
 
 #![forbid(unsafe_code)]
 
 use std::io::{self, IsTerminal};
+use std::sync::Arc;
 
+use stury::host::{CancelToken, ReadAt};
 use stury::model::columnar::ScalarValue;
+use stury::model::format::FormatId;
 pub(crate) use stury::ops::inspect::format_logical_type_inspect as logical_type_str;
 use stury::ops::inspect::{
     InspectError, InspectOptions, InspectScalarStyle, format_has_detail, inspect_header,
     inspect_read_at,
 };
+#[cfg(not(target_family = "wasm"))]
+use stury::ops::inspect::{inspect_bytes, inspect_scalar_shape};
 
 use super::args::CliOptions;
 use super::cancel;
 use super::config::{ProjectConfig, resolve_opt_for_file};
 use super::diag::CliError as E;
 use super::input::{
-    Res, emit_scalar_report, input_files, into_ra, map_source_err, read_opts_from_cli,
+    Res, emit_scalar_report, input_files, into_ra, map_source_err, read_opts_from_cli, ss, su,
 };
 use super::io::open_input_cli;
+
+const CSV_EXACT_LEN_MAX_BYTES: u64 = 32 * 1024;
 
 fn map_inspect_err(name: &str, err: InspectError) -> E {
     match err {
@@ -32,6 +38,49 @@ fn map_inspect_err(name: &str, err: InspectError) -> E {
     }
 }
 
+fn augment_tabular_shape(
+    sv: &mut ScalarValue,
+    fmt: FormatId,
+    small_csv: Option<&[u8]>,
+    o: &CliOptions,
+) {
+    let ScalarValue::Struct(fs) = sv else { return };
+    if let Some(n) = fs.iter().find_map(|(k, v)| match (k.as_ref(), v) {
+        ("rows", ScalarValue::UInt64(n)) => Some(*n),
+        _ => None,
+    }) {
+        fs.extend([ss("root_kind", "array"), su("len", n)]);
+    } else if matches!(fmt, FormatId::Csv | FormatId::Tsv) {
+        fs.push(ss("root_kind", "array"));
+        if let Some(b) = small_csv
+            && let Ok((ScalarValue::List(rows), _)) = super::eval::decode_doc_bytes(b, fmt, o)
+        {
+            fs.push(su("len", rows.len() as u64));
+        }
+    }
+}
+
+fn inspect_detail_ra(
+    ra: Arc<dyn ReadAt>,
+    fmt: FormatId,
+    iopts: &InspectOptions,
+    augment: Option<&CliOptions>,
+    tok: &dyn CancelToken,
+) -> Result<ScalarValue, InspectError> {
+    let mut sv = inspect_read_at(Arc::clone(&ra), fmt, iopts, InspectScalarStyle::Full, tok)?;
+    if let Some(o) = augment {
+        let small = (matches!(fmt, FormatId::Csv | FormatId::Tsv)
+            && ra.len() <= CSV_EXACT_LEN_MAX_BYTES)
+            .then(|| {
+                let mut buf = vec![0u8; ra.len() as usize];
+                (buf.is_empty() || ra.read_exact_at(0, &mut buf).is_ok()).then_some(buf)
+            })
+            .flatten();
+        augment_tabular_shape(&mut sv, fmt, small.as_deref(), o);
+    }
+    Ok(sv)
+}
+
 fn inspect_one(fp: Option<&str>, o: &CliOptions) -> Result<ScalarValue, E> {
     cancel::check_cancelled()?;
     if let Some(path) = fp
@@ -40,15 +89,12 @@ fn inspect_one(fp: Option<&str>, o: &CliOptions) -> Result<ScalarValue, E> {
         return super::db::inspect_dbsty(path);
     }
     let mut src = open_input_cli(fp, o)?;
-    let name = src.name().to_owned();
-    let byte_len = src.byte_len();
-    let comp = src.compression();
+    let (name, byte_len, comp) = (src.name().to_owned(), src.byte_len(), src.compression());
     let fmt = src.detect_format(o.from, fp);
-    let sniff = src.sniff_info().cloned();
     let iopts = InspectOptions {
         read: read_opts_from_cli(o)?,
         compression: Some(comp),
-        sniff,
+        sniff: src.sniff_info().cloned(),
         file_label: Some(name.clone()),
         max_bytes: o.max_memory,
         omit_bytes: byte_len.is_none(),
@@ -62,8 +108,7 @@ fn inspect_one(fp: Option<&str>, o: &CliOptions) -> Result<ScalarValue, E> {
         ));
     }
     let ra = into_ra(src, o.max_memory)?;
-    inspect_read_at(ra, fmt, &iopts, InspectScalarStyle::Full, cancel::token())
-        .map_err(|e| map_inspect_err(&name, e))
+    inspect_detail_ra(ra, fmt, &iopts, None, cancel::token()).map_err(|e| map_inspect_err(&name, e))
 }
 
 pub(crate) fn run_inspect(o: &CliOptions, cfg: Option<&ProjectConfig>) -> Res {
@@ -77,10 +122,72 @@ pub(crate) fn run_inspect(o: &CliOptions, cfg: Option<&ProjectConfig>) -> Res {
     }
     let vals: Vec<ScalarValue> = input_files(o)
         .into_iter()
-        .map(|fp| {
-            let eff = resolve_opt_for_file(o, cfg, fp);
-            inspect_one(fp, &eff)
-        })
+        .map(|fp| inspect_one(fp, &resolve_opt_for_file(o, cfg, fp)))
         .collect::<Result<_, _>>()?;
     emit_scalar_report(o, &vals)
+}
+
+#[cfg(not(target_family = "wasm"))]
+pub(crate) enum InspectShapeError {
+    Cancelled,
+    Message(String),
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn map_shape_err(err: InspectError) -> InspectShapeError {
+    match err {
+        InspectError::Cancelled => InspectShapeError::Cancelled,
+        other => InspectShapeError::Message(other.to_string()),
+    }
+}
+
+/// Shared inspect helper for inline bytes used by `serve`/`mcp`.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn inspect_bytes_shape(
+    raw: &[u8],
+    fmt: FormatId,
+    iopts: &InspectOptions,
+    o: &CliOptions,
+    tok: &dyn CancelToken,
+) -> Result<ScalarValue, InspectShapeError> {
+    if format_has_detail(fmt) {
+        let mut sv =
+            inspect_bytes(raw, fmt, iopts, InspectScalarStyle::Full, tok).map_err(map_shape_err)?;
+        let small = (matches!(fmt, FormatId::Csv | FormatId::Tsv)
+            && (raw.len() as u64) <= CSV_EXACT_LEN_MAX_BYTES)
+            .then_some(raw);
+        augment_tabular_shape(&mut sv, fmt, small, o);
+        return Ok(sv);
+    }
+    let (sc, _) = super::eval::decode_doc_bytes(raw, fmt, o).map_err(InspectShapeError::Message)?;
+    Ok(inspect_scalar_shape(&sc, fmt, raw.len() as u64))
+}
+
+/// Shared inspect helper for random-access files used by `serve`/`mcp`.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn inspect_read_at_shape(
+    ra: Arc<dyn ReadAt>,
+    label: &str,
+    fmt: FormatId,
+    iopts: &InspectOptions,
+    max_file_bytes: usize,
+    o: &CliOptions,
+    tok: &dyn CancelToken,
+) -> Result<ScalarValue, InspectShapeError> {
+    if format_has_detail(fmt) {
+        return inspect_detail_ra(ra, fmt, iopts, Some(o), tok).map_err(map_shape_err);
+    }
+    if ra.len() > max_file_bytes as u64 {
+        return Err(InspectShapeError::Message(format!(
+            "file '{label}' exceeds max file size ({max_file_bytes} bytes)"
+        )));
+    }
+    let len = usize::try_from(ra.len())
+        .map_err(|_| InspectShapeError::Message(String::from("file exceeds addressable memory")))?;
+    let mut raw = vec![0u8; len];
+    if len > 0 {
+        ra.read_exact_at(0, &mut raw)
+            .map_err(|e| InspectShapeError::Message(e.to_string()))?;
+    }
+    inspect_bytes_shape(&raw, fmt, iopts, o, tok)
 }

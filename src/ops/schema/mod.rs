@@ -17,6 +17,8 @@ use core::fmt;
 #[cfg(feature = "schema-tools")]
 #[doc(hidden)]
 pub mod codegen;
+/// Unified multi-format schema loading, validation, inference, and impact-analysis driver.
+pub mod driver;
 // Schema evolution impact analyzer and phased SQL migration planner.
 #[cfg(all(feature = "schema-tools", feature = "cst"))]
 mod impact;

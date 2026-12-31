@@ -266,64 +266,6 @@ fn is_compound_type(ty: &CodegenType) -> bool {
         T::Nullable(_) | T::Array(_) | T::Tuple(_) | T::Map(_) | T::Union(_)
     )
 }
-fn visit_doc_children(doc: &SchemaDoc, id: SchemaNodeId, mut f: impl FnMut(SchemaNodeId)) {
-    match doc.constraint(id) {
-        Constraint::Object(s) => {
-            for p in &s.props {
-                f(p.schema);
-            }
-            for p in &s.pattern_props {
-                f(p.schema);
-            }
-            for c in [s.property_names, s.additional_props, s.unevaluated_props]
-                .into_iter()
-                .flatten()
-            {
-                f(c);
-            }
-            for ds in &s.dep_schemas {
-                f(ds.schema);
-            }
-        }
-        Constraint::Array(s) => {
-            for &c in doc.prefix_items(s) {
-                f(c);
-            }
-            for c in [s.items, s.contains, s.unevaluated_items]
-                .into_iter()
-                .flatten()
-            {
-                f(c);
-            }
-        }
-        Constraint::AllOf(l) | Constraint::AnyOf(l) | Constraint::OneOf(l) => {
-            for &c in l {
-                f(c);
-            }
-        }
-        Constraint::Not(inner) => f(inner),
-        Constraint::IfThenElse {
-            cond,
-            then_id,
-            else_id,
-        } => {
-            f(cond);
-            if let Some(c) = then_id {
-                f(c);
-            }
-            if let Some(c) = else_id {
-                f(c);
-            }
-        }
-        Constraint::XsdElement(el) => f(el.default_type),
-        Constraint::XsdSimple(xs) => {
-            if let Some(c) = xs.facets {
-                f(c);
-            }
-        }
-        _ => {}
-    }
-}
 fn compute_in_degrees(doc: &SchemaDoc) -> BTreeMap<SchemaNodeId, usize> {
     let root_id = doc.deref(doc.root, true);
     let mut in_deg = BTreeMap::new();
@@ -333,7 +275,7 @@ fn compute_in_degrees(doc: &SchemaDoc) -> BTreeMap<SchemaNodeId, usize> {
         if !visited.insert(u) {
             continue;
         }
-        visit_doc_children(doc, u, |raw_c| {
+        doc.for_each_child(u, |raw_c| {
             let c = doc.deref(raw_c, true);
             *in_deg.entry(c).or_insert(0) += 1;
             if !visited.contains(&c) {
@@ -586,47 +528,6 @@ impl Lowerer<'_> {
         }
         Ok(wrap_null(mask, T::Array(Box::new(rest_ty(self)?))))
     }
-    fn collect_all_of_objects(
-        &self,
-        list: &[SchemaNodeId],
-        seen: &mut BTreeSet<SchemaNodeId>,
-        merged: &mut BTreeMap<String, (SchemaNodeId, bool)>,
-        all_req: &mut BTreeSet<String>,
-        add_props: &mut Option<SchemaNodeId>,
-        add_false: &mut bool,
-    ) {
-        for &cid in list {
-            let dc = self.doc.deref(cid, true);
-            if !seen.insert(dc) {
-                continue;
-            }
-            match self.doc.constraint(dc) {
-                Constraint::Object(obj) => {
-                    for &rs in &obj.required {
-                        if let Some(k) = self.doc.sym(rs) {
-                            all_req.insert(k.into());
-                        }
-                    }
-                    for p in &obj.props {
-                        if let Some(k) = self.doc.sym(p.name) {
-                            merged.entry(k.into()).or_insert((p.schema, false));
-                        }
-                    }
-                    if let Some(aid) = obj.additional_props {
-                        if is_false(self.doc, aid) {
-                            *add_false = true;
-                        } else if add_props.is_none() {
-                            *add_props = Some(aid);
-                        }
-                    }
-                }
-                Constraint::AllOf(sub) => {
-                    self.collect_all_of_objects(sub, seen, merged, all_req, add_props, add_false);
-                }
-                _ => {}
-            }
-        }
-    }
     fn lower_all_of(
         &mut self,
         id: SchemaNodeId,
@@ -634,25 +535,27 @@ impl Lowerer<'_> {
         hint: &str,
         exp: bool,
     ) -> Res<CodegenType> {
-        let (mut merged, mut all_req, mut seen) =
-            (BTreeMap::new(), BTreeSet::new(), BTreeSet::new());
-        let (mut add_props, mut add_false) = (None, false);
-        seen.insert(id);
-        self.collect_all_of_objects(
-            list,
-            &mut seen,
-            &mut merged,
-            &mut all_req,
-            &mut add_props,
-            &mut add_false,
-        );
-        for k in &all_req {
-            if let Some(e) = merged.get_mut(k) {
-                e.1 = true;
-            } else {
-                merged.insert(k.clone(), (SchemaNodeId::NONE, true));
+        let Ok(collected) =
+            self.doc
+                .collect_all_of_object_props(Some(id), list, None, false, || {
+                    Ok::<(), core::convert::Infallible>(())
+                });
+        let mut merged = BTreeMap::new();
+        for (sym, schema) in collected.props {
+            if let Some(k) = self.doc.sym(sym) {
+                merged.entry(String::from(k)).or_insert((schema, false));
             }
         }
+        for sym in collected.required {
+            if let Some(k) = self.doc.sym(sym) {
+                if let Some(e) = merged.get_mut(k) {
+                    e.1 = true;
+                } else {
+                    merged.insert(String::from(k), (SchemaNodeId::NONE, true));
+                }
+            }
+        }
+        let (add_props, add_false) = (collected.additional_props, collected.additional_false);
         if merged.is_empty() {
             if !add_false && let Some(aid) = add_props {
                 let v = self.lower_child(aid, &format!("{hint}Value"))?;
@@ -1697,11 +1600,13 @@ fn common_sql_enum_type(types: &[&'static str]) -> Option<&'static str> {
 }
 fn sql_col_type_and_checks(doc: &SchemaDoc, id: SchemaNodeId, col: &str) -> (String, Vec<String>) {
     let mut checks = Vec::new();
-    let Some(node) = doc.node(id) else {
+    if doc.node(id).is_none() {
         return ("JSON".into(), checks);
-    };
+    }
     let ty = match doc.constraint(id) {
-        Constraint::TypeOnly(m) => sql_type_from_ir(&lower_type_mask(m)),
+        Constraint::TypeOnly(_) | Constraint::Binary(_) => {
+            doc.infer_sql_type(id, "JSON", true, true)
+        }
         Constraint::Numeric(s) => {
             for (bd, excl, op) in [
                 (s.min, s.min_exclusive, (">", ">=")),
@@ -1711,16 +1616,15 @@ fn sql_col_type_and_checks(doc: &SchemaDoc, id: SchemaNodeId, col: &str) -> (Str
                     checks.push(format!("{col} {} {v}", if excl { op.0 } else { op.1 }));
                 }
             }
-            sql_type_from_ir(&lower_numeric(node.types, s))
+            doc.infer_sql_type(id, "JSON", true, true)
         }
         Constraint::String(s) => {
-            let ty = sql_type_from_ir(&lower_string(node.types, s));
+            let ty = doc.infer_sql_type(id, "JSON", true, true);
             if s.min_len_chars > 0 && (ty == "TEXT" || ty.starts_with("VARCHAR(")) {
                 checks.push(format!("LENGTH({col}) >= {}", s.min_len_chars));
             }
             ty
         }
-        Constraint::Binary(_) => "BYTEA".into(),
         Constraint::Const(SchemaLiteral::Null) => {
             checks.push(format!("{col} IS NULL"));
             "TEXT".into()
@@ -1838,9 +1742,19 @@ fn fmt_jseq(open: char, close: char, items: &[String], ind: &str, lvl: usize) ->
     let _ = write!(out, "{pad}{close}");
     out
 }
-fn fmt_jobj(m: &JMap, ind: &str, lvl: usize) -> String {
-    let items: Vec<String> = m.iter().map(|(k, v)| format!("{}: {v}", qstr(k))).collect();
+fn fmt_jpairs<K: AsRef<str>, V: AsRef<str>>(
+    pairs: impl IntoIterator<Item = (K, V)>,
+    ind: &str,
+    lvl: usize,
+) -> String {
+    let items: Vec<String> = pairs
+        .into_iter()
+        .map(|(k, v)| format!("{}: {}", qstr(k.as_ref()), v.as_ref()))
+        .collect();
     fmt_jseq('{', '}', &items, ind, lvl)
+}
+fn fmt_jobj(m: &JMap, ind: &str, lvl: usize) -> String {
+    fmt_jpairs(m, ind, lvl)
 }
 fn emit_json_schema_202012(doc: &SchemaDoc, opts: &CodegenOptions) -> Res<String> {
     let root_id = doc.deref(doc.root, true);
@@ -2677,14 +2591,6 @@ impl<'a> AvroEmitter<'a> {
         }
     }
 
-    fn fmt_pairs(&self, pairs: &[(&str, String)], lvl: usize) -> String {
-        let items: Vec<String> = pairs
-            .iter()
-            .map(|(k, v)| format!("{}: {v}", qstr(k)))
-            .collect();
-        fmt_jseq('{', '}', &items, self.ind, lvl)
-    }
-
     fn collect_union_branches(
         &mut self,
         ty: &CodegenType,
@@ -2829,13 +2735,14 @@ impl<'a> AvroEmitter<'a> {
             T::Decimal { precision, scale } => take("bytes").then(|| {
                 let p = precision.unwrap_or(38).clamp(1, 38);
                 let s = scale.unwrap_or(0).min(p);
-                self.fmt_pairs(
-                    &[
+                fmt_jpairs(
+                    [
                         ("type", qstr("bytes")),
                         ("logicalType", qstr("decimal")),
                         ("precision", format!("{p}")),
                         ("scale", format!("{s}")),
                     ],
+                    self.ind,
                     lvl,
                 )
             }),
@@ -2857,12 +2764,16 @@ impl<'a> AvroEmitter<'a> {
                     _ => unreachable!(),
                 };
                 take(base).then(|| {
-                    self.fmt_pairs(&[("type", qstr(base)), ("logicalType", qstr(logical))], lvl)
+                    fmt_jpairs(
+                        [("type", qstr(base)), ("logicalType", qstr(logical))],
+                        self.ind,
+                        lvl,
+                    )
                 })
             }
             T::Array(elem) => take("array").then(|| {
                 let items = self.emit_type(elem, lvl + 1, depth + 1);
-                self.fmt_pairs(&[("type", qstr("array")), ("items", items)], lvl)
+                fmt_jpairs([("type", qstr("array")), ("items", items)], self.ind, lvl)
             }),
             T::Tuple(elems) => take("array").then(|| {
                 let items = match elems.as_slice() {
@@ -2875,11 +2786,11 @@ impl<'a> AvroEmitter<'a> {
                         depth + 1,
                     ),
                 };
-                self.fmt_pairs(&[("type", qstr("array")), ("items", items)], lvl)
+                fmt_jpairs([("type", qstr("array")), ("items", items)], self.ind, lvl)
             }),
             T::Map(val) => take("map").then(|| {
                 let values = self.emit_type(val, lvl + 1, depth + 1);
-                self.fmt_pairs(&[("type", qstr("map")), ("values", values)], lvl)
+                fmt_jpairs([("type", qstr("map")), ("values", values)], self.ind, lvl)
             }),
             T::Named { name, .. } => {
                 let aname = avro_ident(name, "Record", true);
@@ -2914,7 +2825,7 @@ impl<'a> AvroEmitter<'a> {
                             if !f.required {
                                 fpairs.push(("default", String::from("null")));
                             }
-                            fitems.push(self.fmt_pairs(&fpairs, lvl + 2));
+                            fitems.push(fmt_jpairs(fpairs, self.ind, lvl + 2));
                         }
                         if let Some(add) = additional {
                             let fname = unique_name("extra", &mut used_fields);
@@ -2924,12 +2835,13 @@ impl<'a> AvroEmitter<'a> {
                                 lvl + 3,
                                 depth + 1,
                             );
-                            fitems.push(self.fmt_pairs(
-                                &[
+                            fitems.push(fmt_jpairs(
+                                [
                                     ("name", qstr(&fname)),
                                     ("type", ftype),
                                     ("default", String::from("null")),
                                 ],
+                                self.ind,
                                 lvl + 2,
                             ));
                         }
@@ -2938,7 +2850,7 @@ impl<'a> AvroEmitter<'a> {
                             rpairs.push(("doc", qstr(d)));
                         }
                         rpairs.push(("fields", fmt_jseq('[', ']', &fitems, self.ind, lvl + 1)));
-                        self.fmt_pairs(&rpairs, lvl)
+                        fmt_jpairs(rpairs, self.ind, lvl)
                     }),
                     Some(D::StringEnum {
                         values,
@@ -2962,7 +2874,7 @@ impl<'a> AvroEmitter<'a> {
                             epairs.push(("doc", qstr(d)));
                         }
                         epairs.push(("symbols", fmt_jseq('[', ']', &syms, self.ind, lvl + 1)));
-                        self.fmt_pairs(&epairs, lvl)
+                        fmt_jpairs(epairs, self.ind, lvl)
                     }),
                     _ => prim(&mut take, "string"),
                 }

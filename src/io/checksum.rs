@@ -463,6 +463,54 @@ pub fn xxh64_seed0_fast(data: &[u8]) -> u64 {
     xxh64_seed0(data)
 }
 
+/// Computes the Parquet / `.sty` wire-compatible little-endian `xxh64(seed = 0)` hash of a typed
+/// [`crate::model::columnar::ScalarValue`], returning `None` for unsupported or mismatched types.
+#[cfg(feature = "__columnar")]
+#[allow(dead_code)]
+#[must_use]
+pub(crate) fn hash_scalar_xxh64_parquet_le(
+    val: &crate::model::columnar::ScalarValue,
+    ty: &crate::model::columnar::LogicalType,
+) -> Option<u64> {
+    use crate::model::columnar::{LogicalType, ScalarValue};
+
+    let h32 = |v: i32| Some(xxh64_seed0(&v.to_le_bytes()));
+    let h64 = |v: u64| Some(xxh64_seed0(&v.to_le_bytes()));
+    match (ty.unwrap_dict(), val) {
+        (LogicalType::Bool, ScalarValue::Bool(b)) => Some(xxh64_seed0(&[u8::from(*b)])),
+        (LogicalType::Int32, ScalarValue::Int32(x))
+        | (LogicalType::Date32, ScalarValue::Date32(x)) => h32(*x),
+        (LogicalType::Int32, ScalarValue::Int64(x)) => i32::try_from(*x).ok().and_then(h32),
+        (LogicalType::Int64, ScalarValue::Int64(x)) => h64(*x as u64),
+        (LogicalType::Int64, ScalarValue::Int32(x)) => h64(i64::from(*x) as u64),
+        (LogicalType::UInt64, ScalarValue::UInt64(x)) => h64(*x),
+        (LogicalType::UInt64, ScalarValue::Int64(x)) => u64::try_from(*x).ok().and_then(h64),
+        (LogicalType::UInt64, ScalarValue::Int32(x)) => u64::try_from(*x).ok().and_then(h64),
+        (
+            LogicalType::Timestamp64 { unit, .. },
+            ScalarValue::Timestamp64 {
+                ticks, unit: su, ..
+            },
+        ) if su == unit => h64(*ticks as u64),
+        (LogicalType::Float64, ScalarValue::Float64(x)) if !x.is_nan() => {
+            h64((if *x == 0.0 { 0.0f64 } else { *x }).to_bits())
+        }
+        (
+            LogicalType::Decimal { precision, scale },
+            ScalarValue::Decimal128 {
+                value, scale: ss, ..
+            },
+        ) if ss == scale => match *precision {
+            0..=9 => i32::try_from(*value).ok().and_then(h32),
+            10..=18 => i64::try_from(*value).ok().and_then(|v| h64(v as u64)),
+            _ => Some(xxh64_seed0(&value.to_le_bytes())),
+        },
+        (LogicalType::Utf8, ScalarValue::Utf8(s)) => Some(xxh64_seed0(s.as_bytes())),
+        (LogicalType::Binary, ScalarValue::Binary(b)) => Some(xxh64_seed0(b.as_slice())),
+        _ => None,
+    }
+}
+
 #[rustfmt::skip]
 const SHA256_K: [u32; 64] = [
     0x428a_2f98, 0x7137_4491, 0xb5c0_fbcf, 0xe9b5_dba5, 0x3956_c25b, 0x59f1_11f1, 0x923f_82a4, 0xab1c_5ed5,

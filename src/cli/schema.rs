@@ -10,7 +10,7 @@ use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
 use stury::engine::EngineError;
-use stury::formats::dispatch::{ReadOptions, for_each_doc_tape, with_doc_tape};
+use stury::formats::dispatch::{ReadOptions, for_each_doc_tape};
 use stury::formats::json::{
     ParseOptions as JsonParseOptions, jcs::canonicalize_json,
     parse_with_options as parse_json_sink_opts,
@@ -25,14 +25,14 @@ use stury::model::{
     node_flags as tape_flags, unescape_json_string_append,
 };
 use stury::ops::schema::codegen::{self, CodegenOptions, CodegenTarget, PythonStyle};
+use stury::ops::schema::driver::{load_schema_auto, validate_bytes as driver_validate_bytes};
 use stury::ops::schema::{
-    CompatMode, CompatVerdict, Decimal128, ExecTier, InferOptions, SchemaDialect, SchemaDoc,
-    SchemaError, SchemaInferrer, SchemaLoadOptions, SchemaResolver, SubsumptionOptions,
+    CompatMode, CompatVerdict, Decimal128, EmptyResolver, ExecTier, InferOptions, SchemaDialect,
+    SchemaDoc, SchemaError, SchemaInferrer, SchemaLoadOptions, SchemaResolver, SubsumptionOptions,
     ValidateOptions, ValidateScratch, ValidationDetail, ValidationReport, ValidationStats,
-    analyze_impact, analyze_json_schema_impact, load_schema, sniff_schema_dialect,
-    validate_batch_named, validate_batch_named_with_cancel, validate_json_bytes,
-    validate_json_bytes_with_cancel, validate_tape, validate_tape_with_cancel,
-    validate_xml_bytes_with_cancel, validate_xml_internal_dtd_with_options_and_cancel,
+    analyze_impact, analyze_json_schema_impact, sniff_schema_dialect, validate_batch_named,
+    validate_batch_named_with_cancel, validate_json_bytes, validate_json_bytes_with_cancel,
+    validate_tape, validate_tape_with_cancel, validate_xml_internal_dtd_with_options_and_cancel,
 };
 
 use super::RunExit;
@@ -993,6 +993,7 @@ fn single_error_report(
     }
 }
 
+#[cfg(test)]
 fn source_error_report(
     fmt: F,
     e: &SourceError,
@@ -1043,56 +1044,47 @@ pub(crate) fn validate_doc_bytes(
     scratch: &mut ValidateScratch,
     cancel: Option<&dyn stury::host::CancelToken>,
 ) -> ValidationReport {
-    let (eff_max_depth, eff_max_nodes) = effective_limits(opts, ro);
-    let mut vo_eff;
-    let vo_use = if eff_max_nodes != opts.max_nodes || eff_max_depth != opts.max_depth {
-        vo_eff = opts.clone();
+    if fmt == F::Json && schema.dialect == SchemaDialect::SqlDdl && is_json_array_root(bytes) {
+        let (eff_max_depth, eff_max_nodes) = effective_limits(opts, ro);
+        let mut vo_eff = opts.clone();
         vo_eff.max_nodes = eff_max_nodes;
         vo_eff.max_depth = eff_max_depth;
-        &vo_eff
-    } else {
-        opts
-    };
-    match fmt {
-        F::Json => {
-            if schema.dialect == SchemaDialect::SqlDdl && is_json_array_root(bytes) {
-                validate_sql_json_array_rows(schema, bytes, vo_use, ro, scratch, cancel, None)
-                    .unwrap_or_else(|msg| {
-                        single_error_report("max-memory", msg, None, ExecTier::Tier1Stream, true)
-                    })
-            } else {
-                validate_json_bytes_with_cancel(schema, bytes, vo_use, scratch, cancel)
-            }
-        }
-        #[cfg(feature = "fmt-xml")]
-        F::Xml => validate_xml_bytes_with_cancel(schema, bytes, vo_use, scratch, cancel),
-        _ => {
-            if cancel.is_some_and(stury::host::CancelToken::is_cancelled) {
-                return cancelled_validation_report();
-            }
-            let mut ro_eff;
-            let ro_use = if eff_max_nodes != ro.max_nodes
-                || Some(eff_max_depth) != ro.max_depth
-                || ro.preserve_facts
-            {
-                ro_eff = ro.clone();
-                ro_eff.max_nodes = eff_max_nodes;
-                ro_eff.max_depth = Some(eff_max_depth);
-                ro_eff.preserve_facts = false;
-                &ro_eff
-            } else {
-                ro
-            };
-            match with_doc_tape::<_, SourceError>(bytes, fmt, ro_use, |tape, _| {
-                Ok(validate_tape_with_cancel(
-                    schema, tape, vo_use, scratch, cancel,
-                ))
-            }) {
-                Ok(rep) => rep,
-                Err(e) => source_error_report(fmt, &e, eff_max_nodes, vo_use, cancel),
-            }
-        }
+        return validate_sql_json_array_rows(schema, bytes, &vo_eff, ro, scratch, cancel, None)
+            .unwrap_or_else(|msg| {
+                single_error_report("max-memory", msg, None, ExecTier::Tier1Stream, true)
+            });
     }
+    driver_validate_bytes(schema, bytes, fmt, opts, ro, scratch, cancel)
+}
+
+fn schema_load_opts(o: &CliOptions) -> SchemaLoadOptions {
+    let mut opts = SchemaLoadOptions::default();
+    opts.dialect = o.schema_draft;
+    opts.assert_format = o.schema_format_assert;
+    if let Some(d) = o.max_depth {
+        opts.max_depth = d;
+    }
+    if let Some(n) = o.max_nodes {
+        opts.max_nodes = n;
+    }
+    opts
+}
+
+/// Shared CLI offline schema loader (`EmptyResolver`) delegating dialect sniffing, BOM stripping,
+/// and compilation to [`stury::ops::schema::driver::load_schema_auto`].
+pub(crate) fn load_offline_schema_bytes(
+    bytes: &[u8],
+    dialect_name: Option<&str>,
+    path_hint: Option<&str>,
+    o: &CliOptions,
+) -> Result<SchemaDoc, SchemaError> {
+    let mut opts = schema_load_opts(o);
+    if dialect_name.is_some() {
+        opts.dialect = None;
+    } else if o.schema_dtd {
+        opts.dialect = Some(SchemaDialect::XmlDtd);
+    }
+    load_schema_auto(bytes, dialect_name, path_hint, &opts, &EmptyResolver).map(|(doc, _)| doc)
 }
 
 struct LoadedRaw {
@@ -1109,24 +1101,14 @@ fn load_schema_raw(path: &str, o: &CliOptions) -> Result<LoadedRaw, E> {
         .filter(|d| !d.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     let resolver = FsResolver::new(dir, o.max_memory, o.schema_file_refs.unwrap_or(true));
-    #[allow(clippy::field_reassign_with_default)]
-    let mut opts = {
-        let mut opts = SchemaLoadOptions::default();
-        opts.dialect = o.schema_draft;
-        opts.base_uri = Some(String::from(FS_BASE_URI));
-        opts.assert_format = o.schema_format_assert;
-        opts.root_name = o.proto_message.clone();
-        opts
-    };
-    if let Some(d) = o.max_depth {
-        opts.max_depth = d;
-    }
-    if let Some(n) = o.max_nodes {
-        opts.max_nodes = n;
+    let mut opts = schema_load_opts(o);
+    opts.base_uri = Some(String::from(FS_BASE_URI));
+    opts.root_name = o.proto_message.clone();
+    if o.schema_dtd {
+        opts.dialect = Some(SchemaDialect::XmlDtd);
     }
     let me = |e: SchemaError| E::usage(format!("stury: {path}: {e}"));
-    let dialect = detect_schema_dialect(path, &raw, o.schema_draft, o.schema_dtd);
-    let doc = load_schema(&raw, dialect, &opts, &resolver).map_err(me)?;
+    let (doc, _) = load_schema_auto(&raw, None, Some(path), &opts, &resolver).map_err(me)?;
     Ok(LoadedRaw {
         doc,
         raw,

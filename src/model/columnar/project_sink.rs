@@ -6,13 +6,14 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::mem::size_of;
 
+use super::builders::ChunkPacker;
 use super::hash::{DEFAULT_HASH_SEED, hash_bytes, mix64};
 use super::parse_num::{
     parse_date32_ymd, parse_decimal128_exact, parse_f64_fast, parse_i64_fast,
     parse_timestamp64_iso8601, scale_decimal128_exact,
 };
 use super::variant::{
-    VARIANT_EMPTY_METADATA, VariantColumn, VariantScalar, VariantSubtreeEncoder, pack_variant_view,
+    VARIANT_EMPTY_METADATA, VariantColumn, VariantScalar, VariantSubtreeEncoder,
     promote_flat_to_variant, variant_enc, write_variant_scalar_inline,
 };
 use super::{
@@ -601,7 +602,7 @@ impl ColumnarProjectState {
                 }
             })
             .collect::<Result<_, _>>()?;
-        let mut var_packs: Vec<(usize, Vec<u8>)> = Vec::new();
+        let mut var_packs: Vec<(usize, ChunkPacker<'src>)> = Vec::new();
         let mut var_tmp = Vec::new();
 
         for (col_idx, row_idx, ps) in self.pending_decode.drain(..) {
@@ -626,27 +627,30 @@ impl ColumnarProjectState {
                         variant_enc::encode_str(&mut var_tmp, slice);
                         &var_tmp
                     };
-                    let pack =
-                        if let Some((_, p)) = var_packs.iter_mut().find(|(ci, _)| *ci == col_idx) {
-                            p
-                        } else {
-                            var_packs.push((col_idx, Vec::new()));
-                            &mut var_packs.last_mut().unwrap().1
-                        };
-                    vc.values[row_idx] = pack_variant_view(payload, pack, &mut vc.buffers, budget)
-                        .ok_or(ParseErrorKind::OutOfMemory)?;
+                    let packer = if let Some((_, p)) =
+                        var_packs.iter_mut().find(|(ci, _)| *ci == col_idx)
+                    {
+                        p
+                    } else {
+                        let bufs = core::mem::replace(&mut vc.buffers, BufferBackingList::Empty);
+                        var_packs.push((
+                            col_idx,
+                            ChunkPacker::from_buffers(bufs, MAX_BUFFER_CHUNK_BYTES),
+                        ));
+                        &mut var_packs.last_mut().unwrap().1
+                    };
+                    vc.values[row_idx] = packer
+                        .pack_bytes(payload, budget)
+                        .map_err(|_| ParseErrorKind::OutOfMemory)?;
                 }
                 _ => {}
             }
         }
-        for (col_idx, pack) in var_packs {
-            if !pack.is_empty()
-                && let ColumnData::Variant(vc) = &mut batch.columns[col_idx].data
-            {
-                let _ = vc.buffers.push(
-                    BufferBacking::from_vec_with_budget(pack, budget)
-                        .ok_or(ParseErrorKind::OutOfMemory)?,
-                );
+        for (col_idx, packer) in var_packs {
+            if let ColumnData::Variant(vc) = &mut batch.columns[col_idx].data {
+                vc.buffers = packer
+                    .finish(budget)
+                    .map_err(|_| ParseErrorKind::OutOfMemory)?;
             }
         }
         for (row_idx, ps) in self.pending_outliers.drain(..) {

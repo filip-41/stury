@@ -7,6 +7,8 @@
 //! `miniz_oxide` on WebAssembly and Miri), and Zstd enforces `window_log_max(25)` (`32 MiB`)
 //! across both C `zstd` and pure-Rust `ruzstd` to block window-bomb DoS attacks.
 
+pub(crate) mod common;
+
 use alloc::vec::Vec;
 use core::fmt;
 
@@ -16,6 +18,10 @@ use crate::io::checksum::{Xxh32, xxh32_seed0};
 pub use crate::io::xz::{
     DEFAULT_XZ_MAX_DICT_BYTES, XzReader, decompress_xz, decompress_xz_with_limits,
 };
+pub use common::CompressError;
+use common::{drain_reader_inner, read_exact_from, reserve_buf};
+#[allow(unused_imports)]
+pub(crate) use common::{drain_reader_to_vec, ok_io, reserve_io};
 
 /// Default maximum allowed decompressed block/page size (`256 MiB`).
 pub const DEFAULT_MAX_DECOMPRESSED_BYTES: usize = 256 * 1024 * 1024;
@@ -44,31 +50,7 @@ pub enum Codec {
     Zstd,
 }
 
-/// Error returned while decompressing a compressed block or frame.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum CompressError {
-    /// Malformed, truncated, checksum-failing, or window-limit-exceeding compressed stream.
-    Corrupt(&'static str),
-    /// Requested codec is disabled in the current Cargo feature configuration or unsupported.
-    Unsupported(&'static str),
-    /// Allocation failed or declared uncompressed length exceeded `max_bytes`.
-    OutOfMemory,
-}
-
 use CompressError::{Corrupt, OutOfMemory, Unsupported};
-
-impl fmt::Display for CompressError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Corrupt(msg) => write!(f, "corrupt compressed data: {msg}"),
-            Self::Unsupported(msg) => write!(f, "unsupported compression codec: {msg}"),
-            Self::OutOfMemory => f.write_str("decompression exceeded memory limit"),
-        }
-    }
-}
-
-impl core::error::Error for CompressError {}
 
 /// Output capacity slack (`16` bytes) reserved past `expected` so 16-byte SIMD wild-copies in
 /// Snappy and `LZ4_RAW` never write out of bounds.
@@ -111,20 +93,6 @@ const PERIODIC_STEP_LUT: [usize; 16] = {
     }
     steps
 };
-
-#[inline(always)]
-pub(crate) fn ok_io(cond: bool) -> Result<(), IoError> {
-    cond.then_some(()).ok_or(IoError::Corrupt)
-}
-
-#[inline(always)]
-pub(crate) fn reserve_io<T>(v: &mut Vec<T>, n: usize) -> Result<(), IoError> {
-    v.try_reserve(n).map_err(|_| IoError::OutOfMemory)
-}
-
-fn reserve_buf(buf: &mut Vec<u8>, add: usize) -> Result<(), CompressError> {
-    buf.try_reserve(add).map_err(|_| OutOfMemory)
-}
 
 fn prepare_out(
     out: &mut Vec<u8>,
@@ -1085,17 +1053,6 @@ fn map_comp_to_io(e: CompressError) -> IoError {
     }
 }
 
-pub(crate) fn read_exact_from(r: &mut impl ByteRead, mut dst: &mut [u8]) -> Result<(), IoError> {
-    while !dst.is_empty() {
-        let n = r.read(dst)?;
-        if n == 0 {
-            return Err(IoError::UnexpectedEof);
-        }
-        dst = &mut dst[n..];
-    }
-    Ok(())
-}
-
 impl<R: ByteRead> Lz4FrameReader<R> {
     fn read_u32_le(&mut self) -> Result<u32, IoError> {
         let mut b = [0u8; 4];
@@ -1374,6 +1331,7 @@ fn inflate_miniz_member(
     overflow_err: CompressError,
     ovf_msg: &'static str,
     stall_msg: &'static str,
+    trunc_msg: &'static str,
     fail_msg: &'static str,
 ) -> Result<usize, CompressError> {
     let hard_cap = limit.saturating_add(1);
@@ -1406,6 +1364,7 @@ fn inflate_miniz_member(
                     return Err(Corrupt(stall_msg));
                 }
             }
+            miniz_oxide::inflate::TINFLStatus::NeedsMoreInput => return Err(Corrupt(trunc_msg)),
             _ => return Err(Corrupt(fail_msg)),
         }
     }
@@ -1441,6 +1400,7 @@ fn decompress_gzip_portable(
                 overflow_err,
                 "Gzip output overflow",
                 "Gzip inflate stalled",
+                "Gzip inflate failed",
                 "Gzip inflate failed",
             )?;
             let trailer = src
@@ -1542,44 +1502,40 @@ fn decompress_zlib_incremental(
     )
 }
 
-/// Portable raw RFC 1951 deflate decoder preserving full LZ77 window history across chunks,
-/// enforcing `max_bytes` against bombs, and rejecting trailing garbage bytes.
-/// Always ensures `out.len() <= max_bytes` on return.
 #[cfg(all(feature = "io-gzip", any(target_family = "wasm", miri, test)))]
+#[allow(clippy::too_many_arguments)]
 fn decompress_deflate_raw_portable_inner(
     src: &[u8],
     out: &mut Vec<u8>,
-    max_bytes: usize,
-    overflow_as_corrupt: bool,
-) -> Result<(), CompressError> {
+    limit: usize,
+    overflow_err: CompressError,
+    empty_msg: &'static str,
+    trunc_msg: &'static str,
+    fail_msg: &'static str,
+    trail_msg: &'static str,
+) -> Result<(), (CompressError, usize)> {
     out.clear();
     if src.is_empty() {
-        return Err(Corrupt("empty deflate stream"));
+        return Err((Corrupt(empty_msg), 0));
     }
-    let overflow_err = if overflow_as_corrupt {
-        Corrupt("DEFLATE exceeded declared size")
-    } else {
-        OutOfMemory
-    };
     let (mut in_pos, mut out_pos) = (0usize, 0usize);
-    let res = inflate_miniz_member(
+    let mut res = inflate_miniz_member(
         src,
         &mut in_pos,
         out,
         &mut out_pos,
-        max_bytes,
+        limit,
         overflow_err,
-        "deflate output overflow",
-        "deflate inflate stalled",
-        "deflate inflate failed",
+        fail_msg,
+        trunc_msg,
+        trunc_msg,
+        fail_msg,
     );
-    let res = match res {
-        Ok(_) if in_pos < src.len() => Err(Corrupt("trailing bytes after deflate stream")),
-        Ok(_) => Ok(()),
-        Err(e) => Err(e),
-    };
-    out.truncate(out_pos.min(max_bytes));
-    res
+    if res.is_ok() && in_pos < src.len() {
+        res = Err(Corrupt(trail_msg));
+    }
+    out.truncate(out_pos.min(limit));
+    res.map(|_| ()).map_err(|e| (e, out_pos))
 }
 
 #[cfg(all(feature = "io-gzip", any(target_family = "wasm", miri, test)))]
@@ -1588,20 +1544,36 @@ fn decompress_deflate_raw_portable(
     out: &mut Vec<u8>,
     max_bytes: usize,
 ) -> Result<(), CompressError> {
-    decompress_deflate_raw_portable_inner(src, out, max_bytes, false)
+    decompress_deflate_raw_portable_inner(
+        src,
+        out,
+        max_bytes,
+        OutOfMemory,
+        "empty deflate stream",
+        "deflate inflate failed",
+        "deflate inflate failed",
+        "trailing bytes after deflate stream",
+    )
+    .map_err(|(e, _)| e)
 }
 
-/// Portable raw RFC 1951 deflate decoder for callers with a declared uncompressed size:
-/// returns `Err(CompressError::Corrupt("DEFLATE exceeded declared size"))` instead of
-/// `Err(CompressError::OutOfMemory)` on size overflow, and always keeps `out.len() <= max_bytes`.
 #[cfg(all(feature = "io-gzip", any(target_family = "wasm", miri, test)))]
-#[cfg_attr(not(feature = "fmt-sheet"), allow(dead_code))]
+#[allow(dead_code)]
 pub(crate) fn decompress_deflate_raw_portable_exact(
     src: &[u8],
     out: &mut Vec<u8>,
-    max_bytes: usize,
-) -> Result<(), CompressError> {
-    decompress_deflate_raw_portable_inner(src, out, max_bytes, true)
+    declared_len: usize,
+) -> Result<(), (CompressError, usize)> {
+    decompress_deflate_raw_portable_inner(
+        src,
+        out,
+        declared_len,
+        Corrupt("DEFLATE exceeded declared size"),
+        "truncated DEFLATE",
+        "truncated DEFLATE",
+        "raw DEFLATE failed",
+        "trailing bytes after DEFLATE stream",
+    )
 }
 
 /// Best-effort raw RFC 1951 deflate prefix decompressor for format detection (`[Content_Types].xml`),
@@ -2872,39 +2844,6 @@ pub fn compress_bytes(
     }
 }
 
-fn drain_reader_inner(
-    mut reader: impl ByteRead,
-    out: &mut Vec<u8>,
-    corrupt_msg: &'static str,
-    unsupported_msg: &'static str,
-    reader_oom: CompressError,
-) -> Result<(), CompressError> {
-    out.clear();
-    let mut buf = [0u8; 8192];
-    loop {
-        match reader.read(&mut buf) {
-            Ok(0) => return Ok(()),
-            Ok(n) => {
-                reserve_buf(out, n)?;
-                out.extend_from_slice(&buf[..n]);
-            }
-            Err(IoError::OutOfMemory) => return Err(reader_oom),
-            Err(IoError::Unsupported) => return Err(Unsupported(unsupported_msg)),
-            Err(_) => return Err(Corrupt(corrupt_msg)),
-        }
-    }
-}
-
-/// Drains a streaming [`ByteRead`] decoder into `out`, mapping `IoError` to [`CompressError`].
-pub(crate) fn drain_reader_to_vec(
-    reader: impl ByteRead,
-    out: &mut Vec<u8>,
-    corrupt_msg: &'static str,
-    unsupported_msg: &'static str,
-) -> Result<(), CompressError> {
-    drain_reader_inner(reader, out, corrupt_msg, unsupported_msg, OutOfMemory)
-}
-
 /// Transparent input stream compression format detected from leading magic bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum Compression {
@@ -3111,18 +3050,10 @@ pub(crate) enum DeflateFlushMode {
 
 #[cfg(all(feature = "io-gzip", any(target_family = "wasm", miri, test)))]
 #[cfg_attr(not(any(target_family = "wasm", miri)), allow(dead_code))]
-struct PortableGzipState {
-    crc: crate::io::checksum::Crc32,
-    total_in: u32,
-    header_written: bool,
-}
-
-#[cfg(all(feature = "io-gzip", any(target_family = "wasm", miri, test)))]
-#[cfg_attr(not(any(target_family = "wasm", miri)), allow(dead_code))]
 struct PortableDeflatePump {
     comp: alloc::boxed::Box<miniz_oxide::deflate::core::CompressorOxide>,
     out_buf: Vec<u8>,
-    gzip: Option<PortableGzipState>,
+    gzip: Option<(crate::io::checksum::Crc32, u32, bool)>,
 }
 
 #[cfg(all(feature = "io-gzip", any(target_family = "wasm", miri, test)))]
@@ -3137,11 +3068,7 @@ impl PortableDeflatePump {
         Self {
             comp: alloc::boxed::Box::new(miniz_oxide::deflate::core::CompressorOxide::new(flags)),
             out_buf: alloc::vec![0u8; buf_size],
-            gzip: gzip.then(|| PortableGzipState {
-                crc: crate::io::checksum::Crc32::new(),
-                total_in: 0,
-                header_written: false,
-            }),
+            gzip: gzip.then(|| (crate::io::checksum::Crc32::new(), 0, false)),
         }
     }
 
@@ -3153,11 +3080,11 @@ impl PortableDeflatePump {
         mut on_out: impl FnMut(&[u8]) -> Result<(), E>,
     ) -> Result<(), E> {
         use miniz_oxide::{MZFlush, MZStatus};
-        if let Some(gz) = self.gzip.as_mut()
-            && !gz.header_written
+        if let Some((_, _, written)) = self.gzip.as_mut()
+            && !*written
         {
             on_out(&GZIP_HEADER)?;
-            gz.header_written = true;
+            *written = true;
         }
         let mz_flush = match flush {
             DeflateFlushMode::None => MZFlush::None,
@@ -3173,9 +3100,9 @@ impl PortableDeflatePump {
                 mz_flush,
             );
             if res.bytes_consumed > 0 {
-                if let Some(gz) = self.gzip.as_mut() {
-                    gz.crc.update(&input[..res.bytes_consumed]);
-                    gz.total_in = gz.total_in.wrapping_add(res.bytes_consumed as u32);
+                if let Some((crc, total_in, _)) = self.gzip.as_mut() {
+                    crc.update(&input[..res.bytes_consumed]);
+                    *total_in = total_in.wrapping_add(res.bytes_consumed as u32);
                 }
                 input = &input[res.bytes_consumed..];
             }
@@ -3184,29 +3111,29 @@ impl PortableDeflatePump {
             }
             match res.status {
                 Ok(MZStatus::StreamEnd) => {
-                    if let Some(gz) = self.gzip.take() {
+                    if let Some((crc, total_in, _)) = self.gzip.take() {
                         let mut trailer = [0u8; 8];
-                        trailer[..4].copy_from_slice(&gz.crc.finalize().to_le_bytes());
-                        trailer[4..8].copy_from_slice(&gz.total_in.to_le_bytes());
+                        trailer[..4].copy_from_slice(&crc.finalize().to_le_bytes());
+                        trailer[4..8].copy_from_slice(&total_in.to_le_bytes());
                         on_out(&trailer)?;
                     }
                     return Ok(());
                 }
-                Ok(MZStatus::Ok) => {
+                Ok(MZStatus::Ok)
                     if flush != DeflateFlushMode::Finish
                         && input.is_empty()
-                        && res.bytes_written < self.out_buf.len()
-                    {
-                        return Ok(());
-                    }
-                    if res.bytes_consumed == 0 && res.bytes_written == 0 {
-                        return Err(map_err(if flush == DeflateFlushMode::Finish {
-                            "deflate finish stalled"
-                        } else {
-                            "deflate compression stalled"
-                        }));
-                    }
+                        && res.bytes_written < self.out_buf.len() =>
+                {
+                    return Ok(());
                 }
+                Ok(MZStatus::Ok) if res.bytes_consumed == 0 && res.bytes_written == 0 => {
+                    return Err(map_err(if flush == DeflateFlushMode::Finish {
+                        "deflate finish stalled"
+                    } else {
+                        "deflate compression stalled"
+                    }));
+                }
+                Ok(MZStatus::Ok) => {}
                 Err(miniz_oxide::MZError::Buf)
                     if flush != DeflateFlushMode::Finish && input.is_empty() =>
                 {

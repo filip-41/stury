@@ -12,7 +12,7 @@ use alloc::vec::Vec;
 use core::cmp::Ordering;
 
 use crate::host::{CancelToken, Executor, SyncLock};
-use crate::ir::{AsofCmp, CmpMode, JoinKind, JoinSpec, RangeJoinSpec};
+use crate::ir::{AsofCmp, CmpMode, JoinKind, JoinSpec, RangeJoinSpec, SortKey};
 use crate::model::columnar::{
     BATCH_SIZE, BudgetAccount, BufferBacking, BufferBackingList, ColumnData, ColumnVector,
     LogicalType, OwnedBatch, ScalarValue, StringView, ValidityBitmap, VariantColumn, VariantMeta,
@@ -21,18 +21,18 @@ use crate::model::columnar::{
 
 use super::super::EngineError;
 use super::super::budget::{BudgetPool, MemoryReservation, logical_type_row_width};
+use super::super::eval_ops::cmp_scalars;
 use super::super::pipeline::{BatchSink, LockedSeqSink, SharedSeqSink};
 use super::super::sort::{copy_non_null_row_budgeted, flush_col_arena, push_default_slot};
 use super::super::unwrap_dict_type;
 use super::asof_keys::{
     ArenaGatherCache, AsOfEntry24, EqKeyTier, OrderKeyCategory, PackedRowRef, PhysicalKeyDomain,
     PinnedBatchArena, build_qualified_mask, classify_eq_key_tier, cmp_eq_rows_across,
-    cmp_eq_rows_exact, cmp_order_scalars_strict, col_row_null_absent, encode_eq32, encode_eq64,
-    encode_order_key_u64, eq_rows_exact, for_each_mask_row, for_each_matched_hash_group,
-    gallop_advance_ge, gather_packed_column, gather_packed_pairs, gather_packed_single,
-    hash_eq_keys, impl_has_hash_key, mask_is_all_zero, resolve_hash_collisions,
-    resolve_range_key_domain, try_for_each_mask_row, validate_generic_order_cols,
-    validate_generic_order_scalar,
+    cmp_eq_rows_exact, col_row_null_absent, encode_eq32, encode_eq64, encode_order_key_u64,
+    eq_rows_exact, for_each_mask_row, for_each_matched_hash_group, gallop_advance_ge,
+    gather_packed_column, gather_packed_pairs, gather_packed_single, hash_eq_keys,
+    impl_has_hash_key, mask_is_all_zero, resolve_hash_collisions, resolve_range_key_domain,
+    try_for_each_mask_row, validate_generic_order_cols, validate_generic_order_scalar,
 };
 use super::asof_sort::{
     ScatterBufs, choose_partition_count, lsd_radix_sort_24, part_hash_u64, worst_case_scratch_bytes,
@@ -1503,7 +1503,6 @@ fn execute_range_generic_bnl(
     ctx: RangeCtx<'_>,
     runtime_cat: Option<OrderKeyCategory>,
     runtime_tz: Option<u16>,
-    date_as_nanos: bool,
     emit: &mut RangeOutputEmitter<'_>,
     sink: &mut dyn BatchSink,
 ) -> Result<(), EngineError> {
@@ -1517,6 +1516,7 @@ fn execute_range_generic_bnl(
         ..
     } = ctx;
     validate_generic_range_keys(ctx, runtime_cat, runtime_tz)?;
+    let ord_key = SortKey::asc(0);
 
     run_range_bnl(
         ctx,
@@ -1535,13 +1535,13 @@ fn execute_range_generic_bnl(
             }
             match ineq_cmp {
                 Some(cmp) => {
-                    ord_matches_ineq(cmp, cmp_order_scalars_strict(lv, &rlo, date_as_nanos))
+                    ord_matches_ineq(cmp, cmp_scalars(lv, &rlo, &ord_key, CmpMode::Sql3vl))
                 }
                 None => {
                     let rhi = rb.columns[r_hi_col.unwrap()].slice_row_typed_scalar(rp);
                     is_valid_order_scalar(&rhi)
-                        && !ord_before_lo(cmp_order_scalars_strict(lv, &rlo, date_as_nanos), lo_inc)
-                        && ord_within_hi(cmp_order_scalars_strict(lv, &rhi, date_as_nanos), hi_inc)
+                        && !ord_before_lo(cmp_scalars(lv, &rlo, &ord_key, CmpMode::Sql3vl), lo_inc)
+                        && ord_within_hi(cmp_scalars(lv, &rhi, &ord_key, CmpMode::Sql3vl), hi_inc)
                 }
             }
         },
@@ -1580,7 +1580,6 @@ fn execute_range_generic(
     ctx: RangeCtx<'_>,
     mut runtime_cat: Option<OrderKeyCategory>,
     mut runtime_tz: Option<u16>,
-    date_as_nanos: bool,
     force_bnl: bool,
     sweep_res: &mut MemoryReservation,
     emit: &mut RangeOutputEmitter<'_>,
@@ -1601,7 +1600,7 @@ fn execute_range_generic(
     } = ctx;
     let (init_cat, init_tz) = (runtime_cat, runtime_tz);
     let mut fallback_bnl = |emit: &mut RangeOutputEmitter<'_>| {
-        execute_range_generic_bnl(ctx, init_cat, init_tz, date_as_nanos, emit, sink)
+        execute_range_generic_bnl(ctx, init_cat, init_tz, emit, sink)
     };
     if force_bnl {
         return fallback_bnl(emit);
@@ -1609,6 +1608,7 @@ fn execute_range_generic(
 
     let has_eq = !spec.left_keys.is_empty();
     let cmp_mode = spec.dialect.cmp_mode();
+    let ord_key = SortKey::asc(0);
     let (l_item_bytes, r_item_bytes) =
         generic_range_item_bytes(emit.l_schema, emit.r_schema, l_col, r_lo_col, r_hi_col);
 
@@ -1674,7 +1674,7 @@ fn execute_range_generic(
                 if lo_ok {
                     if let Some(ref hi) = hi_opt
                         && interval_is_empty(
-                            cmp_order_scalars_strict(&lo, hi, date_as_nanos),
+                            cmp_scalars(&lo, hi, &ord_key, CmpMode::Sql3vl),
                             lo_inc,
                             hi_inc,
                         )
@@ -1719,7 +1719,7 @@ fn execute_range_generic(
         } else {
             Ordering::Equal
         };
-        eq.then_with(|| cmp_order_scalars_strict(asv, bsv, date_as_nanos))
+        eq.then_with(|| cmp_scalars(asv, bsv, &ord_key, CmpMode::Sql3vl))
             .then_with(|| ar.0.cmp(&br.0))
     };
     l_items.sort_unstable_by(|a, b| cmp_item(l_arena, &spec.left_keys, a.0, &a.1, b.0, &b.1));
@@ -1799,8 +1799,8 @@ fn execute_range_generic(
                 sink,
                 |l| l.0,
                 |r| r.0,
-                |l, r| cmp_order_scalars_strict(&l.1, &r.1, date_as_nanos),
-                |l, r| cmp_order_scalars_strict(&l.1, r.2.as_ref().unwrap(), date_as_nanos),
+                |l, r| cmp_scalars(&l.1, &r.1, &ord_key, CmpMode::Sql3vl),
+                |l, r| cmp_scalars(&l.1, r.2.as_ref().unwrap(), &ord_key, CmpMode::Sql3vl),
             )?;
             if r_refs_buf.capacity() > BATCH_SIZE {
                 r_refs_buf = Vec::new();
@@ -2028,23 +2028,10 @@ pub(crate) fn execute_range_merge_join(
             )?;
         }
     } else {
-        let date_as_nanos = matches!(
-            flat_left[l_col],
-            LogicalType::Timestamp64 { .. } | LogicalType::Variant
-        ) || matches!(
-            flat_right[r_lo_col],
-            LogicalType::Timestamp64 { .. } | LogicalType::Variant
-        ) || r_hi_col.is_some_and(|c| {
-            matches!(
-                flat_right[c],
-                LogicalType::Timestamp64 { .. } | LogicalType::Variant
-            )
-        });
         execute_range_generic(
             ctx,
             runtime_cat,
             runtime_tz,
-            date_as_nanos,
             force_bnl,
             &mut sweep_res,
             &mut emit,

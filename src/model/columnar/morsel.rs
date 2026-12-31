@@ -170,12 +170,37 @@ impl dyn DynMorselSource<'static> {
         if max_workers == 0 {
             return Ok(Vec::new());
         }
+        let workers = exec.parallelism().min(max_workers).max(1);
+        if workers <= 1 {
+            let (mut state, mut batches) = (new_state(), Vec::new());
+            let mut scratch = VectorBatch::new_with_schema(schema, BATCH_SIZE);
+            while let Some((_idx, mut morsel)) = claim() {
+                loop {
+                    if cancel.is_cancelled() {
+                        return Err(cancelled_err());
+                    }
+                    match next_batch(&mut morsel, &mut state, &mut scratch) {
+                        Ok(true) => {
+                            let next = VectorBatch::new_with_schema(schema, BATCH_SIZE);
+                            batches.push(core::mem::replace(&mut scratch, next));
+                        }
+                        Ok(false) => break,
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
+            if cancel.is_cancelled() {
+                return Err(cancelled_err());
+            }
+            batches.sort_unstable_by_key(|b| (b.batch_seq, b.batch_sub_seq));
+            return Ok(batches);
+        }
         let (collected, first_err, stop) = (
             SyncLock::new(Vec::new()),
             SyncLock::new(None::<(usize, E)>),
             AtomicUsize::new(usize::MAX),
         );
-        exec.run_parallel(exec.parallelism().min(max_workers).max(1), &|_, _| {
+        exec.run_parallel(workers, &|_, _| {
             let (mut state, mut local) = (new_state(), Vec::new());
             let mut scratch = VectorBatch::new_with_schema(schema, BATCH_SIZE);
             while let Some((idx, mut morsel)) = claim() {
@@ -220,6 +245,30 @@ impl dyn DynMorselSource<'static> {
         batches.sort_unstable_by_key(|b| (b.batch_seq, b.batch_sub_seq));
         Ok(batches)
     }
+}
+
+/// Drains any [`MorselSource`] into `batch_seq`-sorted [`VectorBatch`]es using `exec`, avoiding
+/// synchronization overhead automatically on single-thread executors.
+#[allow(dead_code)]
+pub(crate) fn drain_morsel_source<'src, S: MorselSource<'src>>(
+    source: &S,
+    exec: &dyn Executor,
+    cancel: &dyn CancelToken,
+) -> Result<Vec<VectorBatch<'src>>, SourceError> {
+    let next_idx = AtomicUsize::new(0);
+    <dyn DynMorselSource<'static>>::drain_parallel(
+        source.schema(),
+        source.suggested_parallelism(),
+        exec,
+        cancel,
+        || SourceError::new("morsel", SourceErrorKind::Cancelled, "scan cancelled"),
+        || source.new_worker_state(),
+        || {
+            let m = source.claim_morsel()?;
+            Some((next_idx.fetch_add(1, Ordering::Relaxed), m))
+        },
+        |m, st, out| source.next_batch(m, st, out, cancel),
+    )
 }
 
 /// In-memory [`MorselSource`] streaming an existing slice of [`VectorBatch`]es.
@@ -343,3 +392,81 @@ macro_rules! impl_format_morsel_source {
 }
 #[allow(unused_imports)]
 pub(crate) use impl_format_morsel_source;
+
+/// Defines a [`MorselSource<'static>`] adapter struct wrapping an inner format source with a
+/// cached `Vec<LogicalType>` schema returned by `inner.logical_schema()`.
+#[allow(unused_macros)]
+macro_rules! define_cached_morsel_adapter {
+    (
+        $(#[$meta:meta])*
+        $vis:vis struct $adapter:ident($inner:ty) {
+            type Morsel = $morsel:ty;
+            type WorkerState = $state:ty;
+            suggested_parallelism = |$src_par:ident| $par_expr:expr;
+            next_batch = |$src_nb:ident, $m:ident, $st:ident, $out:ident, $cancel:ident| $next_expr:expr;
+        }
+    ) => {
+        $(#[$meta])*
+        $vis struct $adapter {
+            inner: $inner,
+            schema: alloc::vec::Vec<$crate::model::columnar::LogicalType>,
+        }
+
+        impl $adapter {
+            /// Wraps `inner` and caches its projected logical schema.
+            #[must_use]
+            pub fn new(inner: $inner) -> Self {
+                let schema = inner.logical_schema();
+                Self { inner, schema }
+            }
+
+            /// Returns a reference to the wrapped source.
+            #[allow(dead_code)]
+            #[inline]
+            #[must_use]
+            pub const fn inner(&self) -> &$inner {
+                &self.inner
+            }
+        }
+
+        impl $crate::model::columnar::MorselSource<'static> for $adapter {
+            type Morsel = $morsel;
+            type WorkerState = $state;
+
+            #[inline]
+            fn schema(&self) -> &[$crate::model::columnar::LogicalType] {
+                &self.schema
+            }
+
+            #[inline]
+            fn suggested_parallelism(&self) -> usize {
+                let $src_par = &self.inner;
+                $par_expr
+            }
+
+            #[inline]
+            fn claim_morsel(&self) -> Option<Self::Morsel> {
+                self.inner.claim_morsel()
+            }
+
+            #[inline]
+            fn new_worker_state(&self) -> Self::WorkerState {
+                self.inner.new_worker_state()
+            }
+
+            #[inline]
+            fn next_batch(
+                &self,
+                $m: &mut Self::Morsel,
+                $st: &mut Self::WorkerState,
+                $out: &mut $crate::model::columnar::VectorBatch<'static>,
+                $cancel: &dyn $crate::host::CancelToken,
+            ) -> Result<bool, $crate::model::SourceError> {
+                let $src_nb = &self.inner;
+                $next_expr
+            }
+        }
+    };
+}
+#[allow(unused_imports)]
+pub(crate) use define_cached_morsel_adapter;

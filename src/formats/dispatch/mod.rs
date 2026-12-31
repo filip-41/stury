@@ -35,8 +35,6 @@ pub use read::{parse_markdown_frontmatter_json, read_markdown_table_read_at};
 pub(crate) use stream::{
     StreamConvertError, StreamConvertOutcome, try_convert_stream, validate_stream_dyn,
 };
-#[cfg(feature = "__columnar")]
-pub use write::make_batch_writer;
 pub use write::make_tree_writer;
 pub(crate) use write::make_tree_writer_for_src;
 #[cfg(all(feature = "cst", feature = "__columnar"))]
@@ -44,6 +42,8 @@ pub(crate) use write::table_batches_to_scalar_list;
 pub(crate) use write::wrap_json_docs_array;
 #[cfg(feature = "__columnar")]
 pub(crate) use write::{emit_batches_to, write_batches_to_tree};
+#[cfg(feature = "__columnar")]
+pub use write::{make_batch_writer, serialize_batches};
 
 /// Cached parsed [`crate::formats::protobuf::ProtoSchema`] stored on [`ProtoReadOptions`]
 /// so per-file/per-message dispatch never re-parses `.proto` source text.

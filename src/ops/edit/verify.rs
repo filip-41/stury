@@ -3,16 +3,29 @@
 
 #![forbid(unsafe_code)]
 
-use alloc::{vec, vec::Vec};
+use alloc::borrow::Cow;
+use alloc::{string::String, vec, vec::Vec};
+use core::cmp::Ordering;
 
+use crate::model::columnar::hash::{cmp_i64_f64, cmp_u64_f64};
 use crate::model::cst::FormatId;
+use crate::model::cst::driver::CstEditDriver;
 use crate::model::cst::editor::apply_edits;
 use crate::model::cst::helpers::{canonical_decimal, next_tape_sibling};
 use crate::model::cst::layout::EditError;
 use crate::model::cst::source::SourceBuf;
 use crate::model::cst::tree::CstTree;
-use crate::model::{NodeKind as NK, NodeRole as NR, TreeTape};
+use crate::model::write::{
+    format_decimal128, write_f64_json_bytes, write_i64_bytes, write_u64_bytes,
+};
+use crate::model::{Node, NodeKind as NK, NodeRole as NR, TreeTape};
 use crate::ops::edit::{CommitResult, driver_for_format};
+
+fn parse_tree(driver: &dyn CstEditDriver, bytes: Vec<u8>) -> Result<CstTree, EditError> {
+    driver
+        .parse(SourceBuf::from_utf8(bytes).map_err(|_| EditError::InvalidResult)?)
+        .map_err(|_| EditError::InvalidResult)
+}
 
 /// Verifies post-commit round-trip, clean idempotence, byte-preserving edits, and exact semantic
 /// tape equivalence on `result`.
@@ -37,9 +50,7 @@ pub fn verify_commit(
     let src_driver = driver_for_format(tree.format()).map_err(|_| EditError::InvalidResult)?;
     eff_driver.validate_bytes(&result.bytes)?;
 
-    let reparsed = eff_driver
-        .parse(SourceBuf::from_utf8(result.bytes.clone()).map_err(|_| EditError::InvalidResult)?)
-        .map_err(|_| EditError::InvalidResult)?;
+    let reparsed = parse_tree(eff_driver, result.bytes.clone())?;
     if reparsed.render() != result.bytes
         || !reparsed.is_clean()
         || !reparsed.render_edits().is_empty()
@@ -59,71 +70,124 @@ pub fn verify_commit(
     if tapes_semantically_equal_mode(&edited_tape, &reparsed_tape, cross_spec && is_json) {
         return Ok(());
     }
-    let is_typed = |k: Option<NK>| {
-        matches!(
-            k,
-            Some(NK::Int | NK::Uint | NK::Bytes | NK::Date32 | NK::Timestamp64 | NK::Decimal64)
-        )
-    };
-    let has_typed = edited_tape.nodes().iter().any(|n| is_typed(n.kind()))
-        || reparsed_tape.nodes().iter().any(|n| is_typed(n.kind()));
-    if has_typed {
-        let ev = crate::ops::diff::from_tape_depth(
-            &edited_tape,
-            0,
-            0,
-            crate::ops::diff::DEFAULT_MAX_DEPTH,
-        )
-        .map_err(|()| EditError::InvalidResult)?;
-        let rv = crate::ops::diff::from_tape_depth(
-            &reparsed_tape,
-            0,
-            0,
-            crate::ops::diff::DEFAULT_MAX_DEPTH,
-        )
-        .map_err(|()| EditError::InvalidResult)?;
-        if ev == rv {
-            return Ok(());
-        }
-    }
     if !cross_spec {
         return Err(EditError::InvalidResult);
     }
     #[cfg(feature = "fmt-xml")]
-    if tree.format() == FormatId::Xml && is_json {
-        let json = crate::formats::xml::cst::xml_tape_to_json_bytes(&edited_tape)
-            .map_err(|_| EditError::InvalidResult)?;
-        let exp_tree = eff_driver
-            .parse(SourceBuf::from_utf8(json).map_err(|_| EditError::InvalidResult)?)
-            .map_err(|_| EditError::InvalidResult)?;
-        let (exp_tape, _, _) = eff_driver
-            .project_tape(&exp_tree)
-            .map_err(|_| EditError::InvalidResult)?;
-        return tapes_semantically_equal_mode(&exp_tape, &reparsed_tape, true)
-            .then_some(())
-            .ok_or(EditError::InvalidResult);
-    }
-    let wfmt = match effective_format {
-        FormatId::Jsonc | FormatId::Json5 => FormatId::Json,
-        other => other,
+    let expected = if tree.format() == FormatId::Xml && is_json {
+        crate::formats::xml::cst::xml_tape_to_json_bytes(&edited_tape)
+            .map_err(|_| EditError::InvalidResult)?
+    } else {
+        super::write_tape_to_format(&edited_tape, None, effective_format)
+            .map_err(|_| EditError::InvalidResult)?
+            .0
     };
-    let mut writer =
-        crate::formats::make_tree_writer(wfmt, crate::model::write::WriteOptions::default())
-            .map_err(|_| EditError::InvalidResult)?;
-    let mut expected = Vec::new();
-    writer
-        .write_tree(&edited_tape, None, &mut expected)
-        .and_then(|_| writer.finish(&mut expected))
-        .map_err(|_| EditError::InvalidResult)?;
-    let exp_tree = eff_driver
-        .parse(SourceBuf::from_utf8(expected).map_err(|_| EditError::InvalidResult)?)
-        .map_err(|_| EditError::InvalidResult)?;
+    #[cfg(not(feature = "fmt-xml"))]
+    let expected = super::write_tape_to_format(&edited_tape, None, effective_format)
+        .map_err(|_| EditError::InvalidResult)?
+        .0;
+    let exp_tree = parse_tree(eff_driver, expected)?;
     let (exp_tape, _, _) = eff_driver
         .project_tape(&exp_tree)
         .map_err(|_| EditError::InvalidResult)?;
     tapes_semantically_equal_mode(&exp_tape, &reparsed_tape, true)
         .then_some(())
         .ok_or(EditError::InvalidResult)
+}
+
+enum TapeNum<'a> {
+    Float(f64),
+    Dec(Cow<'a, [u8]>),
+}
+
+fn extract_tape_num<'a>(tape: &'a TreeTape<'_>, n: Node, k: NK) -> Option<TapeNum<'a>> {
+    let mut b = Vec::new();
+    Some(match k {
+        NK::Float => TapeNum::Float(f64::from_bits(n.lo())),
+        NK::Number => TapeNum::Dec(Cow::Borrowed(tape.raw_bytes(n)?)),
+        NK::Int => {
+            write_i64_bytes(n.lo() as i64, &mut b);
+            TapeNum::Dec(Cow::Owned(b))
+        }
+        NK::Uint => {
+            write_u64_bytes(n.lo(), &mut b);
+            TapeNum::Dec(Cow::Owned(b))
+        }
+        NK::Decimal64 => {
+            let mut s = String::new();
+            format_decimal128(
+                i128::from(n.lo() as i64),
+                ((n.n() >> 8) & 0xFF) as i8,
+                &mut s,
+            );
+            TapeNum::Dec(Cow::Owned(s.into_bytes()))
+        }
+        _ => return None,
+    })
+}
+
+fn dec_eq_f64(raw: &[u8], f: f64) -> bool {
+    let (Some((neg, digs, exp)), true) = (canonical_decimal(raw), f.is_finite()) else {
+        return false;
+    };
+    if f == 0.0 {
+        return digs.is_empty();
+    }
+    if digs.is_empty() || neg != f.is_sign_negative() {
+        return false;
+    }
+    if exp >= 0
+        && (digs.len() as i128).saturating_add(exp) <= 20
+        && let Some(acc) = 10u128.checked_pow(exp as u32).and_then(|p| {
+            digs.iter()
+                .fold(0u128, |a, &d| a * 10 + u128::from(d - b'0'))
+                .checked_mul(p)
+        })
+    {
+        let sv = if neg {
+            (acc as i128).wrapping_neg()
+        } else {
+            acc as i128
+        };
+        if let Ok(i) = i64::try_from(sv) {
+            return cmp_i64_f64(i, f) == Some(Ordering::Equal);
+        }
+        if !neg && let Ok(u) = u64::try_from(acc) {
+            return cmp_u64_f64(u, f) == Some(Ordering::Equal);
+        }
+    }
+    if !raw.iter().any(|b| matches!(b, b'.' | b'e' | b'E'))
+        || exp > 22
+        || core::str::from_utf8(raw)
+            .ok()
+            .and_then(|s| s.parse::<f64>().ok())
+            != Some(f)
+    {
+        return false;
+    }
+    let mut fbuf = Vec::with_capacity(32);
+    write_f64_json_bytes(f, &mut fbuf);
+    canonical_decimal(&fbuf).is_some_and(|cf| cf == (neg, digs, exp))
+}
+
+fn tape_numbers_equal(
+    a: &TreeTape<'_>,
+    na: Node,
+    ka: NK,
+    b: &TreeTape<'_>,
+    nb: Node,
+    kb: NK,
+) -> bool {
+    match (extract_tape_num(a, na, ka), extract_tape_num(b, nb, kb)) {
+        (Some(TapeNum::Float(x)), Some(TapeNum::Float(y))) => x == y || (x.is_nan() && y.is_nan()),
+        (Some(TapeNum::Dec(ra)), Some(TapeNum::Dec(rb))) => {
+            ra == rb
+                || matches!((canonical_decimal(&ra), canonical_decimal(&rb)), (Some(x), Some(y)) if x == y)
+        }
+        (Some(TapeNum::Float(f)), Some(TapeNum::Dec(r)))
+        | (Some(TapeNum::Dec(r)), Some(TapeNum::Float(f))) => dec_eq_f64(&r, f),
+        _ => false,
+    }
 }
 
 /// Iteratively compares two projected [`TreeTape`]s for semantic equality.
@@ -161,28 +225,20 @@ fn tapes_semantically_equal_mode(
                     return false;
                 }
             }
-            (NK::Number, NK::Number) => {
-                let Some((ra, rb)) = a.raw_bytes(na).zip(b.raw_bytes(nb)) else {
-                    return false;
-                };
-                if ra != rb
-                    && !matches!((canonical_decimal(ra), canonical_decimal(rb)), (Some(ca), Some(cb)) if ca == cb)
-                {
+            (
+                NK::Number | NK::Int | NK::Uint | NK::Float | NK::Decimal64,
+                NK::Number | NK::Int | NK::Uint | NK::Float | NK::Decimal64,
+            ) => {
+                if !tape_numbers_equal(a, na, ka, b, nb, kb) {
                     return false;
                 }
             }
-            (NK::Float, NK::Float) => {
-                let (fa, fb) = (f64::from_bits(na.lo()), f64::from_bits(nb.lo()));
-                if !(fa == fb || (fa.is_nan() && fb.is_nan())) {
-                    return false;
-                }
-            }
-            (NK::Int, NK::Int) | (NK::Uint, NK::Uint) | (NK::Date32, NK::Date32) => {
+            (NK::Date32, NK::Date32) => {
                 if na.lo() != nb.lo() {
                     return false;
                 }
             }
-            (NK::Timestamp64, NK::Timestamp64) | (NK::Decimal64, NK::Decimal64) => {
+            (NK::Timestamp64, NK::Timestamp64) => {
                 if na.lo() != nb.lo() || na.n() != nb.n() {
                     return false;
                 }

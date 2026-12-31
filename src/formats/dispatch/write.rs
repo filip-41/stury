@@ -12,7 +12,7 @@ use crate::formats as fmts;
 use crate::host::ByteWrite;
 use crate::model::TreeTape;
 #[cfg(feature = "__columnar")]
-use crate::model::columnar::{LogicalType, OwnedBatch, ScalarValue, VectorBatch};
+use crate::model::columnar::{LogicalType, ScalarValue, TimezoneTable, VectorBatch};
 use crate::model::facts::{FactMask, TreeFacts};
 use crate::model::format::{CapFlags as C, FormatId as F};
 #[cfg(feature = "__columnar")]
@@ -281,7 +281,7 @@ pub(crate) fn emit_batches_to(
     opts: &WriteOptions,
     names: &[String],
     schema: &[LogicalType],
-    batches: &[OwnedBatch],
+    batches: &[VectorBatch<'_>],
     out: &mut dyn ByteWrite,
 ) -> Result<(), WriteError> {
     let mut w = make_batch_writer(to, opts.clone())?;
@@ -290,6 +290,55 @@ pub(crate) fn emit_batches_to(
     for b in batches {
         w.write_batch(b, out)?;
     }
+    w.finish(out).map(|_| ())
+}
+
+/// Serializes columnar `(names, schema, batches)` into any supported output format (`to`),
+/// uniting `emit_batches_to`, `write_batches_to_tree`, and [`crate::model::format::FormatId::ArrowIpc`] timezone
+/// propagation.
+#[cfg(feature = "__columnar")]
+pub fn serialize_batches(
+    names: &[String],
+    schema: &[LogicalType],
+    batches: &[VectorBatch<'_>],
+    to: F,
+    opts: WriteOptions,
+    tz_table: Option<TimezoneTable>,
+    out: &mut dyn ByteWrite,
+) -> Result<(), WriteError> {
+    let flags = to.caps().flags;
+    if flags.contains(C::WRITE_BATCH) && to != F::Json {
+        #[cfg(feature = "fmt-arrow")]
+        if to == F::ArrowIpc
+            && let Some(tz) = tz_table
+        {
+            chk_w(to, C::WRITE_BATCH, &opts, "batch writer not implemented")?;
+            let format = match opts.framing {
+                Some(
+                    crate::model::format::RecordFraming::Newline
+                    | crate::model::format::RecordFraming::RecordSeparator,
+                ) => fmts::arrow::ArrowFormat::Stream,
+                None => fmts::arrow::ArrowFormat::File,
+            };
+            let mut w = fmts::arrow::ArrowBatchWriter::new(fmts::arrow::ArrowWriteOptions {
+                format,
+                timezones: tz,
+                ..fmts::arrow::ArrowWriteOptions::default()
+            });
+            let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+            w.begin(&refs, schema, out)?;
+            for b in batches {
+                w.write_batch(b, out)?;
+            }
+            return w.finish(out).map(|_| ());
+        }
+        let _ = tz_table;
+        return emit_batches_to(to, &opts, names, schema, batches, out);
+    }
+    let _ = tz_table;
+    let mut w = make_tree_writer(to, opts)?;
+    let multi = flags.contains(C::MULTI_DOC);
+    write_batches_to_tree(names, batches, multi, w.as_mut(), out)?;
     w.finish(out).map(|_| ())
 }
 

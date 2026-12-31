@@ -681,6 +681,56 @@ pub(crate) fn emit_order_limit(
     input
 }
 
+/// Returns the output [`crate::model::columnar::LogicalType`] of `SUM(arg_ty)` for `dialect`
+/// (`Sql3vl` promotes integer/decimal inputs to `Decimal(38, s)`; `Sq`/`Jq2vl` use `Float64`).
+#[cfg(feature = "query-core")]
+pub(crate) fn sum_output_type(
+    arg_ty: &crate::model::columnar::LogicalType,
+    dialect: crate::ir::EvalDialect,
+) -> crate::model::columnar::LogicalType {
+    use crate::model::columnar::LogicalType as L;
+    match dialect {
+        crate::ir::EvalDialect::Sql3vl => match arg_ty.unwrap_dict() {
+            L::Int32 | L::Int64 | L::UInt64 => L::Decimal {
+                precision: 38,
+                scale: 0,
+            },
+            L::Decimal { scale, .. } => L::Decimal {
+                precision: 38,
+                scale: *scale,
+            },
+            _ => L::Float64,
+        },
+        crate::ir::EvalDialect::Sq | crate::ir::EvalDialect::Jq2vl => L::Float64,
+    }
+}
+
+/// Maps standard aggregate function names (`count`, `sum`, `avg`/`mean`, `min`, `max`) to
+/// `(AggOp, LogicalType)` parameterized by [`crate::ir::EvalDialect`].
+#[cfg(feature = "query-core")]
+pub(crate) fn bind_standard_agg_op(
+    lname: &str,
+    col: usize,
+    distinct: bool,
+    arg_ty: &crate::model::columnar::LogicalType,
+    dialect: crate::ir::EvalDialect,
+) -> Option<(crate::ir::AggOp, crate::model::columnar::LogicalType)> {
+    use crate::ir::AggOp as A;
+    use crate::model::columnar::LogicalType as L;
+    let sum_ty = sum_output_type(arg_ty, dialect);
+    Some(match (lname, distinct) {
+        ("count", false) => (A::Count(col), L::Int64),
+        ("count", true) => (A::CountDistinct(col), L::Int64),
+        ("sum", false) => (A::Sum(col), sum_ty),
+        ("sum", true) => (A::SumDistinct(col), sum_ty),
+        ("avg" | "mean", false) => (A::Avg(col), L::Float64),
+        ("avg" | "mean", true) => (A::AvgDistinct(col), L::Float64),
+        ("min", _) => (A::Min(col), arg_ty.clone()),
+        ("max", _) => (A::Max(col), arg_ty.clone()),
+        _ => return None,
+    })
+}
+
 /// Maps zero-argument ranking window function names to `(WindowOp, LogicalType)`.
 #[cfg(feature = "query-core")]
 pub(crate) fn lookup_zero_arg_window_op(

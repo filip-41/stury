@@ -10,9 +10,12 @@ use alloc::vec::Vec;
 use crate::ir::{
     AggOp, AggregateSpec, BinaryOp, BuiltinId, ColId, DynamicFilterPushdown, EvalDialect,
     ExprArena, ExprId, ExprNode, JoinKind, JoinSpec, PlanArena, PlanId, PlanOp, ScanSourceId,
-    SetOpKind, UnaryOp, WindowOp, try_lower_arena_conjunct_with,
+    SetOpKind, UnaryOp, WindowOp, is_ascii_ident, predicate_op_compatible,
+    try_lower_arena_conjunct_target, try_lower_arena_conjunct_with,
 };
-use crate::model::columnar::{CmpOp, LogicalType, PredicateOp, ScalarValue, eval_stats_may_match};
+use crate::model::columnar::{
+    CmpOp, LogicalType, PredicateOp, ScalarValue, ScanPredicate, eval_stats_may_match,
+};
 
 use super::{OptStats, OptimizerConfig};
 use crate::engine::EngineError;
@@ -56,6 +59,10 @@ pub(crate) fn run_relational_passes(
         root = prune_unused_scan_columns(plan, root, stats);
     }
     root = simplify_projects(plan, root)?;
+    if has(plan, |o| matches!(o, PlanOp::Embed { .. })) {
+        let refs = count_plan_refs(plan, root);
+        optimize_cross_boundary_embeds(plan, root, &refs, stats);
+    }
     let mut sorts_eliminated = false;
     if has(plan, |o| {
         matches!(o, PlanOp::Sort { .. } | PlanOp::TopK { .. })
@@ -3123,11 +3130,344 @@ fn can_transfer_join_pred(
     }
 }
 
+// ---------------------------------------------------------------------------
+// Cross-boundary SQL pushdown across pure `~jq` / `~jsonpath` embeds
+// ---------------------------------------------------------------------------
+
+type EmbedPath = Vec<String>;
+
+enum EmbedKind {
+    Id,
+    Field(EmbedPath),
+    Obj(Vec<(String, EmbedPath)>),
+}
+
+fn parse_embed_path(mut s: &str, jp: bool) -> Option<EmbedPath> {
+    s = s.trim();
+    if !jp {
+        return s
+            .strip_prefix('.')?
+            .split('.')
+            .map(|p| is_ascii_ident(p).then(|| p.into()))
+            .collect();
+    }
+    let mut out = Vec::new();
+    while !s.is_empty() {
+        let (k, r) = if let Some(r) = s.strip_prefix('.') {
+            let e = r.find(['.', '[']).unwrap_or(r.len());
+            (is_ascii_ident(&r[..e]).then_some(&r[..e])?, &r[e..])
+        } else {
+            let r = s.strip_prefix("['").or_else(|| s.strip_prefix("[\""))?;
+            let q = s.as_bytes()[1] as char;
+            let (k, r) = r.split_once(']')?;
+            (
+                k.strip_suffix(q)
+                    .filter(|k| !k.is_empty() && !k.contains(['\\', q]))?,
+                r,
+            )
+        };
+        out.push(k.into());
+        s = r;
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+fn parse_embed_spec(lang: &str, body: &str) -> Option<(bool, EmbedKind)> {
+    let (base, mode) = lang.split_once(':').unwrap_or((lang, ""));
+    let t = body.trim();
+    (!mode.eq_ignore_ascii_case("text")).then_some(())?;
+    if base.eq_ignore_ascii_case("jsonpath") {
+        let r = t.strip_prefix('$')?;
+        let e = if r.is_empty() {
+            EmbedKind::Id
+        } else {
+            EmbedKind::Field(parse_embed_path(r, true)?)
+        };
+        return Some((true, e));
+    }
+    base.eq_ignore_ascii_case("jq").then_some(())?;
+    if t == "." {
+        return Some((false, EmbedKind::Id));
+    }
+    let Some(inner) = t.strip_prefix('{').and_then(|x| x.strip_suffix('}')) else {
+        return Some((false, EmbedKind::Field(parse_embed_path(t, false)?)));
+    };
+    let mut fs: Vec<(String, EmbedPath)> = Vec::new();
+    for part in inner.split(',') {
+        let (k, pr) = part
+            .split_once(':')
+            .map_or((part.trim(), None), |(a, b)| (a.trim(), Some(b)));
+        (is_ascii_ident(k) && !fs.iter().any(|(a, _)| a == k)).then_some(())?;
+        let p = pr.map_or_else(|| Some(vec![k.into()]), |r| parse_embed_path(r, false))?;
+        fs.push((k.into(), p));
+    }
+    (!fs.is_empty()).then_some((false, EmbedKind::Obj(fs)))
+}
+
+fn embed_path_of(a: &ExprArena, id: ExprId) -> Option<(usize, EmbedPath)> {
+    match a.node(id)? {
+        ExprNode::Col(ColId(c)) => Some((c as usize, Vec::new())),
+        ExprNode::PathGet(b, s, n) => {
+            let (c, mut p) = embed_path_of(a, b)?;
+            for &y in a.path(s, n) {
+                p.push(a.sym(y)?.into());
+            }
+            Some((c, p))
+        }
+        _ => None,
+    }
+}
+
+fn embed_walk_expr(a: &ExprArena, id: ExprId, f: &mut impl FnMut(usize, &[String])) {
+    match embed_path_of(a, id) {
+        Some((c, p)) => f(c, &p),
+        None => a.for_each_child(id, |ch| embed_walk_expr(a, ch, f)),
+    }
+}
+
+fn embed_scalar_safe(v: &ScalarValue) -> bool {
+    !v.is_null_or_absent() && !matches!(v, ScalarValue::Float64(f) if f.is_nan())
+}
+
+fn embed_pred_op_safe(op: &PredicateOp) -> bool {
+    match op {
+        PredicateOp::Cmp(_, v) => embed_scalar_safe(v),
+        PredicateOp::Between { lo, hi, .. } => embed_scalar_safe(lo) && embed_scalar_safe(hi),
+        PredicateOp::InList(vs) => !vs.is_empty() && vs.iter().all(embed_scalar_safe),
+        PredicateOp::IsNotNull | PredicateOp::Prefix(_) => true,
+        PredicateOp::IsNull => false,
+        PredicateOp::Or(ops) => !ops.is_empty() && ops.iter().all(embed_pred_op_safe),
+    }
+}
+
+fn optimize_embed(
+    plan: &mut PlanArena,
+    eid: PlanId,
+    refs: &[u32],
+    par: &BTreeMap<PlanId, Vec<PlanId>>,
+    stats: &mut OptStats,
+) -> Option<()> {
+    let en = plan.node(eid)?.clone();
+    let PlanOp::Embed {
+        input: Some(sid),
+        lang,
+        body,
+    } = &en.op
+    else {
+        return None;
+    };
+    let (jp, ek) = parse_embed_spec(lang, body)?;
+    let sn = plan.node(*sid)?.clone();
+    let PlanOp::Scan { limit, .. } = sn.op else {
+        return None;
+    };
+    let orig = sn.output_schema.len();
+    (orig > 0).then_some(())?;
+
+    let (mut keys, mut whole, mut cur) = (BTreeSet::new(), false, eid);
+    let (mut pmap, mut preds) = (None::<&[ExprId]>, Vec::new());
+    let unpacked = en.output_schema.len() > 1;
+    while let Some([p]) = par.get(&cur).map(Vec::as_slice) {
+        let (pn, a) = (plan.node(*p)?, plan.exprs());
+        let es: &[ExprId] = match &pn.op {
+            PlanOp::Filter { predicate, .. } => core::slice::from_ref(predicate),
+            PlanOp::Project { exprs, .. } if pmap.is_none() => exprs,
+            _ => break,
+        };
+        if pmap.is_none() {
+            for &e in es {
+                if unpacked {
+                    for c in collect_expr_cols(a, e) {
+                        match en
+                            .output_names
+                            .get(c)
+                            .filter(|n| !n.is_empty() && *n != "value")
+                        {
+                            Some(nm) => _ = keys.insert(nm.clone()),
+                            None => whole = true,
+                        }
+                    }
+                } else {
+                    embed_walk_expr(a, e, &mut |c, s| {
+                        if c == 0
+                            && let [k, ..] = s
+                        {
+                            _ = keys.insert(k.clone());
+                        } else {
+                            whole = true;
+                        }
+                    });
+                }
+            }
+        }
+        match pn.op {
+            PlanOp::Filter { predicate, .. }
+                if pn.dialect == EvalDialect::Sql3vl && limit.is_none() =>
+            {
+                let mut cs = Vec::new();
+                a.split_and(predicate, &mut cs);
+                for c in cs {
+                    let Some(((rc, rp), op)) =
+                        try_lower_arena_conjunct_target(a, c, &embed_path_of)
+                    else {
+                        continue;
+                    };
+                    if !embed_pred_op_safe(&op) {
+                        continue;
+                    }
+                    let (ec, ep) = match pmap {
+                        Some(ex) => {
+                            let Some((bc, mut bp)) = ex.get(rc).and_then(|&e| embed_path_of(a, e))
+                            else {
+                                continue;
+                            };
+                            bp.extend(rp);
+                            (bc, bp)
+                        }
+                        None => (rc, rp),
+                    };
+                    preds.push((ec, ep, op));
+                }
+            }
+            PlanOp::Project { .. } => pmap = Some(es),
+            _ => {}
+        }
+        cur = *p;
+    }
+    whole |= pmap.is_none();
+
+    for (ec, ep, op) in preds {
+        let mut full = match &ek {
+            EmbedKind::Id if unpacked => {
+                let Some(k) = en.output_names.get(ec).filter(|n| !n.is_empty()) else {
+                    continue;
+                };
+                let mut v = Vec::with_capacity(1 + ep.len());
+                v.push(k.clone());
+                v.extend(ep);
+                v
+            }
+            EmbedKind::Id if !ep.is_empty() => ep,
+            EmbedKind::Field(p) if ec == 0 => [p.as_slice(), &ep].concat(),
+            EmbedKind::Obj(fs) if unpacked => {
+                let Some(k) = en.output_names.get(ec).filter(|n| !n.is_empty()) else {
+                    continue;
+                };
+                let Some((_, src)) = fs.iter().find(|(a, _)| a == k) else {
+                    continue;
+                };
+                [src.as_slice(), ep.as_slice()].concat()
+            }
+            EmbedKind::Obj(fs) if ec == 0 => {
+                let Some(k) = ep.first() else {
+                    continue;
+                };
+                let Some((_, src)) = fs.iter().find(|(a, _)| a == k) else {
+                    continue;
+                };
+                [src.as_slice(), &ep[1..]].concat()
+            }
+            _ => continue,
+        };
+        let (sc, rem) = if jp {
+            (0, full)
+        } else if orig >= 2 {
+            let Some(i) = sn.output_names.iter().position(|n| n == &full[0]) else {
+                continue;
+            };
+            (i, full.split_off(1))
+        } else {
+            continue;
+        };
+        if rem.is_empty()
+            && !matches!(
+                sn.output_schema[sc].unwrap_dict(),
+                LogicalType::Variant | LogicalType::Struct(_) | LogicalType::List(_)
+            )
+            && predicate_op_compatible(&sn.output_schema[sc], &op, false)
+        {
+            let PlanOp::Scan {
+                pushed_predicates: pp,
+                ..
+            } = &mut plan.node_mut(*sid)?.op
+            else {
+                continue;
+            };
+            let sp = ScanPredicate { col: sc, op };
+            if !pp.contains(&sp) {
+                pp.push(sp);
+                stats.predicates_pushed += 1;
+            }
+        }
+    }
+
+    (refs.get(sid.0 as usize).copied() == Some(1)).then_some(())?;
+    let mut need = BTreeSet::new();
+    if jp {
+        need.insert(0);
+    } else if orig >= 2 {
+        let rf: Vec<EmbedPath> = match &ek {
+            EmbedKind::Field(p) => vec![p.clone()],
+            EmbedKind::Obj(fs) if whole || keys.is_empty() => {
+                fs.iter().map(|(_, p)| p.clone()).collect()
+            }
+            EmbedKind::Obj(fs) => keys
+                .iter()
+                .map(|k| Some(fs.iter().find(|(a, _)| a == k)?.1.clone()))
+                .collect::<Option<_>>()?,
+            EmbedKind::Id if !whole && !keys.is_empty() => {
+                keys.iter().map(|k| vec![k.clone()]).collect()
+            }
+            EmbedKind::Id => return None,
+        };
+        for p in &rf {
+            need.insert(sn.output_names.iter().position(|n| n == &p[0])?);
+        }
+        if need.len() == 1 {
+            need.extend((0..orig).find(|i| !need.contains(i)));
+        }
+    } else {
+        return None;
+    }
+    plan.prune_scan_columns(*sid, need, true, false)?;
+    stats.scans_pruned += 1;
+    Some(())
+}
+
+fn optimize_cross_boundary_embeds(
+    plan: &mut PlanArena,
+    root: PlanId,
+    refs: &[u32],
+    stats: &mut OptStats,
+) {
+    let (mut vis, mut par, mut ord, mut st) = (
+        BTreeSet::new(),
+        BTreeMap::<PlanId, Vec<PlanId>>::new(),
+        Vec::new(),
+        vec![root],
+    );
+    while let Some(id) = st.pop() {
+        if !vis.insert(id) {
+            continue;
+        }
+        ord.push(id);
+        if let Some(n) = plan.node(id) {
+            n.op.for_each_child(|c| {
+                par.entry(c).or_default().push(id);
+                st.push(c);
+            });
+        }
+    }
+    for &eid in &ord {
+        let _ = optimize_embed(plan, eid, refs, &par, stats);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::ir::{SortKey, WindowFrame, WindowSpec};
-    use crate::model::columnar::{ColumnStats, IndexStats, ScanPredicate, TableStats};
+    use crate::model::columnar::{ColumnStats, IndexStats, TableStats};
     use alloc::vec;
 
     fn mk_scan(plan: &mut PlanArena, name: &str, cols: &[(&str, LogicalType)]) -> PlanId {
@@ -4117,5 +4457,241 @@ mod tests {
             panic!("expected HashJoin");
         };
         assert_eq!(spec.left_keys.len(), 1);
+    }
+
+    fn run_cross_boundary(p: &mut PlanArena) -> OptStats {
+        let mut st = OptStats::default();
+        let root = p.root().unwrap();
+        let refs = count_plan_refs(p, root);
+        optimize_cross_boundary_embeds(p, root, &refs, &mut st);
+        st
+    }
+
+    fn mk_embed_node(
+        p: &mut PlanArena,
+        input: PlanId,
+        lang: &str,
+        body: &str,
+        out: &[(&str, LogicalType)],
+    ) -> PlanId {
+        p.add_named_node(
+            EvalDialect::Sql3vl,
+            PlanOp::Embed {
+                input: Some(input),
+                lang: lang.into(),
+                body: body.into(),
+            },
+            out.iter().map(|(_, t)| t.clone()).collect(),
+            out.iter().map(|(n, _)| String::from(*n)).collect(),
+        )
+    }
+
+    fn mk_embed_scan(
+        p: &mut PlanArena,
+        cols: &[(&str, LogicalType)],
+        limit: Option<usize>,
+    ) -> PlanId {
+        p.add_named_node(
+            EvalDialect::Sql3vl,
+            PlanOp::Scan {
+                source: ScanSourceId::Named("t".into()),
+                projection: None,
+                pushed_predicates: Vec::new(),
+                limit,
+            },
+            cols.iter().map(|(_, t)| t.clone()).collect(),
+            cols.iter().map(|(n, _)| String::from(*n)).collect(),
+        )
+    }
+
+    fn mk_ab_embed_project(p: &mut PlanArena, input: PlanId) -> PlanId {
+        let e = p.exprs_mut();
+        let (v, sa, sb) = (e.col(ColId(0)), e.intern_sym("a"), e.intern_sym("b"));
+        let exprs = vec![e.path_get(v, &[sa]), e.path_get(v, &[sb])];
+        mk_project(
+            p,
+            input,
+            exprs,
+            &[("a", LogicalType::Variant), ("b", LogicalType::Variant)],
+        )
+    }
+
+    fn embed_cmp_expr(p: &mut PlanArena, field: Option<&str>, op: BinaryOp, val: i64) -> ExprId {
+        let e = p.exprs_mut();
+        let base = e.col(ColId(0));
+        let lhs = field.map_or(base, |f| {
+            let s = e.intern_sym(f);
+            e.path_get(base, &[s])
+        });
+        let lit = e.lit_expr(ScalarValue::Int64(val));
+        e.binary(op, lhs, lit)
+    }
+
+    fn embed_scan_proj_preds(p: &PlanArena, sc: PlanId) -> (Option<&[usize]>, &[ScanPredicate]) {
+        let PlanOp::Scan {
+            projection,
+            pushed_predicates,
+            ..
+        } = &p.node(sc).unwrap().op
+        else {
+            panic!()
+        };
+        (projection.as_deref(), pushed_predicates.as_slice())
+    }
+
+    fn assert_embed_case(
+        scan: (&[(&str, LogicalType)], Option<usize>),
+        embed: (&str, &str, &[(&str, LogicalType)]),
+        filter: (Option<&str>, BinaryOp, i64),
+        want: (usize, usize),
+        want_proj: Option<&[usize]>,
+        want_pred: Option<(usize, CmpOp, i64)>,
+    ) {
+        let mut p = PlanArena::new();
+        let sc = mk_embed_scan(&mut p, scan.0, scan.1);
+        let emb = mk_embed_node(&mut p, sc, embed.0, embed.1, embed.2);
+        let pred = embed_cmp_expr(&mut p, filter.0, filter.1, filter.2);
+        mk_filter(&mut p, emb, pred);
+        let (lang, body) = (embed.0, embed.1);
+        let st = run_cross_boundary(&mut p);
+        assert_eq!(
+            (st.predicates_pushed, st.scans_pruned),
+            want,
+            "{lang}:{body}"
+        );
+        let (proj, preds) = embed_scan_proj_preds(&p, sc);
+        assert_eq!(proj, want_proj, "{lang}:{body}");
+        let exp = want_pred.map(|(col, op, v)| ScanPredicate {
+            col,
+            op: PredicateOp::Cmp(op, ScalarValue::Int64(v)),
+        });
+        assert_eq!(preds, exp.as_slice(), "{lang}:{body}");
+    }
+
+    #[test]
+    fn pushes_predicates_and_prunes_cols_across_embeds() {
+        use LogicalType::{Binary, Int64, Utf8, Variant};
+        const VAL_OUT: &[(&str, LogicalType)] = &[("value", Variant)];
+
+        // 1. Passthrough jq `.` with Filter -> Project(a, b)
+        let mut p = PlanArena::new();
+        let sc = mk_embed_scan(
+            &mut p,
+            &[("a", Int64), ("b", Int64), ("c", Utf8), ("d", Utf8)],
+            None,
+        );
+        let emb = mk_embed_node(&mut p, sc, "jq", ".", VAL_OUT);
+        let pred = embed_cmp_expr(&mut p, Some("a"), BinaryOp::Gt, 10);
+        let flt = mk_filter(&mut p, emb, pred);
+        mk_ab_embed_project(&mut p, flt);
+        let st = run_cross_boundary(&mut p);
+        assert_eq!((st.predicates_pushed, st.scans_pruned), (1, 1));
+        assert_eq!(
+            embed_scan_proj_preds(&p, sc),
+            (
+                Some(&[0, 1][..]),
+                &[ScanPredicate {
+                    col: 0,
+                    op: PredicateOp::Cmp(CmpOp::Gt, ScalarValue::Int64(10)),
+                }][..],
+            )
+        );
+
+        // 2. Pushes through Project above Embed
+        let mut p = PlanArena::new();
+        let sc = mk_embed_scan(&mut p, &[("a", Int64), ("b", Int64), ("c", Utf8)], None);
+        let emb = mk_embed_node(&mut p, sc, "jq", ".", VAL_OUT);
+        let prj = mk_ab_embed_project(&mut p, emb);
+        let pred = embed_cmp_expr(&mut p, None, BinaryOp::Eq, 5);
+        mk_filter(&mut p, prj, pred);
+        let st = run_cross_boundary(&mut p);
+        assert_eq!((st.predicates_pushed, st.scans_pruned), (1, 1));
+
+        // 3. Single-filter embed cases: jq obj proj, jsonpath prune, scan limit,
+        //    custom 1-col Embed::Id name, multi-col Embed::Obj.
+        assert_embed_case(
+            (
+                &[
+                    ("id", Int64),
+                    ("age", Int64),
+                    ("bio", Utf8),
+                    ("blob", Binary),
+                ],
+                None,
+            ),
+            ("jq", "{years: .age}", VAL_OUT),
+            (Some("years"), BinaryOp::Ge, 21),
+            (1, 1),
+            Some(&[0, 1]),
+            Some((1, CmpOp::Ge, 21)),
+        );
+        assert_embed_case(
+            (
+                &[("payload", Utf8), ("extra_a", Utf8), ("extra_b", Int64)],
+                None,
+            ),
+            ("jsonpath", "$.user.age", VAL_OUT),
+            (None, BinaryOp::Ge, 18),
+            (0, 1),
+            Some(&[0]),
+            None,
+        );
+        assert_embed_case(
+            (&[("a", Int64), ("b", Int64)], Some(5)),
+            ("jq", ".a", VAL_OUT),
+            (None, BinaryOp::Gt, 1),
+            (0, 0),
+            None,
+            None,
+        );
+        assert_embed_case(
+            (&[("doc", Int64), ("other", Int64)], None),
+            ("jq", ".", &[("doc", Variant)]),
+            (None, BinaryOp::Eq, 7),
+            (0, 0),
+            None,
+            None,
+        );
+        assert_embed_case(
+            (&[("user_id", Int64), ("x", Int64)], None),
+            ("jq", "{u: .user_id, x: .x}", &[("u", Int64), ("x", Int64)]),
+            (None, BinaryOp::Eq, 5),
+            (1, 0),
+            None,
+            Some((0, CmpOp::Eq, 5)),
+        );
+    }
+
+    #[test]
+    fn refuses_unsound_pushdown_for_impure_nonmonotonic_and_is_null_embeds() {
+        use LogicalType::{Int64, Utf8, Variant};
+        const VAL_OUT: &[(&str, LogicalType)] = &[("value", Variant)];
+        let cols = &[("a", Int64), ("b", Int64), ("c", Utf8)][..];
+        for (lang, body) in [
+            ("jq", ".a + 1"),
+            ("jq", "now"),
+            ("jq", ".[] | .a"),
+            ("jq", "if .b > 0 then .a else 0 end"),
+            ("jq:text", ".a"),
+            ("jsonpath", "$..a"),
+            ("jsonpath", "$.items[*].price"),
+        ] {
+            assert_embed_case(
+                (cols, None),
+                (lang, body, VAL_OUT),
+                (None, BinaryOp::Gt, 10),
+                (0, 0),
+                None,
+                None,
+            );
+        }
+
+        let mut p = PlanArena::new();
+        let sc = mk_embed_scan(&mut p, &[("a", Int64), ("b", Int64)], None);
+        let emb = mk_embed_node(&mut p, sc, "jq", ".a", VAL_OUT);
+        let c0 = p.exprs_mut().col(ColId(0));
+        let pred = p.exprs_mut().unary(UnaryOp::IsNull, c0);
+        mk_filter(&mut p, emb, pred);
+        assert_eq!(run_cross_boundary(&mut p).predicates_pushed, 0);
     }
 }

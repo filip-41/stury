@@ -109,7 +109,7 @@ impl PipelineStage {
             filter: None,
             project: None,
             op_factories: Vec::new(),
-            sink: Arc::new(Sink::Collect),
+            sink: Sink::Collect.into_pipeline_sink(),
             output_schema: None,
         }
     }

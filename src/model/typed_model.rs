@@ -17,7 +17,7 @@ use crate::host::ByteWrite;
 use crate::model::tape_sink::{TapeRegs, TapeSink};
 use crate::model::write::{
     FormatWriter, WriteError, WriteReport, write_i128_bytes, write_json_escaped_str,
-    write_tape_json_compact_at, write_u64_bytes,
+    write_tape_json_compact_at, write_tape_to_writer, write_u64_bytes,
 };
 use crate::model::{
     DemandSink, DocElemRoots, MarkupField, Node, NodeKind, NodeRole, ParseError, ParseErrorKind,
@@ -345,7 +345,13 @@ macro_rules! tb_fns { ($($(#[$m:meta])* fn $name:ident ($($a:ident : $t:ty),*) =
         #[must_use] pub fn with_capacity(nodes: usize) -> Self { let mut sink = TapeSink::with_capacity(b"", nodes.max(32)); let regs = sink.init_regs(); Self { sink, regs, depth: 0, err: None } }
         #[inline] fn step(&mut self, (regs, act): (TapeRegs, SinkAction)) { self.regs = regs; if act == SinkAction::Abort && self.err.is_none() { self.err = Some(ParseError::new(0, self.sink.failure_kind().unwrap_or(ParseErrorKind::SinkAborted))); } }
         #[inline] fn emit(&mut self, p: u64, b: Option<(&[u8], u16)>, k: NodeKind, role: NodeRole) { if self.err.is_none() { let r = match b { Some((sl, fl)) => self.sink.on_scalar_bytes(self.regs, sl, k, role, fl), None => self.sink.on_typed_scalar(self.regs, p, 0, k, role, 0) }; self.step(r); } }
-        #[inline] fn emit_typed(&mut self, lo: u64, meta: u32, k: NodeKind, role: NodeRole) { if self.err.is_none() { let r = self.sink.on_typed_scalar(self.regs, lo, meta, k, role, 0); self.step(r); } }
+        #[inline] pub(crate) fn emit_typed(&mut self, lo: u64, meta: u32, k: NodeKind, role: NodeRole) { if self.err.is_none() { let r = self.sink.on_typed_scalar(self.regs, lo, meta, k, role, 0); self.step(r); } }
+        #[cfg_attr(not(feature = "__columnar"), allow(dead_code))]
+        #[inline] pub(crate) fn raw_number(&mut self, raw: &[u8]) { self.emit(0, Some((raw, node_flags::PURE_ASCII)), NodeKind::Number, NodeRole::Value); }
+        #[cfg_attr(not(feature = "__columnar"), allow(dead_code))]
+        #[inline] pub(crate) fn str_bytes(&mut self, b: &[u8]) { self.emit(0, Some((b, u16::from(b.is_ascii()) * node_flags::PURE_ASCII)), NodeKind::String, NodeRole::Value); }
+        #[cfg_attr(not(feature = "__columnar"), allow(dead_code))]
+        #[inline] pub(crate) fn key_bytes(&mut self, k: &[u8]) { self.emit(0, Some((k, u16::from(k.is_ascii()) * node_flags::PURE_ASCII)), NodeKind::String, NodeRole::Key); }
         #[inline] fn container(&mut self, k: NodeKind, open: bool) {
             if self.err.is_some() { return; }
             if open && self.depth >= MAX_TAPE_DEPTH { self.err = Some(ParseError::new(0, ParseErrorKind::DepthExceeded)); }
@@ -441,19 +447,77 @@ pub trait TapeEncode {
         let t = self
             .to_tape()
             .map_err(|_| WriteError::UnsupportedValue("failed to build tape"))?;
-        write_tape_to_writer(&t, writer, out)
+        write_tape_to_writer(&t, None, writer, out)
     }
 }
 
-pub(crate) fn write_tape_to_writer<W: FormatWriter + ?Sized>(
-    t: &TreeTape<'_>,
-    w: &mut W,
-    out: &mut dyn ByteWrite,
-) -> Result<WriteReport, WriteError> {
-    let (r1, r2) = (w.write_tree(t, None, out)?, w.finish(out)?);
-    Ok(WriteReport {
-        bytes_written: r1.bytes_written + r2.bytes_written,
-        dropped_facts: r1.dropped_facts | r2.dropped_facts,
+fn decode_tape_num<T: core::str::FromStr>(
+    tp: &TreeTape<'_>,
+    i: usize,
+    from_i64: impl FnOnce(i64) -> Option<T>,
+    from_u64: impl FnOnce(u64) -> T,
+    from_f64: impl FnOnce(f64) -> Option<T>,
+    from_dec: impl FnOnce(i64, i8) -> Option<T>,
+) -> Result<T, ParseError> {
+    let err = || ParseError::new(0, ParseErrorKind::InvalidNumber);
+    let (_, n) = resolve_node(tp, i).ok_or_else(err)?;
+    match n.kind() {
+        Some(NodeKind::Int) => from_i64(n.lo() as i64).ok_or_else(err),
+        Some(NodeKind::Uint) => Ok(from_u64(n.lo())),
+        Some(NodeKind::Float) => from_f64(f64::from_bits(n.lo())).ok_or_else(err),
+        Some(NodeKind::Number) => tp
+            .raw_bytes(n)
+            .and_then(|b| core::str::from_utf8(b).ok())
+            .and_then(|s| s.parse().ok())
+            .ok_or_else(err),
+        Some(NodeKind::Decimal64) => from_dec(n.lo() as i64, n.decimal_scale()).ok_or_else(err),
+        _ => Err(err()),
+    }
+}
+
+fn decode_tape_i128(tp: &TreeTape<'_>, i: usize) -> Result<i128, ParseError> {
+    const LIM: f64 = 170_141_183_460_469_231_731_687_303_715_884_105_728.0; // 2^127
+    decode_tape_num(
+        tp,
+        i,
+        |v| Some(i128::from(v)),
+        i128::from,
+        |f| {
+            (f.is_finite() && (-LIM..LIM).contains(&f) && ((f as i128) as f64) == f)
+                .then_some(f as i128)
+        },
+        |v, s| (s == 0).then_some(i128::from(v)),
+    )
+}
+
+fn decode_tape_u128(tp: &TreeTape<'_>, i: usize) -> Result<u128, ParseError> {
+    const LIM: f64 = 340_282_366_920_938_463_463_374_607_431_768_211_456.0; // 2^128
+    decode_tape_num(
+        tp,
+        i,
+        |v| u128::try_from(v).ok(),
+        u128::from,
+        |f| {
+            (f.is_finite() && (0.0..LIM).contains(&f) && ((f as u128) as f64) == f)
+                .then_some(f as u128)
+        },
+        |v, s| (s == 0).then(|| u128::try_from(v).ok()).flatten(),
+    )
+}
+
+fn decode_tape_f64(tp: &TreeTape<'_>, i: usize) -> Result<f64, ParseError> {
+    decode_tape_num(
+        tp,
+        i,
+        |v| Some(v as f64),
+        |v| v as f64,
+        Some,
+        |v, s| Some(crate::model::decimal::decimal_to_f64(i128::from(v), s)),
+    )
+    .and_then(|v| {
+        v.is_finite()
+            .then_some(v)
+            .ok_or_else(|| ParseError::new(0, ParseErrorKind::InvalidNumber))
     })
 }
 
@@ -462,11 +526,11 @@ macro_rules! impl_tape_codecs {
      null: $([$($ng:ident),*] $nt:ty => $nv:expr);*; deref: $($dt:ty),+;
      slice: $([$($sg:tt)*] $st:ty),+; tuples: $(($($idx:tt : $T:ident),+)),*) => {
         $(impl TapeEncode for $t { #[inline] fn encode_tape(&self, b: &mut TapeBuilder) { b.i128(*self as i128); } }
-          impl TapeDecode for $t { fn decode_tape(tp: &TreeTape<'_>, i: usize) -> Result<Self, ParseError> { tape_node_to_compact_json(tp, i).parse().map_err(|_| ParseError::new(0, ParseErrorKind::InvalidNumber)) } })+
+          impl TapeDecode for $t { fn decode_tape(tp: &TreeTape<'_>, i: usize) -> Result<Self, ParseError> { Self::try_from(decode_tape_i128(tp, i)?).map_err(|_| ParseError::new(0, ParseErrorKind::InvalidNumber)) } })+
         $(impl TapeEncode for $u { #[inline] fn encode_tape(&self, b: &mut TapeBuilder) { b.u128(*self as u128); } }
-          impl TapeDecode for $u { fn decode_tape(tp: &TreeTape<'_>, i: usize) -> Result<Self, ParseError> { tape_node_to_compact_json(tp, i).parse().map_err(|_| ParseError::new(0, ParseErrorKind::InvalidNumber)) } })+
+          impl TapeDecode for $u { fn decode_tape(tp: &TreeTape<'_>, i: usize) -> Result<Self, ParseError> { Self::try_from(decode_tape_u128(tp, i)?).map_err(|_| ParseError::new(0, ParseErrorKind::InvalidNumber)) } })+
         $(impl TapeEncode for $f { #[inline] fn encode_tape(&self, b: &mut TapeBuilder) { if self.is_finite() { b.f64(*self as f64); } else { b.null(); } } }
-          impl TapeDecode for $f { fn decode_tape(tp: &TreeTape<'_>, i: usize) -> Result<Self, ParseError> { tape_node_to_compact_json(tp, i).parse::<Self>().ok().filter(|v| v.is_finite()).ok_or_else(|| ParseError::new(0, ParseErrorKind::InvalidNumber)) } })+
+          impl TapeDecode for $f { fn decode_tape(tp: &TreeTape<'_>, i: usize) -> Result<Self, ParseError> { let v = decode_tape_f64(tp, i)? as Self; v.is_finite().then_some(v).ok_or_else(|| ParseError::new(0, ParseErrorKind::InvalidNumber)) } })+
         $(impl TapeEncode for $se { #[inline] fn encode_tape(&self, b: &mut TapeBuilder) { b.str(self); } })+
         $(impl<$($ng),*> TapeEncode for $nt { #[inline] fn encode_tape(&self, b: &mut TapeBuilder) { b.null(); } }
           impl<$($ng),*> TapeDecode for $nt { fn decode_tape(tp: &TreeTape<'_>, i: usize) -> Result<Self, ParseError> { if is_null_node(tp, i) { Ok($nv) } else { Err(ParseError::new(0, ParseErrorKind::UnexpectedByte)) } } })*
@@ -584,7 +648,6 @@ fn walk_tape(
             ptr: String,
         },
     }
-
     fn visit_node(
         tp: &TreeTape<'_>,
         idx: usize,
@@ -612,7 +675,7 @@ fn walk_tape(
             Some(NodeKind::Uint) => dst.u64(n.lo()),
             Some(NodeKind::Float) => dst.f64(f64::from_bits(n.lo())),
             Some(k @ (NodeKind::Date32 | NodeKind::Timestamp64 | NodeKind::Decimal64)) => {
-                dst.emit_typed(n.lo(), n.n(), k, NodeRole::Value);
+                dst.emit_typed(n.lo(), n.n(), k, NodeRole::Value)
             }
             Some(NodeKind::Number) => dst.emit(
                 0,
@@ -688,10 +751,8 @@ fn walk_tape(
         match frame {
             WalkFrame::Array { cur, end, i, ptr } => {
                 if *cur < *end {
-                    let c = *cur;
-                    let idx_i = *i;
-                    *cur = tp.next_sibling(c);
-                    *i += 1;
+                    let (c, idx_i) = (*cur, *i);
+                    (*cur, *i) = (tp.next_sibling(c), idx_i + 1);
                     let cp = cfg.map_or_else(String::new, |_| format!("{ptr}/{idx_i}"));
                     visit_node(tp, c, cp, cfg, dst, &mut stack);
                 } else {
@@ -700,11 +761,9 @@ fn walk_tape(
                 }
             }
             WalkFrame::Object { ki, end, ptr } => {
-                let mut emitted = None;
-                let mut kbuf = Vec::new();
+                let (mut emitted, mut kbuf) = (None, Vec::new());
                 while *ki < *end {
-                    let k_idx = *ki;
-                    let vi = tp.next_sibling(k_idx);
+                    let (k_idx, vi) = (*ki, tp.next_sibling(*ki));
                     if vi >= *end {
                         *ki = *end;
                         break;
@@ -774,8 +833,7 @@ fn walk_tape(
             }
             WalkFrame::IdxList { indices, idx, ptr } => {
                 if *idx < indices.len() {
-                    let i = *idx;
-                    let ci = indices[i];
+                    let (i, ci) = (*idx, indices[*idx]);
                     *idx += 1;
                     let ap = cfg.map_or_else(String::new, |_| format!("{ptr}/{i}"));
                     visit_node(tp, ci, ap, cfg, dst, &mut stack);
@@ -880,7 +938,7 @@ pub trait SturyModel: Sized {
         let t = self
             .to_dump_tape(opts)
             .map_err(|_| WriteError::UnsupportedValue("failed to build dump tape"))?;
-        write_tape_to_writer(&t, writer, out)
+        write_tape_to_writer(&t, None, writer, out)
     }
 }
 

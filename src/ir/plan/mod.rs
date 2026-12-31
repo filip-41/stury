@@ -1,10 +1,6 @@
 //! Dual-arena query plan DAG ([`PlanArena`], [`PlanOp`], [`PlanId`]) paired with [`ExprArena`]
 //! and operator specifications.
 
-mod pushdown;
-
-pub(crate) use pushdown::CrossBoundaryStats;
-
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -1575,11 +1571,6 @@ impl PlanArena {
     #[must_use]
     pub fn node_mut(&mut self, id: PlanId) -> Option<&mut PlanNode> {
         self.nodes.get_mut(id.0 as usize)
-    }
-
-    /// Runs cross-embed predicate and projection pushdown over this plan.
-    pub(crate) fn optimize_cross_boundary(&mut self) -> CrossBoundaryStats {
-        pushdown::optimize_cross_boundary_plan(self)
     }
 
     /// Prunes a `PlanOp::Scan` node at `id` to `need` (plus any columns referenced by

@@ -7,12 +7,12 @@ use core::cmp::Ordering;
 
 use crate::engine::auto::regex::{RegexCache, RegexScratch};
 use crate::host::CancelToken;
-use crate::ir::{BuiltinId, EvalDialect, JqBinOp, JqFormatKind, Op};
+use crate::ir::{EvalDialect, JqBinOp, JqFormatKind, Op};
 use crate::model::columnar::hash::{f64_to_sortable_u64, hash_bytes, mix64};
 use crate::model::{NodeKind as NK, TreeTape, node_flags};
 
 use super::super::eval_vm_stdlib_builtin;
-use super::super::exec::{lookup_field_bytes, unbox_primitive};
+use super::super::exec::{VmHashIndex, lookup_field_bytes, unbox_primitive};
 use super::super::jq_exec::ModuleMetaHook;
 use super::super::jq_math::{abs_exact, handle_as_f64, try_eval_math_builtin_id};
 use super::super::jq_time::{
@@ -338,23 +338,8 @@ pub(crate) fn eval_native_builtin_id(
             .input_filename
             .map_or(VH::NULL, |f| store.alloc_owned_str(f.as_bytes())),
         (Op::JQ_BI_INPUT_LINE_NUMBER, 0) => VH::from_i64(env.input_line_number),
-        (
-            Op::JQ_BI_HEX_ENCODE
-            | Op::JQ_BI_BASE64URL_ENCODE
-            | Op::JQ_BI_MD5
-            | Op::JQ_BI_SHA256
-            | Op::JQ_BI_HEX_DECODE
-            | Op::JQ_BI_BASE64URL_DECODE,
-            0,
-        ) => {
-            let (bid, str_only) = match id {
-                Op::JQ_BI_HEX_ENCODE => (BuiltinId::ToHex, false),
-                Op::JQ_BI_BASE64URL_ENCODE => (BuiltinId::Base64UrlEncode, false),
-                Op::JQ_BI_MD5 => (BuiltinId::Md5, false),
-                Op::JQ_BI_SHA256 => (BuiltinId::Sha256, false),
-                Op::JQ_BI_HEX_DECODE => (BuiltinId::FromHex, true),
-                _ => (BuiltinId::Base64UrlDecode, true),
-            };
+        (id, 0) if Op::jq_builtin_to_stdlib(id).is_some() => {
+            let (bid, str_only) = Op::jq_builtin_to_stdlib(id).unwrap();
             let ok = if str_only {
                 store.str_ref(&input).is_some()
             } else {
@@ -719,30 +704,6 @@ fn sort_indices_by_keys(
     err.map_or(Ok(idxs), Err)
 }
 
-#[inline]
-fn bucket_rehash<T>(
-    tbl: &mut Vec<u32>,
-    mask: &mut usize,
-    hv: u64,
-    items: &[T],
-    h_of: impl Fn(&T) -> u64,
-) -> usize {
-    *mask = tbl.len() * 2 - 1;
-    *tbl = vec![0u32; tbl.len() * 2];
-    for (gi, it) in items.iter().enumerate() {
-        let mut p = (h_of(it) as usize) & *mask;
-        while tbl[p] != 0 {
-            p = (p + 1) & *mask;
-        }
-        tbl[p] = (gi + 1) as u32;
-    }
-    let mut at = (hv as usize) & *mask;
-    while tbl[at] != 0 {
-        at = (at + 1) & *mask;
-    }
-    at
-}
-
 /// Unified `O(N + G log G)` hash-bucketing for integer or string keys.
 fn bucket_emit(
     elems: &[VH],
@@ -752,7 +713,7 @@ fn bucket_emit(
     eq_idx: impl Fn(usize, usize, &VmStore<'_>) -> bool,
     cmp_idx: impl Fn(usize, usize, &VmStore<'_>) -> Ordering,
 ) -> VH {
-    let (mut tbl, mut mask) = (vec![0u32; 128], 127usize);
+    let mut index = VmHashIndex::with_slots(128);
     let mut gs: Vec<(u32, u64, u32)> = Vec::with_capacity(32);
     let mut groups: Vec<Vec<VH>> = if is_group {
         Vec::with_capacity(32)
@@ -761,30 +722,19 @@ fn bucket_emit(
     };
     for (i, &el) in elems.iter().enumerate() {
         let hv = hash_at(i, store);
-        let (mut at, mut hit) = ((hv as usize) & mask, None);
-        while tbl[at] != 0 {
-            let gi = (tbl[at] - 1) as usize;
-            if gs[gi].1 == hv && eq_idx(gs[gi].0 as usize, i, store) {
-                hit = Some(gi);
-                break;
-            }
-            at = (at + 1) & mask;
-        }
-        if let Some(gi) = hit {
+        let (gi, inserted) = index.find_or_insert_infallible(
+            hv,
+            |gi| gs[gi].1 == hv && eq_idx(gs[gi].0 as usize, i, store),
+            |gi| gs[gi].1,
+        );
+        if inserted {
+            gs.push((i as u32, hv, gi as u32));
             if is_group {
-                groups[gi].push(el);
+                groups.push(vec![el]);
             }
-            continue;
+        } else if is_group {
+            groups[gi].push(el);
         }
-        if gs.len() * 2 >= tbl.len() {
-            at = bucket_rehash(&mut tbl, &mut mask, hv, &gs, |g| g.1);
-        }
-        let gi = gs.len() as u32;
-        gs.push((i as u32, hv, gi));
-        if is_group {
-            groups.push(vec![el]);
-        }
-        tbl[at] = gi + 1;
     }
     gs.sort_unstable_by(|a, b| cmp_idx(a.0 as usize, b.0 as usize, store));
     let out = gs
@@ -905,36 +855,25 @@ fn tape_bucket_field<K: Copy + Eq + Ord>(
     cancel: Option<&dyn CancelToken>,
     key_at: impl Fn(crate::model::Node) -> Option<(K, u64)>,
 ) -> Option<Result<TapeOrderOut, String>> {
-    let (mut tbl, mut mask) = (vec![0u32; 128], 127usize);
+    let mut index = VmHashIndex::with_slots(128);
     let mut keys: Vec<(K, u64, u32)> = Vec::with_capacity(32);
     let (mut groups, mut firsts) = (Vec::<Vec<VH>>::new(), Vec::<VH>::new());
     let res = for_each_tape_obj_field(tv, first, end, kb, cancel, key_at, |idx, (kv, hv)| {
-        let (mut at, mut hit) = ((hv as usize) & mask, None);
-        while tbl[at] != 0 {
-            let gi = (tbl[at] - 1) as usize;
-            if keys[gi].1 == hv && keys[gi].0 == kv {
-                hit = Some(gi);
-                break;
-            }
-            at = (at + 1) & mask;
-        }
         let eh = VH::from_tree_node(tid, idx);
-        if let Some(gi) = hit {
-            if is_group {
-                groups[gi].push(eh);
-            }
-        } else {
-            if keys.len() * 2 >= tbl.len() {
-                at = bucket_rehash(&mut tbl, &mut mask, hv, &keys, |g| g.1);
-            }
-            let gi = keys.len() as u32;
-            keys.push((kv, hv, gi));
+        let (gi, inserted) = index.find_or_insert_infallible(
+            hv,
+            |gi| keys[gi].1 == hv && keys[gi].0 == kv,
+            |gi| keys[gi].1,
+        );
+        if inserted {
+            keys.push((kv, hv, gi as u32));
             if is_group {
                 groups.push(vec![eh]);
             } else {
                 firsts.push(eh);
             }
-            tbl[at] = gi + 1;
+        } else if is_group {
+            groups[gi].push(eh);
         }
     })?;
     Some(res.map(|()| {

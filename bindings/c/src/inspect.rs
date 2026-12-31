@@ -3,9 +3,8 @@
 use std::sync::Arc;
 
 use stury::FormatId;
-use stury::host::{NeverCancel, OwnedReadAt, ReadAt};
+use stury::host::{OwnedReadAt, ReadAt};
 use stury::model::columnar::ScalarValue;
-use stury::ops::inspect::{InspectOptions, InspectScalarStyle, inspect_header};
 
 use crate::bytes::{SturyBytes, check_out_ptr, req_bytes, write_out};
 use crate::error::SturyErr;
@@ -26,28 +25,7 @@ pub fn inspect_bytes_with_read_at(
     format: FormatId,
     make_read_at: impl FnOnce() -> Arc<dyn ReadAt>,
 ) -> ScalarValue {
-    let sn = stury::sniff(bytes);
-    let opts = InspectOptions {
-        compression: Some(sn.compression),
-        sniff: Some(sn),
-        ..Default::default()
-    };
-    stury::ops::inspect::inspect_bytes_with_read_at(
-        bytes,
-        format,
-        &opts,
-        InspectScalarStyle::Compact,
-        &NeverCancel,
-        make_read_at,
-    )
-    .unwrap_or_else(|_| {
-        inspect_header(
-            format,
-            Some(bytes.len() as u64),
-            &opts,
-            InspectScalarStyle::Compact,
-        )
-    })
+    stury::ops::inspect::inspect_bytes_compact_with_read_at(bytes, format, make_read_at)
 }
 
 /// # Safety

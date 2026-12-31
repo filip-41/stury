@@ -14,7 +14,7 @@ use stury::model::columnar::{LogicalType, ScalarValue, VectorBatch};
 use stury::ops::query::TableSource;
 use stury::ops::store::{
     ColumnSpec, DbEngine, DbError, DbOptions, DbStatus, DbTableSource, IndexKind, SearchOptions,
-    TableDef, coerce_scalar_to_col, decode_key_scalar, format_uuid_hex, quantize_index_weights,
+    TableDef, coerce_scalar_to_col, decode_pk_scalar, format_uuid_hex, quantize_index_weights,
 };
 
 use super::args::{CliOptions, DbIndexKindArg, DbIndexSubcmd, DbSubcmd, OutputFormat};
@@ -240,36 +240,6 @@ fn run_db_init(o: &CliOptions) -> Res {
     )
 }
 
-fn find_name_pos(names: &[&str], target: &str) -> Option<usize> {
-    names
-        .iter()
-        .position(|&n| n == target)
-        .or_else(|| names.iter().position(|&n| n.eq_ignore_ascii_case(target)))
-}
-
-fn resolve_col_indices(
-    avail: &[&str],
-    requested: &[String],
-    flag: &str,
-    in_table: Option<&str>,
-) -> Result<Vec<usize>, E> {
-    let mut idx = Vec::with_capacity(requested.len());
-    for col in requested {
-        let pos = find_name_pos(avail, col).ok_or_else(|| {
-            let scope = in_table.map_or(String::new(), |t| format!(" in table '{t}'"));
-            E::usage(format!(
-                "stury: {flag} column '{col}' not found{scope} (available: {})",
-                avail.join(", ")
-            ))
-        })?;
-        if idx.contains(&pos) {
-            return Err(E::usage(format!("stury: duplicate {flag} column '{col}'")));
-        }
-        idx.push(pos);
-    }
-    Ok(idx)
-}
-
 fn infer_columns_and_pk(
     schema: &TableSchema,
     keys: &[String],
@@ -277,25 +247,37 @@ fn infer_columns_and_pk(
     if schema.columns.is_empty() {
         return Err(E::runtime("stury: cannot import input with 0 columns"));
     }
-    let avail: Vec<&str> = schema.columns.iter().map(|c| c.name.as_str()).collect();
-    let pk_cols = if keys.is_empty() {
-        vec![0]
-    } else {
-        resolve_col_indices(&avail, keys, "--key", None)?
-    };
-    let cols = schema
+    let mut cols: Vec<ColumnSpec> = schema
         .columns
         .iter()
-        .enumerate()
-        .map(|(i, c)| ColumnSpec {
+        .map(|c| ColumnSpec {
             name: c.name.clone(),
             logical_type: match c.logical_type.unwrap_dict() {
                 LogicalType::Null => LogicalType::Utf8,
                 other => other.clone(),
             },
-            nullable: !pk_cols.contains(&i),
+            nullable: true,
         })
         .collect();
+    let pk_cols = if keys.is_empty() {
+        vec![0]
+    } else {
+        let tmp = TableDef {
+            table_id: 0,
+            name: String::from("<input>"),
+            columns: cols,
+            pk_cols: Vec::new(),
+        };
+        let req: Vec<&str> = keys.iter().map(String::as_str).collect();
+        let idxs = tmp
+            .resolve_column_indices(&req)
+            .map_err(|m| E::usage(format!("stury: --key: {m}")))?;
+        cols = tmp.columns;
+        idxs
+    };
+    for &pk in &pk_cols {
+        cols[pk].nullable = false;
+    }
     Ok((cols, pk_cols))
 }
 
@@ -330,10 +312,17 @@ fn prepare_existing_import(
         )));
     }
     let src_names: Vec<&str> = src_schema.columns.iter().map(|c| c.name.as_str()).collect();
+    let find_pos = |target: &str| {
+        src_names.iter().position(|&n| n == target).or_else(|| {
+            src_names
+                .iter()
+                .position(|&n| n.eq_ignore_ascii_case(target))
+        })
+    };
     let order = if let Some(by_name) = def
         .columns
         .iter()
-        .map(|tc| find_name_pos(&src_names, &tc.name))
+        .map(|tc| find_pos(&tc.name))
         .collect::<Option<Vec<_>>>()
     {
         by_name
@@ -343,7 +332,7 @@ fn prepare_existing_import(
         let missing: Vec<&str> = def
             .columns
             .iter()
-            .filter(|tc| find_name_pos(&src_names, &tc.name).is_none())
+            .filter(|tc| find_pos(&tc.name).is_none())
             .map(|tc| tc.name.as_str())
             .collect();
         return Err(E::runtime(format!(
@@ -590,8 +579,10 @@ fn run_db_index_create(o: &CliOptions) -> Res {
         let def = db
             .table_def(table)
             .ok_or_else(|| E::rt_at(db_dir, DbError::NotFound(format!("table '{table}'"))))?;
-        let avail: Vec<&str> = def.columns.iter().map(|c| c.name.as_str()).collect();
-        let col_ids = resolve_col_indices(&avail, &o.index_cols, "--cols", Some(&def.name))?;
+        let req: Vec<&str> = o.index_cols.iter().map(String::as_str).collect();
+        let col_ids = def
+            .resolve_column_indices(&req)
+            .map_err(|m| E::usage(format!("stury: --cols: {m}")))?;
         let col_names = col_names_by_idx(&def.columns, &col_ids);
         let id = db
             .create_index_with_weights(&def.name, name, col_ids, kind, weights.clone())
@@ -667,23 +658,7 @@ fn run_db_index_drop(o: &CliOptions) -> Res {
 fn decode_cli_pk(def: &TableDef, pk_json: &str) -> Result<Vec<ScalarValue>, E> {
     let tape = stury::formats::json::build(pk_json.as_bytes())
         .map_err(|e| E::usage(format!("stury: invalid PK JSON '{pk_json}': {e}")))?;
-    decode_key_scalar(def, &def.pk_cols, tape.to_scalar(0), true)
-        .map_err(|e| E::usage(format!("stury: {e}")))
-}
-
-pub(crate) fn row_to_scalar_obj(
-    def: &TableDef,
-    row: Vec<ScalarValue>,
-    score: Option<f64>,
-) -> ScalarValue {
-    let mut fields = Vec::with_capacity(def.columns.len() + usize::from(score.is_some()));
-    if let Some(s) = score {
-        fields.push((Box::from("_score"), ScalarValue::Float64(s)));
-    }
-    for (col, val) in def.columns.iter().zip(row) {
-        fields.push((col.name.clone().into_boxed_str(), val));
-    }
-    ScalarValue::Struct(fields)
+    decode_pk_scalar(def, &tape.to_scalar(0)).map_err(|e| E::usage(format!("stury: {e}")))
 }
 
 fn run_db_search(o: &CliOptions) -> Res {
@@ -712,7 +687,7 @@ fn run_db_search(o: &CliOptions) -> Res {
         .map_err(db_err(db_dir))?;
     let rows: Vec<ScalarValue> = hits
         .into_iter()
-        .map(|h| row_to_scalar_obj(&def, h.row, Some(h.score)))
+        .map(|h| def.row_to_scalar_obj_with_score(h.row, Some(h.score)))
         .collect();
     emit_scalar_report(o, &rows)
 }
@@ -736,7 +711,7 @@ fn run_db_get(o: &CliOptions) -> Res {
         .get(table, &pk)
         .map_err(db_err(db_dir))?
         .into_iter()
-        .map(|r| row_to_scalar_obj(&def, r, None))
+        .map(|r| def.row_to_scalar_obj(r))
         .collect();
     emit_scalar_report(o, &rows)
 }

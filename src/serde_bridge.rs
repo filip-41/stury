@@ -992,7 +992,7 @@ pub fn to_writer<T: serde::Serialize + ?Sized, W: FormatWriter + ?Sized>(
     writer: &mut W,
     out: &mut dyn ByteWrite,
 ) -> Result<WriteReport, BridgeError> {
-    crate::model::typed_model::write_tape_to_writer(&to_tape(val)?, writer, out)
+    crate::model::write::write_tape_to_writer(&to_tape(val)?, None, writer, out)
         .map_err(|e| msg(&e.to_string()))
 }
 /// Serializes any `serde::Serialize` value into a byte `Vec` using any [`FormatWriter`].

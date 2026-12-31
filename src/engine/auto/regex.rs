@@ -677,6 +677,16 @@ impl CompiledRegex {
     pub const fn has_prefilter(&self) -> bool {
         self.prefilter.is_some()
     }
+    /// Returns the total number of capture groups (including group 0 for the full match).
+    #[inline]
+    #[must_use]
+    pub(crate) fn group_len(&self) -> usize {
+        self.pikevm
+            .get_nfa()
+            .group_info()
+            .group_len(PatternID::ZERO)
+    }
+
     /// Looks up a named capture group's 0-based group index.
     #[must_use]
     pub fn group_name_index(&self, name: &str) -> Option<usize> {

@@ -15,11 +15,10 @@ use crate::host::{ByteWrite, CancelToken, Executor, NeverCancel, ReadAt, SyncLoc
 use crate::io::compress::{BlockDecompressor, compress_block};
 use crate::model::SourceError;
 use crate::model::columnar::{
-    BATCH_SIZE, BudgetAccount, BufIdxRemap, BufferBacking, CmpOp, ColumnData, ColumnPredicate,
-    ColumnVector, DictKeys, DynamicFilter, DynamicFilterSlot, LogicalType, MorselSource,
-    NumericDriftMode, OwnedBatch, PredicateOp, PruningStats, ScanPredicate, SelectivityGate,
-    StringView, VectorBatch, append_or_promote, apply_dynamic_filters_to_batch,
-    eval_column_predicate,
+    BATCH_SIZE, BudgetAccount, BufIdxRemap, BufferBacking, CmpOp, ColumnData, ColumnVector,
+    DictKeys, DynamicFilterSlot, DynamicFilterWorkerCache, LogicalType, MorselSource,
+    NumericDriftMode, OwnedBatch, PredicateOp, PruningStats, ScalarValue, ScanPredicate,
+    StringView, VectorBatch, append_or_promote, eval_column_predicate,
 };
 use crate::model::format::FormatId;
 use crate::model::sketches::UltraLogLog;
@@ -2238,11 +2237,7 @@ pub struct StyWorkerState {
     io_buf: Vec<u8>,
     decomp_buf: Vec<u8>,
     sel_scratch: Vec<u32>,
-    dyn_gen: u64,
-    dyn_pred: Option<Arc<ColumnPredicate>>,
-    dyn_filters: Option<Arc<[Arc<DynamicFilter>]>>,
-    dyn_always_false: bool,
-    dyn_gates: Vec<SelectivityGate>,
+    dyn_cache: DynamicFilterWorkerCache,
 }
 
 struct AtomicScanStats {
@@ -2390,15 +2385,8 @@ impl StyFileSource {
             return Err(StyError::Cancelled);
         }
         if let Some(slot) = &self.dynamic_filter {
-            if slot.refresh_all(
-                &mut state.dyn_gen,
-                &mut state.dyn_pred,
-                &mut state.dyn_filters,
-                &mut state.dyn_always_false,
-            ) {
-                state.dyn_gates.clear();
-            }
-            if state.dyn_always_false {
+            state.dyn_cache.refresh(slot);
+            if state.dyn_cache.is_always_false() {
                 return Ok(false);
             }
         }
@@ -2406,7 +2394,7 @@ impl StyFileSource {
             return Ok(false);
         }
         if !morsel.page_cache_loaded
-            && let Some(ref dp) = state.dyn_pred
+            && let Some(dp) = state.dyn_cache.predicate()
             && !stripe_may_match(
                 &self.reader,
                 &self.meta,
@@ -2552,17 +2540,10 @@ impl StyFileSource {
             let seq = ((morsel.stripe_idx as u64) << 24) | u64::from(morsel.sub_batch);
             morsel.sub_batch += 1;
             let mut batch = VectorBatch::dense(cols, end - start, seq);
-            if let Some(ref f) = state.dyn_filters {
-                apply_dynamic_filters_to_batch(
-                    f,
-                    &mut batch,
-                    &mut state.sel_scratch,
-                    &mut state.dyn_gates,
-                );
-            } else if let Some(ref dp) = state.dyn_pred {
-                dp.apply_to_batch(&mut batch, &mut state.sel_scratch);
-            }
-            if !batch.is_empty() {
+            if state
+                .dyn_cache
+                .apply_to_batch(&mut batch, &mut state.sel_scratch)
+            {
                 *out = batch;
                 return Ok(true);
             }
@@ -2927,7 +2908,7 @@ fn stripe_may_match(
         {
             return Ok(false);
         }
-        if ch.chunk_sbbf_idx != NONE_IDX && op_uses_sbbf(&pred.op) {
+        if ch.chunk_sbbf_idx != NONE_IDX && op_uses_sbbf(&pred.op, ty) {
             let sb = &meta.footer.sbbf_dir[ch.chunk_sbbf_idx as usize];
             let raw = read_checked_blob(
                 reader,
@@ -2961,10 +2942,26 @@ fn stripe_may_match(
     Ok(true)
 }
 
-fn op_uses_sbbf(op: &PredicateOp) -> bool {
+fn op_uses_sbbf(op: &PredicateOp, ty: &LogicalType) -> bool {
     match op {
         PredicateOp::Cmp(CmpOp::Eq, _) | PredicateOp::InList(_) => true,
-        PredicateOp::Or(bs) => bs.iter().all(op_uses_sbbf),
+        PredicateOp::Between { lo, hi, .. } => {
+            let base = ty.unwrap_dict();
+            if !matches!(
+                base,
+                LogicalType::Int32 | LogicalType::Int64 | LogicalType::Date32
+            ) {
+                return false;
+            }
+            let as_i64 = |s: &ScalarValue| match *s {
+                ScalarValue::Int64(v) => Some(v),
+                ScalarValue::Int32(v) => Some(i64::from(v)),
+                ScalarValue::Date32(v) if *base == LogicalType::Date32 => Some(i64::from(v)),
+                _ => None,
+            };
+            matches!((as_i64(lo), as_i64(hi)), (Some(a), Some(b)) if a > b || b.abs_diff(a) <= 64)
+        }
+        PredicateOp::Or(bs) => bs.iter().all(|b| op_uses_sbbf(b, ty)),
         _ => false,
     }
 }

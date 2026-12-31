@@ -5,32 +5,32 @@
 
 use std::sync::Arc;
 
-use stury::engine::auto::{PegEngine, PegLimits, PegScratch};
 use stury::engine::nav::{
-    DEFAULT_MAX_NAV_STEPS, NavOptions, NavResult, NavValue, eval_plan, extract_display_node,
-    extract_display_text, node_pup_json, node_text,
+    NavResult, NavValue, extract_display_node, extract_display_text, node_pup_json, node_text,
 };
-use stury::engine::vm::{JqEvalErrorKind, JqRunConfig};
-use stury::formats::dispatch::{for_each_doc_tape, with_doc_tape};
+use stury::formats::dispatch::for_each_doc_tape;
 use stury::formats::{json as fjson, make_tree_writer};
 use stury::host::{InlineExecutor, MonotonicClock};
 use stury::ir::nav::{DisplaySuffix, NavPlan};
 use stury::lang::CompileError;
-use stury::lang::jq::{CompiledJq, DEFAULT_MAX_JQ_DEPTH, JqCompileOptions};
-use stury::lang::sq::CompiledSq;
 use stury::model::columnar::ScalarValue;
 use stury::model::format::{CapFlags as C, FormatId as F};
 use stury::model::write::{WriteError, WriteOptions};
 use stury::model::{NodeKind, TreeTape};
-use stury::ops::query::{NdjsonTableSource, QueryEngine, QueryError, SqRunOptions, TableSource};
+pub(crate) use stury::ops::query::facade::CompiledQuery;
+use stury::ops::query::facade::{
+    QueryCompileOptions, QueryEvalLimits, QueryEvalOptions, QueryLang as FacadeQueryLang,
+};
+use stury::ops::query::{NdjsonTableSource, QueryEngine, QueryError, TableSource};
 use stury::ops::schema::codegen::{self, CodegenOptions, CodegenTarget};
+use stury::ops::schema::driver::infer_bytes;
 use stury::ops::schema::{InferOptions, SchemaInferrer};
 
 use super::args::{CliOptions, QueryLang};
 use super::cancel;
 use super::input::{
-    StrErr, is_table, jopts, make_engine, make_query_options, read_opts_from_cli,
-    scan_table_to_scalar_rows, table_source_from_input,
+    StrErr, is_table, jopts, make_query_options, read_opts_from_cli, scan_table_to_scalar_rows,
+    table_source_from_input,
 };
 use super::io::InputSource;
 use super::out::compact_json_scalar;
@@ -41,13 +41,16 @@ pub(crate) enum EvalError {
     Cancelled,
 }
 
-#[derive(Clone)]
-pub(crate) enum CompiledQuery {
-    Sq(Arc<CompiledSq>),
-    Jq(Arc<CompiledJq>),
-    Sql(String),
-    Nav(Arc<NavPlan>),
-    Peg(Arc<PegEngine>),
+const fn to_facade_lang(lang: QueryLang) -> FacadeQueryLang {
+    match lang {
+        QueryLang::Sq => FacadeQueryLang::Sq,
+        QueryLang::Jq => FacadeQueryLang::Jq,
+        QueryLang::Sql => FacadeQueryLang::Sql,
+        QueryLang::JsonPath => FacadeQueryLang::JsonPath,
+        QueryLang::XPath => FacadeQueryLang::XPath,
+        QueryLang::Css => FacadeQueryLang::Css,
+        QueryLang::Peg => FacadeQueryLang::Peg,
+    }
 }
 
 pub(crate) struct QueryInput<'a> {
@@ -188,20 +191,25 @@ pub(crate) fn infer_schema_str(
     target: CodegenTarget,
     o: &CliOptions,
 ) -> Result<String, String> {
-    let mut inf = SchemaInferrer::new(InferOptions::default());
-    let limited = o.max_depth.is_some() || o.max_nodes.is_some();
-    if fmt == F::Json && !limited {
-        inf.observe_json(raw).map_err(|e| e.to_string())?;
-    } else if fmt == F::Ndjson && !limited {
-        inf.observe_ndjson(raw).map_err(|e| e.to_string())?;
-    } else {
-        let ro = read_opts_from_cli(o).map_err(|e| e.message)?;
-        for_each_doc_tape::<StrErr>(raw, fmt, &ro, |t, _| {
-            inf.observe_tape(t).map_err(|e| StrErr(e.to_string()))
-        })
-        .map_err(|e| e.0)?;
-    }
-    let schema = inf.finish().map_err(|e| e.to_string())?;
+    let ro = read_opts_from_cli(o).map_err(|e| e.message)?;
+    let schema =
+        if matches!(fmt, F::Json | F::Ndjson) && (o.max_depth.is_some() || o.max_nodes.is_some()) {
+            let mut inf = SchemaInferrer::new(InferOptions::default());
+            for_each_doc_tape::<StrErr>(raw, fmt, &ro, |t, _| {
+                inf.observe_tape(t).map_err(|e| StrErr(e.to_string()))
+            })
+            .map_err(|e| e.0)?;
+            inf.finish().map_err(|e| e.to_string())?
+        } else {
+            infer_bytes(
+                raw,
+                fmt,
+                InferOptions::default(),
+                &ro,
+                Some(cancel::token()),
+            )
+            .map_err(|e| e.to_string())?
+        };
     codegen::emit(&schema, target, &CodegenOptions::default()).map_err(|e| e.to_string())
 }
 
@@ -237,94 +245,17 @@ pub(crate) fn compile_query(
     expr: &str,
     o: &CliOptions,
 ) -> Result<CompiledQuery, EvalError> {
-    let eng = make_engine(o);
-    match lang {
-        QueryLang::Sq => {
-            let mut ro = SqRunOptions::default();
-            ro.compile.shadowing_policy = o.sq_shadowing;
-            ro.compile.max_depth = o.max_depth.unwrap_or(ro.compile.max_depth);
-            eng.compile_sq_with_options(expr, &ro.compile)
-                .map(|c| CompiledQuery::Sq(Arc::new(c)))
-                .map_err(|e| EvalError::Compile(e.to_string(), None))
-        }
-        QueryLang::Jq => {
-            let jo = JqCompileOptions {
-                max_depth: o.max_depth.unwrap_or(DEFAULT_MAX_JQ_DEPTH),
-                ..Default::default()
-            };
-            eng.compile_jq_with_options(expr, &jo)
-                .map(|c| CompiledQuery::Jq(Arc::new(c)))
-                .map_err(|e| EvalError::Compile(e.to_string(), None))
-        }
-        QueryLang::Sql => Ok(CompiledQuery::Sql(expr.to_owned())),
-        QueryLang::JsonPath | QueryLang::XPath | QueryLang::Css => {
-            let plan = compile_nav_plan(lang, expr, o)
-                .map_err(|e| EvalError::Compile(e.to_string(), Some(e.offset)))?;
-            Ok(CompiledQuery::Nav(Arc::new(plan)))
-        }
-        QueryLang::Peg => {
-            let prog = stury::lang::peg::compile(expr)
-                .map_err(|e| EvalError::Compile(e.to_string(), Some(e.offset)))?;
-            PegEngine::new(prog)
-                .map(|p| CompiledQuery::Peg(Arc::new(p)))
-                .map_err(|e| EvalError::Compile(e.to_string(), None))
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn eval_nav_bytes(
-    raw: &[u8],
-    fmt: F,
-    plan: &NavPlan,
-    nopts: &NavOptions,
-    o: &CliOptions,
-    eng: &QueryEngine,
-    clock: &MonotonicClock,
-    cancel_tok: &dyn stury::host::CancelToken,
-) -> Result<Vec<ScalarValue>, EvalError> {
-    let mut out = Vec::new();
-    let has_embeds = stury::engine::nav::plan_has_embeds(plan);
-    let mut hook = has_embeds.then(|| {
-        eng.embed_hook(
-            super::nav_peg::cli_embed_cfg(o),
-            Some(clock),
-            Some(cancel_tok),
-        )
-    });
-    let ro = read_opts_from_cli(o).map_err(|e| EvalError::Runtime(e.message))?;
-    with_doc_tape::<(), StrErr>(raw, fmt, &ro, |tape, _| {
-        if cancel_tok.is_cancelled() {
-            return Err(StrErr("cancelled".into()));
-        }
-        if let Some(h) = hook.as_mut() {
-            let vals = eng
-                .eval_nav_on_tape_with_hook(tape, plan, nopts, h)
-                .map_err(|e| {
-                    if cancel::is_query_cancelled(&e) || cancel_tok.is_cancelled() {
-                        StrErr("cancelled".into())
-                    } else {
-                        StrErr(e.to_string())
-                    }
-                })?;
-            out.extend(vals);
-        } else {
-            let nr = eval_plan(tape, plan, nopts).map_err(|e| StrErr(e.to_string()))?;
-            collect_nav_scalars(&nr, tape, &mut out, cancel_tok);
-        }
-        Ok(())
+    let mut copts = QueryCompileOptions::default();
+    copts.xpath_ns = o.xpath_ns.clone();
+    copts.max_depth = o.max_depth;
+    copts.strict_json = true;
+    copts.sq_shadowing = o.sq_shadowing;
+    copts.validate_sql_syntax = false;
+    CompiledQuery::compile(to_facade_lang(lang), expr, &copts).map_err(|e| match e {
+        QueryError::Sql(se) => EvalError::Compile(se.to_string(), Some(se.offset)),
+        QueryError::Embed(m) => EvalError::Compile(m, None),
+        other => EvalError::Compile(other.to_string(), None),
     })
-    .map_err(|e| {
-        if cancel_tok.is_cancelled() {
-            EvalError::Cancelled
-        } else {
-            EvalError::Runtime(e.0)
-        }
-    })?;
-    if cancel_tok.is_cancelled() {
-        return Err(EvalError::Cancelled);
-    }
-    Ok(out)
 }
 
 pub(crate) fn eval_compiled(
@@ -365,181 +296,120 @@ pub(crate) fn eval_compiled_with_cancel(
         if cancel::is_query_cancelled(&e) || cancel_tok.is_cancelled() {
             EvalError::Cancelled
         } else {
-            EvalError::Runtime(e.to_string())
+            match e {
+                QueryError::Sql(se) => EvalError::Compile(se.to_string(), Some(se.offset)),
+                QueryError::Embed(m) => EvalError::Runtime(m),
+                QueryError::Engine(stury::engine::EngineError::Source(se)) => {
+                    EvalError::Runtime(se.to_string())
+                }
+                other => EvalError::Runtime(other.to_string()),
+            }
         }
     };
 
-    match compiled {
-        CompiledQuery::Sq(c) => {
-            let mut ro = SqRunOptions {
-                clock: Some(clock),
-                cancel: Some(cancel_tok),
-                ..Default::default()
-            };
-            ro.max_steps = o.max_steps.unwrap_or(ro.max_steps);
-            ro.max_mem_bytes = o.max_memory.unwrap_or(ro.max_mem_bytes);
-            eng.eval_compiled_sq_value(c, to_scalar(&inp)?, &ro)
-                .map(|r| r.values)
+    let se = eng.clone().with_options(make_query_options(o));
+    let mut eval_limits = QueryEvalLimits::default();
+    eval_limits.max_steps = o.max_steps;
+    eval_limits.max_mem_bytes = o.max_memory;
+    let mut eval_opts = QueryEvalOptions::default();
+    eval_opts.read_options = read_opts_from_cli(o).map_err(|e| EvalError::Runtime(e.message))?;
+    eval_opts.eval_limits = eval_limits;
+    eval_opts.max_nodes = o.max_nodes;
+    eval_opts.max_depth = o.max_depth;
+    eval_opts.engine = Some(&se);
+    eval_opts.clock = Some(clock);
+
+    match compiled.lang() {
+        FacadeQueryLang::Sq | FacadeQueryLang::Jq => {
+            let sc = to_scalar(&inp)?;
+            compiled
+                .eval_scalar(&sc, &eval_opts, &InlineExecutor, cancel_tok)
                 .map_err(map_qerr)
         }
-        CompiledQuery::Jq(c) => {
-            let mut cfg = JqRunConfig::default();
-            cfg.max_steps = o.max_steps.unwrap_or(cfg.max_steps);
-            cfg.max_mem_bytes = o.max_memory.unwrap_or(cfg.max_mem_bytes);
-            let res = eng.eval_jq_scalar_with_runtime(
-                c,
-                &to_scalar(&inp)?,
-                cfg,
-                Some(clock),
-                Some(cancel_tok),
-            );
-            if let Some(err) = res.error {
-                return Err(
-                    if err.kind == JqEvalErrorKind::Cancelled || cancel_tok.is_cancelled() {
-                        EvalError::Cancelled
-                    } else {
-                        EvalError::Runtime(err.to_string())
-                    },
-                );
-            }
-            Ok(res.values)
-        }
-        CompiledQuery::Sql(sql) => {
-            let tbl: Arc<dyn TableSource> = if inp.ndjson_rows.is_none()
+        FacadeQueryLang::Sql => {
+            if inp.ndjson_rows.is_none()
                 && inp.scalar.is_none()
                 && !inp.raw_line
                 && is_table(inp.format)
             {
                 let src = InputSource::from_bytes(inp.raw.to_vec(), "<memory>");
-                table_source_from_input(src, inp.format, o, None)
-                    .map_err(|e| EvalError::Runtime(e.message))?
-            } else {
-                let nd = if let Some(rows) = inp.ndjson_rows {
-                    rows.to_vec()
-                } else {
-                    let mut buf = Vec::new();
-                    let mut push = |v: &ScalarValue| {
+                let tbl = table_source_from_input(src, inp.format, o, None)
+                    .map_err(|e| EvalError::Runtime(e.message))?;
+                return compiled
+                    .eval_tabular_source(tbl, &eval_opts, &InlineExecutor, cancel_tok)
+                    .map_err(map_qerr);
+            }
+            if let Some(rows) = inp.ndjson_rows {
+                let tbl: Arc<dyn TableSource> = Arc::new(
+                    NdjsonTableSource::from_bytes(rows.to_vec())
+                        .map_err(|e| EvalError::Runtime(e.to_string()))?,
+                );
+                return compiled
+                    .eval_tabular_source(tbl, &eval_opts, &InlineExecutor, cancel_tok)
+                    .map_err(map_qerr);
+            }
+            let sc = to_scalar(&inp)?;
+            if matches!(
+                &sc,
+                ScalarValue::List(xs)
+                    if !xs.is_empty() && !xs.iter().all(|v| matches!(v, ScalarValue::Struct(_)))
+            ) {
+                let mut buf = Vec::new();
+                if let ScalarValue::List(xs) = &sc {
+                    for v in xs {
                         buf.extend_from_slice(compact_json_scalar(v).as_bytes());
                         buf.push(b'\n');
-                    };
-                    match to_scalar(&inp)? {
-                        ScalarValue::List(xs) => xs.iter().for_each(push),
-                        other => push(&other),
                     }
-                    buf
-                };
-                Arc::new(
-                    NdjsonTableSource::from_bytes(nd)
+                }
+                let tbl: Arc<dyn TableSource> = Arc::new(
+                    NdjsonTableSource::from_bytes(buf)
                         .map_err(|e| EvalError::Runtime(e.to_string()))?,
-                )
-            };
-            let se = eng
-                .clone()
-                .with_options(make_query_options(o))
-                .with_primary(tbl);
-            let plan = se
-                .compile_sql(sql)
-                .map_err(|e| EvalError::Compile(e.to_string(), None))?;
-            let res = se
-                .execute(&plan, &InlineExecutor, cancel_tok, clock)
-                .map_err(map_qerr)?;
-            Ok(res
-                .rows()
-                .into_iter()
-                .map(|row| {
-                    ScalarValue::Struct(
-                        plan.output_names
-                            .iter()
-                            .enumerate()
-                            .map(|(i, n)| {
-                                let k = if n.is_empty() {
-                                    format!("col_{i}")
-                                } else {
-                                    n.clone()
-                                };
-                                (k.into(), row.get(i).cloned().unwrap_or(ScalarValue::Null))
-                            })
-                            .collect(),
-                    )
-                })
-                .collect())
+                );
+                return compiled
+                    .eval_tabular_source(tbl, &eval_opts, &InlineExecutor, cancel_tok)
+                    .map_err(map_qerr);
+            }
+            compiled
+                .eval_scalar(&sc, &eval_opts, &InlineExecutor, cancel_tok)
+                .map_err(map_qerr)
         }
-        CompiledQuery::Nav(plan) => {
-            let nopts = NavOptions {
-                max_steps: o
-                    .max_steps
-                    .and_then(|s| usize::try_from(s).ok())
-                    .unwrap_or(DEFAULT_MAX_NAV_STEPS),
-                ..Default::default()
-            };
+        FacadeQueryLang::JsonPath | FacadeQueryLang::XPath | FacadeQueryLang::Css => {
             if inp.raw_line {
                 let j = compact_json_scalar(&ScalarValue::Utf8(
                     String::from_utf8_lossy(inp.raw).into_owned(),
                 ));
-                return eval_nav_bytes(
-                    j.as_bytes(),
-                    F::Json,
-                    plan,
-                    &nopts,
-                    o,
-                    eng,
-                    clock,
-                    cancel_tok,
-                );
+                return compiled
+                    .eval_bytes(
+                        j.as_bytes(),
+                        F::Json,
+                        &eval_opts,
+                        &InlineExecutor,
+                        cancel_tok,
+                    )
+                    .map_err(map_qerr);
             }
             if let Some(sc) = inp.scalar
                 && (!inp.format.caps().flags.contains(C::READ_TREE)
                     || matches!(inp.format, F::Ndjson | F::Rfc7464))
             {
-                return eval_nav_bytes(
-                    compact_json_scalar(sc).as_bytes(),
-                    F::Json,
-                    plan,
-                    &nopts,
-                    o,
-                    eng,
-                    clock,
-                    cancel_tok,
-                );
+                let j = compact_json_scalar(sc);
+                return compiled
+                    .eval_bytes(
+                        j.as_bytes(),
+                        F::Json,
+                        &eval_opts,
+                        &InlineExecutor,
+                        cancel_tok,
+                    )
+                    .map_err(map_qerr);
             }
-            eval_nav_bytes(inp.raw, inp.format, plan, &nopts, o, eng, clock, cancel_tok)
+            compiled
+                .eval_bytes(inp.raw, inp.format, &eval_opts, &InlineExecutor, cancel_tok)
+                .map_err(map_qerr)
         }
-        CompiledQuery::Peg(peg) => {
-            let mut scratch = PegScratch::new();
-            let mut limits = PegLimits::default();
-            limits.max_steps = o.max_steps.unwrap_or(limits.max_steps);
-            limits.max_depth = o.max_depth.unwrap_or(limits.max_depth);
-            if !peg.program().has_embeds() {
-                return match peg.parse_to_tape(inp.raw, true, &limits, &mut scratch) {
-                    Ok(tr) if !tr.tape.nodes().is_empty() => Ok(vec![tr.tape.to_scalar(0)]),
-                    Ok(tr) => Ok(vec![ScalarValue::Utf8(
-                        String::from_utf8_lossy(&inp.raw[..tr.end_pos]).into_owned(),
-                    )]),
-                    Err(stury::engine::auto::PegError::NoMatch(_)) => Ok(Vec::new()),
-                    Err(e) => Err(if cancel_tok.is_cancelled() {
-                        EvalError::Cancelled
-                    } else {
-                        EvalError::Runtime(e.to_string())
-                    }),
-                };
-            }
-            let mut hook = eng.embed_hook(
-                super::nav_peg::cli_embed_cfg(o),
-                Some(clock),
-                Some(cancel_tok),
-            );
-            eng.eval_peg_bytes_diag_with_hook(
-                peg,
-                inp.raw,
-                &limits,
-                &mut scratch,
-                0..peg.program().post_embeds.len(),
-                true,
-                &mut hook,
-            )
-            .map(|r| r.unwrap_or_default())
-            .map_err(map_qerr)
-        }
+        FacadeQueryLang::Peg => compiled
+            .eval_bytes(inp.raw, inp.format, &eval_opts, &InlineExecutor, cancel_tok)
+            .map_err(map_qerr),
     }
 }
 
@@ -586,13 +456,4 @@ pub(crate) fn collect_nav_scalars_with(
             }),
         }
     }
-}
-
-pub(crate) fn collect_nav_scalars(
-    nr: &NavResult,
-    tape: &TreeTape<'_>,
-    out: &mut Vec<ScalarValue>,
-    cancel_tok: &dyn stury::host::CancelToken,
-) {
-    collect_nav_scalars_with(nr, tape, false, out, cancel_tok);
 }

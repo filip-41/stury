@@ -4,12 +4,11 @@ use std::ffi::c_char;
 use std::sync::atomic::AtomicBool;
 
 use stury::engine::vm::JqRunConfig;
-use stury::model::cst::{CstTree, NodeId, SyntaxKind};
 use stury::ops::diff::{apply_patch_to_session, diff_scalars};
+pub use stury::ops::edit::{OwnedStep, as_edit_steps};
 use stury::ops::query::{QueryEngine, SqRunOptions};
 use stury::{
-    CapFlags, DiffOptions, EditOptions, EditSession, EditStep, EditTarget, InsertSpec, Position,
-    ValueSpec,
+    DiffOptions, EditOptions, EditSession, EditStep, EditTarget, InsertSpec, Position, ValueSpec,
 };
 
 use crate::bytes::{SturyBytes, check_out_ptr, opt_str, req_bytes, req_str, write_out};
@@ -30,51 +29,9 @@ pub struct SturyEdit {
 
 impl_poisonable!(SturyEdit);
 
-/// Owned RFC 6901 JSON Pointer path segments converted to `EditStep` slices.
-pub enum OwnedStep {
-    Key(String),
-    Index(usize),
-}
-
 pub fn parse_json_pointer(ptr_str: &str) -> Result<Vec<OwnedStep>, FfiError> {
-    if !ptr_str.is_empty() && !ptr_str.starts_with('/') {
-        return Err(FfiError::invalid_arg(format!(
-            "JSON Pointer must be empty or start with `/`, got `{ptr_str}`"
-        )));
-    }
-    let segs = stury::model::pointer::parse_segments(ptr_str).ok_or_else(|| {
-        FfiError::invalid_arg(format!(
-            "invalid RFC 6901 escape in JSON Pointer `{ptr_str}`"
-        ))
-    })?;
-    Ok(segs
-        .into_iter()
-        .map(|s| match stury::model::pointer::parse_array_index(&s) {
-            Some(idx) => OwnedStep::Index(idx),
-            None => OwnedStep::Key(s),
-        })
-        .collect())
-}
-
-pub fn as_edit_steps(owned: &[OwnedStep]) -> Vec<EditStep<'_>> {
-    owned
-        .iter()
-        .map(|s| match s {
-            OwnedStep::Key(k) => EditStep::Key(k.as_str()),
-            OwnedStep::Index(i) => EditStep::Index(*i),
-        })
-        .collect()
-}
-
-fn as_key_only_steps<'a>(owned: &'a [OwnedStep], key_bufs: &'a [String]) -> Vec<EditStep<'a>> {
-    owned
-        .iter()
-        .zip(key_bufs.iter())
-        .map(|(s, kb)| match s {
-            OwnedStep::Key(k) => EditStep::Key(k.as_str()),
-            OwnedStep::Index(_) => EditStep::Key(kb.as_str()),
-        })
-        .collect()
+    stury::ops::edit::parse_json_pointer(ptr_str)
+        .map_err(|_| FfiError::invalid_arg(format!("invalid RFC 6901 JSON Pointer `{ptr_str}`")))
 }
 
 /// Parses a single RFC 8259 JSON value byte slice into a [`ValueSpec`].
@@ -88,24 +45,9 @@ fn parse_json_value_spec(json_bytes: &[u8]) -> Result<ValueSpec, FfiError> {
 /// segments treated as string object keys (e.g. `{"0": {}}` via `"/0"`) if the index-typed path fails.
 pub fn with_owned_pointer_retry<T>(
     owned: &[OwnedStep],
-    mut op: impl FnMut(&[EditStep<'_>]) -> Result<T, stury::EditError>,
+    op: impl FnMut(&[EditStep<'_>]) -> Result<T, stury::EditError>,
 ) -> Result<T, FfiError> {
-    let steps = as_edit_steps(owned);
-    match op(&steps) {
-        Ok(v) => Ok(v),
-        Err(err) if owned.iter().any(|s| matches!(s, OwnedStep::Index(_))) => {
-            let key_bufs: Vec<String> = owned
-                .iter()
-                .map(|s| match s {
-                    OwnedStep::Index(i) => i.to_string(),
-                    OwnedStep::Key(_) => String::new(),
-                })
-                .collect();
-            let ksteps = as_key_only_steps(owned, &key_bufs);
-            op(&ksteps).map_err(|_| FfiError::from(err))
-        }
-        Err(err) => Err(FfiError::from(err)),
-    }
+    stury::ops::edit::with_owned_pointer_retry(owned, op).map_err(FfiError::from)
 }
 
 /// Runs an edit operation along an RFC 6901 JSON Pointer, retrying with numeric segments treated
@@ -320,47 +262,6 @@ edit_expr_fns! {
     };
 }
 
-fn node_byte_span(tree: &CstTree, nid: NodeId) -> Option<(usize, usize)> {
-    let (f, l) = (
-        tree.first_token(nid).and_then(|t| tree.token(t))?,
-        tree.last_token(nid).and_then(|t| tree.token(t))?,
-    );
-    if f.span.is_synth() || l.span.is_synth() {
-        return None;
-    }
-    let (lo, hi) = (
-        f.span.offset() as usize,
-        (l.span.offset() as usize).saturating_add(l.span.len() as usize),
-    );
-    (lo <= hi && hi <= tree.source().len()).then_some((lo, hi))
-}
-
-fn splice_indented(src: &[u8], lo: usize, hi: usize, formatted: &[u8]) -> Vec<u8> {
-    let body = formatted.strip_suffix(b"\n").unwrap_or(formatted);
-    let ls = src[..lo]
-        .iter()
-        .rposition(|&b| b == b'\n')
-        .map_or(0, |p| p + 1);
-    let indent = &src[ls..ls
-        + src[ls..lo]
-            .iter()
-            .take_while(|&&b| b == b' ' || b == b'\t')
-            .count()];
-    let mut out = Vec::with_capacity(src.len() + body.len());
-    out.extend_from_slice(&src[..lo]);
-    for (i, line) in body.split(|&b| b == b'\n').enumerate() {
-        if i > 0 {
-            out.push(b'\n');
-            if !line.is_empty() {
-                out.extend_from_slice(indent);
-            }
-        }
-        out.extend_from_slice(line);
-    }
-    out.extend_from_slice(&src[hi..]);
-    out
-}
-
 /// # Safety
 /// `data[..len]` must be readable; `out` must be a valid non-NULL pointer.
 #[unsafe(no_mangle)]
@@ -381,174 +282,20 @@ pub unsafe extern "C" fn stury_fmt_range(
             return Err(FfiError::invalid_arg("byte range out of bounds"));
         }
         let (format, opts) = (resolve_format(bytes, fmt)?, write_options_from_flags(flags));
-        let mut res = None;
-        if !(start_byte == 0 && end_byte == bytes.len())
-            && format.caps().flags.contains(CapFlags::HAS_CST)
-        {
-            let session = stury::edit(bytes, format)?;
-            let (tree, src) = (session.tree(), session.tree().source().as_bytes());
-            let (mut best, mut stack) = (None::<(NodeId, usize, usize)>, vec![tree.root()]);
-            while let Some(nid) = stack.pop() {
-                if let Some((lo, hi)) = node_byte_span(tree, nid)
-                    && lo <= start_byte
-                    && end_byte <= hi
-                {
-                    if tree.node(nid).map(|n| n.syntax_kind()) != Some(SyntaxKind::ROOT)
-                        && best.is_none_or(|(_, blo, bhi)| hi - lo <= bhi - blo)
-                    {
-                        best = Some((nid, lo, hi));
-                    }
-                    stack.extend(tree.children_of(nid).iter().filter_map(|c| c.as_node()));
-                }
-            }
-            res = best.and_then(|(nid, lo, hi)| {
-                let (slo, shi) = match tree.node(nid).map(|n| n.syntax_kind()) {
-                    Some(SyntaxKind::MEMBER | SyntaxKind::ENTRY) => tree
-                        .children_of(nid)
-                        .iter()
-                        .rev()
-                        .find_map(|c| c.as_node().and_then(|id| node_byte_span(tree, id)))
-                        .unwrap_or((lo, hi)),
-                    _ => (lo, hi),
-                };
-                stury::format(&src[slo..shi], format, &opts)
-                    .ok()
-                    .map(|f| splice_indented(src, slo, shi, &f))
-            });
-        }
-        let result = match res {
-            Some(v) => v,
-            None => stury::format(bytes, format, &opts)?,
-        };
+        let result =
+            stury::ops::edit::format_byte_range(bytes, format, start_byte, end_byte, |slice| {
+                stury::format(slice, format, &opts).map_err(FfiError::from)
+            })?;
         // SAFETY: `out` validated non-NULL above.
         unsafe { write_out(out, SturyBytes::from_vec(result), "out") }
     })
 }
 
 /// Parses a list of structured cell edit objects (`ScalarValue::Struct`) into [`stury::CellEdit`]s.
-/// Shared between C (`stury_sheet_patch_json`) and Python (`patch_workbook`).
 pub fn parse_sheet_edits_scalars(
     items: Vec<stury::model::columnar::ScalarValue>,
 ) -> Result<Vec<stury::CellEdit>, FfiError> {
-    use stury::model::columnar::ScalarValue as SV;
-    use stury::{CellCoord, CellEdit, CellValue, SheetTarget};
-
-    let to_u32 = |v: &SV, field: &str| -> Result<u32, FfiError> {
-        match *v {
-            SV::Int64(n) => u32::try_from(n).ok(),
-            SV::UInt64(n) => u32::try_from(n).ok(),
-            _ => None,
-        }
-        .ok_or_else(|| FfiError::invalid_arg(format!("invalid '{field}' field")))
-    };
-
-    let mut edits = Vec::with_capacity(items.len());
-    for item in items {
-        let SV::Struct(fields) = item else {
-            return Err(FfiError::invalid_arg("each sheet edit must be an object"));
-        };
-        let (mut sheet, mut cell, mut row, mut col) = (None, None, None, None);
-        let (mut value, mut formula, mut clear) = (None, None, false);
-        for (k, v) in fields {
-            match k.as_ref() {
-                "sheet" => match v {
-                    SV::Utf8(s) => sheet = Some(SheetTarget::Name(s)),
-                    SV::Int64(n) if n >= 0 => {
-                        sheet =
-                            Some(SheetTarget::Index(usize::try_from(n).map_err(|_| {
-                                FfiError::invalid_arg("invalid 'sheet' field")
-                            })?));
-                    }
-                    SV::UInt64(n) => {
-                        sheet =
-                            Some(SheetTarget::Index(usize::try_from(n).map_err(|_| {
-                                FfiError::invalid_arg("invalid 'sheet' field")
-                            })?));
-                    }
-                    _ => return Err(FfiError::invalid_arg("invalid 'sheet' field")),
-                },
-                "cell" => match v {
-                    SV::Utf8(s) => cell = Some(s),
-                    _ => return Err(FfiError::invalid_arg("'cell' must be a string")),
-                },
-                "row" => row = Some(to_u32(&v, "row")?),
-                "col" => col = Some(to_u32(&v, "col")?),
-                "formula" => match v {
-                    SV::Utf8(s) => formula = Some(s),
-                    _ => return Err(FfiError::invalid_arg("'formula' must be a string")),
-                },
-                "clear" => match v {
-                    SV::Bool(b) => clear = b,
-                    _ => return Err(FfiError::invalid_arg("'clear' must be a boolean")),
-                },
-                "value" => {
-                    value = Some(match v {
-                        SV::Null => CellValue::Empty,
-                        SV::Bool(b) => CellValue::Bool(b),
-                        SV::Utf8(s) => CellValue::Str(s),
-                        SV::Int64(i) => CellValue::Int(i),
-                        SV::UInt64(_) | SV::Int128(_) => {
-                            return Err(FfiError::invalid_arg(
-                                "integer cell value out of i64 range",
-                            ));
-                        }
-                        SV::Float64(f) if f.is_finite() => CellValue::Float(f),
-                        SV::Float64(_) => {
-                            return Err(FfiError::invalid_arg("invalid numeric cell value"));
-                        }
-                        _ => {
-                            return Err(FfiError::invalid_arg(
-                                "sheet cell value must be scalar (null/bool/number/string)",
-                            ));
-                        }
-                    });
-                }
-                _ => {}
-            }
-        }
-        let target = sheet.unwrap_or(SheetTarget::Index(0));
-        let coord = match (cell, row, col) {
-            (Some(a1), None, None) => stury::parse_a1(&a1)
-                .ok_or_else(|| FfiError::invalid_arg(format!("invalid A1 cell ref '{a1}'")))?,
-            (None, Some(r), Some(c)) => CellCoord { row: r, col: c },
-            (Some(_), _, _) => {
-                return Err(FfiError::invalid_arg(
-                    "sheet edit cannot specify both 'cell' and 'row'/'col'",
-                ));
-            }
-            _ => {
-                return Err(FfiError::invalid_arg(
-                    "sheet edit requires 'cell' or both 'row' and 'col'",
-                ));
-            }
-        };
-        let action_count =
-            usize::from(clear) + usize::from(formula.is_some()) + usize::from(value.is_some());
-        if action_count != 1 {
-            return Err(FfiError::invalid_arg(
-                "sheet edit requires exactly one of 'value', 'formula', or 'clear': true",
-            ));
-        }
-        if clear {
-            edits.push(CellEdit::ClearCell {
-                sheet: target,
-                coord,
-            });
-        } else if let Some(f) = formula {
-            edits.push(CellEdit::SetFormula {
-                sheet: target,
-                coord,
-                formula: f,
-            });
-        } else if let Some(v) = value {
-            edits.push(CellEdit::SetValue {
-                sheet: target,
-                coord,
-                value: v,
-            });
-        }
-    }
-    Ok(edits)
+    stury::formats::sheet::parse_cell_edits_scalars(items).map_err(FfiError::invalid_arg)
 }
 
 fn parse_sheet_edits_json(raw: &[u8]) -> Result<Vec<stury::CellEdit>, FfiError> {

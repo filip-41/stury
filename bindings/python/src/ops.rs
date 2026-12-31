@@ -8,40 +8,38 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList, PySequence, PyString, PyTuple};
-use stury::formats::dispatch::ReadOptions;
+use stury::formats::dispatch::{ReadOptions, serialize_batches};
 use stury::formats::json::partial::{PartialError, PartialJsonParser as CorePartialJsonParser};
+use stury::host::InlineExecutor;
 use stury::io::compress::{
     CompressError, DEFAULT_MAX_DECOMPRESSED_BYTES, OutputCodec, compress_bytes, decompress_auto,
     decompress_stream,
 };
 use stury::lang::sql::{ColumnDef, TableSchema};
-use stury::model::columnar::{
-    ColumnData, ColumnVector, LogicalType, OwnedBatch, ScalarValue, TimezoneTable,
-};
+use stury::model::columnar::{LogicalType, OwnedBatch, ScalarValue, TimezoneTable};
 use stury::ops::diff::{
     ConflictStrategy, MergeFavor, MergeOptions, MergeResult, PatchOptions,
     apply_patch_to_session_with_options, parse_json_patch,
 };
+use stury::ops::inspect::inspect_bytes_compact_with_read_at;
 use stury::ops::outline::{OutlineOptions, PathStyle, outline_bytes, outline_table_source};
-use stury::ops::query::{BatchTableSource, QueryEngine, TableSource};
+use stury::ops::query::facade::{QueryCompileOptions, QueryEvalOptions, QueryLang, query_scalars};
+use stury::ops::query::{BatchTableSource, QueryEngine, TableSource, table_source_from_bytes};
 use stury::{CapFlags, DiffOptions, EditOptions, FormatId};
-use stury_c::ops::{
-    parse_lang_name, query_scalars_cancel, query_stream_with_cancel, scalar_to_json_bytes,
-    serialize_batches_to_format,
-};
 
 use crate::arrow::{
     ArrowStreamTableSource, RecordBatch, RecordBatchStream, Table, extract_arrow_stream,
-    try_extract_table_parts,
+    query_bytes_arrow, try_extract_table_parts,
 };
 use crate::convert::{
     ThreadPool, as_executor, extract_bytes, extract_input_bytes, make_write_options, opt_executor,
     parse_format, parse_read_options, resolve_format, run_cancellable, run_detach_or_cancellable,
-    scalar_to_py,
+    scalar_to_json_bytes, scalar_to_py,
 };
 use crate::error::{
     SturyDiffError, SturyError, SturyInvalidOptionError, SturyIoError, SturyLimitError,
-    SturyQueryError, SturySyntaxError, SturyUnsupportedError, ffi_err, stury_err,
+    SturyQueryError, SturySyntaxError, SturyUnsupportedError, engine_err, query_err, stury_err,
+    stury_err_detached,
 };
 
 /// Format sniffing metadata returned by [`sniff`].
@@ -694,11 +692,9 @@ pub fn inspect(
     let summary = py.detach(|| -> PyResult<ScalarValue> {
         let bytes = input.as_slice();
         let fmt = resolve_format(bytes, fmt_opt.as_deref())?;
-        Ok(stury_c::inspect::inspect_bytes_with_read_at(
-            bytes,
-            fmt,
-            || Arc::clone(&input) as Arc<dyn stury::host::ReadAt>,
-        ))
+        Ok(inspect_bytes_compact_with_read_at(bytes, fmt, || {
+            Arc::clone(&input) as Arc<dyn stury::host::ReadAt>
+        }))
     })?;
     scalar_to_py(py, &summary)
 }
@@ -778,106 +774,6 @@ pub fn decompress<'py>(
     Ok(PyBytes::new(py, &out))
 }
 
-fn merge_tz_table(dst: &mut TimezoneTable, src: &TimezoneTable) -> PyResult<Vec<(u16, u16)>> {
-    let mut map = Vec::new();
-    for (i, name) in src.as_slice().iter().enumerate() {
-        let old_id = (i as u16).saturating_add(2);
-        let new_id = dst
-            .try_intern(Some(name.as_ref()))
-            .map_err(|e| SturyLimitError::new_err(e.to_string()))?;
-        if new_id != old_id {
-            map.push((old_id, new_id));
-        }
-    }
-    Ok(map)
-}
-
-#[inline]
-fn remap_tz_id(id: u16, map: &[(u16, u16)]) -> u16 {
-    if id < 2 {
-        return id;
-    }
-    map.iter()
-        .find_map(|&(old, new)| (old == id).then_some(new))
-        .unwrap_or(id)
-}
-
-fn remap_logical_type(ty: &LogicalType, map: &[(u16, u16)]) -> LogicalType {
-    match ty {
-        LogicalType::Timestamp64 { unit, tz_id } => LogicalType::Timestamp64 {
-            unit: *unit,
-            tz_id: remap_tz_id(*tz_id, map),
-        },
-        LogicalType::Dict {
-            key_bits,
-            value_type,
-        } => LogicalType::Dict {
-            key_bits: *key_bits,
-            value_type: Box::new(remap_logical_type(value_type, map)),
-        },
-        LogicalType::Struct(fields) => LogicalType::Struct(Arc::from(
-            fields
-                .iter()
-                .map(|(n, fty)| (n.clone(), remap_logical_type(fty, map)))
-                .collect::<Vec<_>>(),
-        )),
-        LogicalType::List(inner) => LogicalType::List(Box::new(remap_logical_type(inner, map))),
-        other => other.clone(),
-    }
-}
-
-fn remap_scalar(val: &ScalarValue, map: &[(u16, u16)]) -> ScalarValue {
-    match val {
-        ScalarValue::Timestamp64 { ticks, unit, tz_id } => ScalarValue::Timestamp64 {
-            ticks: *ticks,
-            unit: *unit,
-            tz_id: remap_tz_id(*tz_id, map),
-        },
-        ScalarValue::Struct(fields) => ScalarValue::Struct(
-            fields
-                .iter()
-                .map(|(k, v)| (k.clone(), remap_scalar(v, map)))
-                .collect(),
-        ),
-        ScalarValue::List(items) => {
-            ScalarValue::List(items.iter().map(|v| remap_scalar(v, map)).collect())
-        }
-        other => other.clone(),
-    }
-}
-
-fn remap_column(col: &ColumnVector<'static>, map: &[(u16, u16)]) -> ColumnVector<'static> {
-    let new_ty = remap_logical_type(&col.logical_type, map);
-    let new_data = match &col.data {
-        ColumnData::Dictionary { keys, values } => ColumnData::Dictionary {
-            keys: keys.clone(),
-            values: Arc::new(remap_column(values, map)),
-        },
-        ColumnData::Constant { value, len } => ColumnData::Constant {
-            value: remap_scalar(value, map),
-            len: *len,
-        },
-        ColumnData::Struct { fields, len } => ColumnData::Struct {
-            fields: fields
-                .iter()
-                .map(|(n, f)| (n.clone(), remap_column(f, map)))
-                .collect(),
-            len: *len,
-        },
-        ColumnData::List { offsets, values } => ColumnData::List {
-            offsets: offsets.clone(),
-            values: Box::new(remap_column(values, map)),
-        },
-        other => other.clone(),
-    };
-    ColumnVector::with_validity_and_absent(
-        new_ty,
-        new_data,
-        col.validity().cloned(),
-        col.absent().cloned().map(Box::new),
-    )
-}
-
 fn batch_table_source_with_tz(
     names: &[String],
     schema: &[LogicalType],
@@ -885,28 +781,17 @@ fn batch_table_source_with_tz(
     src_tz: &TimezoneTable,
     dst_tz: &mut TimezoneTable,
 ) -> PyResult<Arc<dyn TableSource>> {
-    let remap = merge_tz_table(dst_tz, src_tz)?;
-    let (eff_schema, eff_batches) = if remap.is_empty() {
-        (schema.to_vec(), batches.to_vec())
-    } else {
-        let s = schema
-            .iter()
-            .map(|ty| remap_logical_type(ty, &remap))
-            .collect();
-        let bs = batches
-            .iter()
-            .map(|b| OwnedBatch {
-                columns: b.columns.iter().map(|c| remap_column(c, &remap)).collect(),
-                sel: b.sel.clone(),
-                raw_len: b.raw_len,
-                batch_seq: b.batch_seq,
-                batch_sub_seq: b.batch_sub_seq,
-                outlier_mask: b.outlier_mask.clone(),
-                outlier_rows: b.outlier_rows.clone(),
-            })
-            .collect();
-        (s, bs)
-    };
+    let remap = dst_tz.merge_from(src_tz);
+    let mut eff_schema = schema.to_vec();
+    let mut eff_batches = batches.to_vec();
+    if !remap.is_empty() {
+        for ty in &mut eff_schema {
+            ty.remap_timezones(&remap);
+        }
+        for b in &mut eff_batches {
+            b.remap_timezones(&remap);
+        }
+    }
     let cols: Vec<ColumnDef> = names
         .iter()
         .zip(eff_schema)
@@ -985,8 +870,8 @@ fn source_to_table_source(
     }
     let bytes = extract_bytes(source)?;
     let fmt = resolve_format(&bytes, format)?;
-    py.detach(|| stury_c::ops::table_source_from_bytes_with_options(&bytes, fmt, ro))
-        .map_err(ffi_err)
+    py.detach(|| table_source_from_bytes(bytes, fmt, ro))
+        .map_err(engine_err)
 }
 
 /// Evaluates SQL over `BytesLike`, `Table`, `RecordBatch`, `RecordBatchStream`, any Arrow
@@ -1019,7 +904,8 @@ pub fn sql(
     let bound_params = crate::db::extract_params(params)?;
     let sql_owned = query.to_owned();
     let (eng, plan) = py.detach(move || {
-        stury_c::db::compile_sql_with_params(eng, &sql_owned, bound_params).map_err(ffi_err)
+        eng.compile_sql_with_params(&sql_owned, &bound_params)
+            .map_err(query_err)
     })?;
     RecordBatchStream::from_query_plan_with_tz(eng, plan, tz)
 }
@@ -1048,15 +934,18 @@ pub fn write<'py>(
 
     let out_bytes: Vec<u8> = if let Some(parts) = try_extract_table_parts(py, source)? {
         py.detach(|| {
-            serialize_batches_to_format(
+            let mut buf = Vec::new();
+            serialize_batches(
                 &parts.names,
                 &parts.schema,
                 &parts.batches,
                 to_fmt,
                 opts,
                 Some((*parts.tz_table).clone()),
+                &mut buf,
             )
-            .map_err(ffi_err)
+            .map_err(|e| stury_err_detached(stury::Error::from(e)))?;
+            Ok::<_, PyErr>(buf)
         })?
     } else {
         convert_bytes_impl(py, source, Some(to_fmt), format, ro, opts, None)?
@@ -1093,16 +982,38 @@ pub fn query(
         return Ok(Py::new(py, query_arrow(py, data, expr, lang, format, None, None)?)?.into_any());
     }
     let bytes = extract_bytes(data)?;
-    let lang_id = parse_lang_name(lang).map_err(ffi_err)?;
+    let q_lang = QueryLang::from_name(lang).ok_or_else(|| {
+        SturyInvalidOptionError::new_err(format!(
+            "unknown query language `{}`",
+            lang.to_ascii_lowercase()
+        ))
+    })?;
     let fmt_opt = format.map(parse_format).transpose()?;
     let expr_owned = expr.to_owned();
 
     let values = run_cancellable(py, move |cancel| {
-        query_scalars_cancel(&bytes, fmt_opt, lang_id, &expr_owned, &*cancel).map_err(ffi_err)
+        let fmt = if q_lang == QueryLang::Peg {
+            FormatId::Json
+        } else {
+            fmt_opt.map_or_else(|| resolve_format(&bytes, None), Ok)?
+        };
+        let mut eval_opts = QueryEvalOptions::default();
+        eval_opts.peg_allow_partial = false;
+        query_scalars(
+            q_lang,
+            &expr_owned,
+            &bytes,
+            fmt,
+            &QueryCompileOptions::default(),
+            &eval_opts,
+            &InlineExecutor,
+            &*cancel,
+        )
+        .map_err(query_err)
     })?;
 
     if as_json {
-        let json_bytes = scalar_to_json_bytes(&ScalarValue::List(values)).map_err(ffi_err)?;
+        let json_bytes = scalar_to_json_bytes(&ScalarValue::List(values))?;
         return Ok(PyBytes::new(py, &json_bytes).into_any().unbind());
     }
     let list = PyList::empty(py);
@@ -1156,13 +1067,12 @@ pub fn query_arrow(
         }
     }
     let bytes = extract_bytes(data)?;
-    let lang_id = parse_lang_name(lang).map_err(ffi_err)?;
+    let q_lang = QueryLang::from_name(lang).ok_or_else(|| {
+        SturyInvalidOptionError::new_err(format!(
+            "unknown query language `{}`",
+            lang.to_ascii_lowercase()
+        ))
+    })?;
     let fmt_opt = format.map(parse_format).transpose()?;
-    let expr_owned = expr.to_owned();
-
-    py.detach(move || {
-        let (stream, cancel) =
-            query_stream_with_cancel(&bytes, fmt_opt, lang_id, &expr_owned).map_err(ffi_err)?;
-        Ok(RecordBatchStream::new(stream, cancel))
-    })
+    query_bytes_arrow(py, bytes, fmt_opt, q_lang, expr)
 }

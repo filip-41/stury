@@ -8,8 +8,12 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
+#[cfg(feature = "__columnar")]
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::host::{CancelToken, Executor, InlineExecutor, ReadAt, SyncLock};
+#[cfg(feature = "__columnar")]
+use crate::model::columnar::MorselSource;
 use crate::model::columnar::builders::{
     AdaptiveColStorage, PackError, PackGrowth, StringViewPacker, mark_null, mark_valid,
 };
@@ -18,12 +22,18 @@ use crate::model::columnar::{
     StreamSchemaPolicy, ValidityBitmap, VariantColumn, VectorBatch, align_batch_to_schema,
     variant_enc,
 };
+#[cfg(feature = "__columnar")]
+use crate::model::{SourceError, SourceErrorKind};
 
-use super::btree::{self, BtreeCellRef, BtreeCursor, PageBitset};
+#[cfg(feature = "__columnar")]
+use super::OwnedSqliteRowCursor;
+#[cfg(feature = "__columnar")]
+use super::btree::BtreeSubtree;
+use super::btree::{self, BtreeCellRef, BtreeCursor, BtreePartition, PageBitset};
 use super::record::{decode_f64_be, decode_signed_be, decode_text_into, walk_record_fields_until};
 use super::{
-    RowProjection, SqliteAffinity, SqliteColumnInfo, SqliteEncoding, SqliteError, SqliteReader,
-    SqliteTableInfo, SqliteValue,
+    RowProjection, SqliteAffinity, SqliteColumnInfo, SqliteEncoding, SqliteError, SqliteHeader,
+    SqliteReader, SqliteTableInfo, SqliteValue,
 };
 
 /// Maximum packed buffer size before rolling over to a new `BufferBacking` chunk.
@@ -149,106 +159,90 @@ impl DirectCol {
         is_real_affinity: bool,
         budget: Option<&Arc<dyn BudgetAccount>>,
     ) -> Result<(), SqliteError> {
-        match self {
-            Self::Int64 { vals, valid } => match default {
-                SqliteValue::Integer(v) => {
-                    vals.push(*v);
-                    mark_valid(valid);
-                }
-                _ => {
-                    vals.push(0);
-                    mark_null(valid, row_idx);
-                }
-            },
-            Self::Float64 { vals, valid } => match default {
-                SqliteValue::Float(f) => {
-                    vals.push(*f);
-                    mark_valid(valid);
-                }
-                SqliteValue::Integer(v) => {
-                    vals.push(*v as f64);
-                    mark_valid(valid);
-                }
-                _ => {
-                    vals.push(0.0);
-                    mark_null(valid, row_idx);
-                }
-            },
-            Self::Utf8 { packer, valid } => match default {
-                SqliteValue::Text(s) => {
-                    packer
-                        .push_bytes(s.as_bytes(), budget)
+        match (self, default) {
+            (Self::Int64 { vals, valid }, SqliteValue::Integer(v)) => {
+                vals.push(*v);
+                mark_valid(valid);
+            }
+            (Self::Int64 { vals, valid }, _) => {
+                vals.push(0);
+                mark_null(valid, row_idx);
+            }
+            (Self::Float64 { vals, valid }, SqliteValue::Float(f)) => {
+                vals.push(*f);
+                mark_valid(valid);
+            }
+            (Self::Float64 { vals, valid }, SqliteValue::Integer(v)) => {
+                vals.push(*v as f64);
+                mark_valid(valid);
+            }
+            (Self::Float64 { vals, valid }, _) => {
+                vals.push(0.0);
+                mark_null(valid, row_idx);
+            }
+            (Self::Utf8 { packer, valid }, SqliteValue::Text(s)) => {
+                packer
+                    .push_bytes(s.as_bytes(), budget)
+                    .map_err(map_pack_err)?;
+                mark_valid(valid);
+            }
+            (Self::Binary { packer, valid }, SqliteValue::Blob(b)) => {
+                packer.push_bytes(b, budget).map_err(map_pack_err)?;
+                mark_valid(valid);
+            }
+            (Self::Utf8 { packer, valid } | Self::Binary { packer, valid }, _) => {
+                packer.push_empty();
+                mark_null(valid, row_idx);
+            }
+            (Self::Variant { packer, valid }, SqliteValue::Null) => {
+                packer.views.push(VariantColumn::null_view());
+                mark_null(valid, row_idx);
+            }
+            (Self::Variant { packer, valid }, SqliteValue::Integer(v)) => {
+                packer.views.push(if is_real_affinity {
+                    variant_enc::f64_view(*v as f64)
+                } else {
+                    variant_enc::int64_view(*v)
+                });
+                mark_valid(valid);
+            }
+            (Self::Variant { packer, valid }, SqliteValue::Float(f)) => {
+                packer.views.push(variant_enc::f64_view(*f));
+                mark_valid(valid);
+            }
+            (Self::Variant { packer, valid }, SqliteValue::Text(s)) => {
+                packer
+                    .push_variant_str(s.as_bytes(), budget)
+                    .map_err(map_pack_err)?;
+                mark_valid(valid);
+            }
+            (Self::Variant { packer, valid }, SqliteValue::Blob(b)) => {
+                packer
+                    .push_variant_binary(b, budget)
+                    .map_err(map_pack_err)?;
+                mark_valid(valid);
+            }
+            (Self::Adaptive { inner, .. }, SqliteValue::Null) => inner.push_null(row_idx),
+            (Self::Adaptive { inner, cap }, SqliteValue::Integer(v)) => {
+                if is_real_affinity {
+                    inner
+                        .push_float(row_idx, *v as f64, *cap, PACK_GROWTH, budget)
                         .map_err(map_pack_err)?;
-                    mark_valid(valid);
-                }
-                _ => {
-                    packer.push_empty();
-                    mark_null(valid, row_idx);
-                }
-            },
-            Self::Binary { packer, valid } => match default {
-                SqliteValue::Blob(b) => {
-                    packer.push_bytes(b, budget).map_err(map_pack_err)?;
-                    mark_valid(valid);
-                }
-                _ => {
-                    packer.push_empty();
-                    mark_null(valid, row_idx);
-                }
-            },
-            Self::Variant { packer, valid } => match default {
-                SqliteValue::Null => {
-                    packer.views.push(VariantColumn::null_view());
-                    mark_null(valid, row_idx);
-                }
-                SqliteValue::Integer(v) => {
-                    packer.views.push(if is_real_affinity {
-                        variant_enc::f64_view(*v as f64)
-                    } else {
-                        variant_enc::int64_view(*v)
-                    });
-                    mark_valid(valid);
-                }
-                SqliteValue::Float(f) => {
-                    packer.views.push(variant_enc::f64_view(*f));
-                    mark_valid(valid);
-                }
-                SqliteValue::Text(s) => {
-                    packer
-                        .push_variant_str(s.as_bytes(), budget)
+                } else {
+                    inner
+                        .push_int(row_idx, *v, *cap, PACK_GROWTH, budget)
                         .map_err(map_pack_err)?;
-                    mark_valid(valid);
                 }
-                SqliteValue::Blob(b) => {
-                    packer
-                        .push_variant_binary(b, budget)
-                        .map_err(map_pack_err)?;
-                    mark_valid(valid);
-                }
-            },
-            Self::Adaptive { inner, cap } => match default {
-                SqliteValue::Null => inner.push_null(row_idx),
-                SqliteValue::Integer(v) => {
-                    if is_real_affinity {
-                        inner
-                            .push_float(row_idx, *v as f64, *cap, PACK_GROWTH, budget)
-                            .map_err(map_pack_err)?;
-                    } else {
-                        inner
-                            .push_int(row_idx, *v, *cap, PACK_GROWTH, budget)
-                            .map_err(map_pack_err)?;
-                    }
-                }
-                SqliteValue::Float(f) => inner
-                    .push_float(row_idx, *f, *cap, PACK_GROWTH, budget)
-                    .map_err(map_pack_err)?,
-                SqliteValue::Text(s) => inner
-                    .push_str(row_idx, s.as_bytes(), *cap, PACK_GROWTH, budget)
-                    .map_err(map_pack_err)?,
-                SqliteValue::Blob(b) => inner
-                    .push_blob(row_idx, b, *cap, PACK_GROWTH, budget)
-                    .map_err(map_pack_err)?,
-            },
+            }
+            (Self::Adaptive { inner, cap }, SqliteValue::Float(f)) => inner
+                .push_float(row_idx, *f, *cap, PACK_GROWTH, budget)
+                .map_err(map_pack_err)?,
+            (Self::Adaptive { inner, cap }, SqliteValue::Text(s)) => inner
+                .push_str(row_idx, s.as_bytes(), *cap, PACK_GROWTH, budget)
+                .map_err(map_pack_err)?,
+            (Self::Adaptive { inner, cap }, SqliteValue::Blob(b)) => inner
+                .push_blob(row_idx, b, *cap, PACK_GROWTH, budget)
+                .map_err(map_pack_err)?,
         }
         Ok(())
     }
@@ -272,11 +266,9 @@ impl DirectCol {
                 packer.views.push(variant_enc::int64_view(rowid));
                 mark_valid(valid);
             }
-            Self::Adaptive { inner, cap } => {
-                inner
-                    .push_int(row_idx, rowid, *cap, PACK_GROWTH, budget)
-                    .map_err(map_pack_err)?;
-            }
+            Self::Adaptive { inner, cap } => inner
+                .push_int(row_idx, rowid, *cap, PACK_GROWTH, budget)
+                .map_err(map_pack_err)?,
             _ => {
                 return Err(SqliteError::Corrupt(
                     "SQLite rowid alias column has incompatible schema type".into(),
@@ -313,22 +305,18 @@ impl DirectCol {
                         .map_err(map_pack_err)?;
                 }
             }
-            (Self::Adaptive { inner, cap }, 7) => {
-                inner
-                    .push_float(row_idx, decode_f64_be(data), *cap, PACK_GROWTH, budget)
-                    .map_err(map_pack_err)?;
-            }
+            (Self::Adaptive { inner, cap }, 7) => inner
+                .push_float(row_idx, decode_f64_be(data), *cap, PACK_GROWTH, budget)
+                .map_err(map_pack_err)?,
             (Self::Adaptive { inner, cap }, n) if n >= 13 && (n & 1) == 1 => {
                 let s = decode_text_into(data, encoding, utf16_scratch)?;
                 inner
                     .push_str(row_idx, s.as_bytes(), *cap, PACK_GROWTH, budget)
                     .map_err(map_pack_err)?;
             }
-            (Self::Adaptive { inner, cap }, n) if n >= 12 && (n & 1) == 0 => {
-                inner
-                    .push_blob(row_idx, data, *cap, PACK_GROWTH, budget)
-                    .map_err(map_pack_err)?;
-            }
+            (Self::Adaptive { inner, cap }, n) if n >= 12 && (n & 1) == 0 => inner
+                .push_blob(row_idx, data, *cap, PACK_GROWTH, budget)
+                .map_err(map_pack_err)?,
             (Self::Int64 { vals, valid }, 0) => {
                 vals.push(0);
                 mark_null(valid, row_idx);
@@ -349,7 +337,7 @@ impl DirectCol {
                 vals.push(decode_signed_be(st, data) as f64);
                 mark_valid(valid);
             }
-            (Self::Utf8 { packer, valid }, 0) => {
+            (Self::Utf8 { packer, valid } | Self::Binary { packer, valid }, 0) => {
                 packer.push_empty();
                 mark_null(valid, row_idx);
             }
@@ -359,10 +347,6 @@ impl DirectCol {
                     .push_bytes(s.as_bytes(), budget)
                     .map_err(map_pack_err)?;
                 mark_valid(valid);
-            }
-            (Self::Binary { packer, valid }, 0) => {
-                packer.push_empty();
-                mark_null(valid, row_idx);
             }
             (Self::Binary { packer, valid }, n) if n >= 12 && (n & 1) == 0 => {
                 packer.push_bytes(data, budget).map_err(map_pack_err)?;
@@ -673,6 +657,34 @@ impl SqliteBatchBuilder {
     }
 }
 
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn drain_btree_cursor_batches<R: ReadAt>(
+    cur: &mut BtreeCursor<R>,
+    builder: &mut SqliteBatchBuilder,
+    batches: &mut Vec<OwnedBatch>,
+    num_out: usize,
+    table: &SqliteTableInfo,
+    encoding: SqliteEncoding,
+    proj: &RowProjection,
+    cancel: &dyn CancelToken,
+) -> Result<(), SqliteError> {
+    while let Some(cell) = cur.next_cell_ref()? {
+        if (builder.len() & 63) == 0 && cancel.is_cancelled() {
+            return Err(SqliteError::Cancelled);
+        }
+        builder.push_cell(cell, table, encoding, proj)?;
+        if builder.len() >= BATCH_SIZE {
+            let finished = core::mem::replace(
+                builder,
+                SqliteBatchBuilder::new_adaptive(num_out, BATCH_SIZE, None),
+            );
+            batches.push(finished.finish(batches.len() as u64)?);
+        }
+    }
+    Ok(())
+}
+
 /// Scans `table` from an already-opened [`SqliteReader`] with optional DDL column `projection`
 /// and optional parallel B-tree subtree execution over `exec`.
 pub(crate) fn read_table_batches_projected_impl<R: ReadAt>(
@@ -695,55 +707,46 @@ pub(crate) fn read_table_batches_projected_impl<R: ReadAt>(
     } else {
         proj.out_cols
             .iter()
-            .map(|&ddl_idx| {
+            .map(|&i| {
                 table
                     .columns
-                    .get(ddl_idx)
-                    .map_or_else(|| format!("col_{ddl_idx}"), |c| c.name.clone())
+                    .get(i)
+                    .map_or_else(|| format!("col_{i}"), |c| c.name.clone())
             })
             .collect()
     };
-
     let empty_schema = |n: usize| -> Vec<LogicalType> {
         if table.columns.is_empty() {
             vec![LogicalType::Utf8; n]
         } else {
             proj.out_cols
                 .iter()
-                .map(|&ddl_idx| {
+                .map(|&i| {
                     table
                         .columns
-                        .get(ddl_idx)
+                        .get(i)
                         .map_or(LogicalType::Utf8, |c| affinity_default_type(c.affinity))
                 })
                 .collect()
         }
     };
-
     if table.root_page == 0 {
         return Ok((names, empty_schema(num_out), Vec::new()));
     }
 
-    let workers = exec.parallelism().max(1);
-    let encoding = db.header().text_encoding;
-    let header = *db.header();
-    let max_pages = db.page_count();
-    let reader = db.reader();
+    let (workers, header, max_pages, reader) = (
+        exec.parallelism().max(1),
+        *db.header(),
+        db.page_count(),
+        db.reader(),
+    );
+    let encoding = header.text_encoding;
 
-    let batches: Vec<OwnedBatch> = if workers > 1
-        && let Some(mut part) = btree::partition_root_subtrees(
-            reader,
-            &header,
-            max_pages,
-            table.root_page,
-            table.without_rowid,
-            (workers * 4).max(2),
-            btree::MAX_PARTITION_TRAILING_BYTES,
-            cancel,
-        )? {
+    let batches: Vec<OwnedBatch> = if let Some(mut part) =
+        partition_table_subtrees(reader, &header, max_pages, table, workers, cancel)?
+    {
         let (base_visited, base_overflow) = part.base_sets();
-        let subtrees = &part.subtrees;
-        let n_sub = subtrees.len();
+        let (subtrees, n_sub) = (&part.subtrees, part.subtrees.len());
         let n_workers = workers.min(n_sub);
         type SubtreeResult = Result<(Vec<OwnedBatch>, PageBitset, PageBitset), SqliteError>;
         let slots: Vec<SyncLock<Option<SubtreeResult>>> =
@@ -754,12 +757,11 @@ pub(crate) fn read_table_batches_projected_impl<R: ReadAt>(
             if worker_id >= active {
                 return;
             }
-            let start = worker_id * n_sub / active;
-            let end = (worker_id + 1) * n_sub / active;
+            let (start, end) = (worker_id * n_sub / active, (worker_id + 1) * n_sub / active);
             if start >= end {
                 return;
             }
-            let res = (|| -> Result<(Vec<OwnedBatch>, PageBitset, PageBitset), SqliteError> {
+            let res = (|| -> SubtreeResult {
                 let mut local_batches = Vec::new();
                 let mut builder = SqliteBatchBuilder::new_adaptive(num_out, BATCH_SIZE, None);
                 let mut cur = BtreeCursor::open_with_base(
@@ -775,19 +777,16 @@ pub(crate) fn read_table_batches_projected_impl<R: ReadAt>(
                     if offset > 0 {
                         cur.reset_root(sub.root_page)?;
                     }
-                    while let Some(cell) = cur.next_cell_ref()? {
-                        if (builder.len() & 63) == 0 && cancel.is_cancelled() {
-                            return Err(SqliteError::Cancelled);
-                        }
-                        builder.push_cell(cell, table, encoding, &proj)?;
-                        if builder.len() >= BATCH_SIZE {
-                            let finished = core::mem::replace(
-                                &mut builder,
-                                SqliteBatchBuilder::new_adaptive(num_out, BATCH_SIZE, None),
-                            );
-                            local_batches.push(finished.finish(local_batches.len() as u64)?);
-                        }
-                    }
+                    drain_btree_cursor_batches(
+                        &mut cur,
+                        &mut builder,
+                        &mut local_batches,
+                        num_out,
+                        table,
+                        encoding,
+                        &proj,
+                        cancel,
+                    )?;
                     if let Some(ref tc) = sub.trailing_cell {
                         if cancel.is_cancelled() {
                             return Err(SqliteError::Cancelled);
@@ -838,35 +837,28 @@ pub(crate) fn read_table_batches_projected_impl<R: ReadAt>(
         )?;
         let mut all_batches = Vec::new();
         let mut builder = SqliteBatchBuilder::new_adaptive(num_out, BATCH_SIZE, None);
-        while let Some(cell) = cur.next_cell_ref()? {
-            if (builder.len() & 63) == 0 && cancel.is_cancelled() {
-                return Err(SqliteError::Cancelled);
-            }
-            builder.push_cell(cell, table, encoding, &proj)?;
-            if builder.len() >= BATCH_SIZE {
-                let finished = core::mem::replace(
-                    &mut builder,
-                    SqliteBatchBuilder::new_adaptive(num_out, BATCH_SIZE, None),
-                );
-                all_batches.push(finished.finish(all_batches.len() as u64)?);
-            }
-        }
+        drain_btree_cursor_batches(
+            &mut cur,
+            &mut builder,
+            &mut all_batches,
+            num_out,
+            table,
+            encoding,
+            &proj,
+            cancel,
+        )?;
         if !builder.is_empty() {
             all_batches.push(builder.finish(all_batches.len() as u64)?);
         }
         all_batches
     };
 
-    let mut actual_cols = num_out;
-    for b in &batches {
-        actual_cols = actual_cols.max(b.columns.len());
-    }
+    let actual_cols = batches.iter().fold(num_out, |m, b| m.max(b.columns.len()));
     let final_names = if names.is_empty() && actual_cols > 0 {
         (0..actual_cols).map(|i| format!("col_{i}")).collect()
     } else {
         names
     };
-
     if batches.is_empty() {
         return Ok((final_names, empty_schema(actual_cols), Vec::new()));
     }
@@ -885,8 +877,7 @@ pub(crate) fn read_table_batches_projected_impl<R: ReadAt>(
 
     let mut aligned = Vec::with_capacity(batches.len());
     for (seq, mut batch) in batches.into_iter().enumerate() {
-        batch.batch_seq = seq as u64;
-        batch.batch_sub_seq = 0;
+        (batch.batch_seq, batch.batch_sub_seq) = (seq as u64, 0);
         let nrows = batch.len();
         while batch.columns.len() < actual_cols {
             batch.columns.push(ColumnVector::new(
@@ -897,12 +888,12 @@ pub(crate) fn read_table_batches_projected_impl<R: ReadAt>(
                 },
             ));
         }
-        let needs_align = batch
+        if batch
             .columns
             .iter()
             .zip(schema.iter())
-            .any(|(c, s)| c.logical_type != *s);
-        if needs_align {
+            .any(|(c, s)| c.logical_type != *s)
+        {
             aligned.push(
                 align_batch_to_schema(batch, &schema, StreamSchemaPolicy::PromoteToVariant)
                     .map_err(|e| SqliteError::Corrupt(e.message))?,
@@ -971,4 +962,383 @@ pub fn table_stream_schema(table: &SqliteTableInfo) -> (Vec<String>, Vec<Logical
         .map(|c| sqlite_column_stream_type(c, table.strict))
         .collect();
     (names, types)
+}
+
+/// Partitions `table`'s root B-tree into disjoint parallel subtrees when `workers > 1` and the
+/// table is a non-empty, non-virtual B-tree.
+pub(crate) fn partition_table_subtrees<R: ReadAt + ?Sized>(
+    reader: &R,
+    header: &SqliteHeader,
+    max_pages: u32,
+    table: &SqliteTableInfo,
+    workers: usize,
+    cancel: &dyn CancelToken,
+) -> Result<Option<BtreePartition>, SqliteError> {
+    if workers <= 1 || table.root_page == 0 || table.is_virtual {
+        return Ok(None);
+    }
+    btree::partition_root_subtrees(
+        reader,
+        header,
+        max_pages,
+        table.root_page,
+        table.without_rowid,
+        (workers * 4).max(2),
+        btree::MAX_PARTITION_TRAILING_BYTES,
+        cancel,
+    )
+}
+
+/// Splits `n_sub` B-tree subtrees into `n_ranges` contiguous half-open `[start, end)` ranges.
+#[cfg(feature = "__columnar")]
+#[inline]
+fn split_subtree_ranges(n_sub: usize, n_ranges: usize) -> Vec<(usize, usize)> {
+    let n = n_ranges.min(n_sub).max(1);
+    (0..n)
+        .map(|i| (i * n_sub / n, (i + 1) * n_sub / n))
+        .filter(|(s, e)| s < e)
+        .collect()
+}
+
+#[cfg(feature = "__columnar")]
+#[doc(hidden)]
+pub struct SqliteMorsel {
+    morsel_id: u64,
+    start: usize,
+    end: usize,
+    single_root: bool,
+}
+
+#[cfg(feature = "__columnar")]
+#[doc(hidden)]
+pub struct SqliteMorselState {
+    cursor: Option<OwnedSqliteRowCursor<Arc<dyn ReadAt>>>,
+    next_sub: usize,
+    pending_trailing: Option<usize>,
+    budget: Option<Arc<dyn BudgetAccount>>,
+    reserved_bytes: usize,
+    sub_seq: u32,
+    active_morsel: Option<u64>,
+}
+
+#[cfg(feature = "__columnar")]
+impl SqliteMorselState {
+    #[inline]
+    fn sync_budget(&mut self, cur_bytes: usize) -> Result<(), SourceError> {
+        if let Some(ref acct) = self.budget
+            && cur_bytes > self.reserved_bytes
+        {
+            if !acct.try_reserve(cur_bytes - self.reserved_bytes) {
+                return Err(SourceError::new(
+                    "sqlite",
+                    SourceErrorKind::OutOfMemory,
+                    "SQLite cursor memory budget exceeded",
+                ));
+            }
+            self.reserved_bytes = cur_bytes;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn release_budget(&mut self) {
+        self.cursor = None;
+        if let Some(ref acct) = self.budget
+            && self.reserved_bytes > 0
+        {
+            acct.release(self.reserved_bytes);
+            self.reserved_bytes = 0;
+        }
+    }
+}
+
+#[cfg(feature = "__columnar")]
+impl Drop for SqliteMorselState {
+    fn drop(&mut self) {
+        self.release_budget();
+    }
+}
+
+/// Lock-free parallel [`MorselSource`] scanning a SQLite 3 table B-tree in [`BATCH_SIZE`] chunks.
+#[cfg(feature = "__columnar")]
+pub struct SqliteMorselSource {
+    reader: Arc<dyn ReadAt>,
+    header: SqliteHeader,
+    max_pages: u32,
+    table: Arc<SqliteTableInfo>,
+    proj: Arc<RowProjection>,
+    schema: Vec<LogicalType>,
+    budget: Option<Arc<dyn BudgetAccount>>,
+    subtrees: Vec<BtreeSubtree>,
+    base_visited: Option<Arc<PageBitset>>,
+    base_overflow: Option<Arc<PageBitset>>,
+    merged_sets: Option<SyncLock<BtreePartition>>,
+    morsel_ranges: Vec<(usize, usize)>,
+    next_morsel: AtomicUsize,
+}
+
+#[cfg(feature = "__columnar")]
+impl SqliteMorselSource {
+    /// Opens a parallel [`SqliteMorselSource`] for `table` with optional projection, schema, and budget.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open(
+        reader: Arc<dyn ReadAt>,
+        header: SqliteHeader,
+        max_pages: u32,
+        table: Arc<SqliteTableInfo>,
+        projection: Option<&[usize]>,
+        schema: Vec<LogicalType>,
+        budget: Option<Arc<dyn BudgetAccount>>,
+        exec: &dyn Executor,
+        cancel: &dyn CancelToken,
+    ) -> Result<Self, SqliteError> {
+        if cancel.is_cancelled() {
+            return Err(SqliteError::Cancelled);
+        }
+        let workers = exec.parallelism().max(1);
+        let (subtrees, base_visited, base_overflow, merged_sets, morsel_ranges) =
+            match partition_table_subtrees(
+                reader.as_ref(),
+                &header,
+                max_pages,
+                &table,
+                workers,
+                cancel,
+            )? {
+                Some(mut part) => {
+                    let (bv, bo) = part.base_sets();
+                    let subtrees = core::mem::take(&mut part.subtrees);
+                    let ranges = split_subtree_ranges(subtrees.len(), workers * 2);
+                    (
+                        subtrees,
+                        Some(bv),
+                        Some(bo),
+                        Some(SyncLock::new(part)),
+                        ranges,
+                    )
+                }
+                None => (Vec::new(), None, None, None, vec![(0, 0)]),
+            };
+        let proj = Arc::new(RowProjection::new(&table, projection));
+        Ok(Self {
+            reader,
+            header,
+            max_pages,
+            table,
+            proj,
+            schema,
+            budget,
+            subtrees,
+            base_visited,
+            base_overflow,
+            merged_sets,
+            morsel_ranges,
+            next_morsel: AtomicUsize::new(0),
+        })
+    }
+
+    fn ensure_cursor(
+        &self,
+        state: &mut SqliteMorselState,
+        single_root: bool,
+        m_end: usize,
+    ) -> Result<bool, SourceError> {
+        if state.cursor.is_some() {
+            return Ok(true);
+        }
+        let cur = if single_root {
+            OwnedSqliteRowCursor::open_shared(
+                Arc::clone(&self.reader),
+                self.header,
+                self.max_pages,
+                Arc::clone(&self.table),
+                Arc::clone(&self.proj),
+            )
+            .map_err(SourceError::from)?
+        } else if state.next_sub < m_end {
+            OwnedSqliteRowCursor::open_subtree(
+                Arc::clone(&self.reader),
+                self.header,
+                self.max_pages,
+                Arc::clone(&self.table),
+                self.subtrees[state.next_sub].root_page,
+                Arc::clone(&self.proj),
+                self.base_visited.clone(),
+                self.base_overflow.clone(),
+            )
+            .map_err(SourceError::from)?
+        } else {
+            return Ok(false);
+        };
+        let retained = cur.retained_bytes();
+        state.cursor = Some(cur);
+        state.sync_budget(retained)?;
+        Ok(true)
+    }
+
+    fn advance_subtree(
+        &self,
+        state: &mut SqliteMorselState,
+        m_end: usize,
+    ) -> Result<(), SourceError> {
+        if self.subtrees[state.next_sub].trailing_cell.is_some() {
+            state.pending_trailing = Some(state.next_sub);
+        }
+        state.next_sub += 1;
+        if state.next_sub < m_end {
+            let next_root = self.subtrees[state.next_sub].root_page;
+            let cur = state.cursor.as_mut().unwrap();
+            cur.reset_subtree(next_root).map_err(SourceError::from)?;
+            let retained = cur.retained_bytes();
+            return state.sync_budget(retained);
+        }
+        let finished = state.cursor.take();
+        state.release_budget();
+        if let (Some(c), Some(lock)) = (finished, &self.merged_sets)
+            && let Some((sv, so)) = c.into_sets()
+        {
+            lock.with(|p| p.check_and_merge(&sv, &so))
+                .map_err(SourceError::from)?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "__columnar")]
+impl MorselSource<'static> for SqliteMorselSource {
+    type Morsel = Option<SqliteMorsel>;
+    type WorkerState = SqliteMorselState;
+
+    #[inline]
+    fn schema(&self) -> &[LogicalType] {
+        &self.schema
+    }
+    #[inline]
+    fn suggested_parallelism(&self) -> usize {
+        self.morsel_ranges.len().max(1)
+    }
+
+    #[inline]
+    fn claim_morsel(&self) -> Option<Self::Morsel> {
+        let idx = self.next_morsel.fetch_add(1, Ordering::Relaxed);
+        let &(start, end) = self.morsel_ranges.get(idx)?;
+        Some(Some(SqliteMorsel {
+            morsel_id: idx as u64,
+            start,
+            end,
+            single_root: self.subtrees.is_empty(),
+        }))
+    }
+
+    #[inline]
+    fn new_worker_state(&self) -> Self::WorkerState {
+        SqliteMorselState {
+            cursor: None,
+            next_sub: 0,
+            pending_trailing: None,
+            budget: self.budget.clone(),
+            reserved_bytes: 0,
+            sub_seq: 0,
+            active_morsel: None,
+        }
+    }
+
+    fn next_batch(
+        &self,
+        morsel: &mut Self::Morsel,
+        state: &mut Self::WorkerState,
+        out: &mut VectorBatch<'static>,
+        cancel: &dyn CancelToken,
+    ) -> Result<bool, SourceError> {
+        if cancel.is_cancelled() {
+            return Err(SqliteError::Cancelled.into());
+        }
+        let Some(ref m) = *morsel else {
+            state.release_budget();
+            return Ok(false);
+        };
+        let (morsel_id, m_start, m_end, single_root) = (m.morsel_id, m.start, m.end, m.single_root);
+        if state.active_morsel != Some(morsel_id) {
+            state.release_budget();
+            (
+                state.active_morsel,
+                state.next_sub,
+                state.pending_trailing,
+                state.sub_seq,
+            ) = (Some(morsel_id), m_start, None, 0);
+        }
+        if self.table.is_virtual {
+            state.release_budget();
+            *morsel = None;
+            return Err(SqliteError::Unsupported(format!(
+                "SQLite virtual table '{}' is not supported",
+                self.table.name
+            ))
+            .into());
+        }
+        if self.table.root_page == 0 {
+            state.release_budget();
+            *morsel = None;
+            return Ok(false);
+        }
+
+        let mut builder = SqliteBatchBuilder::new(&self.schema, BATCH_SIZE, self.budget.clone());
+        while builder.len() < BATCH_SIZE {
+            if let Some(sub_idx) = state.pending_trailing.take() {
+                if let Some(ref tc) = self.subtrees[sub_idx].trailing_cell {
+                    builder
+                        .push_cell(
+                            BtreeCellRef {
+                                rowid: tc.rowid,
+                                payload: &tc.payload,
+                            },
+                            &self.table,
+                            self.header.text_encoding,
+                            &self.proj,
+                        )
+                        .map_err(SourceError::from)?;
+                }
+                continue;
+            }
+            if !self.ensure_cursor(state, single_root, m_end)? {
+                break;
+            }
+            let remaining = BATCH_SIZE - builder.len();
+            let cur = state.cursor.as_mut().unwrap();
+            let filled = cur
+                .fill_batch(&mut builder, remaining, cancel)
+                .map_err(SourceError::from)?;
+            let retained = cur.retained_bytes();
+            state.sync_budget(retained)?;
+            if filled < remaining {
+                if !single_root {
+                    self.advance_subtree(state, m_end)?;
+                } else {
+                    state.release_budget();
+                    *morsel = None;
+                    break;
+                }
+            }
+        }
+
+        if builder.is_empty() {
+            state.release_budget();
+            *morsel = None;
+            return Ok(false);
+        }
+        let batch = builder
+            .finish((morsel_id << 32) | u64::from(state.sub_seq))
+            .map_err(SourceError::from)?;
+        state.sub_seq = state.sub_seq.saturating_add(1);
+        if !single_root
+            && state.cursor.is_none()
+            && state.pending_trailing.is_none()
+            && state.next_sub >= m_end
+        {
+            state.release_budget();
+            *morsel = None;
+        }
+        *out = batch;
+        Ok(true)
+    }
 }

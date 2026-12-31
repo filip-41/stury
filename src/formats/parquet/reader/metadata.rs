@@ -4,8 +4,9 @@
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use crate::host::ReadAt;
-use crate::model::columnar::{BudgetAccount, TrackedBuf};
+use crate::host::{IoError, ReadAt};
+use crate::io::{CoalescedSpan, fetch_coalesced_spans};
+use crate::model::columnar::BudgetAccount;
 
 use super::super::ParquetError;
 use super::super::prune::RowRange;
@@ -21,11 +22,7 @@ const MAX_FOOTER_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum byte gap between adjacent page ranges merged into one coalesced `ReadAt` call (64 KiB).
 const COALESCE_GAP_BYTES: u64 = 64 * 1024;
 
-#[derive(Debug)]
-pub(super) struct FetchedSpan {
-    pub(super) start: u64,
-    pub(super) data: TrackedBuf,
-}
+pub(super) type FetchedSpan = CoalescedSpan;
 
 pub(super) struct MorselBytes<'a> {
     pub(super) full: Option<&'a [u8]>,
@@ -311,74 +308,18 @@ pub(super) fn fetch_coalesced_ranges(
     max_page_bytes: usize,
     budget: &Option<Arc<dyn BudgetAccount>>,
 ) -> Result<Vec<FetchedSpan>, ParquetError> {
-    if ranges.is_empty() {
-        return Ok(Vec::new());
-    }
-    let file_len = reader.len();
-    for &(_, e) in ranges.iter() {
-        if e > file_len {
-            return Err(ParquetError::Corrupt(
-                "coalesced fetch range exceeds file length",
-            ));
-        }
-    }
     let max_span = max_page_bytes.max(16 * 1024 * 1024) as u64;
-
-    crate::model::sort_by_cold(ranges, &mut |a, b| a.cmp(b));
-    let mut merged: Vec<(u64, u64)> = Vec::new();
-    for &(s, e) in ranges.iter() {
-        if s >= e {
-            continue;
-        }
-        if let Some(last) = merged.last_mut()
-            && s <= last.1.saturating_add(COALESCE_GAP_BYTES)
-            && e.max(last.1).saturating_sub(last.0) <= max_span
-        {
-            last.1 = last.1.max(e);
-        } else {
-            merged.push((s, e));
-        }
-    }
-
-    let mut spans = Vec::with_capacity(merged.len());
-    for (s, e) in merged {
-        let span_u64 = e - s;
-        if span_u64 > max_span {
-            return Err(ParquetError::OutOfMemory);
-        }
-        let len = usize::try_from(span_u64).map_err(|_| ParquetError::OutOfMemory)?;
-        if let Some(acct) = budget
-            && !acct.try_reserve(len)
-        {
-            return Err(ParquetError::OutOfMemory);
-        }
-        let res: Result<Vec<u8>, ParquetError> = (|| {
-            let mut data = Vec::new();
-            data.try_reserve_exact(len)
-                .map_err(|_| ParquetError::OutOfMemory)?;
-            data.resize(len, 0);
-            reader.read_exact_at(s, &mut data)?;
-            Ok(data)
-        })();
-        let data = match res {
-            Ok(d) => d,
-            Err(err) => {
-                if let Some(acct) = budget {
-                    acct.release(len);
-                }
-                return Err(err);
-            }
-        };
-        let tracked = match budget {
-            Some(acct) => TrackedBuf::with_budget(data, len, Arc::clone(acct)),
-            None => TrackedBuf::new(data),
-        };
-        spans.push(FetchedSpan {
-            start: s,
-            data: tracked,
-        });
-    }
-    Ok(spans)
+    fetch_coalesced_spans(
+        reader,
+        ranges,
+        COALESCE_GAP_BYTES,
+        max_span,
+        budget.as_ref(),
+    )
+    .map_err(|e| match e {
+        IoError::Corrupt => ParquetError::Corrupt("coalesced fetch range exceeds file length"),
+        other => ParquetError::from(other),
+    })
 }
 
 #[cfg(test)]

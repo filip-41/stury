@@ -3,17 +3,11 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use stury::model::pointer::encode_seg;
+use stury::model::write::push_json_escaped_str as write_json_str;
+
 use super::plan::{ModelPlan, PlanNode, PlanNodeId, StructPlan, StructPlanId};
 use super::spec::{DefaultKind, ExtraMode, LiteralValue};
-
-/// Escapes and quotes a UTF-8 string as an RFC 8259 JSON string literal via core's SIMD escaper.
-fn write_json_str(s: &str, out: &mut String) {
-    let mut buf = Vec::with_capacity(s.len() + 2);
-    stury::model::write::write_json_escaped_str(s.as_bytes(), false, &mut buf);
-    // `s` is valid UTF-8 and `write_json_escaped_str` only inserts ASCII escapes/quotes.
-    let escaped = std::str::from_utf8(&buf).unwrap_or("\"\"");
-    out.push_str(escaped);
-}
 
 /// Returns the cached Draft 2020-12 JSON Schema string for `plan`.
 pub fn model_json_schema(plan: &ModelPlan) -> Arc<str> {
@@ -118,13 +112,7 @@ impl<'a> SchemaEmitter<'a> {
             self.defs.push((name.clone(), def));
         }
         let mut ptr = String::from("#/$defs/");
-        for ch in name.chars() {
-            match ch {
-                '~' => ptr.push_str("~0"),
-                '/' => ptr.push_str("~1"),
-                c => ptr.push(c),
-            }
-        }
+        ptr.push_str(&encode_seg(&name));
         out.push_str("{\"$ref\":");
         write_json_str(&ptr, out);
         out.push('}');

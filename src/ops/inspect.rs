@@ -479,6 +479,40 @@ pub fn inspect_bytes_with_read_at(
     inspect_common(Some(bytes), None, make_read_at, format, opts, style, cancel)
 }
 
+/// Inspects raw in-memory `bytes` in [`InspectScalarStyle::Compact`] mode using a caller-supplied
+/// [`ReadAt`] factory, auto-sniffing compression and text encoding and falling back to
+/// [`inspect_header`] if container or format metadata parsing fails.
+#[cfg(feature = "__columnar")]
+#[must_use]
+pub fn inspect_bytes_compact_with_read_at(
+    bytes: &[u8],
+    format: FormatId,
+    make_read_at: impl FnOnce() -> Arc<dyn ReadAt>,
+) -> ScalarValue {
+    let sn = sniff_bytes(bytes);
+    let opts = InspectOptions {
+        compression: Some(sn.compression),
+        sniff: Some(sn),
+        ..Default::default()
+    };
+    inspect_bytes_with_read_at(
+        bytes,
+        format,
+        &opts,
+        InspectScalarStyle::Compact,
+        &crate::host::NeverCancel,
+        make_read_at,
+    )
+    .unwrap_or_else(|_| {
+        inspect_header(
+            format,
+            Some(bytes.len() as u64),
+            &opts,
+            InspectScalarStyle::Compact,
+        )
+    })
+}
+
 #[cfg(feature = "__columnar")]
 fn inspect_common(
     bytes: Option<&[u8]>,

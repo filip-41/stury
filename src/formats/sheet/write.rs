@@ -2261,6 +2261,128 @@ impl FormatBatchWriter for SheetBatchWriter {
     }
 }
 
+/// Parses a list of structured cell edit objects (`ScalarValue::Struct`) into [`CellEdit`]s.
+#[cfg(feature = "__columnar")]
+pub fn parse_cell_edits_scalars(items: Vec<ScalarValue>) -> Result<Vec<CellEdit>, String> {
+    use ScalarValue as SV;
+
+    let to_u32 = |v: &SV, field: &str| -> Result<u32, String> {
+        match *v {
+            SV::Int64(n) => u32::try_from(n).ok(),
+            SV::UInt64(n) => u32::try_from(n).ok(),
+            _ => None,
+        }
+        .ok_or_else(|| format!("invalid '{field}' field"))
+    };
+
+    let mut edits = Vec::with_capacity(items.len());
+    for item in items {
+        let SV::Struct(fields) = item else {
+            return Err(String::from("each sheet edit must be an object"));
+        };
+        let (mut sheet, mut cell, mut row, mut col) = (None, None, None, None);
+        let (mut value, mut formula, mut clear) = (None, None, false);
+        for (k, v) in fields {
+            match k.as_ref() {
+                "sheet" => match v {
+                    SV::Utf8(s) => sheet = Some(SheetTarget::Name(s)),
+                    SV::Int64(n) if n >= 0 => {
+                        sheet = Some(SheetTarget::Index(
+                            usize::try_from(n)
+                                .map_err(|_| String::from("invalid 'sheet' field"))?,
+                        ));
+                    }
+                    SV::UInt64(n) => {
+                        sheet = Some(SheetTarget::Index(
+                            usize::try_from(n)
+                                .map_err(|_| String::from("invalid 'sheet' field"))?,
+                        ));
+                    }
+                    _ => return Err(String::from("invalid 'sheet' field")),
+                },
+                "cell" => match v {
+                    SV::Utf8(s) => cell = Some(s),
+                    _ => return Err(String::from("'cell' must be a string")),
+                },
+                "row" => row = Some(to_u32(&v, "row")?),
+                "col" => col = Some(to_u32(&v, "col")?),
+                "formula" => match v {
+                    SV::Utf8(s) => formula = Some(s),
+                    _ => return Err(String::from("'formula' must be a string")),
+                },
+                "clear" => match v {
+                    SV::Bool(b) => clear = b,
+                    _ => return Err(String::from("'clear' must be a boolean")),
+                },
+                "value" => {
+                    value = Some(match v {
+                        SV::Null => CellValue::Empty,
+                        SV::Bool(b) => CellValue::Bool(b),
+                        SV::Utf8(s) => CellValue::Str(s),
+                        SV::Int64(i) => CellValue::Int(i),
+                        SV::UInt64(_) | SV::Int128(_) => {
+                            return Err(String::from("integer cell value out of i64 range"));
+                        }
+                        SV::Float64(f) if f.is_finite() => CellValue::Float(f),
+                        SV::Float64(_) => {
+                            return Err(String::from("invalid numeric cell value"));
+                        }
+                        _ => {
+                            return Err(String::from(
+                                "sheet cell value must be scalar (null/bool/number/string)",
+                            ));
+                        }
+                    });
+                }
+                _ => {}
+            }
+        }
+        let target = sheet.unwrap_or(SheetTarget::Index(0));
+        let coord = match (cell, row, col) {
+            (Some(a1), None, None) => {
+                parse_a1(&a1).ok_or_else(|| format!("invalid A1 cell ref '{a1}'"))?
+            }
+            (None, Some(r), Some(c)) => CellCoord { row: r, col: c },
+            (Some(_), _, _) => {
+                return Err(String::from(
+                    "sheet edit cannot specify both 'cell' and 'row'/'col'",
+                ));
+            }
+            _ => {
+                return Err(String::from(
+                    "sheet edit requires 'cell' or both 'row' and 'col'",
+                ));
+            }
+        };
+        let action_count =
+            usize::from(clear) + usize::from(formula.is_some()) + usize::from(value.is_some());
+        if action_count != 1 {
+            return Err(String::from(
+                "sheet edit requires exactly one of 'value', 'formula', or 'clear': true",
+            ));
+        }
+        if clear {
+            edits.push(CellEdit::ClearCell {
+                sheet: target,
+                coord,
+            });
+        } else if let Some(f) = formula {
+            edits.push(CellEdit::SetFormula {
+                sheet: target,
+                coord,
+                formula: f,
+            });
+        } else if let Some(v) = value {
+            edits.push(CellEdit::SetValue {
+                sheet: target,
+                coord,
+                value: v,
+            });
+        }
+    }
+    Ok(edits)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

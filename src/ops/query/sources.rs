@@ -205,15 +205,42 @@ pub trait TableSource: Send + Sync {
     }
 }
 
+/// Reconciles column logical types across all `batches` by widening differing column types
+/// via [`widen_logical_type`], falling back to `fallback` when no matching batches exist.
+pub(crate) fn reconcile_batch_types(
+    batches: &[OwnedBatch],
+    fallback: &[LogicalType],
+) -> Vec<LogicalType> {
+    let mut out: Option<Vec<LogicalType>> = None;
+    for b in batches {
+        if b.columns.is_empty() && !fallback.is_empty() {
+            continue;
+        }
+        match &mut out {
+            None => {
+                out = Some(b.columns.iter().map(|c| c.logical_type.clone()).collect());
+            }
+            Some(acc) => {
+                if b.columns.len() != acc.len() {
+                    continue;
+                }
+                for (dst, col) in acc.iter_mut().zip(b.columns.iter()) {
+                    if *dst != col.logical_type {
+                        *dst = widen_logical_type(dst, &col.logical_type);
+                    }
+                }
+            }
+        }
+    }
+    out.unwrap_or_else(|| fallback.to_vec())
+}
+
 pub(super) fn table_schema_from_batches(
     batches: &[OwnedBatch],
     names: &[String],
     fallback: &[LogicalType],
 ) -> TableSchema {
-    let tys: Vec<LogicalType> = batches
-        .first()
-        .map(|b| b.columns.iter().map(|c| c.logical_type.clone()).collect())
-        .unwrap_or_else(|| fallback.to_vec());
+    let tys = reconcile_batch_types(batches, fallback);
     TableSchema {
         columns: tys
             .into_iter()
@@ -1383,6 +1410,117 @@ impl DynMorselSource<'static> for UnionMorselSource {
     }
 }
 
+/// Schema-preserving [`DynMorselSource`] that concatenates multiple homogeneous child
+/// [`DynMorselSource`]s, sharing multi-morsel children across worker cursors and atomically
+/// claiming single-morsel children via `next_child` identically to [`UnionMorselSource`].
+#[cfg_attr(not(feature = "dbsty"), allow(dead_code))]
+pub(crate) struct ConcatMorselSource {
+    schema: Vec<LogicalType>,
+    sources: Vec<Box<dyn DynMorselSource<'static>>>,
+    next_child: AtomicUsize,
+}
+
+#[cfg_attr(not(feature = "dbsty"), allow(dead_code))]
+impl ConcatMorselSource {
+    pub(crate) fn new(
+        schema: Vec<LogicalType>,
+        sources: Vec<Box<dyn DynMorselSource<'static>>>,
+    ) -> Self {
+        Self {
+            schema,
+            sources,
+            next_child: AtomicUsize::new(0),
+        }
+    }
+
+    pub(crate) fn from_table_schema(
+        schema: &TableSchema,
+        sources: Vec<Box<dyn DynMorselSource<'static>>>,
+    ) -> Self {
+        Self::new(
+            schema
+                .columns
+                .iter()
+                .map(|c| c.logical_type.clone())
+                .collect(),
+            sources,
+        )
+    }
+}
+
+struct ConcatMorselCursor<'a> {
+    parent: &'a ConcatMorselSource,
+    cur_idx: Option<usize>,
+    cur_cursor: Option<Box<dyn DynMorselCursor<'static> + 'a>>,
+    share_children: bool,
+    next_local_idx: usize,
+}
+
+impl DynMorselCursor<'static> for ConcatMorselCursor<'_> {
+    fn next_batch(
+        &mut self,
+        out: &mut VectorBatch<'static>,
+        cancel: &dyn CancelToken,
+    ) -> Result<bool, SourceError> {
+        check_src_cancel(cancel, "concat")?;
+        loop {
+            if self.cur_cursor.is_none() {
+                let idx = if self.share_children {
+                    let i = self.next_local_idx;
+                    self.next_local_idx += 1;
+                    i
+                } else {
+                    self.parent.next_child.fetch_add(1, Ordering::Relaxed)
+                };
+                if idx >= self.parent.sources.len() {
+                    return Ok(false);
+                }
+                self.cur_idx = Some(idx);
+                self.cur_cursor = Some(self.parent.sources[idx].new_cursor());
+            }
+            let ci = self.cur_idx.unwrap();
+            if let Some(c) = self.cur_cursor.as_mut()
+                && c.next_batch(out, cancel)?
+            {
+                out.batch_seq = ((ci as u64) << 40) | (out.batch_seq & 0xFF_FFFF_FFFF);
+                return Ok(true);
+            }
+            self.cur_cursor = None;
+            self.cur_idx = None;
+        }
+    }
+}
+
+impl DynMorselSource<'static> for ConcatMorselSource {
+    #[inline]
+    fn schema(&self) -> &[LogicalType] {
+        &self.schema
+    }
+    #[inline]
+    fn suggested_parallelism(&self) -> usize {
+        self.sources
+            .iter()
+            .map(|s| s.suggested_parallelism())
+            .max()
+            .unwrap_or(1)
+            .max(self.sources.len())
+    }
+    fn new_cursor<'a>(&'a self) -> Box<dyn DynMorselCursor<'static> + 'a>
+    where
+        'static: 'a,
+    {
+        let share_children =
+            self.sources.len() <= 1 || self.sources.iter().any(|s| s.suggested_parallelism() > 1);
+        Box::new(ConcatMorselCursor {
+            parent: self,
+            cur_idx: None,
+            cur_cursor: None,
+            share_children,
+            next_local_idx: 0,
+        })
+    }
+}
+
 fn constant_pred_matches(col: &ColumnVector<'_>, op: &crate::model::columnar::PredicateOp) -> bool {
     let mut sel = Vec::with_capacity(1);
     eval_column_predicate(col, op, None, 1, &mut sel);
@@ -2379,6 +2517,42 @@ impl StyTableSource {
     }
 }
 
+/// Hydrates per-column [`ColumnStats`] (min/max bounds, null count, and exact/ULL NDV)
+/// directly from a validated [`crate::formats::sty::StyFileMeta`].
+#[cfg(feature = "fmt-sty")]
+pub(crate) fn column_stats_from_sty_meta(
+    meta: &crate::formats::sty::StyFileMeta,
+    col_idx: usize,
+    ty: &LogicalType,
+) -> ColumnStats {
+    use crate::formats::sty::stats::stat_flags;
+
+    let zm = meta.column_zone_map(col_idx);
+    let (min, max) = zm
+        .map(|z| z.to_min_max_scalars(ty, meta.string_pool()))
+        .unwrap_or((None, None));
+    let exact_ndv = zm
+        .filter(|z| {
+            (z.stat_flags & stat_flags::EXACT_NDV) != 0 && z.distinct_count_exact_or_est != u32::MAX
+        })
+        .map(|z| u64::from(z.distinct_count_exact_or_est));
+    let ndv = exact_ndv
+        .or_else(|| {
+            meta.column_ull_sketch(col_idx)
+                .map(|u| u.estimate_i64().max(0) as u64)
+        })
+        .or_else(|| {
+            zm.filter(|z| z.distinct_count_exact_or_est != u32::MAX)
+                .map(|z| u64::from(z.distinct_count_exact_or_est))
+        });
+    ColumnStats {
+        ndv,
+        null_count: zm.map(|z| z.null_count),
+        min,
+        max,
+    }
+}
+
 #[cfg(feature = "fmt-sty")]
 impl TableSource for StyTableSource {
     impl_table_source_meta!(
@@ -2388,40 +2562,10 @@ impl TableSource for StyTableSource {
     );
 
     fn table_stats(&self) -> Option<TableStats> {
-        use crate::engine::sketches::UltraLogLog;
-        use crate::formats::sty::stats::{parse_ull_wire_registers, stat_flags};
-
         let columns = (0..self.meta.column_count())
             .map(|ci| {
                 let ty = &self.table_schema.columns[ci].logical_type;
-                let zm = self.meta.column_zone_map(ci);
-                let (min, max) = zm
-                    .map(|z| z.to_min_max_scalars(ty, self.meta.string_pool()))
-                    .unwrap_or((None, None));
-                let exact_ndv = zm
-                    .filter(|z| {
-                        (z.stat_flags & stat_flags::EXACT_NDV) != 0
-                            && z.distinct_count_exact_or_est != u32::MAX
-                    })
-                    .map(|z| u64::from(z.distinct_count_exact_or_est));
-                let ndv = exact_ndv
-                    .or_else(|| {
-                        let regs = parse_ull_wire_registers(self.meta.column_ull_sketch_blob(ci)?)?;
-                        let mut framed = Vec::with_capacity(1 + regs.len());
-                        framed.push(1u8);
-                        framed.extend_from_slice(regs);
-                        Some(UltraLogLog::decode(&framed)?.estimate_i64().max(0) as u64)
-                    })
-                    .or_else(|| {
-                        zm.filter(|z| z.distinct_count_exact_or_est != u32::MAX)
-                            .map(|z| u64::from(z.distinct_count_exact_or_est))
-                    });
-                ColumnStats {
-                    ndv,
-                    null_count: zm.map(|z| z.null_count),
-                    min,
-                    max,
-                }
+                column_stats_from_sty_meta(&self.meta, ci, ty)
             })
             .collect();
         Some(TableStats {
@@ -2836,283 +2980,6 @@ impl SqliteTableSource {
 }
 
 #[cfg(feature = "fmt-sqlite")]
-struct SqliteMorsel {
-    morsel_id: u64,
-    start: usize,
-    end: usize,
-    /// `true` when scanning `table.root_page` directly (unpartitioned).
-    single_root: bool,
-}
-
-#[cfg(feature = "fmt-sqlite")]
-struct SqliteMorselSource {
-    reader: Arc<dyn crate::host::ReadAt>,
-    header: crate::formats::sqlite::SqliteHeader,
-    max_pages: u32,
-    table: Arc<crate::formats::sqlite::SqliteTableInfo>,
-    proj: Arc<crate::formats::sqlite::RowProjection>,
-    schema: Vec<LogicalType>,
-    budget: Option<Arc<dyn BudgetAccount>>,
-    subtrees: Vec<crate::formats::sqlite::BtreeSubtree>,
-    base_visited: Option<Arc<crate::formats::sqlite::PageBitset>>,
-    base_overflow: Option<Arc<crate::formats::sqlite::PageBitset>>,
-    merged_sets: Option<crate::host::SyncLock<crate::formats::sqlite::BtreePartition>>,
-    morsel_ranges: Vec<(usize, usize)>,
-    next_morsel: core::sync::atomic::AtomicUsize,
-}
-
-#[cfg(feature = "fmt-sqlite")]
-struct SqliteMorselState {
-    cursor: Option<crate::formats::sqlite::OwnedSqliteRowCursor<Arc<dyn crate::host::ReadAt>>>,
-    next_sub: usize,
-    pending_trailing: Option<usize>,
-    budget: Option<Arc<dyn BudgetAccount>>,
-    reserved_bytes: usize,
-    sub_seq: u32,
-    active_morsel: Option<u64>,
-}
-
-#[cfg(feature = "fmt-sqlite")]
-impl SqliteMorselState {
-    #[inline]
-    fn sync_budget(&mut self, cur_bytes: usize) -> Result<(), SourceError> {
-        if let Some(ref acct) = self.budget
-            && cur_bytes > self.reserved_bytes
-        {
-            let delta = cur_bytes - self.reserved_bytes;
-            if !acct.try_reserve(delta) {
-                return Err(SourceError::new(
-                    "sqlite",
-                    SourceErrorKind::OutOfMemory,
-                    "SQLite cursor memory budget exceeded",
-                ));
-            }
-            self.reserved_bytes = cur_bytes;
-        }
-        Ok(())
-    }
-
-    #[inline]
-    fn release_budget(&mut self) {
-        self.cursor = None;
-        if let Some(ref acct) = self.budget
-            && self.reserved_bytes > 0
-        {
-            acct.release(self.reserved_bytes);
-            self.reserved_bytes = 0;
-        }
-    }
-}
-
-#[cfg(feature = "fmt-sqlite")]
-impl Drop for SqliteMorselState {
-    fn drop(&mut self) {
-        self.release_budget();
-    }
-}
-
-#[cfg(feature = "fmt-sqlite")]
-impl MorselSource<'static> for SqliteMorselSource {
-    type Morsel = Option<SqliteMorsel>;
-    type WorkerState = SqliteMorselState;
-
-    #[inline]
-    fn schema(&self) -> &[LogicalType] {
-        &self.schema
-    }
-    #[inline]
-    fn suggested_parallelism(&self) -> usize {
-        self.morsel_ranges.len().max(1)
-    }
-    #[inline]
-    fn claim_morsel(&self) -> Option<Self::Morsel> {
-        let idx = self.next_morsel.fetch_add(1, Ordering::Relaxed);
-        let &(start, end) = self.morsel_ranges.get(idx)?;
-        let single_root = self.subtrees.is_empty();
-        Some(Some(SqliteMorsel {
-            morsel_id: idx as u64,
-            start,
-            end,
-            single_root,
-        }))
-    }
-    #[inline]
-    fn new_worker_state(&self) -> Self::WorkerState {
-        SqliteMorselState {
-            cursor: None,
-            next_sub: 0,
-            pending_trailing: None,
-            budget: self.budget.clone(),
-            reserved_bytes: 0,
-            sub_seq: 0,
-            active_morsel: None,
-        }
-    }
-    fn next_batch(
-        &self,
-        morsel: &mut Self::Morsel,
-        state: &mut Self::WorkerState,
-        out: &mut VectorBatch<'static>,
-        cancel: &dyn CancelToken,
-    ) -> Result<bool, SourceError> {
-        check_src_cancel(cancel, "sqlite")?;
-        let (morsel_id, m_start, m_end, single_root) = match *morsel {
-            Some(ref m) => (m.morsel_id, m.start, m.end, m.single_root),
-            None => {
-                state.release_budget();
-                return Ok(false);
-            }
-        };
-        if state.active_morsel != Some(morsel_id) {
-            state.release_budget();
-            state.active_morsel = Some(morsel_id);
-            state.next_sub = m_start;
-            state.pending_trailing = None;
-            state.sub_seq = 0;
-        }
-        if self.table.is_virtual {
-            state.release_budget();
-            *morsel = None;
-            return Err(SourceError::from(
-                crate::formats::sqlite::SqliteError::Unsupported(format!(
-                    "SQLite virtual table '{}' is not supported",
-                    self.table.name
-                )),
-            ));
-        }
-        if self.table.root_page == 0 {
-            state.release_budget();
-            *morsel = None;
-            return Ok(false);
-        }
-
-        let target = crate::model::columnar::BATCH_SIZE;
-        let mut builder = crate::formats::sqlite::SqliteBatchBuilder::new(
-            &self.schema,
-            target,
-            self.budget.clone(),
-        );
-
-        while builder.len() < target {
-            if let Some(sub_idx) = state.pending_trailing.take() {
-                if let Some(ref tc) = self.subtrees[sub_idx].trailing_cell {
-                    builder
-                        .push_cell(
-                            crate::formats::sqlite::BtreeCellRef {
-                                rowid: tc.rowid,
-                                payload: &tc.payload,
-                            },
-                            &self.table,
-                            self.header.text_encoding,
-                            &self.proj,
-                        )
-                        .map_err(SourceError::from)?;
-                }
-                continue;
-            }
-            if state.cursor.is_none() {
-                let opened = if single_root {
-                    Some(
-                        crate::formats::sqlite::OwnedSqliteRowCursor::open_shared(
-                            Arc::clone(&self.reader),
-                            self.header,
-                            self.max_pages,
-                            Arc::clone(&self.table),
-                            Arc::clone(&self.proj),
-                        )
-                        .map_err(SourceError::from)?,
-                    )
-                } else if state.next_sub < m_end {
-                    let sub = &self.subtrees[state.next_sub];
-                    Some(
-                        crate::formats::sqlite::OwnedSqliteRowCursor::open_subtree(
-                            Arc::clone(&self.reader),
-                            self.header,
-                            self.max_pages,
-                            Arc::clone(&self.table),
-                            sub.root_page,
-                            Arc::clone(&self.proj),
-                            self.base_visited.clone(),
-                            self.base_overflow.clone(),
-                        )
-                        .map_err(SourceError::from)?,
-                    )
-                } else {
-                    None
-                };
-                match opened {
-                    Some(cur) => {
-                        let retained = cur.retained_bytes();
-                        state.cursor = Some(cur);
-                        state.sync_budget(retained)?;
-                    }
-                    None => break,
-                }
-            }
-
-            let remaining = target - builder.len();
-            let (filled, retained) = {
-                let cur = state.cursor.as_mut().unwrap();
-                let f = cur
-                    .fill_batch(&mut builder, remaining, cancel)
-                    .map_err(SourceError::from)?;
-                (f, cur.retained_bytes())
-            };
-            state.sync_budget(retained)?;
-            if filled < remaining {
-                if !single_root {
-                    if self.subtrees[state.next_sub].trailing_cell.is_some() {
-                        state.pending_trailing = Some(state.next_sub);
-                    }
-                    state.next_sub += 1;
-                    if state.next_sub < m_end {
-                        let next_root = self.subtrees[state.next_sub].root_page;
-                        let retained = {
-                            let cur = state.cursor.as_mut().unwrap();
-                            cur.reset_subtree(next_root).map_err(SourceError::from)?;
-                            cur.retained_bytes()
-                        };
-                        state.sync_budget(retained)?;
-                    } else {
-                        let finished_cur = state.cursor.take();
-                        state.release_budget();
-                        if let (Some(c), Some(lock)) = (finished_cur, &self.merged_sets)
-                            && let Some((sv, so)) = c.into_sets()
-                        {
-                            lock.with(|part| part.check_and_merge(&sv, &so))
-                                .map_err(SourceError::from)?;
-                        }
-                    }
-                } else {
-                    state.release_budget();
-                    *morsel = None;
-                    break;
-                }
-            }
-        }
-
-        if builder.is_empty() {
-            state.release_budget();
-            *morsel = None;
-            return Ok(false);
-        }
-        let batch_seq = (morsel_id << 32) | u64::from(state.sub_seq);
-        let batch = builder.finish(batch_seq).map_err(SourceError::from)?;
-        state.sub_seq = state.sub_seq.saturating_add(1);
-        if !single_root
-            && state.cursor.is_none()
-            && state.pending_trailing.is_none()
-            && state.next_sub >= m_end
-        {
-            state.release_budget();
-            *morsel = None;
-        }
-        *out = batch;
-        Ok(true)
-    }
-}
-
-#[cfg(feature = "fmt-sqlite")]
 impl TableSource for SqliteTableSource {
     fn table_schema(&self) -> TableSchema {
         self.table_schema.clone()
@@ -3128,61 +2995,18 @@ impl TableSource for SqliteTableSource {
     ) -> Result<Box<dyn DynMorselSource<'static>>, EngineError> {
         check_cancel(cancel)?;
         let out_schema = projected_logical_schema(&self.table_schema, projection)?;
-        let workers = exec.parallelism().max(1);
-        let partition = if workers > 1 && self.table.root_page != 0 && !self.table.is_virtual {
-            crate::formats::sqlite::partition_root_subtrees(
-                self.reader.as_ref(),
-                &self.header,
-                self.max_pages,
-                self.table.root_page,
-                self.table.without_rowid,
-                (workers * 4).max(2),
-                crate::formats::sqlite::MAX_PARTITION_TRAILING_BYTES,
-                cancel,
-            )
-            .map_err(SourceError::from)?
-        } else {
-            None
-        };
-        let (subtrees, base_visited, base_overflow, merged_sets, morsel_ranges) = match partition {
-            Some(mut part) => {
-                let (bv, bo) = part.base_sets();
-                let subtrees = core::mem::take(&mut part.subtrees);
-                let n_sub = subtrees.len();
-                let n_morsels = (workers * 2).min(n_sub).max(1);
-                let ranges = (0..n_morsels)
-                    .map(|i| (i * n_sub / n_morsels, (i + 1) * n_sub / n_morsels))
-                    .filter(|(s, e)| s < e)
-                    .collect();
-                (
-                    subtrees,
-                    Some(bv),
-                    Some(bo),
-                    Some(crate::host::SyncLock::new(part)),
-                    ranges,
-                )
-            }
-            None => (Vec::new(), None, None, None, vec![(0, 0)]),
-        };
-        let table = Arc::new(self.table.clone());
-        let proj = Arc::new(crate::formats::sqlite::RowProjection::new(
-            &table, projection,
-        ));
-        let src = SqliteMorselSource {
-            reader: Arc::clone(&self.reader),
-            header: self.header,
-            max_pages: self.max_pages,
-            table,
-            proj,
-            schema: out_schema,
+        let src = crate::formats::sqlite::SqliteMorselSource::open(
+            Arc::clone(&self.reader),
+            self.header,
+            self.max_pages,
+            Arc::new(self.table.clone()),
+            projection,
+            out_schema,
             budget,
-            subtrees,
-            base_visited,
-            base_overflow,
-            merged_sets,
-            morsel_ranges,
-            next_morsel: core::sync::atomic::AtomicUsize::new(0),
-        };
+            exec,
+            cancel,
+        )
+        .map_err(SourceError::from)?;
         Ok(wrap_filtered(src, predicates, dynamic_filter))
     }
 }

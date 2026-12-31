@@ -375,7 +375,7 @@ pub fn plan_migration(old: &SchemaDoc, new: &SchemaDoc, report: &ImpactReport) -
         for (name, &nid2) in m2.iter().filter(|(k, _)| !m1.contains_key(*k)) {
             let (qname, ty, is_req) = (
                 sql_ident(name),
-                new.infer_sql_type(nid2, "JSONB"),
+                new.infer_sql_type(nid2, "JSONB", false, false),
                 r2.contains(name),
             );
             let def_sql = new
@@ -446,8 +446,8 @@ pub fn plan_migration(old: &SchemaDoc, new: &SchemaDoc, report: &ImpactReport) -
             let ptr = prop_ptr(name);
             if let Some(f) = report.findings.iter().find(|f| f.pointer == ptr) {
                 let (ty1, ty2) = (
-                    old.infer_sql_type(nid1, "JSONB"),
-                    new.infer_sql_type(nid2, "JSONB"),
+                    old.infer_sql_type(nid1, "JSONB", false, false),
+                    new.infer_sql_type(nid2, "JSONB", false, false),
                 );
                 if f.classification == CompatVerdict::Compatible && non_breaking {
                     if ty1 == ty2 {

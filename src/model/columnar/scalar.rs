@@ -172,6 +172,67 @@ impl TimezoneTable {
             ),
         }
     }
+
+    /// Merges all custom timezones from `other` into `self`, returning a dense `old_tz_id ->
+    /// new_tz_id` lookup table (or an empty `Vec` when every ID is unchanged), or an error if the
+    /// merged table would exceed `65_534` custom entries.
+    #[allow(dead_code)]
+    pub fn try_merge_from(
+        &mut self,
+        other: &TimezoneTable,
+    ) -> Result<Vec<u16>, crate::model::SourceError> {
+        if other.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut map = Vec::with_capacity(other.timezones.len() + 2);
+        map.push(Self::NAIVE);
+        map.push(Self::UTC);
+        let mut changed = false;
+        for (i, name) in other.timezones.iter().enumerate() {
+            let old_id = (i as u16).saturating_add(2);
+            let new_id = self.try_intern(Some(name.as_ref()))?;
+            if new_id != old_id {
+                changed = true;
+            }
+            map.push(new_id);
+        }
+        Ok(if changed { map } else { Vec::new() })
+    }
+
+    /// Merges all custom timezones from `other` into `self`, returning a dense `old_tz_id ->
+    /// new_tz_id` lookup table (or an empty `Vec` when every ID is unchanged).
+    ///
+    /// Pass the returned slice to [`super::OwnedBatch::remap_timezones`] and
+    /// [`LogicalType::remap_timezones`].
+    #[allow(dead_code)]
+    #[must_use]
+    pub fn merge_from(&mut self, other: &TimezoneTable) -> Vec<u16> {
+        if other.is_empty() {
+            return Vec::new();
+        }
+        let mut map = Vec::with_capacity(other.timezones.len() + 2);
+        map.push(Self::NAIVE);
+        map.push(Self::UTC);
+        let mut changed = false;
+        for (i, name) in other.timezones.iter().enumerate() {
+            let old_id = (i as u16).saturating_add(2);
+            let new_id = self.intern(Some(name.as_ref()));
+            if new_id != old_id {
+                changed = true;
+            }
+            map.push(new_id);
+        }
+        if changed { map } else { Vec::new() }
+    }
+}
+
+#[inline]
+pub(crate) fn remap_tz_id(id: u16, map: &[u16]) -> u16 {
+    if id < 2 {
+        id
+    } else {
+        map.get(usize::from(id)).copied().unwrap_or(id)
+    }
 }
 
 /// Logical type metadata attached to every [`super::ColumnVector`].
@@ -247,6 +308,28 @@ impl LogicalType {
             Self::Int32 | Self::Int64 | Self::UInt64 | Self::Float64 | Self::Decimal { .. }
         )
     }
+
+    /// Remaps all custom [`TimezoneTable`] IDs inside this logical type in place using `map` (as
+    /// returned by [`TimezoneTable::merge_from`]).
+    #[allow(dead_code)]
+    pub fn remap_timezones(&mut self, map: &[u16]) {
+        if map.is_empty() {
+            return;
+        }
+        match self {
+            Self::Timestamp64 { tz_id, .. } => *tz_id = remap_tz_id(*tz_id, map),
+            Self::Dict { value_type, .. } => value_type.remap_timezones(map),
+            Self::Struct(fields) => {
+                let mut updated: Vec<(Box<str>, LogicalType)> = fields.to_vec();
+                for (_, fty) in &mut updated {
+                    fty.remap_timezones(map);
+                }
+                *fields = Arc::from(updated);
+            }
+            Self::List(inner) => inner.remap_timezones(map),
+            _ => {}
+        }
+    }
 }
 
 /// Owned compact scalar value for constants, predicates, statistics, and row materialization.
@@ -303,6 +386,29 @@ pub enum ScalarValue {
 }
 
 impl ScalarValue {
+    /// Remaps all custom [`TimezoneTable`] IDs inside this scalar value in place using `map` (as
+    /// returned by [`TimezoneTable::merge_from`]).
+    #[allow(dead_code)]
+    pub fn remap_timezones(&mut self, map: &[u16]) {
+        if map.is_empty() {
+            return;
+        }
+        match self {
+            Self::Timestamp64 { tz_id, .. } => *tz_id = remap_tz_id(*tz_id, map),
+            Self::Struct(fields) => {
+                for (_, val) in fields {
+                    val.remap_timezones(map);
+                }
+            }
+            Self::List(items) => {
+                for item in items {
+                    item.remap_timezones(map);
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Estimates `(heap_bytes, node_count)` iteratively using a fixed 16-slot stack worklist
     /// (spilling to a `Vec` only beyond 16 queued descendants), avoiding recursion stack overflow.
     #[must_use]

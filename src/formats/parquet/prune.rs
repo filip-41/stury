@@ -7,10 +7,11 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use crate::io::checksum::hash_scalar_xxh64_parquet_le;
 use crate::model::columnar::{
-    CmpOp, DynamicFilter, LogicalType, PredicateOp, ScalarValue, ScanPredicate,
-    eval_between_is_tautology, eval_stats_may_match, parquet_sbbf_block_contains,
-    parquet_sbbf_block_offset,
+    BloomProbePlan, CmpOp, DynamicFilter, LogicalType, PredicateOp, ScalarValue, ScanPredicate,
+    build_bloom_probe_plan, eval_between_is_tautology, eval_stats_may_match,
+    parquet_sbbf_block_contains, parquet_sbbf_block_offset,
 };
 use crate::model::wire::decode_be_decimal_i128;
 pub(crate) use crate::model::wire::format_uuid_rfc4122;
@@ -496,17 +497,6 @@ fn resolve_sbbf_layout_from_header(
 fn scalar_parquet_bloom_hash(scalar: &ScalarValue, col: &ColumnMeta) -> Option<u64> {
     match col.physical_type {
         PhysicalType::Int32 => match col.logical_type {
-            LogicalType::Date32 => match *scalar {
-                ScalarValue::Date32(v) => Some(parquet_xxh64(&v.to_le_bytes())),
-                _ => None,
-            },
-            LogicalType::Int32 => match *scalar {
-                ScalarValue::Int32(v) => Some(parquet_xxh64(&v.to_le_bytes())),
-                ScalarValue::Int64(v) => i32::try_from(v)
-                    .ok()
-                    .map(|x| parquet_xxh64(&x.to_le_bytes())),
-                _ => None,
-            },
             LogicalType::Int64 if col.is_uint32 => match *scalar {
                 ScalarValue::Int64(v) => u32::try_from(v)
                     .ok()
@@ -516,27 +506,18 @@ fn scalar_parquet_bloom_hash(scalar: &ScalarValue, col: &ColumnMeta) -> Option<u
                     .map(|x| parquet_xxh64(&x.to_le_bytes())),
                 _ => None,
             },
+            LogicalType::Date32 | LogicalType::Int32 => {
+                hash_scalar_xxh64_parquet_le(scalar, &col.logical_type)
+            }
             _ => None,
         },
         PhysicalType::Int64 => match col.logical_type {
-            LogicalType::Int64 => match *scalar {
-                ScalarValue::Int64(v) => Some(parquet_xxh64(&v.to_le_bytes())),
-                ScalarValue::Int32(v) => Some(parquet_xxh64(&i64::from(v).to_le_bytes())),
-                _ => None,
-            },
-            LogicalType::UInt64 if col.is_uint64 => match *scalar {
-                ScalarValue::UInt64(v) => Some(parquet_xxh64(&v.to_le_bytes())),
-                ScalarValue::Int64(v) => u64::try_from(v)
-                    .ok()
-                    .map(|x| parquet_xxh64(&x.to_le_bytes())),
-                _ => None,
-            },
-            LogicalType::Timestamp64 { unit, .. } => match *scalar {
-                ScalarValue::Timestamp64 {
-                    ticks, unit: su, ..
-                } if su == unit => Some(parquet_xxh64(&ticks.to_le_bytes())),
-                _ => None,
-            },
+            LogicalType::Int64 | LogicalType::Timestamp64 { .. } => {
+                hash_scalar_xxh64_parquet_le(scalar, &col.logical_type)
+            }
+            LogicalType::UInt64 if col.is_uint64 => {
+                hash_scalar_xxh64_parquet_le(scalar, &col.logical_type)
+            }
             _ => None,
         },
         PhysicalType::Float => match *scalar {
@@ -548,13 +529,14 @@ fn scalar_parquet_bloom_hash(scalar: &ScalarValue, col: &ColumnMeta) -> Option<u
         },
         PhysicalType::Double => match *scalar {
             ScalarValue::Float64(v) if v.is_finite() && v != 0.0 => {
-                Some(parquet_xxh64(&v.to_le_bytes()))
+                hash_scalar_xxh64_parquet_le(scalar, &LogicalType::Float64)
             }
             _ => None,
         },
-        PhysicalType::ByteArray => match (&col.logical_type, scalar) {
-            (LogicalType::Utf8, ScalarValue::Utf8(s)) => Some(parquet_xxh64(s.as_bytes())),
-            (LogicalType::Binary, ScalarValue::Binary(b)) => Some(parquet_xxh64(b.as_slice())),
+        PhysicalType::ByteArray => match col.logical_type {
+            LogicalType::Utf8 | LogicalType::Binary => {
+                hash_scalar_xxh64_parquet_le(scalar, &col.logical_type)
+            }
             _ => None,
         },
         PhysicalType::FixedLenByteArray => match (&col.logical_type, scalar) {
@@ -567,152 +549,6 @@ fn scalar_parquet_bloom_hash(scalar: &ScalarValue, col: &ColumnMeta) -> Option<u
         },
         PhysicalType::Boolean | PhysicalType::Int96 => None,
     }
-}
-
-enum BloomProbePlan {
-    AlwaysFalse,
-    Groups(Vec<Vec<u64>>),
-}
-
-/// Extracts conjunctive groups of disjunctive SBBF probe hashes from `Eq`/`InList` predicates
-/// and Tier-1 `DynamicFilter`s. Returns `None` if `IsNull` is present or no probeable predicate
-/// exists.
-fn build_bloom_probe_plan(
-    col: &ColumnMeta,
-    col_preds: &[&ScanPredicate],
-    col_dyn_filters: &[&DynamicFilter],
-) -> Option<BloomProbePlan> {
-    const MAX_INLIST_BLOOM_PROBES: usize = 64;
-    if col_preds
-        .iter()
-        .any(|p| matches!(p.op, PredicateOp::IsNull))
-    {
-        return None;
-    }
-    let mut groups: Vec<Vec<u64>> = Vec::new();
-    let mut push_op = |op: &PredicateOp| -> bool {
-        match op {
-            PredicateOp::Cmp(CmpOp::Eq, target) => {
-                if target.is_null_or_absent() {
-                    return false;
-                }
-                if let Some(h) = scalar_parquet_bloom_hash(target, col) {
-                    groups.push(alloc::vec![h]);
-                }
-            }
-            PredicateOp::InList(list) => {
-                if list.is_empty() {
-                    return false;
-                }
-                if list.len() <= MAX_INLIST_BLOOM_PROBES {
-                    let mut hashes = Vec::with_capacity(list.len());
-                    let mut all_hashable = true;
-                    for item in list {
-                        if item.is_null_or_absent() {
-                            continue;
-                        }
-                        match scalar_parquet_bloom_hash(item, col) {
-                            Some(h) => hashes.push(h),
-                            None => {
-                                all_hashable = false;
-                                break;
-                            }
-                        }
-                    }
-                    if all_hashable {
-                        if hashes.is_empty() {
-                            return false;
-                        }
-                        groups.push(hashes);
-                    }
-                }
-            }
-            PredicateOp::Between {
-                lo,
-                hi,
-                lo_inclusive,
-                hi_inclusive,
-            } if matches!(col.physical_type, PhysicalType::Int32 | PhysicalType::Int64)
-                && matches!(
-                    col.logical_type,
-                    LogicalType::Int32 | LogicalType::Int64 | LogicalType::Date32
-                )
-                && !col.is_uint32
-                && !col.is_uint64 =>
-            {
-                let as_i64 = |s: &ScalarValue| match *s {
-                    ScalarValue::Int64(v) => Some(v),
-                    ScalarValue::Int32(v) => Some(i64::from(v)),
-                    ScalarValue::Date32(v) if col.logical_type == LogicalType::Date32 => {
-                        Some(i64::from(v))
-                    }
-                    _ => None,
-                };
-                if let (Some(lo_raw), Some(hi_raw)) = (as_i64(lo), as_i64(hi)) {
-                    let lo_v = if *lo_inclusive {
-                        Some(lo_raw)
-                    } else {
-                        lo_raw.checked_add(1)
-                    };
-                    let hi_v = if *hi_inclusive {
-                        Some(hi_raw)
-                    } else {
-                        hi_raw.checked_sub(1)
-                    };
-                    if let (Some(a), Some(b)) = (lo_v, hi_v) {
-                        if a > b {
-                            return false;
-                        }
-                        if b.abs_diff(a) < MAX_INLIST_BLOOM_PROBES as u64 {
-                            let mut hashes = Vec::with_capacity((b - a + 1) as usize);
-                            let mut all_ok = true;
-                            for v in a..=b {
-                                let sc = match col.logical_type {
-                                    LogicalType::Date32 => {
-                                        let Ok(d) = i32::try_from(v) else {
-                                            all_ok = false;
-                                            break;
-                                        };
-                                        ScalarValue::Date32(d)
-                                    }
-                                    _ => ScalarValue::Int64(v),
-                                };
-                                match scalar_parquet_bloom_hash(&sc, col) {
-                                    Some(h) => hashes.push(h),
-                                    None => {
-                                        all_ok = false;
-                                        break;
-                                    }
-                                }
-                            }
-                            if all_ok && !hashes.is_empty() {
-                                groups.push(hashes);
-                            }
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
-        true
-    };
-
-    for pred in col_preds {
-        if !push_op(&pred.op) {
-            return Some(BloomProbePlan::AlwaysFalse);
-        }
-    }
-    for df in col_dyn_filters {
-        if df.is_always_false() {
-            return Some(BloomProbePlan::AlwaysFalse);
-        }
-        for pred in df.to_scan_predicates() {
-            if !push_op(&pred.op) {
-                return Some(BloomProbePlan::AlwaysFalse);
-            }
-        }
-    }
-    (!groups.is_empty()).then_some(BloomProbePlan::Groups(groups))
 }
 
 /// Evaluates a column chunk's Parquet SBBF against `col_preds` and `col_dyn_filters` directly on
@@ -730,7 +566,13 @@ pub(crate) fn column_bloom_may_match_slice(
     let Ok(bloom_off) = u64::try_from(raw_off) else {
         return true;
     };
-    let Some(plan) = build_bloom_probe_plan(col, col_preds, col_dyn_filters) else {
+    let between_ty = (matches!(col.physical_type, PhysicalType::Int32 | PhysicalType::Int64)
+        && !col.is_uint32
+        && !col.is_uint64)
+        .then_some(&col.logical_type);
+    let Some(plan) = build_bloom_probe_plan(col_preds, col_dyn_filters, between_ty, |sc| {
+        scalar_parquet_bloom_hash(sc, col)
+    }) else {
         return true;
     };
     let groups = match plan {

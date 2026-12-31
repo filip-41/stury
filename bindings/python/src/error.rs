@@ -6,14 +6,10 @@ use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyDict, PyList, PyType};
 use stury::ErrorKind;
+use stury::engine::EngineError;
+use stury::ops::query::QueryError;
 use stury::ops::store::{DbError, TxError};
 use stury_c::arrow::ArrowFfiError;
-use stury_c::error::{
-    FfiError, STURY_ERR_BUSY, STURY_ERR_CANCELLED, STURY_ERR_DIFF, STURY_ERR_EDIT,
-    STURY_ERR_INVALID_ARG, STURY_ERR_IO, STURY_ERR_LIMIT, STURY_ERR_QUERY, STURY_ERR_SCHEMA,
-    STURY_ERR_SCHEMA_INVALID, STURY_ERR_STORAGE, STURY_ERR_SYNTAX, STURY_ERR_TYPE_MISMATCH,
-    STURY_ERR_UNSUPPORTED,
-};
 
 create_exception!(
     stury,
@@ -201,23 +197,46 @@ pub fn stury_err(py: Python<'_>, err: stury::Error) -> PyErr {
     attach_meta(py, py_err, &format!("{kind:?}"), fmt_name, off)
 }
 
-/// Maps a `stury_c::error::FfiError` into the matching Python exception subclass.
-pub fn ffi_err(err: FfiError) -> PyErr {
-    match err.code {
-        STURY_ERR_SYNTAX => SturySyntaxError::new_err(err.message),
-        STURY_ERR_QUERY => SturyQueryError::new_err(err.message),
-        STURY_ERR_SCHEMA | STURY_ERR_SCHEMA_INVALID => SturySchemaError::new_err(err.message),
-        STURY_ERR_BUSY => SturyBusyError::new_err(err.message),
-        STURY_ERR_STORAGE => SturyStorageError::new_err(err.message),
-        STURY_ERR_IO => SturyIoError::new_err(err.message),
-        STURY_ERR_UNSUPPORTED => SturyUnsupportedError::new_err(err.message),
-        STURY_ERR_INVALID_ARG => SturyInvalidOptionError::new_err(err.message),
-        STURY_ERR_TYPE_MISMATCH => SturyTypeError::new_err(err.message),
-        STURY_ERR_LIMIT => SturyLimitError::new_err(err.message),
-        STURY_ERR_CANCELLED => SturyCancelledError::new_err(err.message),
-        STURY_ERR_DIFF => SturyDiffError::new_err(err.message),
-        STURY_ERR_EDIT => SturyEditError::new_err(err.message),
-        _ => SturyError::new_err(err.message),
+/// Maps a unified [`stury::Error`] into the appropriate Python exception subclass without
+/// requiring a `Python<'_>` token (safe inside `py.detach`).
+pub fn stury_err_detached(err: stury::Error) -> PyErr {
+    let msg = err.to_string();
+    match err.kind() {
+        ErrorKind::Syntax => SturySyntaxError::new_err(msg),
+        ErrorKind::Query => SturyQueryError::new_err(msg),
+        ErrorKind::Schema => SturySchemaError::new_err(msg),
+        ErrorKind::Io => SturyIoError::new_err(msg),
+        ErrorKind::UnsupportedFormat | ErrorKind::UnsupportedFeature => {
+            SturyUnsupportedError::new_err(msg)
+        }
+        ErrorKind::InvalidOption => SturyInvalidOptionError::new_err(msg),
+        ErrorKind::TypeMismatch => SturyTypeError::new_err(msg),
+        ErrorKind::LimitExceeded => SturyLimitError::new_err(msg),
+        ErrorKind::Cancelled => SturyCancelledError::new_err(msg),
+        ErrorKind::Diff => SturyDiffError::new_err(msg),
+        ErrorKind::Edit => SturyEditError::new_err(msg),
+        ErrorKind::Storage => SturyStorageError::new_err(msg),
+        _ => SturyError::new_err(msg),
+    }
+}
+
+/// Maps an [`EngineError`] into the matching Python exception subclass.
+pub fn engine_err(err: EngineError) -> PyErr {
+    match err {
+        EngineError::Source(src) => stury_err_detached(stury::Error::from(src)),
+        EngineError::OutOfMemory => SturyLimitError::new_err(err.to_string()),
+        EngineError::Cancelled => SturyCancelledError::new_err(err.to_string()),
+        EngineError::Io(_) => SturyIoError::new_err(err.to_string()),
+        EngineError::TypeMismatch(_) => SturyTypeError::new_err(err.to_string()),
+        other => SturyQueryError::new_err(other.to_string()),
+    }
+}
+
+/// Maps a [`QueryError`] into the matching Python exception subclass.
+pub fn query_err(err: QueryError) -> PyErr {
+    match err {
+        QueryError::Engine(e) => engine_err(e),
+        other => SturyQueryError::new_err(other.to_string()),
     }
 }
 
@@ -228,6 +247,9 @@ pub fn db_err(err: DbError) -> PyErr {
         DbError::Locked => SturyBusyError::new_err(msg),
         DbError::Io(_) | DbError::IoPoisoned => SturyIoError::new_err(msg),
         DbError::InvalidArgument(_) => SturyInvalidOptionError::new_err(msg),
+        DbError::SchemaMismatch(_) => SturyTypeError::new_err(msg),
+        DbError::OutOfMemory => SturyLimitError::new_err(msg),
+        DbError::Cancelled => SturyCancelledError::new_err(msg),
         _ => SturyStorageError::new_err(msg),
     }
 }

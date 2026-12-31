@@ -13,7 +13,8 @@ use pyo3::prelude::*;
 use pyo3::sync::critical_section::with_critical_section;
 use pyo3::types::{PyBytes, PyDict, PyList, PyTuple};
 use stury::engine::EngineError;
-use stury::host::{AtomicCancelToken, CancelToken, Executor};
+use stury::formats::dispatch::{ReadOptions, serialize_batches};
+use stury::host::{AtomicCancelToken, CancelToken, Executor, InlineExecutor, NeverCancel};
 use stury::lang::sql::{ColumnDef, TableSchema};
 use stury::model::columnar::{
     BudgetAccount, ColumnData, ColumnPredicate, ColumnVector, DynMorselSource, DynamicFilter,
@@ -22,21 +23,25 @@ use stury::model::columnar::{
     eval_column_predicate,
 };
 use stury::model::{SourceError, SourceErrorKind};
-use stury::ops::query::{QueryEngine, TableSource};
+use stury::ops::query::facade::{
+    BatchStreamPlan, QueryEvalOptions, QueryLang, prepare_bytes_stream,
+    prepare_table_batches_stream,
+};
+use stury::ops::query::{QueryEngine, SqRunOptions, TableSource};
 use stury_c::arrow::export::{export_batch_schema_with_tz, export_batch_with_tz};
 use stury_c::arrow::import::{
     import_batch_consuming_array_with_tz, import_batch_consuming_with_tz, parse_arrow_schema_type,
 };
 use stury_c::arrow::stream::{
-    StreamNext, stream_from_batches_with_tz, stream_from_query_plan_with_cancel_with_tz,
+    StreamNext, stream_from_batches, stream_from_batches_with_tz,
+    stream_from_query_plan_with_cancel_with_tz, stream_from_sink_producer_with_cancel_with_tz,
 };
 use stury_c::arrow::{ArrowArray, ArrowArrayStream, ArrowSchema};
-use stury_c::ops::{query_table_batches_stream_with_tz, serialize_batches_to_format};
 
 use crate::convert::{
-    SIGNAL_POLL_INTERVAL, make_write_options, parse_format, scalar_to_py_with_tz,
+    SIGNAL_POLL_INTERVAL, make_write_options, parse_format, resolve_format, scalar_to_py_with_tz,
 };
-use crate::error::{SturyError, arrow_err, ffi_err};
+use crate::error::{SturyError, SturyInvalidOptionError, arrow_err, query_err, stury_err_detached};
 
 const ARROW_SCHEMA_NAME: &CStr = c"arrow_schema";
 const ARROW_ARRAY_NAME: &CStr = c"arrow_array";
@@ -228,17 +233,63 @@ fn batches_to_bytes<'py>(
     let to = parse_format(format)?;
     let opts = make_write_options(compact, sort_keys, ascii, tab, refuse_facts);
     let bytes = py.detach(|| {
-        serialize_batches_to_format(
+        let mut buf = Vec::new();
+        serialize_batches(
             &names,
             &schema,
             &batches,
             to,
             opts,
             Some((*tz_table).clone()),
+            &mut buf,
         )
-        .map_err(ffi_err)
+        .map_err(|e| stury_err_detached(stury::Error::from(e)))?;
+        Ok::<_, PyErr>(buf)
     })?;
     Ok(PyBytes::new(py, &bytes))
+}
+
+fn plan_to_record_batch_stream(
+    plan: BatchStreamPlan,
+    tz_table: TimezoneTable,
+) -> PyResult<RecordBatchStream> {
+    match plan {
+        BatchStreamPlan::Sql(engine, plan) => {
+            RecordBatchStream::from_query_plan_with_tz(engine, plan, tz_table)
+        }
+        BatchStreamPlan::SqStream(engine, query) => {
+            let cancel = Arc::new(AtomicCancelToken::new());
+            let stream = stream_from_sink_producer_with_cancel_with_tz(
+                Vec::new(),
+                Vec::new(),
+                Arc::clone(&cancel),
+                tz_table.clone(),
+                move |sink, tok| {
+                    engine
+                        .query_sq_into_sink(
+                            &query,
+                            &SqRunOptions {
+                                cancel: Some(tok),
+                                ..Default::default()
+                            },
+                            sink,
+                        )
+                        .map(|_| ())
+                        .map_err(|e| e.to_string())
+                },
+            )
+            .map_err(arrow_err)?;
+            Ok(RecordBatchStream::new_with_tz(
+                stream,
+                Some(cancel),
+                tz_table,
+            ))
+        }
+        BatchStreamPlan::Batches(names, schema, batches) => Ok(RecordBatchStream::new(
+            stream_from_batches(names, schema, batches).map_err(arrow_err)?,
+            None,
+        )),
+    }
 }
 
 pub(crate) fn query_batches_arrow(
@@ -250,18 +301,57 @@ pub(crate) fn query_batches_arrow(
     expr: &str,
     lang: &str,
 ) -> PyResult<RecordBatchStream> {
-    let (e, l) = (expr.to_owned(), lang.to_owned());
-    py.detach(|| {
-        let (stream, cancel) = query_table_batches_stream_with_tz(
+    let q_lang = match QueryLang::from_name(lang) {
+        Some(l @ (QueryLang::Sql | QueryLang::Sq | QueryLang::Jq)) => l,
+        _ => {
+            return Err(SturyInvalidOptionError::new_err(format!(
+                "table query supports `sql`, `sq`, or `jq`, got `{}`",
+                lang.to_ascii_lowercase()
+            )));
+        }
+    };
+    let expr_owned = expr.to_owned();
+    py.detach(move || {
+        let plan = prepare_table_batches_stream(
             &names,
             &schema,
             &batches,
-            &e,
-            &l,
-            (*tz_table).clone(),
+            q_lang,
+            &expr_owned,
+            &InlineExecutor,
+            &NeverCancel,
         )
-        .map_err(ffi_err)?;
-        Ok(RecordBatchStream::new(stream, cancel))
+        .map_err(query_err)?;
+        plan_to_record_batch_stream(plan, (*tz_table).clone())
+    })
+}
+
+pub(crate) fn query_bytes_arrow(
+    py: Python<'_>,
+    bytes: Vec<u8>,
+    fmt_opt: Option<stury::FormatId>,
+    lang: QueryLang,
+    expr: &str,
+) -> PyResult<RecordBatchStream> {
+    let expr_owned = expr.to_owned();
+    py.detach(move || {
+        let fmt = if lang == QueryLang::Peg {
+            stury::FormatId::Json
+        } else {
+            fmt_opt.map_or_else(|| resolve_format(&bytes, None), Ok)?
+        };
+        let plan = prepare_bytes_stream(
+            bytes,
+            fmt,
+            lang,
+            &expr_owned,
+            &ReadOptions::default(),
+            &QueryEvalOptions::default(),
+            &InlineExecutor,
+            &NeverCancel,
+        )
+        .map_err(query_err)?;
+        plan_to_record_batch_stream(plan, TimezoneTable::new())
     })
 }
 

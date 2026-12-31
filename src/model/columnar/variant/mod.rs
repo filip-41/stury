@@ -14,6 +14,7 @@ mod tests;
 use alloc::vec::Vec;
 use core::cmp::Ordering;
 
+#[allow(unused_imports)]
 pub(crate) use column::pack_variant_view;
 pub use column::{VariantColumn, VariantMeta};
 pub use decode::{VariantArrayRef, VariantObjectRef, VariantRef};
@@ -24,8 +25,8 @@ pub use promote::merge_and_promote;
 pub(crate) use promote::{VariantScalar, promote_flat_to_variant, write_variant_scalar_inline};
 #[allow(unused_imports)]
 pub(crate) use promote::{
-    append_or_promote, encode_col_row_into, encode_scalar_into, materialize_const_into_flat,
-    variant_column_from_scalars,
+    append_or_promote, col_to_variant_column, encode_col_row_into, encode_scalar_into,
+    materialize_const_into_flat, variant_column_from_scalars,
 };
 
 /// Minimal Parquet VARIANT v1 metadata for values containing no object keys.

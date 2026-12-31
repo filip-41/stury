@@ -12,7 +12,7 @@ use crate::ir::{Op, SqSpecs};
 use crate::model::columnar::ScalarValue;
 use crate::model::columnar::hash::{hash_bytes, mix64};
 
-use super::super::exec::{mix_shallow_hash, shallow_value_hash, try_add_numbers};
+use super::super::exec::{VmHashIndex, mix_shallow_hash, shallow_value_hash, try_add_numbers};
 use super::super::jq::{EvalLimits, cmp_jq_checked, flatten_array_into, jq_equal, type_name_of};
 use super::super::jq_exec::JqRuntimeHooks;
 use super::super::store::VmStore;
@@ -103,93 +103,54 @@ pub(super) fn bool_elem(raw_item: VH, st: &mut VmStore<'_>) -> Result<bool, Stri
     }
 }
 
-struct BucketIndex {
-    index: Vec<Vec<usize>>,
-    mask: usize,
-}
-
-impl BucketIndex {
-    fn with_capacity(est: usize) -> Self {
-        let nbuckets = est.next_power_of_two().max(16);
-        Self {
-            index: vec![Vec::new(); nbuckets],
-            mask: nbuckets - 1,
-        }
-    }
-
-    fn find(
-        &self,
-        hash: u64,
-        work: &mut usize,
-        lim: EvalLimits<'_>,
-        mut eq: impl FnMut(usize) -> Result<bool, String>,
-    ) -> Result<Option<usize>, String> {
-        let slot = (hash as usize) & self.mask;
-        for &idx in &self.index[slot] {
+fn contains_unique_val(
+    index: &VmHashIndex,
+    vals: &[VH],
+    hashes: &[u64],
+    val: VH,
+    st: &mut VmStore<'_>,
+    work: &mut usize,
+    lim: EvalLimits<'_>,
+) -> Result<bool, String> {
+    let h = shallow_value_hash(val, st);
+    Ok(index
+        .find(h, |idx| {
             lim.check_work(work, "step budget exceeded")?;
-            if eq(idx)? {
-                return Ok(Some(idx));
+            if hashes[idx] != h {
+                return Ok(false);
             }
-        }
-        Ok(None)
-    }
-
-    fn push(&mut self, hash: u64, idx: usize) {
-        self.index[(hash as usize) & self.mask].push(idx);
-    }
+            sq_group_key_eq(vals[idx], val, st, lim.cancel)
+        })?
+        .is_some())
 }
 
-struct HashValSet {
-    vals: Vec<VH>,
-    buckets: BucketIndex,
-}
-
-impl HashValSet {
-    fn with_capacity(est: usize) -> Self {
-        Self {
-            vals: Vec::new(),
-            buckets: BucketIndex::with_capacity(est),
-        }
+#[allow(clippy::too_many_arguments)]
+fn insert_unique_val(
+    index: &mut VmHashIndex,
+    vals: &mut Vec<VH>,
+    hashes: &mut Vec<u64>,
+    val: VH,
+    st: &mut VmStore<'_>,
+    work: &mut usize,
+    lim: EvalLimits<'_>,
+) -> Result<(), String> {
+    let h = shallow_value_hash(val, st);
+    let (_, inserted) = index.find_or_insert(
+        h,
+        |idx| {
+            lim.check_work(work, "step budget exceeded")?;
+            if hashes[idx] != h {
+                return Ok(false);
+            }
+            sq_group_key_eq(vals[idx], val, st, lim.cancel)
+        },
+        |idx| hashes[idx],
+    )?;
+    if inserted {
+        vals.push(val);
+        hashes.push(h);
     }
-
-    fn contains(
-        &self,
-        val: VH,
-        st: &mut VmStore<'_>,
-        work: &mut usize,
-        lim: EvalLimits<'_>,
-    ) -> Result<bool, String> {
-        let h = shallow_value_hash(val, st);
-        Ok(self
-            .buckets
-            .find(h, work, lim, |idx| {
-                sq_group_key_eq(self.vals[idx], val, st, lim.cancel)
-            })?
-            .is_some())
-    }
-
-    fn insert(
-        &mut self,
-        val: VH,
-        st: &mut VmStore<'_>,
-        work: &mut usize,
-        lim: EvalLimits<'_>,
-    ) -> Result<bool, String> {
-        let h = shallow_value_hash(val, st);
-        if self
-            .buckets
-            .find(h, work, lim, |idx| {
-                sq_group_key_eq(self.vals[idx], val, st, lim.cancel)
-            })?
-            .is_some()
-        {
-            return Ok(false);
-        }
-        let pos = self.vals.len();
-        self.vals.push(val);
-        self.buckets.push(h, pos);
-        Ok(true)
-    }
+    Ok(())
 }
 
 pub(super) fn eval_agg_builtin(
@@ -206,18 +167,19 @@ pub(super) fn eval_agg_builtin(
             let drop_null = id == Op::SQ_BI_COUNT_DISTINCT;
             let items = c.arr(0)?;
             let (lim, mut work) = (agg_limits(hooks, limits), 0usize);
-            let mut set = HashValSet::with_capacity(items.len());
+            let mut index = VmHashIndex::with_capacity(items.len());
+            let (mut vals, mut hashes) = (Vec::new(), Vec::new());
             for it in items {
                 lim.check_work(&mut work, "step budget exceeded")?;
                 let u = if drop_null { unwrap_val(it, c.st) } else { it };
                 if !drop_null || !is_nullish(u) {
-                    set.insert(u, c.st, &mut work, lim)?;
+                    insert_unique_val(&mut index, &mut vals, &mut hashes, u, c.st, &mut work, lim)?;
                 }
             }
             if drop_null {
-                one(VH::from_i64(set.vals.len() as i64))
+                one(VH::from_i64(vals.len() as i64))
             } else {
-                c.ao(set.vals)
+                c.ao(vals)
             }
         }
         Op::SQ_BI_APPROX_COUNT_DISTINCT => {
@@ -399,27 +361,48 @@ pub(super) fn eval_agg_builtin(
             let (a, b) = (c.arr(0)?, c.arr(1)?);
             let (lim, mut work) = (agg_limits(hooks, limits), 0usize);
             if id == Op::SQ_BI_UNION {
-                let mut out = HashValSet::with_capacity(a.len().saturating_add(b.len()));
+                let mut index = VmHashIndex::with_capacity(a.len().saturating_add(b.len()));
+                let (mut vals, mut hashes) = (Vec::new(), Vec::new());
                 for x in a.into_iter().chain(b) {
                     lim.check_work(&mut work, "step budget exceeded")?;
-                    out.insert(x, c.st, &mut work, lim)?;
+                    insert_unique_val(&mut index, &mut vals, &mut hashes, x, c.st, &mut work, lim)?;
                 }
-                return c.ao(out.vals);
+                return c.ao(vals);
             }
-            let mut b_set = HashValSet::with_capacity(b.len());
+            let mut b_idx = VmHashIndex::with_capacity(b.len());
+            let (mut b_vals, mut b_hashes) = (Vec::new(), Vec::new());
             for y in b {
                 lim.check_work(&mut work, "step budget exceeded")?;
-                b_set.insert(y, c.st, &mut work, lim)?;
+                insert_unique_val(
+                    &mut b_idx,
+                    &mut b_vals,
+                    &mut b_hashes,
+                    y,
+                    c.st,
+                    &mut work,
+                    lim,
+                )?;
             }
             let want_in_b = id == Op::SQ_BI_INTERSECT;
-            let mut out = HashValSet::with_capacity(a.len());
+            let mut out_idx = VmHashIndex::with_capacity(a.len());
+            let (mut out_vals, mut out_hashes) = (Vec::new(), Vec::new());
             for x in a {
                 lim.check_work(&mut work, "step budget exceeded")?;
-                if b_set.contains(x, c.st, &mut work, lim)? == want_in_b {
-                    out.insert(x, c.st, &mut work, lim)?;
+                if contains_unique_val(&b_idx, &b_vals, &b_hashes, x, c.st, &mut work, lim)?
+                    == want_in_b
+                {
+                    insert_unique_val(
+                        &mut out_idx,
+                        &mut out_vals,
+                        &mut out_hashes,
+                        x,
+                        c.st,
+                        &mut work,
+                        lim,
+                    )?;
                 }
             }
-            c.ao(out.vals)
+            c.ao(out_vals)
         }
         Op::SQ_BI_FROM_MEMBERS => {
             let mut es = Vec::new();
@@ -628,7 +611,7 @@ fn hash_group_key(kv: &[VH], st: &VmStore<'_>) -> u64 {
     mix64(acc)
 }
 
-type GroupBucket = (Vec<VH>, Vec<VH>);
+type GroupBucket = (Vec<VH>, Vec<VH>, u64);
 
 pub(super) fn eval_group_by_keys(
     args: &[VH],
@@ -657,7 +640,7 @@ pub(super) fn eval_group_by_keys(
     let mut out = Vec::new();
     for active in sets {
         let mut buckets: Vec<GroupBucket> = Vec::new();
-        let mut index = BucketIndex::with_capacity(rows.len());
+        let mut index = VmHashIndex::with_capacity(rows.len());
         for (ri, &row) in rows.iter().enumerate() {
             lim.check_work(&mut work, "step budget exceeded")?;
             let kv: Vec<VH> = (0..knames.len())
@@ -674,25 +657,32 @@ pub(super) fn eval_group_by_keys(
                 })
                 .collect();
             let h = hash_group_key(&kv, st);
-            let found = index.find(h, &mut work, lim, |bi| {
-                for (&a, &b) in buckets[bi].0.iter().zip(&kv) {
-                    if !sq_group_key_eq(a, b, st, lim.cancel)? {
+            let (bi, inserted) = index.find_or_insert(
+                h,
+                |bi| -> Result<bool, String> {
+                    lim.check_work(&mut work, "step budget exceeded")?;
+                    if buckets[bi].2 != h {
                         return Ok(false);
                     }
-                }
-                Ok(true)
-            })?;
-            if let Some(p) = found {
-                buckets[p].1.push(row);
+                    for (&a, &b) in buckets[bi].0.iter().zip(&kv) {
+                        if !sq_group_key_eq(a, b, st, lim.cancel)? {
+                            return Ok(false);
+                        }
+                    }
+                    Ok(true)
+                },
+                |bi| buckets[bi].2,
+            )?;
+            if inserted {
+                buckets.push((kv, vec![row], h));
             } else {
-                index.push(h, buckets.len());
-                buckets.push((kv, vec![row]));
+                buckets[bi].1.push(row);
             }
         }
         if buckets.is_empty() && knames.is_empty() {
-            buckets.push((Vec::new(), Vec::new()));
+            buckets.push((Vec::new(), Vec::new(), 0));
         }
-        for (kv, brows) in buckets {
+        for (kv, brows, _) in buckets {
             let g_obj = make_obj(
                 knames
                     .iter()

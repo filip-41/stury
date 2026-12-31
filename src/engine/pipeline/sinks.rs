@@ -527,6 +527,146 @@ fn truncate_batch(batch: &mut OwnedBatch, max_rows: usize) {
     }
 }
 
+struct CollectedBatches {
+    batches: Vec<OwnedBatch>,
+    res: MemoryReservation,
+    seen_dicts: SeenDictPtrs,
+}
+
+impl CollectedBatches {
+    fn new(ctx: &SinkContext<'_>) -> Self {
+        Self {
+            batches: Vec::new(),
+            res: ctx.budget.register_reservation(0),
+            seen_dicts: SeenDictPtrs::default(),
+        }
+    }
+
+    fn push(&mut self, batch: OwnedBatch) -> Result<(), EngineError> {
+        self.res
+            .track_add(self.seen_dicts.estimate_batch_untracked(&batch))?;
+        self.batches.push(batch);
+        Ok(())
+    }
+
+    fn push_and_retain_up_to(
+        &mut self,
+        batch: OwnedBatch,
+        cur_cut: u64,
+    ) -> Result<(), EngineError> {
+        let added_bytes = self.seen_dicts.estimate_batch_untracked(&batch);
+        self.batches.push(batch);
+        let prev_len = self.batches.len();
+        if cur_cut < u64::MAX {
+            self.batches.retain(|b| b.batch_seq <= cur_cut);
+        }
+        if self.batches.len() == prev_len {
+            self.res.track_add(added_bytes)?;
+        } else {
+            self.seen_dicts = SeenDictPtrs::default();
+            let bytes: usize = self
+                .batches
+                .iter()
+                .map(|b| self.seen_dicts.estimate_batch_untracked(b))
+                .sum();
+            self.res.set_usage(bytes)?;
+        }
+        Ok(())
+    }
+}
+
+fn sort_collected_workers(
+    items: impl IntoIterator<Item = CollectedBatches>,
+) -> (Vec<OwnedBatch>, Vec<MemoryReservation>) {
+    let (mut all, mut res) = (Vec::new(), Vec::new());
+    for c in items {
+        all.extend(c.batches);
+        res.push(c.res);
+    }
+    all.sort_by_key(VectorBatch::seq);
+    (all, res)
+}
+
+struct LimitWorker {
+    target: Option<usize>,
+    cutoff_seq: Arc<AtomicU64>,
+    rows_by_seq: Arc<SyncLock<BTreeMap<u64, usize>>>,
+    collected: CollectedBatches,
+}
+
+impl WorkerSink for LimitWorker {
+    fn consume_borrowed(
+        &mut self,
+        batch: &VectorBatch<'_>,
+        ctx: &SinkContext<'_>,
+    ) -> Result<bool, EngineError> {
+        if batch.is_empty() {
+            return Ok(false);
+        }
+        if self.target == Some(0) {
+            ctx.stage_cancel.cancel();
+            return Ok(true);
+        }
+        if batch.batch_seq > self.cutoff_seq.load(Ordering::Acquire) {
+            return Ok(true);
+        }
+        let owned = take_to_owned_batch(batch.clone(), Some(ctx.budget_acct))?;
+        self.consume_owned(owned, ctx)
+    }
+
+    fn consume_owned(
+        &mut self,
+        mut batch: OwnedBatch,
+        ctx: &SinkContext<'_>,
+    ) -> Result<bool, EngineError> {
+        if batch.is_empty() {
+            return Ok(false);
+        }
+        if self.target == Some(0) {
+            ctx.stage_cancel.cancel();
+            return Ok(true);
+        }
+        if batch.batch_seq > self.cutoff_seq.load(Ordering::Acquire) {
+            return Ok(true);
+        }
+        let new_cut = self.target.and_then(|cap| {
+            truncate_batch(&mut batch, cap);
+            let (bseq, blen) = (batch.batch_seq, batch.len());
+            self.rows_by_seq.with(|by_seq| {
+                *by_seq.entry(bseq).or_insert(0) += blen;
+                let mut acc = 0usize;
+                let cut = by_seq.iter().find_map(|(&seq, &cnt)| {
+                    acc = acc.saturating_add(cnt);
+                    (acc >= cap).then_some(seq)
+                });
+                if let Some(c) = cut
+                    && let Some(next_key) = c.checked_add(1)
+                {
+                    let _ = by_seq.split_off(&next_key);
+                }
+                cut
+            })
+        });
+        if let Some(c) = new_cut {
+            self.cutoff_seq.fetch_min(c, Ordering::AcqRel);
+        }
+        let cur_cut = self.cutoff_seq.load(Ordering::Acquire);
+        if batch.batch_seq > cur_cut {
+            return Ok(true);
+        }
+        self.collected.push_and_retain_up_to(batch, cur_cut)?;
+        if ctx.workers <= 1 && new_cut.is_some() {
+            ctx.stage_cancel.cancel();
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn into_any(self: Box<Self>) -> Box<dyn Any + Send> {
+        self
+    }
+}
+
 impl PipelineSink for LimitSink {
     #[inline]
     fn name(&self) -> &'static str {
@@ -551,13 +691,11 @@ impl PipelineSink for LimitSink {
         _: &[LogicalType],
         ctx: &SinkContext<'_>,
     ) -> Result<Box<dyn WorkerSink>, EngineError> {
-        Ok(Box::new(BuiltInWorker::Limit {
+        Ok(Box::new(LimitWorker {
             target: self.target_rows(),
             cutoff_seq: Arc::clone(&self.cutoff_seq),
             rows_by_seq: Arc::clone(&self.rows_by_seq),
-            batches: Vec::new(),
-            res: ctx.budget.register_reservation(0),
-            seen_dicts: SeenDictPtrs::default(),
+            collected: CollectedBatches::new(ctx),
         }))
     }
     fn finalize(
@@ -569,7 +707,12 @@ impl PipelineSink for LimitSink {
         _: &dyn CancelToken,
         out_sink: &mut dyn BatchSink,
     ) -> Result<Option<StageArtifact>, EngineError> {
-        let (all, res) = collect_sorted_workers(workers);
+        let (all, res) = sort_collected_workers(workers.into_iter().filter_map(|w| {
+            w.into_any()
+                .downcast::<LimitWorker>()
+                .ok()
+                .map(|b| b.collected)
+        }));
         let (mut rem_off, mut rem_lim) = (self.offset, self.limit);
         for mut b in all {
             if rem_lim == Some(0) {
@@ -634,30 +777,42 @@ pub enum Sink {
 
 impl fmt::Debug for Sink {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.name())
+        f.write_str(match self {
+            Self::Collect => "Collect",
+            Self::Limit(_) => "Limit",
+            Self::HashAggregate(_) => "HashAggregate",
+            Self::Sort(_) => "Sort",
+            Self::TopK { .. } => "TopK",
+            Self::Window(_) => "Window",
+            Self::Custom(c) => c.name(),
+        })
     }
+}
+
+enum BuiltInSink {
+    Collect,
+    HashAggregate(AggregateSpec),
+    Sort(Vec<SortKey>),
+    TopK { keys: Vec<SortKey>, limit: usize },
+    Window(WindowSpec),
 }
 
 impl Sink {
     pub(super) fn into_pipeline_sink(self) -> Arc<dyn PipelineSink> {
         match self {
+            Self::Collect => Arc::new(BuiltInSink::Collect),
             Self::Limit(n) => Arc::new(LimitSink::new(n)),
+            Self::HashAggregate(spec) => Arc::new(BuiltInSink::HashAggregate(spec)),
+            Self::Sort(keys) => Arc::new(BuiltInSink::Sort(keys)),
+            Self::TopK { keys, limit } => Arc::new(BuiltInSink::TopK { keys, limit }),
+            Self::Window(spec) => Arc::new(BuiltInSink::Window(spec)),
             Self::Custom(custom) => custom,
-            other => Arc::new(other),
         }
     }
 }
 
 enum BuiltInWorker {
-    Collect(Vec<OwnedBatch>, MemoryReservation, SeenDictPtrs),
-    Limit {
-        target: Option<usize>,
-        cutoff_seq: Arc<AtomicU64>,
-        rows_by_seq: Arc<SyncLock<BTreeMap<u64, usize>>>,
-        batches: Vec<OwnedBatch>,
-        res: MemoryReservation,
-        seen_dicts: SeenDictPtrs,
-    },
+    Collect(CollectedBatches),
     UngroupedAgg(UngroupedState),
     GroupedAgg(Box<WorkerGroupedState>, AggregateSpec),
     GroupingSetsAgg(Box<WorkerGroupingSetsState>),
@@ -677,19 +832,7 @@ impl WorkerSink for BuiltInWorker {
             return Ok(false);
         }
         match self {
-            Self::Collect(_, _, _) | Self::Limit { .. } => {
-                if let Self::Limit {
-                    target, cutoff_seq, ..
-                } = self
-                {
-                    if *target == Some(0) {
-                        ctx.stage_cancel.cancel();
-                        return Ok(true);
-                    }
-                    if batch.batch_seq > cutoff_seq.load(Ordering::Acquire) {
-                        return Ok(true);
-                    }
-                }
+            Self::Collect(_) => {
                 let owned = take_to_owned_batch(batch.clone(), Some(ctx.budget_acct))?;
                 self.consume_owned(owned, ctx)
             }
@@ -733,78 +876,15 @@ impl WorkerSink for BuiltInWorker {
 
     fn consume_owned(
         &mut self,
-        mut batch: OwnedBatch,
+        batch: OwnedBatch,
         ctx: &SinkContext<'_>,
     ) -> Result<bool, EngineError> {
         if batch.is_empty() {
             return Ok(false);
         }
         match self {
-            Self::Collect(batches, res, seen_dicts) => {
-                res.track_add(seen_dicts.estimate_batch_untracked(&batch))?;
-                batches.push(batch);
-                Ok(false)
-            }
-            Self::Limit {
-                target,
-                cutoff_seq,
-                rows_by_seq,
-                batches,
-                res,
-                seen_dicts,
-            } => {
-                if *target == Some(0) {
-                    ctx.stage_cancel.cancel();
-                    return Ok(true);
-                }
-                if batch.batch_seq > cutoff_seq.load(Ordering::Acquire) {
-                    return Ok(true);
-                }
-                let new_cut = (*target).and_then(|cap| {
-                    truncate_batch(&mut batch, cap);
-                    let (bseq, blen) = (batch.batch_seq, batch.len());
-                    rows_by_seq.with(|by_seq| {
-                        *by_seq.entry(bseq).or_insert(0) += blen;
-                        let mut acc = 0usize;
-                        let cut = by_seq.iter().find_map(|(&seq, &cnt)| {
-                            acc = acc.saturating_add(cnt);
-                            (acc >= cap).then_some(seq)
-                        });
-                        if let Some(c) = cut
-                            && let Some(next_key) = c.checked_add(1)
-                        {
-                            let _ = by_seq.split_off(&next_key);
-                        }
-                        cut
-                    })
-                });
-                if let Some(c) = new_cut {
-                    cutoff_seq.fetch_min(c, Ordering::AcqRel);
-                }
-                let cur_cut = cutoff_seq.load(Ordering::Acquire);
-                if batch.batch_seq > cur_cut {
-                    return Ok(true);
-                }
-                let added_bytes = seen_dicts.estimate_batch_untracked(&batch);
-                batches.push(batch);
-                let prev_len = batches.len();
-                if cur_cut < u64::MAX {
-                    batches.retain(|b| b.batch_seq <= cur_cut);
-                }
-                if batches.len() == prev_len {
-                    res.track_add(added_bytes)?;
-                } else {
-                    *seen_dicts = SeenDictPtrs::default();
-                    let bytes: usize = batches
-                        .iter()
-                        .map(|b| seen_dicts.estimate_batch_untracked(b))
-                        .sum();
-                    res.set_usage(bytes)?;
-                }
-                if ctx.workers <= 1 && new_cut.is_some() {
-                    ctx.stage_cancel.cancel();
-                    return Ok(true);
-                }
+            Self::Collect(collected) => {
+                collected.push(batch)?;
                 Ok(false)
             }
             other => other.consume_borrowed(&batch, ctx),
@@ -819,32 +899,22 @@ impl WorkerSink for BuiltInWorker {
 fn collect_sorted_workers(
     workers: Vec<Box<dyn WorkerSink>>,
 ) -> (Vec<OwnedBatch>, Vec<MemoryReservation>) {
-    let (mut all, mut res) = (Vec::new(), Vec::new());
-    for w in workers {
-        if let Ok(b) = w.into_any().downcast::<BuiltInWorker>()
-            && let BuiltInWorker::Collect(batches, r, _)
-            | BuiltInWorker::Limit {
-                batches, res: r, ..
-            } = *b
-        {
-            all.extend(batches);
-            res.push(r);
+    sort_collected_workers(workers.into_iter().filter_map(|w| {
+        match *w.into_any().downcast::<BuiltInWorker>().ok()? {
+            BuiltInWorker::Collect(c) => Some(c),
+            _ => None,
         }
-    }
-    all.sort_by_key(VectorBatch::seq);
-    (all, res)
+    }))
 }
 
-impl PipelineSink for Sink {
+impl PipelineSink for BuiltInSink {
     fn name(&self) -> &'static str {
         match self {
             Self::Collect => "Collect",
-            Self::Limit(_) => "Limit",
             Self::HashAggregate(_) => "HashAggregate",
             Self::Sort(_) => "Sort",
             Self::TopK { .. } => "TopK",
             Self::Window(_) => "Window",
-            Self::Custom(c) => c.name(),
         }
     }
 
@@ -852,31 +922,12 @@ impl PipelineSink for Sink {
         match self {
             Self::HashAggregate(s) if !s.group_by.is_empty() => DEFAULT_SPILL_FLOOR_BYTES,
             Self::Sort(_) | Self::Window(_) => DEFAULT_SPILL_FLOOR_BYTES,
-            Self::Custom(c) => c.worker_mem_floor(),
             _ => 0,
         }
     }
 
-    fn prepare_stage(&self) {
-        if let Self::Custom(c) = self {
-            c.prepare_stage();
-        }
-    }
-
-    fn is_immediately_finished(&self) -> bool {
-        match self {
-            Self::Limit(0) => true,
-            Self::Custom(c) => c.is_immediately_finished(),
-            _ => false,
-        }
-    }
-
     fn is_passthrough_collect(&self) -> bool {
-        match self {
-            Self::Collect => true,
-            Self::Custom(c) => c.is_passthrough_collect(),
-            _ => false,
-        }
+        matches!(self, Self::Collect)
     }
 
     fn validate_schema(&self, schema: &[LogicalType]) -> Result<(), EngineError> {
@@ -892,8 +943,7 @@ impl PipelineSink for Sink {
                     super::super::check_col(k.col, schema.len())?;
                 }
             }
-            Self::Custom(c) => c.validate_schema(schema)?,
-            Self::Collect | Self::Limit(_) => {}
+            Self::Collect => {}
         }
         Ok(())
     }
@@ -904,10 +954,7 @@ impl PipelineSink for Sink {
             Self::Window(spec) => {
                 super::super::window::window_output_schema(input_schema, spec).ok()
             }
-            Self::Custom(c) => c.output_schema(input_schema),
-            Self::Collect | Self::Limit(_) | Self::Sort(_) | Self::TopK { .. } => {
-                Some(input_schema.to_vec())
-            }
+            Self::Collect | Self::Sort(_) | Self::TopK { .. } => Some(input_schema.to_vec()),
         }
     }
 
@@ -922,11 +969,7 @@ impl PipelineSink for Sink {
             LOCAL_HT_LIMIT
         };
         let w = match self {
-            Self::Collect => BuiltInWorker::Collect(
-                Vec::new(),
-                ctx.budget.register_reservation(0),
-                SeenDictPtrs::default(),
-            ),
+            Self::Collect => BuiltInWorker::Collect(CollectedBatches::new(ctx)),
             Self::Window(s) if s.partition_by.is_empty() && ctx.budget.spill_io().is_some() => {
                 BuiltInWorker::WindowSingleSpill(
                     Box::new(RadixPartitionStore::new(
@@ -937,11 +980,9 @@ impl PipelineSink for Sink {
                     Vec::new(),
                 )
             }
-            Self::Window(s) if s.partition_by.is_empty() => BuiltInWorker::Collect(
-                Vec::new(),
-                ctx.budget.register_reservation(0),
-                SeenDictPtrs::default(),
-            ),
+            Self::Window(s) if s.partition_by.is_empty() => {
+                BuiltInWorker::Collect(CollectedBatches::new(ctx))
+            }
             Self::Window(spec) => {
                 BuiltInWorker::WindowPart(Box::new(WindowPartitionCollector::new(
                     schema,
@@ -985,12 +1026,6 @@ impl PipelineSink for Sink {
                 )?),
                 spec.clone(),
             ),
-            Self::Custom(c) => return c.new_worker(schema, ctx),
-            Self::Limit(_) => {
-                return Err(EngineError::InvalidPlan(
-                    "Sink::Limit must be lowered via with_sink or LimitSink",
-                ));
-            }
         };
         Ok(Box::new(w))
     }
@@ -1156,27 +1191,7 @@ impl PipelineSink for Sink {
                 cancel,
                 out_sink,
             )?,
-            Self::Custom(c) => return c.finalize(workers, schema, ctx, exec, cancel, out_sink),
-            Self::Limit(_) => {
-                return Err(EngineError::InvalidPlan(
-                    "Sink::Limit must be lowered via with_sink or LimitSink",
-                ));
-            }
         }
         Ok(None)
-    }
-
-    fn skip_worker(&self, ctx: &SinkContext<'_>) -> Result<(), EngineError> {
-        if let Self::Custom(c) = self {
-            return c.skip_worker(ctx);
-        }
-        Ok(())
-    }
-
-    fn cutoff_seq(&self) -> Option<Arc<AtomicU64>> {
-        if let Self::Custom(c) = self {
-            return c.cutoff_seq();
-        }
-        None
     }
 }

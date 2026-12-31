@@ -1699,6 +1699,17 @@ pub(crate) enum Constraint<'a> {
     },
 }
 
+/// Flattened object properties and constraints collected across nested `allOf` branches.
+#[cfg(feature = "schema-tools")]
+#[derive(Default)]
+pub(crate) struct AllOfObjectProps {
+    pub(crate) props: Vec<(SymbolId, SchemaNodeId)>,
+    pub(crate) required: Vec<SymbolId>,
+    pub(crate) additional_props: Option<SchemaNodeId>,
+    pub(crate) additional_false: bool,
+    pub(crate) any_object: bool,
+}
+
 /// Compiled arena-indexed schema document shared across validation, subsumption, inference, impact, and codegen.
 #[derive(Clone, Default, Debug)]
 pub struct SchemaDoc {
@@ -1989,36 +2000,161 @@ impl SchemaDoc {
         }
         None
     }
-    #[cfg(all(feature = "schema-tools", feature = "cst"))]
-    pub(crate) fn infer_sql_type(&self, id: SchemaNodeId, json_ty: &str) -> String {
-        let id = self.deref_static(id);
+    #[cfg(feature = "schema-tools")]
+    pub(crate) fn for_each_child(&self, id: SchemaNodeId, mut f: impl FnMut(SchemaNodeId)) {
+        match self.constraint(id) {
+            Constraint::Object(s) => {
+                s.props.iter().for_each(|p| f(p.schema));
+                s.pattern_props.iter().for_each(|p| f(p.schema));
+                [s.property_names, s.additional_props, s.unevaluated_props]
+                    .into_iter()
+                    .flatten()
+                    .for_each(&mut f);
+                s.dep_schemas.iter().for_each(|ds| f(ds.schema));
+            }
+            Constraint::Array(s) => {
+                self.prefix_items(s).iter().copied().for_each(&mut f);
+                [s.items, s.contains, s.unevaluated_items]
+                    .into_iter()
+                    .flatten()
+                    .for_each(f);
+            }
+            Constraint::AllOf(l) | Constraint::AnyOf(l) | Constraint::OneOf(l) => {
+                l.iter().copied().for_each(f)
+            }
+            Constraint::Not(c) => f(c),
+            Constraint::IfThenElse {
+                cond,
+                then_id,
+                else_id,
+            } => [Some(cond), then_id, else_id]
+                .into_iter()
+                .flatten()
+                .for_each(f),
+            Constraint::XsdElement(el) => f(el.default_type),
+            Constraint::XsdSimple(xs) => xs.facets.into_iter().for_each(f),
+            _ => {}
+        }
+    }
+    #[cfg(feature = "schema-tools")]
+    pub(crate) fn collect_all_of_object_props<E>(
+        &self,
+        root_id: Option<SchemaNodeId>,
+        list: &[SchemaNodeId],
+        max_depth: Option<usize>,
+        overwrite_props: bool,
+        mut on_ref: impl FnMut() -> Result<(), E>,
+    ) -> Result<AllOfObjectProps, E> {
+        let mut seen = root_id.map(|r| BTreeSet::from([r]));
+        let mut out = AllOfObjectProps::default();
+        let mut stack: Vec<(SchemaNodeId, usize)> = list.iter().rev().map(|&c| (c, 0)).collect();
+        while let Some((cid, depth)) = stack.pop() {
+            if max_depth.is_some_and(|lim| depth >= lim) {
+                continue;
+            }
+            let target = match seen.as_mut() {
+                Some(vis) => {
+                    let dc = self.deref(cid, true);
+                    if !vis.insert(dc) {
+                        continue;
+                    }
+                    dc
+                }
+                None => cid,
+            };
+            match self.constraint(target) {
+                Constraint::Object(obj) => {
+                    out.any_object = true;
+                    for &req in &obj.required {
+                        if !out.required.contains(&req) {
+                            out.required.push(req);
+                        }
+                    }
+                    for p in &obj.props {
+                        if let Some(e) = out.props.iter_mut().find(|(n, _)| *n == p.name) {
+                            if overwrite_props {
+                                e.1 = p.schema;
+                            }
+                        } else {
+                            out.props.push((p.name, p.schema));
+                        }
+                    }
+                    if let Some(aid) = obj.additional_props {
+                        if self.node(self.deref(aid, true)).map(|n| n.kind) == Some(NodeKind::False)
+                        {
+                            out.additional_false = true;
+                        } else if out.additional_props.is_none() {
+                            out.additional_props = Some(aid);
+                        }
+                    }
+                }
+                Constraint::AllOf(sub) => stack.extend(sub.iter().rev().map(|&c| (c, depth + 1))),
+                Constraint::StaticRef { target: t, .. }
+                | Constraint::DynamicRef { fallback: t, .. } => {
+                    on_ref()?;
+                    stack.push((t, depth + 1));
+                }
+                _ => {}
+            }
+        }
+        Ok(out)
+    }
+    #[cfg(feature = "schema-tools")]
+    pub(crate) fn infer_sql_type(
+        &self,
+        id: SchemaNodeId,
+        json_ty: &str,
+        with_formats: bool,
+        cap_varchar: bool,
+    ) -> String {
+        let id = self.deref(id, with_formats);
         let Some(node) = self.node(id) else {
             return String::from(json_ty);
         };
         let nn = node.types.without(SchemaType::NULL);
-        if nn == SchemaType::BOOL {
-            String::from("BOOLEAN")
-        } else if !nn.is_empty() && nn.without(SchemaType::SEMANTIC_INT).is_empty() {
-            String::from("BIGINT")
-        } else if !nn.is_empty() && nn.without(SchemaType::JSON_NUM).is_empty() {
-            match self.constraint(id) {
-                Constraint::Numeric(ns)
-                    if ns.max_total_digits.is_some() && ns.max_fraction_digits.is_some() =>
-                {
-                    sql_decimal_type(ns.max_total_digits, ns.max_fraction_digits)
+        let only_num = !nn.is_empty() && nn.without(SchemaType::JSON_NUM).is_empty();
+        match self.constraint(id) {
+            Constraint::Numeric(ns) if with_formats || only_num => {
+                if !nn.intersects(SchemaType::NUMBER) && nn.intersects(SchemaType::SEMANTIC_INT) {
+                    return String::from("BIGINT");
                 }
-                _ => String::from("DOUBLE PRECISION"),
+                let has_dec = if with_formats {
+                    ns.max_total_digits.is_some() || ns.max_fraction_digits.is_some()
+                } else {
+                    ns.max_total_digits.is_some() && ns.max_fraction_digits.is_some()
+                };
+                return if has_dec {
+                    sql_decimal_type(ns.max_total_digits, ns.max_fraction_digits)
+                } else {
+                    String::from("DOUBLE PRECISION")
+                };
             }
-        } else if nn == SchemaType::STRING {
-            match self.constraint(id) {
-                Constraint::String(ss) => sql_str_type(None, ss.max_len_chars, false),
-                _ => String::from("TEXT"),
+            Constraint::String(ss) if with_formats || nn == SchemaType::STRING => {
+                let fmt = with_formats
+                    .then(|| {
+                        ss.format
+                            .and_then(StringFormat::from_u16)
+                            .filter(|f| f.as_json_name().is_some())
+                    })
+                    .flatten();
+                return sql_str_type(fmt, ss.max_len_chars, cap_varchar);
             }
-        } else if nn == SchemaType::BINARY {
-            String::from("BYTEA")
-        } else {
-            String::from(json_ty)
+            Constraint::Binary(_) if with_formats => return String::from("BYTEA"),
+            _ => {}
         }
+        String::from(if nn == SchemaType::BOOL {
+            "BOOLEAN"
+        } else if !nn.is_empty() && nn.without(SchemaType::SEMANTIC_INT).is_empty() {
+            "BIGINT"
+        } else if only_num {
+            "DOUBLE PRECISION"
+        } else if nn == SchemaType::STRING {
+            "TEXT"
+        } else if nn == SchemaType::BINARY {
+            "BYTEA"
+        } else {
+            json_ty
+        })
     }
     pub(crate) fn push_list_node(
         &mut self,

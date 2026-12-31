@@ -48,7 +48,7 @@ macro_rules! ref_getters {
 }
 pub(crate) use ref_getters;
 
-#[cfg_attr(not(feature = "fmt-json"), allow(dead_code))]
+#[cfg(feature = "fmt-json")]
 pub(crate) mod parallel;
 mod sink;
 mod tape;

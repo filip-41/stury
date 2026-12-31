@@ -13,8 +13,7 @@ use crate::ir::{AsofCmp, AsofTolerance, CmpMode, JoinSpec};
 use crate::model::columnar::hash::{hash_col_row, mix64};
 use crate::model::columnar::{
     BATCH_SIZE, BudgetAccount, ColumnData, ColumnVector, LogicalType, OwnedBatch, ScalarValue,
-    TimeUnit, ValidityBitmap, VectorBatch, cmp_decimal_vs_f64, cmp_decimal128_exact,
-    timestamp_to_nanos,
+    TimeUnit, ValidityBitmap, VectorBatch, cmp_decimal_vs_f64, timestamp_to_nanos,
 };
 
 use super::super::EngineError;
@@ -2158,103 +2157,6 @@ pub(crate) fn validate_generic_order_scalar(
         }
     }
     Ok(true)
-}
-
-/// Strict cross-type scalar comparator shared by generic ASOF and range joins.
-pub(crate) fn cmp_order_scalars_strict(
-    a: &ScalarValue,
-    b: &ScalarValue,
-    date_as_nanos: bool,
-) -> Ordering {
-    let to_temporal = |s: &ScalarValue| -> Option<i128> {
-        match *s {
-            ScalarValue::Date32(d) => Some(if date_as_nanos {
-                i128::from(d).saturating_mul(NANOS_PER_DAY)
-            } else {
-                i128::from(d)
-            }),
-            ScalarValue::Timestamp64 { ticks, unit, .. } => Some(timestamp_to_nanos(ticks, unit)),
-            _ => None,
-        }
-    };
-    let to_i128 = |s: &ScalarValue| match *s {
-        ScalarValue::Int32(v) => Some(i128::from(v)),
-        ScalarValue::Int64(v) => Some(i128::from(v)),
-        ScalarValue::UInt64(v) => Some(i128::from(v)),
-        ScalarValue::Int128(v) => Some(v),
-        _ => None,
-    };
-    match (a, b) {
-        (ScalarValue::Int32(x), ScalarValue::Int32(y)) => x.cmp(y),
-        (ScalarValue::Int64(x), ScalarValue::Int64(y)) => x.cmp(y),
-        (ScalarValue::UInt64(x), ScalarValue::UInt64(y)) => x.cmp(y),
-        (ScalarValue::Int128(x), ScalarValue::Int128(y)) => x.cmp(y),
-        (ScalarValue::Float64(x), ScalarValue::Float64(y)) => {
-            x.partial_cmp(y).unwrap_or(Ordering::Equal)
-        }
-        (
-            ScalarValue::Decimal128 {
-                value: x,
-                scale: sx,
-                ..
-            },
-            ScalarValue::Decimal128 {
-                value: y,
-                scale: sy,
-                ..
-            },
-        ) => cmp_decimal128_exact(*x, *sx, *y, *sy),
-        (ScalarValue::Utf8(x), ScalarValue::Utf8(y)) => x.cmp(y),
-        (_, ScalarValue::Float64(y)) if to_i128(a).is_some() => {
-            cmp_decimal_vs_f64(to_i128(a).unwrap(), 0, *y).unwrap_or(Ordering::Equal)
-        }
-        (ScalarValue::Float64(x), _) if to_i128(b).is_some() => {
-            cmp_decimal_vs_f64(to_i128(b).unwrap(), 0, *x)
-                .unwrap_or(Ordering::Equal)
-                .reverse()
-        }
-        (
-            ScalarValue::Decimal128 {
-                value: x,
-                scale: sx,
-                ..
-            },
-            ScalarValue::Float64(y),
-        ) => cmp_decimal_vs_f64(*x, *sx, *y).unwrap_or(Ordering::Equal),
-        (
-            ScalarValue::Float64(x),
-            ScalarValue::Decimal128 {
-                value: y,
-                scale: sy,
-                ..
-            },
-        ) => cmp_decimal_vs_f64(*y, *sy, *x)
-            .unwrap_or(Ordering::Equal)
-            .reverse(),
-        (
-            _,
-            ScalarValue::Decimal128 {
-                value: y,
-                scale: sy,
-                ..
-            },
-        ) if to_i128(a).is_some() => cmp_decimal128_exact(to_i128(a).unwrap(), 0, *y, *sy),
-        (
-            ScalarValue::Decimal128 {
-                value: x,
-                scale: sx,
-                ..
-            },
-            _,
-        ) if to_i128(b).is_some() => cmp_decimal128_exact(*x, *sx, to_i128(b).unwrap(), 0),
-        _ => match (to_temporal(a), to_temporal(b)) {
-            (Some(x), Some(y)) => x.cmp(&y),
-            _ => match (to_i128(a), to_i128(b)) {
-                (Some(x), Some(y)) => x.cmp(&y),
-                _ => Ordering::Equal,
-            },
-        },
-    }
 }
 
 /// Shared interface for 64-bit-order-key ASOF entries (`AsOfEntry16`, `AsOfEntry24`).

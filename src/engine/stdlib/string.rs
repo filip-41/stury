@@ -4,9 +4,7 @@ use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use regex_automata::nfa::thompson::{self, pikevm::PikeVM};
-use regex_automata::util::syntax;
-use regex_automata::{Anchored, Input, PatternID};
+use crate::engine::auto::regex::{CompiledRegex, RegexCache, RegexOptions, RegexScratch};
 
 use crate::ir::{BuiltinId, EvalDialect};
 use crate::model::columnar::{
@@ -297,35 +295,55 @@ pub(super) fn try_eval_view(
             tokenize_search_query(q, &mut buf, &mut q_toks);
             ScalarValue::Bool(match_search(hay, &q_toks, &mut hit, &mut buf))
         }
-        B::RegexpMatches => {
+        B::RegexpMatches | B::RegexpReplace | B::RegexpExtract | B::RegexpSplitToArray => {
             let s = view_req_str(args[0])?;
-            let (vm, mut cache, _) = compile_regex_arg(args, 2, false)?;
-            ScalarValue::Bool(vm.is_match(&mut cache, Input::new(s.as_bytes())))
-        }
-        B::RegexpReplace => {
-            let (s, repl) = (view_req_str(args[0])?, view_req_str(args[2])?);
-            let (vm, mut cache, global) = compile_regex_arg(args, 3, true)?;
-            ScalarValue::Utf8(regexp_replace_one(&vm, &mut cache, s, repl, global)?)
-        }
-        B::RegexpExtract => {
-            let s = view_req_str(args[0])?;
-            let group = match args.get(2) {
-                Some(&g) => usize::try_from(view_req_i64(g)?)
-                    .map_err(|_| ViewErr::Code(EvalErrorCode::InvalidCast))?,
-                None => 0,
+            let (repl, group, flags_idx, allow_g) = match b {
+                B::RegexpReplace => (Some(view_req_str(args[2])?), 0, 3, true),
+                B::RegexpExtract => {
+                    let g = match args.get(2) {
+                        Some(&g) => usize::try_from(view_req_i64(g)?)
+                            .map_err(|_| ViewErr::Code(EvalErrorCode::InvalidCast))?,
+                        None => 0,
+                    };
+                    (None, g, 3, false)
+                }
+                _ => (None, 0, 2, false),
             };
-            let (vm, mut cache, _) = compile_regex_arg(args, 3, false)?;
-            ScalarValue::Utf8(String::from(regexp_extract_one(&vm, &mut cache, s, group)?))
-        }
-        B::RegexpSplitToArray => {
-            let s = view_req_str(args[0])?;
-            let (vm, mut cache, _) = compile_regex_arg(args, 2, false)?;
-            let mut out = Vec::new();
-            regexp_split_into(&vm, &mut cache, s, |part| {
-                out.push(ScalarValue::Utf8(String::from(part)));
-                Ok(())
-            })?;
-            ScalarValue::List(out)
+            let pat = view_req_str(args[1])?;
+            let flags = args
+                .get(flags_idx)
+                .map(|&v| view_req_str(v))
+                .transpose()?
+                .unwrap_or("");
+            let (opts, global) = regex_options(flags, allow_g)
+                .map_err(|_| ViewErr::Code(EvalErrorCode::InvalidCast))?;
+            let re = CompiledRegex::compile(pat, &opts)
+                .map_err(|_| ViewErr::Code(EvalErrorCode::InvalidCast))?;
+            let mut sc = re.new_scratch();
+            let mut caps = Vec::new();
+            match b {
+                B::RegexpMatches => ScalarValue::Bool(re.is_match(s.as_bytes(), &mut sc)),
+                B::RegexpReplace => ScalarValue::Utf8(regexp_replace_one(
+                    &re,
+                    &mut sc,
+                    &mut caps,
+                    s,
+                    repl.unwrap(),
+                    global,
+                )?),
+                B::RegexpExtract => ScalarValue::Utf8(String::from(regexp_extract_one(
+                    &re, &mut sc, &mut caps, s, group,
+                )?)),
+                B::RegexpSplitToArray => {
+                    let mut out = Vec::new();
+                    regexp_split_into(&re, &mut sc, s, |part| {
+                        out.push(ScalarValue::Utf8(String::from(part)));
+                        Ok(())
+                    })?;
+                    ScalarValue::List(out)
+                }
+                _ => unreachable!(),
+            }
         }
         _ => return Ok(None),
     }))
@@ -773,31 +791,27 @@ fn similar_to_to_regex(pattern: &str, esc: Option<char>) -> Option<String> {
     })
 }
 
-fn compile_similar_to(pattern: &str, esc: Option<char>) -> Option<PikeVM> {
+fn compile_similar_to(pattern: &str, esc: Option<char>) -> Option<CompiledRegex> {
     let re_src = similar_to_to_regex(pattern, esc)?;
-    PikeVM::builder()
-        .syntax(
-            syntax::Config::new()
-                .dot_matches_new_line(true)
-                .nest_limit(32),
-        )
-        .thompson(thompson::Config::new().nfa_size_limit(Some(256 * 1024)))
-        .build(&re_src)
-        .ok()
+    let opts = RegexOptions {
+        unicode: true,
+        dot_matches_new_line: true,
+        nfa_size_limit: 256 * 1024,
+        nest_limit: 32,
+        ..RegexOptions::default()
+    };
+    CompiledRegex::compile_match_only(&re_src, &opts).ok()
 }
 
 /// SQL `SIMILAR TO` full-string linear-time matcher supporting `%`, `_`, `|`, `*`, `+`, `?`,
 /// grouping `(...)`, character classes `[...]`, and optional `ESCAPE`.
 #[must_use]
 fn match_similar_to(text: &str, pattern: &str, escape: Option<char>) -> bool {
-    let Some(vm) = compile_similar_to(pattern, escape) else {
+    let Some(re) = compile_similar_to(pattern, escape) else {
         return false;
     };
-    let mut cache = vm.create_cache();
-    vm.is_match(
-        &mut cache,
-        Input::new(text.as_bytes()).anchored(Anchored::Yes),
-    )
+    let mut sc = re.new_scratch();
+    re.is_match(text.as_bytes(), &mut sc)
 }
 
 pub(super) fn eval_similar_to(
@@ -811,15 +825,15 @@ pub(super) fn eval_similar_to(
         const_utf8_arg(a, c, 2).map(|s| s.chars().next())
     };
     if let (Some(pat), Some(esc)) = (const_utf8_arg(a, c, 1), const_esc) {
-        let mut compiled = compile_similar_to(pat, esc).map(|vm| {
-            let cache = vm.create_cache();
-            (vm, cache)
+        let mut compiled = compile_similar_to(pat, esc).map(|re| {
+            let sc = re.new_scratch();
+            (re, sc)
         });
         return eval_view_bool_rows(a, c, p, |v| {
             let s = view_req_str(v[0])?;
-            Ok(compiled.as_mut().is_some_and(|(vm, cache)| {
-                vm.is_match(cache, Input::new(s.as_bytes()).anchored(Anchored::Yes))
-            }))
+            Ok(compiled
+                .as_mut()
+                .is_some_and(|(re, sc)| re.is_match(s.as_bytes(), sc)))
         });
     }
     eval_view_bool_rows(a, c, p, |v| {
@@ -920,71 +934,21 @@ fn parse_regex_flags(flags: &str, allow_g: bool) -> Result<(bool, bool, bool, bo
     Ok((ci, dot_all, multi, global))
 }
 
-fn compile_user_regex(
-    pattern: &str,
-    flags: &str,
-    allow_g: bool,
-) -> Result<(PikeVM, bool), EngineError> {
-    let (ci, dot_all, multi, global) = parse_regex_flags(flags, allow_g)?;
-    let vm = PikeVM::builder()
-        .syntax(
-            syntax::Config::new()
-                .case_insensitive(ci)
-                .dot_matches_new_line(dot_all)
-                .multi_line(multi)
-                .nest_limit(32),
-        )
-        .thompson(thompson::Config::new().nfa_size_limit(Some(256 * 1024)))
-        .build(pattern)
-        .map_err(|_| EngineError::InvalidPlan("invalid or too-complex regular expression"))?;
-    Ok((vm, global))
-}
-
-struct BatchRegexCache {
-    entries: alloc::collections::BTreeMap<(String, String), (PikeVM, bool)>,
-    cache: Option<regex_automata::nfa::thompson::pikevm::Cache>,
-}
-
-impl BatchRegexCache {
-    const fn new() -> Self {
-        Self {
-            entries: alloc::collections::BTreeMap::new(),
-            cache: None,
-        }
-    }
-
-    fn get_or_compile(
-        &mut self,
-        pattern: &str,
-        flags: &str,
-        allow_g: bool,
-    ) -> Result<
-        (
-            PikeVM,
-            bool,
-            &mut regex_automata::nfa::thompson::pikevm::Cache,
-        ),
-        EngineError,
-    > {
-        let key = (String::from(pattern), String::from(flags));
-        let compiled = if let Some(hit) = self.entries.get(&key) {
-            hit.clone()
-        } else {
-            let c = compile_user_regex(pattern, flags, allow_g)?;
-            if self.entries.len() < MAX_REGEX_CACHE_ENTRIES {
-                self.entries.insert(key, c.clone());
-            }
-            c
-        };
-        let cache = match &mut self.cache {
-            Some(c) => {
-                c.reset(&compiled.0);
-                c
-            }
-            slot @ None => slot.insert(compiled.0.create_cache()),
-        };
-        Ok((compiled.0, compiled.1, cache))
-    }
+fn regex_options(flags: &str, allow_g: bool) -> Result<(RegexOptions, bool), EngineError> {
+    let (case_insensitive, dot_matches_new_line, multi_line, global) =
+        parse_regex_flags(flags, allow_g)?;
+    Ok((
+        RegexOptions {
+            unicode: true,
+            case_insensitive,
+            dot_matches_new_line,
+            multi_line,
+            nfa_size_limit: 256 * 1024,
+            nest_limit: 32,
+            ..RegexOptions::default()
+        },
+        global,
+    ))
 }
 
 fn push_bounded(out: &mut String, piece: &str, limit: usize) -> Result<(), ViewErr> {
@@ -996,42 +960,37 @@ fn push_bounded(out: &mut String, piece: &str, limit: usize) -> Result<(), ViewE
 }
 
 fn regexp_replace_one(
-    vm: &PikeVM,
-    cache: &mut regex_automata::nfa::thompson::pikevm::Cache,
+    re: &CompiledRegex,
+    sc: &mut RegexScratch,
+    caps: &mut Vec<Option<(usize, usize)>>,
     hay: &str,
     repl: &str,
     global: bool,
 ) -> Result<String, ViewErr> {
     let limit = MAX_STRING_GROWTH_BYTES.max(hay.len());
     let mut out = String::with_capacity(hay.len().min(limit));
-    let mut caps = vm.create_captures();
     let mut pos = 0usize;
     while pos <= hay.len() {
-        vm.captures(
-            cache,
-            Input::new(hay.as_bytes()).span(pos..hay.len()),
-            &mut caps,
-        );
-        let Some(m) = caps.get_match() else {
+        if !re.captures_at(hay.as_bytes(), pos, false, sc, caps) {
+            break;
+        }
+        let Some((ms, me)) = caps.first().copied().flatten() else {
             break;
         };
-        push_bounded(&mut out, &hay[pos..m.start()], limit)?;
+        push_bounded(&mut out, &hay[pos..ms], limit)?;
         crate::engine::auto::regex::expand_replacement_template(
             repl,
             true,
             false,
-            caps.group_len(),
-            |g| caps.get_group(g).map(|sp| &hay[sp.start..sp.end]),
+            caps.len(),
+            |g| caps.get(g).copied().flatten().map(|(s, e)| &hay[s..e]),
             |_| None,
             |piece| push_bounded(&mut out, piece, limit),
         )?;
-        let (last, next_pos) = crate::engine::auto::regex::step_after_replace_match(
-            hay,
-            m.start(),
-            m.end(),
-            global,
-            |piece| push_bounded(&mut out, piece, limit),
-        )?;
+        let (last, next_pos) =
+            crate::engine::auto::regex::step_after_replace_match(hay, ms, me, global, |piece| {
+                push_bounded(&mut out, piece, limit)
+            })?;
         pos = last;
         if next_pos.is_none() {
             break;
@@ -1042,24 +1001,28 @@ fn regexp_replace_one(
 }
 
 fn regexp_extract_one<'a>(
-    vm: &PikeVM,
-    cache: &mut regex_automata::nfa::thompson::pikevm::Cache,
+    re: &CompiledRegex,
+    sc: &mut RegexScratch,
+    caps: &mut Vec<Option<(usize, usize)>>,
     hay: &'a str,
     group: usize,
 ) -> Result<&'a str, EvalErrorCode> {
-    if group >= vm.get_nfa().group_info().group_len(PatternID::ZERO) {
+    if group >= re.group_len() {
         return Err(EvalErrorCode::InvalidCast);
     }
-    let mut caps = vm.create_captures();
-    vm.captures(cache, Input::new(hay.as_bytes()), &mut caps);
+    if !re.captures_at(hay.as_bytes(), 0, false, sc, caps) {
+        return Ok("");
+    }
     Ok(caps
-        .get_group(group)
-        .map_or("", |sp| &hay[sp.start..sp.end]))
+        .get(group)
+        .copied()
+        .flatten()
+        .map_or("", |(s, e)| &hay[s..e]))
 }
 
 fn regexp_split_into<'a>(
-    vm: &PikeVM,
-    cache: &mut regex_automata::nfa::thompson::pikevm::Cache,
+    re: &CompiledRegex,
+    sc: &mut RegexScratch,
     hay: &'a str,
     mut on_part: impl FnMut(&'a str) -> Result<(), ViewErr>,
 ) -> Result<(), ViewErr> {
@@ -1067,59 +1030,38 @@ fn regexp_split_into<'a>(
     let mut search_from = 0usize;
     let mut last_was_nonempty_match = false;
     while search_from <= hay.len() {
-        let Some(m) = vm.find(
-            cache,
-            Input::new(hay.as_bytes()).span(search_from..hay.len()),
-        ) else {
+        let Some((ms, me)) = re.find_at(hay.as_bytes(), search_from, sc) else {
             break;
         };
-        if m.start() == m.end() {
-            if m.end() >= hay.len() {
+        if ms == me {
+            if me >= hay.len() {
                 break;
             }
-            let ch = hay[m.end()..].chars().next().unwrap();
-            let next_pos = m.end() + ch.len_utf8();
-            if (m.start() == 0 && search_from == 0)
-                || (last_was_nonempty_match && m.start() == last)
-            {
+            let ch = hay[me..].chars().next().unwrap();
+            let next_pos = me + ch.len_utf8();
+            if (ms == 0 && search_from == 0) || (last_was_nonempty_match && ms == last) {
                 last_was_nonempty_match = false;
                 search_from = next_pos;
                 continue;
             }
-            on_part(&hay[last..m.start()])?;
-            last = m.end();
+            on_part(&hay[last..ms])?;
+            last = me;
             search_from = next_pos;
             last_was_nonempty_match = false;
         } else {
-            on_part(&hay[last..m.start()])?;
-            last = m.end();
-            search_from = m.end();
+            on_part(&hay[last..ms])?;
+            last = me;
+            search_from = me;
             last_was_nonempty_match = true;
         }
     }
     on_part(&hay[last..])
 }
 
-fn compile_regex_arg(
-    args: &[ValueView<'_>],
-    flags_idx: usize,
-    allow_g: bool,
-) -> Result<(PikeVM, regex_automata::nfa::thompson::pikevm::Cache, bool), ViewErr> {
-    let pat = view_req_str(args[1])?;
-    let flags = args
-        .get(flags_idx)
-        .map(|&v| view_req_str(v))
-        .transpose()?
-        .unwrap_or("");
-    let (vm, global) = compile_user_regex(pat, flags, allow_g)
-        .map_err(|_| ViewErr::Code(EvalErrorCode::InvalidCast))?;
-    let cache = vm.create_cache();
-    Ok((vm, cache, global))
-}
-
+#[allow(clippy::large_enum_variant)]
 enum RowRegex {
-    Fixed(PikeVM, regex_automata::nfa::thompson::pikevm::Cache, bool),
-    Dynamic(BatchRegexCache),
+    Fixed(CompiledRegex, RegexScratch, bool),
+    Dynamic(RegexCache, RegexScratch),
 }
 
 impl RowRegex {
@@ -1136,16 +1078,25 @@ impl RowRegex {
             const_utf8_arg(args, ctx, flags_idx)
         };
         if let (Some(pat), Some(fl)) = (const_utf8_arg(args, ctx, 1), const_flags) {
-            match compile_user_regex(pat, fl, allow_g) {
-                Ok((vm, global)) => {
-                    let cache = vm.create_cache();
-                    return Ok(Self::Fixed(vm, cache, global));
+            match regex_options(fl, allow_g).and_then(|(opts, global)| {
+                CompiledRegex::compile(pat, &opts)
+                    .map(|re| (re, global))
+                    .map_err(|_| {
+                        EngineError::InvalidPlan("invalid or too-complex regular expression")
+                    })
+            }) {
+                Ok((re, global)) => {
+                    let sc = re.new_scratch();
+                    return Ok(Self::Fixed(re, sc, global));
                 }
                 Err(e) if matches!(policy, ErrorPolicy::FailFast) => return Err(e),
                 Err(_) => {}
             }
         }
-        Ok(Self::Dynamic(BatchRegexCache::new()))
+        Ok(Self::Dynamic(
+            RegexCache::new(MAX_REGEX_CACHE_ENTRIES),
+            RegexScratch::new(),
+        ))
     }
 
     #[inline]
@@ -1154,17 +1105,19 @@ impl RowRegex {
         pat_arg: ValueView<'_>,
         flags_arg: Option<ValueView<'_>>,
         allow_g: bool,
-        f: impl FnOnce(&PikeVM, &mut regex_automata::nfa::thompson::pikevm::Cache, bool) -> R,
+        f: impl FnOnce(&CompiledRegex, &mut RegexScratch, bool) -> R,
     ) -> Result<R, EvalErrorCode> {
         match self {
-            Self::Fixed(vm, cache, global) => Ok(f(vm, cache, *global)),
-            Self::Dynamic(bcache) => {
+            Self::Fixed(re, sc, global) => Ok(f(re, sc, *global)),
+            Self::Dynamic(cache, sc) => {
                 let pat = view_req_str(pat_arg)?;
                 let fl = flags_arg.map(view_req_str).transpose()?.unwrap_or("");
-                let (vm, global, cache) = bcache
-                    .get_or_compile(pat, fl, allow_g)
+                let (opts, global) =
+                    regex_options(fl, allow_g).map_err(|_| EvalErrorCode::InvalidCast)?;
+                let re = cache
+                    .get_or_compile(pat, &opts)
                     .map_err(|_| EvalErrorCode::InvalidCast)?;
-                Ok(f(&vm, cache, global))
+                Ok(f(&re, sc, global))
             }
         }
     }
@@ -1178,8 +1131,8 @@ pub(super) fn eval_regexp_matches(
     let mut re = RowRegex::prepare(args, ctx, policy, 2, false)?;
     eval_view_bool_rows(args, ctx, policy, |v| {
         let s = view_req_str(v[0])?;
-        re.resolve(v[1], v.get(2).copied(), false, |vm, cache, _| {
-            vm.is_match(cache, Input::new(s.as_bytes()))
+        re.resolve(v[1], v.get(2).copied(), false, |re, sc, _| {
+            re.is_match(s.as_bytes(), sc)
         })
     })
 }
@@ -1190,10 +1143,11 @@ pub(super) fn eval_regexp_replace(
     policy: &mut ErrorPolicy<'_>,
 ) -> Result<ColumnVector<'static>, EngineError> {
     let mut re = RowRegex::prepare(args, ctx, policy, 3, true)?;
+    let mut caps = Vec::new();
     eval_view_utf8_rows(args, ctx, policy, |v| {
         let (s, repl) = (view_req_str(v[0])?, view_req_str(v[2])?);
-        re.resolve(v[1], v.get(3).copied(), true, |vm, cache, global| {
-            regexp_replace_one(vm, cache, s, repl, global)
+        re.resolve(v[1], v.get(3).copied(), true, |re, sc, global| {
+            regexp_replace_one(re, sc, &mut caps, s, repl, global)
         })?
     })
 }
@@ -1204,6 +1158,7 @@ pub(super) fn eval_regexp_extract(
     policy: &mut ErrorPolicy<'_>,
 ) -> Result<ColumnVector<'static>, EngineError> {
     let mut re = RowRegex::prepare(args, ctx, policy, 3, false)?;
+    let mut caps = Vec::new();
     eval_view_utf8_rows(args, ctx, policy, |v| {
         let s = view_req_str(v[0])?;
         let group = match v.get(2) {
@@ -1212,8 +1167,8 @@ pub(super) fn eval_regexp_extract(
                 usize::try_from(view_req_i64(g)?).map_err(|_| EvalErrorCode::InvalidCast)?
             }
         };
-        Ok(re.resolve(v[1], v.get(3).copied(), false, |vm, cache, _| {
-            regexp_extract_one(vm, cache, s, group)
+        Ok(re.resolve(v[1], v.get(3).copied(), false, |re, sc, _| {
+            regexp_extract_one(re, sc, &mut caps, s, group)
         })??)
     })
 }
@@ -1231,8 +1186,8 @@ pub(super) fn eval_regexp_split_to_array(
         let fl = decs
             .get(2)
             .map(|d| d.row_view(row).unwrap_or(NON_SCALAR_VIEW));
-        re.resolve(pat, fl, false, |vm, cache, _| {
-            regexp_split_into(vm, cache, s, &mut push)
+        re.resolve(pat, fl, false, |re, sc, _| {
+            regexp_split_into(re, sc, s, &mut push)
         })?
     })
 }

@@ -9,7 +9,7 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use crate::host::{ByteRead, IoError};
-use crate::io::compress::{CompressError, drain_reader_to_vec, ok_io, reserve_io};
+use crate::io::compress::common::{CompressError, drain_reader_to_vec, ok_io, reserve_io};
 
 const BLOCK_MAGIC: u64 = 0x3141_5926_5359;
 const EOS_MAGIC: u64 = 0x1772_4538_5090;

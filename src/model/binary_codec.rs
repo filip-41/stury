@@ -5,7 +5,7 @@
 
 use alloc::vec::Vec;
 
-use crate::host::{ByteWrite, CancelToken, Executor, IoError};
+use crate::host::{ByteWrite, CancelToken, Executor, IoError, SyncLock};
 use crate::kern::utf8::validate_utf8;
 use crate::model::facts::TreeFacts;
 use crate::model::format::FormatId;
@@ -553,6 +553,202 @@ macro_rules! define_binary_decode_drivers {
 }
 pub(crate) use define_binary_decode_drivers;
 
+/// Flush buffer threshold for direct binary -> NDJSON transcoders (`64 KiB`).
+pub(crate) const TRANSCODE_FLUSH: usize = 64 * 1024;
+
+/// Zero-`TreeTape` [`crate::model::DemandSink`] emitting compact JSON bytes directly from
+/// streaming binary decoders (CBOR, MessagePack).
+pub(crate) struct JsonEncodeSink<'src> {
+    src: &'src [u8],
+    pub(crate) out: Vec<u8>,
+    stack: Vec<u8>,
+    skip_key: usize,
+}
+
+impl<'src> JsonEncodeSink<'src> {
+    pub(crate) fn new(src: &'src [u8]) -> Self {
+        let cap = TRANSCODE_FLUSH.min(src.len().saturating_mul(2).max(1024));
+        Self {
+            src,
+            out: Vec::with_capacity(cap),
+            stack: Vec::with_capacity(16),
+            skip_key: 0,
+        }
+    }
+
+    #[inline(always)]
+    fn before(&mut self) -> Option<bool> {
+        if self.skip_key > 0 {
+            return None;
+        }
+        let Some(t) = self.stack.last_mut() else {
+            return Some(false);
+        };
+        let k = (*t & 3) == 3;
+        if (*t & 1) == 0 || k {
+            if (*t & 4) != 0 {
+                self.out.push(b',');
+            }
+            *t = (*t | 4) & !2;
+        } else {
+            self.out.push(b':');
+            *t |= 2;
+        }
+        Some(k)
+    }
+}
+
+impl DemandSink for JsonEncodeSink<'_> {
+    const CAN_SKIP: bool = false;
+    type Regs = ();
+    fn init_regs(&mut self) {}
+    fn finish_regs(&mut self, _: ()) {}
+    fn on_scalar(&mut self, _: (), o: u64, n: u32, k: NK, r: NodeRole, f: u16) -> ((), SinkAction) {
+        let s = &self.src[o as usize..o as usize + n as usize];
+        self.on_scalar_bytes((), s, k, r, f)
+    }
+    fn on_scalar_bytes(&mut self, _: (), b: &[u8], k: NK, _: NodeRole, _: u16) -> ((), SinkAction) {
+        let Some(is_k) = self.before() else {
+            return ((), SinkAction::Continue);
+        };
+        match k {
+            NK::String => mw::write_json_escaped_str(b, false, &mut self.out),
+            NK::Bytes => {
+                self.out.push(b'"');
+                mw::encode_base64_std_sink(b, &mut self.out);
+                self.out.push(b'"');
+            }
+            _ => {
+                let s = match k {
+                    NK::Number => b,
+                    NK::True => b"true",
+                    NK::False => b"false",
+                    _ => b"null",
+                };
+                if is_k {
+                    self.out.push(b'"');
+                }
+                self.out.extend_from_slice(s);
+                if is_k {
+                    self.out.push(b'"');
+                }
+            }
+        }
+        ((), SinkAction::Continue)
+    }
+    fn on_typed_scalar(
+        &mut self,
+        _: (),
+        lo: u64,
+        m: u32,
+        k: NK,
+        _: NodeRole,
+        _: u16,
+    ) -> ((), SinkAction) {
+        let Some(is_k) = self.before() else {
+            return ((), SinkAction::Continue);
+        };
+        let (o, q) = (
+            &mut self.out,
+            is_k || matches!(k, NK::Date32 | NK::Timestamp64),
+        );
+        if q {
+            o.push(b'"');
+        }
+        match k {
+            NK::Int => mw::write_i64_bytes(lo as i64, o),
+            NK::Uint => mw::write_u64_bytes(lo, o),
+            NK::Float => match f64::from_bits(lo) {
+                f if is_k && f.is_nan() => o.extend_from_slice(b"NaN"),
+                f if is_k && f.is_infinite() => {
+                    o.extend_from_slice(if f < 0.0 { b"-Infinity" } else { b"Infinity" });
+                }
+                f => mw::write_f64_json_bytes(f, o),
+            },
+            NK::False => o.extend_from_slice(b"false"),
+            NK::True => o.extend_from_slice(b"true"),
+            NK::Date32 => write_date32_bytes(lo as i32, o),
+            NK::Timestamp64 => {
+                mw::write_timestamp64_raw_bytes(lo as i64, ((m >> 16) & 3) as u8, m as u16, o);
+            }
+            NK::Decimal64 => mw::write_decimal128_bytes(i128::from(lo as i64), (m >> 8) as i8, o),
+            _ => o.extend_from_slice(b"null"),
+        }
+        if q {
+            o.push(b'"');
+        }
+        ((), SinkAction::Continue)
+    }
+    fn on_open(&mut self, _: (), _: u64, k: NK, _: NodeRole) -> ((), SinkAction) {
+        match self.before() {
+            None => self.skip_key += 1,
+            Some(true) => {
+                self.out.extend_from_slice(b"\"\"");
+                self.skip_key = 1;
+            }
+            Some(false) => {
+                let m = k == NK::Object;
+                self.out.push(if m { b'{' } else { b'[' });
+                self.stack.push(u8::from(m) * 3);
+            }
+        }
+        ((), SinkAction::Continue)
+    }
+    fn on_close(&mut self, _: (), _: u64, _: NK) -> ((), SinkAction) {
+        if self.skip_key > 0 {
+            self.skip_key -= 1;
+        } else if let Some(f) = self.stack.pop() {
+            self.out.push(if (f & 1) != 0 { b'}' } else { b']' });
+        }
+        ((), SinkAction::Continue)
+    }
+}
+
+/// Shared parallel zero-`TreeTape` binary sequence -> compact NDJSON transcoder via [`Executor`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn transcode_to_ndjson_parallel<E: Send + From<IoError>>(
+    src: &[u8],
+    exec: &dyn Executor,
+    cancel: &dyn CancelToken,
+    out: &mut dyn ByteWrite,
+    cancelled_err: fn() -> E,
+    stream_fn: &(impl Fn(&[u8], &mut dyn ByteWrite) -> Result<u64, E> + Sync),
+    find_chunks: impl FnOnce(&[u8], usize) -> Option<Vec<(usize, usize)>>,
+) -> Result<u64, E> {
+    if cancel.is_cancelled() {
+        return Err(cancelled_err());
+    }
+    let w = exec.parallelism();
+    if w <= 1 || src.len() < TRANSCODE_FLUSH {
+        return stream_fn(src, out);
+    }
+    let tgt = (src.len() / (w * 2)).clamp(32 * 1024, 512 * 1024);
+    let Some(chunks) = find_chunks(src, tgt).filter(|c| !c.is_empty()) else {
+        return stream_fn(src, out);
+    };
+    let mut written = 0u64;
+    for wave in chunks.chunks(w) {
+        let slots: Vec<_> = wave.iter().map(|_| SyncLock::new(None)).collect();
+        exec.run_parallel(wave.len(), &|wid, active| {
+            for tid in (wid..wave.len()).step_by(active.max(1)) {
+                if cancel.is_cancelled() {
+                    break;
+                }
+                let (s, e) = wave[tid];
+                let mut buf = Vec::with_capacity(e - s + ((e - s) >> 2));
+                let res = stream_fn(&src[s..e], &mut buf).map(|_| buf);
+                slots[tid].with(|slot| *slot = Some(res));
+            }
+        });
+        for slot in slots {
+            let buf = slot.into_inner().unwrap_or_else(|| Err(cancelled_err()))?;
+            out.write_all(&buf)?;
+            written += buf.len() as u64;
+        }
+    }
+    Ok(written)
+}
+
 pub(crate) fn binary_to_ndjson_stream<'a, O: Copy, E: From<IoError>>(
     src: &'a [u8],
     opts: O,
@@ -560,21 +756,21 @@ pub(crate) fn binary_to_ndjson_stream<'a, O: Copy, E: From<IoError>>(
     decode: impl FnOnce(
         &'a [u8],
         O,
-        mw::JsonEncodeSink<'a>,
-        &mut dyn FnMut(&mut mw::JsonEncodeSink<'a>, usize) -> Result<(), E>,
-    ) -> Result<mw::JsonEncodeSink<'a>, E>,
+        JsonEncodeSink<'a>,
+        &mut dyn FnMut(&mut JsonEncodeSink<'a>, usize) -> Result<(), E>,
+    ) -> Result<JsonEncodeSink<'a>, E>,
 ) -> Result<u64, E> {
     let mut n = 0u64;
-    let mut on_doc = |s: &mut mw::JsonEncodeSink<'a>, _: usize| -> Result<(), E> {
+    let mut on_doc = |s: &mut JsonEncodeSink<'a>, _: usize| -> Result<(), E> {
         s.out.push(b'\n');
-        if s.out.len() >= mw::TRANSCODE_FLUSH {
+        if s.out.len() >= TRANSCODE_FLUSH {
             out.write_all(&s.out)?;
             n += s.out.len() as u64;
             s.out.clear();
         }
         Ok(())
     };
-    let s = decode(src, opts, mw::JsonEncodeSink::new(src), &mut on_doc)?;
+    let s = decode(src, opts, JsonEncodeSink::new(src), &mut on_doc)?;
     if !s.out.is_empty() {
         out.write_all(&s.out)?;
         n += s.out.len() as u64;
@@ -598,7 +794,7 @@ pub(crate) fn binary_to_ndjson_parallel<O: Copy + Sync, E: From<IoError> + Send>
         &mut dyn FnMut(&mut ValidateSink, usize) -> Result<(), E>,
     ) -> Result<ValidateSink, E>,
 ) -> Result<u64, E> {
-    mw::transcode_to_ndjson_parallel(src, exec, cancel, out, cancelled, stream_fn, |s, tgt| {
+    transcode_to_ndjson_parallel(src, exec, cancel, out, cancelled, stream_fn, |s, tgt| {
         let (mut chunks, mut start) = (Vec::new(), 0usize);
         let mut on_doc = |_: &mut ValidateSink, pos: usize| -> Result<(), E> {
             if pos - start >= tgt {
@@ -1099,7 +1295,7 @@ macro_rules! define_binary_encode_sink {
                 Self {
                     src,
                     opts,
-                    out: alloc::vec::Vec::with_capacity(src.len().min($crate::model::write::TRANSCODE_FLUSH)),
+                    out: alloc::vec::Vec::with_capacity(src.len().min($crate::model::binary_codec::TRANSCODE_FLUSH)),
                     sc: alloc::vec::Vec::new(),
                     stack: alloc::vec::Vec::with_capacity(16),
                     err: None,
@@ -1518,5 +1714,19 @@ mod tests {
         let mut expected = alloc::vec![b'M', 1, b'S', 1, b'k', b'I'];
         expected.extend_from_slice(&99i64.to_le_bytes());
         assert_eq!(out, expected);
+    }
+
+    #[test]
+    fn json_encode_sink_handles_date32_and_bool_bytes() {
+        let mut sink = JsonEncodeSink::new(b"");
+        let _ = sink.on_open((), 0, NK::Array, NodeRole::Value);
+        let _ = sink.on_typed_scalar((), 0, 0, NK::Date32, NodeRole::Value, 0);
+        let _ = sink.on_scalar_bytes((), b"", NK::True, NodeRole::Value, 0);
+        let _ = sink.on_scalar_bytes((), b"", NK::False, NodeRole::Value, 0);
+        let _ = sink.on_close((), 0, NK::Array);
+        assert_eq!(
+            core::str::from_utf8(&sink.out).unwrap(),
+            r#"["1970-01-01",true,false]"#
+        );
     }
 }

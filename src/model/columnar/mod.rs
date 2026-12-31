@@ -17,6 +17,7 @@ pub(crate) mod builders;
 pub(crate) mod decoded;
 #[cfg(feature = "__columnar")]
 mod dynamic_filter;
+#[cfg(any(feature = "fmt-parquet", feature = "fmt-sty"))]
 pub(crate) mod encoding;
 #[doc(hidden)]
 pub mod hash;
@@ -60,17 +61,18 @@ pub use bitmap::ValidityBitmap;
 #[allow(unused_imports)]
 pub(crate) use decoded::{DecodedSlice, EncodingMap, PhysData};
 #[cfg(feature = "__columnar")]
+#[allow(unused_imports)]
+pub(crate) use dynamic_filter::{
+    BloomProbePlan, SELECTIVITY_WINDOW, Sbbf256, TIER1_MAX_DENSE_SPAN, TIER1_MAX_KEYS,
+    TIER2_MAX_KEYS, TIER3_MAX_KEYS, build_bloom_probe_plan, eval_between_is_tautology,
+    intersect_dict_bitset, ln_f64, parquet_sbbf_block_contains, parquet_sbbf_block_offset,
+    prefetch_read,
+};
+#[cfg(feature = "__columnar")]
 #[doc(hidden)]
 pub use dynamic_filter::{
     DynamicFilter, DynamicFilterConfig, DynamicFilterTier, SelectivityGate,
     apply_dynamic_filters_to_batch,
-};
-#[cfg(feature = "__columnar")]
-#[allow(unused_imports)]
-pub(crate) use dynamic_filter::{
-    SELECTIVITY_WINDOW, Sbbf256, TIER1_MAX_DENSE_SPAN, TIER1_MAX_KEYS, TIER2_MAX_KEYS,
-    TIER3_MAX_KEYS, eval_between_is_tautology, intersect_dict_bitset, ln_f64,
-    parquet_sbbf_block_contains, parquet_sbbf_block_offset, prefetch_read,
 };
 #[allow(unused_imports)]
 pub(crate) use hash::{DEFAULT_HASH_SEED, cmp_i64_f64, mersenne_residue_u64};
@@ -83,11 +85,13 @@ pub use hash::{
 #[doc(hidden)]
 pub use hash::{hash_numeric_decimal128, hash_numeric_f64, hash_numeric_i64, hash_numeric_u64};
 #[cfg(feature = "__columnar")]
-#[allow(unused_imports)]
-pub(crate) use morsel::impl_format_morsel_source;
-#[cfg(feature = "__columnar")]
 #[doc(hidden)]
 pub use morsel::{BatchSliceSource, DynMorselCursor, DynMorselSource, MorselSource};
+#[cfg(feature = "__columnar")]
+#[allow(unused_imports)]
+pub(crate) use morsel::{
+    define_cached_morsel_adapter, drain_morsel_source, impl_format_morsel_source,
+};
 #[cfg(feature = "__columnar")]
 pub use predicate::CmpOp;
 #[cfg(feature = "__columnar")]
@@ -99,8 +103,8 @@ pub use predicate::{
 #[cfg(feature = "__columnar")]
 #[allow(unused_imports)]
 pub(crate) use predicate::{
-    apply_scan_predicates, cmp_decimal_vs_f64, cmp_decimal128_exact, eval_stats_may_match,
-    eval_stats_op_may_match_opt,
+    DynamicFilterWorkerCache, apply_scan_predicates, cmp_decimal_vs_f64, cmp_decimal128_exact,
+    eval_stats_may_match, eval_stats_op_may_match_opt,
 };
 #[cfg(feature = "__columnar")]
 #[doc(hidden)]
@@ -469,6 +473,22 @@ pub(crate) fn coerce_column_for_stream(
         ));
     }
     let val = col.validity().cloned();
+    if *target == LogicalType::Variant {
+        let vc = variant::col_to_variant_column(&col, None)
+            .into_owned_with_budget(None)
+            .ok_or_else(|| {
+                stream_err(
+                    OutOfMemory,
+                    "out of memory coercing column to fixed stream schema",
+                )
+            })?;
+        return Ok(ColumnVector::with_validity_and_absent(
+            LogicalType::Variant,
+            ColumnData::Variant(Box::new(vc)),
+            val,
+            abs,
+        ));
+    }
     let widened = match (target, &col.logical_type, &col.data) {
         (LogicalType::Int64, LogicalType::Int32, ColumnData::FlatI32(v)) => Some(
             ColumnData::FlatI64(v.iter().map(|&x| i64::from(x)).collect()),

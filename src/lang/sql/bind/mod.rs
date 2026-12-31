@@ -20,7 +20,7 @@ use crate::model::columnar::{LogicalType, ScalarValue};
 use super::ast::*;
 use super::{CompiledSql, SqlCatalog, SqlError, SqlOptions};
 
-use agg_win::{bind_standard_agg_op, expr_contains_agg};
+use agg_win::expr_contains_agg;
 use expr::{expand_select_items, format_scalar_label, materialize_col};
 
 #[inline]
@@ -1078,9 +1078,14 @@ impl<'a> Binder<'a> {
                     "PIVOT aggregate argument must reference a column",
                 )?;
                 used.push(c);
-                bind_standard_agg_op(&lname, c, *distinct, &arg_ty).ok_or_else(|| {
-                    sem(ae.offset, format!("unsupported PIVOT aggregate '{name}'"))
-                })?
+                crate::lang::bind_standard_agg_op(
+                    &lname,
+                    c,
+                    *distinct,
+                    &arg_ty,
+                    EvalDialect::Sql3vl,
+                )
+                .ok_or_else(|| sem(ae.offset, format!("unsupported PIVOT aggregate '{name}'")))?
             };
             aggs.push((op, aalias.clone().unwrap_or(lname)));
             agg_tys.push(out_ty);

@@ -1840,6 +1840,56 @@ impl Default for SearchOptions {
     }
 }
 
+impl SearchOptions {
+    /// Validates BM25F parameters (`k1`, `b`, `field_weights`, and `field_b`) against a search
+    /// index spanning `indexed_cols` columns.
+    pub fn validate_for_index(&self, indexed_cols: usize) -> Result<(), String> {
+        if !self.k1.is_finite() || self.k1 < 0.0 {
+            return Err(alloc::format!(
+                "k1 must be finite and >= 0.0, got {}",
+                self.k1
+            ));
+        }
+        if !self.b.is_finite() || !(0.0..=1.0).contains(&self.b) {
+            return Err(alloc::format!(
+                "b must be finite and in [0.0, 1.0], got {}",
+                self.b
+            ));
+        }
+        if !self.field_weights.is_empty() {
+            if self.field_weights.len() != indexed_cols {
+                return Err(alloc::format!(
+                    "weights count ({}) must match index column count ({indexed_cols})",
+                    self.field_weights.len()
+                ));
+            }
+            for &w in &self.field_weights {
+                if !w.is_finite() || w < 0.0 {
+                    return Err(alloc::format!(
+                        "search weight must be finite and >= 0.0, got {w}"
+                    ));
+                }
+            }
+        }
+        if !self.field_b.is_empty() {
+            if self.field_b.len() != indexed_cols {
+                return Err(alloc::format!(
+                    "field_b count ({}) must match index column count ({indexed_cols})",
+                    self.field_b.len()
+                ));
+            }
+            for &bf in &self.field_b {
+                if !bf.is_finite() || !(0.0..=1.0).contains(&bf) {
+                    return Err(alloc::format!(
+                        "search field_b must be finite and in [0.0, 1.0], got {bf}"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Bm25fDocInput<K> {
     pub(crate) key: K,

@@ -12,13 +12,12 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::host::{CancelToken, Executor, ReadAt};
 use crate::model::MAX_SCALAR_LEN;
-use crate::model::SourceError;
 use crate::model::columnar::{
     BudgetAccount, BudgetLease, BufferBacking, BufferBackingList, ColumnData, ColumnPredicate,
-    ColumnVector, DynamicFilter, DynamicFilterSlot, LogicalType, MAX_VARIANT_DEPTH, MorselSource,
-    OwnedBatch, ScanPredicate, SelectivityGate, StringView, VARIANT_EMPTY_METADATA, ValidityBitmap,
-    VariantColumn, VariantMeta, VariantSubtreeEncoder, VectorBatch, apply_dynamic_filters_to_batch,
-    encode_col_row_into, variant_enc,
+    ColumnVector, DynamicFilter, DynamicFilterSlot, DynamicFilterWorkerCache, LogicalType,
+    MAX_VARIANT_DEPTH, OwnedBatch, ScanPredicate, StringView, VARIANT_EMPTY_METADATA,
+    ValidityBitmap, VariantColumn, VariantMeta, VariantSubtreeEncoder, VectorBatch,
+    define_cached_morsel_adapter, encode_col_row_into, variant_enc,
 };
 use crate::model::decimal::fits_decimal_precision;
 
@@ -75,11 +74,7 @@ pub struct OrcWorkerState {
     decomp_tmp: Vec<u8>,
     sel_a: Vec<u32>,
     sel_b: Vec<u32>,
-    dyn_gen: u64,
-    dyn_pred: Option<Arc<ColumnPredicate>>,
-    dyn_filters: Option<Arc<[Arc<DynamicFilter>]>>,
-    dyn_always_false: bool,
-    dyn_gates: Vec<SelectivityGate>,
+    dyn_cache: DynamicFilterWorkerCache,
 }
 
 /// Parallel random-access Apache ORC v0.12 reader backed by [`ReadAt`].
@@ -303,30 +298,13 @@ impl OrcSource {
 
             // Apply dynamic filters (post-projection column indices).
             if let Some(slot) = &self.dynamic_filter {
-                if slot.refresh_all(
-                    &mut state.dyn_gen,
-                    &mut state.dyn_pred,
-                    &mut state.dyn_filters,
-                    &mut state.dyn_always_false,
-                ) {
-                    state.dyn_gates.clear();
-                }
-                if state.dyn_always_false {
+                state.dyn_cache.refresh(slot);
+                if state.dyn_cache.is_always_false() {
                     morsel.decoded = None;
                     morsel.row_offset = morsel.total_rows;
                     return Ok(false);
                 }
-                if let Some(filters) = &state.dyn_filters {
-                    apply_dynamic_filters_to_batch(
-                        filters,
-                        out,
-                        &mut state.sel_b,
-                        &mut state.dyn_gates,
-                    );
-                } else if let Some(pred) = &state.dyn_pred {
-                    pred.apply_to_batch(out, &mut state.sel_b);
-                }
-                if out.is_empty() {
+                if !state.dyn_cache.apply_to_batch(out, &mut state.sel_b) {
                     continue;
                 }
             }
@@ -449,26 +427,57 @@ impl OrcSource {
         }
 
         // Coalesce adjacent needed stream reads into minimal ReadAt calls while strictly
-        // excluding any gap belonging to unprojected columns and enforcing a cumulative
-        // stripe decompression cap (`self.max_stream_bytes`).
+        // excluding any gap belonging to unprojected columns (`max_gap = 0`) and enforcing a
+        // cumulative stripe decompression cap (`self.max_stream_bytes`).
         let mut decoded_streams: Vec<Vec<u8>> = Vec::with_capacity(wanted.len());
         let mut stream_index: BTreeMap<(u32, u8), usize> = BTreeMap::new();
         let mut cum_decompressed = 0usize;
-        let mut i = 0usize;
-        while i < wanted.len() {
+        let mut raw_ranges: Vec<(u64, u64)> = wanted
+            .iter()
+            .map(|w| (w.offset, w.offset + w.length))
+            .collect();
+        let merged =
+            crate::io::coalesce_u64_ranges(&mut raw_ranges, 0, self.max_stream_bytes as u64);
+        let mut decode_one = |ws: &NeededStream,
+                              slice: &[u8],
+                              decomp_tmp: &mut Vec<u8>,
+                              lease: &mut BudgetLease|
+         -> Result<(), OrcError> {
+            let rem_cap = self
+                .max_stream_bytes
+                .checked_sub(cum_decompressed)
+                .ok_or(OrcError::OutOfMemory)?;
+            let mut plain = Vec::new();
+            decompress_orc_stream_into(
+                slice,
+                self.file_meta.codec(),
+                self.file_meta.block_size,
+                rem_cap,
+                &mut plain,
+                decomp_tmp,
+                |n| lease.try_grow_or(n, OrcError::OutOfMemory),
+            )?;
+            cum_decompressed = cum_decompressed
+                .checked_add(plain.len())
+                .ok_or(OrcError::OutOfMemory)?;
+            let idx = decoded_streams.len();
+            if stream_index
+                .insert((ws.column, ws.kind as u8), idx)
+                .is_some()
+            {
+                return Err(OrcError::Corrupt("duplicate ORC stream entry"));
+            }
+            decoded_streams.push(plain);
+            Ok(())
+        };
+        let mut wi = 0usize;
+        for (run_start, run_end) in merged {
             if cancel.is_cancelled() {
                 return Err(OrcError::Cancelled);
             }
-            let run_start = wanted[i].offset;
-            let mut run_end = run_start + wanted[i].length;
-            let mut j = i + 1;
-            while j < wanted.len()
-                && wanted[j].offset == run_end
-                && (run_end - run_start).saturating_add(wanted[j].length)
-                    <= self.max_stream_bytes as u64
-            {
-                run_end += wanted[j].length;
-                j += 1;
+            while wi < wanted.len() && wanted[wi].length == 0 && wanted[wi].offset <= run_start {
+                decode_one(&wanted[wi], &[], &mut state.decomp_tmp, &mut lease)?;
+                wi += 1;
             }
             let run_len = usize::try_from(run_end - run_start)
                 .ok()
@@ -478,37 +487,32 @@ impl OrcSource {
             if run_len > 0 {
                 self.reader.read_exact_at(run_start, &mut state.scratch)?;
             }
-            let mut rel = 0usize;
-            for ws in &wanted[i..j] {
-                let slen = ws.length as usize;
-                let rem_cap = self
-                    .max_stream_bytes
-                    .checked_sub(cum_decompressed)
-                    .ok_or(OrcError::OutOfMemory)?;
-                let mut plain = Vec::new();
-                decompress_orc_stream_into(
-                    &state.scratch[rel..rel + slen],
-                    self.file_meta.codec(),
-                    self.file_meta.block_size,
-                    rem_cap,
-                    &mut plain,
-                    &mut state.decomp_tmp,
-                    |n| lease.try_grow_or(n, OrcError::OutOfMemory),
-                )?;
-                cum_decompressed = cum_decompressed
-                    .checked_add(plain.len())
-                    .ok_or(OrcError::OutOfMemory)?;
-                let idx = decoded_streams.len();
-                if stream_index
-                    .insert((ws.column, ws.kind as u8), idx)
-                    .is_some()
-                {
-                    return Err(OrcError::Corrupt("duplicate ORC stream entry"));
+            while wi < wanted.len() {
+                let ws = &wanted[wi];
+                if ws.length == 0 && ws.offset <= run_end {
+                    decode_one(ws, &[], &mut state.decomp_tmp, &mut lease)?;
+                    wi += 1;
+                } else if ws.offset >= run_start && ws.offset + ws.length <= run_end {
+                    let rel = (ws.offset - run_start) as usize;
+                    let slen = ws.length as usize;
+                    decode_one(
+                        ws,
+                        &state.scratch[rel..rel + slen],
+                        &mut state.decomp_tmp,
+                        &mut lease,
+                    )?;
+                    wi += 1;
+                } else {
+                    break;
                 }
-                decoded_streams.push(plain);
-                rel += slen;
             }
-            i = j;
+        }
+        while wi < wanted.len() {
+            if cancel.is_cancelled() {
+                return Err(OrcError::Cancelled);
+            }
+            decode_one(&wanted[wi], &[], &mut state.decomp_tmp, &mut lease)?;
+            wi += 1;
         }
 
         let ctx = StripeDecodeCtx {
@@ -534,65 +538,22 @@ impl OrcSource {
     }
 }
 
-/// [`MorselSource`] adapter wrapping [`OrcSource`] with cached projected schema.
-pub struct OrcMorselSource {
-    inner: OrcSource,
-    schema: Vec<LogicalType>,
-}
-
-impl OrcMorselSource {
-    /// Wraps an [`OrcSource`] and caches its projected logical schema.
-    #[must_use]
-    pub fn new(inner: OrcSource) -> Self {
-        let schema = inner.logical_schema();
-        Self { inner, schema }
-    }
-
-    /// Returns a reference to the underlying [`OrcSource`].
-    #[allow(dead_code)]
-    #[inline]
-    #[must_use]
-    pub const fn inner(&self) -> &OrcSource {
-        &self.inner
-    }
-}
-
-impl MorselSource<'static> for OrcMorselSource {
-    type Morsel = OrcMorsel;
-    type WorkerState = OrcWorkerState;
-
-    #[inline]
-    fn schema(&self) -> &[LogicalType] {
-        &self.schema
-    }
-    #[inline]
-    fn suggested_parallelism(&self) -> usize {
-        let cap = if self.inner.target_parallelism > 0 {
-            self.inner.target_parallelism
-        } else {
-            usize::MAX
+define_cached_morsel_adapter! {
+    /// [`crate::model::columnar::MorselSource`] adapter wrapping [`OrcSource`] with cached projected schema.
+    pub struct OrcMorselSource(OrcSource) {
+        type Morsel = OrcMorsel;
+        type WorkerState = OrcWorkerState;
+        suggested_parallelism = |src| {
+            let cap = if src.target_parallelism > 0 {
+                src.target_parallelism
+            } else {
+                usize::MAX
+            };
+            src.num_stripes().max(1).min(cap)
         };
-        self.inner.num_stripes().max(1).min(cap)
-    }
-    #[inline]
-    fn claim_morsel(&self) -> Option<Self::Morsel> {
-        self.inner.claim_morsel()
-    }
-    #[inline]
-    fn new_worker_state(&self) -> Self::WorkerState {
-        self.inner.new_worker_state()
-    }
-    #[inline]
-    fn next_batch(
-        &self,
-        morsel: &mut Self::Morsel,
-        state: &mut Self::WorkerState,
-        out: &mut VectorBatch<'static>,
-        cancel: &dyn CancelToken,
-    ) -> Result<bool, SourceError> {
-        self.inner
-            .next_batch(morsel, state, out, cancel)
-            .map_err(Into::into)
+        next_batch = |src, morsel, state, out, cancel| {
+            src.next_batch(morsel, state, out, cancel).map_err(Into::into)
+        };
     }
 }
 

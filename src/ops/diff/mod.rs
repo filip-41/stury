@@ -24,6 +24,7 @@ use crate::model::write::{
     write_quoted_escaped_str_sink, write_u64_bytes,
 };
 use crate::model::{DocElemRoots, Node, NodeKind, NodeRole, TreeTape};
+use crate::ops::{TreeStep, map_tree_iter};
 
 #[cfg(feature = "__columnar")]
 pub use columnar::{
@@ -1571,101 +1572,6 @@ fn decimal_to_diff_value(value: i128, scale: i8) -> DiffValue {
     let mut s = String::new();
     format_decimal128(value, scale, &mut s);
     DiffValue::Decimal(s)
-}
-
-pub(crate) enum TreeStep<'a, S, T, K> {
-    Scalar(T),
-    Arr(&'a [S]),
-    Obj(&'a [(K, S)]),
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn map_tree_iter<'a, S: 'a, T, K: 'a, K2, E>(
-    root: &'a S,
-    base_depth: usize,
-    max_depth: Option<usize>,
-    mut on_depth: impl FnMut() -> Result<T, E>,
-    mut classify: impl FnMut(&'a S) -> Result<TreeStep<'a, S, T, K>, E>,
-    mut map_key: impl FnMut(&K) -> K2,
-    mk_arr: impl Fn(Vec<T>) -> T,
-    mk_obj: impl Fn(Vec<(K2, T)>) -> T,
-    fallback: impl Fn() -> T,
-) -> Result<T, E> {
-    enum Frame<'a, S, T, K, K2> {
-        Arr(&'a [S], Vec<T>),
-        Obj(&'a [(K, S)], Vec<(K2, T)>),
-    }
-
-    let (mut stack, mut next, mut done) = (Vec::<Frame<'a, S, T, K, K2>>::new(), Some(root), None);
-    loop {
-        if let Some(cur) = next.take() {
-            let cur_depth = base_depth.saturating_add(stack.len());
-            if max_depth.is_some_and(|lim| cur_depth >= lim) {
-                done = Some(on_depth()?);
-            } else {
-                match classify(cur)? {
-                    TreeStep::Scalar(v) => done = Some(v),
-                    TreeStep::Arr([]) => done = Some(mk_arr(Vec::new())),
-                    TreeStep::Arr(xs) => stack.push(Frame::Arr(xs, Vec::with_capacity(xs.len()))),
-                    TreeStep::Obj([]) => done = Some(mk_obj(Vec::new())),
-                    TreeStep::Obj(es) => stack.push(Frame::Obj(es, Vec::with_capacity(es.len()))),
-                }
-            }
-            continue;
-        }
-        let child_depth = base_depth.saturating_add(stack.len());
-        match stack.last_mut() {
-            None => return Ok(done.unwrap_or_else(fallback)),
-            Some(Frame::Arr(src, dst)) => {
-                if let Some(v) = done.take() {
-                    dst.push(v);
-                }
-                while dst.len() < src.len() {
-                    if max_depth.is_some_and(|lim| child_depth >= lim) {
-                        dst.push(on_depth()?);
-                        continue;
-                    }
-                    let cur = &src[dst.len()];
-                    match classify(cur)? {
-                        TreeStep::Scalar(v) => dst.push(v),
-                        _ => {
-                            next = Some(cur);
-                            break;
-                        }
-                    }
-                }
-                if next.is_none()
-                    && let Some(Frame::Arr(_, dst)) = stack.pop()
-                {
-                    done = Some(mk_arr(dst));
-                }
-            }
-            Some(Frame::Obj(src, dst)) => {
-                if let Some(v) = done.take() {
-                    dst.push((map_key(&src[dst.len()].0), v));
-                }
-                while dst.len() < src.len() {
-                    let (k, cur) = &src[dst.len()];
-                    if max_depth.is_some_and(|lim| child_depth >= lim) {
-                        dst.push((map_key(k), on_depth()?));
-                        continue;
-                    }
-                    match classify(cur)? {
-                        TreeStep::Scalar(v) => dst.push((map_key(k), v)),
-                        _ => {
-                            next = Some(cur);
-                            break;
-                        }
-                    }
-                }
-                if next.is_none()
-                    && let Some(Frame::Obj(_, dst)) = stack.pop()
-                {
-                    done = Some(mk_obj(dst));
-                }
-            }
-        }
-    }
 }
 
 pub(crate) fn to_value_spec_depth(

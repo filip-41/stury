@@ -19,7 +19,6 @@ use core::fmt;
 use crate::host::IoError;
 use crate::io::compress::{CompressError, DEFAULT_MAX_DECOMPRESSED_BYTES};
 use crate::model::columnar::BudgetAccount;
-use crate::model::{SourceError, SourceErrorKind};
 
 pub use container::{AvroFileMeta, read_avro_header};
 pub use read::{AvroFileSource, AvroStreamReader, read_avro_file};
@@ -174,50 +173,14 @@ impl fmt::Display for AvroError {
     }
 }
 
-impl core::error::Error for AvroError {
-    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
-        match self {
-            Self::Io(e) => Some(e),
-            _ => None,
-        }
-    }
-}
-
-impl From<IoError> for AvroError {
-    #[inline]
-    fn from(e: IoError) -> Self {
-        if matches!(e, IoError::OutOfMemory) {
-            Self::OutOfMemory
-        } else {
-            Self::Io(e)
-        }
-    }
-}
-
-impl From<CompressError> for AvroError {
-    #[inline]
-    fn from(e: CompressError) -> Self {
-        match e {
-            CompressError::Corrupt(m) => Self::Corrupt(m),
-            CompressError::Unsupported(m) => Self::Unsupported(m),
-            CompressError::OutOfMemory => Self::OutOfMemory,
-        }
-    }
-}
-
-impl From<AvroError> for SourceError {
-    fn from(err: AvroError) -> Self {
-        let kind = match &err {
-            AvroError::Cancelled => SourceErrorKind::Cancelled,
-            AvroError::OutOfMemory => SourceErrorKind::OutOfMemory,
-            AvroError::Io(e) => SourceErrorKind::Io(*e),
-            AvroError::InvalidArgument(_) => SourceErrorKind::InvalidArgument,
-            AvroError::Unsupported(_) => SourceErrorKind::Unsupported,
-            AvroError::Corrupt(_) | AvroError::Schema(_) => SourceErrorKind::Corrupt,
-        };
-        Self::new("avro", kind, alloc::format!("{err}"))
-    }
-}
+crate::model::diag::impl_format_error_boilerplate!(
+    AvroError,
+    source_name = "avro",
+    compress = CompressError,
+    extra_source_kinds = {
+        AvroError::Schema(_) => crate::model::SourceErrorKind::Corrupt,
+    },
+);
 
 #[inline]
 pub(crate) fn ensure(cond: bool, msg: &'static str) -> Result<(), AvroError> {

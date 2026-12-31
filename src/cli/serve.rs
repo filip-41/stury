@@ -21,23 +21,19 @@ use stury::model::format::{CapFlags as C, FormatId as F};
 use stury::model::write::WriteOptions;
 use stury::ops::diff::{
     ConflictStrategy, DEFAULT_MAX_DEPTH, DiffOptions, DiffValue, MergeOptions, MergeResult,
-    apply_patch_to_session, diff_to_json_patch, diff_values, merge_cst, parse_json_patch,
+    parse_json_patch,
 };
-use stury::ops::edit::{EditOptions, EditSession};
-use stury::ops::inspect::{
-    InspectError, InspectOptions, InspectScalarStyle, format_has_detail, inspect_bytes,
-    inspect_read_at, inspect_scalar_shape,
-};
+use stury::ops::edit::EditOptions;
+use stury::ops::inspect::InspectOptions;
 use stury::ops::outline::{PathStyle, outline_bytes, outline_table_source};
 use stury::ops::query::{QueryEngine, SqRunOptions};
 use stury::ops::schema::codegen::CodegenTarget;
+use stury::ops::schema::driver::analyze_impact_with_subsumption;
 use stury::ops::schema::{
-    CompatMode, EmptyResolver, SchemaDialect, SchemaDoc, SchemaLoadOptions, SubsumptionOptions,
-    ValidateScratch, analyze_impact, load_schema,
+    CompatMode, SchemaDialect, SchemaDoc, SubsumptionOptions, ValidateScratch,
 };
 use stury::ops::store::{
-    DbEngine, DbTableSource, SearchOptions, TableDef, attach_db_tables, decode_key_scalar,
-    decode_row_scalar,
+    DbEngine, DbTableSource, SearchOptions, TableDef, attach_db_tables, decode_pk_scalar,
 };
 use stury::{VERSION, kern};
 
@@ -47,18 +43,19 @@ use super::cancel;
 use super::completions::{HELP_FORMATS, HELP_LANGUAGES};
 use super::diag::{CliError as E, EXIT_OK, format_unified_diff};
 use super::edit::{
-    EditVerifyConfig, StagedEdit, apply_edit_script_to_session, compile_verify_query,
-    edit_dirty_and_summaries, is_dot_edit_script, patch_sheet_with_diff_ops,
-    patch_sheet_with_script, verify_and_commit_atomic,
+    EditVerifyConfig, StagedEdit, apply_dot_or_sheet_edit_bytes, apply_json_patch_bytes,
+    apply_merge_patch_bytes, compile_verify_query, edit_dirty_and_summaries, is_dot_edit_script,
+    verify_and_commit_atomic,
 };
 use super::eval::{
-    CompiledQuery, EvalError, QueryInput, compile_query, decode_doc_bytes,
-    eval_compiled_with_cancel, infer_schema_str, parse_json_tape, write_scalars_to_format,
+    CompiledQuery, EvalError, QueryInput, compile_query, eval_compiled_with_cancel,
+    infer_schema_str, parse_json_tape, write_scalars_to_format,
 };
 use super::input::{
     Obj, ReadLineOutcome, Res, make_engine, read_bounded_line, read_opts_from_cli, s_obj, sb, sf,
     ss, su,
 };
+use super::inspect::{InspectShapeError, inspect_bytes_shape, inspect_read_at_shape};
 use super::io::{
     detect_format_from_path, has_sensitive_component, percent_decode_utf8, write_in_place_atomic,
 };
@@ -70,7 +67,7 @@ use super::jsonrpc::{
     read_rpc_message, rpc_err, rpc_ok, s_bool, s_get, s_str,
 };
 use super::out::compact_json_scalar;
-use super::transform::merge_patch_to_diff_ops;
+use super::subcmd::merge_conflicts_to_scalars;
 
 const DEFAULT_MAX_CACHE_ENTRIES: usize = 128;
 const DEFAULT_MAX_CACHE_BYTES: usize = 16 * 1024 * 1024;
@@ -305,18 +302,6 @@ fn check_cancel_op(tok: &dyn CancelToken) -> Result<(), OpError> {
     } else {
         Ok(())
     }
-}
-
-fn commit_cst_edit(
-    raw: &[u8],
-    fmt: F,
-    eo: EditOptions,
-    mutate: impl FnOnce(&mut EditSession) -> Result<(), OpError>,
-) -> Result<Vec<u8>, OpError> {
-    let mut sess = EditSession::parse_encoded(raw, None, fmt).map_err(OpError::rt)?;
-    sess.set_edit_anchors(eo.edit_anchors);
-    mutate(&mut sess)?;
-    Ok(sess.commit(eo).map_err(OpError::rt)?.bytes)
 }
 
 fn parse_req_lang(p: &SV, field: &str, default_lang: QueryLang) -> Result<QueryLang, OpError> {
@@ -778,46 +763,42 @@ impl ServerState {
         let explicit_fmt = s_get(p, fk)
             .map(|_| Self::parse_fmt(p, fk, F::Json))
             .transpose()?;
-        let load_side = |val_k1: &str, val_k2: &str, path_k: &str| -> Result<DiffValue, OpError> {
-            let (raw, fmt) = if let Some(ps) = s_str(p, path_k) {
-                let (_, bytes) = self.read_jailed_file(ps)?;
-                let f = explicit_fmt
-                    .or_else(|| detect_format_from_path(Some(ps)))
-                    .or_else(|| sniff_bytes_with_eof(&bytes, true).format)
-                    .unwrap_or(F::Json);
-                (bytes, f)
-            } else {
-                let v = s_get(p, val_k1)
-                    .or_else(|| s_get(p, val_k2))
-                    .ok_or_else(|| {
-                        OpError::invalid(format!(
-                            "missing required field '{val_k1}' (or '{path_k}')"
-                        ))
-                    })?;
-                let f = explicit_fmt.unwrap_or(F::Json);
-                let b = match v {
-                    SV::Utf8(s) if f != F::Json => s.as_bytes().to_vec(),
-                    o => compact_json_scalar(o).into_bytes(),
-                };
-                (b, f)
+        let load_side =
+            |val_k1: &str, val_k2: &str, path_k: &str| -> Result<(Vec<u8>, F), OpError> {
+                if let Some(ps) = s_str(p, path_k) {
+                    let (_, bytes) = self.read_jailed_file(ps)?;
+                    let f = explicit_fmt
+                        .or_else(|| detect_format_from_path(Some(ps)))
+                        .or_else(|| sniff_bytes_with_eof(&bytes, true).format)
+                        .unwrap_or(F::Json);
+                    Ok((bytes, f))
+                } else {
+                    let v = s_get(p, val_k1)
+                        .or_else(|| s_get(p, val_k2))
+                        .ok_or_else(|| {
+                            OpError::invalid(format!(
+                                "missing required field '{val_k1}' (or '{path_k}')"
+                            ))
+                        })?;
+                    let f = explicit_fmt.unwrap_or(F::Json);
+                    let b = match v {
+                        SV::Utf8(s) if f != F::Json => s.as_bytes().to_vec(),
+                        o => compact_json_scalar(o).into_bytes(),
+                    };
+                    Ok((b, f))
+                }
             };
-            decode_doc_bytes(&raw, fmt, &self.opts)
-                .map(|(s, _)| DiffValue::from_scalar(&s))
-                .map_err(OpError::rt)
-        };
+        let (old_b, old_f) = load_side("old", "a", "old_path")?;
+        let (new_b, new_f) = load_side("new", "b", "new_path")?;
         let dop = DiffOptions {
             array_key: s_str(p, "key"),
+            max_depth: self.opts.max_depth.unwrap_or(DEFAULT_MAX_DEPTH),
             ..Default::default()
         };
-        let ops = diff_values(
-            &load_side("old", "a", "old_path")?,
-            &load_side("new", "b", "new_path")?,
-            &dop,
-        )
-        .map_err(OpError::rt)?;
-        let pj = diff_to_json_patch(&ops).map_err(OpError::rt)?;
+        let diff = stury::diff_formats(&old_b, old_f, &new_b, new_f, &dop).map_err(OpError::rt)?;
+        let pj = diff.to_json_patch().map_err(OpError::rt)?;
         let pt = fjson::build(pj.as_bytes()).map_err(OpError::rt)?;
-        let mut fs = vec![sb("equal", ops.is_empty()), sf("ops", pt.to_scalar(0))];
+        let mut fs = vec![sb("equal", diff.is_empty()), sf("ops", pt.to_scalar(0))];
         if s_bool(p, "emit_patch").unwrap_or(false) {
             fs.push(ss("patch", pj));
         }
@@ -879,6 +860,16 @@ impl ServerState {
             .build())
     }
 
+    fn ensure_editable(fmt: F, what: &str) -> Result<(), OpError> {
+        if !matches!(fmt, F::Xlsx | F::Ods) && !fmt.caps().flags.contains(C::HAS_CST) {
+            return Err(OpError::invalid(format!(
+                "format '{}' does not support {what}",
+                fmt.name()
+            )));
+        }
+        Ok(())
+    }
+
     fn apply_patch_bytes(
         &self,
         raw: &[u8],
@@ -886,39 +877,37 @@ impl ServerState {
         label: &str,
         req: &EditReq<'_>,
     ) -> Result<Vec<u8>, OpError> {
-        let is_sheet = matches!(fmt, F::Xlsx | F::Ods);
         if let Some(pv) = req.patch {
             let ops = parse_json_patch(str_or_json(pv).as_bytes())
                 .map_err(|e| OpError::compile(format!("invalid JSON Patch: {e}")))?;
-            if is_sheet {
-                return patch_sheet_with_diff_ops(
-                    raw,
-                    label,
-                    &ops,
-                    req.sheet,
-                    self.opts.max_memory,
-                )
-                .map_err(|e| OpError::rt(e.message));
-            }
-            return commit_cst_edit(raw, fmt, req.eo, |sess| {
-                apply_patch_to_session(sess, &ops).map_err(OpError::rt)
-            });
+            return apply_json_patch_bytes(
+                raw,
+                fmt,
+                label,
+                &ops,
+                req.sheet,
+                self.opts.max_memory,
+                req.eo,
+            )
+            .map_err(|e| OpError::rt(e.message));
         }
         if let Some(mp) = req.merge_patch {
-            if is_sheet {
+            if matches!(fmt, F::Xlsx | F::Ods) {
                 return Err(OpError::invalid(
                     "merge_patch is not supported on spreadsheet workbooks (use 'patch' or 'filter')",
                 ));
             }
-            let mp_str = str_or_json(mp);
-            let tape = fjson::build(mp_str.as_bytes())
+            let mp_s = str_or_json(mp);
+            let tape = fjson::build(mp_s.as_bytes())
                 .map_err(|e| OpError::compile(format!("invalid JSON Merge Patch: {e}")))?;
-            let patch_val = DiffValue::from_tape(&tape, 0);
-            return commit_cst_edit(raw, fmt, req.eo, |sess| {
-                let (t, _, _) = sess.project_tape().map_err(OpError::rt)?;
-                let ops = merge_patch_to_diff_ops(&DiffValue::from_tape(&t, 0), &patch_val);
-                apply_patch_to_session(sess, &ops).map_err(OpError::rt)
-            });
+            return apply_merge_patch_bytes(
+                raw,
+                fmt,
+                label,
+                &DiffValue::from_tape(&tape, 0),
+                req.eo,
+            )
+            .map_err(|e| OpError::rt(e.message));
         }
         Err(OpError::invalid(
             "patch requires either 'patch' (RFC 6902 JSON Patch) or 'merge_patch' (RFC 7396 JSON Merge Patch)",
@@ -946,12 +935,7 @@ impl ServerState {
 
     fn op_patch(&self, p: &SV) -> Result<SV, OpError> {
         self.run_single_edit(p, |raw, fmt, label, req| {
-            if !matches!(fmt, F::Xlsx | F::Ods) && !fmt.caps().flags.contains(C::HAS_CST) {
-                return Err(OpError::invalid(format!(
-                    "format '{}' does not support lossless patching",
-                    fmt.name()
-                )));
-            }
+            Self::ensure_editable(fmt, "lossless patching")?;
             self.apply_patch_bytes(raw, fmt, label, req)
         })
     }
@@ -964,23 +948,22 @@ impl ServerState {
         req: &EditReq<'_>,
         tok: &dyn CancelToken,
     ) -> Result<Vec<u8>, OpError> {
-        if !matches!(fmt, F::Xlsx | F::Ods) && !fmt.caps().flags.contains(C::HAS_CST) {
-            return Err(OpError::invalid(format!(
-                "format '{}' does not support lossless CST editing",
-                fmt.name()
-            )));
-        }
+        Self::ensure_editable(fmt, "lossless CST editing")?;
         if req.patch.is_some() || req.merge_patch.is_some() {
             self.apply_patch_bytes(raw, fmt, label, req)
         } else if let Some(filter) = req.filter {
-            if matches!(fmt, F::Xlsx | F::Ods) {
-                patch_sheet_with_script(raw, label, filter, req.sheet, self.opts.max_memory)
-                    .map_err(|e| OpError::rt(e.message))
-            } else if is_dot_edit_script(filter) {
-                commit_cst_edit(raw, fmt, req.eo, |sess| {
-                    apply_edit_script_to_session(sess, label, filter, req.create)
-                        .map_err(|e| OpError::rt(e.message))
-                })
+            if matches!(fmt, F::Xlsx | F::Ods) || is_dot_edit_script(filter) {
+                apply_dot_or_sheet_edit_bytes(
+                    raw,
+                    fmt,
+                    label,
+                    filter,
+                    req.sheet,
+                    req.create,
+                    self.opts.max_memory,
+                    req.eo,
+                )
+                .map_err(|e| OpError::rt(e.message))
             } else {
                 let clk = MonotonicClock::new();
                 let mut ro = SqRunOptions {
@@ -1244,21 +1227,11 @@ impl ServerState {
             ));
         }
         let (clean, out, cs) =
-            match merge_cst(&base, &ours, &theirs, fmt, &mopts).map_err(OpError::rt)? {
+            match stury::merge(&base, &ours, &theirs, fmt, &mopts).map_err(OpError::rt)? {
                 MergeResult::Clean(out) => (true, out, Vec::new()),
-                MergeResult::Conflicts { output, conflicts } => (
-                    false,
-                    output,
-                    conflicts
-                        .iter()
-                        .map(|c| {
-                            Obj::new()
-                                .s("path", c.path.as_str())
-                                .s("kind", format!("{:?}", c.kind))
-                                .build()
-                        })
-                        .collect(),
-                ),
+                MergeResult::Conflicts { output, conflicts } => {
+                    (false, output, merge_conflicts_to_scalars(&conflicts))
+                }
             };
         let changed = out != ours;
         let should_write = if clean {
@@ -1294,46 +1267,18 @@ impl ServerState {
             .build())
     }
 
-    fn finish_inspect(
-        &self,
-        res: Result<SV, InspectError>,
-        fmt: F,
-        small_csv: Option<&[u8]>,
-    ) -> Result<SV, OpError> {
-        let mut sv = res.map_err(|e| match e {
-            InspectError::Cancelled => cancel_op_err(),
-            other => OpError::rt(other),
-        })?;
-        if let SV::Struct(fs) = &mut sv {
-            if let Some(n) = fs.iter().find_map(|(k, v)| match (k.as_ref(), v) {
-                ("rows", SV::UInt64(n)) => Some(*n),
-                _ => None,
-            }) {
-                fs.push(ss("root_kind", "array"));
-                fs.push(su("len", n));
-            } else if matches!(fmt, F::Csv | F::Tsv) {
-                fs.push(ss("root_kind", "array"));
-                if let Some(bytes) = small_csv
-                    && let Ok((SV::List(rows), _)) = decode_doc_bytes(bytes, fmt, &self.opts)
-                {
-                    fs.push(su("len", rows.len() as u64));
-                }
-            }
-        }
-        Ok(sv)
-    }
-
     fn op_inspect(&self, p: &SV, tok: &dyn CancelToken) -> Result<SV, OpError> {
-        const CSV_EXACT_LEN_MAX_BYTES: u64 = 32 * 1024;
         check_cancel_op(tok)?;
-        let ro = read_opts_from_cli(&self.opts).map_err(|e| OpError::rt(e.message))?;
         let iopts = InspectOptions {
-            read: ro,
+            read: read_opts_from_cli(&self.opts).map_err(|e| OpError::rt(e.message))?,
             max_bytes: Some(self.max_file_bytes),
             ..Default::default()
         };
-
-        let (raw, fmt) = if let Some(path_str) = s_str(p, "path") {
+        let map_err = |e| match e {
+            InspectShapeError::Cancelled => cancel_op_err(),
+            InspectShapeError::Message(m) => OpError::rt(m),
+        };
+        if let Some(path_str) = s_str(p, "path") {
             let (_canon, ra) = self.open_jailed_read_at(path_str)?;
             let fmt = if s_get(p, "format").is_some() {
                 Self::parse_fmt(p, "format", F::Json)?
@@ -1350,61 +1295,38 @@ impl ServerState {
                     })
                     .unwrap_or(F::Json)
             };
-            if format_has_detail(fmt) {
-                let res =
-                    inspect_read_at(Arc::clone(&ra), fmt, &iopts, InspectScalarStyle::Full, tok);
-                let small_csv = (matches!(fmt, F::Csv | F::Tsv)
-                    && ra.len() <= CSV_EXACT_LEN_MAX_BYTES)
-                    .then(|| {
-                        let mut buf = vec![0u8; ra.len() as usize];
-                        (buf.is_empty() || ra.read_exact_at(0, &mut buf).is_ok()).then_some(buf)
-                    })
-                    .flatten();
-                return self.finish_inspect(res, fmt, small_csv.as_deref());
-            }
-            if ra.len() > self.max_file_bytes as u64 {
-                return Err(OpError::rt(format!(
-                    "file '{path_str}' exceeds max file size ({} bytes)",
-                    self.max_file_bytes
-                )));
-            }
-            let len = usize::try_from(ra.len())
-                .map_err(|_| OpError::rt("file exceeds addressable memory"))?;
-            let mut raw = vec![0u8; len];
-            if len > 0 {
-                ra.read_exact_at(0, &mut raw).map_err(OpError::rt)?;
-            }
-            (raw, fmt)
+            return inspect_read_at_shape(
+                ra,
+                path_str,
+                fmt,
+                &iopts,
+                self.max_file_bytes,
+                &self.opts,
+                tok,
+            )
+            .map_err(map_err);
+        }
+        let dv = Self::req_data(p)?;
+        let (raw, fmt) = if s_get(p, "format").is_some() {
+            let f = Self::parse_fmt(p, "format", F::Json)?;
+            (Self::extract_bytes(p, dv, f, false), f)
+        } else if let Some(s) = s_str(p, "raw").or_else(|| s_str(p, "input")) {
+            (
+                s.as_bytes().to_vec(),
+                sniff_bytes_with_eof(s.as_bytes(), true)
+                    .format
+                    .unwrap_or(F::Json),
+            )
+        } else if let SV::Utf8(s) = dv
+            && let Some(f) = sniff_bytes_with_eof(s.as_bytes(), true)
+                .format
+                .filter(|&f| f != F::Json)
+        {
+            (s.as_bytes().to_vec(), f)
         } else {
-            let dv = Self::req_data(p)?;
-            let (raw, fmt) = if s_get(p, "format").is_some() {
-                let f = Self::parse_fmt(p, "format", F::Json)?;
-                (Self::extract_bytes(p, dv, f, false), f)
-            } else if let Some(s) = s_str(p, "raw").or_else(|| s_str(p, "input")) {
-                let f = sniff_bytes_with_eof(s.as_bytes(), true)
-                    .format
-                    .unwrap_or(F::Json);
-                (s.as_bytes().to_vec(), f)
-            } else if let SV::Utf8(s) = dv
-                && let Some(f) = sniff_bytes_with_eof(s.as_bytes(), true)
-                    .format
-                    .filter(|&f| f != F::Json)
-            {
-                (s.as_bytes().to_vec(), f)
-            } else {
-                (compact_json_scalar(dv).into_bytes(), F::Json)
-            };
-            if format_has_detail(fmt) {
-                let res = inspect_bytes(&raw, fmt, &iopts, InspectScalarStyle::Full, tok);
-                let small_csv = (matches!(fmt, F::Csv | F::Tsv)
-                    && (raw.len() as u64) <= CSV_EXACT_LEN_MAX_BYTES)
-                    .then_some(raw.as_slice());
-                return self.finish_inspect(res, fmt, small_csv);
-            }
-            (raw, fmt)
+            (compact_json_scalar(dv).into_bytes(), F::Json)
         };
-        let (sc, _) = decode_doc_bytes(&raw, fmt, &self.opts).map_err(OpError::rt)?;
-        Ok(inspect_scalar_shape(&sc, fmt, raw.len() as u64))
+        inspect_bytes_shape(&raw, fmt, &iopts, &self.opts, tok).map_err(map_err)
     }
 
     fn op_outline(&self, p: &SV) -> Result<SV, OpError> {
@@ -1488,12 +1410,13 @@ impl ServerState {
         path_k: &str,
         dialect: SchemaDialect,
     ) -> Result<(Arc<SchemaDoc>, bool), OpError> {
-        let (sstr, from_inline) = if let Some(ps) = s_str(p, path_k) {
+        let (sstr, path_hint, from_inline) = if let Some(ps) = s_str(p, path_k) {
             let (_, bytes) = self.read_jailed_file(ps)?;
             (
                 String::from_utf8(bytes).map_err(|_| {
                     OpError::compile(format!("schema file '{ps}' is not valid UTF-8"))
                 })?,
+                Some(ps),
                 false,
             )
         } else {
@@ -1502,17 +1425,24 @@ impl ServerState {
                 .ok_or_else(|| {
                     OpError::invalid(format!("missing required field '{val_k}' (or '{path_k}')"))
                 })?;
-            (str_or_json(sv), true)
+            (str_or_json(sv), None, true)
         };
         let key = CacheKey::Schema(Self::dialect_cache_tag(dialect), sstr.clone());
         if let Some(CacheVal::Schema(s)) = self.cache.get(&key) {
             return Ok((Arc::clone(s), true));
         }
-        let mut lo = SchemaLoadOptions::default();
-        lo.max_depth = self.opts.max_depth.unwrap_or(lo.max_depth);
-        lo.max_nodes = self.opts.max_nodes.unwrap_or(lo.max_nodes);
-        lo.assert_format = self.opts.schema_format_assert;
-        let loaded = load_schema(sstr.as_bytes(), dialect, &lo, &EmptyResolver).map_err(|e| {
+        let dname = if dialect.is_json() {
+            "json-schema"
+        } else {
+            dialect.as_str()
+        };
+        let loaded = super::schema::load_offline_schema_bytes(
+            sstr.as_bytes(),
+            Some(dname),
+            path_hint,
+            &self.opts,
+        )
+        .map_err(|e| {
             let trimmed = sstr.trim();
             let looks_like_path = from_inline
                 && !trimmed.contains('\n')
@@ -1606,7 +1536,13 @@ impl ServerState {
             self.load_schema_from_param(p, "old_schema", Some("old"), "old_path", dialect)?;
         let (new_doc, _) =
             self.load_schema_from_param(p, "new_schema", Some("new"), "new_path", dialect)?;
-        let rep = analyze_impact(&old_doc, &new_doc, mode, &SubsumptionOptions::default());
+        let rep = analyze_impact_with_subsumption(
+            &old_doc,
+            &new_doc,
+            mode,
+            &SubsumptionOptions::default(),
+        )
+        .report;
         Ok(rep.to_scalar(true))
     }
 }
@@ -1651,15 +1587,17 @@ fn op_db_query(
     let sql = s_str(p, "sql")
         .or_else(|| s_str(p, "query"))
         .ok_or_else(|| OpError::invalid("missing required string field 'sql'"))?;
-    let mut qe = attach_db_tables(QueryEngine::new(), Arc::clone(db)).map_err(OpError::rt)?;
+    let qe = attach_db_tables(QueryEngine::new(), Arc::clone(db)).map_err(OpError::rt)?;
+    let mut params = Vec::new();
     if let Some(pv) = s_get(p, "params") {
         match pv {
             SV::Null => {}
             SV::Struct(entries) => {
-                for (k, v) in entries {
-                    let name = k.strip_prefix('$').unwrap_or(k.as_ref());
-                    qe = qe.with_param(name, v.clone());
-                }
+                params.extend(
+                    entries
+                        .iter()
+                        .map(|(k, v)| (k.as_ref().to_owned(), v.clone())),
+                );
             }
             _ => {
                 return Err(OpError::invalid(
@@ -1668,9 +1606,12 @@ fn op_db_query(
             }
         }
     }
+    let (qe, plan) = qe
+        .compile_sql_with_params(sql, &params)
+        .map_err(OpError::rt)?;
     let clk = MonotonicClock::new();
     let res = qe
-        .query_sql(sql, &InlineExecutor, tok, &clk)
+        .execute(&plan, &InlineExecutor, tok, &clk)
         .map_err(OpError::rt)?;
     let cols: Vec<SV> = res
         .column_names
@@ -1678,27 +1619,24 @@ fn op_db_query(
         .map(|c| SV::Utf8(c.clone()))
         .collect();
     let mut est_bytes = cols.iter().map(SV::heap_size).sum::<usize>();
-    let mut rows = Vec::new();
-    for r in res.rows() {
+    let rows = res.into_struct_scalars();
+    for row_obj in &rows {
         if tok.is_cancelled() {
             return Err(OpError::timeout());
         }
         // Conservative pre-serialization heuristic: `SV::heap_size` already counts binary bytes
         // once; add top-level `SV::Binary` lengths again for JSON encoding overhead without
         // walking nested structures twice.
-        let mut bin_extra = 0usize;
-        let row_obj = s_obj(
-            res.column_names
+        let bin_extra = match row_obj {
+            SV::Struct(fs) => fs
                 .iter()
-                .zip(r)
-                .map(|(c, v)| {
-                    if let SV::Binary(b) = &v {
-                        bin_extra = bin_extra.saturating_add(b.len());
-                    }
-                    sf(c, v)
+                .filter_map(|(_, v)| match v {
+                    SV::Binary(b) => Some(b.len()),
+                    _ => None,
                 })
-                .collect(),
-        );
+                .fold(0usize, usize::saturating_add),
+            _ => 0,
+        };
         est_bytes = est_bytes
             .saturating_add(row_obj.heap_size())
             .saturating_add(bin_extra);
@@ -1707,7 +1645,6 @@ fn op_db_query(
                 "db_query result exceeds max response size ({max_response_bytes} bytes)"
             )));
         }
-        rows.push(row_obj);
     }
     let count = rows.len() as u64;
     Ok(obj([
@@ -1721,8 +1658,7 @@ fn decode_db_pk(def: &TableDef, p: &SV) -> Result<Vec<SV>, OpError> {
     let raw_pk = s_get(p, "pk")
         .or_else(|| s_get(p, "key"))
         .ok_or_else(|| OpError::invalid("missing required field 'pk' (or 'key')"))?;
-    decode_key_scalar(def, &def.pk_cols, raw_pk.clone(), true)
-        .map_err(|e| OpError::invalid(e.to_string()))
+    decode_pk_scalar(def, raw_pk).map_err(|e| OpError::invalid(e.to_string()))
 }
 
 fn op_db_get(db: &Arc<DbEngine>, p: &SV) -> Result<SV, OpError> {
@@ -1735,7 +1671,7 @@ fn op_db_get(db: &Arc<DbEngine>, p: &SV) -> Result<SV, OpError> {
     match tx.get(table, &pk).map_err(OpError::rt)? {
         Some(row) => Ok(obj([
             sb("found", true),
-            sf("row", super::db::row_to_scalar_obj(&def, row, None)),
+            sf("row", def.row_to_scalar_obj(row)),
         ])),
         None => Ok(obj([sb("found", false), sf("row", SV::Null)])),
     }
@@ -1760,7 +1696,7 @@ fn op_db_put(db: &Arc<DbEngine>, p: &SV) -> Result<SV, OpError> {
     let mut rows = Vec::new();
     if let Some(rv) = row_field {
         rows.push(
-            decode_row_scalar(&def, rv.clone(), true)
+            def.decode_row_scalar(rv)
                 .map_err(|e| OpError::invalid(e.to_string()))?,
         );
     } else if let Some(rv) = rows_field {
@@ -1774,7 +1710,7 @@ fn op_db_put(db: &Arc<DbEngine>, p: &SV) -> Result<SV, OpError> {
         }
         for item in list {
             rows.push(
-                decode_row_scalar(&def, item.clone(), true)
+                def.decode_row_scalar(item)
                     .map_err(|e| OpError::invalid(e.to_string()))?,
             );
         }
@@ -1830,7 +1766,7 @@ fn op_db_search(db: &Arc<DbEngine>, p: &SV) -> Result<SV, OpError> {
             obj([
                 sf("pk", SV::List(h.pk)),
                 sf("score", SV::Float64(h.score)),
-                sf("row", super::db::row_to_scalar_obj(&def, h.row, None)),
+                sf("row", def.row_to_scalar_obj(h.row)),
             ])
         })
         .collect();

@@ -46,7 +46,10 @@ pub use crate::model::cst::driver::{
     FactEdit, FactSelector, InsertSpec, Position, UnshareEvent, ValueSpec,
 };
 pub use crate::model::cst::layout::EditError;
-pub use path::{EditStep, EditTarget};
+pub use path::{
+    EditStep, EditTarget, OwnedStep, as_edit_steps, parse_json_pointer, with_owned_pointer_retry,
+    with_pointer_retry,
+};
 
 /// Resolves the active [`CstEditDriver`] for `format`.
 pub(crate) fn driver_for_format(format: FormatId) -> Result<&'static dyn CstEditDriver, EditError> {
@@ -210,7 +213,7 @@ impl ValueSpec {
     #[must_use]
     pub fn from_scalar(v: &crate::model::columnar::ScalarValue) -> Self {
         use crate::model::columnar::ScalarValue as SV;
-        use crate::ops::diff::{TreeStep, map_tree_iter};
+        use crate::ops::{TreeStep, map_tree_iter};
         const MAX_DEPTH: usize = 1024;
         map_tree_iter(
             v,
@@ -1271,6 +1274,111 @@ fn strip_hoisted_comments(tree: &mut CstTree, hoisted: &[HoistedComment]) -> Res
         ed.commit()?;
     }
     Ok(())
+}
+
+fn node_byte_span(tree: &CstTree, nid: NodeId) -> Option<(usize, usize)> {
+    let (f, l) = (
+        tree.first_token(nid).and_then(|t| tree.token(t))?,
+        tree.last_token(nid).and_then(|t| tree.token(t))?,
+    );
+    if f.span.is_synth() || l.span.is_synth() {
+        return None;
+    }
+    let (lo, hi) = (
+        f.span.offset() as usize,
+        (l.span.offset() as usize).saturating_add(l.span.len() as usize),
+    );
+    (lo <= hi && hi <= tree.source().len()).then_some((lo, hi))
+}
+
+fn splice_indented(src: &[u8], lo: usize, hi: usize, formatted: &[u8]) -> Vec<u8> {
+    let body = formatted.strip_suffix(b"\n").unwrap_or(formatted);
+    let ls = src[..lo]
+        .iter()
+        .rposition(|&b| b == b'\n')
+        .map_or(0, |p| p + 1);
+    let indent = &src[ls..ls
+        + src[ls..lo]
+            .iter()
+            .take_while(|&&b| b == b' ' || b == b'\t')
+            .count()];
+    let mut out = Vec::with_capacity(src.len() + body.len());
+    out.extend_from_slice(&src[..lo]);
+    for (i, line) in body.split(|&b| b == b'\n').enumerate() {
+        if i > 0 {
+            out.push(b'\n');
+            if !line.is_empty() {
+                out.extend_from_slice(indent);
+            }
+        }
+        out.extend_from_slice(line);
+    }
+    out.extend_from_slice(&src[hi..]);
+    out
+}
+
+/// Formats the tightest CST subtree covering `start_byte..end_byte` in `bytes` (preserving
+/// surrounding bytes verbatim and re-indenting continuation lines), falling back to formatting
+/// the full document when the range covers the entire input, `format` lacks a CST, or the
+/// narrowed slice cannot be formatted independently.
+///
+/// The caller provides `format_slice` (for example `|slice| stury::format(slice, format, &opts)`)
+/// so Layer 9 remains decoupled from the top-level facade while supporting every writable format.
+pub fn format_byte_range<E: From<EditError>>(
+    bytes: &[u8],
+    format: FormatId,
+    start_byte: usize,
+    end_byte: usize,
+    mut format_slice: impl FnMut(&[u8]) -> Result<Vec<u8>, E>,
+) -> Result<Vec<u8>, E> {
+    if start_byte > end_byte || end_byte > bytes.len() {
+        return Err(EditError::InvalidTarget.into());
+    }
+    let mut res = None;
+    if !(start_byte == 0 && end_byte == bytes.len())
+        && format
+            .caps()
+            .flags
+            .contains(crate::model::format::CapFlags::HAS_CST)
+    {
+        let session = EditSession::parse_encoded(bytes, None, format)?;
+        let (tree, src) = (session.tree(), session.tree().source().as_bytes());
+        let (mut best, mut stack) = (None::<(NodeId, usize, usize)>, vec![tree.root()]);
+        while let Some(nid) = stack.pop() {
+            if let Some((lo, hi)) = node_byte_span(tree, nid)
+                && lo <= start_byte
+                && end_byte <= hi
+            {
+                if tree.node(nid).map(|n| n.syntax_kind())
+                    != Some(crate::model::cst::SyntaxKind::ROOT)
+                    && best.is_none_or(|(_, blo, bhi)| hi - lo <= bhi - blo)
+                {
+                    best = Some((nid, lo, hi));
+                }
+                stack.extend(tree.children_of(nid).iter().filter_map(|c| c.as_node()));
+            }
+        }
+        res = best.and_then(|(nid, lo, hi)| {
+            let (slo, shi) = match tree.node(nid).map(|n| n.syntax_kind()) {
+                Some(
+                    crate::model::cst::SyntaxKind::MEMBER | crate::model::cst::SyntaxKind::ENTRY,
+                ) => tree
+                    .children_of(nid)
+                    .iter()
+                    .rev()
+                    .find_map(|c| c.as_node().and_then(|id| node_byte_span(tree, id)))
+                    .unwrap_or((lo, hi)),
+                _ => (lo, hi),
+            };
+            format_slice(&src[slo..shi])
+                .ok()
+                .map(|f| splice_indented(src, slo, shi, &f))
+        });
+    }
+    match res {
+        Some(v) => Ok(v),
+        None => format_slice(bytes),
+    }
 }
 
 #[cfg(all(

@@ -33,7 +33,9 @@ use core::fmt;
 
 use crate::formats::sty::StyError;
 use crate::host::IoError;
-use crate::model::columnar::{ColumnVector, LogicalType, ScalarValue, coerce_scalar_to_type};
+use crate::model::columnar::{
+    ColumnVector, LogicalType, ScalarValue, TimeUnit, coerce_scalar_to_type,
+};
 
 /// Stable 32-bit identifier for a table in the database catalog.
 pub type TableId = u32;
@@ -92,6 +94,114 @@ pub struct ColumnSpec {
     pub logical_type: LogicalType,
     /// Whether `NULL` values are permitted in this column.
     pub nullable: bool,
+}
+
+/// Parses a human-readable column type name (e.g. `"i64"`, `"utf8"`, `"decimal(18,4)"`,
+/// `"timestamp_us"`, `"variant"`) into a [`LogicalType`].
+pub fn parse_logical_type_name(name: &str) -> Result<LogicalType, String> {
+    match name.to_ascii_lowercase().as_str() {
+        "bool" | "boolean" => Ok(LogicalType::Bool),
+        "i32" | "int32" | "int" => Ok(LogicalType::Int32),
+        "i64" | "int64" | "bigint" => Ok(LogicalType::Int64),
+        "u64" | "uint64" => Ok(LogicalType::UInt64),
+        "f64" | "float64" | "double" | "float" => Ok(LogicalType::Float64),
+        "utf8" | "string" | "text" | "str" => Ok(LogicalType::Utf8),
+        "binary" | "bytes" | "blob" => Ok(LogicalType::Binary),
+        "date32" | "date" => Ok(LogicalType::Date32),
+        "timestamp" | "timestamp_us" => Ok(LogicalType::Timestamp64 {
+            unit: TimeUnit::Microsecond,
+            tz_id: 1,
+        }),
+        "decimal" => Ok(LogicalType::Decimal {
+            precision: 38,
+            scale: 6,
+        }),
+        "variant" | "json" => Ok(LogicalType::Variant),
+        other => {
+            if let Some(inner) = other
+                .strip_prefix("decimal(")
+                .and_then(|s| s.strip_suffix(')'))
+                && let Some((p_str, s_str)) = inner.split_once(',')
+                && let (Ok(precision), Ok(scale)) =
+                    (p_str.trim().parse::<u8>(), s_str.trim().parse::<i8>())
+                && (1..=38).contains(&precision)
+            {
+                return Ok(LogicalType::Decimal { precision, scale });
+            }
+            Err(format!("unsupported column type `{other}`"))
+        }
+    }
+}
+
+/// Parses a structured column specification array (`[{name, type, nullable?, pk?}, ...]`) into
+/// `(Vec<ColumnSpec>, pk_cols)`. When no column has `pk: true`, column `0` defaults to the
+/// non-nullable primary key.
+pub fn parse_columns_spec_scalar(
+    parsed: &ScalarValue,
+) -> Result<(Vec<ColumnSpec>, Vec<usize>), String> {
+    let ScalarValue::List(items) = parsed else {
+        return Err(String::from(
+            "column spec must be an array of column objects",
+        ));
+    };
+    let mut cols = Vec::with_capacity(items.len());
+    let mut pk_cols = Vec::new();
+    for (idx, item) in items.iter().enumerate() {
+        let ScalarValue::Struct(fields) = item else {
+            return Err(String::from("each column spec must be an object"));
+        };
+        let (mut cname, mut ctype, mut nullable, mut is_pk) = (None, None, true, false);
+        for (k, v) in fields {
+            match k.as_ref() {
+                "name" => match v {
+                    ScalarValue::Utf8(s) => cname = Some(s.clone()),
+                    _ => return Err(String::from("column `name` must be a string")),
+                },
+                "type" => match v {
+                    ScalarValue::Utf8(s) => ctype = Some(s.as_str()),
+                    _ => return Err(String::from("column `type` must be a string")),
+                },
+                "nullable" => match v {
+                    ScalarValue::Bool(b) => nullable = *b,
+                    _ => return Err(String::from("column `nullable` must be a bool")),
+                },
+                "pk" => match v {
+                    ScalarValue::Bool(b) => is_pk = *b,
+                    _ => return Err(String::from("column `pk` must be a bool")),
+                },
+                _ => {}
+            }
+        }
+        let name = cname.ok_or_else(|| String::from("column missing `name`"))?;
+        let ty_str = ctype.ok_or_else(|| String::from("column missing `type`"))?;
+        let logical_type = parse_logical_type_name(ty_str)?;
+        if is_pk {
+            nullable = false;
+            pk_cols.push(idx);
+        }
+        cols.push(ColumnSpec {
+            name,
+            logical_type,
+            nullable,
+        });
+    }
+    if pk_cols.is_empty() && !cols.is_empty() {
+        cols[0].nullable = false;
+        pk_cols.push(0);
+    }
+    Ok((cols, pk_cols))
+}
+
+/// Parses a case-insensitive `.dbsty/` index kind label (`unique`, `secondary`, `search`).
+pub fn parse_index_kind(kind: &str) -> Result<IndexKind, String> {
+    match kind.to_ascii_lowercase().as_str() {
+        "unique" => Ok(IndexKind::Unique),
+        "secondary" => Ok(IndexKind::Secondary),
+        "search" => Ok(IndexKind::Search),
+        other => Err(format!(
+            "unsupported index kind `{other}` (expected 'unique', 'secondary', or 'search')"
+        )),
+    }
 }
 
 /// Kind of secondary index maintained over a table's columns.
@@ -351,6 +461,62 @@ impl TableDef {
         }
         Ok(())
     }
+
+    /// Resolves non-empty column `names` (exact match first, then ASCII case-insensitive) into
+    /// unique zero-based column indices in this table.
+    pub fn resolve_column_indices(&self, names: &[&str]) -> Result<Vec<usize>, String> {
+        if names.is_empty() {
+            return Err(String::from("cols must list at least 1 column"));
+        }
+        let mut out = Vec::with_capacity(names.len());
+        for &name in names {
+            let pos = self
+                .columns
+                .iter()
+                .position(|c| c.name == name)
+                .or_else(|| {
+                    self.columns
+                        .iter()
+                        .position(|c| c.name.eq_ignore_ascii_case(name))
+                })
+                .ok_or_else(|| format!("column `{name}` not found in table `{}`", self.name))?;
+            if out.contains(&pos) {
+                return Err(format!("duplicate column `{name}`"));
+            }
+            out.push(pos);
+        }
+        Ok(out)
+    }
+
+    /// Converts a positional row vector into a [`ScalarValue::Struct`] keyed by column name.
+    #[must_use]
+    pub fn row_to_scalar_obj(&self, row: Vec<ScalarValue>) -> ScalarValue {
+        self.row_to_scalar_obj_with_score(row, None)
+    }
+
+    /// Converts a positional row vector into a [`ScalarValue::Struct`] keyed by column name,
+    /// prepending `"_score"` when `score` is `Some`.
+    #[must_use]
+    pub fn row_to_scalar_obj_with_score(
+        &self,
+        row: Vec<ScalarValue>,
+        score: Option<f64>,
+    ) -> ScalarValue {
+        let mut fields = Vec::with_capacity(self.columns.len() + usize::from(score.is_some()));
+        if let Some(s) = score {
+            fields.push((alloc::boxed::Box::from("_score"), ScalarValue::Float64(s)));
+        }
+        for (col, val) in self.columns.iter().zip(row) {
+            fields.push((col.name.clone().into_boxed_str(), val));
+        }
+        ScalarValue::Struct(fields)
+    }
+
+    /// Decodes a borrowed [`ScalarValue`] (list or struct) into a coerced row vector matching
+    /// `self.columns`, enforcing non-nullability.
+    pub fn decode_row_scalar(&self, raw: &ScalarValue) -> Result<Vec<ScalarValue>, DbError> {
+        decode_row_scalar(self, raw.clone(), true)
+    }
 }
 
 /// Validates a single [`ScalarValue`] against `col`.
@@ -575,6 +741,28 @@ pub fn decode_key_scalar(
         )?);
     }
     Ok(key)
+}
+
+/// Decodes a single scalar or list value into coerced primary-key column values for `def`,
+/// enforcing non-nullability.
+pub fn decode_pk_scalar(def: &TableDef, raw: &ScalarValue) -> Result<Vec<ScalarValue>, DbError> {
+    decode_key_scalar(def, &def.pk_cols, raw.clone(), true)
+}
+
+/// Decodes a single scalar or list value into coerced index-key column values for `col_idxs`
+/// on `def`, enforcing non-nullability.
+pub fn decode_index_key_scalar(
+    def: &TableDef,
+    col_idxs: &[usize],
+    raw: &ScalarValue,
+) -> Result<Vec<ScalarValue>, DbError> {
+    for &col_idx in col_idxs {
+        ensure!(
+            col_idx < def.columns.len(),
+            DbError::InvalidArgument("index column out of bounds")
+        );
+    }
+    decode_key_scalar(def, col_idxs, raw.clone(), true)
 }
 
 /// Formats a 16-byte database UUID as a 32-character lowercase hexadecimal string.

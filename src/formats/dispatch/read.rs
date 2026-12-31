@@ -138,15 +138,7 @@ pub fn read_markdown_table_read_at(
                 fmts::markdown::MarkdownView::Sections
             }
         });
-    let md_opts = fmts::markdown::MarkdownOptions {
-        max_depth: opts
-            .max_depth
-            .unwrap_or(fmts::markdown::DEFAULT_MARKDOWN_MAX_DEPTH),
-        max_nodes: opts
-            .max_nodes
-            .unwrap_or(fmts::markdown::DEFAULT_MARKDOWN_MAX_NODES),
-        ..Default::default()
-    };
+    let md_opts = markdown_options(opts, true);
     let index = Arc::new(
         fmts::markdown::scan_markdown_read_at(reader.as_ref(), &md_opts, cancel)
             .map_err(SourceError::from)?,
@@ -183,11 +175,35 @@ pub const fn duplicates_from_u8(v: u8) -> crate::model::format::Duplicates {
     }
 }
 
+#[cfg(feature = "fmt-json")]
+fn json_parse_options(opts: &ReadOptions, allow_bom: bool) -> fmts::json::ParseOptions {
+    fmts::json::ParseOptions {
+        allow_bom,
+        max_depth: opts.max_depth.unwrap_or(10_000),
+        ..Default::default()
+    }
+}
+
+#[cfg(feature = "fmt-yaml")]
+fn yaml_schema(opts: &ReadOptions) -> fmts::yaml::YamlSchema {
+    opts.yaml_schema
+        .map(fmts::yaml::YamlSchema::from_u8)
+        .unwrap_or_default()
+}
+
 #[cfg(feature = "fmt-yaml")]
 fn yaml_dup_policy(opts: &ReadOptions) -> fmts::yaml::cst::DuplicateKeyPolicy {
     opts.duplicates
         .map(fmts::yaml::cst::DuplicateKeyPolicy::from_u8)
         .unwrap_or_default()
+}
+
+#[cfg(feature = "fmt-config")]
+fn hcl_limits(opts: &ReadOptions) -> fmts::hcl::HclLimits {
+    fmts::hcl::HclLimits {
+        max_depth: opts.max_depth.unwrap_or(crate::model::DEFAULT_MAX_DEPTH),
+        max_nodes: opts.max_nodes.unwrap_or(0),
+    }
 }
 
 #[cfg(feature = "fmt-yaml")]
@@ -378,10 +394,7 @@ fn with_doc_tape_dyn(
             } else {
                 bytes
             };
-            let po = fmts::json::ParseOptions {
-                max_depth: opts.max_depth.unwrap_or(10_000),
-                ..Default::default()
-            };
+            let po = json_parse_options(opts, true);
             let t = fmts::json::build_with_options(body, po).map_err(|e| retag_src(fmt, e))?;
             invoke(&t, None)
         }
@@ -394,15 +407,11 @@ fn with_doc_tape_dyn(
         }
         #[cfg(feature = "fmt-yaml")]
         F::Yaml if !opts.preserve_facts => {
-            let schema = opts
-                .yaml_schema
-                .map(fmts::yaml::YamlSchema::from_u8)
-                .unwrap_or_default();
             let t = fmts::yaml::cst::parse_yaml_to_tape_with_schema_and_seed_offset(
                 bytes,
                 opts.max_depth.unwrap_or(128),
                 yaml_dup_policy(opts),
-                schema,
+                yaml_schema(opts),
                 dispatch_hash_seed(bytes),
             )
             .map_err(|e| yaml_err(fmt, e))?;
@@ -455,7 +464,7 @@ fn with_doc_tape_dyn(
         }
         #[cfg(all(feature = "fmt-config", feature = "cst"))]
         F::Toml | F::Dotenv | F::Ini | F::Hcl | F::Properties | F::Lua => {
-            macro_rules! cst_proj {
+            macro_rules! project_config_cst {
                 ($parse:expr, $proj:expr) => {{
                     let tree = $parse.map_err(|(e, off)| ed_at(fmt, e, off))?;
                     let (t, fa, _) = $proj(&tree).map_err(|e| ed(fmt, e))?;
@@ -468,7 +477,7 @@ fn with_doc_tape_dyn(
             match fmt {
                 F::Toml => {
                     let to = toml_options(opts, max_nodes);
-                    cst_proj!(
+                    project_config_cst!(
                         fmts::toml::parse_toml_cst_with_limits_and_seed_offset(
                             sb,
                             to.spec,
@@ -484,7 +493,7 @@ fn with_doc_tape_dyn(
                         max_nodes,
                         ..Default::default()
                     };
-                    cst_proj!(
+                    project_config_cst!(
                         fmts::dotenv::parse_dotenv_cst_with_options_offset(sb, o),
                         |t| fmts::dotenv::project_dotenv_tape_with_options(t, o)
                     )
@@ -494,26 +503,20 @@ fn with_doc_tape_dyn(
                         max_nodes,
                         ..Default::default()
                     };
-                    cst_proj!(fmts::ini::parse_ini_cst_with_options_offset(sb, o), |t| {
+                    project_config_cst!(fmts::ini::parse_ini_cst_with_options_offset(sb, o), |t| {
                         fmts::ini::project_ini_tape_with_options(t, o)
                     })
                 }
-                F::Hcl => {
-                    let l = fmts::hcl::HclLimits {
-                        max_depth,
-                        max_nodes,
-                    };
-                    cst_proj!(
-                        fmts::hcl::parse_hcl_cst_with_limits_offset(sb, l),
-                        fmts::hcl::project_hcl_tape
-                    )
-                }
+                F::Hcl => project_config_cst!(
+                    fmts::hcl::parse_hcl_cst_with_limits_offset(sb, hcl_limits(opts)),
+                    fmts::hcl::project_hcl_tape
+                ),
                 F::Properties => {
                     let o = fmts::properties::PropertiesOptions {
                         max_nodes,
                         ..Default::default()
                     };
-                    cst_proj!(
+                    project_config_cst!(
                         fmts::properties::parse_properties_cst_with_options_offset(sb, o),
                         |t| fmts::properties::project_properties_tape_with_options(t, o)
                     )
@@ -524,7 +527,7 @@ fn with_doc_tape_dyn(
                         max_nodes,
                         ..Default::default()
                     };
-                    cst_proj!(fmts::lua::parse_lua_cst_with_options_offset(sb, o), |t| {
+                    project_config_cst!(fmts::lua::parse_lua_cst_with_options_offset(sb, o), |t| {
                         fmts::lua::project_lua_tape_with_options(t, o)
                     })
                 }
@@ -740,11 +743,7 @@ fn for_each_doc_tape_dyn(
             let rs = fmt == F::Rfc7464;
             let (base_off, body) = strip_json_stream_prefix(bytes, fmt)?;
             let (delim, mut pos) = (if rs { 0x1E } else { b'\n' }, 0usize);
-            let po = fmts::json::ParseOptions {
-                allow_bom: false,
-                max_depth: opts.max_depth.unwrap_or(10_000),
-                ..Default::default()
-            };
+            let po = json_parse_options(opts, false);
             while pos < body.len() {
                 let s = pos + usize::from(rs);
                 let e = memchr::memchr(delim, &body[s..]).map_or(body.len(), |r| s + r);
@@ -794,10 +793,7 @@ fn for_each_doc_tape_dyn(
         F::Yaml if !opts.preserve_facts => {
             use fmts::yaml::cst as yc;
             let md = opts.max_depth.unwrap_or(128);
-            let schema = opts
-                .yaml_schema
-                .map(fmts::yaml::YamlSchema::from_u8)
-                .unwrap_or_default();
+            let schema = yaml_schema(opts);
             let dups = yaml_dup_policy(opts);
             let seed = dispatch_hash_seed(bytes);
             stream_tapes!(yc::YamlErrorInfo, |e| yaml_err(fmt, e), |emit| {
@@ -831,10 +827,7 @@ fn for_each_yaml_cst_doc(
     mut on_doc: impl FnMut(&TreeTape<'_>, Option<&TreeFacts>) -> Result<bool, SourceError>,
 ) -> Result<(), SourceError> {
     use fmts::yaml::cst as yc;
-    let schema = opts
-        .yaml_schema
-        .map(fmts::yaml::YamlSchema::from_u8)
-        .unwrap_or_default();
+    let schema = yaml_schema(opts);
     let dups = yaml_dup_policy(opts);
     let tree = yc::parse_yaml_cst_with_depth_offset(
         source_buf(fmt, bytes)?,
@@ -904,11 +897,8 @@ pub fn validate_bytes(
     match fmt {
         #[cfg(feature = "fmt-json")]
         F::Json if !has_node_cap => {
-            let po = fmts::json::ParseOptions {
-                max_depth: opts.max_depth.unwrap_or(10_000),
-                ..Default::default()
-            };
-            fmts::json::validate_parallel(bytes, po, exec, cancel).map_err(Into::into)
+            fmts::json::validate_parallel(bytes, json_parse_options(opts, true), exec, cancel)
+                .map_err(Into::into)
         }
         #[cfg(feature = "fmt-json")]
         F::Jsonc if !has_node_cap => {
@@ -944,10 +934,7 @@ pub fn validate_bytes(
                 fmts::json::Framing::Rfc7464
             };
             let so = fmts::json::StreamOptions {
-                parse: fmts::json::ParseOptions {
-                    max_depth: opts.max_depth.unwrap_or(10_000),
-                    ..Default::default()
-                },
+                parse: json_parse_options(opts, true),
                 ..Default::default()
             };
             fmts::json::validate_stream(bytes, fr, so, exec, cancel)
@@ -962,14 +949,8 @@ pub fn validate_bytes(
         )
         .map_err(|(e, off)| ed_at(fmt, e, off)),
         #[cfg(feature = "fmt-config")]
-        F::Hcl => {
-            let limits = fmts::hcl::HclLimits {
-                max_depth: opts.max_depth.unwrap_or(crate::model::DEFAULT_MAX_DEPTH),
-                max_nodes: opts.max_nodes.unwrap_or(0),
-            };
-            fmts::hcl::validate_with_limits_offset(bytes, limits)
-                .map_err(|(e, off)| ed_at(fmt, e, off))
-        }
+        F::Hcl => fmts::hcl::validate_with_limits_offset(bytes, hcl_limits(opts))
+            .map_err(|(e, off)| ed_at(fmt, e, off)),
         #[cfg(feature = "fmt-xml")]
         F::Xml if !has_node_cap => fmts::xml::validate_xml_with_depth_offset(
             bytes,
@@ -983,15 +964,11 @@ pub fn validate_bytes(
         }
         #[cfg(feature = "fmt-yaml")]
         F::Yaml if !has_node_cap => {
-            let schema = opts
-                .yaml_schema
-                .map(fmts::yaml::YamlSchema::from_u8)
-                .unwrap_or_default();
             fmts::yaml::cst::validate_yaml_with_depth_schema_dups_and_seed_offset(
                 bytes,
                 opts.max_depth.unwrap_or(128),
                 yaml_dup_policy(opts),
-                schema,
+                yaml_schema(opts),
                 dispatch_hash_seed(bytes),
             )
             .map_err(|e| yaml_err(fmt, e))
@@ -1379,7 +1356,7 @@ pub(super) fn scan_json_stream_with_plan(
     let src = fmts::json::NdjsonSource::new(bytes, plan, scan_opts)?;
     let out_schema = src.projected_types().to_vec();
     let next_idx = core::sync::atomic::AtomicUsize::new(0);
-    let mut batches = <dyn DynMorselSource<'static>>::drain_parallel(
+    let batches = <dyn DynMorselSource<'static>>::drain_parallel(
         &out_schema,
         src.num_morsels().max(1),
         exec,
@@ -1401,9 +1378,6 @@ pub(super) fn scan_json_stream_with_plan(
             })
         },
     )?;
-    crate::model::sort_by_cold(&mut batches, &mut |a, b| {
-        (a.batch_seq, a.batch_sub_seq).cmp(&(b.batch_seq, b.batch_sub_seq))
-    });
     Ok((
         out_schema,
         batches.into_iter().map(|b| b.into_owned()).collect(),

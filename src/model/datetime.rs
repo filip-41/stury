@@ -4,7 +4,7 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
-use alloc::string::String;
+pub use crate::model::write::{format_date32_iso, format_timestamp_us_iso};
 
 /// Number of microseconds in one 24-hour UTC day.
 pub const MICROS_PER_DAY: i64 = 86_400_000_000;
@@ -336,23 +336,6 @@ pub fn parse_rfc3339_timestamp64(b: &[u8]) -> Option<(i64, u32, u16)> {
         + i128::from(adj_s)
         - i128::from(p.tz_offset_secs);
     epoch_to_timestamp64(sec, adj_ns)
-}
-
-/// Formats Unix epoch days (`Date32`) as ISO-8601 `YYYY-MM-DD` (or `-YYYY-MM-DD`).
-#[must_use]
-pub fn format_date32_iso(days: i32) -> String {
-    let mut out = String::with_capacity(11);
-    crate::model::write::write_date32_bytes(days, &mut out);
-    out
-}
-
-/// Formats UTC microseconds since `1970-01-01T00:00:00Z` as `YYYY-MM-DDTHH:MM:SS[.frac]`,
-/// stripping trailing fractional zeros.
-#[must_use]
-pub fn format_timestamp_us_iso(us: i64) -> String {
-    let mut out = String::with_capacity(27);
-    crate::model::write::format_timestamp_us_sep(us, b'T', &mut out);
-    out
 }
 
 /// Validates an XML Schema 1.0 `gYear` lexical token (no year `0000`, optional leading `-`, no

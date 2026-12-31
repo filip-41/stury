@@ -20,6 +20,7 @@ use crate::model::columnar::{
 
 use super::super::EngineError;
 use super::super::budget::{BudgetPool, MemoryReservation, logical_type_row_width};
+use super::super::eval_ops::cmp_scalars;
 use super::super::pipeline::BatchSink;
 use super::super::row_store::MultiplexedSpillAppender;
 use super::super::spill::{SPILL_BLOCK_BYTES, SpillSegment};
@@ -29,10 +30,10 @@ use super::asof_keys::{
     ArenaGatherCache, AsOfEntry16, AsOfEntry24, AsOfEntry32, AsOfGenericEntry24, AsOfKeyEntry,
     EqKeyTier, NANOS_PER_DAY, OrderKeyCategory, PackedRowRef, PairSink, PhysicalKeyDomain,
     PinnedBatchArena, ScaledTolerance, SplitPairSink, build_left_residual_gate,
-    build_qualified_mask, classify_eq_key_tier, cmp_eq_rows_exact, cmp_order_scalars_strict,
-    col_row_null_absent, encode_eq32, encode_eq64, encode_order_key_u64, encode_order_key_u128,
-    encode_utf8_prefix8, for_each_disqualified_left_row, for_each_matched_hash_group,
-    gallop_advance_ge, gather_packed_pairs, gather_packed_single, hash_eq_keys, mask_is_all_zero,
+    build_qualified_mask, classify_eq_key_tier, cmp_eq_rows_exact, col_row_null_absent,
+    encode_eq32, encode_eq64, encode_order_key_u64, encode_order_key_u128, encode_utf8_prefix8,
+    for_each_disqualified_left_row, for_each_matched_hash_group, gallop_advance_ge,
+    gather_packed_pairs, gather_packed_single, hash_eq_keys, mask_is_all_zero,
     push_disqualified_left_rows, resolve_asof_key_domain, resolve_hash_collisions,
     try_for_each_mask_row, validate_generic_order_cols, validate_generic_order_scalar,
     within_scalar_tolerance, within_tol_u64, within_tol_u128,
@@ -2106,6 +2107,7 @@ fn execute_asof_generic(
             .map_err(EngineError::InvalidPlan)?;
     }
 
+    let ord_key = SortKey::asc(0);
     sort_generic_24(
         &mut l_entries,
         |a, b| {
@@ -2120,7 +2122,7 @@ fn execute_asof_generic(
             let (bb, bp) = b.row_ref.unpack();
             let av = l_arena.batch(ab).columns[asof.left_col].slice_row_typed_scalar(ap);
             let bv = l_arena.batch(bb).columns[asof.left_col].slice_row_typed_scalar(bp);
-            cmp_order_scalars_strict(&av, &bv, date_as_nanos)
+            cmp_scalars(&av, &bv, &ord_key, CmpMode::Sql3vl)
         },
     );
     sort_generic_24(
@@ -2137,7 +2139,7 @@ fn execute_asof_generic(
             let (bb, bp) = b.row_ref.unpack();
             let av = r_arena.batch(ab).columns[asof.right_col].slice_row_typed_scalar(ap);
             let bv = r_arena.batch(bb).columns[asof.right_col].slice_row_typed_scalar(bp);
-            cmp_order_scalars_strict(&av, &bv, date_as_nanos)
+            cmp_scalars(&av, &bv, &ord_key, CmpMode::Sql3vl)
         },
     );
 
@@ -2198,7 +2200,7 @@ fn execute_asof_generic(
                 let lv = l_arena.batch(lb).columns[asof.left_col].slice_row_typed_scalar(lp);
                 let matched = if !inv_dir {
                     let qualifies = |rv: &ScalarValue| {
-                        let ord = cmp_order_scalars_strict(rv, &lv, date_as_nanos);
+                        let ord = cmp_scalars(rv, &lv, &ord_key, CmpMode::Sql3vl);
                         if allow_eq {
                             ord != Ordering::Greater
                         } else {
@@ -2222,7 +2224,7 @@ fn execute_asof_generic(
                         if (rp & 1023) == 0 && cancel.is_cancelled() {
                             return Err(EngineError::Cancelled);
                         }
-                        let ord = cmp_order_scalars_strict(&r_val(rp), &lv, date_as_nanos);
+                        let ord = cmp_scalars(&r_val(rp), &lv, &ord_key, CmpMode::Sql3vl);
                         if if allow_eq {
                             ord == Ordering::Less
                         } else {

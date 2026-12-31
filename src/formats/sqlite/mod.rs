@@ -27,8 +27,8 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use crate::host::{CancelToken, Executor, IoError, ReadAt, SliceReadAt};
+use crate::model::TreeTape;
 use crate::model::typed_model::TapeBuilder;
-use crate::model::{SourceError, SourceErrorKind, TreeTape};
 
 pub(crate) use btree::PageBitset;
 #[allow(unused_imports)]
@@ -36,9 +36,14 @@ pub(crate) use btree::{
     BtreeCell, BtreeCellRef, BtreeCursor, BtreePartition, BtreeSubtree,
     MAX_PARTITION_TRAILING_BYTES, OwnedBtreeCursor, partition_root_subtrees,
 };
+#[cfg(feature = "__columnar")]
+pub use columnar::SqliteMorselSource;
 #[doc(hidden)]
 pub use columnar::affinity_default_type;
 pub(crate) use columnar::{SqliteBatchBuilder, table_stream_schema};
+#[cfg(feature = "__columnar")]
+#[doc(hidden)]
+pub use columnar::{SqliteMorsel, SqliteMorselState};
 pub use columnar::{SqliteTableBatches, read_sqlite_batches, read_sqlite_batches_projected};
 use header::SQLITE_HEADER_LEN;
 #[doc(hidden)]
@@ -80,38 +85,15 @@ impl fmt::Display for SqliteError {
     }
 }
 
-impl core::error::Error for SqliteError {
-    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
-        match self {
-            Self::Io(e) => Some(e),
-            _ => None,
-        }
-    }
-}
-
-impl From<IoError> for SqliteError {
-    #[inline]
-    fn from(e: IoError) -> Self {
-        match e {
-            IoError::OutOfMemory => Self::OutOfMemory,
-            IoError::UnexpectedEof => Self::Corrupt("unexpected end of SQLite file".into()),
-            other => Self::Io(other),
-        }
-    }
-}
-
-impl From<SqliteError> for SourceError {
-    fn from(e: SqliteError) -> Self {
-        let kind = match &e {
-            SqliteError::Corrupt(_) | SqliteError::TableNotFound(_) => SourceErrorKind::Corrupt,
-            SqliteError::Unsupported(_) => SourceErrorKind::Unsupported,
-            SqliteError::Io(io) => SourceErrorKind::Io(*io),
-            SqliteError::OutOfMemory => SourceErrorKind::OutOfMemory,
-            SqliteError::Cancelled => SourceErrorKind::Cancelled,
-        };
-        SourceError::new("sqlite", kind, format!("{e}"))
-    }
-}
+crate::model::diag::impl_format_error_boilerplate!(
+    SqliteError,
+    source_name = "sqlite",
+    no_invalid_arg,
+    io_eof = SqliteError::Corrupt("unexpected end of SQLite file".into()),
+    extra_source_kinds = {
+        SqliteError::TableNotFound(_) => crate::model::SourceErrorKind::Corrupt,
+    },
+);
 
 /// Owned value decoded from a SQLite 3 storage cell.
 #[derive(Debug, Clone, PartialEq)]

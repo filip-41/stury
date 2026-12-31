@@ -1,8 +1,9 @@
 //! Boolean truthiness, 2VL/3VL/4VL chunked logical operators, unary predicates, and regex matching.
 
-use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
+use crate::engine::auto::regex::{CompiledRegex, RegexCache, RegexOptions, RegexScratch};
 use crate::ir::{BinaryOp, EvalDialect, LogicMode, LogicPlanes, UnaryOp};
 use crate::model::columnar::{ColumnData, ColumnVector, LogicalType, ScalarValue, VariantRef};
 
@@ -11,34 +12,39 @@ use super::super::stdlib::{mark_absent, mark_null};
 use super::{ErrorMask, ErrorPolicy, EvalErrorCode, RowKind, arith, col_row_kind};
 
 /// Reusable per-worker regex cache + scratch for [`super::apply_filter_arena_cached`].
-#[derive(Default)]
 pub(crate) struct FilterRegexCache {
-    slot: Option<(
-        String,
-        crate::engine::auto::regex::CompiledRegex,
-        crate::engine::auto::regex::RegexScratch,
-    )>,
+    cache: RegexCache,
+    scratch: RegexScratch,
+}
+
+impl Default for FilterRegexCache {
+    fn default() -> Self {
+        Self {
+            cache: RegexCache::new(8),
+            scratch: RegexScratch::new(),
+        }
+    }
 }
 
 impl FilterRegexCache {
     pub(super) fn get_or_compile(
         &mut self,
         spec: &str,
-    ) -> Result<
-        (
-            &crate::engine::auto::regex::CompiledRegex,
-            &mut crate::engine::auto::regex::RegexScratch,
-        ),
-        EngineError,
-    > {
-        let hit = self.slot.as_ref().is_some_and(|(s, _, _)| s == spec);
-        if !hit {
-            let re = compile_regex_spec(spec)?;
-            let sc = re.new_scratch();
-            self.slot = Some((String::from(spec), re, sc));
-        }
-        let (_, re, sc) = self.slot.as_mut().unwrap();
-        Ok((re, sc))
+    ) -> Result<(Arc<CompiledRegex>, &mut RegexScratch), EngineError> {
+        let (flags, pat) = BinaryOp::decode_regex_spec(spec)
+            .ok_or(EngineError::InvalidPlan("invalid regex match spec"))?;
+        let opts = RegexOptions {
+            unicode: (flags & BinaryOp::REGEX_FLAG_UNICODE) != 0,
+            case_insensitive: (flags & BinaryOp::REGEX_FLAG_CI) != 0,
+            multi_line: false,
+            dot_matches_new_line: (flags & BinaryOp::REGEX_FLAG_DOT_ALL) != 0,
+            ..RegexOptions::default()
+        };
+        let re = self
+            .cache
+            .get_or_compile(pat, &opts)
+            .map_err(|_| EngineError::InvalidPlan("regex compile error"))?;
+        Ok((re, &mut self.scratch))
     }
 }
 
@@ -265,22 +271,6 @@ pub(super) fn eval_logic_cols<'src>(
     })
 }
 
-pub(super) fn compile_regex_spec(
-    spec: &str,
-) -> Result<crate::engine::auto::regex::CompiledRegex, EngineError> {
-    let (flags, pat) = BinaryOp::decode_regex_spec(spec)
-        .ok_or(EngineError::InvalidPlan("invalid regex match spec"))?;
-    let opts = crate::engine::auto::regex::RegexOptions {
-        unicode: (flags & BinaryOp::REGEX_FLAG_UNICODE) != 0,
-        case_insensitive: (flags & BinaryOp::REGEX_FLAG_CI) != 0,
-        multi_line: false,
-        dot_matches_new_line: (flags & BinaryOp::REGEX_FLAG_DOT_ALL) != 0,
-        ..crate::engine::auto::regex::RegexOptions::default()
-    };
-    crate::engine::auto::regex::CompiledRegex::compile(pat, &opts)
-        .map_err(|_| EngineError::InvalidPlan("regex compile error"))
-}
-
 fn col_row_utf8_bytes<'a>(col: &'a ColumnVector<'_>, row: usize) -> Option<&'a [u8]> {
     match col.row_view(row) {
         Some(crate::model::value_view::ValueView::Utf8(b)) => Some(b),
@@ -300,6 +290,7 @@ pub(super) fn eval_regex_match<'src>(
     len: usize,
     dialect: EvalDialect,
     mut policy: ErrorPolicy<'_>,
+    re_cache: Option<&mut FilterRegexCache>,
 ) -> Result<ColumnVector<'src>, EngineError> {
     let spec = match &rhs.data {
         ColumnData::Constant {
@@ -308,8 +299,15 @@ pub(super) fn eval_regex_match<'src>(
         } if !r_err.any_error() => s.as_str(),
         _ => return Err(EngineError::InvalidPlan("regex pattern must be a constant")),
     };
-    let compiled = compile_regex_spec(spec)?;
-    let mut scratch = compiled.new_scratch();
+    let mut local_cache;
+    let cache = match re_cache {
+        Some(c) => c,
+        None => {
+            local_cache = FilterRegexCache::default();
+            &mut local_cache
+        }
+    };
+    let (compiled, scratch) = cache.get_or_compile(spec)?;
     let (mut out, mut val_bm, mut abs_bm) = (Vec::with_capacity(len), None, None);
     for i in 0..len {
         let ok_res = if let Some(code) = l_err.code_at(i).or_else(|| r_err.code_at(i)) {
@@ -317,7 +315,7 @@ pub(super) fn eval_regex_match<'src>(
         } else {
             match col_row_kind(lhs, i) {
                 RowKind::Valid => col_row_utf8_bytes(lhs, i)
-                    .map(|b| Some(compiled.is_match(b, &mut scratch)))
+                    .map(|b| Some(compiled.is_match(b, scratch)))
                     .ok_or(EvalErrorCode::TypeMismatch),
                 RowKind::Null | RowKind::Absent if dialect == EvalDialect::Jq2vl => {
                     Err(EvalErrorCode::TypeMismatch)

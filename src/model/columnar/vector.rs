@@ -601,6 +601,29 @@ impl<'src> ColumnVector<'src> {
         };
     }
 
+    /// Remaps all custom [`super::TimezoneTable`] IDs in this column's logical type and any
+    /// nested dictionary/constant/struct/list data in place using `map`.
+    #[allow(dead_code)]
+    pub fn remap_timezones(&mut self, map: &[u16]) {
+        if map.is_empty() {
+            return;
+        }
+        self.logical_type.remap_timezones(map);
+        match &mut self.data {
+            ColumnData::Dictionary { values, .. } => {
+                Arc::make_mut(values).remap_timezones(map);
+            }
+            ColumnData::Constant { value, .. } => value.remap_timezones(map),
+            ColumnData::Struct { fields, .. } => {
+                for (_, f) in fields {
+                    f.remap_timezones(map);
+                }
+            }
+            ColumnData::List { values, .. } => values.remap_timezones(map),
+            _ => {}
+        }
+    }
+
     /// Returns this dictionary value table's immutable identity token, if sealed.
     #[allow(dead_code)]
     #[inline(always)]
@@ -1562,31 +1585,16 @@ impl<'src> ColumnVector<'src> {
             ty @ (T::Utf8 | T::Binary) => {
                 let mut views = Vec::new();
                 views.try_reserve_exact(len).ok()?;
-                let (mut cur, mut buffers) = (Vec::new(), BufferBackingList::Empty);
+                let mut packer = super::builders::ChunkPacker::new(MAX_PACK_BUF_BYTES);
                 for s in scalars {
                     let b: &[u8] = match s {
                         S::Utf8(st) => st.as_bytes(),
                         S::Binary(b) => b.as_slice(),
                         _ => b"",
                     };
-                    if let Some(inline) = StringView::try_new_inline(b) {
-                        views.push(inline);
-                    } else {
-                        if !cur.is_empty() && cur.len().saturating_add(b.len()) > MAX_PACK_BUF_BYTES
-                        {
-                            let flushed = core::mem::take(&mut cur);
-                            let _ = buffers.push(BufferBacking::from_vec(flushed));
-                        }
-                        let bidx = u32::try_from(buffers.len()).ok()?;
-                        let off = u32::try_from(cur.len()).ok()?;
-                        cur.try_reserve(b.len()).ok()?;
-                        cur.extend_from_slice(b);
-                        views.push(StringView::try_new_outline(b, bidx, off)?);
-                    }
+                    views.push(packer.pack_bytes(b, None).ok()?);
                 }
-                if !cur.is_empty() {
-                    let _ = buffers.push(BufferBacking::from_vec(cur));
-                }
+                let buffers = packer.finish(None).ok()?;
                 (ty, ColumnData::StringView { views, buffers })
             }
             T::List(elem_ty) => {

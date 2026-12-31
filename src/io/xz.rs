@@ -11,7 +11,9 @@ use core::fmt;
 
 use crate::host::{ByteRead, IoError};
 use crate::io::checksum::{Crc32, Sha256, crc32_ieee};
-use crate::io::compress::{CompressError, drain_reader_to_vec, ok_io, read_exact_from, reserve_io};
+use crate::io::compress::common::{
+    CompressError, drain_reader_to_vec, ok_io, read_exact_from, reserve_io,
+};
 
 /// Default maximum LZMA2 dictionary size (`64 MiB`, covering `xz -0` through `xz -9`).
 pub const DEFAULT_XZ_MAX_DICT_BYTES: usize = 64 * 1024 * 1024;

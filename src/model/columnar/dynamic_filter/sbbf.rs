@@ -1011,6 +1011,164 @@ impl Sbbf256 {
     }
 }
 
+/// Conjunctive groups of disjunctive SBBF probe hashes derived from column predicates and dynamic
+/// filters.
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum BloomProbePlan {
+    /// Predicates/filters prove the row group/stripe cannot match any row.
+    AlwaysFalse,
+    /// Each inner `Vec<u64>` is a disjunction (`IN` / small integer `BETWEEN`); all outer groups
+    /// must match for a row group/stripe to survive pruning.
+    Groups(Vec<Vec<u64>>),
+}
+
+/// Extracts hash-agnostic [`BloomProbePlan`] groups from `Eq`, `InList`, small integer `Between`
+/// (when `int_between_type` is `Some(Int32 | Int64 | Date32)`), and `DynamicFilter`s.
+///
+/// Returns `None` if an `IsNull` predicate is present or no probeable predicate exists.
+#[allow(dead_code)]
+pub(crate) fn build_bloom_probe_plan(
+    col_preds: &[&super::super::predicate::ScanPredicate],
+    col_dyn_filters: &[&super::DynamicFilter],
+    int_between_type: Option<&super::super::LogicalType>,
+    hash_scalar: impl Fn(&super::super::ScalarValue) -> Option<u64>,
+) -> Option<BloomProbePlan> {
+    use super::super::predicate::{CmpOp, PredicateOp};
+    use super::super::{LogicalType, ScalarValue};
+
+    const MAX_INLIST_BLOOM_PROBES: usize = 64;
+
+    if col_preds
+        .iter()
+        .any(|p| matches!(p.op, PredicateOp::IsNull))
+    {
+        return None;
+    }
+    let between_ty = int_between_type.filter(|ty| {
+        matches!(
+            ty,
+            LogicalType::Int32 | LogicalType::Int64 | LogicalType::Date32
+        )
+    });
+    let mut groups: Vec<Vec<u64>> = Vec::new();
+    let mut push_op = |op: &PredicateOp| -> bool {
+        match op {
+            PredicateOp::Cmp(CmpOp::Eq, target) => {
+                if target.is_null_or_absent() {
+                    return false;
+                }
+                if let Some(h) = hash_scalar(target) {
+                    groups.push(vec![h]);
+                }
+            }
+            PredicateOp::InList(list) => {
+                if list.is_empty() {
+                    return false;
+                }
+                if list.len() <= MAX_INLIST_BLOOM_PROBES {
+                    let mut hashes = Vec::with_capacity(list.len());
+                    let mut all_hashable = true;
+                    for item in list {
+                        if item.is_null_or_absent() {
+                            continue;
+                        }
+                        match hash_scalar(item) {
+                            Some(h) => hashes.push(h),
+                            None => {
+                                all_hashable = false;
+                                break;
+                            }
+                        }
+                    }
+                    if all_hashable {
+                        if hashes.is_empty() {
+                            return false;
+                        }
+                        groups.push(hashes);
+                    }
+                }
+            }
+            PredicateOp::Between {
+                lo,
+                hi,
+                lo_inclusive,
+                hi_inclusive,
+            } if between_ty.is_some() => {
+                let bty = between_ty.unwrap();
+                let as_i64 = |s: &ScalarValue| match *s {
+                    ScalarValue::Int64(v) => Some(v),
+                    ScalarValue::Int32(v) => Some(i64::from(v)),
+                    ScalarValue::Date32(v) if *bty == LogicalType::Date32 => Some(i64::from(v)),
+                    _ => None,
+                };
+                if let (Some(lo_raw), Some(hi_raw)) = (as_i64(lo), as_i64(hi)) {
+                    let lo_v = if *lo_inclusive {
+                        Some(lo_raw)
+                    } else {
+                        lo_raw.checked_add(1)
+                    };
+                    let hi_v = if *hi_inclusive {
+                        Some(hi_raw)
+                    } else {
+                        hi_raw.checked_sub(1)
+                    };
+                    if let (Some(a), Some(b)) = (lo_v, hi_v) {
+                        if a > b {
+                            return false;
+                        }
+                        if b.abs_diff(a) < MAX_INLIST_BLOOM_PROBES as u64 {
+                            let mut hashes = Vec::with_capacity((b - a + 1) as usize);
+                            let mut all_ok = true;
+                            for v in a..=b {
+                                let sc = match bty {
+                                    LogicalType::Date32 => {
+                                        let Ok(d) = i32::try_from(v) else {
+                                            all_ok = false;
+                                            break;
+                                        };
+                                        ScalarValue::Date32(d)
+                                    }
+                                    _ => ScalarValue::Int64(v),
+                                };
+                                match hash_scalar(&sc) {
+                                    Some(h) => hashes.push(h),
+                                    None => {
+                                        all_ok = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            if all_ok && !hashes.is_empty() {
+                                groups.push(hashes);
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        true
+    };
+
+    for pred in col_preds {
+        if !push_op(&pred.op) {
+            return Some(BloomProbePlan::AlwaysFalse);
+        }
+    }
+    for df in col_dyn_filters {
+        if df.is_always_false() {
+            return Some(BloomProbePlan::AlwaysFalse);
+        }
+        for pred in df.to_scan_predicates() {
+            if !push_op(&pred.op) {
+                return Some(BloomProbePlan::AlwaysFalse);
+            }
+        }
+    }
+    (!groups.is_empty()).then_some(BloomProbePlan::Groups(groups))
+}
+
 #[cfg(test)]
 mod tests {
     #[cfg(not(miri))]

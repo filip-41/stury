@@ -4,8 +4,8 @@ use alloc::string::String;
 use alloc::{format, vec, vec::Vec};
 
 use crate::ir::{
-    AggOp, AggregateSpec, BinaryOp, ColId, ExprId, ExprNode, PlanId, PlanOp, SortKey, WindowFrame,
-    WindowOp, WindowSpec,
+    AggOp, AggregateSpec, BinaryOp, ColId, EvalDialect, ExprId, ExprNode, PlanId, PlanOp, SortKey,
+    WindowFrame, WindowOp, WindowSpec,
 };
 use crate::model::columnar::{LogicalType, ScalarValue};
 
@@ -34,40 +34,6 @@ const MAX_GROUPING_SETS: usize = 4096;
 
 pub(super) fn is_agg_name(name: &str) -> bool {
     AGG_NAMES.split(' ').any(|a| name.eq_ignore_ascii_case(a))
-}
-
-pub(super) fn bind_standard_agg_op(
-    lname: &str,
-    col: usize,
-    distinct: bool,
-    arg_ty: &LogicalType,
-) -> Option<(AggOp, LogicalType)> {
-    let sum_ty = sum_output_type(arg_ty);
-    Some(match (lname, distinct) {
-        ("count", false) => (AggOp::Count(col), LogicalType::Int64),
-        ("count", true) => (AggOp::CountDistinct(col), LogicalType::Int64),
-        ("sum", false) => (AggOp::Sum(col), sum_ty),
-        ("sum", true) => (AggOp::SumDistinct(col), sum_ty),
-        ("avg" | "mean", false) => (AggOp::Avg(col), LogicalType::Float64),
-        ("avg" | "mean", true) => (AggOp::AvgDistinct(col), LogicalType::Float64),
-        ("min", _) => (AggOp::Min(col), arg_ty.clone()),
-        ("max", _) => (AggOp::Max(col), arg_ty.clone()),
-        _ => return None,
-    })
-}
-
-fn sum_output_type(arg_ty: &LogicalType) -> LogicalType {
-    match arg_ty.unwrap_dict() {
-        LogicalType::Int32 | LogicalType::Int64 | LogicalType::UInt64 => LogicalType::Decimal {
-            precision: 38,
-            scale: 0,
-        },
-        LogicalType::Decimal { scale, .. } => LogicalType::Decimal {
-            precision: 38,
-            scale: *scale,
-        },
-        _ => LogicalType::Float64,
-    }
 }
 
 fn bit_output_type(arg_ty: &LogicalType) -> LogicalType {
@@ -574,7 +540,9 @@ impl<'a> Binder<'a> {
         };
         let eff = self.wrap_filtered_expr(filter.as_deref(), arg_eid, in_scope)?;
         let pi = push_agg_input(pre_exprs, pre_cols, "_agg_in", ai, eff, arg_ty.clone());
-        if let Some(res) = bind_standard_agg_op(&lname, pi, *distinct, &arg_ty) {
+        if let Some(res) =
+            crate::lang::bind_standard_agg_op(&lname, pi, *distinct, &arg_ty, EvalDialect::Sql3vl)
+        {
             return Ok(res);
         }
         if matches!(lname.as_str(), "approx_count_distinct" | "approx_distinct") {
@@ -1109,7 +1077,7 @@ impl<'a> Binder<'a> {
             op_name,
             col,
             ty.clone(),
-            sum_output_type(&ty),
+            crate::lang::sum_output_type(&ty, EvalDialect::Sql3vl),
             nt,
         ) {
             return Ok(pair);

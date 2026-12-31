@@ -14,12 +14,12 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::host::{CancelToken, Executor, ReadAt};
 use crate::model::columnar::builders::{
-    F64_EXACT_INT_LIMIT, PackGrowth, StringViewPacker, mark_null, mark_valid,
+    BytesColBuilder, F64_EXACT_INT_LIMIT, PackGrowth, PrimColBuilder,
 };
 use crate::model::columnar::parse_num::{parse_f64_fast, parse_i64_fast};
 use crate::model::columnar::{
-    BATCH_SIZE, ColumnData, ColumnVector, DynMorselSource, LogicalType, MorselSource, OwnedBatch,
-    ScalarValue, ValidityBitmap, VectorBatch, coerce_scalar_to_type, widen_logical_type,
+    BATCH_SIZE, ColumnData, ColumnVector, LogicalType, MorselSource, OwnedBatch, ScalarValue,
+    VectorBatch, coerce_scalar_to_type, drain_morsel_source, widen_logical_type,
 };
 use crate::model::{SourceError, SourceErrorKind};
 
@@ -260,107 +260,38 @@ const ALL_SHEETS_PROVENANCE_COLS: &[(&str, LogicalType)] = &[
 ];
 
 // ---------------------------------------------------------------------------
-// Compact column builders for zero-overhead Arrow StringView & flat vectors
+// Compact column builders backed by shared PrimColBuilder & BytesColBuilder
 // ---------------------------------------------------------------------------
-
-struct Utf8ColBuilder {
-    packer: StringViewPacker,
-    valid: Option<ValidityBitmap>,
-}
-
-impl Utf8ColBuilder {
-    fn with_capacity(cap: usize) -> Self {
-        Self {
-            packer: StringViewPacker::with_capacity(cap, PackGrowth::DEFAULT_FIXED_1M),
-            valid: None,
-        }
-    }
-
-    fn push_str(&mut self, s: &str) -> Result<(), SourceError> {
-        self.packer
-            .push_bytes(s.as_bytes(), None)
-            .map_err(|_| md_oom())?;
-        mark_valid(&mut self.valid);
-        Ok(())
-    }
-
-    fn push_opt_str(&mut self, opt: Option<&str>) -> Result<(), SourceError> {
-        match opt {
-            Some(s) => self.push_str(s),
-            None => {
-                mark_null(&mut self.valid, self.packer.views.len());
-                self.packer.push_empty();
-                Ok(())
-            }
-        }
-    }
-
-    fn finish(self) -> ColumnVector<'static> {
-        self.packer
-            .into_column_vector(LogicalType::Utf8, self.valid, None)
-            .expect("unbounded StringViewPacker flush is infallible")
-    }
-}
-
-struct OptFlatBuilder<T> {
-    vals: Vec<T>,
-    valid: Option<ValidityBitmap>,
-}
-
-impl<T: Default> OptFlatBuilder<T> {
-    fn with_capacity(cap: usize) -> Self {
-        Self {
-            vals: Vec::with_capacity(cap),
-            valid: None,
-        }
-    }
-
-    fn push(&mut self, opt: Option<T>) {
-        match opt {
-            Some(v) => {
-                self.vals.push(v);
-                mark_valid(&mut self.valid);
-            }
-            None => {
-                mark_null(&mut self.valid, self.vals.len());
-                self.vals.push(T::default());
-            }
-        }
-    }
-
-    fn finish_with(
-        self,
-        ty: LogicalType,
-        wrap: impl FnOnce(Vec<T>) -> ColumnData<'static>,
-    ) -> ColumnVector<'static> {
-        ColumnVector::with_validity(ty, wrap(self.vals), self.valid)
-    }
-}
 
 enum ColBuilder {
     I64(Vec<i64>),
     I32(Vec<i32>),
-    OptI64(OptFlatBuilder<i64>),
-    Utf8(Utf8ColBuilder),
+    OptI64(PrimColBuilder<i64>),
+    Utf8(BytesColBuilder),
 }
 
 impl ColBuilder {
-    fn new(ty: &LogicalType, nullable_i64: bool, cap: usize) -> Self {
-        match ty {
-            LogicalType::Int64 if nullable_i64 => Self::OptI64(OptFlatBuilder::with_capacity(cap)),
+    fn new(ty: &LogicalType, nullable_i64: bool, cap: usize) -> Result<Self, SourceError> {
+        Ok(match ty {
+            LogicalType::Int64 if nullable_i64 => {
+                Self::OptI64(PrimColBuilder::new(cap, None).map_err(|_| md_oom())?)
+            }
             LogicalType::Int64 => Self::I64(Vec::with_capacity(cap)),
             LogicalType::Int32 => Self::I32(Vec::with_capacity(cap)),
-            _ => Self::Utf8(Utf8ColBuilder::with_capacity(cap)),
-        }
+            _ => Self::Utf8(
+                BytesColBuilder::new(cap, PackGrowth::DEFAULT_FIXED_1M, None)
+                    .map_err(|_| md_oom())?,
+            ),
+        })
     }
 
-    fn finish(self) -> ColumnVector<'static> {
-        match self {
+    fn finish(self) -> Result<ColumnVector<'static>, SourceError> {
+        Ok(match self {
             Self::I64(v) => ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(v)),
             Self::I32(v) => ColumnVector::new(LogicalType::Int32, ColumnData::FlatI32(v)),
-            Self::OptI64(b) => b.finish_with(LogicalType::Int64, ColumnData::FlatI64),
-            Self::Utf8(b) => b.finish(),
-        }
+            Self::OptI64(b) => b.finish(LogicalType::Int64, ColumnData::FlatI64),
+            Self::Utf8(b) => b.finish(LogicalType::Utf8).map_err(|_| md_oom())?,
+        })
     }
 }
 
@@ -374,7 +305,7 @@ impl<const N: usize> ProjectedCols<N> {
         nullable_i64_mask: u32,
         projection: &[usize],
         cap: usize,
-    ) -> Self {
+    ) -> Result<Self, SourceError> {
         let mut slots = [const { None }; N];
         for &ci in projection {
             if ci < N && slots[ci].is_none() {
@@ -382,10 +313,10 @@ impl<const N: usize> ProjectedCols<N> {
                     &cols[ci].1,
                     (nullable_i64_mask & (1u32 << ci)) != 0,
                     cap,
-                ));
+                )?);
             }
         }
-        Self { slots }
+        Ok(Self { slots })
     }
 
     #[inline]
@@ -410,14 +341,17 @@ impl<const N: usize> ProjectedCols<N> {
     #[inline]
     fn opt_i64(&mut self, col: usize, v: Option<i64>) {
         if let Some(ColBuilder::OptI64(b)) = &mut self.slots[col] {
-            b.push(v);
+            match v {
+                Some(x) => b.push(x),
+                None => b.push_null(),
+            }
         }
     }
 
     #[inline]
     fn str(&mut self, col: usize, s: &str) -> Result<(), SourceError> {
         if let Some(ColBuilder::Utf8(b)) = &mut self.slots[col] {
-            b.push_str(s)?;
+            b.push_bytes(s.as_bytes()).map_err(|_| md_oom())?;
         }
         Ok(())
     }
@@ -425,7 +359,10 @@ impl<const N: usize> ProjectedCols<N> {
     #[inline]
     fn opt_str(&mut self, col: usize, s: Option<&str>) -> Result<(), SourceError> {
         if let Some(ColBuilder::Utf8(b)) = &mut self.slots[col] {
-            b.push_opt_str(s)?;
+            match s {
+                Some(v) => b.push_bytes(v.as_bytes()).map_err(|_| md_oom())?,
+                None => b.push_null(),
+            }
         }
         Ok(())
     }
@@ -437,10 +374,16 @@ impl<const N: usize> ProjectedCols<N> {
         nrows: usize,
         batch_seq: u64,
         batch_sub_seq: u32,
-    ) {
-        let mut built = self.slots.map(|o| o.map(ColBuilder::finish));
+    ) -> Result<(), SourceError> {
+        let mut built: [Option<ColumnVector<'static>>; N] = [const { None }; N];
+        for (slot, dst) in self.slots.into_iter().zip(built.iter_mut()) {
+            if let Some(cb) = slot {
+                *dst = Some(cb.finish()?);
+            }
+        }
         let columns = take_projected_columns(&mut built, projection);
         set_batch(out, columns, nrows, batch_seq, batch_sub_seq);
+        Ok(())
     }
 }
 
@@ -1160,7 +1103,7 @@ impl MarkdownMorselSource {
         batch_sub_seq: u32,
         cancel: &dyn CancelToken,
     ) -> Result<usize, SourceError> {
-        let mut cols = ProjectedCols::<25>::new(SECTIONS_COLS, 0, &self.projection, 64);
+        let mut cols = ProjectedCols::<25>::new(SECTIONS_COLS, 0, &self.projection, 64)?;
 
         let mut nrows = 0usize;
         while *cursor < end && nrows < BATCH_SIZE {
@@ -1339,7 +1282,7 @@ impl MarkdownMorselSource {
             return Ok(0);
         }
 
-        cols.finish_into(&self.projection, out, nrows, batch_seq, batch_sub_seq);
+        cols.finish_into(&self.projection, out, nrows, batch_seq, batch_sub_seq)?;
         Ok(nrows)
     }
 
@@ -1364,7 +1307,7 @@ impl MarkdownMorselSource {
             1 << COL_CODE_SECTION_IDX,
             &self.projection,
             nrows,
-        );
+        )?;
         let need_code_body = cols.has(COL_CODE_BODY) || cols.has(COL_CODE_HASH);
 
         for i in start..end {
@@ -1441,7 +1384,7 @@ impl MarkdownMorselSource {
             cols.i32(COL_CODE_POST, post);
         }
 
-        cols.finish_into(&self.projection, out, nrows, batch_seq, batch_sub_seq);
+        cols.finish_into(&self.projection, out, nrows, batch_seq, batch_sub_seq)?;
         Ok(nrows)
     }
 
@@ -1476,15 +1419,20 @@ impl MarkdownMorselSource {
                 continue;
             }
             if tp.all_sheets && matches!(ci, 1 | 2) {
-                let mut b = Utf8ColBuilder::with_capacity(nrows);
+                let mut b = BytesColBuilder::new(nrows, PackGrowth::DEFAULT_FIXED_1M, None)
+                    .map_err(|_| md_oom())?;
                 for r in rows {
-                    b.push_opt_str(if ci == 1 {
+                    let s = if ci == 1 {
                         r.section_slug.as_deref()
                     } else {
                         r.section_heading.as_deref()
-                    })?;
+                    };
+                    match s {
+                        Some(v) => b.push_bytes(v.as_bytes()).map_err(|_| md_oom())?,
+                        None => b.push_null(),
+                    }
                 }
-                columns.push(b.finish());
+                columns.push(b.finish(LogicalType::Utf8).map_err(|_| md_oom())?);
                 continue;
             }
             let data_ci = ci - data_offset;
@@ -1553,7 +1501,7 @@ impl MarkdownMorselSource {
             1 << COL_LINK_SECTION_IDX,
             &self.projection,
             take,
-        );
+        )?;
 
         for l in chunk {
             cols.i64(COL_LINK_IDX, l.link_idx);
@@ -1568,7 +1516,7 @@ impl MarkdownMorselSource {
             cols.i32(COL_LINK_POST, l.post);
         }
 
-        cols.finish_into(&self.projection, out, take, batch_seq, batch_sub_seq);
+        cols.finish_into(&self.projection, out, take, batch_seq, batch_sub_seq)?;
         Ok(take)
     }
 }
@@ -1627,23 +1575,7 @@ pub fn read_markdown_table_batches_with_index(
             batches: Vec::new(),
         });
     }
-    let next_idx = AtomicUsize::new(0);
-    let mut batches = <dyn DynMorselSource<'static>>::drain_parallel(
-        &schema,
-        total_morsels,
-        exec,
-        cancel,
-        md_cancelled,
-        || src.new_worker_state(),
-        || {
-            src.claim_morsel()
-                .map(|m| (next_idx.fetch_add(1, Ordering::Relaxed), m))
-        },
-        |m, st, out| src.next_batch(m, st, out, cancel),
-    )?;
-    crate::model::sort_by_cold(&mut batches, &mut |a, b| {
-        (a.batch_seq, a.batch_sub_seq).cmp(&(b.batch_seq, b.batch_sub_seq))
-    });
+    let batches = drain_morsel_source(&src, exec, cancel)?;
     Ok(MarkdownTableResult {
         names,
         schema,
@@ -2414,17 +2346,20 @@ fn build_opt_flat_col<T: Default>(
     ty: LogicalType,
     wrap: impl FnOnce(Vec<T>) -> ColumnData<'static>,
     parse: impl Fn(&str) -> Option<T>,
-) -> ColumnVector<'static> {
-    let mut b = OptFlatBuilder::with_capacity(rows.len());
+) -> Result<ColumnVector<'static>, SourceError> {
+    let mut b = PrimColBuilder::<T>::new(rows.len(), None).map_err(|_| md_oom())?;
     for r in rows {
-        b.push(
-            r.cells
-                .get(data_ci)
-                .and_then(|c| c.as_deref())
-                .and_then(&parse),
-        );
+        match r
+            .cells
+            .get(data_ci)
+            .and_then(|c| c.as_deref())
+            .and_then(&parse)
+        {
+            Some(v) => b.push(v),
+            None => b.push_null(),
+        }
     }
-    b.finish_with(ty, wrap)
+    Ok(b.finish(ty, wrap))
 }
 
 fn build_table_data_column(
@@ -2434,33 +2369,37 @@ fn build_table_data_column(
 ) -> Result<ColumnVector<'static>, SourceError> {
     match ty {
         LogicalType::Utf8 => {
-            let mut b = Utf8ColBuilder::with_capacity(rows.len());
+            let mut b = BytesColBuilder::new(rows.len(), PackGrowth::DEFAULT_FIXED_1M, None)
+                .map_err(|_| md_oom())?;
             for r in rows {
-                b.push_opt_str(r.cells.get(data_ci).and_then(|c| c.as_deref()))?;
+                match r.cells.get(data_ci).and_then(|c| c.as_deref()) {
+                    Some(s) => b.push_bytes(s.as_bytes()).map_err(|_| md_oom())?,
+                    None => b.push_null(),
+                }
             }
-            Ok(b.finish())
+            b.finish(LogicalType::Utf8).map_err(|_| md_oom())
         }
-        LogicalType::Int64 => Ok(build_opt_flat_col(
+        LogicalType::Int64 => build_opt_flat_col(
             rows,
             data_ci,
             LogicalType::Int64,
             ColumnData::FlatI64,
             |s| parse_i64_fast(s.as_bytes()),
-        )),
-        LogicalType::Float64 => Ok(build_opt_flat_col(
+        ),
+        LogicalType::Float64 => build_opt_flat_col(
             rows,
             data_ci,
             LogicalType::Float64,
             ColumnData::FlatF64,
             |s| parse_f64_fast(s.as_bytes()).filter(|f| f.is_finite()),
-        )),
-        LogicalType::Bool => Ok(build_opt_flat_col(
+        ),
+        LogicalType::Bool => build_opt_flat_col(
             rows,
             data_ci,
             LogicalType::Bool,
             ColumnData::FlatBool,
             |s| parse_bool_cell(s).map(u8::from),
-        )),
+        ),
         other => {
             let scalars: Vec<ScalarValue> = rows
                 .iter()

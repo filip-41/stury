@@ -4,6 +4,7 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use super::super::builders::ChunkPacker;
 use super::super::hash::hash_null_key;
 use super::super::vector;
 use super::super::{
@@ -440,24 +441,19 @@ impl<'src> VariantColumn<'src> {
     }
 }
 
+#[allow(dead_code)]
 pub(super) fn flush_pack_buf<'src>(
     pack_buf: &mut Vec<u8>,
     dst_bufs: &mut BufferBackingList<'src>,
     budget: Option<&Arc<dyn BudgetAccount>>,
 ) -> bool {
-    if pack_buf.is_empty() {
-        return true;
-    }
-    let Some(bk) = BufferBacking::from_vec_with_budget(core::mem::take(pack_buf), budget) else {
-        return false;
-    };
-    let _ = dst_bufs.push(bk);
-    true
+    ChunkPacker::flush_into(pack_buf, dst_bufs, budget).is_ok()
 }
 
 /// Interns one encoded VARIANT value slice into an inline [`StringView`] (`<= 12 B`) or appends it
 /// into `pack_buf`, flushing `pack_buf` onto `dst_bufs` whenever it would exceed
 /// [`MAX_BUFFER_CHUNK_BYTES`].
+#[allow(dead_code)]
 #[inline]
 pub(crate) fn pack_variant_view<'src>(
     encoded: &[u8],
@@ -465,22 +461,7 @@ pub(crate) fn pack_variant_view<'src>(
     dst_bufs: &mut BufferBackingList<'src>,
     budget: Option<&Arc<dyn BudgetAccount>>,
 ) -> Option<StringView> {
-    if let Some(inline) = StringView::try_new_inline(encoded) {
-        return Some(inline);
-    }
-    if encoded.len() > MAX_BUFFER_CHUNK_BYTES {
-        return None;
-    }
-    if !pack_buf.is_empty()
-        && pack_buf.len().saturating_add(encoded.len()) > MAX_BUFFER_CHUNK_BYTES
-        && !flush_pack_buf(pack_buf, dst_bufs, budget)
-    {
-        return None;
-    }
-    let buf_idx = u32::try_from(dst_bufs.len()).ok()?;
-    let off = u32::try_from(pack_buf.len()).ok()?;
-    pack_buf.extend_from_slice(encoded);
-    Some(StringView::new_outline(encoded, buf_idx, off))
+    ChunkPacker::pack_into(encoded, MAX_BUFFER_CHUNK_BYTES, pack_buf, dst_bufs, budget).ok()
 }
 
 #[cfg(test)]

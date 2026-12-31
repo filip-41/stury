@@ -3,24 +3,21 @@
 use std::sync::atomic::AtomicBool;
 
 use stury::FormatId;
-use stury::host::{CancelToken, InlineExecutor, NeverCancel};
+use stury::formats::dispatch::ReadOptions;
+use stury::host::{CancelToken, NeverCancel};
 use stury::model::columnar::ScalarValue;
+use stury::ops::schema::driver::{analyze_impact_with_subsumption, infer_bytes, validate_bytes};
 use stury::ops::schema::{
     CodegenOptions, CodegenTarget, CompatMode, EmptyResolver, InferOptions, SchemaDialect,
     SchemaDoc, SchemaLoadOptions, SubsumptionOptions, ValidateOptions, ValidateScratch,
-    ValidationReport, analyze_impact, codegen_emit, infer_batches, infer_json,
-    infer_ndjson_two_pass, infer_tape, is_subschema, load_schema, validate_batch_named,
-    validate_json_bytes, validate_tape, validate_xml_bytes,
+    codegen_emit, load_schema,
 };
 
 use crate::bytes::{SturyBytes, check_out_ptr, req_bytes, write_out};
 use crate::error::{
     FfiError, PoisonableHandle, STURY_ERR_CANCELLED, STURY_ERR_SCHEMA_INVALID, SturyErr,
 };
-use crate::ops::{
-    is_tabular_format, resolve_format, scalar_to_json_bytes, table_source_from_bytes,
-    with_parsed_tape,
-};
+use crate::ops::{resolve_format, scalar_to_json_bytes};
 use crate::{ffi_free_fn, ffi_guard, impl_poisonable};
 
 /// Schema dialect selector for [`stury_schema_compile`].
@@ -81,24 +78,6 @@ pub unsafe extern "C" fn stury_schema_compile(
     })
 }
 
-fn scan_tabular(
-    bytes: &[u8],
-    format: FormatId,
-    cancel: &dyn CancelToken,
-) -> Result<(Vec<String>, Vec<stury::model::columnar::OwnedBatch>), FfiError> {
-    let src = table_source_from_bytes(bytes, format)?;
-    let col_names = src
-        .table_schema()
-        .columns
-        .into_iter()
-        .map(|c| c.name)
-        .collect();
-    let batches = src
-        .scan(None, &[], &InlineExecutor, cancel)
-        .map_err(|e| FfiError::query(e.to_string()))?;
-    Ok((col_names, batches))
-}
-
 /// `(instance_path, schema_path, message)` validation diagnostic.
 pub type SchemaFinding = (String, String, String);
 
@@ -111,89 +90,35 @@ pub fn check_schema_doc(
     fail_fast: bool,
     cancel: &dyn CancelToken,
 ) -> Result<(bool, Vec<SchemaFinding>), FfiError> {
-    let check_cancel = || {
-        if cancel.is_cancelled() {
-            Err(FfiError::new(STURY_ERR_CANCELLED, "operation cancelled"))
-        } else {
-            Ok(())
-        }
-    };
-    check_cancel()?;
+    if cancel.is_cancelled() {
+        return Err(FfiError::new(STURY_ERR_CANCELLED, "operation cancelled"));
+    }
     let opts = if fail_fast {
         ValidateOptions::fail_fast()
     } else {
         ValidateOptions::default()
     };
     let mut scratch = ValidateScratch::default();
-    let mut valid = true;
-    let mut findings: Vec<SchemaFinding> = Vec::new();
-    let mut record_report = |rep: ValidationReport| -> bool {
-        if !rep.valid {
-            valid = false;
-        }
-        for (f, d) in rep.result.findings.into_iter().zip(rep.details) {
-            findings.push((d.instance_path, d.schema_path, f.message));
-        }
-        !rep.valid && fail_fast
-    };
-
-    match format {
-        FormatId::Ndjson | FormatId::Rfc7464 => {
-            enum CheckErr {
-                Ffi(FfiError),
-                EarlyStop,
-            }
-            impl From<stury::model::SourceError> for CheckErr {
-                fn from(e: stury::model::SourceError) -> Self {
-                    Self::Ffi(FfiError::from(e))
-                }
-            }
-            let ro = stury::formats::dispatch::ReadOptions::default();
-            let res = stury::formats::dispatch::for_each_doc_tape::<CheckErr>(
-                bytes,
-                format,
-                &ro,
-                |tape, _| {
-                    check_cancel().map_err(CheckErr::Ffi)?;
-                    if record_report(validate_tape(doc, tape, &opts, &mut scratch)) {
-                        return Err(CheckErr::EarlyStop);
-                    }
-                    Ok(())
-                },
-            );
-            match res {
-                Ok(()) | Err(CheckErr::EarlyStop) => {}
-                Err(CheckErr::Ffi(e)) => return Err(e),
-            }
-        }
-        f if is_tabular_format(f) => {
-            let (col_names, batches) = scan_tabular(bytes, format, cancel)?;
-            let name_refs: Vec<&str> = col_names.iter().map(String::as_str).collect();
-            for b in &batches {
-                check_cancel()?;
-                if record_report(validate_batch_named(
-                    doc,
-                    b,
-                    &name_refs,
-                    &opts,
-                    &mut scratch,
-                )) {
-                    break;
-                }
-            }
-        }
-        _ => {
-            let rep = match format {
-                FormatId::Json => validate_json_bytes(doc, bytes, &opts, &mut scratch),
-                FormatId::Xml => validate_xml_bytes(doc, bytes, &opts, &mut scratch),
-                other => with_parsed_tape(bytes, other, |tape| {
-                    validate_tape(doc, tape, &opts, &mut scratch)
-                })?,
-            };
-            let _ = record_report(rep);
-        }
+    let rep = validate_bytes(
+        doc,
+        bytes,
+        format,
+        &opts,
+        &ReadOptions::default(),
+        &mut scratch,
+        Some(cancel),
+    );
+    if rep.cancelled {
+        return Err(FfiError::new(STURY_ERR_CANCELLED, "operation cancelled"));
     }
-    Ok((valid, findings))
+    let findings = rep
+        .result
+        .findings
+        .into_iter()
+        .zip(rep.details)
+        .map(|(f, d)| (d.instance_path, d.schema_path, f.message))
+        .collect();
+    Ok((rep.valid, findings))
 }
 
 /// Infers a JSON Schema Draft 2020-12 string from `bytes` in `format`.
@@ -205,17 +130,20 @@ pub fn infer_schema_doc(
     if cancel.is_cancelled() {
         return Err(FfiError::new(STURY_ERR_CANCELLED, "operation cancelled"));
     }
-    let infer_opts = InferOptions::default();
-    let doc = match format {
-        FormatId::Json => infer_json(bytes, infer_opts)?,
-        FormatId::Ndjson => infer_ndjson_two_pass(bytes, infer_opts, &ValidateOptions::default())?,
-        f if is_tabular_format(f) => {
-            let (col_names, batches) = scan_tabular(bytes, format, cancel)?;
-            let name_refs: Vec<&str> = col_names.iter().map(String::as_str).collect();
-            infer_batches(&batches, &name_refs, infer_opts)?
+    let doc = infer_bytes(
+        bytes,
+        format,
+        InferOptions::default(),
+        &ReadOptions::default(),
+        Some(cancel),
+    )
+    .map_err(|e| {
+        if cancel.is_cancelled() {
+            FfiError::new(STURY_ERR_CANCELLED, "operation cancelled")
+        } else {
+            FfiError::from(e)
         }
-        other => with_parsed_tape(bytes, other, |tape| infer_tape(tape, infer_opts))??,
-    };
+    })?;
     Ok(codegen_emit(
         &doc,
         CodegenTarget::JsonSchema202012,
@@ -348,10 +276,9 @@ pub unsafe extern "C" fn stury_schema_diff(
             o => return Err(FfiError::invalid_arg(format!("unknown compat mode {o}"))),
         };
         let sub = SubsumptionOptions::default();
-        let rep = analyze_impact(&old_s.doc, &new_s.doc, compat, &sub);
-        let bwd = is_subschema(&old_s.doc, &new_s.doc, &sub).is_yes();
-        let fwd = is_subschema(&new_s.doc, &old_s.doc, &sub).is_yes();
-        let bytes = rep.to_json_string(Some((bwd, fwd))).into_bytes();
+        let bytes = analyze_impact_with_subsumption(&old_s.doc, &new_s.doc, compat, &sub)
+            .to_json_string()
+            .into_bytes();
         // SAFETY: `out_json` validated non-NULL above.
         unsafe { write_out(out_json, SturyBytes::from_vec(bytes), "out_json") }
     })

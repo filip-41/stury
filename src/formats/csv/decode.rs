@@ -13,8 +13,8 @@ use crate::model::columnar::parse_num::{
     parse_bool, parse_date32_ymd, parse_f64_fast, parse_i64_fast,
 };
 use crate::model::columnar::{
-    BATCH_SIZE, BudgetAccount, BufferBacking, BufferBackingList, CmpOp, ColumnData,
-    ColumnPredicate, DynamicFilter, DynamicFilterSlot, LogicalType, PredicateOp, ScalarValue,
+    BATCH_SIZE, BudgetAccount, BufferBacking, BufferBackingList, CmpOp, ColumnData, DynamicFilter,
+    DynamicFilterSlot, DynamicFilterWorkerCache, LogicalType, PredicateOp, ScalarValue,
     ScanPredicate, SelectivityGate, StringView, TrackedBuf, ValidityBitmap, VectorBatch,
     eval_column_predicate,
 };
@@ -164,11 +164,7 @@ pub struct CsvWorkerState {
     pub(super) sub_sel_b: Vec<u32>,
     pub(super) unescape_tmp: Vec<u8>,
     pub(super) col_unescape: Vec<u8>,
-    pub(super) dyn_filter_gen: u64,
-    pub(super) dyn_filter_cache: Option<Arc<ColumnPredicate>>,
-    pub(super) dyn_filters_cache: Option<Arc<[Arc<DynamicFilter>]>>,
-    pub(super) dyn_always_false: bool,
-    pub(super) dyn_gates: Vec<SelectivityGate>,
+    pub(super) dyn_cache: DynamicFilterWorkerCache,
 }
 
 #[derive(Debug, Clone)]
@@ -495,11 +491,7 @@ impl CsvScanPlan {
             sub_sel_b: Vec::with_capacity(self.batch_rows),
             unescape_tmp: Vec::with_capacity(256),
             col_unescape: Vec::new(),
-            dyn_filter_gen: 0,
-            dyn_filter_cache: None,
-            dyn_filters_cache: None,
-            dyn_always_false: false,
-            dyn_gates: Vec::new(),
+            dyn_cache: DynamicFilterWorkerCache::new(),
         }
     }
 
@@ -534,17 +526,10 @@ impl CsvScanPlan {
         if out.columns.len() != self.proj_types.len() {
             *out = self.new_batch();
         }
-        if let Some(slot) = dynamic_filter
-            && slot.refresh_all(
-                &mut state.dyn_filter_gen,
-                &mut state.dyn_filter_cache,
-                &mut state.dyn_filters_cache,
-                &mut state.dyn_always_false,
-            )
-        {
-            state.dyn_gates.clear();
+        if let Some(slot) = dynamic_filter {
+            state.dyn_cache.refresh(slot);
         }
-        if state.dyn_always_false && !self.opts.reject_errors {
+        if state.dyn_cache.is_always_false() && !self.opts.reject_errors {
             *cursor = end;
             out.clear_for_reuse();
             return Ok(false);
@@ -572,7 +557,7 @@ impl CsvScanPlan {
 
             let mut use_initial_sel = false;
             let mut deferred_dyn_indices: Vec<usize> = Vec::new();
-            if let Some(dfs) = &state.dyn_filters_cache {
+            if let Some(dfs) = state.dyn_cache.filters() {
                 if self.opts.reject_errors {
                     deferred_dyn_indices.extend(0..dfs.len());
                 } else {
@@ -677,10 +662,10 @@ impl CsvScanPlan {
 
             out.raw_len = cur_rows;
             out.sel = None;
-            if state.dyn_always_false {
+            if state.dyn_cache.is_always_false() {
                 continue;
             }
-            if (!deferred_dyn_indices.is_empty() || state.dyn_filter_cache.is_some())
+            if (!deferred_dyn_indices.is_empty() || state.dyn_cache.predicate().is_some())
                 && !Self::apply_deferred_dynamic_filters(&deferred_dyn_indices, state, out)
             {
                 continue;
@@ -796,10 +781,14 @@ impl CsvScanPlan {
         out: &mut VectorBatch<'_>,
     ) -> bool {
         if !deferred_dyn_indices.is_empty()
-            && let Some(dfs) = state.dyn_filters_cache.clone()
+            && let Some(dfs) = state
+                .dyn_cache
+                .filters()
+                .map(<[Arc<DynamicFilter>]>::to_vec)
         {
-            if state.dyn_gates.len() != dfs.len() {
-                state.dyn_gates.resize(dfs.len(), SelectivityGate::new());
+            let gates = state.dyn_cache.gates_mut();
+            if gates.len() != dfs.len() {
+                gates.resize(dfs.len(), SelectivityGate::new());
             }
             for &di in deferred_dyn_indices {
                 let df = &dfs[di];
@@ -812,7 +801,7 @@ impl CsvScanPlan {
                         out.sel.as_deref(),
                         out.raw_len,
                         &mut state.sel_b,
-                        Some(&mut state.dyn_gates[di]),
+                        Some(&mut gates[di]),
                     );
                     if state.sel_b.is_empty() {
                         return false;
@@ -822,7 +811,7 @@ impl CsvScanPlan {
             }
             out.compact();
         }
-        if let Some(pred) = &state.dyn_filter_cache {
+        if let Some(pred) = state.dyn_cache.predicate() {
             pred.apply_to_batch(out, &mut state.sel_b);
             if out.is_empty() {
                 return false;
@@ -844,11 +833,16 @@ impl CsvScanPlan {
         state: &mut CsvWorkerState,
         deferred: &mut Vec<usize>,
     ) -> bool {
-        let Some(dfs) = state.dyn_filters_cache.clone() else {
+        let Some(dfs) = state
+            .dyn_cache
+            .filters()
+            .map(<[Arc<DynamicFilter>]>::to_vec)
+        else {
             return true;
         };
-        if state.dyn_gates.len() != dfs.len() {
-            state.dyn_gates.resize(dfs.len(), SelectivityGate::new());
+        let gates = state.dyn_cache.gates_mut();
+        if gates.len() != dfs.len() {
+            gates.resize(dfs.len(), SelectivityGate::new());
         }
         let (quote, num_needed) = (self.schema.quote, self.num_needed);
         for (di, df) in dfs.iter().enumerate() {
@@ -860,7 +854,7 @@ impl CsvScanPlan {
             let Some(col_ty) = self.proj_types.get(pcol) else {
                 continue;
             };
-            if !df.is_exact() && state.dyn_gates[di].is_bypassed() {
+            if !df.is_exact() && gates[di].is_bypassed() {
                 continue;
             }
             if !matches!(
@@ -934,7 +928,7 @@ impl CsvScanPlan {
                 continue;
             }
             if !df.is_exact() {
-                state.dyn_gates[di].record_batch(in_len as u32, state.sel_b.len() as u32);
+                gates[di].record_batch(in_len as u32, state.sel_b.len() as u32);
             }
             core::mem::swap(&mut state.sel_a, &mut state.sel_b);
             has_sel = true;

@@ -11,16 +11,13 @@ use stury::model::columnar::ScalarValue;
 use stury::ops::query::QueryEngine;
 use stury::ops::store::{
     ColumnSpec, DbEngine, DbOptions, IndexDef, IndexKind, SearchHit, SearchOptions, TableDef,
-    attach_db_tables, attach_read_tx_tables, quantize_index_weights,
-};
-use stury_c::db::{
-    compile_sql_with_params, decode_index_key_scalar, decode_pk_scalar, decode_row_scalar,
-    parse_columns_spec_scalar, parse_index_kind, resolve_index_cols,
+    attach_db_tables, attach_read_tx_tables, decode_index_key_scalar, decode_pk_scalar,
+    parse_columns_spec_scalar, parse_index_kind, quantize_index_weights,
 };
 
 use crate::arrow::RecordBatchStream;
 use crate::convert::{py_to_scalar, scalar_to_py};
-use crate::error::{SturyError, SturyIoError, db_err, ffi_err, tx_err};
+use crate::error::{SturyError, SturyInvalidOptionError, SturyIoError, db_err, query_err, tx_err};
 
 /// Acquires `mu`, checks that it has not been closed/finished, and invokes `f` on the inner handle.
 pub(crate) fn with_locked_mut<S, T>(
@@ -81,18 +78,25 @@ fn prepare_index_spec(
     cols: &[String],
     weights: Option<&[f64]>,
 ) -> PyResult<(IndexKind, Vec<u16>)> {
-    let ikind = parse_index_kind(kind).map_err(ffi_err)?;
+    let ikind = parse_index_kind(kind).map_err(SturyInvalidOptionError::new_err)?;
     let ws = quantize_index_weights(ikind, cols.len(), weights.unwrap_or(&[])).map_err(db_err)?;
     Ok((ikind, ws))
 }
 
 fn resolve_index_col_ids(def: &TableDef, cols: &[String]) -> PyResult<Vec<usize>> {
     let refs: Vec<&str> = cols.iter().map(String::as_str).collect();
-    resolve_index_cols(def, &refs).map_err(ffi_err)
+    def.resolve_column_indices(&refs).map_err(|msg| {
+        if msg.contains("not found") {
+            SturyError::new_err(msg)
+        } else {
+            SturyInvalidOptionError::new_err(msg)
+        }
+    })
 }
 
 fn parse_columns_spec(columns: &Bound<'_, PyList>) -> PyResult<(Vec<ColumnSpec>, Vec<usize>)> {
-    parse_columns_spec_scalar(py_to_scalar(columns.as_any())?).map_err(ffi_err)
+    parse_columns_spec_scalar(&py_to_scalar(columns.as_any())?)
+        .map_err(SturyInvalidOptionError::new_err)
 }
 
 pub(crate) fn extract_params(
@@ -115,7 +119,9 @@ fn compile_stream_with_params(
     sql: &str,
     params: Vec<(String, ScalarValue)>,
 ) -> PyResult<RecordBatchStream> {
-    let (qeng, plan) = compile_sql_with_params(qeng, sql, params).map_err(ffi_err)?;
+    let (qeng, plan) = qeng
+        .compile_sql_with_params(sql, &params)
+        .map_err(query_err)?;
     RecordBatchStream::from_query_plan(qeng, plan)
 }
 
@@ -200,36 +206,6 @@ fn validate_search_args(
             idx.name
         )));
     }
-    if !k1.is_finite() || k1 < 0.0 {
-        return Err(SturyError::new_err(format!(
-            "k1 must be finite and >= 0.0, got {k1}"
-        )));
-    }
-    if !b.is_finite() || !(0.0..=1.0).contains(&b) {
-        return Err(SturyError::new_err(format!(
-            "b must be finite and in [0.0, 1.0], got {b}"
-        )));
-    }
-    let field_weights = match weights {
-        Some(ws) if !ws.is_empty() => {
-            if ws.len() != idx.cols.len() {
-                return Err(SturyError::new_err(format!(
-                    "weights count ({}) must match index column count ({})",
-                    ws.len(),
-                    idx.cols.len()
-                )));
-            }
-            for &w in &ws {
-                if !w.is_finite() || w < 0.0 {
-                    return Err(SturyError::new_err(format!(
-                        "search weight must be finite and >= 0.0, got {w}"
-                    )));
-                }
-            }
-            ws
-        }
-        _ => Vec::new(),
-    };
     #[allow(clippy::field_reassign_with_default)]
     let opts = {
         let mut opts = SearchOptions::default();
@@ -237,10 +213,12 @@ fn validate_search_args(
         opts.require_all_terms = require_all_terms;
         opts.k1 = k1;
         opts.b = b;
-        opts.field_weights = field_weights;
+        opts.field_weights = weights.unwrap_or_default();
         opts.field_b = Vec::new();
         opts
     };
+    opts.validate_for_index(idx.cols.len())
+        .map_err(SturyError::new_err)?;
     Ok(opts)
 }
 
@@ -572,7 +550,7 @@ pymethods_with_ctx!(closeable ReadTx {
     fn get(&self, py: Python<'_>, table: &str, pk: &Bound<'_, PyAny>) -> PyResult<Option<Py<PyAny>>> {
         tx_get_row_py(py, table, pk, |tbl, pk_raw| {
             self.with_table(tbl, |tx, def| {
-                let row = tx.get(tbl, &decode_pk_scalar(&def, pk_raw).map_err(ffi_err)?).map_err(db_err)?;
+                let row = tx.get(tbl, &decode_pk_scalar(&def, &pk_raw).map_err(db_err)?).map_err(db_err)?;
                 Ok(row.map(|r| (def, r)))
             })
         })
@@ -601,7 +579,7 @@ pymethods_with_ctx!(closeable ReadTx {
                         "get_by_index requires a unique or secondary index",
                     ));
                 }
-                let key_vals = decode_index_key_scalar(&def, &idx, key_raw).map_err(ffi_err)?;
+                let key_vals = decode_index_key_scalar(&def, &idx.cols, &key_raw).map_err(db_err)?;
                 let rows = tx
                     .get_by_index(&table_owned, &index_owned, &key_vals)
                     .map_err(db_err)?;
@@ -749,7 +727,7 @@ macro_rules! impl_rw_tx {
                 let (raw, table_owned) = (py_to_scalar(row)?, table.to_owned());
                 py.detach(move || {
                     self.with_table(&table_owned, |tx, def| {
-                        tx.put(&table_owned, decode_row_scalar(&def, raw).map_err(ffi_err)?)
+                        tx.put(&table_owned, def.decode_row_scalar(&raw).map_err(db_err)?)
                             .map_err(tx_err)
                     })
                 })
@@ -759,7 +737,7 @@ macro_rules! impl_rw_tx {
                 let (pk_raw, table_owned) = (py_to_scalar(pk)?, table.to_owned());
                 py.detach(move || {
                     self.with_table(&table_owned, |tx, def| {
-                        tx.delete(&table_owned, &decode_pk_scalar(&def, pk_raw).map_err(ffi_err)?)
+                        tx.delete(&table_owned, &decode_pk_scalar(&def, &pk_raw).map_err(db_err)?)
                             .map_err(tx_err)
                     })
                 })
@@ -768,7 +746,7 @@ macro_rules! impl_rw_tx {
             fn get(&self, py: Python<'_>, table: &str, pk: &Bound<'_, PyAny>) -> PyResult<Option<Py<PyAny>>> {
                 tx_get_row_py(py, table, pk, |tbl, pk_raw| {
                     self.with_table(tbl, |tx, def| {
-                        let row = tx.get(tbl, &decode_pk_scalar(&def, pk_raw).map_err(ffi_err)?).map_err(db_err)?;
+                        let row = tx.get(tbl, &decode_pk_scalar(&def, &pk_raw).map_err(db_err)?).map_err(db_err)?;
                         Ok(row.map(|r| (def, r)))
                     })
                 })
@@ -841,7 +819,7 @@ impl_rw_tx!(
     fn get_for_update(&self, py: Python<'_>, table: &str, pk: &Bound<'_, PyAny>) -> PyResult<Option<Py<PyAny>>> {
         tx_get_row_py(py, table, pk, |tbl, pk_raw| {
             self.with_table(tbl, |tx, def| {
-                let row = tx.get_for_update(tbl, &decode_pk_scalar(&def, pk_raw).map_err(ffi_err)?).map_err(db_err)?;
+                let row = tx.get_for_update(tbl, &decode_pk_scalar(&def, &pk_raw).map_err(db_err)?).map_err(db_err)?;
                 Ok(row.map(|r| (def, r)))
             })
         })

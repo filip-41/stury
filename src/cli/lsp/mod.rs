@@ -35,9 +35,7 @@ use stury::model::format::FormatId as F;
 use stury::model::{NodeKind, NodeRole, SourceError, SourceErrorKind, TreeTape, node_flags};
 use stury::ops::edit::EditSession;
 use stury::ops::outline::{OutlineOptions, PathStyle, outline_tape};
-use stury::ops::schema::{
-    EmptyResolver, SchemaDoc, SchemaLoadOptions, ValidateOptions, ValidateScratch, load_schema,
-};
+use stury::ops::schema::{SchemaDoc, ValidateOptions, ValidateScratch};
 
 use self::position::prov_byte_span;
 use self::schema_ctx::{
@@ -1316,27 +1314,10 @@ impl LspState {
     }
 }
 
-fn load_schema_from_raw(o: &CliOptions, path: &str, raw: &[u8]) -> Result<SchemaDoc, E> {
-    #[allow(clippy::field_reassign_with_default)]
-    let mut opts = {
-        let mut opts = SchemaLoadOptions::default();
-        opts.assert_format = o.schema_format_assert;
-        opts
-    };
-    if let Some(d) = o.max_depth {
-        opts.max_depth = d;
-    }
-    if let Some(n) = o.max_nodes {
-        opts.max_nodes = n;
-    }
-    let dialect = super::schema::detect_schema_dialect(path, raw, o.schema_draft, o.schema_dtd);
-    load_schema(raw, dialect, &opts, &EmptyResolver)
-        .map_err(|e| E::usage(format!("stury: {path}: {e}")))
-}
-
 fn load_offline_schema(o: &CliOptions, path: &str) -> Result<SchemaDoc, E> {
     let raw = read_file_bounded(path, o.max_memory)?;
-    load_schema_from_raw(o, path, &raw)
+    super::schema::load_offline_schema_bytes(&raw, None, Some(path), o)
+        .map_err(|e| E::usage(format!("stury: {path}: {e}")))
 }
 
 fn load_offline_schema_jailed(
@@ -1351,7 +1332,8 @@ fn load_offline_schema_jailed(
     let raw = jail
         .read_resolved_capped(canon, label, cap)
         .map_err(|e| E::usage(format!("stury: {label}: {e}")))?;
-    load_schema_from_raw(o, label, &raw)
+    super::schema::load_offline_schema_bytes(&raw, None, Some(label), o)
+        .map_err(|e| E::usage(format!("stury: {label}: {e}")))
 }
 
 pub(crate) fn run_lsp(o: &CliOptions) -> Res {

@@ -1184,6 +1184,21 @@ fn conflict_kind_label(k: ConflictKind) -> &'static str {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn merge_conflicts_to_scalars(
+    conflicts: &[stury::ops::diff::MergeConflict],
+) -> Vec<ScalarValue> {
+    conflicts
+        .iter()
+        .map(|c| {
+            Obj::new()
+                .s("path", c.path.as_str())
+                .s("kind", conflict_kind_label(c.kind))
+                .build()
+        })
+        .collect()
+}
+
 pub(crate) fn run_merge(o: &CliOptions) -> Res {
     use stury::ops::diff::{
         ConflictStrategy as CS, DEFAULT_MAX_DEPTH, MergeOptions, MergeResult, merge_cst,

@@ -847,38 +847,29 @@ pub fn parse_pipeline_from_config(
     }
 }
 
-#[cfg_attr(
-    not(any(feature = "fmt-config", feature = "fmt-json", feature = "fmt-yaml")),
-    allow(unused_variables)
-)]
 fn parse_config_doc_scalar(bytes: &[u8], fmt: FormatId) -> Result<ScalarValue, PipelineError> {
-    match fmt {
+    let supported = match fmt {
         #[cfg(feature = "fmt-config")]
-        FormatId::Toml => crate::formats::toml::parse_toml_tape(bytes)
-            .map(|t| t.to_scalar(0))
-            .map_err(|e| PipelineError::Spec(format!("TOML parse error: {e}"))),
+        FormatId::Toml => true,
         #[cfg(feature = "fmt-json")]
-        FormatId::Json => crate::formats::json::build(bytes)
-            .map(|t| t.to_scalar(0))
-            .map_err(|e| PipelineError::Spec(format!("JSON parse error: {e}"))),
+        FormatId::Json => true,
         #[cfg(all(feature = "fmt-json", feature = "cst"))]
-        FormatId::Jsonc | FormatId::Json5 => {
-            let dialect = crate::formats::json::cst::JsonDialect::from_format_id(fmt).unwrap();
-            let src = crate::model::cst::SourceBuf::from_utf8(bytes.to_vec())
-                .map_err(|e| PipelineError::Spec(format!("{} UTF-8 error: {e:?}", fmt.name())))?;
-            let tree = crate::formats::json::cst::parse_json_cst(src, dialect)
-                .map_err(|e| PipelineError::Spec(format!("{} parse error: {e:?}", fmt.name())))?;
-            let (tape, _, _) = crate::formats::json::cst::project_json_tape(&tree)
-                .map_err(|e| PipelineError::Spec(format!("{} project error: {e:?}", fmt.name())))?;
-            Ok(tape.to_scalar(0))
-        }
+        FormatId::Jsonc | FormatId::Json5 => true,
         #[cfg(feature = "fmt-yaml")]
-        FormatId::Yaml => crate::formats::yaml::parse_yaml_to_tape(bytes)
-            .map(|t| t.to_scalar(0))
-            .map_err(|e| PipelineError::Spec(format!("YAML parse error: {e}"))),
-        other => Err(PipelineError::Unsupported(format!(
+        FormatId::Yaml => true,
+        _ => false,
+    };
+    if !supported {
+        return Err(PipelineError::Unsupported(format!(
             "unsupported pipeline spec format '{}' (expected toml, yaml, or json)",
-            other.name()
-        ))),
+            fmt.name()
+        )));
     }
+    crate::formats::dispatch::with_doc_tape::<ScalarValue, crate::model::SourceError>(
+        bytes,
+        fmt,
+        &crate::formats::dispatch::ReadOptions::default(),
+        |tape, _| Ok(tape.to_scalar(0)),
+    )
+    .map_err(|e| PipelineError::Spec(format!("{} parse error: {e}", fmt.name())))
 }

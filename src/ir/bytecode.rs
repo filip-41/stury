@@ -5,7 +5,7 @@ use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use super::{EvalDialect, WindowFrame};
+use super::{BuiltinId, EvalDialect, WindowFrame};
 use crate::model::columnar::{LogicalType, ScalarValue};
 
 /// `Op::AccStep` flag: backtrack immediately after updating accumulator (`reduce`).
@@ -491,6 +491,61 @@ impl Op {
                 | Self::JQ_BI_DEBUG
                 | Self::JQ_BI_STDERR
         )
+    }
+
+    /// Maps an `sq` builtin ID to `(BuiltinId, plan_safe)` where `plan_safe` is `false` for
+    /// builtins whose VM semantics or return-type coercion (`floor`/`ceil`/`trunc` -> `i64`,
+    /// `substr` optional null 3rd arg, `fnv1a64` -> `i64`) prevent direct `PlanArena` lowering.
+    #[rustfmt::skip]
+    #[inline]
+    #[must_use]
+    pub(crate) const fn sq_builtin_to_stdlib(id: u16) -> Option<(BuiltinId, bool)> {
+        use BuiltinId as B;
+        Some(match id {
+            Self::SQ_BI_LOWER => (B::Lower, true), Self::SQ_BI_UPPER => (B::Upper, true),
+            Self::SQ_BI_TRIM => (B::Trim, true), Self::SQ_BI_LTRIM => (B::LTrim, true),
+            Self::SQ_BI_RTRIM => (B::RTrim, true), Self::SQ_BI_REPLACE => (B::Replace, true),
+            Self::SQ_BI_SUBSTR => (B::Substr, false),
+            Self::SQ_BI_SPLIT => (B::StringSplit, true), Self::SQ_BI_ABS => (B::Abs, true),
+            Self::SQ_BI_FLOOR => (B::Floor, false), Self::SQ_BI_CEIL => (B::Ceil, false),
+            Self::SQ_BI_TRUNC => (B::Trunc, false),
+            Self::SQ_BI_STARTS_WITH => (B::StartsWith, true),
+            Self::SQ_BI_ENDS_WITH => (B::EndsWith, true),
+            Self::SQ_BI_CONTAINS => (B::Contains, true),
+            Self::SQ_BI_BYTE_LENGTH => (B::OctetLen, true),
+            Self::SQ_BI_SQRT => (B::Sqrt, true), Self::SQ_BI_SIN => (B::Sin, true),
+            Self::SQ_BI_COS => (B::Cos, true), Self::SQ_BI_TAN => (B::Tan, true),
+            Self::SQ_BI_EXP => (B::Exp, true), Self::SQ_BI_LOG => (B::Ln, true),
+            Self::SQ_BI_LOG2 => (B::Log2, true), Self::SQ_BI_LOG10 => (B::Log10, true),
+            Self::SQ_BI_POW => (B::Pow, true), Self::SQ_BI_ROUND => (B::Round, true),
+            Self::SQ_BI_BASE64_ENCODE => (B::Base64Encode, true),
+            Self::SQ_BI_BASE64URL_ENCODE => (B::Base64UrlEncode, true),
+            Self::SQ_BI_HEX_ENCODE => (B::ToHex, true),
+            Self::SQ_BI_CODEPOINT_LENGTH | Self::SQ_BI_GRAPHEME_LENGTH => (B::StrLen, true),
+            Self::SQ_BI_URI_ENCODE | Self::SQ_BI_URL_ENCODE => (B::UrlEncode, true),
+            Self::SQ_BI_URI_DECODE | Self::SQ_BI_URL_DECODE => (B::UrlDecode, true),
+            Self::SQ_BI_HTML_ESCAPE => (B::HtmlEscape, true),
+            Self::SQ_BI_MD5 => (B::Md5, true), Self::SQ_BI_SHA256 => (B::Sha256, true),
+            Self::SQ_BI_FNV1A64 => (B::Fnv1a64, false),
+            _ => return None,
+        })
+    }
+
+    /// Maps a `jq` encoding/hashing builtin ID to `(BuiltinId, str_only)` where `str_only` is
+    /// `true` when input must be a UTF-8 string rather than string-or-bytes.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn jq_builtin_to_stdlib(id: u16) -> Option<(BuiltinId, bool)> {
+        use BuiltinId as B;
+        Some(match id {
+            Self::JQ_BI_HEX_ENCODE => (B::ToHex, false),
+            Self::JQ_BI_BASE64URL_ENCODE => (B::Base64UrlEncode, false),
+            Self::JQ_BI_MD5 => (B::Md5, false),
+            Self::JQ_BI_SHA256 => (B::Sha256, false),
+            Self::JQ_BI_HEX_DECODE => (B::FromHex, true),
+            Self::JQ_BI_BASE64URL_DECODE => (B::Base64UrlDecode, true),
+            _ => return None,
+        })
     }
 }
 

@@ -13,20 +13,19 @@ use alloc::vec::Vec;
 use core::ops::Bound;
 
 use crate::engine::{DynMorselSource, EngineError};
-use crate::formats::sty::stats::stat_flags;
 use crate::formats::sty::{StyFileMeta, StyFileSource, StyReadOptions};
 use crate::host::{CancelToken, Executor, IoError, ReadAt};
 use crate::lang::sql::TableSchema;
 use crate::model::columnar::{
-    BATCH_SIZE, BudgetAccount, CmpOp, ColumnStats, DynMorselCursor, DynamicFilterSlot, IndexStats,
-    LogicalType, MorselSource, OwnedBatch, PredicateOp, ScalarValue, ScanPredicate, TableStats,
-    VectorBatch, apply_scan_predicates,
+    BATCH_SIZE, BudgetAccount, CmpOp, ColumnStats, DynamicFilterSlot, IndexStats, LogicalType,
+    MorselSource, OwnedBatch, PredicateOp, ScalarValue, ScanPredicate, TableStats, VectorBatch,
+    apply_scan_predicates,
 };
 use crate::model::sketches::UltraLogLog;
 use crate::model::{SourceError, SourceErrorKind};
 use crate::ops::query::{
-    BatchTableSource, DynFilterWorkerState, QueryEngine, RowCountMorselSource, RowLookup, ScanHint,
-    TableSource, TextSearchHint,
+    BatchTableSource, ConcatMorselSource, DynFilterWorkerState, QueryEngine, RowCountMorselSource,
+    RowLookup, ScanHint, TableSource, TextSearchHint, column_stats_from_sty_meta,
 };
 
 use super::db::{DbEngine, ReadTx, SearchFilterOp, bitmap_get, set_bitmap_bit};
@@ -291,78 +290,6 @@ impl MorselSource<'static> for BitmapFilterMorselSource {
             return Ok(true);
         }
         Ok(false)
-    }
-}
-
-struct ConcatMorselSource {
-    schema: Vec<LogicalType>,
-    sources: Vec<Box<dyn DynMorselSource<'static>>>,
-}
-
-impl ConcatMorselSource {
-    fn new(schema: &TableSchema, sources: Vec<Box<dyn DynMorselSource<'static>>>) -> Self {
-        Self {
-            schema: schema
-                .columns
-                .iter()
-                .map(|c| c.logical_type.clone())
-                .collect(),
-            sources,
-        }
-    }
-}
-
-struct ConcatCursor<'a> {
-    sources: &'a [Box<dyn DynMorselSource<'static>>],
-    idx: usize,
-    cur: Option<Box<dyn DynMorselCursor<'static> + 'a>>,
-}
-
-impl DynMorselCursor<'static> for ConcatCursor<'_> {
-    fn next_batch(
-        &mut self,
-        out: &mut VectorBatch<'static>,
-        cancel: &dyn CancelToken,
-    ) -> Result<bool, SourceError> {
-        loop {
-            if self.cur.is_none() {
-                if self.idx >= self.sources.len() {
-                    return Ok(false);
-                }
-                self.cur = Some(self.sources[self.idx].new_cursor());
-            }
-            if let Some(c) = self.cur.as_mut()
-                && c.next_batch(out, cancel)?
-            {
-                out.batch_seq = ((self.idx as u64) << 40) | (out.batch_seq & 0xFF_FFFF_FFFF);
-                return Ok(true);
-            }
-            self.cur = None;
-            self.idx += 1;
-        }
-    }
-}
-
-impl DynMorselSource<'static> for ConcatMorselSource {
-    fn schema(&self) -> &[LogicalType] {
-        &self.schema
-    }
-    fn suggested_parallelism(&self) -> usize {
-        self.sources
-            .iter()
-            .map(|s| s.suggested_parallelism())
-            .sum::<usize>()
-            .max(1)
-    }
-    fn new_cursor<'a>(&'a self) -> Box<dyn DynMorselCursor<'static> + 'a>
-    where
-        'static: 'a,
-    {
-        Box::new(ConcatCursor {
-            sources: &self.sources,
-            idx: 0,
-            cur: None,
-        })
     }
 }
 
@@ -1052,7 +979,10 @@ impl DbTableSource {
             return match sources.len() {
                 0 => empty_source(out_schema, None, exec, cancel),
                 1 => Ok(sources.pop().unwrap()),
-                _ => Ok(Box::new(ConcatMorselSource::new(&out_schema, sources))),
+                _ => Ok(Box::new(ConcatMorselSource::from_table_schema(
+                    &out_schema,
+                    sources,
+                ))),
             };
         }
         if self.clean_mode == CleanMode::ExactEmpty {
@@ -1401,24 +1331,24 @@ fn aggregate_table_stats(
         .iter()
         .enumerate()
         .map(|(ci, col)| {
-            let (min, max, null_count) =
-                if clean_single && let Some(zm) = segments[0].sty_meta.column_zone_map(ci) {
-                    let (lo, hi) = zm
-                        .to_min_max_scalars(&col.logical_type, segments[0].sty_meta.string_pool());
-                    (lo, hi, Some(zm.null_count))
-                } else {
-                    (None, None, (!col.nullable).then_some(0))
-                };
-            let (mut merged_ull, mut exact_single, mut est_max) =
-                (None::<UltraLogLog>, None, None::<u64>);
+            if segments.len() == 1 {
+                let mut cs =
+                    column_stats_from_sty_meta(&segments[0].sty_meta, ci, &col.logical_type);
+                if !clean_single {
+                    cs.min = None;
+                    cs.max = None;
+                    cs.null_count = (!col.nullable).then_some(0);
+                } else if cs.null_count.is_none() && !col.nullable {
+                    cs.null_count = Some(0);
+                }
+                return cs;
+            }
+            let (mut merged_ull, mut est_max) = (None::<UltraLogLog>, None::<u64>);
             for seg in segments {
                 if let Some(zm) = seg.sty_meta.column_zone_map(ci)
                     && zm.distinct_count_exact_or_est != u32::MAX
                 {
                     let v = u64::from(zm.distinct_count_exact_or_est);
-                    if (zm.stat_flags & stat_flags::EXACT_NDV) != 0 && segments.len() == 1 {
-                        exact_single = Some(v);
-                    }
                     est_max = Some(est_max.map_or(v, |mx| mx.max(v)));
                 }
                 if let Some(ull) = seg.sty_meta.column_ull_sketch(ci) {
@@ -1428,14 +1358,15 @@ fn aggregate_table_stats(
                     }
                 }
             }
-            let ndv = exact_single
-                .or_else(|| merged_ull.as_ref().map(|u| u.estimate_i64().max(0) as u64))
+            let ndv = merged_ull
+                .as_ref()
+                .map(|u| u.estimate_i64().max(0) as u64)
                 .or(est_max);
             ColumnStats {
                 ndv,
-                null_count,
-                min,
-                max,
+                null_count: (!col.nullable).then_some(0),
+                min: None,
+                max: None,
             }
         })
         .collect();

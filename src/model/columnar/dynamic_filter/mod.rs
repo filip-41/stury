@@ -24,7 +24,8 @@ use super::{ColumnData, ColumnVector, LogicalType, ScalarValue, VariantRef, time
 use fuse::ShardedBinaryFuse;
 #[allow(unused_imports)]
 pub(crate) use sbbf::{
-    Sbbf256, parquet_sbbf_block_contains, parquet_sbbf_block_offset, prefetch_read,
+    BloomProbePlan, Sbbf256, build_bloom_probe_plan, parquet_sbbf_block_contains,
+    parquet_sbbf_block_offset, prefetch_read,
 };
 
 /// Maximum distinct build keys using exact `InList` representation (Tier 1).

@@ -180,7 +180,7 @@ impl PipelineTable {
         fallback: &[LogicalType],
         batches: Vec<OwnedBatch>,
     ) -> Self {
-        let schema = reconcile_batches_schema(fallback, &batches, column_names.len());
+        let schema = crate::ops::query::reconcile_batch_types(&batches, fallback);
         Self {
             column_names,
             schema,
@@ -353,33 +353,6 @@ fn scan_source_into_table(
     // Reconcile declared schema with actual emitted column types across ALL batches
     // (preventing schema drift when later batches widen Null/Int64/etc. columns).
     Ok((PipelineTable::reconciled(names, &schema, batches), res))
-}
-
-/// Widens column logical types across all `batches` (falling back to `fallback` if empty).
-fn reconcile_batches_schema(
-    fallback: &[LogicalType],
-    batches: &[OwnedBatch],
-    n_cols: usize,
-) -> Vec<LogicalType> {
-    let mut out: Option<Vec<LogicalType>> = None;
-    for b in batches {
-        if b.columns.len() != n_cols {
-            continue;
-        }
-        match &mut out {
-            None => {
-                out = Some(b.columns.iter().map(|c| c.logical_type.clone()).collect());
-            }
-            Some(acc) => {
-                for (dst, col) in acc.iter_mut().zip(b.columns.iter()) {
-                    if *dst != col.logical_type {
-                        *dst = widen_logical_type(dst, &col.logical_type);
-                    }
-                }
-            }
-        }
-    }
-    out.unwrap_or_else(|| fallback.to_vec())
 }
 
 /// Widens two [`LogicalType`]s for `jq` outputs via [`widen_logical_type`], widening mixed

@@ -228,13 +228,17 @@ fn apply_filter_arena_inner(
 
     let n = batch.len();
     let mut err_mask = ErrorMask::new(n);
-    let evaluated = EvalEnv {
+    let re_cell = core::cell::RefCell::new(core::mem::take(re_cache));
+    let evaluated_res = EvalEnv {
         batch,
         arena,
         dialect,
         len: n,
+        re_cache: Some(&re_cell),
     }
-    .eval(expr, policy_for(preserve_outliers, &mut err_mask))?;
+    .eval(expr, policy_for(preserve_outliers, &mut err_mask));
+    *re_cache = re_cell.into_inner();
+    let evaluated = evaluated_res?;
     sel_scratch.clear();
     let sel = batch.sel.as_deref();
     if !preserve_outliers && let ColumnData::Constant { value, .. } = &evaluated.data {
@@ -292,6 +296,7 @@ pub fn eval_expr_arena<'src>(
         arena,
         dialect,
         len: batch.len(),
+        re_cache: None,
     }
     .eval(expr, ErrorPolicy::FailFast)
 }
@@ -311,6 +316,7 @@ pub fn eval_expr_arena_capturing<'src>(
         arena,
         dialect,
         len: batch.len(),
+        re_cache: None,
     }
     .eval(expr, ErrorPolicy::Capture(&mut mask))?;
     Ok((col, mask))
@@ -322,6 +328,7 @@ pub(super) struct EvalEnv<'a, 'src> {
     pub(super) arena: &'a ExprArena,
     pub(super) dialect: EvalDialect,
     pub(super) len: usize,
+    re_cache: Option<&'a core::cell::RefCell<FilterRegexCache>>,
 }
 
 impl<'src> EvalEnv<'_, 'src> {
@@ -423,7 +430,21 @@ impl<'src> EvalEnv<'_, 'src> {
                 }
                 let (r, re) = self.child(rhs, cap)?;
                 if op == BinaryOp::RegexMatch {
-                    return logic::eval_regex_match(&l, &le, &r, &re, len, dialect, policy);
+                    return match self.re_cache {
+                        Some(cell) => logic::eval_regex_match(
+                            &l,
+                            &le,
+                            &r,
+                            &re,
+                            len,
+                            dialect,
+                            policy,
+                            Some(&mut *cell.borrow_mut()),
+                        ),
+                        None => {
+                            logic::eval_regex_match(&l, &le, &r, &re, len, dialect, policy, None)
+                        }
+                    };
                 }
                 if !le.any_error() && !re.any_error() {
                     let sql_valid = |c: &ColumnVector<'_>| {

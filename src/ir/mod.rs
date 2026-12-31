@@ -94,7 +94,8 @@ pub use expr::{
 };
 #[cfg(feature = "query-core")]
 pub(crate) use expr::{
-    ExprTypeError, ExprTypeInfo, try_lower_arena_conjunct_with, unify_logical_types,
+    ExprTypeError, ExprTypeInfo, predicate_op_compatible, try_lower_arena_conjunct_target,
+    try_lower_arena_conjunct_with, unify_logical_types,
 };
 #[cfg(feature = "query-core")]
 pub use plan::{

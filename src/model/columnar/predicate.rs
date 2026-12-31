@@ -13,7 +13,7 @@ use crate::host::SyncLock;
 use crate::model::value_view::ValueView;
 
 use super::decoded::{eval_flat_where, eval_ord_cmp_flat, push_where};
-use super::dynamic_filter::DynamicFilter;
+use super::dynamic_filter::{DynamicFilter, SelectivityGate, apply_dynamic_filters_to_batch};
 use super::hash::cmp_i64_f64;
 use super::{
     BufferBacking, ColumnData, ColumnVector, LogicalType, ScalarValue, StringView, VectorBatch,
@@ -368,6 +368,126 @@ impl DynamicFilterSlot {
         } else {
             false
         }
+    }
+}
+
+/// Reusable worker-local snapshot cache for a [`DynamicFilterSlot`] pairing generation tracking,
+/// cached [`ColumnPredicate`] / [`DynamicFilter`] arcs, and per-filter [`SelectivityGate`]s.
+#[allow(dead_code)]
+#[derive(Debug, Default)]
+pub(crate) struct DynamicFilterWorkerCache {
+    seen_gen: u64,
+    pred: Option<Arc<ColumnPredicate>>,
+    filters: Option<Arc<[Arc<DynamicFilter>]>>,
+    always_false: bool,
+    pred_from_filters: bool,
+    gates: Vec<SelectivityGate>,
+}
+
+#[allow(dead_code)]
+impl DynamicFilterWorkerCache {
+    /// Creates an empty cache at generation `0`.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn new() -> Self {
+        Self {
+            seen_gen: 0,
+            pred: None,
+            filters: None,
+            always_false: false,
+            pred_from_filters: false,
+            gates: Vec::new(),
+        }
+    }
+
+    /// Refreshes this worker's cached snapshot from `slot` if its generation advanced.
+    #[inline]
+    pub(crate) fn refresh(&mut self, slot: &DynamicFilterSlot) -> bool {
+        let updated = slot.refresh_all_with_origin(
+            &mut self.seen_gen,
+            &mut self.pred,
+            &mut self.filters,
+            &mut self.always_false,
+            &mut self.pred_from_filters,
+        );
+        if updated {
+            self.gates.clear();
+        }
+        updated
+    }
+
+    /// Returns the last observed slot generation.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn generation(&self) -> u64 {
+        self.seen_gen
+    }
+
+    /// Returns `true` if any cached dynamic filter is Tier 0 (`AlwaysFalse`).
+    #[inline]
+    #[must_use]
+    pub(crate) const fn is_always_false(&self) -> bool {
+        self.always_false
+    }
+
+    /// Returns the cached [`ColumnPredicate`], if any.
+    #[inline]
+    #[must_use]
+    pub(crate) fn predicate(&self) -> Option<&ColumnPredicate> {
+        self.pred.as_deref()
+    }
+
+    /// Returns a reference to the cached [`Arc<ColumnPredicate>`], if any.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn predicate_arc(&self) -> Option<&Arc<ColumnPredicate>> {
+        self.pred.as_ref()
+    }
+
+    /// Returns the cached slice of 4-tier [`DynamicFilter`]s, if any.
+    #[inline]
+    #[must_use]
+    pub(crate) fn filters(&self) -> Option<&[Arc<DynamicFilter>]> {
+        self.filters.as_deref()
+    }
+
+    /// Returns `true` if the cached [`ColumnPredicate`] was synthesized from [`Self::filters`].
+    #[inline]
+    #[must_use]
+    pub(crate) const fn pred_from_filters(&self) -> bool {
+        self.pred_from_filters
+    }
+
+    /// Returns mutable access to per-filter adaptive [`SelectivityGate`]s.
+    #[inline]
+    pub(crate) fn gates_mut(&mut self) -> &mut Vec<SelectivityGate> {
+        &mut self.gates
+    }
+
+    /// Applies cached dynamic filters and any non-redundant [`ColumnPredicate`] to `batch`,
+    /// returning `true` if `batch` still contains surviving rows.
+    #[inline]
+    pub(crate) fn apply_to_batch(
+        &mut self,
+        batch: &mut VectorBatch<'_>,
+        sel_scratch: &mut Vec<u32>,
+    ) -> bool {
+        if self.always_false {
+            batch.apply_selection(Vec::new());
+            return false;
+        }
+        if let Some(dfs) = self.filters.as_deref() {
+            apply_dynamic_filters_to_batch(dfs, batch, sel_scratch, &mut self.gates);
+            if batch.is_empty() {
+                return false;
+            }
+        }
+        if !self.pred_from_filters
+            && let Some(pred) = self.pred.as_deref()
+        {
+            pred.apply_to_batch(batch, sel_scratch);
+        }
+        !batch.is_empty()
     }
 }
 

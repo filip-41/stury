@@ -338,6 +338,126 @@ pub(crate) fn read_line_snapped_chunk<E>(
     }))
 }
 
+/// Sorts and coalesces half-open `[start, end)` byte ranges whose gap is `<= max_gap` and whose
+/// merged span is `<= max_span`, dropping empty or inverted ranges (`start >= end`).
+#[allow(dead_code)]
+#[must_use]
+pub(crate) fn coalesce_u64_ranges(
+    ranges: &mut [(u64, u64)],
+    max_gap: u64,
+    max_span: u64,
+) -> Vec<(u64, u64)> {
+    if ranges.is_empty() {
+        return Vec::new();
+    }
+    crate::model::sort_by_cold(ranges, &mut |a, b| a.cmp(b));
+    let mut merged: Vec<(u64, u64)> = Vec::new();
+    for &(s, e) in ranges.iter() {
+        if s >= e {
+            continue;
+        }
+        if let Some(last) = merged.last_mut()
+            && s <= last.1.saturating_add(max_gap)
+            && e.max(last.1).saturating_sub(last.0) <= max_span
+        {
+            last.1 = last.1.max(e);
+        } else {
+            merged.push((s, e));
+        }
+    }
+    merged
+}
+
+/// Coalesced byte span fetched from a [`ReadAt`] source into a budget-tracked buffer.
+#[cfg(feature = "__columnar")]
+#[allow(dead_code)]
+#[derive(Debug)]
+pub(crate) struct CoalescedSpan {
+    pub(crate) start: u64,
+    pub(crate) data: crate::model::columnar::TrackedBuf,
+}
+
+#[cfg(feature = "__columnar")]
+#[allow(dead_code)]
+impl CoalescedSpan {
+    /// Returns the sub-slice `[off, off + len)` if fully contained within this span.
+    #[inline]
+    #[must_use]
+    pub(crate) fn slice(&self, off: u64, len: usize) -> Option<&[u8]> {
+        let rel = usize::try_from(off.checked_sub(self.start)?).ok()?;
+        let end = rel.checked_add(len)?;
+        self.data.as_slice().get(rel..end)
+    }
+}
+
+/// Validates, coalesces, and fetches half-open `[start, end)` byte ranges from `reader` into
+/// budget-tracked [`CoalescedSpan`]s.
+///
+/// Returns `Err(IoError::Corrupt)` if any non-empty range exceeds `reader.len()`, and
+/// `Err(IoError::OutOfMemory)` if any merged span exceeds `max_span`, overflows `usize`, fails
+/// allocation, or is denied by `budget`.
+#[cfg(feature = "__columnar")]
+#[allow(dead_code)]
+pub(crate) fn fetch_coalesced_spans(
+    reader: &dyn ReadAt,
+    ranges: &mut [(u64, u64)],
+    max_gap: u64,
+    max_span: u64,
+    budget: Option<&Arc<dyn BudgetAccount>>,
+) -> Result<Vec<CoalescedSpan>, IoError> {
+    use crate::model::columnar::TrackedBuf;
+
+    if ranges.is_empty() {
+        return Ok(Vec::new());
+    }
+    let file_len = reader.len();
+    for &(s, e) in ranges.iter() {
+        if s < e && e > file_len {
+            return Err(IoError::Corrupt);
+        }
+    }
+    let merged = coalesce_u64_ranges(ranges, max_gap, max_span);
+    let mut spans = Vec::with_capacity(merged.len());
+    for (s, e) in merged {
+        let span_u64 = e - s;
+        if span_u64 > max_span {
+            return Err(IoError::OutOfMemory);
+        }
+        let len = usize::try_from(span_u64).map_err(|_| IoError::OutOfMemory)?;
+        if let Some(acct) = budget
+            && !acct.try_reserve(len)
+        {
+            return Err(IoError::OutOfMemory);
+        }
+        let res: Result<Vec<u8>, IoError> = (|| {
+            let mut data = Vec::new();
+            data.try_reserve_exact(len)
+                .map_err(|_| IoError::OutOfMemory)?;
+            data.resize(len, 0);
+            reader.read_exact_at(s, &mut data)?;
+            Ok(data)
+        })();
+        let data = match res {
+            Ok(d) => d,
+            Err(err) => {
+                if let Some(acct) = budget {
+                    acct.release(len);
+                }
+                return Err(err);
+            }
+        };
+        let tracked = match budget {
+            Some(acct) => TrackedBuf::with_budget(data, len, Arc::clone(acct)),
+            None => TrackedBuf::new(data),
+        };
+        spans.push(CoalescedSpan {
+            start: s,
+            data: tracked,
+        });
+    }
+    Ok(spans)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
