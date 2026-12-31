@@ -602,7 +602,7 @@ unsafe fn scan_block_64_dispatched(
     {
         let _ = tier;
         // SAFETY: Compiled with `+simd128` and caller guarantees 64 readable bytes at `ptr`.
-        return unsafe { wasm::scan_block_64(ptr, delim, quote) };
+        unsafe { wasm::scan_block_64(ptr, delim, quote) }
     }
     #[cfg(not(all(
         target_arch = "wasm32",
@@ -689,7 +689,7 @@ unsafe fn scan_block_quote_free_64_dispatched(
     {
         let _ = tier;
         // SAFETY: Compiled with `+simd128` and caller guarantees 64 readable bytes at `ptr`.
-        return unsafe { wasm::scan_block_quote_free_64(ptr, delim) };
+        unsafe { wasm::scan_block_quote_free_64(ptr, delim) }
     }
     #[cfg(not(all(
         target_arch = "wasm32",

@@ -2384,7 +2384,7 @@ fn window_eval_stream_mid_feed_mem_to_rp_drains_non_empty_prev() {
     let keys = pick_distinct_sub_keys(seed, 4);
     let batches: Vec<_> = keys
         .iter()
-        .zip([b'a', b'e', b'i', b'm'])
+        .zip(*b"aeim")
         .enumerate()
         .map(|(seq, (&k, tag))| {
             make_wide_batch(

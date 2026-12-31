@@ -490,7 +490,7 @@ fn all_query_languages_and_cross_format_streaming() {
         "scores.ndjson",
         "{\"id\":1,\"score\":95}\n{\"id\":2,\"score\":88}\n",
     );
-    let with_scores = format!("scores={}", &scores_ndjson);
+    let with_scores = format!("scores={scores_ndjson}");
     cli_ok_cases(&[
         (&["-c", "."], Some(b"{\"ok\":true}"), "{\"ok\":true}\n"),
         (

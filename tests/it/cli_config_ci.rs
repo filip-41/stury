@@ -6,13 +6,16 @@
 //! sandboxed XML XInclude (`--xinclude`), and Unix SIGINT cancellation.
 
 use std::fs;
+#[cfg(unix)]
 use std::process::{Command, Stdio};
 
 use crate::common::cli::{
     cli_err_contains_in, cli_err_in, cli_exit_cases_in, cli_expect_in, cli_expect_raw_in,
-    cli_json_in, cli_ok_cases_in, cli_ok_contains_in, cli_ok_in, cli_ok_raw_in, code_of,
-    json_field as field, parse_json_scalar, stderr_str, stury_bin as bin,
+    cli_json_in, cli_ok_cases_in, cli_ok_contains_in, cli_ok_in, cli_ok_raw_in,
+    json_field as field, parse_json_scalar,
 };
+#[cfg(unix)]
+use crate::common::cli::{code_of, stderr_str, stury_bin as bin};
 use crate::common::mocks::TempDir;
 use stury::formats::xml as fxml;
 use stury::model::columnar::ScalarValue;
@@ -713,6 +716,7 @@ fn untrusted_stury_toml_rejects_quarantine_and_path_escapes() {
     assert!(!tmp.path("pwned.ndjson").exists());
 
     // 2–5. Escaping baseline, rule schema, lib_dirs, and symlink-escaping schema are all rejected.
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut escape_configs: Vec<&str> = vec![
         "version = 1\n[check]\nbaseline = \"../outside_bl.json\"\n",
         "version = 1\n[[rules]]\nfiles = [\"*.json\"]\nschema = \"../outside.schema.json\"\n",
