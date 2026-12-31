@@ -866,7 +866,7 @@ fn follow_from_start_eof_default_max_events_filter_large_chunk_and_args() {
 
     // 1. Default (without --from-start) skips pre-existing lines and tails only newly appended ones.
     let eof_log = tmp.write("eof.ndjson", "{\"n\":1}\n{\"n\":2}\n");
-    let child = spawn_follow(&[
+    let mut child = spawn_follow(&[
         "--follow",
         "--follow-poll-ms",
         "10",
@@ -876,10 +876,23 @@ fn follow_from_start_eof_default_max_events_filter_large_chunk_and_args() {
         ".n",
         eof_log.to_str().unwrap(),
     ]);
-    std::thread::sleep(Duration::from_millis(60));
+    // Under slow instrumented builds (TSan/ASan), process startup can exceed a fixed sleep;
+    // keep appending `{"n":3}` until the child has sought to EOF and consumed one post-EOF event.
+    let deadline = Instant::now() + Duration::from_secs(30);
     let mut f = OpenOptions::new().append(true).open(&eof_log).unwrap();
-    writeln!(f, r#"{{"n":3}}"#).unwrap();
-    f.flush().unwrap();
+    loop {
+        if child.try_wait().expect("poll follow eof").is_some() {
+            break;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("follow_from_start_eof timed out waiting for child to emit post-EOF event");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        writeln!(f, r#"{{"n":3}}"#).unwrap();
+        f.flush().unwrap();
+    }
     let out = child.wait_with_output().expect("wait follow eof");
     assert_eq!(code_of(&out), 0, "stderr={}", stderr_str(&out));
     assert_eq!(stdout_str(&out), "3\n");
@@ -966,17 +979,25 @@ fn follow_from_start_eof_default_max_events_filter_large_chunk_and_args() {
 #[test]
 fn follow_sigint_exits_130() {
     let tmp = TempDir::new("follow-sigint");
-    let log = tmp.write("idle.ndjson", "");
+    let log = tmp.write("idle.ndjson", "{\"ready\":1}\n");
 
     let mut child = spawn_follow(&[
         "--follow",
+        "--from-start",
         "--follow-poll-ms",
         "10",
-        "input",
+        "--jq",
+        ".",
         log.to_str().unwrap(),
     ]);
 
-    std::thread::sleep(Duration::from_millis(60));
+    // Wait for the initial record before sending SIGINT so the signal handler is installed
+    // even under slow instrumented builds (TSan/ASan).
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let mut ready = String::new();
+    reader.read_line(&mut ready).expect("read ready line");
+    assert!(ready.contains("ready"), "unexpected ready line: {ready:?}");
+
     let pid = child.id().to_string();
     let _ = Command::new("kill").args(["-INT", &pid]).status();
     let status = child.wait().expect("wait follow sigint");
