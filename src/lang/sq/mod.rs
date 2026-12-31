@@ -663,6 +663,16 @@ mod tests {
             compile_sq_with_options("import \"a\" as a\nm.mean([1, 2])", &mopts).is_err(),
             "module-local std alias must not leak to importer"
         );
+        // Windows backslash host search paths normalize while import-specifier backslashes remain rejected.
+        let win_loader =
+            MapModuleLoader::from_pairs([("C:/Users/dev/sq_mods/math.sq", "def dbl(x) = x * 2;")]);
+        let win_opts = SqCompileOptions {
+            search_paths: &[r"C:\Users\dev\sq_mods"],
+            loader: Some(&win_loader),
+            ..Default::default()
+        };
+        compile_sq_with_options("import \"math\" as m;\nm.dbl(input.v)", &win_opts).unwrap();
+        assert!(compile_sq_with_options(r#"import "sub\math" as m; m.dbl(1)"#, &win_opts).is_err());
 
         // 6. Windows in `let`/`where`/`order by` + `limit`: `__sq_eval_window` runs BEFORE sort/slice.
         let c_win = compile_sq(

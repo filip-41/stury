@@ -7,7 +7,8 @@ use alloc::{format, vec, vec::Vec};
 
 use crate::lang::{
     ModuleLoader, is_within_module_root as is_within_root, join_module_path as join_path,
-    load_module_from_dirs, normalize_module_path as normalize_path, strip_dot_slash,
+    load_module_from_dirs, normalize_host_module_path as normalize_host_path,
+    normalize_module_path as normalize_path, strip_dot_slash,
 };
 
 use super::ast::*;
@@ -268,14 +269,6 @@ fn extract_import_meta(meta: Option<&Expr>) -> (Option<String>, bool, bool) {
         }
     }
     (search, optional, raw)
-}
-
-fn normalize_host_path(path: &str) -> String {
-    if path.contains('\\') {
-        normalize_path(&path.replace('\\', "/"))
-    } else {
-        normalize_path(path)
-    }
 }
 
 fn parent_dir(path: &str) -> &str {

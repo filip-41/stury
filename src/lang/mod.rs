@@ -126,6 +126,16 @@ pub(crate) fn is_within_module_root(cand: &str, root: &str) -> bool {
     }
 }
 
+/// Normalizes a host search directory or file path (converting Windows `\` separators to `/`).
+#[cfg(feature = "query-core")]
+pub(crate) fn normalize_host_module_path(path: &str) -> String {
+    if path.contains('\\') {
+        normalize_module_path(&path.replace('\\', "/"))
+    } else {
+        normalize_module_path(path)
+    }
+}
+
 /// Searches `dirs` in order for the first candidate relative path in `rels` that stays within its
 /// search directory and loads via `loader`.
 #[cfg(feature = "query-core")]
@@ -136,9 +146,10 @@ pub(crate) fn load_module_from_dirs(
 ) -> Option<(String, String)> {
     let loader = loader?;
     for &dir in dirs {
+        let norm_dir = normalize_host_module_path(dir);
         for rel in rels {
-            let cand = normalize_module_path(&join_module_path(dir, rel));
-            if is_within_module_root(&cand, dir)
+            let cand = normalize_module_path(&join_module_path(&norm_dir, rel));
+            if is_within_module_root(&cand, &norm_dir)
                 && let Some(c) = loader.load(&cand)
             {
                 return Some((cand, c));
