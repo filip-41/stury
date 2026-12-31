@@ -1266,6 +1266,19 @@ fn parse_args_from_raw(mut p: lexopt::Parser) -> Result<CliOptions, CliError> {
                     PosFlow::Return => return Ok(o),
                 }
             }
+            Short(c)
+                if (c.is_ascii_digit() || matches!(c, '.' | '(' | '['))
+                    && o.subcommand == Subcommand::Query
+                    && o.filter.is_none()
+                    && o.filter_file.is_none() =>
+            {
+                let mut expr = format!("-{c}");
+                if let Some(rest) = p.optional_value() {
+                    expr.push_str(&os_str(rest, "filter")?);
+                }
+                o.filter = Some(expr);
+                seen_pos = true;
+            }
             other => return Err(uerr(other.unexpected())),
         }
     }

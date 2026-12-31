@@ -370,6 +370,83 @@ fn prepare_existing_import(
     Ok(order)
 }
 
+fn encode_scalar_key(vals: &[ScalarValue]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(vals.len() * 12);
+    for v in vals {
+        match v {
+            ScalarValue::Null | ScalarValue::Absent => out.push(0),
+            ScalarValue::Bool(b) => {
+                out.push(1);
+                out.push(u8::from(*b));
+            }
+            ScalarValue::Int32(n) => {
+                out.push(2);
+                out.extend_from_slice(&n.to_le_bytes());
+            }
+            ScalarValue::Int64(n) => {
+                out.push(3);
+                out.extend_from_slice(&n.to_le_bytes());
+            }
+            ScalarValue::UInt64(n) => {
+                out.push(4);
+                out.extend_from_slice(&n.to_le_bytes());
+            }
+            ScalarValue::Int128(n) => {
+                out.push(5);
+                out.extend_from_slice(&n.to_le_bytes());
+            }
+            ScalarValue::Float64(f) => {
+                out.push(6);
+                let bits = if *f == 0.0 {
+                    0.0f64.to_bits()
+                } else if f.is_nan() {
+                    f64::NAN.to_bits()
+                } else {
+                    f.to_bits()
+                };
+                out.extend_from_slice(&bits.to_le_bytes());
+            }
+            ScalarValue::Utf8(s) => {
+                out.push(7);
+                out.extend_from_slice(&(s.len() as u32).to_le_bytes());
+                out.extend_from_slice(s.as_bytes());
+            }
+            ScalarValue::Binary(b) => {
+                out.push(8);
+                out.extend_from_slice(&(b.len() as u32).to_le_bytes());
+                out.extend_from_slice(b);
+            }
+            ScalarValue::Date32(d) => {
+                out.push(9);
+                out.extend_from_slice(&d.to_le_bytes());
+            }
+            ScalarValue::Timestamp64 { ticks, unit, tz_id } => {
+                out.push(10);
+                out.extend_from_slice(&ticks.to_le_bytes());
+                out.push(*unit as u8);
+                out.extend_from_slice(&tz_id.to_le_bytes());
+            }
+            ScalarValue::Decimal128 {
+                value,
+                precision,
+                scale,
+            } => {
+                out.push(11);
+                out.extend_from_slice(&value.to_le_bytes());
+                out.push(*precision);
+                out.push(*scale as u8);
+            }
+            other => {
+                let s = format!("{other:?}");
+                out.push(12);
+                out.extend_from_slice(&(s.len() as u32).to_le_bytes());
+                out.extend_from_slice(s.as_bytes());
+            }
+        }
+    }
+    out
+}
+
 fn estimate_row_bytes(row: &[ScalarValue]) -> usize {
     32 + row.iter().map(ScalarValue::heap_size).sum::<usize>()
 }
@@ -437,8 +514,30 @@ fn run_db_import(o: &CliOptions) -> Res {
         };
         let ex = LazyExecutor::new(o.threads);
         // Atomic validation pre-pass: verify every batch/row parses and satisfies column
-        // coercion & primary-key constraints before creating the table or committing any chunk.
+        // coercion, primary-key, and unique secondary index constraints (both intra-import and
+        // against existing rows) before creating the table or committing any chunk.
         {
+            let snap = (!created_table)
+                .then(|| db.begin_read())
+                .transpose()
+                .map_err(db_err(db_dir))?;
+            let uniq_idxs: Vec<_> = snap
+                .as_ref()
+                .map(|rtx| {
+                    rtx.table_indexes(target_def.table_id)
+                        .into_iter()
+                        .filter(|i| i.kind == IndexKind::Unique)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let mut pk_to_uk: Vec<std::collections::HashMap<Vec<u8>, Option<Vec<u8>>>> = (0
+                ..uniq_idxs.len())
+                .map(|_| std::collections::HashMap::new())
+                .collect();
+            type UniqOwnerMap = std::collections::HashMap<Vec<u8>, (Vec<u8>, Vec<ScalarValue>)>;
+            let mut uk_to_owner: Vec<UniqOwnerMap> =
+                (0..uniq_idxs.len()).map(|_| UniqOwnerMap::new()).collect();
+
             let ms_chk = src
                 .open_source(None, &[], None, None, ex.select(None), cancel::token())
                 .map_err(|e| map_engine_err(file_path, e))?;
@@ -451,7 +550,69 @@ fn run_db_import(o: &CliOptions) -> Res {
                 .map_err(|e| map_source_err(file_path, e))?
             {
                 for r in 0..batch.len() {
-                    let _ = coerce_row(&batch, batch_phys(&batch, r))?;
+                    let row = coerce_row(&batch, batch_phys(&batch, r))?;
+                    if !uniq_idxs.is_empty() {
+                        let pk_vals: Vec<ScalarValue> = target_def
+                            .pk_cols
+                            .iter()
+                            .map(|&pi| row[pi].clone())
+                            .collect();
+                        let pk_bytes = encode_scalar_key(&pk_vals);
+                        for (ui, idx) in uniq_idxs.iter().enumerate() {
+                            let uk_vals: Vec<ScalarValue> =
+                                idx.cols.iter().map(|&ci| row[ci].clone()).collect();
+                            let new_uk = if uk_vals.iter().any(ScalarValue::is_null_or_absent) {
+                                None
+                            } else {
+                                Some(encode_scalar_key(&uk_vals))
+                            };
+                            if let Some(Some(prev_uk)) = pk_to_uk[ui].get(&pk_bytes) {
+                                uk_to_owner[ui].remove(prev_uk);
+                            }
+                            if let Some(uk_bytes) = new_uk {
+                                if let Some((existing_pk, _)) = uk_to_owner[ui].get(&uk_bytes)
+                                    && existing_pk != &pk_bytes
+                                {
+                                    return Err(E::rt_at(
+                                        db_dir,
+                                        format!(
+                                            "unique constraint violation on index `{}`",
+                                            idx.name
+                                        ),
+                                    ));
+                                }
+                                uk_to_owner[ui]
+                                    .insert(uk_bytes.clone(), (pk_bytes.clone(), uk_vals));
+                                pk_to_uk[ui].insert(pk_bytes.clone(), Some(uk_bytes));
+                            } else {
+                                pk_to_uk[ui].insert(pk_bytes.clone(), None);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(ref rtx) = snap {
+                for (ui, idx) in uniq_idxs.iter().enumerate() {
+                    for (owner_pk, uk_vals) in uk_to_owner[ui].values() {
+                        let existing_rows = rtx
+                            .get_by_index(table, &idx.name, uk_vals)
+                            .map_err(db_err(db_dir))?;
+                        for db_row in existing_rows {
+                            let db_pk_vals: Vec<ScalarValue> = target_def
+                                .pk_cols
+                                .iter()
+                                .map(|&pi| db_row[pi].clone())
+                                .collect();
+                            let db_pk_bytes = encode_scalar_key(&db_pk_vals);
+                            if &db_pk_bytes != owner_pk && !pk_to_uk[ui].contains_key(&db_pk_bytes)
+                            {
+                                return Err(E::rt_at(
+                                    db_dir,
+                                    format!("unique constraint violation on index `{}`", idx.name),
+                                ));
+                            }
+                        }
+                    }
                 }
             }
         }

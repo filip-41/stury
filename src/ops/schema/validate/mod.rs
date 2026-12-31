@@ -3195,9 +3195,21 @@ impl TapeVal<'_, '_> {
             NodeKind::OpaqueCheck => {
                 if let Some(expr) = self.doc.sym(super::ir::SymbolId(n.payload_a))
                     && tn.kind() == Some(TapeKind::Object)
-                    && let Some(false) = eval_sql_check_tape(expr, self.tape, i)
                 {
-                    return self.fail("check", sid, i, "SQL CHECK constraint violated");
+                    match eval_sql_check_tape(expr, self.tape, i) {
+                        Some(true) => {}
+                        Some(false) => {
+                            return self.fail("check", sid, i, "SQL CHECK constraint violated");
+                        }
+                        None => {
+                            return self.fail(
+                                "check-unsupported",
+                                sid,
+                                i,
+                                "unsupported SQL CHECK constraint cannot be evaluated",
+                            );
+                        }
+                    }
                 }
                 true
             }
@@ -5487,10 +5499,10 @@ fn validate_batch_impl(
                             && cn.kind == NodeKind::OpaqueCheck
                             && let Some(expr) = doc.sym(super::ir::SymbolId(cn.payload_a))
                         {
-                            ctx.for_rows(|s, row| {
-                                if let Some(false) = eval_sql_check_batch(expr, &cols, row) {
-                                    s.diag.err_row(row, None, "check", csid);
-                                }
+                            ctx.for_rows(|s, row| match eval_sql_check_batch(expr, &cols, row) {
+                                Some(true) => {}
+                                Some(false) => s.diag.err_row(row, None, "check", csid),
+                                None => s.diag.err_row(row, None, "check-unsupported", csid),
                             });
                         }
                     }
@@ -6202,12 +6214,23 @@ impl<'a> SqlChkParser<'a> {
         }))
     }
     fn parse_atom(&mut self) -> Option<SqlChkVal> {
+        let mut val = self.parse_primary()?;
+        while self.eat_op(b"::") {
+            let ty_name = self.parse_sql_type_name()?;
+            val = eval_sql_chk_cast(&val, &ty_name, false)?;
+        }
+        Some(val)
+    }
+    fn parse_primary(&mut self) -> Option<SqlChkVal> {
         if self.depth >= MAX_SQL_CHK_DEPTH {
             return None;
         }
         self.ws();
         if self.i >= self.s.len() {
             return None;
+        }
+        if self.eat_kw("CASE") {
+            return self.parse_case();
         }
         if self.eat_op(b"(") {
             let v = self.parse_or()?;
@@ -6333,11 +6356,114 @@ impl<'a> SqlChkParser<'a> {
             let name = &self.src[start..self.i];
             self.ws();
             if self.s.get(self.i) == Some(&b'(') {
+                if name.eq_ignore_ascii_case("CAST") || name.eq_ignore_ascii_case("TRY_CAST") {
+                    return self.parse_cast_call(name.eq_ignore_ascii_case("TRY_CAST"));
+                }
                 return self.parse_fn_call(name);
             }
             return (self.lookup)(name);
         }
         None
+    }
+    fn parse_sql_type_name(&mut self) -> Option<String> {
+        self.ws();
+        let start = self.i;
+        while self.i < self.s.len()
+            && (self.s[self.i].is_ascii_alphanumeric() || self.s[self.i] == b'_')
+        {
+            self.i += 1;
+        }
+        if self.i == start {
+            return None;
+        }
+        let mut ty = self.src[start..self.i].to_ascii_lowercase();
+        // Consume multi-word SQL type names like `DOUBLE PRECISION` / `CHARACTER VARYING`.
+        if ty == "double" {
+            let _ = self.eat_kw("PRECISION");
+        } else if ty == "character" && self.eat_kw("VARYING") {
+            ty = String::from("varchar");
+        }
+        // Optional `(precision[, scale])` parameter suffix.
+        if self.eat_op(b"(") {
+            let mut depth = 1usize;
+            while self.i < self.s.len() && depth > 0 {
+                match self.s[self.i] {
+                    b'(' => depth += 1,
+                    b')' => depth -= 1,
+                    _ => {}
+                }
+                self.i += 1;
+            }
+            if depth != 0 {
+                return None;
+            }
+        }
+        Some(ty)
+    }
+    fn parse_cast_call(&mut self, try_cast: bool) -> Option<SqlChkVal> {
+        if self.depth >= MAX_SQL_CHK_DEPTH || !self.eat_op(b"(") {
+            return None;
+        }
+        self.depth += 1;
+        let res = (|| {
+            let val = self.parse_or()?;
+            if !self.eat_kw("AS") {
+                return None;
+            }
+            let ty_name = self.parse_sql_type_name()?;
+            if !self.eat_op(b")") {
+                return None;
+            }
+            eval_sql_chk_cast(&val, &ty_name, try_cast)
+        })();
+        self.depth -= 1;
+        res
+    }
+    fn parse_case(&mut self) -> Option<SqlChkVal> {
+        if self.depth >= MAX_SQL_CHK_DEPTH {
+            return None;
+        }
+        self.depth += 1;
+        let res = (|| {
+            let save = self.i;
+            let operand = if self.eat_kw("WHEN") {
+                self.i = save;
+                None
+            } else {
+                Some(self.parse_or()?)
+            };
+            let mut result: Option<SqlChkVal> = None;
+            while self.eat_kw("WHEN") {
+                let cond_or_val = self.parse_or()?;
+                if !self.eat_kw("THEN") {
+                    return None;
+                }
+                let then_val = self.parse_or()?;
+                if result.is_none() {
+                    let matched = match &operand {
+                        Some(op) => matches!(
+                            Self::eval_cmp_vals("=", op, &cond_or_val),
+                            Some(SqlChkVal::Bool(true))
+                        ),
+                        None => matches!(cond_or_val, SqlChkVal::Bool(true)),
+                    };
+                    if matched {
+                        result = Some(then_val);
+                    }
+                }
+            }
+            let else_val = if self.eat_kw("ELSE") {
+                self.parse_or()?
+            } else {
+                SqlChkVal::Null
+            };
+            if !self.eat_kw("END") {
+                return None;
+            }
+            Some(result.unwrap_or(else_val))
+        })();
+        self.depth -= 1;
+        res
     }
     fn parse_fn_call(&mut self, name: &str) -> Option<SqlChkVal> {
         if self.depth >= MAX_SQL_CHK_DEPTH || !self.eat_op(b"(") {
@@ -6377,6 +6503,18 @@ fn eval_sql_chk_fn(name: &str, args: &[SqlChkVal]) -> Option<SqlChkVal> {
             }
             Some(SqlChkVal::Null)
         }
+        "ifnull" | "nvl" if args.len() == 2 => {
+            if !matches!(args[0], SqlChkVal::Null) {
+                Some(args[0].clone())
+            } else {
+                Some(args[1].clone())
+            }
+        }
+        "if" if args.len() == 3 => match args[0] {
+            SqlChkVal::Bool(true) => Some(args[1].clone()),
+            SqlChkVal::Bool(false) | SqlChkVal::Null => Some(args[2].clone()),
+            _ => None,
+        },
         "nullif" if args.len() == 2 => {
             if matches!(args[0], SqlChkVal::Null) {
                 return Some(SqlChkVal::Null);
@@ -6417,7 +6555,7 @@ fn eval_sql_chk_fn(name: &str, args: &[SqlChkVal]) -> Option<SqlChkVal> {
                 "trim" | "ltrim" | "rtrim" => matches!(args.len(), 1 | 2),
                 "substr" | "substring" => matches!(args.len(), 2 | 3),
                 "left" | "right" | "starts_with" | "ends_with" | "contains" | "instr"
-                | "strpos" => args.len() == 2,
+                | "strpos" | "mod" | "pow" | "power" => args.len() == 2,
                 "replace" => args.len() == 3,
                 _ => false,
             };
@@ -6497,9 +6635,94 @@ fn eval_sql_chk_fn(name: &str, args: &[SqlChkVal]) -> Option<SqlChkVal> {
                 ("trunc", [SqlChkVal::Float(f)]) => Some(SqlChkVal::Float(libm::trunc(*f))),
                 ("round", [SqlChkVal::Int(n)]) => Some(SqlChkVal::Int(*n)),
                 ("round", [SqlChkVal::Float(f)]) => Some(SqlChkVal::Float(libm::round(*f))),
+                ("mod", [SqlChkVal::Int(a), SqlChkVal::Int(b)]) if *b != 0 => {
+                    a.checked_rem(*b).map(SqlChkVal::Int)
+                }
+                ("mod", [SqlChkVal::Float(a), SqlChkVal::Float(b)]) if *b != 0.0 => {
+                    Some(SqlChkVal::Float(*a % *b))
+                }
+                ("mod", [SqlChkVal::Int(a), SqlChkVal::Float(b)]) if *b != 0.0 => {
+                    Some(SqlChkVal::Float((*a as f64) % *b))
+                }
+                ("mod", [SqlChkVal::Float(a), SqlChkVal::Int(b)]) if *b != 0 => {
+                    Some(SqlChkVal::Float(*a % (*b as f64)))
+                }
+                ("pow" | "power", [a, b]) => {
+                    let fa = match *a {
+                        SqlChkVal::Int(n) => n as f64,
+                        SqlChkVal::Float(f) => f,
+                        _ => return None,
+                    };
+                    let fb = match *b {
+                        SqlChkVal::Int(n) => n as f64,
+                        SqlChkVal::Float(f) => f,
+                        _ => return None,
+                    };
+                    Some(SqlChkVal::Float(libm::pow(fa, fb)))
+                }
                 _ => None,
             }
         }
+    }
+}
+
+fn eval_sql_chk_cast(val: &SqlChkVal, ty_name: &str, try_cast: bool) -> Option<SqlChkVal> {
+    if matches!(val, SqlChkVal::Null) {
+        return Some(SqlChkVal::Null);
+    }
+    let fail = || {
+        if try_cast {
+            Some(SqlChkVal::Null)
+        } else {
+            None
+        }
+    };
+    match ty_name {
+        "text" | "varchar" | "char" | "character" | "string" | "clob" => {
+            let s = match val {
+                SqlChkVal::Str(s) => s.clone(),
+                SqlChkVal::Int(n) => format!("{n}"),
+                SqlChkVal::Float(f) => format!("{f}"),
+                SqlChkVal::Bool(b) => String::from(if *b { "true" } else { "false" }),
+                SqlChkVal::Null => unreachable!(),
+            };
+            Some(SqlChkVal::Str(s))
+        }
+        "int" | "integer" | "bigint" | "smallint" | "tinyint" | "int2" | "int4" | "int8" => {
+            match val {
+                SqlChkVal::Int(n) => Some(SqlChkVal::Int(*n)),
+                SqlChkVal::Float(f) if f.is_finite() => {
+                    Some(SqlChkVal::Int(libm::trunc(*f) as i128))
+                }
+                SqlChkVal::Bool(b) => Some(SqlChkVal::Int(i128::from(*b))),
+                SqlChkVal::Str(s) => match s.trim().parse::<i128>() {
+                    Ok(n) => Some(SqlChkVal::Int(n)),
+                    Err(_) => fail(),
+                },
+                _ => fail(),
+            }
+        }
+        "double" | "float" | "real" | "numeric" | "decimal" | "float4" | "float8" => match val {
+            SqlChkVal::Float(f) => Some(SqlChkVal::Float(*f)),
+            SqlChkVal::Int(n) => Some(SqlChkVal::Float(*n as f64)),
+            SqlChkVal::Bool(b) => Some(SqlChkVal::Float(if *b { 1.0 } else { 0.0 })),
+            SqlChkVal::Str(s) => match s.trim().parse::<f64>() {
+                Ok(f) => Some(SqlChkVal::Float(f)),
+                Err(_) => fail(),
+            },
+            SqlChkVal::Null => unreachable!(),
+        },
+        "bool" | "boolean" => match val {
+            SqlChkVal::Bool(b) => Some(SqlChkVal::Bool(*b)),
+            SqlChkVal::Int(n) => Some(SqlChkVal::Bool(*n != 0)),
+            SqlChkVal::Str(s) => match s.trim().to_ascii_lowercase().as_str() {
+                "true" | "t" | "1" | "yes" => Some(SqlChkVal::Bool(true)),
+                "false" | "f" | "0" | "no" => Some(SqlChkVal::Bool(false)),
+                _ => fail(),
+            },
+            _ => fail(),
+        },
+        _ => None,
     }
 }
 

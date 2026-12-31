@@ -935,4 +935,148 @@ fn ddl_checks_multitable_schema_locations_and_ordered_sql_sq_peg() {
     );
     assert_ne!(rc, 0, "expected --peg to reject prefix-only match");
     assert!(err.contains("expected <eof>"), "{err}");
+
+    // 6. Negative-number jq filter without `--` delimiter.
+    let (rc, out, err) = run_stury(&["--jq", "-n", "-5"], None);
+    assert_eq!(rc, 0, "jq -n -5 failed: {err}");
+    assert_eq!(String::from_utf8_lossy(&out).trim(), "-5");
+
+    // 7. SQL DDL CHECK MOD, CAST, and explicit failure on unsupported subquery CHECK.
+    let ddl_ext = tmp.path().join("ext.sql");
+    fs::write(
+        &ddl_ext,
+        b"CREATE TABLE t (qty INT CHECK (MOD(qty, 2) = 0 AND CAST(qty AS TEXT) <> ''));\n",
+    )
+    .unwrap();
+    let ok_mod = tmp.path().join("ok_mod.json");
+    let bad_mod = tmp.path().join("bad_mod.json");
+    fs::write(&ok_mod, b"{\"qty\":4}\n").unwrap();
+    fs::write(&bad_mod, b"{\"qty\":3}\n").unwrap();
+    assert_eq!(
+        run_stury(
+            &[
+                "check",
+                "--no-config",
+                "--schema",
+                ddl_ext.to_str().unwrap(),
+                ok_mod.to_str().unwrap()
+            ],
+            None
+        )
+        .0,
+        0
+    );
+    assert_eq!(
+        run_stury(
+            &[
+                "check",
+                "--no-config",
+                "--schema",
+                ddl_ext.to_str().unwrap(),
+                bad_mod.to_str().unwrap()
+            ],
+            None
+        )
+        .0,
+        1
+    );
+
+    let ddl_sub = tmp.path().join("sub.sql");
+    fs::write(
+        &ddl_sub,
+        b"CREATE TABLE t (qty INT CHECK (qty IN (SELECT 1)));\n",
+    )
+    .unwrap();
+    assert_eq!(
+        run_stury(
+            &[
+                "check",
+                "--no-config",
+                "--schema",
+                ddl_sub.to_str().unwrap(),
+                bad_mod.to_str().unwrap()
+            ],
+            None
+        )
+        .0,
+        1,
+        "unsupported subquery CHECK must not silently exit 0"
+    );
+
+    // 8. .dbsty multi-chunk import with unique index fails atomically without committing earlier chunks.
+    let db = tmp.path().join("uniq.dbsty");
+    assert_eq!(run_stury(&["db", "init", db.to_str().unwrap()], None).0, 0);
+    let seed = tmp.path().join("seed.csv");
+    let mut seed_buf = String::from("id,v\n");
+    for i in 1..=10 {
+        seed_buf.push_str(&format!("{i},seed_{i}\n"));
+    }
+    fs::write(&seed, &seed_buf).unwrap();
+    assert_eq!(
+        run_stury(
+            &[
+                "db",
+                "import",
+                db.to_str().unwrap(),
+                "items",
+                seed.to_str().unwrap(),
+                "--key",
+                "id"
+            ],
+            None
+        )
+        .0,
+        0
+    );
+    assert_eq!(
+        run_stury(
+            &[
+                "db",
+                "index",
+                "create",
+                db.to_str().unwrap(),
+                "items",
+                "idx_v",
+                "--cols",
+                "v",
+                "--unique"
+            ],
+            None
+        )
+        .0,
+        0
+    );
+    // 10,000 valid rows (> 4,096 chunk size) + 1 final row colliding on unique index `v`.
+    let big = tmp.path().join("big_dup.csv");
+    let mut big_buf = String::from("id,v\n");
+    for i in 100..10_100 {
+        big_buf.push_str(&format!("{i},val_{i}\n"));
+    }
+    big_buf.push_str("999999,seed_1\n");
+    fs::write(&big, &big_buf).unwrap();
+    let (rc, _, err) = run_stury(
+        &[
+            "db",
+            "import",
+            db.to_str().unwrap(),
+            "items",
+            big.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(rc, 5, "expected unique violation exit 5, got {rc}: {err}");
+    let (rc, out, err) = run_stury(
+        &[
+            "--sql",
+            "SELECT COUNT(*) AS n FROM items",
+            db.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(rc, 0, "db query failed: {err}");
+    assert!(
+        String::from_utf8_lossy(&out).contains("\"n\": 10"),
+        "partial chunks leaked on unique-index failure: {}",
+        String::from_utf8_lossy(&out)
+    );
 }

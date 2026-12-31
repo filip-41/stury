@@ -653,7 +653,11 @@ Maximum query evaluation steps (>= 1; also supported on \fBcheck \-\-sq\fR and
 Maximum tape/tree nodes per document (>= 1).
 .TP
 .BI \-\-max\-memory " N"
-Hard memory budget in bytes (plain positive integer, no suffix).
+Query-engine reservation budget and input-size cap in bytes (plain positive
+integer, no suffix): triggers disk spilling on spillable operators and bounds
+file reads, decompression, and daemon/MCP caps. Because OS allocations and
+format scan buffers live outside the reservation pool, peak process RSS may
+exceed \fIN\fR.
 .SH SUBCOMMANDS
 .TP
 .BR validate ", " check
