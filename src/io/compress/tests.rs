@@ -1964,7 +1964,7 @@ fn hadoop_lz4_and_lzo_block_decompression() {
     // followed by M3 match (len=5 -> `0x20 | 3 = 0x23`, dist=4 -> `b0 = 3<<2 | 1 = 0x0D` with trail=1),
     // literal `'Z'`, short M1 match (dist=1, len=2 -> `t = 0x00`, `next = 0x00`, trail=0),
     // then extended `t = 0x00` literal run (1 + 15 + 3 = 19 bytes) and EOS.
-    let mut lzo_full: Vec<u8> = vec![
+    let mut lzo_full: Vec<u8> = alloc::vec![
         0x01, b'A', b'B', b'C', b'D', // initial t<16: 4 literals -> "ABCD"
         0x23, 0x0D, 0x00, b'Z', // M3: len=3+2=5, dist=1+3=4 -> "ABCDA", trail=1 -> "Z"
         0x00, 0x00, // AfterShortLiteral M1: dist=1, len=2 -> "ZZ", trail=0
@@ -1978,11 +1978,11 @@ fn hadoop_lz4_and_lzo_block_decompression() {
     assert_eq!(out, want_full);
 
     // 4. LZO1X long M1 after >=4 literals (dist = 2049, len = 3, trail = 0) + M4 match (dist = 0x4000, len = 3).
-    let mut lzo_m1_m4 = vec![0x00];
+    let mut lzo_m1_m4 = alloc::vec![0x00];
     // 16384 literals = 15 + 64*255 + 46 + 3 = 16384 -> 64 zero bytes + 46.
     lzo_m1_m4.extend(core::iter::repeat_n(0u8, 64));
     lzo_m1_m4.push(46);
-    let mut base_16k = vec![b'x'; 16_384];
+    let mut base_16k = alloc::vec![b'x'; 16_384];
     base_16k[0..3].copy_from_slice(b"M4!");
     base_16k[16_384 - 2049..16_384 - 2046].copy_from_slice(b"M1!");
     lzo_m1_m4.extend_from_slice(&base_16k);

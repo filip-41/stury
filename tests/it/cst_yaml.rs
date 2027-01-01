@@ -1402,6 +1402,34 @@ fn yaml_parser_and_edit_edge_cases() {
         "---\n# line1\n# line2\n"
     );
 
+    // 4b. `HeadComment` on a mid-line explicit-key scalar (`? :\n`) must never dedent it to col 0.
+    {
+        let sess = open_yaml("? :\n");
+        let mut stack = vec![sess.tree().root()];
+        let mut nodes = Vec::new();
+        while let Some(n) = stack.pop() {
+            nodes.push(n);
+            for &ch in sess.tree().children_of(n) {
+                if let Some(cn) = ch.as_node() {
+                    stack.push(cn);
+                }
+            }
+        }
+        for nid in nodes {
+            let mut s = open_yaml("? :\n");
+            let cid = ChildId::node(nid).unwrap();
+            if s.set_fact(
+                EditTarget::Node(cid),
+                FactEdit::HeadComment("line1\nline2".into()),
+            )
+            .is_ok()
+            {
+                s.commit(verify_opts())
+                    .expect("accepted HeadComment on explicit key must verify cleanly");
+            }
+        }
+    }
+
     // 5. Decoration edge cases.
     let mut s_dec2 = open_yaml("p:\n &top:\n ~ src:\n~ src:\n");
     s_dec2.fact_set(&[k("p")], FactEdit::YamlTag("!custom".into()));

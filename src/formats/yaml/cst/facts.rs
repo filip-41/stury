@@ -11,7 +11,7 @@ use super::edit::ensure_node_ends_with_nl;
 use super::project::decode_scalar_token;
 use super::scalar::{YamlScalarStyle as YSS, parse_block_scalar_header, resolve_yaml_scalar};
 use super::{
-    YamlCstAdapter, block_indent_col, child_slot, entry_colon_token, entry_key_node,
+    IB, YamlCstAdapter, block_indent_col, child_slot, entry_colon_token, entry_key_node,
     entry_sep_token, entry_value_node, is_block_container, is_compact_in_seq_item,
     is_delimited_flow_container, is_hws, is_nl, is_punct, node_base_indent_col, node_decorations,
     parent_dash_token, prepend_first_token_indent, prepend_lead, push_spaces_trivia,
@@ -192,6 +192,20 @@ pub(super) fn mutate_yaml_comment(
                 tree.node_has_flag(owner, NF::FLOW),
                 tree.leading_trivia(tok).to_vec(),
             );
+            let doc_marker = (!in_flow && !compact_first)
+                .then(|| {
+                    child_slot(tree, parent, nid).and_then(|ci| doc_start_marker(tree, parent, ci))
+                })
+                .flatten();
+            if body.is_some()
+                && !in_flow
+                && !compact_first
+                && doc_marker.is_none()
+                && !has_nl(&old_lead)
+                && !IB::subtree_starts_at_line_start(tree, nid)
+            {
+                return Err(EE::LayoutConflict);
+            }
             let ind = if compact_first {
                 block_indent_col(tree, parent)
             } else if in_flow {
