@@ -52,9 +52,6 @@ fn init_json_opts(
         }
         opts.compact = true;
     }
-    if opts.nul_terminated || opts.join_output {
-        opts.raw_output = true;
-    }
     let palette = opts
         .color
         .then(|| ColorPalette::from_opt(opts.jq_colors.as_deref()));
@@ -148,7 +145,7 @@ impl FormatWriter for JsonWriter {
         self.emit_doc(out, dropped, |opts, sink, scratch| {
             scratch.clear();
             sink.set_allow_non_finite(allow_non_finite);
-            if opts.raw_output
+            if opts.emit_raw_strings()
                 && let Some(&node) = tape.nodes().first()
                 && node.kind() == Some(NodeKind::String)
             {
@@ -176,7 +173,7 @@ impl FormatWriter for JsonWriter {
         out: &mut dyn ByteWrite,
     ) -> Result<WriteReport, WriteError> {
         self.emit_doc(out, FactMask::NONE, |opts, sink, _| {
-            if opts.raw_output
+            if opts.emit_raw_strings()
                 && let ScalarValue::Utf8(s) = value
             {
                 sink.write_raw_str(s.as_bytes(), opts)
@@ -498,5 +495,75 @@ mod tests {
             String::from_utf8(out2).unwrap(),
             "{\"$tag\":\"!custom\",\"$value\":Infinity}\n"
         );
+    }
+
+    #[test]
+    fn ascii_output_overrides_raw_string_unquoting_while_keeping_terminators() {
+        let tape = crate::formats::json::build("\"caf\u{00e9}\u{1f600}\"".as_bytes()).unwrap();
+        let cases: &[(bool, bool, bool, &[u8])] = &[
+            (true, false, false, b"\"caf\\u00e9\\ud83d\\ude00\"\n"),
+            (false, true, false, b"\"caf\\u00e9\\ud83d\\ude00\""),
+            (false, false, true, b"\"caf\\u00e9\\ud83d\\ude00\"\0"),
+        ];
+        for &(raw_output, join_output, nul_terminated, want) in cases {
+            let opts = WriteOptions {
+                raw_output,
+                join_output,
+                nul_terminated,
+                ascii: true,
+                ..WriteOptions::default()
+            };
+            let mut out = Vec::new();
+            JsonWriter::new(FormatId::Json, opts.clone())
+                .unwrap()
+                .write_tree(&tape, None, &mut out)
+                .unwrap();
+            assert_eq!(out, want);
+            #[cfg(feature = "__columnar")]
+            {
+                let mut out_sc = Vec::new();
+                JsonWriter::new(FormatId::Json, opts)
+                    .unwrap()
+                    .write_scalar(
+                        &ScalarValue::Utf8("caf\u{00e9}\u{1f600}".into()),
+                        &mut out_sc,
+                    )
+                    .unwrap();
+                assert_eq!(out_sc, want);
+            }
+        }
+
+        // Embedded NUL under --raw-output0 -a escapes as \u0000 instead of erroring.
+        let nul_tape = crate::formats::json::build(br#""a\u0000b""#).unwrap();
+        let mut out_nul = Vec::new();
+        JsonWriter::new(
+            FormatId::Json,
+            WriteOptions {
+                nul_terminated: true,
+                ascii: true,
+                ..WriteOptions::default()
+            },
+        )
+        .unwrap()
+        .write_tree(&nul_tape, None, &mut out_nul)
+        .unwrap();
+        assert_eq!(out_nul, b"\"a\\u0000b\"\0");
+
+        // Non-root tape node (`write_tape_json_at`).
+        let obj_tape =
+            crate::formats::json::build("{\"s\":\"caf\u{00e9}\u{1f600}\"}".as_bytes()).unwrap();
+        let mut out_at = Vec::new();
+        crate::model::write::write_tape_json_at(
+            &obj_tape,
+            2,
+            &WriteOptions {
+                raw_output: true,
+                ascii: true,
+                ..WriteOptions::default()
+            },
+            &mut out_at,
+        )
+        .unwrap();
+        assert_eq!(out_at, b"\"caf\\u00e9\\ud83d\\ude00\"\n");
     }
 }

@@ -24,7 +24,7 @@ use super::eval::{
 };
 use super::input::{Res, map_write_err, resolve_filter};
 use super::io::detect_format_from_path;
-use super::out::{OutWriter, build_write_options, compact_json_scalar};
+use super::out::{OutWriter, build_write_options};
 
 pub(super) const DEFAULT_POLL_MS: u64 = 25;
 pub(super) const DEFAULT_MAX_CARRY_BYTES: usize = 64 * 1024 * 1024;
@@ -319,19 +319,7 @@ pub(super) fn emit_streaming_scalars(
         return Ok(None);
     }
     let mut buf = Vec::new();
-    if o.raw_output || matches!(o.to, Some(OutputFormat::Raw)) {
-        for v in vals {
-            match v {
-                ScalarValue::Utf8(s) => buf.extend_from_slice(s.as_bytes()),
-                other => buf.extend_from_slice(compact_json_scalar(other).as_bytes()),
-            }
-            if o.raw_output0 {
-                buf.push(0);
-            } else if !o.join_output {
-                buf.push(b'\n');
-            }
-        }
-    } else if matches!(o.to, Some(OutputFormat::Table | OutputFormat::Markdown)) {
+    if matches!(o.to, Some(OutputFormat::Table | OutputFormat::Markdown)) {
         let style = if matches!(o.to, Some(OutputFormat::Markdown)) {
             super::table::TableStyle::Markdown
         } else {
@@ -395,7 +383,11 @@ pub(super) fn emit_streaming_scalars(
         for v in vals {
             match write_scalars_to_format(std::slice::from_ref(v), out_fmt, wo.clone()) {
                 Ok(mut b) => {
-                    if !super::io::is_binary_format(out_fmt) && !b.is_empty() && !b.ends_with(b"\n")
+                    if !wo.join_output
+                        && !wo.nul_terminated
+                        && !super::io::is_binary_format(out_fmt)
+                        && !b.is_empty()
+                        && !b.ends_with(b"\n")
                     {
                         b.push(b'\n');
                     }

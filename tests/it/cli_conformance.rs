@@ -463,6 +463,34 @@ fn jq_182_full_flag_matrix() {
     );
     cli_expect_raw(&["--jq", "--raw-output0", "."], Some(br#""a\u0000b""#), 5);
 
+    // `-a`/`--ascii-output` combined with `-r`/`-j`/`--raw-output0` (issue #26, jq 1.8.2 parity).
+    let cafe_expr = "\"caf\u{00e9}\u{1f600}\"";
+    let check_raw_ascii = |args: &[&str], stdin: Option<&[u8]>, want: &[u8]| {
+        assert_eq!(cli_ok_raw(args, stdin).stdout, want, "args={args:?}");
+    };
+    check_raw_ascii(
+        &["-nra", cafe_expr],
+        None,
+        b"\"caf\\u00e9\\ud83d\\ude00\"\n",
+    );
+    check_raw_ascii(&["-nar", "\"hello\""], None, b"\"hello\"\n");
+    check_raw_ascii(&["-nja", cafe_expr], None, b"\"caf\\u00e9\\ud83d\\ude00\"");
+    check_raw_ascii(
+        &[
+            "-n",
+            "--raw-output0",
+            "-a",
+            "\"caf\u{00e9}\u{1f600}\\u0000b\"",
+        ],
+        None,
+        b"\"caf\\u00e9\\ud83d\\ude00\\u0000b\"\0",
+    );
+    check_raw_ascii(
+        &["-ra", ".s"],
+        Some("{\"s\":\"caf\u{00e9}\u{1f600}\"}".as_bytes()),
+        b"\"caf\\u00e9\\ud83d\\ude00\"\n",
+    );
+
     let colored = run_cli_env(
         &["--jq", "-C", "-n", "1"],
         None,

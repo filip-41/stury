@@ -275,15 +275,6 @@ fn render_scalars(
         return Ok(());
     }
     match out_fmt {
-        OutputFormat::Raw => {
-            for v in values {
-                match v {
-                    ScalarValue::Utf8(s) => writeln!(stdout, "{s}"),
-                    other => writeln!(stdout, "{}", compact_json_scalar(other)),
-                }
-                .map_err(|e| e.to_string())?;
-            }
-        }
         OutputFormat::Table | OutputFormat::Markdown => {
             let mut buf = Vec::new();
             let style = if out_fmt == OutputFormat::Markdown {
@@ -303,15 +294,23 @@ fn render_scalars(
             .map_err(|e| e.to_string())?;
             stdout.write_all(&buf).map_err(|e| e.to_string())?;
         }
-        OutputFormat::Format(fmt) => {
+        OutputFormat::Raw | OutputFormat::Format(_) => {
+            let (fmt, is_raw) = match out_fmt {
+                OutputFormat::Format(f) => (f, false),
+                _ => (F::Json, true),
+            };
             let mut wo: WriteOptions = build_write_options_for(o, fmt);
             wo.color = false;
-            if fmt == F::Json && o.explicit_indent.is_none() && !o.tab && !o.compact {
+            if is_raw {
+                wo.raw_output = true;
+                wo.compact = true;
+            } else if fmt == F::Json && o.explicit_indent.is_none() && !o.tab && !o.compact {
                 wo.compact = false;
                 wo.indent = 2;
             }
+            let keep_term = wo.join_output || wo.nul_terminated;
             let mut buf = write_scalars_to_format(values, fmt, wo).map_err(|e| e.to_string())?;
-            if !buf.is_empty() && !buf.ends_with(b"\n") {
+            if !keep_term && !buf.is_empty() && !buf.ends_with(b"\n") {
                 buf.push(b'\n');
             }
             stdout.write_all(&buf).map_err(|e| e.to_string())?;
