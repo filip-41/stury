@@ -623,7 +623,11 @@ impl CliBatchSink {
             ));
         }
         let raw_mode = o.raw_output || matches!(o.to, Some(OutputFormat::Raw));
-        if raw_mode && !scalar && names.len() > 1 && matches!(o.to, None | Some(OutputFormat::Raw))
+        if raw_mode
+            && !o.ascii_output
+            && !scalar
+            && names.len() > 1
+            && matches!(o.to, None | Some(OutputFormat::Raw))
         {
             return Ok(Self::RawTsv {
                 common: mk_common(out, names, redact_ptrs),

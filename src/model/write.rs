@@ -169,6 +169,16 @@ pub struct WriteOptions {
     pub show_tags: bool,
 }
 
+impl WriteOptions {
+    /// Whether top-level strings should be emitted unquoted. Disabled when `ascii` is set
+    /// (matching `jq -a` combined with `-r`, `-j`, or `--raw-output0`), while preserving the
+    /// record terminator (`join_output` / `nul_terminated`).
+    #[inline]
+    pub(crate) const fn emit_raw_strings(&self) -> bool {
+        (self.raw_output || self.join_output || self.nul_terminated) && !self.ascii
+    }
+}
+
 impl Default for WriteOptions {
     #[inline]
     fn default() -> Self {

@@ -623,9 +623,8 @@ pub fn write_tape_json_at(
         .then(|| ColorPalette::from_opt(opts.jq_colors.as_deref()));
     let mut sink = JsonSink::new(out, opts, pal.as_ref(), false);
     let mut scratch = Vec::new();
-    let raw_out = opts.raw_output || opts.join_output || opts.nul_terminated;
     sink.write_framed_record(false, opts, |sink| {
-        if raw_out
+        if opts.emit_raw_strings()
             && let Some(&node) = tape.nodes().get(root_idx)
             && node.kind() == Some(NodeKind::String)
         {
