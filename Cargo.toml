@@ -110,7 +110,7 @@ derive = ["dep:stury-derive", "fmt-json"]
 serde = ["dep:serde"]
 
 [dependencies]
-base64 = { version = "0.22", default-features = false, features = ["alloc"], optional = true }
+base64 = { version = "0.23", default-features = false, features = ["alloc"], optional = true }
 lexopt = { version = "0.3", optional = true }
 libm = { version = "0.2", optional = true }
 memchr = { version = "2", default-features = false }
