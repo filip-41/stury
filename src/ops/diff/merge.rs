@@ -484,7 +484,11 @@ fn extract_yaml_doc_key<'a>(v: &'a DiffValue, key: &str) -> Option<&'a DiffValue
         let DiffValue::Object(entries) = cur else {
             return None;
         };
-        cur = entries.iter().rev().find(|(k, _)| k == seg).map(|(_, val)| val)?;
+        cur = entries
+            .iter()
+            .rev()
+            .find(|(k, _)| k == seg)
+            .map(|(_, val)| val)?;
     }
     Some(cur)
 }
@@ -554,10 +558,7 @@ fn prefix_doc_conflicts(doc_idx: usize, mut cs: Vec<MergeConflict>) -> Vec<Merge
 fn lcs_match_docs(base: &[DiffValue], side: &[DiffValue]) -> Vec<Option<usize>> {
     const MAX_LCS_CELLS: usize = 1_000_000;
     let (n, m) = (base.len(), side.len());
-    let Some(cells) = (n + 1)
-        .checked_mul(m + 1)
-        .filter(|&c| c <= MAX_LCS_CELLS)
-    else {
+    let Some(cells) = (n + 1).checked_mul(m + 1).filter(|&c| c <= MAX_LCS_CELLS) else {
         return (0..n).map(|i| (i < m).then_some(i)).collect();
     };
     let mut dp = vec![0u32; cells];
@@ -634,7 +635,13 @@ fn merge_yaml_multi_doc(
         && o_slices.len() == t_slices.len()
     {
         for i in 0..b_slices.len() {
-            match merge_cst(&b_slices[i], &o_slices[i], &t_slices[i], FormatId::Yaml, opts)? {
+            match merge_cst(
+                &b_slices[i],
+                &o_slices[i],
+                &t_slices[i],
+                FormatId::Yaml,
+                opts,
+            )? {
                 MergeResult::Clean(bytes) => merged_slices.push(bytes),
                 MergeResult::Conflicts { output, conflicts } => {
                     merged_slices.push(output);
@@ -657,13 +664,14 @@ fn merge_yaml_multi_doc(
         if keyed_ok && let Some(key) = opts.array_key {
             let mut o_used = vec![false; o_vals.len()];
             let mut t_used = vec![false; t_vals.len()];
-            let find_key = |vals: &[DiffValue], used: &[bool], target: &DiffValue| -> Option<usize> {
-                vals.iter().enumerate().position(|(idx, v)| {
-                    !used[idx]
-                        && extract_yaml_doc_key(v, key)
-                            .is_some_and(|kv| kv.semantically_eq(target))
-                })
-            };
+            let find_key =
+                |vals: &[DiffValue], used: &[bool], target: &DiffValue| -> Option<usize> {
+                    vals.iter().enumerate().position(|(idx, v)| {
+                        !used[idx]
+                            && extract_yaml_doc_key(v, key)
+                                .is_some_and(|kv| kv.semantically_eq(target))
+                    })
+                };
             for (bi, bv) in b_vals.iter().enumerate() {
                 let bk = extract_yaml_doc_key(bv, key).unwrap();
                 let oi = find_key(&o_vals, &o_used, bk);
@@ -734,7 +742,13 @@ fn merge_yaml_multi_doc(
             let out_idx = merged_slices.len();
             match (bi, oi, ti) {
                 (Some(b), Some(o), Some(t)) => {
-                    match merge_cst(&b_slices[b], &o_slices[o], &t_slices[t], FormatId::Yaml, opts)? {
+                    match merge_cst(
+                        &b_slices[b],
+                        &o_slices[o],
+                        &t_slices[t],
+                        FormatId::Yaml,
+                        opts,
+                    )? {
                         MergeResult::Clean(bytes) => merged_slices.push(bytes),
                         MergeResult::Conflicts { output, conflicts } => {
                             merged_slices.push(output);
@@ -770,7 +784,9 @@ fn merge_yaml_multi_doc(
                                     base: None,
                                     ours: Some(o_vals[o].clone()),
                                     theirs: Some(t_vals[t].clone()),
-                                    message: format!("both sides added different YAML documents at /{out_idx}"),
+                                    message: format!(
+                                        "both sides added different YAML documents at /{out_idx}"
+                                    ),
                                 });
                             }
                         }

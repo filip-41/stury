@@ -1401,9 +1401,7 @@ pub(crate) fn cross_dialect_hint(o: &CliOptions, src: &str, current: QueryLang) 
     }
     if current == QueryLang::Jq {
         let t = src.trim();
-        if !t.is_empty()
-            && t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-        {
+        if !t.is_empty() && t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
             const SUBS: &[&str] = &[
                 "check",
                 "validate",
@@ -1430,12 +1428,12 @@ pub(crate) fn cross_dialect_hint(o: &CliOptions, src: &str, current: QueryLang) 
             ];
             if let Some(sub) = stury::lang::did_you_mean(t, SUBS.iter().copied()) {
                 return Some(match o.files.first() {
-                    Some(f) => format!(
-                        "did you mean the '{sub}' subcommand (e.g. stury {sub} {f})?"
-                    ),
-                    None => format!(
-                        "did you mean the '{sub}' subcommand (e.g. stury {sub} --help)?"
-                    ),
+                    Some(f) => {
+                        format!("did you mean the '{sub}' subcommand (e.g. stury {sub} {f})?")
+                    }
+                    None => {
+                        format!("did you mean the '{sub}' subcommand (e.g. stury {sub} --help)?")
+                    }
                 });
             }
             if !o.files.is_empty() {

@@ -2306,8 +2306,7 @@ fn try_run_ndjson_jq_parallel(
             let stop_rel = AtomicUsize::new(wave_len);
 
             executor.run_parallel(workers, &|wid, _| {
-                let worker_seed =
-                    base_uuid_seed ^ (wid as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                let worker_seed = base_uuid_seed ^ (wid as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
                 let mut ws = worker_states[wid].lock().unwrap();
                 loop {
                     let rel = next_rel.fetch_add(1, Ordering::Relaxed);

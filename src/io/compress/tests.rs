@@ -1938,7 +1938,14 @@ fn hadoop_lz4_and_lzo_block_decompression() {
     let hadoop_lz4 = wrap_hadoop(p1.len() + p2.len(), &[&z1, &z2]);
 
     let mut out = Vec::new();
-    decompress_block(Codec::HadoopLz4, &hadoop_lz4, p1.len() + p2.len(), &mut out, 4096).unwrap();
+    decompress_block(
+        Codec::HadoopLz4,
+        &hadoop_lz4,
+        p1.len() + p2.len(),
+        &mut out,
+        4096,
+    )
+    .unwrap();
     let mut want_lz4 = p1.to_vec();
     want_lz4.extend_from_slice(p2);
     assert_eq!(out, want_lz4);

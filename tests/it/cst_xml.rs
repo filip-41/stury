@@ -239,7 +239,8 @@ fn security_and_w3c_xml_well_formedness_rejections() {
         let err = EditSession::parse(xxe.as_bytes(), FormatId::Xml).unwrap_err();
         assert_eq!(err, EditError::ForbiddenXmlEntity, "for {xxe:?}");
         assert!(
-            err.to_string().contains("entity declarations are forbidden"),
+            err.to_string()
+                .contains("entity declarations are forbidden"),
             "{err}"
         );
     }

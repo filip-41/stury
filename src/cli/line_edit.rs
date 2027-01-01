@@ -3,6 +3,23 @@
 //! Uses POSIX `termios` raw mode on macOS and Linux (gracefully returning `None` on
 //! unsupported platforms or non-TTY streams so the REPL falls back to line-buffered reads).
 
+#![cfg_attr(
+    not(any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(
+                target_arch = "x86_64",
+                target_arch = "aarch64",
+                target_arch = "x86",
+                target_arch = "arm",
+                target_arch = "riscv64"
+            )
+        )
+    )),
+    allow(dead_code)
+)]
+
 use std::env;
 use std::fs;
 use std::io::{self, Read, Write};
@@ -43,7 +60,11 @@ pub(crate) fn resolve_history_path(is_tty: bool) -> Option<PathBuf> {
     let home = env::var("HOME")
         .ok()
         .filter(|s| !s.trim().is_empty())
-        .or_else(|| env::var("USERPROFILE").ok().filter(|s| !s.trim().is_empty()))?;
+        .or_else(|| {
+            env::var("USERPROFILE")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        })?;
     Some(PathBuf::from(home).join(".stury_history"))
 }
 
@@ -622,7 +643,11 @@ mod tty {
             .and_then(|s| s.chars().next()))
     }
 
-    fn handle_escape(stdin: &mut io::StdinLock<'_>, line: &mut LineBuf, history: &[String]) -> io::Result<()> {
+    fn handle_escape(
+        stdin: &mut io::StdinLock<'_>,
+        line: &mut LineBuf,
+        history: &[String],
+    ) -> io::Result<()> {
         let Some(b1) = read_byte(stdin)? else {
             return Ok(());
         };
@@ -944,7 +969,11 @@ mod tests {
         let loaded = load_history(&path, 3);
         assert_eq!(
             loaded,
-            vec!["{\n  k: \"v\\\\1\"\n}".to_owned(), "b".to_owned(), "c".to_owned()]
+            vec![
+                "{\n  k: \"v\\\\1\"\n}".to_owned(),
+                "b".to_owned(),
+                "c".to_owned()
+            ]
         );
         let _ = fs::remove_dir_all(&dir);
     }

@@ -510,7 +510,8 @@ mod cst_helpers {
     #[doc(hidden)]
     #[must_use]
     pub fn join_document_slices(slices: &[Vec<u8>], trailing: &[u8]) -> Vec<u8> {
-        let cap: usize = slices.iter().map(Vec::len).sum::<usize>() + trailing.len() + slices.len() * 5;
+        let cap: usize =
+            slices.iter().map(Vec::len).sum::<usize>() + trailing.len() + slices.len() * 5;
         let mut out = Vec::with_capacity(cap);
         for (i, slice) in slices.iter().enumerate() {
             if i > 0 {

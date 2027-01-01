@@ -4,6 +4,10 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
+    ignore:
+      # `dtolnay/rust-toolchain` selects channels/versions by branch ref (`stable`, `nightly`,
+      # `1.89.0`), so Dependabot rewrites pinned `# nightly` and `# 1.89.0` SHAs to `stable`.
+      - dependency-name: "dtolnay/rust-toolchain"
     groups:
       actions:
         patterns:

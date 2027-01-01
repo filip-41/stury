@@ -213,9 +213,7 @@ fn apply_patch_yaml_multi_doc(
                         slices.push(rendered);
                     } else if let Some(idx) = idx_opt {
                         if idx > slices.len() {
-                            return Err(PatchError::IndexOutOfBounds {
-                                path: path.clone(),
-                            });
+                            return Err(PatchError::IndexOutOfBounds { path: path.clone() });
                         }
                         slices.insert(idx, rendered);
                     } else {
@@ -330,8 +328,8 @@ fn apply_patch_yaml_multi_doc(
                                     .map(|(_, v)| v)
                                     .ok_or_else(|| not_found(from))?,
                                 DiffValue::Array(items) => {
-                                    let i = parse_rfc6901_index(seg)
-                                        .ok_or_else(|| not_found(from))?;
+                                    let i =
+                                        parse_rfc6901_index(seg).ok_or_else(|| not_found(from))?;
                                     items.get(i).ok_or_else(|| not_found(from))?
                                 }
                                 _ => return Err(not_found(from)),
@@ -359,9 +357,7 @@ fn apply_patch_yaml_multi_doc(
                         slices.push(rendered);
                     } else if let Some(idx) = t_idx_opt {
                         if idx > slices.len() {
-                            return Err(PatchError::IndexOutOfBounds {
-                                path: path.clone(),
-                            });
+                            return Err(PatchError::IndexOutOfBounds { path: path.clone() });
                         }
                         slices.insert(idx, rendered);
                     } else {

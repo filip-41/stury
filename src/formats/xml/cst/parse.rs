@@ -1344,9 +1344,8 @@ fn scan_text_end_slow(
 
 #[inline]
 pub(crate) fn is_safe_doctype_markup_decl(rem: &[u8]) -> bool {
-    let check = |pfx: &[u8]| {
-        rem.starts_with(pfx) && rem.get(pfx.len()).is_some_and(|&b| is_xml_ws(b))
-    };
+    let check =
+        |pfx: &[u8]| rem.starts_with(pfx) && rem.get(pfx.len()).is_some_and(|&b| is_xml_ws(b));
     check(b"<!ELEMENT") || check(b"<!ATTLIST") || check(b"<!NOTATION")
 }
 
@@ -1423,7 +1422,10 @@ fn is_pubid_char(b: u8) -> bool {
 }
 
 fn scan_doctype_quoted(bytes: &[u8], start: usize, pubid: bool) -> Result<usize, EE> {
-    let q = *bytes.get(start).filter(|&&b| b == b'"' || b == b'\'').ok_or(EE::SyntaxError)?;
+    let q = *bytes
+        .get(start)
+        .filter(|&&b| b == b'"' || b == b'\'')
+        .ok_or(EE::SyntaxError)?;
     let mut i = start + 1;
     while i < bytes.len() {
         let b = bytes[i];
@@ -1465,7 +1467,10 @@ pub(crate) fn scan_doctype_decl(bytes: &[u8], start: usize) -> Result<usize, EE>
     skip_ws(bytes, &mut i);
 
     // Optional ExternalID (`SYSTEM S SystemLiteral` | `PUBLIC S PubidLiteral S SystemLiteral`).
-    if had_ws_after_name && bytes[i..].starts_with(b"SYSTEM") && bytes.get(i + 6).is_some_and(|&b| is_xml_ws(b)) {
+    if had_ws_after_name
+        && bytes[i..].starts_with(b"SYSTEM")
+        && bytes.get(i + 6).is_some_and(|&b| is_xml_ws(b))
+    {
         i += 6;
         skip_ws(bytes, &mut i);
         i = scan_doctype_quoted(bytes, i, false)?;
@@ -1506,9 +1511,7 @@ pub(crate) fn scan_doctype_decl(bytes: &[u8], start: usize) -> Result<usize, EE>
                 i = scan_comment_end(bytes, i)?;
             } else if rem.starts_with(b"<?") {
                 i = scan_pi_span(bytes, i)?.1;
-            } else if rem.starts_with(b"<!ENTITY")
-                && rem.get(8).is_some_and(|&b| is_xml_ws(b))
-            {
+            } else if rem.starts_with(b"<!ENTITY") && rem.get(8).is_some_and(|&b| is_xml_ws(b)) {
                 return Err(EE::ForbiddenXmlEntity);
             } else if is_safe_doctype_markup_decl(rem) {
                 i = scan_safe_doctype_markup_decl(bytes, i)?;

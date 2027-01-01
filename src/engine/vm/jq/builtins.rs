@@ -475,21 +475,11 @@ fn eval_keys(input: VH, sorted: bool, store: &mut VmStore<'_>) -> Result<VH, Str
     }
 }
 
-fn eval_uuid(
-    is_v7: bool,
-    now_secs: f64,
-    seed: u64,
-    ctr: &mut u64,
-    store: &mut VmStore<'_>,
-) -> VH {
+fn eval_uuid(is_v7: bool, now_secs: f64, seed: u64, ctr: &mut u64, store: &mut VmStore<'_>) -> VH {
     *ctr = ctr.wrapping_add(1);
     let mut b = [0u8; 16];
     let lo = mix64(*ctr ^ seed);
-    let hi = mix64(
-        ctr.wrapping_mul(0x517C_C1B7_2722_0A95)
-            ^ seed.rotate_left(17)
-            ^ 0xA5A5_5A5A,
-    );
+    let hi = mix64(ctr.wrapping_mul(0x517C_C1B7_2722_0A95) ^ seed.rotate_left(17) ^ 0xA5A5_5A5A);
     b[..8].copy_from_slice(&lo.to_be_bytes());
     b[8..].copy_from_slice(&hi.to_be_bytes());
     if is_v7 {

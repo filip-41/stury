@@ -6,6 +6,7 @@
 /fuzz/corpus/
 /fuzz/target/
 /fuzz/Cargo.lock
+/tests/fixtures/xml-conformance/files/
 __pycache__/
 /.venv/
 .pytest_cache/

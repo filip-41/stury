@@ -1137,10 +1137,8 @@ impl<'a> Binder<'a> {
                 .iter()
                 .map(|&g| self.plan.exprs_mut().col(ColId(g as u32)))
                 .collect();
-            let mut proj_cols: Vec<BoundCol> = group_by
-                .iter()
-                .map(|&g| in_scope.cols[g].clone())
-                .collect();
+            let mut proj_cols: Vec<BoundCol> =
+                group_by.iter().map(|&g| in_scope.cols[g].clone()).collect();
             let mut pipe_aggs: Vec<AggOp> = Vec::with_capacity(piv.in_values.len() * aggs.len());
             for val in &piv.in_values {
                 for ((op, _), aty) in aggs.iter().zip(&agg_tys) {
@@ -1151,9 +1149,7 @@ impl<'a> Binder<'a> {
                             .unary(crate::ir::UnaryOp::IsNull, on_ref)
                     } else {
                         let val_lit = self.plan.exprs_mut().lit_expr(val.clone());
-                        self.plan
-                            .exprs_mut()
-                            .binary(BinaryOp::Eq, on_ref, val_lit)
+                        self.plan.exprs_mut().binary(BinaryOp::Eq, on_ref, val_lit)
                     };
                     let (then_expr, col_ty, next_op_kind) = match *op {
                         AggOp::CountStar => (

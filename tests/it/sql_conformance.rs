@@ -5337,13 +5337,22 @@ fn sql_current_time_within_group_postfix_pivot_and_pipelined_multi_distinct_cros
         .unwrap();
     assert_eq!(res.row_count(), 1);
     let r0 = &res.rows()[0];
-    assert!(matches!(r0[0], ScalarValue::Date32(d) if d > 19_000), "{r0:?}");
+    assert!(
+        matches!(r0[0], ScalarValue::Date32(d) if d > 19_000),
+        "{r0:?}"
+    );
     assert!(
         matches!(r0[1], ScalarValue::Timestamp64 { ticks, .. } if ticks > 1_700_000_000_000_000),
         "{r0:?}"
     );
-    assert!(matches!(&r0[2], ScalarValue::Utf8(s) if s.len() == 8), "{r0:?}");
-    assert_eq!(r0[1], r0[3], "CURRENT_TIMESTAMP and NOW() must match in statement");
+    assert!(
+        matches!(&r0[2], ScalarValue::Utf8(s) if s.len() == 8),
+        "{r0:?}"
+    );
+    assert_eq!(
+        r0[1], r0[3],
+        "CURRENT_TIMESTAMP and NOW() must match in statement"
+    );
 
     // 2. WITHIN GROUP (ORDER BY ...) for percentile_cont, percentile_disc, string_agg.
     let wg = eng

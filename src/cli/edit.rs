@@ -19,7 +19,9 @@ use stury::model::columnar::ScalarValue;
 use stury::model::cst::{SourceEncoding, SyntaxKind as SK};
 use stury::model::facts::FactMask;
 use stury::model::format::{CapFlags as C, FormatId as F};
-use stury::ops::diff::{DiffOp, DiffValue, apply_patch_cst, apply_patch_to_session, parse_json_patch};
+use stury::ops::diff::{
+    DiffOp, DiffValue, apply_patch_cst, apply_patch_to_session, parse_json_patch,
+};
 use stury::ops::edit::{
     BatchEditOp, CommitResult, EditError, EditOptions, EditSession, EditStep, EditTarget,
     InsertSpec, Position, ValueSpec,
@@ -1651,7 +1653,9 @@ fn commit_yaml_multi_doc_edit_ops(
         let Some(Step::Idx(raw_idx)) = steps.first() else {
             return Err(E::rt_at(
                 nm,
-                format!("multi-document YAML has {len} documents; address a document by index (e.g. '.[0].key = ...' or '.[1].key = ...')"),
+                format!(
+                    "multi-document YAML has {len} documents; address a document by index (e.g. '.[0].key = ...' or '.[1].key = ...')"
+                ),
             ));
         };
         let resolved = if *raw_idx < 0 {
@@ -1665,7 +1669,9 @@ fn commit_yaml_multi_doc_edit_ops(
             .ok_or_else(|| {
                 E::rt_at(
                     nm,
-                    format!("YAML document index [{raw_idx}] out of range (stream has {len} documents)"),
+                    format!(
+                        "YAML document index [{raw_idx}] out of range (stream has {len} documents)"
+                    ),
                 )
             })
     };
@@ -1674,9 +1680,10 @@ fn commit_yaml_multi_doc_edit_ops(
         let (doc_i, sub_op) = match op {
             EditOp::JsonPatch(patch_ops) => {
                 let joined = join_document_slices(&slices, &trailing);
-                let committed =
-                    apply_patch_cst(&joined, F::Yaml, patch_ops, eo).map_err(|e| E::rt_at(nm, e))?;
-                let next = EditSession::parse_encoded(&committed.bytes, None, F::Yaml).map_err(&ee)?;
+                let committed = apply_patch_cst(&joined, F::Yaml, patch_ops, eo)
+                    .map_err(|e| E::rt_at(nm, e))?;
+                let next =
+                    EditSession::parse_encoded(&committed.bytes, None, F::Yaml).map_err(&ee)?;
                 (slices, trailing) = split_document_slices(next.tree());
                 dropped |= committed.dropped;
                 unshared.extend(committed.unshared);

@@ -17,7 +17,10 @@ import types
 import typing
 import uuid
 import weakref
-from typing import Any, Callable, ClassVar, Generic, Iterator, Literal, TypeVar
+from typing import TYPE_CHECKING, Any, Callable, ClassVar, Generic, Iterator, Literal, TypeVar, cast
+
+if TYPE_CHECKING:
+    from stury._stury import ReadOptionsDict
 
 from stury._stury import (
     RecordBatchStream,
@@ -277,7 +280,7 @@ def _make_hook_decorator(
     def decorator(func: Any) -> Any:
         if reject and isinstance(func, reject):
             raise TypeError(reject_msg)
-        raw = func.__func__ if unwrap and isinstance(func, unwrap) else func
+        raw = getattr(func, "__func__", func) if unwrap and isinstance(func, unwrap) else func
         setattr(
             raw,
             attr,
@@ -1657,12 +1660,14 @@ class Model(_ModelBase, metaclass=ModelMeta):
         data: bytes | bytearray | memoryview | str,
         format: str | None = None,
         *,
-        options: dict[str, Any] | None = None,
+        options: ReadOptionsDict | dict[str, Any] | None = None,
     ) -> M:
         """Validate bytes in any supported format (`json`, `yaml`, `toml`, `xml`, `cbor`, etc.)."""
         compiled = cls.__stury_compiled__
         assert compiled is not None
-        return _validate_bytes(compiled, data, format, options=options)  # type: ignore[no-any-return]
+        return _validate_bytes(
+            compiled, data, format, options=cast("ReadOptionsDict | None", options)
+        )  # type: ignore[no-any-return]
 
     @classmethod
     def model_validate_many(
@@ -1670,12 +1675,14 @@ class Model(_ModelBase, metaclass=ModelMeta):
         source: Any,
         format: str | None = None,
         *,
-        options: dict[str, Any] | None = None,
+        options: ReadOptionsDict | dict[str, Any] | None = None,
     ) -> list[M]:
         """Validate multiple records from NDJSON/RFC 7464/JSON array/Arrow `Table`/`RecordBatch`."""
         compiled = cls.__stury_compiled__
         assert compiled is not None
-        return _validate_many(compiled, source, format, options=options)  # type: ignore[no-any-return]
+        return _validate_many(
+            compiled, source, format, options=cast("ReadOptionsDict | None", options)
+        )  # type: ignore[no-any-return]
 
     @classmethod
     def iter_validate(
@@ -1683,17 +1690,18 @@ class Model(_ModelBase, metaclass=ModelMeta):
         source: Any,
         format: str | None = None,
         *,
-        options: dict[str, Any] | None = None,
+        options: ReadOptionsDict | dict[str, Any] | None = None,
     ) -> Iterator[M]:
         """Yield validated instances lazily from `source`."""
         compiled = cls.__stury_compiled__
         assert compiled is not None
-        _check_read_options(options)
+        opts = cast("ReadOptionsDict | None", options)
+        _check_read_options(opts)
         if isinstance(source, RecordBatchStream):
             for rb in source:
-                yield from _validate_many(compiled, rb, format, options=options)
+                yield from _validate_many(compiled, rb, format, options=opts)
             return
-        yield from cls.model_validate_many(source, format, options=options)
+        yield from cls.model_validate_many(source, format, options=opts)
 
     def model_dump(
         self,
@@ -1800,7 +1808,7 @@ class Model(_ModelBase, metaclass=ModelMeta):
                     new_extra = {k: v}
         dup = _ModelBase.__new__(type(self), self._stury_is_frozen())
         dup._stury_restore_state(slots, sorted(fset), new_extra, self._stury_compiled())
-        return dup
+        return cast(M, dup)
 
     @classmethod
     def model_fields(cls) -> dict[str, FieldInfo]:
@@ -1874,7 +1882,7 @@ class Model(_ModelBase, metaclass=ModelMeta):
 
 
 def _reconstruct_model(cls: type[Model], is_frozen: bool) -> Model:
-    return _ModelBase.__new__(cls, is_frozen)  # type: ignore[no-any-return]
+    return cast(Model, _ModelBase.__new__(cls, is_frozen))
 
 
 class TypeAdapter(Generic[T]):
@@ -1910,9 +1918,11 @@ class TypeAdapter(Generic[T]):
         data: bytes | bytearray | memoryview | str,
         format: str | None = None,
         *,
-        options: dict[str, Any] | None = None,
+        options: ReadOptionsDict | dict[str, Any] | None = None,
     ) -> T:
-        return _validate_bytes(self._compiled, data, format, options=options)  # type: ignore[no-any-return]
+        return _validate_bytes(
+            self._compiled, data, format, options=cast("ReadOptionsDict | None", options)
+        )  # type: ignore[no-any-return]
 
     def dump_python(self, obj: T) -> Any:
         return _dump_model_py(obj)

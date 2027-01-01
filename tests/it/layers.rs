@@ -791,8 +791,7 @@ fn contains_unsafe_keyword(stripped: &str) -> bool {
         if &b[i..i + needle.len()] == needle {
             let prev_ok = i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_');
             let next_ok = i + needle.len() == b.len()
-                || !(b[i + needle.len()].is_ascii_alphanumeric()
-                    || b[i + needle.len()] == b'_');
+                || !(b[i + needle.len()].is_ascii_alphanumeric() || b[i + needle.len()] == b'_');
             if prev_ok && next_ok {
                 return true;
             }

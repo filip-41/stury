@@ -12,9 +12,7 @@ use crate::model::columnar::{
 use super::super::ParquetError;
 use super::super::encoding::RleDecoder;
 use super::super::prune::ColumnMeta;
-use super::super::thrift::{
-    ColumnMetaData, CompressionCodec, Encoding, PageHeader, PageType,
-};
+use super::super::thrift::{ColumnMetaData, CompressionCodec, Encoding, PageHeader, PageType};
 use super::cursor::DictionaryState;
 use super::metadata::column_chunk_bounds;
 use super::page::{

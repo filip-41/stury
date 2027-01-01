@@ -2460,7 +2460,10 @@ def test_fixed_tuple_constraints_enum_deferral_dataclass_init_false_and_plain_du
 
 
 def test_local_hint_cache_batch_depth_and_exclude_none_enum_json() -> None:
-    import pyarrow as pa
+    try:
+        import pyarrow as pa
+    except ModuleNotFoundError:
+        pa = None
 
     # 1. Function-local Models under `from __future__ import annotations` cache resolved hints on
     #    the class so `TypeAdapter` and other functions' models/subclasses still resolve them.
@@ -2547,59 +2550,60 @@ def test_local_hint_cache_batch_depth_and_exclude_none_enum_json() -> None:
 
     # 2. VectorBatch/Arrow path (`batch.rs::scalar_to_captured`) propagates nesting depth across nested
     #    List/Struct columns and into Variant values, enforcing MAX_MODEL_DEPTH = 512.
-    def _encode_nested_variant_arrays(levels: int) -> bytes:
-        buf = b"\x03\x00\x00"
-        for _ in range(levels - 1):
-            n = len(buf)
-            if n <= 0xFF:
-                buf = bytes([0x03, 1, 0, n]) + buf
-            elif n <= 0xFFFF:
-                buf = bytes([0x07, 1]) + (0).to_bytes(2, "little") + n.to_bytes(2, "little") + buf
-            else:
-                buf = bytes([0x0F, 1]) + (0).to_bytes(4, "little") + n.to_bytes(4, "little") + buf
-        return buf
+    if pa is not None:
+        def _encode_nested_variant_arrays(levels: int) -> bytes:
+            buf = b"\x03\x00\x00"
+            for _ in range(levels - 1):
+                n = len(buf)
+                if n <= 0xFF:
+                    buf = bytes([0x03, 1, 0, n]) + buf
+                elif n <= 0xFFFF:
+                    buf = bytes([0x07, 1]) + (0).to_bytes(2, "little") + n.to_bytes(2, "little") + buf
+                else:
+                    buf = bytes([0x0F, 1]) + (0).to_bytes(4, "little") + n.to_bytes(4, "little") + buf
+            return buf
 
-    def _build_nested_variant_batch(wrapper_levels: int, variant_arrays: int) -> pa.RecordBatch:
-        var_fields = [pa.field("metadata", pa.binary(), nullable=False), pa.field("value", pa.binary(), nullable=False)]
-        arr: pa.Array = pa.StructArray.from_arrays(
-            [pa.array([b"\x01\x00\x00"], type=pa.binary()), pa.array([_encode_nested_variant_arrays(variant_arrays)], type=pa.binary())],
-            fields=var_fields,
-        )
-        field = pa.field("inner", arr.type, metadata={b"ARROW:extension:name": b"arrow.parquet.variant"})
-        for i in range(wrapper_levels):
-            arr = (
-                pa.StructArray.from_arrays([arr], fields=[field])
-                if i % 2 == 0
-                else pa.ListArray.from_arrays(pa.array([0, 1], type=pa.int32()), arr, type=pa.list_(field))
+        def _build_nested_variant_batch(wrapper_levels: int, variant_arrays: int) -> Any:
+            var_fields = [pa.field("metadata", pa.binary(), nullable=False), pa.field("value", pa.binary(), nullable=False)]
+            arr: Any = pa.StructArray.from_arrays(
+                [pa.array([b"\x01\x00\x00"], type=pa.binary()), pa.array([_encode_nested_variant_arrays(variant_arrays)], type=pa.binary())],
+                fields=var_fields,
             )
-            field = pa.field("inner", arr.type)
-        return pa.RecordBatch.from_arrays([arr], names=["payload"])
+            field = pa.field("inner", arr.type, metadata={b"ARROW:extension:name": b"arrow.parquet.variant"})
+            for i in range(wrapper_levels):
+                arr = (
+                    pa.StructArray.from_arrays([arr], fields=[field])
+                    if i % 2 == 0
+                    else pa.ListArray.from_arrays(pa.array([0, 1], type=pa.int32()), arr, type=pa.list_(field))
+                )
+                field = pa.field("inner", arr.type)
+            return pa.RecordBatch.from_arrays([arr], names=["payload"])
 
-    class DeepRow(Model):
-        payload: Any
+        class DeepRow(Model):
+            payload: Any
 
-    class EmptyRow(Model):
-        pass
+        class EmptyRow(Model):
+            pass
 
-    rb_ok = _build_nested_variant_batch(10, 502)
-    ok_rows = DeepRow.model_validate_many(rb_ok)
-    assert len(ok_rows) == 1
-    cur: Any = ok_rows[0].payload
-    depth_walked = 0
-    while isinstance(cur, (dict, list)):
-        depth_walked += 1
-        if isinstance(cur, dict):
-            cur = cur["inner"]
-        elif cur:
-            cur = cur[0]
-        else:
-            break
-    assert depth_walked == 512 and len(EmptyRow.model_validate_many(rb_ok)) == 1
+        rb_ok = _build_nested_variant_batch(10, 502)
+        ok_rows = DeepRow.model_validate_many(rb_ok)
+        assert len(ok_rows) == 1
+        cur: Any = ok_rows[0].payload
+        depth_walked = 0
+        while isinstance(cur, (dict, list)):
+            depth_walked += 1
+            if isinstance(cur, dict):
+                cur = cur["inner"]
+            elif cur:
+                cur = cur[0]
+            else:
+                break
+        assert depth_walked == 512 and len(EmptyRow.model_validate_many(rb_ok)) == 1
 
-    rb_over = _build_nested_variant_batch(10, 503)
-    for cls in (DeepRow, EmptyRow):
-        with pytest.raises(stury.SturyLimitError):
-            cls.model_validate_many(rb_over)
+        rb_over = _build_nested_variant_batch(10, 503)
+        for cls in (DeepRow, EmptyRow):
+            with pytest.raises(stury.SturyLimitError):
+                cls.model_validate_many(rb_over)
 
     # 3. `model_dump_json(exclude_none=True)` matches `model_dump(mode="json", exclude_none=True)`
     #    on None-valued Enums and child `@model_serializer`s returning None (without double calls).
@@ -2777,7 +2781,10 @@ def test_shadowed_local_models_cross_module_bases_and_rebuilt_grandchild() -> No
 
 
 def test_empty_tuple_validation_and_json_schema() -> None:
-    import pyarrow as pa
+    try:
+        import pyarrow as pa
+    except ModuleNotFoundError:
+        pa = None
     from typing import Tuple
 
     class EmptyTupleModel(Model):
@@ -2817,22 +2824,23 @@ def test_empty_tuple_validation_and_json_schema() -> None:
         for bad_fn in (lambda t=ta: t.validate_python([1]), lambda t=ta: t.validate_json(b"[1]")):
             _assert_val_err(bad_fn, [((), "tuple_length")])
 
-    class ArrowEmptyTupleRow(Model):
-        t_builtin: tuple[()]
-        t_typing: Tuple[()]
+    if pa is not None:
+        class ArrowEmptyTupleRow(Model):
+            t_builtin: tuple[()]
+            t_typing: Tuple[()]
 
-    rb_ok = pa.RecordBatch.from_arrays(
-        [pa.array([[]], type=pa.list_(pa.int64())), pa.array([[]], type=pa.list_(pa.int64()))],
-        names=["t_builtin", "t_typing"],
-    )
-    rows_ok = ArrowEmptyTupleRow.model_validate_many(rb_ok)
-    assert len(rows_ok) == 1 and (rows_ok[0].t_builtin, rows_ok[0].t_typing) == ((), ())
+        rb_ok = pa.RecordBatch.from_arrays(
+            [pa.array([[]], type=pa.list_(pa.int64())), pa.array([[]], type=pa.list_(pa.int64()))],
+            names=["t_builtin", "t_typing"],
+        )
+        rows_ok = ArrowEmptyTupleRow.model_validate_many(rb_ok)
+        assert len(rows_ok) == 1 and (rows_ok[0].t_builtin, rows_ok[0].t_typing) == ((), ())
 
-    rb_bad = pa.RecordBatch.from_arrays(
-        [pa.array([[1]], type=pa.list_(pa.int64())), pa.array([[2]], type=pa.list_(pa.int64()))],
-        names=["t_builtin", "t_typing"],
-    )
-    _assert_val_err(lambda: ArrowEmptyTupleRow.model_validate_many(rb_bad), want_len_errs)
+        rb_bad = pa.RecordBatch.from_arrays(
+            [pa.array([[1]], type=pa.list_(pa.int64())), pa.array([[2]], type=pa.list_(pa.int64()))],
+            names=["t_builtin", "t_typing"],
+        )
+        _assert_val_err(lambda: ArrowEmptyTupleRow.model_validate_many(rb_bad), want_len_errs)
 
 
 def test_cyclic_model_serializer_and_wrap_dump_depth_and_cycles() -> None:

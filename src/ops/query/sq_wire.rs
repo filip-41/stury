@@ -956,7 +956,8 @@ impl QueryEngine {
             let mut dropped = crate::model::facts::FactMask::NONE;
             let mut unshared = Vec::new();
             for slice in &slices {
-                let c = self.update_compiled_doc_sq(compiled, slice, FormatId::Yaml, edit_opts, opts)?;
+                let c =
+                    self.update_compiled_doc_sq(compiled, slice, FormatId::Yaml, edit_opts, opts)?;
                 out_slices.push(c.bytes);
                 dropped |= c.dropped;
                 unshared.extend(c.unshared);

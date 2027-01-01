@@ -1762,13 +1762,25 @@ fn csv_rfc4180_and_spectrum_conformance() {
         validate(input.as_bytes())
             .unwrap_or_else(|e| panic!("csv::validate failed on {name}: {e}"));
 
-        let (schema, batches) =
-            read_csv_batches(input.as_bytes(), raw_opts.clone(), None, Vec::new(), &InlineExecutor, &NeverCancel)
-                .unwrap_or_else(|e| panic!("read_csv_batches failed on {name}: {e}"));
+        let (schema, batches) = read_csv_batches(
+            input.as_bytes(),
+            raw_opts.clone(),
+            None,
+            Vec::new(),
+            &InlineExecutor,
+            &NeverCancel,
+        )
+        .unwrap_or_else(|e| panic!("read_csv_batches failed on {name}: {e}"));
         let ra: Arc<dyn ReadAt> = Arc::new(OwnedReadAt::new(input.as_bytes().to_vec().into()));
-        let (ra_schema, ra_batches) =
-            read_csv_read_at_batches(ra, raw_opts.clone(), None, Vec::new(), &InlineExecutor, &NeverCancel)
-                .unwrap_or_else(|e| panic!("read_csv_read_at_batches failed on {name}: {e}"));
+        let (ra_schema, ra_batches) = read_csv_read_at_batches(
+            ra,
+            raw_opts.clone(),
+            None,
+            Vec::new(),
+            &InlineExecutor,
+            &NeverCancel,
+        )
+        .unwrap_or_else(|e| panic!("read_csv_read_at_batches failed on {name}: {e}"));
         assert_eq!(schema.columns.len(), ra_schema.columns.len(), "{name}");
 
         let check_rows = |batches: &[stury::model::columnar::VectorBatch<'_>], label: &str| {
@@ -1803,24 +1815,48 @@ fn csv_rfc4180_and_spectrum_conformance() {
             w.write_batch(b, &mut out).unwrap();
         }
         w.finish(&mut out).unwrap();
-        let (_, rt_batches) =
-            read_csv_batches(&out, raw_opts.clone(), None, Vec::new(), &InlineExecutor, &NeverCancel)
-                .unwrap();
+        let (_, rt_batches) = read_csv_batches(
+            &out,
+            raw_opts.clone(),
+            None,
+            Vec::new(),
+            &InlineExecutor,
+            &NeverCancel,
+        )
+        .unwrap();
         check_rows(&rt_batches, "roundtrip");
     }
 
     // RFC 4180 edge cases: trailing empty fields, quadrupled quotes (`""""`), BOM + quoted header,
     // missing final newline, strict vs lenient ragged rows, and unclosed quote rejection.
     let rfc_cases: &[(&str, &str, &[&[&str]])] = &[
-        ("trailing_empty", "a,b,c\n1,2,\n,,\n", &[&["1", "2", ""], &["", "", ""]]),
-        ("quad_quote", "a,b\n\"\"\"\",\"\"\"\"\"\"\n", &[&["\"", "\"\""]]),
-        ("bom_quoted_header", "\u{FEFF}\"a,1\",b\nx,y", &[&["x", "y"]]),
+        (
+            "trailing_empty",
+            "a,b,c\n1,2,\n,,\n",
+            &[&["1", "2", ""], &["", "", ""]],
+        ),
+        (
+            "quad_quote",
+            "a,b\n\"\"\"\",\"\"\"\"\"\"\n",
+            &[&["\"", "\"\""]],
+        ),
+        (
+            "bom_quoted_header",
+            "\u{FEFF}\"a,1\",b\nx,y",
+            &[&["x", "y"]],
+        ),
         ("no_final_nl", "a,b\n1,2", &[&["1", "2"]]),
     ];
     for &(name, input, expected) in rfc_cases {
-        let (_, batches) =
-            read_csv_batches(input.as_bytes(), raw_opts.clone(), None, Vec::new(), &InlineExecutor, &NeverCancel)
-                .unwrap_or_else(|e| panic!("rfc4180 {name}: {e}"));
+        let (_, batches) = read_csv_batches(
+            input.as_bytes(),
+            raw_opts.clone(),
+            None,
+            Vec::new(),
+            &InlineExecutor,
+            &NeverCancel,
+        )
+        .unwrap_or_else(|e| panic!("rfc4180 {name}: {e}"));
         let rows = collect_rows(&batches);
         assert_eq!(rows.len(), expected.len(), "rfc4180 {name}");
         for (got_r, exp_r) in rows.iter().zip(expected) {
@@ -1839,22 +1875,42 @@ fn csv_rfc4180_and_spectrum_conformance() {
     // Unclosed quote at EOF must be rejected by both csv::validate and read_csv_batches.
     assert!(validate(b"a,b\n1,\"unclosed").is_err());
     assert!(
-        read_csv_batches(b"a,b\n1,\"unclosed", raw_opts.clone(), None, Vec::new(), &InlineExecutor, &NeverCancel)
-            .is_err()
+        read_csv_batches(
+            b"a,b\n1,\"unclosed",
+            raw_opts.clone(),
+            None,
+            Vec::new(),
+            &InlineExecutor,
+            &NeverCancel
+        )
+        .is_err()
     );
 
     // Ragged row: rejected in strict mode, null-padded in lenient mode (`reject_errors: false`).
     assert!(
-        read_csv_batches(b"a,b,c\n1,2\n", raw_opts.clone(), None, Vec::new(), &InlineExecutor, &NeverCancel)
-            .is_err()
+        read_csv_batches(
+            b"a,b,c\n1,2\n",
+            raw_opts.clone(),
+            None,
+            Vec::new(),
+            &InlineExecutor,
+            &NeverCancel
+        )
+        .is_err()
     );
     let ragged_opts = CsvOptions {
         reject_errors: false,
         ..raw_opts
     };
-    let (_, rag_batches) =
-        read_csv_batches(b"a,b,c\n1,2\n", ragged_opts, None, Vec::new(), &InlineExecutor, &NeverCancel)
-            .unwrap();
+    let (_, rag_batches) = read_csv_batches(
+        b"a,b,c\n1,2\n",
+        ragged_opts,
+        None,
+        Vec::new(),
+        &InlineExecutor,
+        &NeverCancel,
+    )
+    .unwrap();
     let rag_rows = collect_rows(&rag_batches);
     assert_eq!(
         rag_rows,

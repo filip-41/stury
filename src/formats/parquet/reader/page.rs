@@ -14,8 +14,7 @@ use crate::model::columnar::{
 use super::super::ParquetError;
 use super::super::encoding::{
     DeltaBinaryPackedDecoder, DeltaByteArrayState, DeltaLengthByteArrayState, PlainDecoder,
-    RleDecoder, RleStreamState,
-    decode_byte_stream_split_range,
+    RleDecoder, RleStreamState, decode_byte_stream_split_range,
 };
 use super::super::prune::{ColumnMeta, format_uuid_rfc4122, is_uuid_col};
 use super::super::thrift::{

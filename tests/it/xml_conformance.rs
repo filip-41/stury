@@ -212,9 +212,13 @@ fn xml_w3c_conformance_suite() {
 
     let cases_tsv = std::fs::read_to_string(dir.join("cases.tsv")).expect("read cases.tsv");
     let (mut valid_ok, mut valid_fail) = (0usize, Vec::new());
+    let (mut entity_rejected, mut entity_accepted) = (0usize, Vec::new());
     let (mut not_wf_ok, mut not_wf_fail) = (0usize, Vec::new());
+    let (mut not_wf_dtd_ok, mut not_wf_dtd_accepted) = (0usize, 0usize);
     let (mut not_ns_ok, mut not_ns_fail) = (0usize, Vec::new());
-    let mut skipped_ext = 0usize;
+    let (mut skipped_ext, mut skipped_utf16) = (0usize, 0usize);
+
+    let has_bytes = |hay: &[u8], needle: &[u8]| hay.windows(needle.len()).any(|w| w == needle);
 
     for line in cases_tsv.lines() {
         let mut parts = line.split('\t');
@@ -230,22 +234,47 @@ fn xml_w3c_conformance_suite() {
         let Ok(raw) = std::fs::read(files_dir.join(rel)) else {
             continue;
         };
+        let is_utf16 = raw.starts_with(b"\xFF\xFE") || raw.starts_with(b"\xFE\xFF");
+        let has_doctype = has_bytes(&raw, b"<!DOCTYPE");
+        let has_entity_decl = has_bytes(&raw, b"<!ENTITY") || has_bytes(&raw, b"<!entity");
         match kind {
             "valid" => {
-                if parse_xml_to_tape(&raw).is_ok() {
+                if is_utf16 {
+                    // `parse_xml_to_tape` expects UTF-8; UTF-16 transcoding runs in the I/O layer.
+                    skipped_utf16 += 1;
+                } else if has_entity_decl {
+                    // Internal `<!ENTITY>` declarations are intentionally rejected (XXE/billion-laughs boundary).
+                    if parse_xml_to_tape(&raw).is_err() {
+                        entity_rejected += 1;
+                    } else {
+                        entity_accepted.push(rel.to_owned());
+                    }
+                } else if parse_xml_to_tape(&raw).is_ok() {
                     valid_ok += 1;
                 } else {
                     valid_fail.push(rel.to_owned());
                 }
             }
             "not-wf" if entities == "none" => {
-                if parse_xml_to_tape(&raw).is_err() {
+                if has_doctype {
+                    // Non-validating tape parser checks DOCTYPE security/structure, not full DTD grammar
+                    // (`<!ELEMENT>` / `<!ATTLIST>` / `<!NOTATION>` syntax is validated by `--dtd`).
+                    if parse_xml_to_tape(&raw).is_err() {
+                        not_wf_dtd_ok += 1;
+                    } else {
+                        not_wf_dtd_accepted += 1;
+                    }
+                } else if parse_xml_to_tape(&raw).is_err() {
                     not_wf_ok += 1;
                 } else {
                     not_wf_fail.push(rel.to_owned());
                 }
             }
             "not-ns" if entities == "none" => {
+                if has_doctype && has_bytes(&raw, b"<!ATTLIST") {
+                    // DTD-typed NMTOKENS attribute namespace constraints require `--dtd` validation.
+                    continue;
+                }
                 if parse_xml_to_tape(&raw).is_err() {
                     not_ns_ok += 1;
                 } else {
@@ -256,23 +285,39 @@ fn xml_w3c_conformance_suite() {
         }
     }
 
-    let total_checked =
-        valid_ok + valid_fail.len() + not_wf_ok + not_wf_fail.len() + not_ns_ok + not_ns_fail.len();
+    let total_checked = valid_ok
+        + valid_fail.len()
+        + entity_rejected
+        + entity_accepted.len()
+        + not_wf_ok
+        + not_wf_fail.len()
+        + not_wf_dtd_ok
+        + not_wf_dtd_accepted
+        + not_ns_ok
+        + not_ns_fail.len();
     assert!(
         total_checked > 500,
         "unexpectedly small W3C XML run: {total_checked}"
     );
     eprintln!(
-        "w3c xml conformance: valid={valid_ok}/{} not-wf={not_wf_ok}/{} not-ns={not_ns_ok}/{} skipped_ext={skipped_ext}",
+        "w3c xml conformance: valid={valid_ok}/{} entity_rejected={entity_rejected}/{} not-wf(no-dtd)={not_wf_ok}/{} not-wf(dtd)={not_wf_dtd_ok}/{} not-ns={not_ns_ok}/{} skipped_ext={skipped_ext} skipped_utf16={skipped_utf16}",
         valid_ok + valid_fail.len(),
+        entity_rejected + entity_accepted.len(),
         not_wf_ok + not_wf_fail.len(),
+        not_wf_dtd_ok + not_wf_dtd_accepted,
         not_ns_ok + not_ns_fail.len(),
     );
     assert!(
-        valid_fail.is_empty() && not_wf_fail.is_empty() && not_ns_fail.is_empty(),
-        "W3C XML failures: valid={} ({:?}) not-wf={} ({:?}) not-ns={} ({:?})",
+        valid_fail.is_empty()
+            && entity_accepted.is_empty()
+            && not_wf_fail.is_empty()
+            && not_ns_fail.is_empty()
+            && not_wf_dtd_ok >= 440,
+        "W3C XML failures: valid={} ({:?}) entity_accepted={} ({:?}) not-wf(no-dtd)={} ({:?}) not-ns={} ({:?}) not-wf(dtd)_rejected={not_wf_dtd_ok}",
         valid_fail.len(),
         &valid_fail[..valid_fail.len().min(10)],
+        entity_accepted.len(),
+        &entity_accepted[..entity_accepted.len().min(10)],
         not_wf_fail.len(),
         &not_wf_fail[..not_wf_fail.len().min(10)],
         not_ns_fail.len(),

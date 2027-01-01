@@ -617,7 +617,9 @@ impl DeltaByteArrayState {
         let sfx_bytes_end = sfx_bytes_start
             .checked_add(total_sfx)
             .filter(|&e| e <= page_buf.len())
-            .ok_or(ParquetError::Corrupt("DELTA_BYTE_ARRAY suffix bytes truncated"))?;
+            .ok_or(ParquetError::Corrupt(
+                "DELTA_BYTE_ARRAY suffix bytes truncated",
+            ))?;
         let sfx_all_ascii = page_buf[sfx_bytes_start..sfx_bytes_end].is_ascii();
         let needs_utf8_check = check_utf8 && !sfx_all_ascii;
 
@@ -640,9 +642,9 @@ impl DeltaByteArrayState {
                     "DELTA_BYTE_ARRAY prefix length exceeds previous value",
                 ));
             }
-            let val_len = pfx_len
-                .checked_add(sfx_len)
-                .ok_or(ParquetError::Corrupt("DELTA_BYTE_ARRAY value length overflow"))?;
+            let val_len = pfx_len.checked_add(sfx_len).ok_or(ParquetError::Corrupt(
+                "DELTA_BYTE_ARRAY value length overflow",
+            ))?;
             let new_total = data
                 .len()
                 .checked_add(val_len)
@@ -1099,10 +1101,7 @@ mod tests {
         st.skip(1).unwrap();
         st.read_views(3, |b| bufs.push(b), &mut views).unwrap();
         let got: Vec<&[u8]> = views.iter().map(|v| v.as_bytes(bufs.as_slice())).collect();
-        assert_eq!(
-            got,
-            vec![items[0], items[1], items[3], items[4], items[5]]
-        );
+        assert_eq!(got, vec![items[0], items[1], items[3], items[4], items[5]]);
 
         // Enforce max_page_bytes against prefix-amplification bombs.
         assert!(DeltaByteArrayState::new(&encoded, 0, items.len(), 32, true).is_err());

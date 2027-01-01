@@ -638,10 +638,7 @@ impl<'a> Binder<'a> {
             let eff = self.wrap_filtered_expr(filter.as_deref(), ord_eid, in_scope)?;
             let pi = push_agg_input(pre_exprs, pre_cols, "_agg_in", ai, eff, ord_ty.clone());
             return Ok(if lname == "percentile_cont" {
-                (
-                    AggOp::QuantileCont { col: pi, q: qv },
-                    LogicalType::Float64,
-                )
+                (AggOp::QuantileCont { col: pi, q: qv }, LogicalType::Float64)
             } else {
                 (
                     AggOp::QuantileDisc { col: pi, q: qv },

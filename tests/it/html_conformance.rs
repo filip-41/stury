@@ -1725,7 +1725,9 @@ fn html5lib_and_wpt_conformance() {
         let stury::model::columnar::ScalarValue::Struct(fields) = tape.to_scalar(0) else {
             panic!("expected JSON object in {}", path.display());
         };
-        let is_xml_violation = fields.iter().any(|(k, _)| k.as_ref() == "xmlViolationTests");
+        let is_xml_violation = fields
+            .iter()
+            .any(|(k, _)| k.as_ref() == "xmlViolationTests");
         let tests = fields
             .iter()
             .find(|(k, _)| k.as_ref() == "tests" || k.as_ref() == "xmlViolationTests")
@@ -1738,7 +1740,12 @@ fn html5lib_and_wpt_conformance() {
             let stury::model::columnar::ScalarValue::Struct(tfields) = tc else {
                 continue;
             };
-            let get = |k: &str| tfields.iter().find(|(fk, _)| fk.as_ref() == k).map(|(_, v)| v);
+            let get = |k: &str| {
+                tfields
+                    .iter()
+                    .find(|(fk, _)| fk.as_ref() == k)
+                    .map(|(_, v)| v)
+            };
             let input = match get("input") {
                 Some(stury::model::columnar::ScalarValue::Utf8(s)) => s.as_str(),
                 _ => "",
@@ -1756,9 +1763,7 @@ fn html5lib_and_wpt_conformance() {
                 tok_ok += 1;
                 continue;
             }
-            let expected = get("output")
-                .map(parse_expected_tokens)
-                .unwrap_or_default();
+            let expected = get("output").map(parse_expected_tokens).unwrap_or_default();
             let last_start_tag = match get("lastStartTag") {
                 Some(stury::model::columnar::ScalarValue::Utf8(s)) => Some(s.as_str()),
                 _ => None,
@@ -1804,7 +1809,12 @@ fn html5lib_and_wpt_conformance() {
         tok_unexpected.len(),
         tok_stale.len(),
         tok_unknown.len(),
-        tok_unexpected.iter().take(20).cloned().collect::<Vec<_>>().join("\n")
+        tok_unexpected
+            .iter()
+            .take(20)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n")
     );
 
     // 2. Official WPT html5lib tree-construction corpus (all *.dat files, 1,973 cases).

@@ -722,9 +722,8 @@ fn substitute_params(
                 }
             }
             Some(ExprNode::Call(
-                bi @ (BuiltinId::CurrentDate
-                | BuiltinId::CurrentTimestamp
-                | BuiltinId::CurrentTime),
+                bi
+                @ (BuiltinId::CurrentDate | BuiltinId::CurrentTimestamp | BuiltinId::CurrentTime),
                 _,
                 0,
             )) => {
@@ -2506,11 +2505,8 @@ impl ExecState<'_> {
         for (r_sid, r_schema, r_aggs) in branches {
             let (l_w, r_w) = (cur_schema.len(), r_schema.len());
             let (join_spec, l_open, r_open, r_offset) = if g_len > 0 {
-                let mut js = JoinSpec::new(
-                    JoinKind::Inner,
-                    (0..g_len).collect(),
-                    (0..g_len).collect(),
-                );
+                let mut js =
+                    JoinSpec::new(JoinKind::Inner, (0..g_len).collect(), (0..g_len).collect());
                 js.null_eq = vec![true; g_len];
                 (
                     js,
@@ -2579,11 +2575,7 @@ impl ExecState<'_> {
         ex.push(pa.lit_expr(ScalarValue::Int64(0)));
         let arena = Arc::new(pa);
         st.push_plain(move || {
-            Box::new(ProjectOp::from_arena(
-                (*arena).clone(),
-                ex.clone(),
-                dialect,
-            ))
+            Box::new(ProjectOp::from_arena((*arena).clone(), ex.clone(), dialect))
         });
         st.schema.push(LogicalType::Int64);
         (st, w)
@@ -2605,10 +2597,8 @@ impl ExecState<'_> {
             self.lower_open(plan, right, dag, dialect, false)?,
             dialect,
         );
-        let (l_st, l_w) = Self::append_const_zero_col(
-            self.lower_open(plan, left, dag, dialect, false)?,
-            dialect,
-        );
+        let (l_st, l_w) =
+            Self::append_const_zero_col(self.lower_open(plan, left, dag, dialect, false)?, dialect);
         let mut spec2 = spec.clone();
         (spec2.left_keys, spec2.right_keys, spec2.null_eq) = (vec![l_w], vec![r_w], vec![false]);
         let l_schema2 = l_st.schema.clone();
@@ -2618,7 +2608,8 @@ impl ExecState<'_> {
         } else if spec.kind == JoinKind::Mark {
             joined_schema.push(LogicalType::Bool);
         }
-        let build_sid = dag.commit_open(r_st, Sink::Custom(Arc::new(HashJoinBuildSink::new(spec2))));
+        let build_sid =
+            dag.commit_open(r_st, Sink::Custom(Arc::new(HashJoinBuildSink::new(spec2))));
         let mut out_st = Self::finish_hash_join_stage(
             dag,
             l_st,

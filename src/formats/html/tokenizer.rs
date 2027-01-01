@@ -738,8 +738,8 @@ impl<'a> Tokenizer<'a> {
                                         dt.force_quirks = true;
                                     } else {
                                         self.skip_ws();
-                                        in_bogus_after_sys = self.pos < self.src.len()
-                                            && self.src[self.pos] != b'>';
+                                        in_bogus_after_sys =
+                                            self.pos < self.src.len() && self.src[self.pos] != b'>';
                                     }
                                 } else {
                                     dt.force_quirks = true;
