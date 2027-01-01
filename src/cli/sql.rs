@@ -7,7 +7,7 @@ use std::io::{self, Write};
 use std::time::Instant;
 
 use stury::engine::EngineError;
-use stury::host::{Executor, IoError, MonotonicClock};
+use stury::host::{Clock, Executor, IoError, SystemClock};
 use stury::ops::query::{QueryEngine, QueryError, QueryPlan};
 
 use super::RunExit;
@@ -30,7 +30,7 @@ pub(crate) fn exec_plan(
     eng: &QueryEngine,
     plan: &QueryPlan,
     ex: &dyn Executor,
-    clock: &MonotonicClock,
+    clock: &dyn Clock,
     scalar: bool,
     sq_t0: Option<Instant>,
 ) -> Res {
@@ -142,7 +142,7 @@ pub(crate) fn run_sql(o: &CliOptions, cfg: Option<&ProjectConfig>) -> Res {
         &eng,
         &plan,
         ex.select(plen),
-        &MonotonicClock::new(),
+        &SystemClock::new(),
         false,
         None,
     )

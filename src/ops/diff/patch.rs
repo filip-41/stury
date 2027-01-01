@@ -12,8 +12,8 @@ use crate::model::cst::layout::{DelimitedFlow, EditError};
 use crate::model::cst::source::SourceBuf;
 use crate::model::cst::tree::{ChildId, NodeId};
 use crate::ops::diff::{
-    DEFAULT_MAX_DEPTH, DiffOp, DiffValue, PatchError, decode_pointer, from_tape_depth,
-    join_pointer, parse_json_value, parse_rfc6901_index, to_value_spec_depth,
+    DEFAULT_MAX_DEPTH, DiffOp, DiffValue, PatchError, decode_pointer, encode_pointer,
+    from_tape_depth, join_pointer, parse_json_value, parse_rfc6901_index, to_value_spec_depth,
 };
 use crate::ops::edit::{
     CommitResult, EditOptions, EditSession, EditStep, EditTarget, FormatId, driver_for_format,
@@ -128,10 +128,269 @@ pub fn apply_patch_cst(
     opts: EditOptions,
 ) -> Result<CommitResult, PatchError> {
     let mut session = EditSession::parse_encoded(src, None, format)?;
+    #[cfg(feature = "fmt-yaml")]
+    if format == FormatId::Yaml
+        && crate::formats::yaml::cst::document_nodes(session.tree()).len() > 1
+    {
+        return apply_patch_yaml_multi_doc(&session, ops, opts);
+    }
     session.set_comment_policy(opts.comment_policy);
     session.set_edit_anchors(opts.edit_anchors);
     apply_patch_to_session(&mut session, ops)?;
     Ok(session.commit(opts)?)
+}
+
+#[cfg(feature = "fmt-yaml")]
+fn render_yaml_doc_value(val: &DiffValue, opts: EditOptions) -> Result<Vec<u8>, PatchError> {
+    let spec = to_value_spec_depth(val, 0, DEFAULT_MAX_DEPTH)?;
+    let mut s = EditSession::parse_encoded(b"null\n", None, FormatId::Yaml)?;
+    s.set(EditTarget::Path(&[]), spec)?;
+    Ok(s.commit(opts)?.bytes)
+}
+
+#[cfg(feature = "fmt-yaml")]
+fn apply_patch_yaml_multi_doc(
+    initial: &EditSession,
+    ops: &[DiffOp],
+    opts: EditOptions,
+) -> Result<CommitResult, PatchError> {
+    use crate::formats::yaml::cst::{join_document_slices_encoded, split_document_slices};
+
+    let encoding = initial.tree().source().encoding();
+    let (mut slices, trailing) = split_document_slices(initial.tree());
+    let mut dropped = crate::model::facts::FactMask::NONE;
+    let mut unshared = Vec::new();
+    let popts = PatchOptions::default();
+
+    let encode_segs = |segs: &[String]| -> String {
+        let refs: Vec<&str> = segs.iter().map(String::as_str).collect();
+        encode_pointer(&refs)
+    };
+    let split_doc_ptr = |ptr: &str| -> Result<(Option<usize>, bool, String), PatchError> {
+        let segs = decode_pointer(ptr)?;
+        let Some(first) = segs.first() else {
+            return Ok((None, false, String::new()));
+        };
+        if first == "-" {
+            return Ok((None, true, encode_segs(&segs[1..])));
+        }
+        let idx = parse_rfc6901_index(first).ok_or_else(|| PatchError::InvalidTarget {
+            path: ptr.into(),
+            reason: "multi-document YAML patch paths must start with a document index (e.g. /0/..., /1/..., or /-)",
+        })?;
+        Ok((Some(idx), false, encode_segs(&segs[1..])))
+    };
+
+    let project_doc = |slice: &[u8]| -> Result<DiffValue, PatchError> {
+        let s = EditSession::parse_encoded(slice, None, FormatId::Yaml)?;
+        let (tape, _, _) = s.project_tape()?;
+        from_tape_depth(&tape, 0, 0, popts.max_depth).map_err(|()| PatchError::DepthExceeded)
+    };
+
+    let apply_sub_op = |slice: &mut Vec<u8>,
+                        sub_op: DiffOp,
+                        dropped: &mut crate::model::facts::FactMask,
+                        unshared: &mut Vec<crate::ops::edit::UnshareEvent>|
+     -> Result<(), PatchError> {
+        let mut s = EditSession::parse_encoded(slice, None, FormatId::Yaml)?;
+        s.set_comment_policy(opts.comment_policy);
+        s.set_edit_anchors(opts.edit_anchors);
+        apply_patch_to_session_with_options(&mut s, &[sub_op], &popts)?;
+        let c = s.commit(opts)?;
+        *slice = c.bytes;
+        *dropped |= c.dropped;
+        unshared.extend(c.unshared);
+        Ok(())
+    };
+
+    for op in ops {
+        match op {
+            DiffOp::Add { path, value } => {
+                let (idx_opt, is_dash, rest) = split_doc_ptr(path)?;
+                if rest.is_empty() {
+                    let rendered = render_yaml_doc_value(value, opts)?;
+                    if is_dash {
+                        slices.push(rendered);
+                    } else if let Some(idx) = idx_opt {
+                        if idx > slices.len() {
+                            return Err(PatchError::IndexOutOfBounds {
+                                path: path.clone(),
+                            });
+                        }
+                        slices.insert(idx, rendered);
+                    } else {
+                        return Err(PatchError::InvalidTarget {
+                            path: path.clone(),
+                            reason: "cannot replace entire multi-document YAML stream via empty pointer",
+                        });
+                    }
+                } else {
+                    let idx = idx_opt.ok_or_else(|| not_found(path))?;
+                    let slice = slices.get_mut(idx).ok_or_else(|| not_found(path))?;
+                    apply_sub_op(
+                        slice,
+                        DiffOp::Add {
+                            path: rest,
+                            value: value.clone(),
+                        },
+                        &mut dropped,
+                        &mut unshared,
+                    )?;
+                }
+            }
+            DiffOp::Remove { path } => {
+                let (idx_opt, _, rest) = split_doc_ptr(path)?;
+                let idx = idx_opt.ok_or_else(|| not_found(path))?;
+                if idx >= slices.len() {
+                    return Err(not_found(path));
+                }
+                if rest.is_empty() {
+                    slices.remove(idx);
+                } else {
+                    apply_sub_op(
+                        &mut slices[idx],
+                        DiffOp::Remove { path: rest },
+                        &mut dropped,
+                        &mut unshared,
+                    )?;
+                }
+            }
+            DiffOp::Replace {
+                path,
+                value,
+                old_value,
+            } => {
+                let (idx_opt, _, rest) = split_doc_ptr(path)?;
+                let idx = idx_opt.ok_or_else(|| not_found(path))?;
+                if idx >= slices.len() {
+                    return Err(not_found(path));
+                }
+                if rest.is_empty() {
+                    slices[idx] = render_yaml_doc_value(value, opts)?;
+                } else {
+                    apply_sub_op(
+                        &mut slices[idx],
+                        DiffOp::Replace {
+                            path: rest,
+                            value: value.clone(),
+                            old_value: old_value.clone(),
+                        },
+                        &mut dropped,
+                        &mut unshared,
+                    )?;
+                }
+            }
+            DiffOp::Test { path, value } => {
+                let (idx_opt, _, rest) = split_doc_ptr(path)?;
+                let idx = idx_opt.ok_or_else(|| not_found(path))?;
+                let slice = slices.get(idx).ok_or_else(|| not_found(path))?;
+                if rest.is_empty() {
+                    let cur = project_doc(slice)?;
+                    if !cur.semantically_eq(value) {
+                        return Err(PatchError::TestFailed { path: path.clone() });
+                    }
+                } else {
+                    let mut s = EditSession::parse_encoded(slice, None, FormatId::Yaml)?;
+                    apply_patch_to_session_with_options(
+                        &mut s,
+                        &[DiffOp::Test {
+                            path: rest,
+                            value: value.clone(),
+                        }],
+                        &popts,
+                    )?;
+                }
+            }
+            DiffOp::Copy { from, path } | DiffOp::Move { from, path } => {
+                if matches!(op, DiffOp::Move { .. })
+                    && path.starts_with(from.as_str())
+                    && path.as_bytes().get(from.len()) == Some(&b'/')
+                {
+                    return Err(PatchError::InvalidTarget {
+                        path: path.clone(),
+                        reason: "cannot move a value into a proper child of itself",
+                    });
+                }
+                let (f_idx_opt, _, f_rest) = split_doc_ptr(from)?;
+                let f_idx = f_idx_opt.ok_or_else(|| not_found(from))?;
+                let f_slice = slices.get(f_idx).ok_or_else(|| not_found(from))?;
+                let val = {
+                    let doc_val = project_doc(f_slice)?;
+                    if f_rest.is_empty() {
+                        doc_val
+                    } else {
+                        let f_segs = decode_pointer(&f_rest)?;
+                        let mut cur = &doc_val;
+                        for seg in &f_segs {
+                            cur = match cur {
+                                DiffValue::Object(es) => es
+                                    .iter()
+                                    .rev()
+                                    .find(|(k, _)| k == seg)
+                                    .map(|(_, v)| v)
+                                    .ok_or_else(|| not_found(from))?,
+                                DiffValue::Array(items) => {
+                                    let i = parse_rfc6901_index(seg)
+                                        .ok_or_else(|| not_found(from))?;
+                                    items.get(i).ok_or_else(|| not_found(from))?
+                                }
+                                _ => return Err(not_found(from)),
+                            };
+                        }
+                        cur.clone()
+                    }
+                };
+                if matches!(op, DiffOp::Move { .. }) {
+                    if f_rest.is_empty() {
+                        slices.remove(f_idx);
+                    } else {
+                        apply_sub_op(
+                            &mut slices[f_idx],
+                            DiffOp::Remove { path: f_rest },
+                            &mut dropped,
+                            &mut unshared,
+                        )?;
+                    }
+                }
+                let (t_idx_opt, is_dash, t_rest) = split_doc_ptr(path)?;
+                if t_rest.is_empty() {
+                    let rendered = render_yaml_doc_value(&val, opts)?;
+                    if is_dash {
+                        slices.push(rendered);
+                    } else if let Some(idx) = t_idx_opt {
+                        if idx > slices.len() {
+                            return Err(PatchError::IndexOutOfBounds {
+                                path: path.clone(),
+                            });
+                        }
+                        slices.insert(idx, rendered);
+                    } else {
+                        return Err(not_found(path));
+                    }
+                } else {
+                    let idx = t_idx_opt.ok_or_else(|| not_found(path))?;
+                    let slice = slices.get_mut(idx).ok_or_else(|| not_found(path))?;
+                    apply_sub_op(
+                        slice,
+                        DiffOp::Add {
+                            path: t_rest,
+                            value: val,
+                        },
+                        &mut dropped,
+                        &mut unshared,
+                    )?;
+                }
+            }
+        }
+    }
+
+    Ok(CommitResult {
+        bytes: join_document_slices_encoded(&slices, &trailing, encoding),
+        edits: Vec::new(),
+        dropped,
+        unshared,
+        encoding,
+    })
 }
 
 #[inline]

@@ -407,20 +407,22 @@ impl ContainerHashIndex {
         seed: u64,
         key_at: F,
     ) -> Self {
-        Self::build_by(count, seed, key_at)
+        Self::build_by(count, seed, true, key_at)
     }
 
     /// Builds an open-addressed hash index for `count` children from arbitrary byte-slice keys.
+    /// When `last_wins` is `true`, duplicate keys resolve to the last child; otherwise the first.
     #[must_use]
     pub(crate) fn build_by<K: AsRef<[u8]>, F: FnMut(usize) -> Option<K>>(
         count: usize,
         seed: u64,
+        last_wins: bool,
         mut key_at: F,
     ) -> Self {
         let cap = count.saturating_mul(2).next_power_of_two().max(16);
         let (mask, mut slots, mut len) = (cap - 1, vec![Self::EMPTY; cap], 0usize);
-        for idx in 0..count {
-            let Some(key) = key_at(idx) else { continue };
+        let mut insert_one = |idx: usize| {
+            let Some(key) = key_at(idx) else { return };
             let h = hash_bytes(key.as_ref(), seed);
             let mut pos = (h as usize) & mask;
             while slots[pos].child_idx != u32::MAX {
@@ -431,6 +433,15 @@ impl ContainerHashIndex {
                 child_idx: idx as u32,
             };
             len += 1;
+        };
+        if last_wins {
+            for idx in (0..count).rev() {
+                insert_one(idx);
+            }
+        } else {
+            for idx in 0..count {
+                insert_one(idx);
+            }
         }
         Self { seed, slots, len }
     }
@@ -443,7 +454,7 @@ impl ContainerHashIndex {
         fn is_empty(&self) -> bool = self.len == 0;
     );
 
-    /// Finds the first matching child index for `key`.
+    /// Finds the last matching child index for `key` (matching last-wins reader semantics).
     #[inline]
     #[must_use]
     pub(crate) fn find<'a, F: FnMut(usize) -> Option<&'a [u8]>>(
@@ -454,7 +465,7 @@ impl ContainerHashIndex {
         self.find_by(key, key_at)
     }
 
-    /// Finds the first matching child index for `key` using arbitrary byte-slice keys.
+    /// Finds the last matching child index for `key` using arbitrary byte-slice keys.
     #[must_use]
     pub(crate) fn find_by<K: AsRef<[u8]>, F: FnMut(usize) -> Option<K>>(
         &self,
@@ -810,15 +821,20 @@ impl CstTree {
         key: &[u8],
         key_of: F,
     ) -> Option<usize> {
+        let last_wins = key_kind != IndexKeyKind::ElementName;
         let child_len = self.children_of(container).len();
         let entry = (child_len > CONTAINER_INDEX_THRESHOLD)
             .then(|| self.container_indices.remove(&(container, key_kind)))
             .flatten();
         let Some(entry) = entry else {
-            let found = self
-                .children_of(container)
-                .iter()
-                .position(|&c| key_of(self, c).is_some_and(|k| k.as_ref() == key));
+            let kids = self.children_of(container);
+            let found = if last_wins {
+                kids.iter()
+                    .rposition(|&c| key_of(self, c).is_some_and(|k| k.as_ref() == key))
+            } else {
+                kids.iter()
+                    .position(|&c| key_of(self, c).is_some_and(|k| k.as_ref() == key))
+            };
             if child_len > CONTAINER_INDEX_THRESHOLD {
                 self.container_indices
                     .insert((container, key_kind), ContainerIndexEntry::SeenOnce);
@@ -827,7 +843,7 @@ impl CstTree {
         };
         let table = match entry {
             ContainerIndexEntry::SeenOnce => {
-                ContainerHashIndex::build_by(child_len, self.index_seed, |i| {
+                ContainerHashIndex::build_by(child_len, self.index_seed, last_wins, |i| {
                     key_of(self, self.children_of(container)[i])
                 })
             }

@@ -640,17 +640,82 @@ impl<'a> Parser<'a> {
                 }
                 (TableFactor::Table(name, path, false), false)
             };
-            let (alias, col_aliases) = if allows_cols {
+            let is_postfix_piv =
+                (p.is_kw("pivot") || p.is_kw("unpivot")) && p.peek(1).kind == Tok::LParen;
+            let (alias, col_aliases) = if is_postfix_piv {
+                (None, Vec::new())
+            } else if allows_cols {
                 p.parse_optional_table_alias()?
             } else {
                 (p.parse_optional_alias()?, Vec::new())
             };
-            Ok(TableRef::Factor {
+            let mut cur = TableRef::Factor {
                 kind,
                 alias,
                 col_aliases,
                 offset,
-            })
+            };
+            // SQL-standard / Snowflake / DuckDB postfix table-modifier `tbl PIVOT (...)` / `UNPIVOT (...)`.
+            while (p.is_kw("pivot") || p.is_kw("unpivot")) && p.peek(1).kind == Tok::LParen {
+                let mod_off = p.offset();
+                if p.eat_kw("pivot") {
+                    let (aggs, on_expr, in_values) = p.in_parens(|q| {
+                        let aggs = q.parse_comma_list(|r| {
+                            let e = r.parse_expr(0)?;
+                            let alias = if r.is_kw("for") {
+                                None
+                            } else {
+                                r.parse_optional_alias()?
+                            };
+                            Ok((e, alias))
+                        })?;
+                        q.expect_kw("for")?;
+                        let on_expr = q.parse_expr(31)?;
+                        q.expect_kw("in")?;
+                        let in_values = q.parse_paren_list(Self::parse_literal_value)?;
+                        Ok((aggs, on_expr, in_values))
+                    })?;
+                    let post_alias = p.parse_optional_alias()?;
+                    cur = TableRef::Factor {
+                        kind: TableFactor::Pivot(Box::new(PivotStmt {
+                            input: cur,
+                            on_expr,
+                            in_values,
+                            aggs,
+                            group_by: Vec::new(),
+                            offset: mod_off,
+                        })),
+                        alias: post_alias,
+                        col_aliases: Vec::new(),
+                        offset: mod_off,
+                    };
+                } else {
+                    p.pos += 1; // consume `unpivot`
+                    let (value_col, name_col, on_cols) = p.in_parens(|q| {
+                        let (val_col, _) = q.parse_ident()?;
+                        q.expect_kw("for")?;
+                        let (nm_col, _) = q.parse_ident()?;
+                        q.expect_kw("in")?;
+                        let cols = q.parse_paren_list(|r| Ok(r.parse_ident()?.0))?;
+                        Ok((val_col, nm_col, cols))
+                    })?;
+                    let post_alias = p.parse_optional_alias()?;
+                    cur = TableRef::Factor {
+                        kind: TableFactor::Unpivot(Box::new(UnpivotStmt {
+                            input: cur,
+                            on_cols,
+                            name_col,
+                            value_col,
+                            include_nulls: false,
+                            offset: mod_off,
+                        })),
+                        alias: post_alias,
+                        col_aliases: Vec::new(),
+                        offset: mod_off,
+                    };
+                }
+            }
+            Ok(cur)
         })
     }
 

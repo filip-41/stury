@@ -34,6 +34,7 @@
       "facts_policy": { "enum": ["preserve", "drop", "strict", "warn"] },
       "report": { "enum": ["lines", "json", "sarif", "github", "gitlab", "junit"] }
     }},
+    "pipeline": { "type": "object" },
     "rules": { "type": "array", "items": {
       "type": "object", "required": ["files"], "additionalProperties": false, "properties": {
         "files": { "type": "array", "minItems": 1, "items": { "type": "string" } },

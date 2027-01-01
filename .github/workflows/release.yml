@@ -680,11 +680,16 @@ jobs:
         run: |
           set -euo pipefail
           python3 tools/packages.py cli-wheels dist dist
+      - name: Generate CycloneDX SBOM (.cdx.json)
+        run: |
+          set -euo pipefail
+          ver="${VERSION#v}"
+          python3 tools/ci/gen_sbom.py --version "$ver" --out "dist/stury-${ver}.cdx.json"
       - name: Generate combined SHA256SUMS.txt
         run: |
           set -euo pipefail
           bash tools/ci/write_sha256.sh --out dist/SHA256SUMS.txt \
-            dist/*.tar.gz dist/*.tgz dist/*.zip dist/*.deb dist/*.rpm dist/*.apk dist/*.wasm dist/*.whl
+            dist/*.tar.gz dist/*.tgz dist/*.zip dist/*.deb dist/*.rpm dist/*.apk dist/*.wasm dist/*.whl dist/*.cdx.json
           cat dist/SHA256SUMS.txt
       - name: Attest build provenance (SLSA)
         uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
@@ -698,6 +703,7 @@ jobs:
             dist/*.apk
             dist/*.wasm
             dist/*.whl
+            dist/*.cdx.json
       - name: Create draft GitHub Release
         if: startsWith(needs.passed.outputs.ref, 'refs/tags/v')
         run: |

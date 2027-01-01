@@ -871,7 +871,8 @@ impl JqVm<'_, '_, '_, '_, '_> {
         let work = core::cell::Cell::new(0usize);
         let limits = make_limits(self.cfg, self.s.st.steps, self.hooks.cancel, Some(&work));
         let mut benv = BuiltinEnv {
-            now_secs: self.hooks.clock.map_or(0.0, |c| c.now_ns() as f64 / 1e9),
+            now_secs: self.hooks.clock.map_or(0.0, |c| c.wall_ns() as f64 / 1e9),
+            uuid_seed: self.hooks.uuid_seed,
             module_meta: &self.prog.module_meta,
             modulemeta_hook: self.hooks.modulemeta_hook,
             json_parse: self.hooks.json_parse,
@@ -929,7 +930,15 @@ impl JqVm<'_, '_, '_, '_, '_> {
         let work = core::cell::Cell::new(0usize);
         let limits = make_limits(self.cfg, self.s.st.steps, self.hooks.cancel, Some(&work));
         let out = match bid {
-            Some(id) => eval_sq_builtin_id(id, sq_args, self.prog, self.store, self.hooks, limits),
+            Some(id) => eval_sq_builtin_id(
+                id,
+                sq_args,
+                self.prog,
+                self.store,
+                self.hooks,
+                &mut self.s.uuid_counter,
+                limits,
+            ),
             None => Err(alloc::format!(
                 "unknown sq builtin '{}'",
                 self.key_str(imm32)

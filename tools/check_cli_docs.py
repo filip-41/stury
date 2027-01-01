@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import pathlib
 import re
 import subprocess
@@ -103,6 +104,7 @@ def main() -> int:
         "outline",
         "anonymize",
         "synth",
+        "pipeline",
         "schema",
         "config",
         "db",
@@ -359,6 +361,17 @@ def main() -> int:
         for label, cmd_args, stdin_data, rc, want in checks:
             run_cmd(bin_path, label, cmd_args, stdin_data=stdin_data, expect_rc=rc, expect_substr=want)
             print(f"  ok  {label}")
+
+        # 2b. Verify `stury config schema` matches published docs/schemas/stury.schema.json.
+        cli_schema_raw = run_cmd(bin_path, "config schema", ["config", "schema"])
+        doc_schema_path = REPO_ROOT / "docs/schemas/stury.schema.json"
+        cli_schema = json.loads(cli_schema_raw)
+        doc_schema = json.loads(doc_schema_path.read_text(encoding="utf-8"))
+        if cli_schema != doc_schema:
+            raise AssertionError(
+                "docs/schemas/stury.schema.json is out of sync with `stury config schema`"
+            )
+        print("  ok  config schema == docs/schemas/stury.schema.json")
 
         # 3. Smoke `stury db` workflow (init, import, export, status, verify, index, compact).
         db_dir = tmp / "smoke.dbsty"

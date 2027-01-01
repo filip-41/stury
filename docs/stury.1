@@ -721,6 +721,11 @@ Deterministic synthetic data generation from JSON Schema, privacy\-aware
 \fBSTSP\fR sketch profiles, or sampled data (parallel order\-preserving
 morsels).
 .TP
+.B pipeline
+Execute zero\-serialization in\-process declarative data pipelines
+(\fBquery\fR, \fBanonymize\fR, \fBcheck\fR stages) from a spec file or
+\fB[pipeline.<name>]\fR section in \fBstury.toml\fR.
+.TP
 .B db
 Manage embedded ACID/MVCC \fB.dbsty/\fR databases: \fBinit\fR, \fBimport\fR,
 \fBexport\fR, \fBsearch\fR, \fBget\fR, \fBdelete\fR, \fBdrop\fR,
@@ -756,7 +761,7 @@ Generate shell completions for \fBbash\fR, \fBzsh\fR, \fBfish\fR,
 .B help
 Show focused help for any subcommand or topic (\fBvalidate\fR, \fBcheck\fR,
 \fBedit\fR, \fBpatch\fR, \fBrewrite\fR, \fBfmt\fR, \fBdiff\fR, \fBmerge\fR,
-\fBinspect\fR, \fBoutline\fR, \fBanonymize\fR, \fBsynth\fR, \fBconfig\fR,
+\fBinspect\fR, \fBoutline\fR, \fBanonymize\fR, \fBsynth\fR, \fBpipeline\fR, \fBconfig\fR,
 \fBdb\fR, \fBschema\fR, \fBrepl\fR, \fBfollow\fR, \fBserve\fR, \fBmcp\fR,
 \fBlsp\fR, \fBcompletions\fR, \fBformats\fR, \fBlanguages\fR, \fBjq\fR,
 \fBsq\fR, \fBsql\fR, \fBjsonpath\fR, \fBxpath\fR, \fBcss\fR, \fBpeg\fR,

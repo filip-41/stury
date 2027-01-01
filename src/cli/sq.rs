@@ -9,7 +9,7 @@ use std::time::Instant;
 
 use stury::engine::EngineError;
 use stury::engine::vm::{JqSession, SqHostHook, ValueHandle, VmStore};
-use stury::host::{IoError, MonotonicClock};
+use stury::host::{IoError, SystemClock, os_seed};
 use stury::lang::sq::{CompiledSq, SqProgramMode, SqWrapMode};
 use stury::model::TreeTape;
 use stury::model::columnar::ScalarValue;
@@ -76,7 +76,7 @@ struct SqPrep {
     pt: Option<PrimaryTable>,
     has_db_tables: bool,
     paths: Vec<String>,
-    clock: MonotonicClock,
+    clock: SystemClock,
     c: CompiledSq,
 }
 
@@ -85,7 +85,7 @@ fn sq_ro<'a>(
     file: &'a str,
     refs: &'a [&'a str],
     ld: &'a SqLoader,
-    ck: &'a MonotonicClock,
+    ck: &'a SystemClock,
 ) -> SqRunOptions<'a> {
     let mut ro = SqRunOptions::default();
     ro.compile.file_name = file;
@@ -100,6 +100,7 @@ fn sq_ro<'a>(
     }
     ro.max_mem_bytes = o.max_memory.unwrap_or(DEFAULT_CLI_VM_MAX_MEM_BYTES);
     ro.clock = Some(ck);
+    ro.uuid_seed = os_seed();
     ro.cancel = Some(cancel::token());
     ro
 }
@@ -148,7 +149,7 @@ impl SqPrep {
             .into_iter()
             .chain(resolve_library_paths(&o.lib_paths))
             .collect();
-        let (clock, ld) = (MonotonicClock::new(), SqLoader);
+        let (clock, ld) = (SystemClock::new(), SqLoader);
         let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
         let mut ro = sq_ro(o, lbl, &refs, &ld, &clock);
         ro.compile.wrap_mode = wrap;

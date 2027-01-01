@@ -31,6 +31,7 @@ use super::{
 
 pub(crate) struct BuiltinEnv<'a> {
     pub now_secs: f64,
+    pub uuid_seed: u64,
     pub module_meta: &'a [(String, String)],
     pub modulemeta_hook: Option<ModuleMetaHook<'a>>,
     pub json_parse: Option<&'a dyn JsonParseHook>,
@@ -302,6 +303,7 @@ pub(crate) fn eval_native_builtin_id(
         (Op::JQ_BI_UUID_V4 | Op::JQ_BI_UUID_V7, 0) => eval_uuid(
             id == Op::JQ_BI_UUID_V7,
             env.now_secs,
+            env.uuid_seed,
             env.uuid_counter,
             store,
         ),
@@ -473,13 +475,23 @@ fn eval_keys(input: VH, sorted: bool, store: &mut VmStore<'_>) -> Result<VH, Str
     }
 }
 
-fn eval_uuid(is_v7: bool, now_secs: f64, ctr: &mut u64, store: &mut VmStore<'_>) -> VH {
+fn eval_uuid(
+    is_v7: bool,
+    now_secs: f64,
+    seed: u64,
+    ctr: &mut u64,
+    store: &mut VmStore<'_>,
+) -> VH {
     *ctr = ctr.wrapping_add(1);
     let mut b = [0u8; 16];
-    b[..8].copy_from_slice(&mix64(*ctr).to_be_bytes());
-    b[8..].copy_from_slice(
-        &mix64(ctr.wrapping_mul(0x517C_C1B7_2722_0A95) ^ 0xA5A5_5A5A).to_be_bytes(),
+    let lo = mix64(*ctr ^ seed);
+    let hi = mix64(
+        ctr.wrapping_mul(0x517C_C1B7_2722_0A95)
+            ^ seed.rotate_left(17)
+            ^ 0xA5A5_5A5A,
     );
+    b[..8].copy_from_slice(&lo.to_be_bytes());
+    b[8..].copy_from_slice(&hi.to_be_bytes());
     if is_v7 {
         b[..6].copy_from_slice(&((now_secs * 1000.0).max(0.0) as u64).to_be_bytes()[2..]);
     }

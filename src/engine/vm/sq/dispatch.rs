@@ -81,6 +81,7 @@ pub(crate) fn eval_sq_builtin_id(
     prog: &JqProgram,
     store: &mut VmStore<'_>,
     hooks: &mut JqRuntimeHooks<'_>,
+    uuid_counter: &mut u64,
     limits: EvalLimits<'_>,
 ) -> Result<SqBuiltinOut, String> {
     let one = |v: VH| Ok(SqBuiltinOut::One(v));
@@ -517,7 +518,9 @@ pub(crate) fn eval_sq_builtin_id(
         Op::SQ_BI_TO_STRING..=Op::SQ_BI_DATE_PART => {
             types::eval_cast_time(id, args, c.st, limits).map(SqBuiltinOut::One)
         }
-        Op::SQ_BI_BASE32_ENCODE..=Op::SQ_BI_IP_IN_CIDR => eval_extra_codec_net(id, &mut c, hooks),
+        Op::SQ_BI_BASE32_ENCODE..=Op::SQ_BI_IP_IN_CIDR => {
+            eval_extra_codec_net(id, &mut c, hooks, uuid_counter)
+        }
         Op::SQ_BI_MATCHES => one(VH::from_bool(
             args[1]
                 .as_pattern()
@@ -720,6 +723,7 @@ fn eval_extra_codec_net(
     id: u16,
     c: &mut Cx<'_, '_>,
     hooks: &JqRuntimeHooks<'_>,
+    uuid_counter: &mut u64,
 ) -> Result<SqBuiltinOut, String> {
     let one = |v: VH| Ok(SqBuiltinOut::One(v));
     match id {
@@ -760,11 +764,20 @@ fn eval_extra_codec_net(
         Op::SQ_BI_UUID_V7 => {
             let ms = hooks
                 .clock
-                .map_or(1_700_000_000_000u64, |ck| ck.now_ns() / 1_000_000);
-            let seed = ms.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (hooks.input_line_number as u64);
+                .map_or(1_700_000_000_000u64, |ck| ck.wall_ns() / 1_000_000);
+            *uuid_counter = uuid_counter.wrapping_add(1);
+            let mut z = ms.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                ^ hooks.uuid_seed
+                ^ uuid_counter.wrapping_mul(0x517C_C1B7_2722_0A95)
+                ^ (hooks.input_line_number as u64).rotate_left(13);
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            let h1 = z ^ (z >> 31);
+            let h2 = (h1 ^ hooks.uuid_seed.rotate_left(19) ^ *uuid_counter)
+                .wrapping_mul(0x9e37_79b9_7f4a_7c15);
             let mut r = [0u8; 10];
-            r[..8].copy_from_slice(&seed.to_le_bytes());
-            (r[8], r[9]) = ((seed >> 16) as u8, (seed >> 24) as u8);
+            r[..8].copy_from_slice(&h1.to_le_bytes());
+            (r[8], r[9]) = ((h2 >> 16) as u8, (h2 >> 24) as u8);
             c.so(uuid_v7_string(ms, r).as_bytes())
         }
         Op::SQ_BI_PARSE_URL => {

@@ -23,6 +23,8 @@ use crate::model::write::WriteError;
 pub use atoms::Namespace;
 #[doc(hidden)]
 pub use atoms::is_void_element;
+#[doc(hidden)]
+pub use tokenizer::{TestHtmlToken, tokenize_for_test};
 pub use edit::{
     AttrQuote, ByteSpan, HtmlChildSpec, HtmlCommitResult, HtmlEditError, HtmlEditor, HtmlInsertPos,
     HtmlNodeId,

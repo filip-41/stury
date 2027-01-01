@@ -1301,6 +1301,7 @@ impl QueryEngine {
         let mut next_input_reborrow = hooks.next_input.as_deref_mut().map(ReborrowInput);
         let mut scoped = JqRuntimeHooks {
             clock: hooks.clock,
+            uuid_seed: hooks.uuid_seed,
             cancel: hooks.cancel,
             env: core::mem::take(&mut hooks.env),
             vars: core::mem::take(&mut hooks.vars),

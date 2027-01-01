@@ -37,7 +37,7 @@ playground/files/users.ndjson:3: /age: [type] type
 playground/files/users.ndjson:3: <root>: [required] required
 ```
 
-Schema violations exit `1`. When you map schemas in `stury.toml`, plain `stury check` runs the matching schema check automatically.
+Schema violations exit `1`. When you map schemas in `stury.toml`, `stury check .` (or `stury check <dir|file...>`) runs the matching schema check automatically.
 
 ### 3. Custom policy rules (`stury check --sq`)
 
@@ -400,7 +400,7 @@ Available hook IDs:
 - `stury-fmt`: runs `stury fmt -i` to rewrite files in place.
 - `stury-fmt-check`: runs `stury fmt --check` for read-only formatting checks.
 - `stury-schema`: runs `stury check` (pass `--schema PATH` in `args` or configure `[[rules]]`).
-- `stury-edit-check`: runs `stury edit --check` (pass an edit filter or `-f` script in `args`).
+- `stury-edit-check`: manual-stage hook running `stury edit --check` (requires `args`, e.g. `args: ['.version = "2"']` or `args: ['-f', 'rules.sq']`, and `stages: [pre-commit]` to run automatically).
 
 The default hooks build `stury` with Cargo (`language: rust`). If `stury` is already installed on your machine via Homebrew, Nix, GitHub Releases, or `cargo install stury`, use the zero-compile system variants instead: `stury-check-system`, `stury-fmt-check-system`, `stury-fmt-system`, `stury-schema-system`, and `stury-edit-check-system`.
 

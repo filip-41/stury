@@ -479,6 +479,12 @@ define_builtins! {
     Encode = 111 => Binary : ["encode"],
     /// Decode raw UTF-8 bytes into a string (`decode(b)`) (`Utf8`).
     Decode = 112 => Utf8 : ["decode"],
+    /// Statement-stable UTC current date (`CURRENT_DATE`) (`Date32`).
+    CurrentDate = 113 => Date32 : ["current_date"],
+    /// Statement-stable UTC current timestamp (`CURRENT_TIMESTAMP` / `NOW()`) (`Timestamp64(us)`).
+    CurrentTimestamp = 114 => TsUs : ["current_timestamp", "now"],
+    /// Statement-stable UTC current time-of-day (`CURRENT_TIME`, `HH:MM:SS`) (`Utf8`).
+    CurrentTime = 115 => Utf8 : ["current_time"],
 }
 
 /// Binary operator for arithmetic, comparison, and boolean logic.

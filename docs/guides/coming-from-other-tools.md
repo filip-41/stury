@@ -59,7 +59,7 @@ And the same filter works on YAML, TOML, JSONC, CSV, Parquet, or CBOR because `s
 
 A few edge cases behave differently by design (see the full list in the [CLI reference](../cli.md#differences-from-jq-182)):
 
-- JSON input is strict RFC 8259 by default, so inputs that `jq` repairs (leading zeros like `01`, lone UTF-16 surrogates, or `NaN`/`Infinity` in `fromjson`) fail unless you pass `--from jsonc` or `--from json5`.
+- JSON input is strict RFC 8259 by default: leading decimal zeros (`01`) and lone UTF-16 surrogates are rejected across `json`, `jsonc`, and `json5`. Pass `--from jsonc` for comments and trailing commas, or `--from json5` for `NaN`/`Infinity`, hex numbers, single-quoted strings, and unquoted keys.
 - Integer arithmetic stays exact past `2^53` instead of rounding through IEEE 754 doubles (non-integer decimals still use standard IEEE 754 `f64`, with no `decNumber` arbitrary-precision decimal mode):
 
   ```sh
@@ -121,7 +121,7 @@ stury --sql 'SELECT o.id, u.name, o.amount FROM _ o JOIN users u ON o.user_id = 
 (4 rows)
 ```
 
-`stury inspect` reads only headers and footers for Parquet, Arrow IPC, `.sty`, `.dbsty/`, XLSX, ODS, and CSV/TSV files, returning format, row counts, row groups, column types, and min/max statistics without scanning the file body.
+`stury inspect` reads only headers and footers in O(1) time without scanning file bodies: Parquet, Arrow IPC, ORC, Avro, `.sty`, `.dbsty/`, XLSX, and ODS return format, row counts, row groups/stripes, column types, and min/max statistics, while CSV/TSV returns the sniffed delimiter, quote/header settings, and inferred column types (without scanning the file to count rows).
 
 ## Coming from `xmllint` or `xmlstarlet`
 

@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use stury::formats::detect::sniff_bytes_with_eof;
 use stury::formats::dispatch::validate_bytes;
 use stury::formats::json as fjson;
-use stury::host::{CancelToken, FileReadAt, InlineExecutor, MonotonicClock, ReadAt};
+use stury::host::{CancelToken, FileReadAt, InlineExecutor, ReadAt, SystemClock, os_seed};
 use stury::model::columnar::ScalarValue as SV;
 use stury::model::format::{CapFlags as C, FormatId as F};
 use stury::model::write::WriteOptions;
@@ -82,6 +82,7 @@ const MAX_WORKSPACE_WALK_DEPTH: usize = 3;
 const SKIP_RESOURCE_DIRS: &[&str] = &["target", "node_modules"];
 const MCP_HELP_RESOURCE_TOPICS: &[&str] = &[
     "validate",
+    "check",
     "edit",
     "patch",
     "rewrite",
@@ -89,9 +90,14 @@ const MCP_HELP_RESOURCE_TOPICS: &[&str] = &[
     "diff",
     "merge",
     "inspect",
+    "outline",
+    "anonymize",
+    "synth",
+    "pipeline",
     "config",
     "db",
     "schema",
+    "lsp",
     "jq",
     "sq",
     "sql",
@@ -99,6 +105,9 @@ const MCP_HELP_RESOURCE_TOPICS: &[&str] = &[
     "xpath",
     "css",
     "peg",
+    "ci",
+    "streaming",
+    "joins",
     "exit-codes",
 ];
 #[cfg(unix)]
@@ -720,7 +729,7 @@ impl ServerState {
             }
             (c, false)
         };
-        let (mut eng, clk) = (make_engine(opts_ref), MonotonicClock::new());
+        let (mut eng, clk) = (make_engine(opts_ref), SystemClock::new());
         if lang == QueryLang::Sql {
             let (e2, _) =
                 super::glob::resolve_sql_globs(filter, eng, opts_ref, Some(&self.workspace_root))
@@ -991,9 +1000,10 @@ impl ServerState {
                 )
                 .map_err(|e| OpError::rt(e.message))
             } else {
-                let clk = MonotonicClock::new();
+                let clk = SystemClock::new();
                 let mut ro = SqRunOptions {
                     clock: Some(&clk),
+                    uuid_seed: os_seed(),
                     cancel: Some(tok),
                     ..Default::default()
                 };
@@ -1635,7 +1645,7 @@ fn op_db_query(
     let (qe, plan) = qe
         .compile_sql_with_params(sql, &params)
         .map_err(OpError::rt)?;
-    let clk = MonotonicClock::new();
+    let clk = SystemClock::new();
     let res = qe
         .execute(&plan, &InlineExecutor, tok, &clk)
         .map_err(OpError::rt)?;

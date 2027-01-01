@@ -1318,10 +1318,11 @@ fn scalar_projector_lookup_and_cross_spec_edge_cases() {
     );
     assert!(f1.is_some_and(|f| f.mask().contains(FactMask::COMMENT)));
 
-    // First-match key lookup on `a: 1\n"a": 2\n` targets `a: 1`, NOT `"a": 2`.
+    // Last-wins key lookup on `a: 1\n"a": 2\n` targets the winning occurrence `"a": 2`,
+    // matching YAML/JSON/jq read semantics.
     assert_eq!(
         edit_yaml("a: 1\n\"a\": 2\n", |s| s.set_k("a", ValueSpec::Int(9))),
-        "a: 9\n\"a\": 2\n"
+        "a: 1\n\"a\": 9\n"
     );
 
     // Synthetic Bool/Null project cleanly and non-string YAML keys convert to JSON with verify: true.

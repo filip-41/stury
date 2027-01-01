@@ -1916,3 +1916,89 @@ fn zstd_c_bulk_bounds_no_fcs_frame_to_expected_len_not_vec_capacity() {
         assert_eq!(out.as_ptr(), orig_ptr);
     }
 }
+
+#[test]
+fn hadoop_lz4_and_lzo_block_decompression() {
+    let wrap_hadoop = |uncomp_len: usize, subblocks: &[&[u8]]| -> Vec<u8> {
+        let mut h = Vec::new();
+        h.extend_from_slice(&(uncomp_len as u32).to_be_bytes());
+        for sub in subblocks {
+            h.extend_from_slice(&(sub.len() as u32).to_be_bytes());
+            h.extend_from_slice(sub);
+        }
+        h
+    };
+
+    // 1. Legacy Hadoop LZ4 block framing (multi-subblock).
+    let p1 = b"hello world hello world hello world 1234567890!";
+    let p2 = b"second subblock second subblock!";
+    let (mut z1, mut z2) = (Vec::new(), Vec::new());
+    compress_block(Codec::Lz4Raw, p1, &mut z1).unwrap();
+    compress_block(Codec::Lz4Raw, p2, &mut z2).unwrap();
+    let hadoop_lz4 = wrap_hadoop(p1.len() + p2.len(), &[&z1, &z2]);
+
+    let mut out = Vec::new();
+    decompress_block(Codec::HadoopLz4, &hadoop_lz4, p1.len() + p2.len(), &mut out, 4096).unwrap();
+    let mut want_lz4 = p1.to_vec();
+    want_lz4.extend_from_slice(p2);
+    assert_eq!(out, want_lz4);
+
+    // 2. Hadoop LZO: initial >17 literal run (`t = 17 + 6 = 23`), M2 match, EOS.
+    let lzo_m2: &[u8] = &[
+        23, b'a', b'b', b'c', b'd', b'e', b'f', // 6 literals -> "abcdef"
+        0xB4, 0x00, // M2: len=(5+1)=6, dist=1+5+0=6 -> "abcdef"
+        0x11, 0x00, 0x00, // EOS
+    ];
+    let h_m2 = wrap_hadoop(12, &[lzo_m2]);
+    decompress_block(Codec::Lzo, &h_m2, 12, &mut out, 4096).unwrap();
+    assert_eq!(out, b"abcdefabcdef");
+
+    // 3. LZO1X starting with `src[0] < 16` (4-byte literal run `t = 1` -> `1 + 3 = 4`),
+    // followed by M3 match (len=5 -> `0x20 | 3 = 0x23`, dist=4 -> `b0 = 3<<2 | 1 = 0x0D` with trail=1),
+    // literal `'Z'`, short M1 match (dist=1, len=2 -> `t = 0x00`, `next = 0x00`, trail=0),
+    // then extended `t = 0x00` literal run (1 + 15 + 3 = 19 bytes) and EOS.
+    let mut lzo_full: Vec<u8> = vec![
+        0x01, b'A', b'B', b'C', b'D', // initial t<16: 4 literals -> "ABCD"
+        0x23, 0x0D, 0x00, b'Z', // M3: len=3+2=5, dist=1+3=4 -> "ABCDA", trail=1 -> "Z"
+        0x00, 0x00, // AfterShortLiteral M1: dist=1, len=2 -> "ZZ", trail=0
+        0x00, 0x01, // NeedLiteralOrMatch t=0: ext(15+1)+3 = 19 literals
+    ];
+    lzo_full.extend_from_slice(b"0123456789abcdefghi");
+    lzo_full.extend_from_slice(&[0x11, 0x00, 0x00]); // EOS
+    let want_full = b"ABCDABCDAZZZ0123456789abcdefghi";
+    let h_full = wrap_hadoop(want_full.len(), &[&lzo_full]);
+    decompress_block(Codec::Lzo, &h_full, want_full.len(), &mut out, 4096).unwrap();
+    assert_eq!(out, want_full);
+
+    // 4. LZO1X long M1 after >=4 literals (dist = 2049, len = 3, trail = 0) + M4 match (dist = 0x4000, len = 3).
+    let mut lzo_m1_m4 = vec![0x00];
+    // 16384 literals = 15 + 64*255 + 46 + 3 = 16384 -> 64 zero bytes + 46.
+    lzo_m1_m4.extend(core::iter::repeat_n(0u8, 64));
+    lzo_m1_m4.push(46);
+    let mut base_16k = vec![b'x'; 16_384];
+    base_16k[0..3].copy_from_slice(b"M4!");
+    base_16k[16_384 - 2049..16_384 - 2046].copy_from_slice(b"M1!");
+    lzo_m1_m4.extend_from_slice(&base_16k);
+    // AfterLongLiteral M1: dist = 1 + 0x0800 = 2049, len = 3, trail = 0 (`t = 0x00, next = 0x00`).
+    lzo_m1_m4.extend_from_slice(&[0x00, 0x00]);
+    // Now out.len() = 16387; M4 dist = 0x4000 + 3 = 16387 -> points to index 0 ("M4!"), len = 1 + 2 = 3, trail = 0.
+    lzo_m1_m4.extend_from_slice(&[0x11, 0x0C, 0x00]);
+    lzo_m1_m4.extend_from_slice(&[0x11, 0x00, 0x00]); // EOS
+    let mut want_m1_m4 = base_16k;
+    want_m1_m4.extend_from_slice(b"M1!M4!");
+    let h_m1_m4 = wrap_hadoop(want_m1_m4.len(), &[&lzo_m1_m4]);
+    decompress_block(Codec::Lzo, &h_m1_m4, want_m1_m4.len(), &mut out, 65_536).unwrap();
+    assert_eq!(out, want_m1_m4);
+
+    // 5. Cross-subblock dictionary isolation: subblock 2 must NOT read into subblock 1.
+    let bad_sub2: &[u8] = &[
+        18, b'z', // 1 literal ('z') -> AfterShortLiteral
+        0x04, 0x00, // M1: dist=2 (reaches into subblock 1!), len=2
+        0x11, 0x00, 0x00,
+    ];
+    let h_cross = wrap_hadoop(15, &[lzo_m2, bad_sub2]);
+    assert!(decompress_block(Codec::Lzo, &h_cross, 15, &mut out, 4096).is_err());
+
+    // 6. Truncated LZO fails cleanly without panic.
+    assert!(decompress_block(Codec::Lzo, &h_m2[..h_m2.len() - 2], 12, &mut out, 4096).is_err());
+}

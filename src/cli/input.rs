@@ -1401,8 +1401,7 @@ pub(crate) fn cross_dialect_hint(o: &CliOptions, src: &str, current: QueryLang) 
     }
     if current == QueryLang::Jq {
         let t = src.trim();
-        if !o.files.is_empty()
-            && !t.is_empty()
+        if !t.is_empty()
             && t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
         {
             const SUBS: &[&str] = &[
@@ -1412,8 +1411,13 @@ pub(crate) fn cross_dialect_hint(o: &CliOptions, src: &str, current: QueryLang) 
                 "edit",
                 "diff",
                 "patch",
+                "rewrite",
                 "merge",
                 "inspect",
+                "outline",
+                "anonymize",
+                "synth",
+                "pipeline",
                 "schema",
                 "db",
                 "config",
@@ -1422,11 +1426,21 @@ pub(crate) fn cross_dialect_hint(o: &CliOptions, src: &str, current: QueryLang) 
                 "repl",
                 "serve",
                 "mcp",
+                "lsp",
             ];
             if let Some(sub) = stury::lang::did_you_mean(t, SUBS.iter().copied()) {
+                return Some(match o.files.first() {
+                    Some(f) => format!(
+                        "did you mean the '{sub}' subcommand (e.g. stury {sub} {f})?"
+                    ),
+                    None => format!(
+                        "did you mean the '{sub}' subcommand (e.g. stury {sub} --help)?"
+                    ),
+                });
+            }
+            if !o.files.is_empty() {
                 return Some(format!(
-                    "did you mean the '{sub}' subcommand (e.g. stury {sub} {})?",
-                    o.files[0]
+                    "'{t}' is not a recognized subcommand (run 'stury --help' for subcommands, or pass --jq if this is a jq filter)"
                 ));
             }
         }
@@ -1496,6 +1510,7 @@ pub(crate) fn resolve_filter(o: &CliOptions) -> Result<(String, String), E> {
 
 pub(crate) fn make_query_options(o: &CliOptions) -> QueryOptions {
     let mut qo = QueryOptions::default();
+    qo.engine.hash_seed = stury::host::os_seed();
     qo.sql.null_missing_columns = o.null_missing_columns;
     qo.xpath_ns = o.xpath_ns.clone();
     if let Some(d) = o.max_depth {
@@ -2169,9 +2184,11 @@ pub(crate) fn run_validate(o: &CliOptions, cfg: Option<&ProjectConfig>) -> Res {
         return Ok(ex);
     }
     if !o.null_input && o.files.is_empty() && io::stdin().is_terminal() {
-        return Err(E::usage(
-            "stury: validate/check requires input file(s) or piped stdin",
-        ));
+        let mut err = E::usage("stury: validate/check requires input file(s) or piped stdin");
+        if cfg.is_some() {
+            err = err.with_hint("pass '.' to check the current directory using stury.toml rules");
+        }
+        return Err(err);
     }
     if o.explicit_lang {
         return Err(E::usage(format!(

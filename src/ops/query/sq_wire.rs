@@ -80,6 +80,8 @@ pub struct SqRunOptions<'a> {
     pub extra_inputs: Vec<ScalarValue>,
     /// Optional explicit clock for `uuid_v7` / timestamps.
     pub clock: Option<&'a dyn Clock>,
+    /// Optional per-run RNG seed mixed into `uuid_v4`/`uuid_v7` generation.
+    pub uuid_seed: u64,
     /// Optional cooperative cancellation token.
     pub cancel: Option<&'a dyn CancelToken>,
     /// Optional parallel [`Executor`] used for vectorized [`crate::ir::PlanArena`] fast paths.
@@ -104,6 +106,7 @@ impl Default for SqRunOptions<'_> {
             max_mem_bytes: 64 * 1024 * 1024,
             extra_inputs: Vec::new(),
             clock: None,
+            uuid_seed: 0,
             cancel: None,
             executor: None,
         }
@@ -432,6 +435,7 @@ impl QueryEngine {
         let mut hooks = JqRuntimeHooks {
             extra_inputs: if extra.is_empty() { vec![input] } else { extra },
             clock: opts.clock,
+            uuid_seed: opts.uuid_seed,
             cancel: opts.cancel,
             json_parse: default_json_parse_hook(),
             sq_host: Some(host),
@@ -461,6 +465,7 @@ impl QueryEngine {
         let mut hooks = JqRuntimeHooks {
             next_input: Some(next_input),
             clock: opts.clock,
+            uuid_seed: opts.uuid_seed,
             cancel: opts.cancel,
             json_parse: default_json_parse_hook(),
             sq_host: Some(host),
@@ -940,6 +945,30 @@ impl QueryEngine {
 
         let mut session = EditSession::parse_encoded(bytes, None, format)
             .map_err(|e| sq_rt_err("document parse error", e))?;
+        #[cfg(feature = "fmt-yaml")]
+        if format == FormatId::Yaml
+            && crate::formats::yaml::cst::document_nodes(session.tree()).len() > 1
+        {
+            use crate::formats::yaml::cst::{join_document_slices_encoded, split_document_slices};
+            let encoding = session.tree().source().encoding();
+            let (slices, trailing) = split_document_slices(session.tree());
+            let mut out_slices = Vec::with_capacity(slices.len());
+            let mut dropped = crate::model::facts::FactMask::NONE;
+            let mut unshared = Vec::new();
+            for slice in &slices {
+                let c = self.update_compiled_doc_sq(compiled, slice, FormatId::Yaml, edit_opts, opts)?;
+                out_slices.push(c.bytes);
+                dropped |= c.dropped;
+                unshared.extend(c.unshared);
+            }
+            return Ok(CommitResult {
+                bytes: join_document_slices_encoded(&out_slices, &trailing, encoding),
+                edits: Vec::new(),
+                dropped,
+                unshared,
+                encoding,
+            });
+        }
         session.set_comment_policy(edit_opts.comment_policy);
         session.set_edit_anchors(edit_opts.edit_anchors);
         let (ordered, prov) = {
@@ -1106,6 +1135,7 @@ impl QueryEngine {
                 .map(|s| s as &mut dyn crate::engine::vm::JqInputSource),
             doc_index,
             clock: opts.clock,
+            uuid_seed: opts.uuid_seed,
             cancel: opts.cancel,
             embed_hook: Some(&mut embed_hook),
             json_parse: default_json_parse_hook(),

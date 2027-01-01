@@ -9,7 +9,7 @@ use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::time::Duration;
 
-use stury::host::{ByteWrite, MonotonicClock};
+use stury::host::{ByteWrite, SystemClock};
 use stury::model::columnar::ScalarValue;
 use stury::model::format::FormatId as F;
 use stury::model::write::WriteError;
@@ -432,7 +432,7 @@ pub(crate) fn run_follow(o: &CliOptions) -> Res {
     let (mut out, eng, clock, mut events_emitted, mut csv_header) = (
         OutWriter::for_options(o)?,
         QueryEngine::new(),
-        MonotonicClock::new(),
+        SystemClock::new(),
         0u64,
         None,
     );

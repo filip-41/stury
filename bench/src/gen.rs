@@ -122,6 +122,209 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     s
 }
 
+/// Generates opt-in deterministic 2M–10M large-scale analytical fixtures under `<fixtures_dir>/scale/`:
+/// - `table_2m.csv` (2,000,000 rows: `id,region,cat,amount`)
+/// - `table_10m.parquet` (10,000,000 rows, Snappy: `id,dim_int,dim_str,region,amount`)
+/// - `dim_500k_int.parquet` (500,000 integer-key dimension rows)
+/// - `dim_500k_str.parquet` (500,000 string-key dimension rows)
+/// - `dim_6_str.parquet` (6-row region dimension table)
+pub fn materialize_scale_fixtures(fixtures_dir: &Path, force: bool) -> Result<(), String> {
+    use std::io::{BufWriter, Write as _};
+
+    let scale_dir = fixtures_dir.join("scale");
+    fs::create_dir_all(&scale_dir).map_err(|e| format!("mkdir {}: {e}", scale_dir.display()))?;
+    const REGIONS: &[&str] = &["na", "eu", "apac", "latam", "mea", "anz"];
+    const CATS: &[&str] = &["books", "tech", "home", "food", "wear", "toys", "sport", "auto"];
+
+    let write_pq = |path: &Path,
+                    names: &[&str],
+                    schema: &[LogicalType],
+                    batches: &[VectorBatch<'static>]|
+     -> Result<(), String> {
+        let mut out = Vec::new();
+        let mut pw = ParquetBatchWriter::with_options(ParquetWriteOptions {
+            compression: CompressionCodec::Snappy,
+            ..ParquetWriteOptions::default()
+        })
+        .map_err(|e| format!("parquet init {}: {e}", path.display()))?;
+        pw.begin(names, schema, &mut out)
+            .map_err(|e| format!("parquet begin {}: {e}", path.display()))?;
+        for b in batches {
+            pw.write_batch(b, &mut out)
+                .map_err(|e| format!("parquet write {}: {e}", path.display()))?;
+        }
+        pw.finish(&mut out)
+            .map_err(|e| format!("parquet finish {}: {e}", path.display()))?;
+        fs::write(path, out).map_err(|e| format!("write {}: {e}", path.display()))
+    };
+
+    let make_str_col = |vals: &[String]| -> ColumnVector<'static> {
+        let mut backing = Vec::new();
+        let mut views = Vec::with_capacity(vals.len());
+        let mut has_outline = false;
+        for s in vals {
+            let b = s.as_bytes();
+            if b.len() <= 12 {
+                views.push(StringView::new_inline(b));
+            } else {
+                let off = backing.len() as u32;
+                backing.extend_from_slice(b);
+                views.push(StringView::new_outline(b, 0, off));
+                has_outline = true;
+            }
+        }
+        let mut buffers = BufferBackingList::new();
+        if has_outline {
+            let _ = buffers.push(BufferBacking::from_vec(backing));
+        }
+        ColumnVector::new(LogicalType::Utf8, ColumnData::StringView { views, buffers })
+    };
+
+    // 1. table_2m.csv
+    let csv_path = scale_dir.join("table_2m.csv");
+    if force || !csv_path.exists() {
+        eprintln!("[scale] generating {} (2,000,000 rows)...", csv_path.display());
+        let f = fs::File::create(&csv_path).map_err(|e| format!("create csv: {e}"))?;
+        let mut w = BufWriter::with_capacity(1 << 20, f);
+        writeln!(w, "id,region,cat,amount").map_err(|e| e.to_string())?;
+        let mut rng = Rng::new(0x5CA1_E002_0000_0001);
+        for id in 0..2_000_000u64 {
+            let r = rng.pick(REGIONS);
+            let c = rng.pick(CATS);
+            let amt = ((rng.next_u64() % 100_000) as f64) * 0.01;
+            writeln!(w, "{id},{r},{c},{amt:.2}").map_err(|e| e.to_string())?;
+        }
+        w.flush().map_err(|e| e.to_string())?;
+    }
+
+    // 2. dim_6_str.parquet
+    let dim6_path = scale_dir.join("dim_6_str.parquet");
+    if force || !dim6_path.exists() {
+        eprintln!("[scale] generating {}...", dim6_path.display());
+        let keys: Vec<String> = REGIONS.iter().map(|s| (*s).to_owned()).collect();
+        let mult: Vec<f64> = vec![1.0, 1.1, 0.95, 1.05, 0.9, 1.15];
+        let batch = VectorBatch::dense(
+            vec![
+                make_str_col(&keys),
+                ColumnVector::new(LogicalType::Float64, ColumnData::FlatF64(mult)),
+            ],
+            REGIONS.len(),
+            0,
+        );
+        write_pq(
+            &dim6_path,
+            &["region", "mult"],
+            &[LogicalType::Utf8, LogicalType::Float64],
+            &[batch],
+        )?;
+    }
+
+    // 3. dim_500k_int.parquet & dim_500k_str.parquet
+    let dim_int_path = scale_dir.join("dim_500k_int.parquet");
+    let dim_str_path = scale_dir.join("dim_500k_str.parquet");
+    if force || !dim_int_path.exists() || !dim_str_path.exists() {
+        eprintln!("[scale] generating 500k dimension parquet tables...");
+        let mut int_batches = Vec::new();
+        let mut str_batches = Vec::new();
+        const CHUNK: usize = 50_000;
+        for (seq, base) in (0..500_000usize).step_by(CHUNK).enumerate() {
+            let ids: Vec<i64> = (base..base + CHUNK).map(|x| x as i64).collect();
+            let strs: Vec<String> = (base..base + CHUNK).map(|x| format!("k_{x:07}")).collect();
+            let weights: Vec<f64> = (base..base + CHUNK)
+                .map(|x| 1.0 + ((x % 100) as f64) * 0.01)
+                .collect();
+            int_batches.push(VectorBatch::dense(
+                vec![
+                    ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(ids)),
+                    ColumnVector::new(LogicalType::Float64, ColumnData::FlatF64(weights.clone())),
+                ],
+                CHUNK,
+                seq as u64,
+            ));
+            str_batches.push(VectorBatch::dense(
+                vec![
+                    make_str_col(&strs),
+                    ColumnVector::new(LogicalType::Float64, ColumnData::FlatF64(weights)),
+                ],
+                CHUNK,
+                seq as u64,
+            ));
+        }
+        write_pq(
+            &dim_int_path,
+            &["dim_int", "weight"],
+            &[LogicalType::Int64, LogicalType::Float64],
+            &int_batches,
+        )?;
+        write_pq(
+            &dim_str_path,
+            &["dim_str", "weight"],
+            &[LogicalType::Utf8, LogicalType::Float64],
+            &str_batches,
+        )?;
+    }
+
+    // 4. table_10m.parquet (streamed row-group batches of 100k rows)
+    let pq10_path = scale_dir.join("table_10m.parquet");
+    if force || !pq10_path.exists() {
+        eprintln!("[scale] generating {} (10,000,000 rows)...", pq10_path.display());
+        let mut out = Vec::new();
+        let mut pw = ParquetBatchWriter::with_options(ParquetWriteOptions {
+            compression: CompressionCodec::Snappy,
+            ..ParquetWriteOptions::default()
+        })
+        .map_err(|e| format!("parquet init 10m: {e}"))?;
+        pw.begin(
+            &["id", "dim_int", "dim_str", "region", "amount"],
+            &[
+                LogicalType::Int64,
+                LogicalType::Int64,
+                LogicalType::Utf8,
+                LogicalType::Utf8,
+                LogicalType::Float64,
+            ],
+            &mut out,
+        )
+        .map_err(|e| format!("parquet begin 10m: {e}"))?;
+        let mut rng = Rng::new(0x5CA1_E010_0000_0001);
+        const CHUNK: usize = 100_000;
+        for (seq, base) in (0..10_000_000usize).step_by(CHUNK).enumerate() {
+            let mut ids = Vec::with_capacity(CHUNK);
+            let mut dints = Vec::with_capacity(CHUNK);
+            let mut dstrs = Vec::with_capacity(CHUNK);
+            let mut regs = Vec::with_capacity(CHUNK);
+            let mut amts = Vec::with_capacity(CHUNK);
+            for i in 0..CHUNK {
+                ids.push((base + i) as i64);
+                let dk = (rng.next_u64() % 500_000) as i64;
+                dints.push(dk);
+                dstrs.push(format!("k_{dk:07}"));
+                regs.push(rng.pick(REGIONS).to_owned());
+                amts.push(((rng.next_u64() % 100_000) as f64) * 0.01);
+            }
+            let batch = VectorBatch::dense(
+                vec![
+                    ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(ids)),
+                    ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(dints)),
+                    make_str_col(&dstrs),
+                    make_str_col(&regs),
+                    ColumnVector::new(LogicalType::Float64, ColumnData::FlatF64(amts)),
+                ],
+                CHUNK,
+                seq as u64,
+            );
+            pw.write_batch(&batch, &mut out)
+                .map_err(|e| format!("parquet write 10m: {e}"))?;
+        }
+        pw.finish(&mut out)
+            .map_err(|e| format!("parquet finish 10m: {e}"))?;
+        fs::write(&pq10_path, out).map_err(|e| format!("write 10m: {e}"))?;
+    }
+
+    println!("scale fixtures ready in {}", scale_dir.display());
+    Ok(())
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub struct FixtureOpts {
     pub check_only: bool,

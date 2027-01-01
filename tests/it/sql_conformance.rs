@@ -5305,3 +5305,122 @@ fn sql_under_interval_join_and_null_propagation() {
         &[vec![bval(true), bval(false), bval(true), nil(), bval(true)]],
     );
 }
+
+#[test]
+fn sql_current_time_within_group_postfix_pivot_and_pipelined_multi_distinct_cross_join() {
+    use stury::host::{InlineExecutor, NeverCancel, SystemClock};
+
+    let eng = engine_one(
+        "t",
+        [
+            ("g", LogicalType::Utf8),
+            ("a", LogicalType::Int64),
+            ("b", LogicalType::Utf8),
+            ("v", LogicalType::Int64),
+        ],
+        &[
+            vec![txt("x"), int(1), txt("p"), int(10)],
+            vec![txt("x"), int(1), txt("q"), int(20)],
+            vec![txt("x"), int(2), txt("p"), int(30)],
+            vec![txt("y"), int(3), txt("r"), int(40)],
+            vec![txt("y"), int(3), txt("r"), int(50)],
+        ],
+    );
+
+    // 1. Bare CURRENT_DATE / CURRENT_TIMESTAMP / CURRENT_TIME and NOW() with SystemClock.
+    let clk = SystemClock::new();
+    let plan = eng
+        .compile_sql("SELECT CURRENT_DATE, CURRENT_TIMESTAMP, CURRENT_TIME, NOW()")
+        .unwrap();
+    let res = eng
+        .execute(&plan, &InlineExecutor, &NeverCancel, &clk)
+        .unwrap();
+    assert_eq!(res.row_count(), 1);
+    let r0 = &res.rows()[0];
+    assert!(matches!(r0[0], ScalarValue::Date32(d) if d > 19_000), "{r0:?}");
+    assert!(
+        matches!(r0[1], ScalarValue::Timestamp64 { ticks, .. } if ticks > 1_700_000_000_000_000),
+        "{r0:?}"
+    );
+    assert!(matches!(&r0[2], ScalarValue::Utf8(s) if s.len() == 8), "{r0:?}");
+    assert_eq!(r0[1], r0[3], "CURRENT_TIMESTAMP and NOW() must match in statement");
+
+    // 2. WITHIN GROUP (ORDER BY ...) for percentile_cont, percentile_disc, string_agg.
+    let wg = eng
+        .query_sql_serial(
+            "SELECT g, percentile_cont(0.5) WITHIN GROUP (ORDER BY v) AS med, percentile_disc(0.5) WITHIN GROUP (ORDER BY v DESC) AS pdesc, string_agg(b, '-') WITHIN GROUP (ORDER BY v DESC) AS bs FROM t GROUP BY g ORDER BY g",
+        )
+        .unwrap();
+    assert_eq!(
+        wg.rows(),
+        vec![
+            vec![txt("x"), ScalarValue::Float64(20.0), int(20), txt("p-q-p")],
+            vec![txt("y"), ScalarValue::Float64(45.0), int(50), txt("r-r")],
+        ]
+    );
+
+    // 3. Postfix table-modifier PIVOT & UNPIVOT.
+    let dec = |v: i128| ScalarValue::Decimal128 {
+        value: v,
+        precision: 38,
+        scale: 0,
+    };
+    let piv = eng
+        .query_sql_serial(
+            "SELECT g, p, q FROM (SELECT g, b, v FROM t) PIVOT (SUM(v) FOR b IN ('p', 'q')) ORDER BY g",
+        )
+        .unwrap();
+    assert_eq!(
+        piv.rows(),
+        vec![
+            vec![txt("x"), dec(40), dec(20)],
+            vec![txt("y"), nil(), nil()],
+        ]
+    );
+    let unpiv = eng
+        .query_sql_serial(
+            "SELECT g, k, val FROM (SELECT g, p, q FROM (SELECT g, b, v FROM t) PIVOT (SUM(v) FOR b IN ('p', 'q'))) UNPIVOT (val FOR k IN (p, q)) ORDER BY g, k",
+        )
+        .unwrap();
+    assert_eq!(
+        unpiv.rows(),
+        vec![
+            vec![txt("x"), txt("p"), dec(40)],
+            vec![txt("x"), txt("q"), dec(20)],
+        ]
+    );
+
+    // 4. Multi-column & mixed DISTINCT aggregates (grouped and ungrouped) on pipelined DAG.
+    let md_grp = eng
+        .query_sql_serial(
+            "SELECT g, COUNT(DISTINCT a), COUNT(DISTINCT b), SUM(v) FROM t GROUP BY g ORDER BY g",
+        )
+        .unwrap();
+    assert_eq!(
+        md_grp.rows(),
+        vec![
+            vec![txt("x"), int(2), int(2), dec(60)],
+            vec![txt("y"), int(1), int(1), dec(90)],
+        ]
+    );
+    let md_ungrp = eng
+        .query_sql_serial("SELECT COUNT(DISTINCT a), COUNT(DISTINCT b), SUM(v) FROM t")
+        .unwrap();
+    assert_eq!(md_ungrp.rows(), vec![vec![int(3), int(3), dec(150)]]);
+
+    // 5. Keyless CROSS JOIN on pipelined DAG.
+    let cj = eng
+        .query_sql_serial(
+            "SELECT l.g, r.g FROM (SELECT DISTINCT g FROM t) l CROSS JOIN (SELECT DISTINCT g FROM t) r ORDER BY 1, 2",
+        )
+        .unwrap();
+    assert_eq!(
+        cj.rows(),
+        vec![
+            vec![txt("x"), txt("x")],
+            vec![txt("x"), txt("y")],
+            vec![txt("y"), txt("x")],
+            vec![txt("y"), txt("y")],
+        ]
+    );
+}

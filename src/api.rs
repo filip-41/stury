@@ -289,6 +289,7 @@ macro_rules! err_from {
 const fn edit_kind(e: &EditError) -> ErrorKind {
     match e {
         EditError::SyntaxError
+        | EditError::ForbiddenXmlEntity
         | EditError::Limit(crate::model::cst::CstLimitError::InvalidUtf8) => ErrorKind::Syntax,
         EditError::Limit(_) => ErrorKind::LimitExceeded,
         _ => ErrorKind::Edit,

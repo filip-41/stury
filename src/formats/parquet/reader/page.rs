@@ -13,7 +13,8 @@ use crate::model::columnar::{
 
 use super::super::ParquetError;
 use super::super::encoding::{
-    DeltaBinaryPackedDecoder, DeltaLengthByteArrayState, PlainDecoder, RleDecoder, RleStreamState,
+    DeltaBinaryPackedDecoder, DeltaByteArrayState, DeltaLengthByteArrayState, PlainDecoder,
+    RleDecoder, RleStreamState,
     decode_byte_stream_split_range,
 };
 use super::super::prune::{ColumnMeta, format_uuid_rfc4122, is_uuid_col};
@@ -263,6 +264,15 @@ pub(super) fn build_active_page_values(
                 meta.logical_type == LogicalType::Utf8,
             )?),
         ),
+        Encoding::DeltaByteArray if meta.physical_type == PhysicalType::ByteArray => {
+            Ok(ActivePageValues::DeltaByteArray(DeltaByteArrayState::new(
+                page_buf.as_slice(),
+                values_start,
+                num_rows,
+                ctx.max_page_bytes,
+                meta.logical_type == LogicalType::Utf8,
+            )?))
+        }
         Encoding::ByteStreamSplit => {
             let width = byte_stream_split_width(meta)?;
             if !values_slice.len().is_multiple_of(width) {
@@ -364,6 +374,7 @@ pub(super) enum ActivePageValues {
         idx: usize,
     },
     DeltaLengthByteArray(DeltaLengthByteArrayState),
+    DeltaByteArray(DeltaByteArrayState),
     ByteStreamSplit {
         values_start: usize,
         width: usize,
@@ -415,13 +426,9 @@ pub(super) fn load_page_buf(
         CompressionCodec::Lz4Raw => Codec::Lz4Raw,
         CompressionCodec::Gzip => Codec::Gzip,
         CompressionCodec::Zstd => Codec::Zstd,
-        CompressionCodec::Lzo => return Err(ParquetError::Unsupported("LZO unsupported")),
+        CompressionCodec::Lzo => Codec::Lzo,
+        CompressionCodec::Lz4 => Codec::HadoopLz4,
         CompressionCodec::Brotli => return Err(ParquetError::Unsupported("BROTLI unsupported")),
-        CompressionCodec::Lz4 => {
-            return Err(ParquetError::Unsupported(
-                "legacy Hadoop LZ4 unsupported (use LZ4_RAW)",
-            ));
-        }
     };
     ctx.decompressor
         .decompress_block(io_codec, src, uncomp_len, &mut buf, ctx.max_page_bytes)?;
@@ -591,7 +598,7 @@ fn validate_plain_dict_count(
                 ))
             };
         }
-        PhysicalType::Int96 => return Err(ParquetError::Unsupported("INT96 unsupported")),
+        PhysicalType::Int96 => 12,
         PhysicalType::Int32 | PhysicalType::Float | PhysicalType::ByteArray => 4,
         PhysicalType::Int64 | PhysicalType::Double => 8,
         PhysicalType::FixedLenByteArray => require_flba_len(
@@ -1125,7 +1132,7 @@ pub(super) fn skip_rows_in_page(
                 PhysicalType::FixedLenByteArray => {
                     dec.skip_fixed(non_null, require_flba_len(meta, None)?)?
                 }
-                PhysicalType::Int96 => return Err(ParquetError::Unsupported("INT96 unsupported")),
+                PhysicalType::Int96 => dec.skip_fixed(non_null, 12)?,
                 PhysicalType::Boolean => unreachable!(),
             }
             *byte_pos += dec.byte_pos();
@@ -1152,6 +1159,7 @@ pub(super) fn skip_rows_in_page(
                 .ok_or(ParquetError::Corrupt("DELTA_BINARY_PACKED skip OOB"))?;
         }
         ActivePageValues::DeltaLengthByteArray(st) => st.skip(non_null)?,
+        ActivePageValues::DeltaByteArray(st) => st.skip(non_null)?,
         ActivePageValues::ByteStreamSplit {
             total_values, idx, ..
         } => {
@@ -1238,6 +1246,7 @@ pub(super) fn decode_plain_non_null(
         (ColumnData::FlatI64(v), PhysicalType::Int64) => {
             dec.read_fixed(n, v, "PLAIN i64 length overflow", i64::from_le_bytes)?
         }
+        (ColumnData::FlatI64(v), PhysicalType::Int96) => dec.read_int96_nanos(n, v)?,
         (ColumnData::FlatU64(v), PhysicalType::Int64) => {
             dec.read_fixed(n, v, "PLAIN u64 length overflow", u64::from_le_bytes)?
         }
@@ -1516,6 +1525,12 @@ pub(super) fn decode_page_values_chunk(
                     0
                 };
                 st.read_views(valid_count, ap.page_buf.as_slice(), buf_idx, views)?;
+            }
+            ActivePageValues::DeltaByteArray(st) => {
+                let ColumnData::StringView { views, buffers } = &mut out_col.data else {
+                    return Err(ParquetError::Corrupt("bad vector for DELTA_BYTE_ARRAY"));
+                };
+                st.read_views(valid_count, |b| buffers.push(b), views)?;
             }
             ActivePageValues::ByteStreamSplit {
                 values_start,

@@ -398,6 +398,17 @@ impl<'a> Parser<'a> {
             self.expect(Tok::RParen, "')'")?;
         }
         self.parse_opt_null_treatment(&mut null_treatment)?;
+        if self.is_kw("within") && self.peek_is_kw(1, "group") {
+            if order_by.is_some() {
+                return Err(self.err_here(
+                    "cannot specify both inner ORDER BY and WITHIN GROUP (ORDER BY ...)",
+                ));
+            }
+            self.pos += 2;
+            order_by = Some(Box::new(CallOrderBy(
+                self.in_parens(|p| p.parse_order_by())?,
+            )));
+        }
         let filter = self
             .eat_kw("filter")
             .then(|| {

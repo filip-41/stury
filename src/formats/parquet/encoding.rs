@@ -5,6 +5,7 @@
 //! `PLAIN` fixed/variable-length decoders emitting zero-copy [`StringView`]s and
 //! `DELTA_LENGTH_BYTE_ARRAY`.
 
+use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::model::columnar::StringView;
@@ -203,6 +204,34 @@ impl<'a> PlainDecoder<'a> {
         let (chunks, _) = bytes.as_chunks::<W>();
         for &chunk in chunks {
             out.push(f(chunk));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn read_int96_nanos(
+        &mut self,
+        n: usize,
+        out: &mut Vec<i64>,
+    ) -> Result<(), ParquetError> {
+        const JULIAN_UNIX_EPOCH: i128 = 2_440_588;
+        const NANOS_PER_DAY: i128 = 86_400_000_000_000;
+        let bytes = self.take(
+            n.checked_mul(12)
+                .ok_or(ParquetError::Corrupt("PLAIN INT96 length overflow"))?,
+        )?;
+        out.reserve(n);
+        let (chunks, _) = bytes.as_chunks::<12>();
+        for b in chunks {
+            let nanos_of_day = u64::from_le_bytes(b[0..8].try_into().unwrap()) as i128;
+            let julian_day = u32::from_le_bytes(b[8..12].try_into().unwrap()) as i128;
+            let total_ns = (julian_day - JULIAN_UNIX_EPOCH)
+                .checked_mul(NANOS_PER_DAY)
+                .and_then(|d| d.checked_add(nanos_of_day))
+                .and_then(|ns| i64::try_from(ns).ok())
+                .ok_or(ParquetError::Corrupt(
+                    "INT96 timestamp overflows i64 nanoseconds",
+                ))?;
+            out.push(total_ns);
         }
         Ok(())
     }
@@ -508,6 +537,186 @@ impl DeltaLengthByteArrayState {
             self.byte_offset += self.lengths[self.idx] as usize;
             self.idx += 1;
         }
+        Ok(())
+    }
+}
+
+/// Decoded `DELTA_BYTE_ARRAY` (incremental prefix-compressed byte array) page cursor.
+/// Reconstructs all values once into a single bounded `BufferBacking` (enforcing `max_page_bytes`
+/// against prefix-amplification bombs) and hands out O(1) `StringView`s.
+#[derive(Debug, Clone)]
+pub(crate) struct DeltaByteArrayState {
+    backing: crate::model::columnar::BufferBacking<'static>,
+    offsets: Vec<u32>,
+    idx: usize,
+    has_outline: bool,
+}
+
+impl DeltaByteArrayState {
+    pub(crate) fn new(
+        page_buf: &[u8],
+        values_start: usize,
+        max_values: usize,
+        max_page_bytes: usize,
+        check_utf8: bool,
+    ) -> Result<Self, ParquetError> {
+        if values_start >= page_buf.len() {
+            return Ok(Self {
+                backing: crate::model::columnar::BufferBacking::from_vec(Vec::new()),
+                offsets: vec![0],
+                idx: 0,
+                has_outline: false,
+            });
+        }
+        let mut pfx_dec = DeltaBinaryPackedDecoder::new(&page_buf[values_start..])?;
+        let count = pfx_dec.remaining_values();
+        if count > max_values {
+            return Err(ParquetError::Corrupt(
+                "DELTA_BYTE_ARRAY value count exceeds page num_rows",
+            ));
+        }
+        if count.saturating_mul(3 * core::mem::size_of::<u32>()) > max_page_bytes {
+            return Err(ParquetError::OutOfMemory);
+        }
+        let mut prefixes: Vec<u32> = Vec::new();
+        prefixes
+            .try_reserve_exact(count)
+            .map_err(|_| ParquetError::OutOfMemory)?;
+        for _ in 0..count {
+            let v = pfx_dec.next_i64()?;
+            let p = u32::try_from(v)
+                .map_err(|_| ParquetError::Corrupt("negative DELTA_BYTE_ARRAY prefix length"))?;
+            prefixes.push(p);
+        }
+        let sfx_start = values_start + pfx_dec.consumed_bytes();
+        let mut sfx_len_dec = DeltaBinaryPackedDecoder::new(
+            page_buf
+                .get(sfx_start..)
+                .ok_or(ParquetError::Corrupt("DELTA_BYTE_ARRAY missing suffixes"))?,
+        )?;
+        if sfx_len_dec.remaining_values() != count {
+            return Err(ParquetError::Corrupt(
+                "DELTA_BYTE_ARRAY prefix/suffix count mismatch",
+            ));
+        }
+        let mut sfx_lens: Vec<u32> = Vec::new();
+        sfx_lens
+            .try_reserve_exact(count)
+            .map_err(|_| ParquetError::OutOfMemory)?;
+        let mut total_sfx = 0usize;
+        for _ in 0..count {
+            let v = sfx_len_dec.next_i64()?;
+            let l = u32::try_from(v)
+                .map_err(|_| ParquetError::Corrupt("negative DELTA_BYTE_ARRAY suffix length"))?;
+            total_sfx = total_sfx
+                .checked_add(l as usize)
+                .ok_or(ParquetError::Corrupt("DELTA_BYTE_ARRAY suffix overflow"))?;
+            sfx_lens.push(l);
+        }
+        let sfx_bytes_start = sfx_start + sfx_len_dec.consumed_bytes();
+        let sfx_bytes_end = sfx_bytes_start
+            .checked_add(total_sfx)
+            .filter(|&e| e <= page_buf.len())
+            .ok_or(ParquetError::Corrupt("DELTA_BYTE_ARRAY suffix bytes truncated"))?;
+        let sfx_all_ascii = page_buf[sfx_bytes_start..sfx_bytes_end].is_ascii();
+        let needs_utf8_check = check_utf8 && !sfx_all_ascii;
+
+        let mut data = Vec::new();
+        let mut offsets = Vec::new();
+        offsets
+            .try_reserve_exact(count.saturating_add(1))
+            .map_err(|_| ParquetError::OutOfMemory)?;
+        offsets.push(0u32);
+        let mut sfx_pos = sfx_bytes_start;
+        let mut prev_start = 0usize;
+        let mut prev_len = 0usize;
+        let mut has_outline = false;
+
+        for i in 0..count {
+            let pfx_len = prefixes[i] as usize;
+            let sfx_len = sfx_lens[i] as usize;
+            if pfx_len > prev_len {
+                return Err(ParquetError::Corrupt(
+                    "DELTA_BYTE_ARRAY prefix length exceeds previous value",
+                ));
+            }
+            let val_len = pfx_len
+                .checked_add(sfx_len)
+                .ok_or(ParquetError::Corrupt("DELTA_BYTE_ARRAY value length overflow"))?;
+            let new_total = data
+                .len()
+                .checked_add(val_len)
+                .filter(|&t| t <= max_page_bytes && t <= i32::MAX as usize)
+                .ok_or(ParquetError::OutOfMemory)?;
+            let cur_start = data.len();
+            data.try_reserve(val_len)
+                .map_err(|_| ParquetError::OutOfMemory)?;
+            if pfx_len > 0 {
+                data.extend_from_within(prev_start..prev_start + pfx_len);
+            }
+            data.extend_from_slice(&page_buf[sfx_pos..sfx_pos + sfx_len]);
+            sfx_pos += sfx_len;
+            if needs_utf8_check && core::str::from_utf8(&data[cur_start..new_total]).is_err() {
+                return Err(ParquetError::Corrupt(
+                    "invalid UTF-8 in Parquet DELTA_BYTE_ARRAY column",
+                ));
+            }
+            if val_len > 12 {
+                has_outline = true;
+            }
+            offsets.push(new_total as u32);
+            prev_start = cur_start;
+            prev_len = val_len;
+        }
+
+        Ok(Self {
+            backing: crate::model::columnar::BufferBacking::from_vec(data),
+            offsets,
+            idx: 0,
+            has_outline,
+        })
+    }
+
+    pub(crate) fn read_views(
+        &mut self,
+        n: usize,
+        push_backing: impl FnOnce(crate::model::columnar::BufferBacking<'static>) -> u32,
+        out: &mut Vec<StringView>,
+    ) -> Result<(), ParquetError> {
+        let count = self.offsets.len().saturating_sub(1);
+        if self.idx + n > count {
+            return Err(ParquetError::Corrupt("DELTA_BYTE_ARRAY exhausted"));
+        }
+        if n == 0 {
+            return Ok(());
+        }
+        let buf_idx = if self.has_outline {
+            push_backing(self.backing.clone())
+        } else {
+            0
+        };
+        let bytes = self.backing.as_slice();
+        out.reserve(n);
+        for _ in 0..n {
+            let start = self.offsets[self.idx] as usize;
+            let end = self.offsets[self.idx + 1] as usize;
+            self.idx += 1;
+            let slice = &bytes[start..end];
+            if slice.len() <= 12 {
+                out.push(StringView::new_inline(slice));
+            } else {
+                out.push(StringView::new_outline(slice, buf_idx, start as u32));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn skip(&mut self, n: usize) -> Result<(), ParquetError> {
+        let count = self.offsets.len().saturating_sub(1);
+        if self.idx + n > count {
+            return Err(ParquetError::Corrupt("DELTA_BYTE_ARRAY skip OOB"));
+        }
+        self.idx += n;
         Ok(())
     }
 }
@@ -848,5 +1057,54 @@ mod tests {
             );
             assert_eq!(out.len(), 1, "out must be rolled back on UTF-8 error");
         }
+    }
+
+    #[test]
+    fn delta_byte_array_roundtrip_and_prefix_bomb_guard() {
+        use crate::model::columnar::encoding::encode_delta_binary_packed;
+
+        let items: &[&[u8]] = &[
+            b"application/json",
+            b"application/octet-stream",
+            b"application/xml",
+            b"text/plain",
+            b"text/plain; charset=utf-8",
+            b"short",
+        ];
+        let mut prefixes = Vec::new();
+        let mut sfx_lens = Vec::new();
+        let mut sfx_bytes = Vec::new();
+        let mut prev: &[u8] = b"";
+        for &item in items {
+            let pfx = prev
+                .iter()
+                .zip(item.iter())
+                .take_while(|(a, b)| a == b)
+                .count();
+            prefixes.push(pfx as i64);
+            let sfx = &item[pfx..];
+            sfx_lens.push(sfx.len() as i64);
+            sfx_bytes.extend_from_slice(sfx);
+            prev = item;
+        }
+        let mut encoded = Vec::new();
+        encode_delta_binary_packed(&prefixes, &mut encoded);
+        encode_delta_binary_packed(&sfx_lens, &mut encoded);
+        encoded.extend_from_slice(&sfx_bytes);
+
+        let mut st = DeltaByteArrayState::new(&encoded, 0, items.len(), 1024 * 1024, true).unwrap();
+        let mut bufs = crate::model::columnar::BufferBackingList::new();
+        let mut views = Vec::new();
+        st.read_views(2, |b| bufs.push(b), &mut views).unwrap();
+        st.skip(1).unwrap();
+        st.read_views(3, |b| bufs.push(b), &mut views).unwrap();
+        let got: Vec<&[u8]> = views.iter().map(|v| v.as_bytes(bufs.as_slice())).collect();
+        assert_eq!(
+            got,
+            vec![items[0], items[1], items[3], items[4], items[5]]
+        );
+
+        // Enforce max_page_bytes against prefix-amplification bombs.
+        assert!(DeltaByteArrayState::new(&encoded, 0, items.len(), 32, true).is_err());
     }
 }

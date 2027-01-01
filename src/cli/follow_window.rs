@@ -478,7 +478,7 @@ struct WindowEmitter<'a> {
     filter: &'a CompiledQuery,
     o: &'a CliOptions,
     eng: &'a QueryEngine,
-    eval_clock: &'a stury::host::MonotonicClock,
+    eval_clock: &'a SystemClock,
     out_fmt: F,
     wo: WriteOptions,
     csv_header: Option<Vec<String>>,
@@ -490,7 +490,7 @@ impl<'a> WindowEmitter<'a> {
         filter: &'a CompiledQuery,
         o: &'a CliOptions,
         eng: &'a QueryEngine,
-        eval_clock: &'a stury::host::MonotonicClock,
+        eval_clock: &'a SystemClock,
     ) -> Self {
         let (out_fmt, wo) = build_streaming_write_opts(o);
         Self {
@@ -621,11 +621,10 @@ pub(crate) fn run_follow_window(o: &CliOptions) -> Res {
     let poll_ms = o.follow_poll_ms.unwrap_or(DEFAULT_POLL_MS);
     let max_memory = o.max_memory.unwrap_or(DEFAULT_MAX_CARRY_BYTES);
     let clock = SystemClock::new();
-    let eval_clock = stury::host::MonotonicClock::new();
     let eng = QueryEngine::new();
     let mut out = OutWriter::for_options(o)?;
     let mut state = WindowState::new(every_ns, window_ns, o.emit_empty, max_memory, &clock);
-    let mut emitter = WindowEmitter::new(&filter, o, &eng, &eval_clock);
+    let mut emitter = WindowEmitter::new(&filter, o, &eng, &clock);
 
     let use_stdin = o.files.is_empty() || (o.files.len() == 1 && o.files[0] == "-");
     let flush_on_cancel =
@@ -946,7 +945,7 @@ mod tests {
             Err(_) => panic!("compile_query failed"),
         };
         let eng = QueryEngine::new();
-        let eval_clock = stury::host::MonotonicClock::new();
+        let eval_clock = SystemClock::new();
         let mut out = OutWriter::for_options(&o).unwrap();
         let mut emitter = WindowEmitter::new(&filter, &o, &eng, &eval_clock);
         let win = EmittedWindow {

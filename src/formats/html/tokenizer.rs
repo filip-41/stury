@@ -17,6 +17,7 @@ pub(crate) enum TextMode {
     Rawtext,
     ScriptData,
     Plaintext,
+    CdataSection,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -327,6 +328,10 @@ impl<'a> Tokenizer<'a> {
                     let start = self.pos;
                     self.pos = self.src.len();
                     return Token::Text(self.text_tok_from_slice(start, self.pos, true));
+                }
+                TextMode::CdataSection => {
+                    self.mode = TextMode::Data;
+                    return self.scan_cdata();
                 }
             }
         }
@@ -713,23 +718,47 @@ impl<'a> Tokenizer<'a> {
         let rem = &self.src[self.pos..];
         let is_pub = rem.len() >= 6 && rem[..6].eq_ignore_ascii_case(b"public");
         let is_sys = !is_pub && rem.len() >= 6 && rem[..6].eq_ignore_ascii_case(b"system");
+        let mut in_bogus_after_sys = false;
         if is_pub || is_sys {
             self.pos += 6;
             self.skip_ws();
             match self.scan_doctype_quoted() {
-                Some(id1) if is_pub => {
+                Some((id1, closed1)) if is_pub => {
                     dt.public_id = Some(id1);
-                    self.skip_ws();
-                    match self.src.get(self.pos) {
-                        Some(&b'>') => {}
-                        Some(b'"' | b'\'') => {
-                            dt.system_id = self.scan_doctype_quoted();
-                            dt.force_quirks = dt.system_id.is_none();
+                    if !closed1 {
+                        dt.force_quirks = true;
+                    } else {
+                        self.skip_ws();
+                        match self.src.get(self.pos) {
+                            Some(&b'>') => {}
+                            Some(b'"' | b'\'') => {
+                                if let Some((id2, closed2)) = self.scan_doctype_quoted() {
+                                    dt.system_id = Some(id2);
+                                    if !closed2 {
+                                        dt.force_quirks = true;
+                                    } else {
+                                        self.skip_ws();
+                                        in_bogus_after_sys = self.pos < self.src.len()
+                                            && self.src[self.pos] != b'>';
+                                    }
+                                } else {
+                                    dt.force_quirks = true;
+                                }
+                            }
+                            _ => dt.force_quirks = true,
                         }
-                        _ => dt.force_quirks = true,
                     }
                 }
-                Some(id1) => dt.system_id = Some(id1),
+                Some((id1, closed1)) => {
+                    dt.system_id = Some(id1);
+                    if !closed1 {
+                        dt.force_quirks = true;
+                    } else {
+                        self.skip_ws();
+                        in_bogus_after_sys =
+                            self.pos < self.src.len() && self.src[self.pos] != b'>';
+                    }
+                }
                 None => dt.force_quirks = true,
             }
         } else {
@@ -737,7 +766,9 @@ impl<'a> Tokenizer<'a> {
         }
         let end = memchr::memchr(b'>', &self.src[self.pos..]).map_or_else(
             || {
-                dt.force_quirks = true;
+                if !in_bogus_after_sys {
+                    dt.force_quirks = true;
+                }
                 self.src.len()
             },
             |off| self.pos + off,
@@ -745,7 +776,7 @@ impl<'a> Tokenizer<'a> {
         finish_dt(self, dt, end)
     }
 
-    fn scan_doctype_quoted(&mut self) -> Option<TokSpan> {
+    fn scan_doctype_quoted(&mut self) -> Option<(TokSpan, bool)> {
         let &q = self.src.get(self.pos)?;
         if q != b'"' && q != b'\'' {
             return None;
@@ -756,9 +787,9 @@ impl<'a> Tokenizer<'a> {
             match self.src[self.pos] {
                 b if b == q => {
                     self.pos += 1;
-                    return Some(TokSpan::Scratch(lo, self.scratch.len() - lo));
+                    return Some((TokSpan::Scratch(lo, self.scratch.len() - lo), true));
                 }
-                b'>' => return None,
+                b'>' => return Some((TokSpan::Scratch(lo, self.scratch.len() - lo), false)),
                 0 => {
                     push_replacement(&mut self.scratch);
                     self.pos += 1;
@@ -770,7 +801,7 @@ impl<'a> Tokenizer<'a> {
                 }
             }
         }
-        None
+        Some((TokSpan::Scratch(lo, self.scratch.len() - lo), false))
     }
 
     /// Unified RCDATA / RAWTEXT / ScriptData engine (WHATWG §13.2.5.2–6, §13.2.5.12–31).
@@ -881,4 +912,113 @@ impl<'a> Tokenizer<'a> {
             && self.src[pos + 2..pos + 2 + n].eq_ignore_ascii_case(&self.last_start_tag)
             && is_tag_delimiter(self.src[pos + 2 + n])
     }
+}
+
+/// Owned HTML5 token representation used by the `html5lib-tests` golden tokenizer suite.
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TestHtmlToken {
+    Doctype {
+        name: Option<alloc::string::String>,
+        public_id: Option<alloc::string::String>,
+        system_id: Option<alloc::string::String>,
+        correctness: bool,
+    },
+    StartTag {
+        name: alloc::string::String,
+        attrs: alloc::collections::BTreeMap<alloc::string::String, alloc::string::String>,
+        self_closing: bool,
+    },
+    EndTag {
+        name: alloc::string::String,
+    },
+    Comment(alloc::string::String),
+    ProcessingInstruction {
+        target: alloc::string::String,
+        data: alloc::string::String,
+    },
+    Character(alloc::string::String),
+}
+
+/// Runs the internal HTML5 tokenizer in `Living2026` mode for golden `html5lib-tests`
+/// verification, coalescing consecutive `Character` tokens per the `html5lib` test harness spec.
+#[doc(hidden)]
+pub fn tokenize_for_test(
+    input: &[u8],
+    initial_state: &str,
+    last_start_tag: Option<&str>,
+) -> Vec<TestHtmlToken> {
+    let mut tok = Tokenizer::new(input, SpecMode::Living2026);
+    // html5lib tokenizer tests treat the input string literally without BOM stripping.
+    tok.pos = 0;
+    tok.mode = match initial_state {
+        "RCDATA state" => TextMode::Rcdata,
+        "RAWTEXT state" => TextMode::Rawtext,
+        "Script data state" => TextMode::ScriptData,
+        "PLAINTEXT state" => TextMode::Plaintext,
+        "CDATA section state" => TextMode::CdataSection,
+        _ => TextMode::Data,
+    };
+    tok.allow_cdata = initial_state == "CDATA section state";
+    if let Some(tag) = last_start_tag {
+        tok.set_last_start_tag(tag.as_bytes());
+    }
+    let mut out: Vec<TestHtmlToken> = Vec::new();
+    let lossy = |b: &[u8]| alloc::string::String::from_utf8_lossy(b).into_owned();
+    loop {
+        match tok.next_token() {
+            Token::Eof => break,
+            Token::Doctype(dt) => {
+                let name = dt.name.map(|s| lossy(tok.bytes(s)));
+                let public_id = dt.public_id.map(|s| lossy(tok.bytes(s)));
+                let system_id = dt.system_id.map(|s| lossy(tok.bytes(s)));
+                out.push(TestHtmlToken::Doctype {
+                    name,
+                    public_id,
+                    system_id,
+                    correctness: !dt.force_quirks,
+                });
+            }
+            Token::StartTag(st) => {
+                let name = lossy(tok.bytes(st.name));
+                let mut attrs = alloc::collections::BTreeMap::new();
+                for a in &tok.attrs {
+                    let k = lossy(a.name.as_bytes(tok.src, &tok.scratch));
+                    let v = lossy(a.value.as_bytes(tok.src, &tok.scratch));
+                    attrs.entry(k).or_insert(v);
+                }
+                out.push(TestHtmlToken::StartTag {
+                    name,
+                    attrs,
+                    self_closing: st.self_closing,
+                });
+            }
+            Token::EndTag(_, span) => {
+                out.push(TestHtmlToken::EndTag {
+                    name: lossy(tok.bytes(span)),
+                });
+            }
+            Token::Comment(span) => {
+                out.push(TestHtmlToken::Comment(lossy(tok.bytes(span))));
+            }
+            Token::Pi(t, d) => {
+                out.push(TestHtmlToken::ProcessingInstruction {
+                    target: lossy(tok.bytes(t)),
+                    data: lossy(tok.bytes(d)),
+                });
+            }
+            Token::Text(span) => {
+                let s = lossy(tok.bytes(span));
+                if s.is_empty() {
+                    continue;
+                }
+                if let Some(TestHtmlToken::Character(prev)) = out.last_mut() {
+                    prev.push_str(&s);
+                } else {
+                    out.push(TestHtmlToken::Character(s));
+                }
+            }
+        }
+    }
+    out
 }

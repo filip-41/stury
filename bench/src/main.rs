@@ -56,7 +56,7 @@ fn print_usage() {
     eprintln!(
         "stury-bench — reproducible multi-format benchmark harness for stury\n\n\
 USAGE:\n\
-  stury-bench fixtures [--check] [--generated-only] [--force] [--print-hashes] [--dir DIR]\n\
+  stury-bench fixtures [--check] [--generated-only] [--force] [--print-hashes] [--scale] [--dir DIR]\n\
   stury-bench lib [--suite LIST] [--json OUT] [--md OUT] [--quick] [--rounds N] [--dir DIR]\n\
   stury-bench cli [--suite LIST] [--stury PATH] [--json OUT] [--md OUT] [--quick] [--rounds N] [--dir DIR]\n\
   stury-bench ab --base BASE.json --cand CAND.json [--md OUT]\n\
@@ -146,6 +146,8 @@ fn cmd_fixtures(args: &[String]) -> Result<i32, i32> {
     let mut dir = default_fixtures_dir();
     let mut manifest = default_manifest_path();
 
+    let mut scale = false;
+
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -154,6 +156,7 @@ fn cmd_fixtures(args: &[String]) -> Result<i32, i32> {
             "--force" => opts.force = true,
             "--print-hashes" => opts.print_hashes = true,
             "--require-downloads" => opts.require_downloads = true,
+            "--scale" => scale = true,
             "--dir" => dir = PathBuf::from(next_arg(args, &mut i, "--dir")?),
             "--manifest" => manifest = PathBuf::from(next_arg(args, &mut i, "--manifest")?),
             other => {
@@ -162,6 +165,14 @@ fn cmd_fixtures(args: &[String]) -> Result<i32, i32> {
             }
         }
         i += 1;
+    }
+
+    if scale {
+        crate::r#gen::materialize_scale_fixtures(&dir, opts.force).map_err(|e| {
+            eprintln!("error: {e}");
+            1
+        })?;
+        return Ok(0);
     }
 
     materialize_fixtures(&manifest, &dir, opts).map_err(|e| {

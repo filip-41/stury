@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use stury::engine::{BudgetPool, EngineError};
-use stury::host::{IoError, MonotonicClock};
+use stury::host::{IoError, SystemClock};
 use stury::model::format::{CapFlags, FormatId};
 use stury::model::write::FormatBatchWriter;
 use stury::ops::anonymize::{parse_key_spec, parse_rules_toml};
@@ -391,7 +391,7 @@ pub(crate) fn run_pipeline(o: &CliOptions, cfg: Option<&ProjectConfig>) -> Res {
     let spill_io = None;
     let budget = Arc::new(BudgetPool::new(limit, spill_io));
     let ex = LazyExecutor::new(o.threads);
-    let clock = MonotonicClock::new();
+    let clock = SystemClock::new();
 
     match exec_pipeline(
         &spec,

@@ -23,7 +23,7 @@ approx_quantile approx_percentile approx_quantile_rel grouping grouping_id \
 string_agg group_concat array_agg list arg_min arg_max any_value \
 bool_and every bool_or bit_and bit_or bit_xor \
 stddev stddev_samp stddev_pop var_samp variance var_pop \
-median quantile_cont quantile_disc";
+median quantile_cont quantile_disc percentile_cont percentile_disc";
 
 pub(super) const ARG_WIN_FNS: &str =
     "count avg mean sum min max first_value last_value nth_value lag lead ntile";
@@ -451,13 +451,18 @@ impl<'a> Binder<'a> {
         if !order_by.is_empty()
             && !matches!(
                 lname.as_str(),
-                "array_agg" | "list" | "string_agg" | "group_concat"
+                "array_agg"
+                    | "list"
+                    | "string_agg"
+                    | "group_concat"
+                    | "percentile_cont"
+                    | "percentile_disc"
             )
         {
             return Err(sem(
                 offset,
                 format!(
-                    "ORDER BY inside aggregate '{name}' is only supported for ARRAY_AGG and STRING_AGG"
+                    "ORDER BY inside aggregate '{name}' is only supported for ARRAY_AGG, STRING_AGG, PERCENTILE_CONT, and PERCENTILE_DISC"
                 ),
             ));
         }
@@ -607,6 +612,42 @@ impl<'a> Binder<'a> {
                 },
                 LogicalType::Utf8,
             ));
+        }
+        if matches!(lname.as_str(), "percentile_cont" | "percentile_disc") {
+            reject_distinct(*distinct, offset, name)?;
+            if *star || args.len() != 1 {
+                return Err(sem(
+                    offset,
+                    format!("{lname} expects 1 quantile fraction argument"),
+                ));
+            }
+            if order_by.len() != 1 {
+                return Err(sem(
+                    offset,
+                    format!("{lname} requires WITHIN GROUP (ORDER BY <expr>)"),
+                ));
+            }
+            let mut qv = parse_quantile_arg(args.first(), offset, &lname)?;
+            if order_by[0].descending {
+                qv = 1.0 - qv;
+                if lname == "percentile_disc" && qv > 0.0 && qv < 1.0 {
+                    qv = qv.next_up();
+                }
+            }
+            let (ord_eid, ord_ty) = self.bind_expr(&order_by[0].expr, in_scope)?;
+            let eff = self.wrap_filtered_expr(filter.as_deref(), ord_eid, in_scope)?;
+            let pi = push_agg_input(pre_exprs, pre_cols, "_agg_in", ai, eff, ord_ty.clone());
+            return Ok(if lname == "percentile_cont" {
+                (
+                    AggOp::QuantileCont { col: pi, q: qv },
+                    LogicalType::Float64,
+                )
+            } else {
+                (
+                    AggOp::QuantileDisc { col: pi, q: qv },
+                    ord_ty.unwrap_dict().clone(),
+                )
+            });
         }
         let (arg_eid, arg_ty) = if *star {
             if lname != "count" {

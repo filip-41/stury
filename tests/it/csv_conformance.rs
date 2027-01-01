@@ -1676,3 +1676,192 @@ fn wide_schema_multi_batch_scan_preserves_values_under_bounded_spans() {
     assert_eq!(q_rows.len(), nrows + 1);
     assert_eq!(q_rows[nrows][0], ScalarValue::Int64(999_999));
 }
+
+#[test]
+fn csv_rfc4180_and_spectrum_conformance() {
+    use stury::formats::csv::{
+        CsvBatchWriter, CsvOptions, read_csv_batches, read_csv_read_at_batches, validate,
+    };
+    use stury::host::{OwnedReadAt, ReadAt};
+    use stury::model::format::FormatId;
+    use stury::model::write::{FormatBatchWriter, WriteOptions};
+
+    // All 12 canonical csv-spectrum edge cases (exact string values, no type inference).
+    let spectrum_cases: &[(&str, &str, &[&[&str]])] = &[
+        ("simple", "a,b,c\n1,2,3\n", &[&["1", "2", "3"]]),
+        ("simple_crlf", "a,b,c\r\n1,2,3\r\n", &[&["1", "2", "3"]]),
+        (
+            "comma_in_quotes",
+            "first,last,address,city,zip\nJohn,Doe,120 any st.,\"Anytown, WW\",08123\n",
+            &[&["John", "Doe", "120 any st.", "Anytown, WW", "08123"]],
+        ),
+        (
+            "empty",
+            "a,b,c\n1,\"\",\"\"\n2,3,4\n",
+            &[&["1", "", ""], &["2", "3", "4"]],
+        ),
+        (
+            "empty_crlf",
+            "a,b,c\r\n1,\"\",\"\"\r\n2,3,4\r\n",
+            &[&["1", "", ""], &["2", "3", "4"]],
+        ),
+        (
+            "escaped_quotes",
+            "a,b\n1,\"ha \"\"ha\"\" ha\"\n3,4\n",
+            &[&["1", "ha \"ha\" ha"], &["3", "4"]],
+        ),
+        (
+            "json",
+            "key,val\n1,\"{\"\"type\"\": \"\"Point\"\", \"\"coordinates\"\": [102.0, 0.5]}\"\n",
+            &[&["1", "{\"type\": \"Point\", \"coordinates\": [102.0, 0.5]}"]],
+        ),
+        (
+            "location_coordinates",
+            "name,coords\nA,\"(37.7749, -122.4194)\"\n",
+            &[&["A", "(37.7749, -122.4194)"]],
+        ),
+        (
+            "newlines",
+            "a,b,c\n1,2,3\n\"Once upon \na time\",5,6\n7,8,9\n",
+            &[
+                &["1", "2", "3"],
+                &["Once upon \na time", "5", "6"],
+                &["7", "8", "9"],
+            ],
+        ),
+        (
+            "newlines_crlf",
+            "a,b,c\r\n1,2,3\r\n\"Once upon \r\na time\",5,6\r\n7,8,9\r\n",
+            &[
+                &["1", "2", "3"],
+                &["Once upon \r\na time", "5", "6"],
+                &["7", "8", "9"],
+            ],
+        ),
+        (
+            "quotes_and_newlines",
+            "a,b\n1,\"ha \n\"\"ha\"\" \nha\"\n3,4\n",
+            &[&["1", "ha \n\"ha\" \nha"], &["3", "4"]],
+        ),
+        (
+            "utf8",
+            "a,b,c\n1,2,3\n4,5,ʤ\n",
+            &[&["1", "2", "3"], &["4", "5", "ʤ"]],
+        ),
+    ];
+
+    let raw_opts = CsvOptions {
+        delimiter: Some(b','),
+        has_header: Some(true),
+        all_strings: true,
+        reject_errors: true,
+        ..CsvOptions::default()
+    };
+
+    for &(name, input, expected) in spectrum_cases {
+        validate(input.as_bytes())
+            .unwrap_or_else(|e| panic!("csv::validate failed on {name}: {e}"));
+
+        let (schema, batches) =
+            read_csv_batches(input.as_bytes(), raw_opts.clone(), None, Vec::new(), &InlineExecutor, &NeverCancel)
+                .unwrap_or_else(|e| panic!("read_csv_batches failed on {name}: {e}"));
+        let ra: Arc<dyn ReadAt> = Arc::new(OwnedReadAt::new(input.as_bytes().to_vec().into()));
+        let (ra_schema, ra_batches) =
+            read_csv_read_at_batches(ra, raw_opts.clone(), None, Vec::new(), &InlineExecutor, &NeverCancel)
+                .unwrap_or_else(|e| panic!("read_csv_read_at_batches failed on {name}: {e}"));
+        assert_eq!(schema.columns.len(), ra_schema.columns.len(), "{name}");
+
+        let check_rows = |batches: &[stury::model::columnar::VectorBatch<'_>], label: &str| {
+            let rows = collect_rows(batches);
+            assert_eq!(rows.len(), expected.len(), "{name} ({label}) row count");
+            for (ri, (got_r, exp_r)) in rows.iter().zip(expected).enumerate() {
+                let got_strs: Vec<String> = got_r
+                    .iter()
+                    .map(|v| match v {
+                        ScalarValue::Utf8(s) => s.clone(),
+                        ScalarValue::Null => String::new(),
+                        other => panic!("{name} ({label}) r{ri}: unexpected {other:?}"),
+                    })
+                    .collect();
+                assert_eq!(got_strs, *exp_r, "{name} ({label}) row {ri}");
+            }
+        };
+        check_rows(&batches, "slice");
+        check_rows(&ra_batches, "read_at");
+
+        // Round-trip through CsvBatchWriter -> read_csv_batches.
+        let mut out = Vec::new();
+        let mut w = CsvBatchWriter::new(FormatId::Csv, WriteOptions::default()).unwrap();
+        let col_names: Vec<&str> = schema.columns.iter().map(|c| c.name.as_str()).collect();
+        let col_tys: Vec<LogicalType> = schema
+            .columns
+            .iter()
+            .map(|c| c.logical_type.clone())
+            .collect();
+        w.begin(&col_names, &col_tys, &mut out).unwrap();
+        for b in &batches {
+            w.write_batch(b, &mut out).unwrap();
+        }
+        w.finish(&mut out).unwrap();
+        let (_, rt_batches) =
+            read_csv_batches(&out, raw_opts.clone(), None, Vec::new(), &InlineExecutor, &NeverCancel)
+                .unwrap();
+        check_rows(&rt_batches, "roundtrip");
+    }
+
+    // RFC 4180 edge cases: trailing empty fields, quadrupled quotes (`""""`), BOM + quoted header,
+    // missing final newline, strict vs lenient ragged rows, and unclosed quote rejection.
+    let rfc_cases: &[(&str, &str, &[&[&str]])] = &[
+        ("trailing_empty", "a,b,c\n1,2,\n,,\n", &[&["1", "2", ""], &["", "", ""]]),
+        ("quad_quote", "a,b\n\"\"\"\",\"\"\"\"\"\"\n", &[&["\"", "\"\""]]),
+        ("bom_quoted_header", "\u{FEFF}\"a,1\",b\nx,y", &[&["x", "y"]]),
+        ("no_final_nl", "a,b\n1,2", &[&["1", "2"]]),
+    ];
+    for &(name, input, expected) in rfc_cases {
+        let (_, batches) =
+            read_csv_batches(input.as_bytes(), raw_opts.clone(), None, Vec::new(), &InlineExecutor, &NeverCancel)
+                .unwrap_or_else(|e| panic!("rfc4180 {name}: {e}"));
+        let rows = collect_rows(&batches);
+        assert_eq!(rows.len(), expected.len(), "rfc4180 {name}");
+        for (got_r, exp_r) in rows.iter().zip(expected) {
+            let got_strs: Vec<String> = got_r
+                .iter()
+                .map(|v| match v {
+                    ScalarValue::Utf8(s) => s.clone(),
+                    ScalarValue::Null => String::new(),
+                    other => panic!("rfc4180 {name}: unexpected {other:?}"),
+                })
+                .collect();
+            assert_eq!(got_strs, *exp_r, "rfc4180 {name}");
+        }
+    }
+
+    // Unclosed quote at EOF must be rejected by both csv::validate and read_csv_batches.
+    assert!(validate(b"a,b\n1,\"unclosed").is_err());
+    assert!(
+        read_csv_batches(b"a,b\n1,\"unclosed", raw_opts.clone(), None, Vec::new(), &InlineExecutor, &NeverCancel)
+            .is_err()
+    );
+
+    // Ragged row: rejected in strict mode, null-padded in lenient mode (`reject_errors: false`).
+    assert!(
+        read_csv_batches(b"a,b,c\n1,2\n", raw_opts.clone(), None, Vec::new(), &InlineExecutor, &NeverCancel)
+            .is_err()
+    );
+    let ragged_opts = CsvOptions {
+        reject_errors: false,
+        ..raw_opts
+    };
+    let (_, rag_batches) =
+        read_csv_batches(b"a,b,c\n1,2\n", ragged_opts, None, Vec::new(), &InlineExecutor, &NeverCancel)
+            .unwrap();
+    let rag_rows = collect_rows(&rag_batches);
+    assert_eq!(
+        rag_rows,
+        vec![vec![
+            ScalarValue::Utf8("1".into()),
+            ScalarValue::Utf8("2".into()),
+            ScalarValue::Null
+        ]]
+    );
+}

@@ -441,8 +441,9 @@ stury inspect cities.parquet
 # Compare metadata across files of the same format in a terminal table
 stury inspect --table q1.parquet q2.parquet
 
-# Or project common summary fields when inspecting mixed formats together
-stury inspect cities.parquet cities.arrow cities.sty playground/files/cities.csv cities.xlsx \
+# Or project common summary fields across self-describing container/workbook formats
+# (CSV/TSV reports sniffed columns and delimiter without scanning rows, so `rows` is omitted)
+stury inspect cities.parquet cities.arrow cities.sty cities.xlsx \
   | stury -s --table 'map({file, format, bytes, rows})'
 ```
 

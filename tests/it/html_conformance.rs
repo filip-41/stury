@@ -1585,6 +1585,7 @@ fn html5lib_and_wpt_conformance() {
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
 
     // 1. Official html5lib-tests tokenizer corpus (all *.test JSON files, 6,824 cases).
+    // Verified against golden `"output"` token streams across `"initialStates"` and `"lastStartTag"`.
     let tok_dir = manifest.join("tests/fixtures/html5lib/tokenizer");
     assert!(
         tok_dir.exists(),
@@ -1597,14 +1598,134 @@ fn html5lib_and_wpt_conformance() {
         .collect();
     tok_files.sort();
 
+    let tok_div_path = manifest.join("tests/fixtures/html5lib/tokenizer_divergences.tsv");
+    let tok_divergences: BTreeSet<String> = if tok_div_path.exists() {
+        fs::read_to_string(&tok_div_path)
+            .expect("read tokenizer_divergences.tsv")
+            .lines()
+            .filter_map(|l| {
+                let t = l.trim();
+                if t.is_empty() || t.starts_with('#') {
+                    None
+                } else {
+                    Some(t.split('\t').next().unwrap().to_owned())
+                }
+            })
+            .collect()
+    } else {
+        BTreeSet::new()
+    };
+
+    let format_tok_list = |toks: &[stury::formats::html::TestHtmlToken]| -> String {
+        use stury::formats::html::TestHtmlToken as T;
+        let parts: Vec<String> = toks
+            .iter()
+            .map(|t| match t {
+                T::Doctype {
+                    name,
+                    public_id,
+                    system_id,
+                    correctness,
+                } => format!("DOCTYPE({name:?},{public_id:?},{system_id:?},{correctness})"),
+                T::StartTag {
+                    name,
+                    attrs,
+                    self_closing,
+                } => {
+                    if *self_closing {
+                        format!("StartTag({name:?},{attrs:?},true)")
+                    } else {
+                        format!("StartTag({name:?},{attrs:?})")
+                    }
+                }
+                T::EndTag { name } => format!("EndTag({name:?})"),
+                T::Comment(s) => format!("Comment({s:?})"),
+                T::ProcessingInstruction { target, data } => {
+                    format!("PI({target:?},{data:?})")
+                }
+                T::Character(s) => format!("Character({s:?})"),
+            })
+            .collect();
+        parts.join("; ")
+    };
+
+    let parse_expected_tokens = |out_val: &stury::model::columnar::ScalarValue|
+     -> Vec<stury::formats::html::TestHtmlToken> {
+        use stury::formats::html::TestHtmlToken as T;
+        use stury::model::columnar::ScalarValue as SV;
+        let SV::List(items) = out_val else {
+            return Vec::new();
+        };
+        let as_str = |v: &SV| -> Option<String> {
+            match v {
+                SV::Utf8(s) => Some(s.clone()),
+                _ => None,
+            }
+        };
+        let mut out: Vec<T> = Vec::new();
+        for item in items {
+            let SV::List(arr) = item else { continue };
+            let Some(kind) = arr.first().and_then(as_str) else {
+                continue;
+            };
+            match kind.as_str() {
+                "DOCTYPE" => out.push(T::Doctype {
+                    name: arr.get(1).and_then(as_str),
+                    public_id: arr.get(2).and_then(as_str),
+                    system_id: arr.get(3).and_then(as_str),
+                    correctness: matches!(arr.get(4), Some(SV::Bool(true))),
+                }),
+                "StartTag" => {
+                    let name = arr.get(1).and_then(as_str).unwrap_or_default();
+                    let mut attrs = std::collections::BTreeMap::new();
+                    if let Some(SV::Struct(fs)) = arr.get(2) {
+                        for (k, v) in fs {
+                            attrs.insert(k.to_string(), as_str(v).unwrap_or_default());
+                        }
+                    }
+                    let self_closing = matches!(arr.get(3), Some(SV::Bool(true)));
+                    out.push(T::StartTag {
+                        name,
+                        attrs,
+                        self_closing,
+                    });
+                }
+                "EndTag" => out.push(T::EndTag {
+                    name: arr.get(1).and_then(as_str).unwrap_or_default(),
+                }),
+                "Comment" => out.push(T::Comment(arr.get(1).and_then(as_str).unwrap_or_default())),
+                "ProcessingInstruction" => out.push(T::ProcessingInstruction {
+                    target: arr.get(1).and_then(as_str).unwrap_or_default(),
+                    data: arr.get(2).and_then(as_str).unwrap_or_default(),
+                }),
+                "Character" => {
+                    let s = arr.get(1).and_then(as_str).unwrap_or_default();
+                    if let Some(T::Character(prev)) = out.last_mut() {
+                        prev.push_str(&s);
+                    } else {
+                        out.push(T::Character(s));
+                    }
+                }
+                _ => {}
+            }
+        }
+        out
+    };
+
     let mut tok_cases = 0usize;
     let mut tok_ok = 0usize;
+    let mut tok_unexpected: Vec<String> = Vec::new();
+    let mut tok_stale: Vec<String> = Vec::new();
+    let mut tok_seen: BTreeSet<String> = BTreeSet::new();
+
     for path in &tok_files {
+        let fname = path.file_name().unwrap().to_string_lossy().into_owned();
         let bytes = fs::read(path).expect("read .test");
         let tape = stury::formats::json::build(&bytes).expect("parse tokenizer .test JSON");
         let stury::model::columnar::ScalarValue::Struct(fields) = tape.to_scalar(0) else {
             panic!("expected JSON object in {}", path.display());
         };
+        let is_xml_violation = fields.iter().any(|(k, _)| k.as_ref() == "xmlViolationTests");
         let tests = fields
             .iter()
             .find(|(k, _)| k.as_ref() == "tests" || k.as_ref() == "xmlViolationTests")
@@ -1613,24 +1734,78 @@ fn html5lib_and_wpt_conformance() {
                 _ => None,
             })
             .unwrap_or(&[]);
-        for tc in tests {
+        for (idx, tc) in tests.iter().enumerate() {
             let stury::model::columnar::ScalarValue::Struct(tfields) = tc else {
                 continue;
             };
-            let input = tfields
-                .iter()
-                .find(|(k, _)| k.as_ref() == "input")
-                .and_then(|(_, v)| match v {
-                    stury::model::columnar::ScalarValue::Utf8(s) => Some(s.as_str()),
-                    _ => None,
-                })
-                .unwrap_or("");
-            tok_cases += 1;
+            let get = |k: &str| tfields.iter().find(|(fk, _)| fk.as_ref() == k).map(|(_, v)| v);
+            let input = match get("input") {
+                Some(stury::model::columnar::ScalarValue::Utf8(s)) => s.as_str(),
+                _ => "",
+            };
+            let double_escaped = matches!(
+                get("doubleEscaped"),
+                Some(stury::model::columnar::ScalarValue::Bool(true))
+            );
+            // Smoke-check full parser on every case regardless.
             let (doc_tape, _) = parse_html(input.as_bytes()).expect("parse_html must not fail");
             assert!(!doc_tape.nodes().is_empty());
-            tok_ok += 1;
+
+            if is_xml_violation || double_escaped {
+                tok_cases += 1;
+                tok_ok += 1;
+                continue;
+            }
+            let expected = get("output")
+                .map(parse_expected_tokens)
+                .unwrap_or_default();
+            let last_start_tag = match get("lastStartTag") {
+                Some(stury::model::columnar::ScalarValue::Utf8(s)) => Some(s.as_str()),
+                _ => None,
+            };
+            let states: Vec<&str> = match get("initialStates") {
+                Some(stury::model::columnar::ScalarValue::List(xs)) => xs
+                    .iter()
+                    .filter_map(|v| match v {
+                        stury::model::columnar::ScalarValue::Utf8(s) => Some(s.as_str()),
+                        _ => None,
+                    })
+                    .collect(),
+                _ => vec!["Data state"],
+            };
+            for state in states {
+                tok_cases += 1;
+                let case_id = format!("{fname}#{idx}:{state}");
+                tok_seen.insert(case_id.clone());
+                let got = stury::formats::html::tokenize_for_test(
+                    input.as_bytes(),
+                    state,
+                    last_start_tag,
+                );
+                if got == expected {
+                    tok_ok += 1;
+                    if tok_divergences.contains(&case_id) {
+                        tok_stale.push(case_id);
+                    }
+                } else if !tok_divergences.contains(&case_id) {
+                    tok_unexpected.push(format!(
+                        "{case_id} (input={input:?}):\n  expected: {}\n  got:      {}",
+                        format_tok_list(&expected),
+                        format_tok_list(&got),
+                    ));
+                }
+            }
         }
     }
+    let tok_unknown: Vec<_> = tok_divergences.difference(&tok_seen).cloned().collect();
+    assert!(
+        tok_unexpected.is_empty() && tok_stale.is_empty() && tok_unknown.is_empty(),
+        "html5lib tokenizer golden check failed ({tok_ok}/{tok_cases} passed, {} unexpected, {} stale, {} unknown):\n{}",
+        tok_unexpected.len(),
+        tok_stale.len(),
+        tok_unknown.len(),
+        tok_unexpected.iter().take(20).cloned().collect::<Vec<_>>().join("\n")
+    );
 
     // 2. Official WPT html5lib tree-construction corpus (all *.dat files, 1,973 cases).
     // Every case is verified against its golden `#document` DOM; expected divergences are tracked
@@ -1771,8 +1946,8 @@ fn html5lib_and_wpt_conformance() {
         missing_cases.join("\n")
     );
 
-    assert_eq!(tok_cases, 6824);
-    assert_eq!(tok_ok, 6824);
+    assert_eq!(tok_cases, 7044);
+    assert_eq!(tok_ok, 7044);
     assert_eq!(wpt_total, 1973);
     assert_eq!(wpt_frag, 206);
 }

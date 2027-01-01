@@ -297,6 +297,15 @@ pub fn merge_cst(
     let mut ours_s = EditSession::parse_encoded(ours, None, format)?;
     let mut theirs_s = EditSession::parse_encoded(theirs, None, format)?;
 
+    #[cfg(feature = "fmt-yaml")]
+    if format == FormatId::Yaml
+        && (crate::formats::yaml::cst::document_nodes(base_s.tree()).len() > 1
+            || crate::formats::yaml::cst::document_nodes(ours_s.tree()).len() > 1
+            || crate::formats::yaml::cst::document_nodes(theirs_s.tree()).len() > 1)
+    {
+        return merge_yaml_multi_doc(&base_s, &ours_s, &theirs_s, opts);
+    }
+
     let check_guards =
         opts.guard_yaml_anchors && (driver.patch_caps() & patch_caps::MERGE_GUARDS) != 0;
     let mut guards = Vec::new();
@@ -468,7 +477,378 @@ pub fn merge_cst(
     })
 }
 
-// Single-Pass Fused Tape Projection + Duplicate-Key & Format Guard Checker
+#[cfg(feature = "fmt-yaml")]
+fn extract_yaml_doc_key<'a>(v: &'a DiffValue, key: &str) -> Option<&'a DiffValue> {
+    let mut cur = v;
+    for seg in key.split('.') {
+        let DiffValue::Object(entries) = cur else {
+            return None;
+        };
+        cur = entries.iter().rev().find(|(k, _)| k == seg).map(|(_, val)| val)?;
+    }
+    Some(cur)
+}
+
+#[cfg(feature = "fmt-yaml")]
+fn format_doc_conflict_block(
+    base: Option<&[u8]>,
+    ours: Option<&[u8]>,
+    theirs: Option<&[u8]>,
+    opts: &MergeOptions<'_>,
+) -> Vec<u8> {
+    let m = opts.marker_size.clamp(1, 64);
+    let ol = opts.ours_label.unwrap_or("ours");
+    let tl = opts.theirs_label.unwrap_or("theirs");
+    let bl = opts.base_label.unwrap_or("base");
+    let mut out = Vec::new();
+    let push_section = |out: &mut Vec<u8>, bytes: &[u8]| {
+        out.extend_from_slice(bytes);
+        if !bytes.is_empty() && !bytes.ends_with(b"\n") {
+            out.push(b'\n');
+        }
+    };
+    out.resize(m, b'<');
+    out.push(b' ');
+    out.extend_from_slice(ol.as_bytes());
+    out.push(b'\n');
+    if let Some(o) = ours {
+        push_section(&mut out, o);
+    }
+    if opts.diff3 {
+        let start = out.len();
+        out.resize(start + m, b'|');
+        out.push(b' ');
+        out.extend_from_slice(bl.as_bytes());
+        out.push(b'\n');
+        if let Some(b) = base {
+            push_section(&mut out, b);
+        }
+    }
+    let eq_start = out.len();
+    out.resize(eq_start + m, b'=');
+    out.push(b'\n');
+    if let Some(t) = theirs {
+        push_section(&mut out, t);
+    }
+    let gt_start = out.len();
+    out.resize(gt_start + m, b'>');
+    out.push(b' ');
+    out.extend_from_slice(tl.as_bytes());
+    out.push(b'\n');
+    out
+}
+
+#[cfg(feature = "fmt-yaml")]
+fn prefix_doc_conflicts(doc_idx: usize, mut cs: Vec<MergeConflict>) -> Vec<MergeConflict> {
+    for c in &mut cs {
+        c.path = if c.path.is_empty() {
+            format!("/{doc_idx}")
+        } else {
+            format!("/{doc_idx}{}", c.path)
+        };
+    }
+    cs
+}
+
+#[cfg(feature = "fmt-yaml")]
+fn lcs_match_docs(base: &[DiffValue], side: &[DiffValue]) -> Vec<Option<usize>> {
+    const MAX_LCS_CELLS: usize = 1_000_000;
+    let (n, m) = (base.len(), side.len());
+    let Some(cells) = (n + 1)
+        .checked_mul(m + 1)
+        .filter(|&c| c <= MAX_LCS_CELLS)
+    else {
+        return (0..n).map(|i| (i < m).then_some(i)).collect();
+    };
+    let mut dp = vec![0u32; cells];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            dp[i * (m + 1) + j] = if base[i].semantically_eq(&side[j]) {
+                dp[(i + 1) * (m + 1) + (j + 1)] + 1
+            } else {
+                dp[(i + 1) * (m + 1) + j].max(dp[i * (m + 1) + (j + 1)])
+            };
+        }
+    }
+    let mut map = vec![None; n];
+    let (mut i, mut j) = (0, 0);
+    while i < n && j < m {
+        if base[i].semantically_eq(&side[j]) {
+            map[i] = Some(j);
+            i += 1;
+            j += 1;
+        } else if dp[(i + 1) * (m + 1) + j] >= dp[i * (m + 1) + (j + 1)] {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    map
+}
+
+#[cfg(feature = "fmt-yaml")]
+fn project_yaml_slices(
+    slices: &[Vec<u8>],
+    rev: &'static str,
+    opts: &MergeOptions<'_>,
+) -> Result<Vec<DiffValue>, MergeError> {
+    let driver = driver_for_format(FormatId::Yaml)?;
+    let mut vals = Vec::with_capacity(slices.len());
+    for slice in slices {
+        let s = EditSession::parse_encoded(slice, None, FormatId::Yaml)?;
+        let mut guards = Vec::new();
+        vals.push(project_checked(
+            driver,
+            &s,
+            rev,
+            opts,
+            false,
+            true,
+            &mut guards,
+        )?);
+    }
+    Ok(vals)
+}
+
+#[cfg(feature = "fmt-yaml")]
+fn merge_yaml_multi_doc(
+    base_s: &EditSession,
+    ours_s: &EditSession,
+    theirs_s: &EditSession,
+    opts: &MergeOptions<'_>,
+) -> Result<MergeResult, MergeError> {
+    use crate::formats::yaml::cst::{join_document_slices_encoded, split_document_slices};
+
+    let (b_slices, b_tail) = split_document_slices(base_s.tree());
+    let (o_slices, o_tail) = split_document_slices(ours_s.tree());
+    let (t_slices, t_tail) = split_document_slices(theirs_s.tree());
+    let out_tail = if o_tail != b_tail { &o_tail } else { &t_tail };
+    let encoding = ours_s.tree().source().encoding();
+
+    let mut merged_slices: Vec<Vec<u8>> = Vec::new();
+    let mut all_conflicts: Vec<MergeConflict> = Vec::new();
+    let strategy = opts.effective_strategy();
+
+    if opts.array_key.is_none()
+        && b_slices.len() == o_slices.len()
+        && o_slices.len() == t_slices.len()
+    {
+        for i in 0..b_slices.len() {
+            match merge_cst(&b_slices[i], &o_slices[i], &t_slices[i], FormatId::Yaml, opts)? {
+                MergeResult::Clean(bytes) => merged_slices.push(bytes),
+                MergeResult::Conflicts { output, conflicts } => {
+                    merged_slices.push(output);
+                    all_conflicts.extend(prefix_doc_conflicts(i, conflicts));
+                }
+            }
+        }
+    } else {
+        let b_vals = project_yaml_slices(&b_slices, "base", opts)?;
+        let o_vals = project_yaml_slices(&o_slices, "ours", opts)?;
+        let t_vals = project_yaml_slices(&t_slices, "theirs", opts)?;
+
+        // Build aligned document triples (base_idx, ours_idx, theirs_idx).
+        let mut triples: Vec<(Option<usize>, Option<usize>, Option<usize>)> = Vec::new();
+        let keyed_ok = opts.array_key.is_some_and(|k| {
+            b_vals.iter().all(|v| extract_yaml_doc_key(v, k).is_some())
+                && o_vals.iter().all(|v| extract_yaml_doc_key(v, k).is_some())
+                && t_vals.iter().all(|v| extract_yaml_doc_key(v, k).is_some())
+        });
+        if keyed_ok && let Some(key) = opts.array_key {
+            let mut o_used = vec![false; o_vals.len()];
+            let mut t_used = vec![false; t_vals.len()];
+            let find_key = |vals: &[DiffValue], used: &[bool], target: &DiffValue| -> Option<usize> {
+                vals.iter().enumerate().position(|(idx, v)| {
+                    !used[idx]
+                        && extract_yaml_doc_key(v, key)
+                            .is_some_and(|kv| kv.semantically_eq(target))
+                })
+            };
+            for (bi, bv) in b_vals.iter().enumerate() {
+                let bk = extract_yaml_doc_key(bv, key).unwrap();
+                let oi = find_key(&o_vals, &o_used, bk);
+                let ti = find_key(&t_vals, &t_used, bk);
+                if let Some(i) = oi {
+                    o_used[i] = true;
+                }
+                if let Some(i) = ti {
+                    t_used[i] = true;
+                }
+                triples.push((Some(bi), oi, ti));
+            }
+            for oi in 0..o_vals.len() {
+                if o_used[oi] {
+                    continue;
+                }
+                o_used[oi] = true;
+                let ok = extract_yaml_doc_key(&o_vals[oi], key).unwrap();
+                let ti = find_key(&t_vals, &t_used, ok);
+                if let Some(i) = ti {
+                    t_used[i] = true;
+                }
+                triples.push((None, Some(oi), ti));
+            }
+            for (ti, &used) in t_used.iter().enumerate() {
+                if !used {
+                    triples.push((None, None, Some(ti)));
+                }
+            }
+        } else {
+            let bo = lcs_match_docs(&b_vals, &o_vals);
+            let bt = lcs_match_docs(&b_vals, &t_vals);
+            let mut o_pos = 0usize;
+            let mut t_pos = 0usize;
+            let mut b_pos = 0usize;
+            let emit_gap = |triples: &mut Vec<(Option<usize>, Option<usize>, Option<usize>)>,
+                            b_range: core::ops::Range<usize>,
+                            o_range: core::ops::Range<usize>,
+                            t_range: core::ops::Range<usize>| {
+                let (bn, on, tn) = (b_range.len(), o_range.len(), t_range.len());
+                let max_n = bn.max(on).max(tn);
+                for k in 0..max_n {
+                    triples.push((
+                        (k < bn).then_some(b_range.start + k),
+                        (k < on).then_some(o_range.start + k),
+                        (k < tn).then_some(t_range.start + k),
+                    ));
+                }
+            };
+            for bi in 0..b_vals.len() {
+                if let (Some(oi), Some(ti)) = (bo[bi], bt[bi]) {
+                    emit_gap(&mut triples, b_pos..bi, o_pos..oi, t_pos..ti);
+                    triples.push((Some(bi), Some(oi), Some(ti)));
+                    b_pos = bi + 1;
+                    o_pos = oi + 1;
+                    t_pos = ti + 1;
+                }
+            }
+            emit_gap(
+                &mut triples,
+                b_pos..b_vals.len(),
+                o_pos..o_vals.len(),
+                t_pos..t_vals.len(),
+            );
+        }
+
+        for (bi, oi, ti) in triples {
+            let out_idx = merged_slices.len();
+            match (bi, oi, ti) {
+                (Some(b), Some(o), Some(t)) => {
+                    match merge_cst(&b_slices[b], &o_slices[o], &t_slices[t], FormatId::Yaml, opts)? {
+                        MergeResult::Clean(bytes) => merged_slices.push(bytes),
+                        MergeResult::Conflicts { output, conflicts } => {
+                            merged_slices.push(output);
+                            all_conflicts.extend(prefix_doc_conflicts(out_idx, conflicts));
+                        }
+                    }
+                }
+                (None, Some(o), None) => merged_slices.push(o_slices[o].clone()),
+                (None, None, Some(t)) => merged_slices.push(t_slices[t].clone()),
+                (Some(_), None, None) | (None, None, None) => {}
+                (None, Some(o), Some(t)) => {
+                    if o_vals[o].semantically_eq(&t_vals[t]) {
+                        merged_slices.push(o_slices[o].clone());
+                    } else {
+                        match strategy {
+                            ConflictStrategy::Ours => merged_slices.push(o_slices[o].clone()),
+                            ConflictStrategy::Theirs => merged_slices.push(t_slices[t].clone()),
+                            ConflictStrategy::Markers | ConflictStrategy::Fail => {
+                                let slice = if strategy == ConflictStrategy::Markers {
+                                    format_doc_conflict_block(
+                                        None,
+                                        Some(&o_slices[o]),
+                                        Some(&t_slices[t]),
+                                        opts,
+                                    )
+                                } else {
+                                    o_slices[o].clone()
+                                };
+                                merged_slices.push(slice);
+                                all_conflicts.push(MergeConflict {
+                                    path: format!("/{out_idx}"),
+                                    kind: ConflictKind::AddAdd,
+                                    base: None,
+                                    ours: Some(o_vals[o].clone()),
+                                    theirs: Some(t_vals[t].clone()),
+                                    message: format!("both sides added different YAML documents at /{out_idx}"),
+                                });
+                            }
+                        }
+                    }
+                }
+                (Some(b), None, Some(t)) => {
+                    if b_vals[b].semantically_eq(&t_vals[t]) {
+                        // Cleanly deleted in ours.
+                    } else {
+                        match strategy {
+                            ConflictStrategy::Ours => {}
+                            ConflictStrategy::Theirs => merged_slices.push(t_slices[t].clone()),
+                            ConflictStrategy::Markers | ConflictStrategy::Fail => {
+                                if strategy == ConflictStrategy::Markers {
+                                    merged_slices.push(format_doc_conflict_block(
+                                        Some(&b_slices[b]),
+                                        None,
+                                        Some(&t_slices[t]),
+                                        opts,
+                                    ));
+                                }
+                                all_conflicts.push(MergeConflict {
+                                    path: format!("/{out_idx}"),
+                                    kind: ConflictKind::DeleteModify,
+                                    base: Some(b_vals[b].clone()),
+                                    ours: None,
+                                    theirs: Some(t_vals[t].clone()),
+                                    message: format!("ours deleted YAML document /{out_idx} while theirs modified it"),
+                                });
+                            }
+                        }
+                    }
+                }
+                (Some(b), Some(o), None) => {
+                    if b_vals[b].semantically_eq(&o_vals[o]) {
+                        // Cleanly deleted in theirs.
+                    } else {
+                        match strategy {
+                            ConflictStrategy::Ours => merged_slices.push(o_slices[o].clone()),
+                            ConflictStrategy::Theirs => {}
+                            ConflictStrategy::Markers | ConflictStrategy::Fail => {
+                                let slice = if strategy == ConflictStrategy::Markers {
+                                    format_doc_conflict_block(
+                                        Some(&b_slices[b]),
+                                        Some(&o_slices[o]),
+                                        None,
+                                        opts,
+                                    )
+                                } else {
+                                    o_slices[o].clone()
+                                };
+                                merged_slices.push(slice);
+                                all_conflicts.push(MergeConflict {
+                                    path: format!("/{out_idx}"),
+                                    kind: ConflictKind::DeleteModify,
+                                    base: Some(b_vals[b].clone()),
+                                    ours: Some(o_vals[o].clone()),
+                                    theirs: None,
+                                    message: format!("theirs deleted YAML document /{out_idx} while ours modified it"),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let joined = join_document_slices_encoded(&merged_slices, out_tail, encoding);
+    Ok(if all_conflicts.is_empty() {
+        MergeResult::Clean(joined)
+    } else {
+        MergeResult::Conflicts {
+            output: joined,
+            conflicts: all_conflicts,
+        }
+    })
+}
 
 struct MergeCheckHook<'a> {
     dup_rev: Option<&'static str>,

@@ -459,18 +459,10 @@ impl ParquetSource {
                 .ok_or(ParquetError::InvalidArgument(
                     "projection column index out of bounds",
                 ))?;
-            let (leaf_lo, leaf_hi) =
-                tree.top_col_leaf_range(tc)
-                    .ok_or(ParquetError::InvalidArgument(
-                        "projection column index out of bounds",
-                    ))?;
-            for leaf in &tree.leaves[leaf_lo..leaf_hi] {
-                if leaf.physical_type == PhysicalType::Int96 {
-                    return Err(ParquetError::Unsupported(
-                        "deprecated INT96 physical type is not supported",
-                    ));
-                }
-            }
+            tree.top_col_leaf_range(tc)
+                .ok_or(ParquetError::InvalidArgument(
+                    "projection column index out of bounds",
+                ))?;
             let is_flat = tree.is_flat_top_col(tc);
             has_nested |= !is_flat;
             is_flat_proj.push(is_flat);

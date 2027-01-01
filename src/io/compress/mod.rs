@@ -48,6 +48,10 @@ pub enum Codec {
     Gzip,
     /// RFC 8878 Zstandard frame format.
     Zstd,
+    /// Hadoop `LzoCodec` block-framed LZO1X (Parquet `LZO`).
+    Lzo,
+    /// Legacy Hadoop `Lz4Codec` block-framed LZ4 (Parquet `LZ4`).
+    HadoopLz4,
 }
 
 use CompressError::{Corrupt, OutOfMemory, Unsupported};
@@ -2129,7 +2133,235 @@ pub fn decompress_block(
         Codec::Lz4Raw => decompress_lz4_raw(src, expected_uncompressed_len, out, max_bytes),
         Codec::Gzip => decompress_gzip(src, expected_uncompressed_len, out, max_bytes),
         Codec::Zstd => decompress_zstd(src, expected_uncompressed_len, out, max_bytes),
+        Codec::Lzo => {
+            decompress_hadoop_blocks(src, expected_uncompressed_len, out, max_bytes, false)
+        }
+        Codec::HadoopLz4 => {
+            decompress_hadoop_blocks(src, expected_uncompressed_len, out, max_bytes, true)
+        }
     }
+}
+
+/// Decompresses a Hadoop `BlockCompressorStream`-framed buffer (used by Parquet `LZO` and legacy
+/// Hadoop `LZ4`): repeated `[u32 BE uncomp_block_len]([u32 BE comp_subblock_len][payload])*`.
+fn decompress_hadoop_blocks(
+    src: &[u8],
+    expected_uncompressed_len: usize,
+    out: &mut Vec<u8>,
+    max_bytes: usize,
+    is_lz4: bool,
+) -> Result<(), CompressError> {
+    if expected_uncompressed_len > max_bytes {
+        return Err(OutOfMemory);
+    }
+    out.clear();
+    if expected_uncompressed_len == 0 {
+        return Ok(());
+    }
+    reserve_buf(out, expected_uncompressed_len)?;
+    let mut pos = 0usize;
+    while pos < src.len() && out.len() < expected_uncompressed_len {
+        let blk_hdr: [u8; 4] = src
+            .get(pos..pos + 4)
+            .ok_or(Corrupt("truncated Hadoop block uncompressed length"))?
+            .try_into()
+            .unwrap();
+        pos += 4;
+        let blk_uncomp = u32::from_be_bytes(blk_hdr) as usize;
+        let blk_target = out
+            .len()
+            .checked_add(blk_uncomp)
+            .filter(|&t| t <= expected_uncompressed_len && t <= max_bytes)
+            .ok_or(Corrupt("Hadoop block uncompressed length exceeds page"))?;
+        let mut blk_decoded = 0usize;
+        while blk_decoded < blk_uncomp {
+            let sub_hdr: [u8; 4] = src
+                .get(pos..pos + 4)
+                .ok_or(Corrupt("truncated Hadoop sub-block compressed length"))?
+                .try_into()
+                .unwrap();
+            pos += 4;
+            let comp_len = u32::from_be_bytes(sub_hdr) as usize;
+            let comp_end = pos
+                .checked_add(comp_len)
+                .filter(|&e| e <= src.len())
+                .ok_or(Corrupt("Hadoop sub-block exceeds input"))?;
+            let sub_src = &src[pos..comp_end];
+            pos = comp_end;
+            let rem_blk = blk_uncomp - blk_decoded;
+            let produced = if is_lz4 {
+                decompress_lz4_block(sub_src, out, out.len(), rem_blk)?
+            } else {
+                let before = out.len();
+                decompress_lzo1x_block(sub_src, out, blk_target)?;
+                out.len() - before
+            };
+            if produced == 0 && rem_blk > 0 {
+                return Err(Corrupt("empty Hadoop compressed sub-block"));
+            }
+            blk_decoded = blk_decoded
+                .checked_add(produced)
+                .filter(|&d| d <= blk_uncomp)
+                .ok_or(Corrupt("Hadoop compressed sub-block overflow"))?;
+        }
+        if out.len() != blk_target {
+            return Err(Corrupt("Hadoop block decoded length mismatch"));
+        }
+    }
+    if out.len() != expected_uncompressed_len {
+        return Err(Corrupt("Hadoop compressed block length mismatch"));
+    }
+    Ok(())
+}
+
+/// Safe pure-Rust LZO1X block decompressor (appends into `out`, bounded by `max_out_len`,
+/// enforcing match distances strictly within the current sub-block starting at `out.len()`).
+fn decompress_lzo1x_block(
+    src: &[u8],
+    out: &mut Vec<u8>,
+    max_out_len: usize,
+) -> Result<(), CompressError> {
+    if src.is_empty() {
+        return Err(Corrupt("empty LZO1X block"));
+    }
+    let out_start = out.len();
+    let copy_lits = |ip: &mut usize, n: usize, out: &mut Vec<u8>| -> Result<(), CompressError> {
+        let end = ip
+            .checked_add(n)
+            .filter(|&e| e <= src.len())
+            .ok_or(Corrupt("LZO1X literal exceeds input"))?;
+        if out.len().saturating_add(n) > max_out_len {
+            return Err(Corrupt("LZO1X literal exceeds output limit"));
+        }
+        out.extend_from_slice(&src[*ip..end]);
+        *ip = end;
+        Ok(())
+    };
+    let copy_match = |dist: usize, len: usize, out: &mut Vec<u8>| -> Result<(), CompressError> {
+        if dist == 0 || dist > out.len() - out_start {
+            return Err(Corrupt("LZO1X match distance out of bounds"));
+        }
+        if out.len().saturating_add(len) > max_out_len {
+            return Err(Corrupt("LZO1X match exceeds output limit"));
+        }
+        let start = out.len() - dist;
+        for mpos in start..start + len {
+            let b = out[mpos];
+            out.push(b);
+        }
+        Ok(())
+    };
+    let read_ext = |ip: &mut usize, base: usize| -> Result<usize, CompressError> {
+        let mut extra = 0usize;
+        loop {
+            let b = *src.get(*ip).ok_or(Corrupt("truncated LZO1X length"))?;
+            *ip += 1;
+            if b == 0 {
+                extra = extra
+                    .checked_add(255)
+                    .filter(|&x| x <= max_out_len)
+                    .ok_or(Corrupt("LZO1X extended length overflow"))?;
+            } else {
+                return base
+                    .checked_add(extra)
+                    .and_then(|v| v.checked_add(b as usize))
+                    .ok_or(Corrupt("LZO1X length overflow"));
+            }
+        }
+    };
+
+    #[derive(Clone, Copy)]
+    enum State {
+        /// Expect either a literal-run opcode (`t < 16`, length `>= 4`) or an M2/M3/M4 match (`t >= 16`).
+        NeedLiteralOrMatch,
+        /// Immediately after 1..=3 literals: `t < 16` is a short M1 match (dist `1..=1024`, len 2).
+        AfterShortLiteral,
+        /// Immediately after `>= 4` literals: `t < 16` is a long M1 match (dist `2049..=3072`, len 3).
+        AfterLongLiteral,
+    }
+
+    let mut ip = 0usize;
+    let mut state = if src[0] > 17 {
+        let lit = (src[0] - 17) as usize;
+        ip = 1;
+        copy_lits(&mut ip, lit, out)?;
+        if lit < 4 {
+            State::AfterShortLiteral
+        } else {
+            State::AfterLongLiteral
+        }
+    } else {
+        State::NeedLiteralOrMatch
+    };
+
+    loop {
+        let t = *src.get(ip).ok_or(Corrupt("truncated LZO1X opcode"))? as usize;
+        ip += 1;
+
+        let (dist, len, trail) = if t < 16 {
+            match state {
+                State::NeedLiteralOrMatch => {
+                    let lit = if t == 0 { read_ext(&mut ip, 15)? } else { t } + 3;
+                    copy_lits(&mut ip, lit, out)?;
+                    state = State::AfterLongLiteral;
+                    continue;
+                }
+                State::AfterShortLiteral => {
+                    let next = *src.get(ip).ok_or(Corrupt("truncated LZO1X M1"))? as usize;
+                    ip += 1;
+                    (1 + (t >> 2) + (next << 2), 2, t & 3)
+                }
+                State::AfterLongLiteral => {
+                    let next = *src.get(ip).ok_or(Corrupt("truncated LZO1X M1"))? as usize;
+                    ip += 1;
+                    (1 + 0x0800 + (t >> 2) + (next << 2), 3, t & 3)
+                }
+            }
+        } else if t >= 64 {
+            let next = *src.get(ip).ok_or(Corrupt("truncated LZO1X M2"))? as usize;
+            ip += 1;
+            let dist = 1 + ((t >> 2) & 7) + (next << 3);
+            let len = (t >> 5) + 1;
+            (dist, len, t & 3)
+        } else if t >= 32 {
+            let mut len = t & 31;
+            if len == 0 {
+                len = read_ext(&mut ip, 31)?;
+            }
+            let b0 = *src.get(ip).ok_or(Corrupt("truncated LZO1X M3"))? as usize;
+            let b1 = *src.get(ip + 1).ok_or(Corrupt("truncated LZO1X M3"))? as usize;
+            ip += 2;
+            let dist = 1 + (b0 >> 2) + (b1 << 6);
+            (dist, len + 2, b0 & 3)
+        } else {
+            let mut len = t & 7;
+            if len == 0 {
+                len = read_ext(&mut ip, 7)?;
+            }
+            let b0 = *src.get(ip).ok_or(Corrupt("truncated LZO1X M4"))? as usize;
+            let b1 = *src.get(ip + 1).ok_or(Corrupt("truncated LZO1X M4"))? as usize;
+            ip += 2;
+            let off_hi = (t & 8) << 11;
+            let off_lo = (b0 >> 2) + (b1 << 6);
+            if off_hi == 0 && off_lo == 0 {
+                if len != 1 {
+                    return Err(Corrupt("invalid LZO1X EOS marker"));
+                }
+                break;
+            }
+            let dist = 0x4000 + off_hi + off_lo;
+            (dist, len + 2, b0 & 3)
+        };
+
+        copy_match(dist, len, out)?;
+        if trail > 0 {
+            copy_lits(&mut ip, trail, out)?;
+            state = State::AfterShortLiteral;
+        } else {
+            state = State::NeedLiteralOrMatch;
+        }
+    }
+    Ok(())
 }
 
 const SNAPPY_HM: u32 = 0x1e35_a7bd;
@@ -2746,6 +2978,7 @@ pub fn compress_block(codec: Codec, src: &[u8], dst: &mut Vec<u8>) -> Result<(),
             dst.clear();
             append_zstd_level(src, 3, dst)
         }
+        Codec::Lzo | Codec::HadoopLz4 => Err(Unsupported("LZO/Hadoop LZ4 compression unsupported")),
     }
 }
 

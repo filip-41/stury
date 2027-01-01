@@ -16,7 +16,7 @@ use stury::engine::vm::{
     VmConstWatermark, VmStore,
 };
 use stury::formats::json as fjson;
-use stury::host::{ByteRead, ByteWrite, InlineExecutor, IoError, MonotonicClock};
+use stury::host::{ByteRead, ByteWrite, InlineExecutor, IoError, SystemClock, os_seed};
 use stury::ir::{BinaryOp, Op};
 use stury::lang::jq::{CompiledJq, DEFAULT_MAX_JQ_DEPTH, JqCompileOptions};
 use stury::model::columnar::{BATCH_SIZE, DynMorselCursor, OwnedBatch, ScalarValue};
@@ -573,7 +573,7 @@ pub(super) struct ReusableVmStore {
 impl ReusableVmStore {
     pub(super) fn new() -> Self {
         Self {
-            store: Some(VmStore::new(b"")),
+            store: Some(VmStore::with_seed(b"", os_seed())),
             wm: None,
         }
     }
@@ -1354,7 +1354,8 @@ fn eval_jq_row_into(
     st: &mut VmStore<'_>,
     cfg: JqRunConfig,
     chunk: usize,
-    clock: &MonotonicClock,
+    clock: &SystemClock,
+    uuid_seed: u64,
     paths: &[String],
     vars: &BTreeMap<String, ScalarValue>,
     env_map: &BTreeMap<String, String>,
@@ -1388,6 +1389,7 @@ fn eval_jq_row_into(
     };
     let mut hooks = JqRuntimeHooks {
         clock: Some(clock),
+        uuid_seed,
         cancel: Some(cancel::token()),
         env: if env_map.is_empty() {
             BTreeMap::new()
@@ -1430,7 +1432,8 @@ struct JqRunner {
     env_map: BTreeMap<String, String>,
     uses_filename: bool,
     cfg: JqRunConfig,
-    clock: MonotonicClock,
+    clock: SystemClock,
+    uuid_seed: u64,
     fmt: HandleFormatter,
     chunk: usize,
     emitted: u64,
@@ -1468,7 +1471,8 @@ impl JqRunner {
             env_map,
             uses_filename,
             cfg: jq_cfg(o),
-            clock: MonotonicClock::new(),
+            clock: SystemClock::new(),
+            uuid_seed: os_seed(),
             fmt,
             chunk,
             emitted: 0,
@@ -1497,6 +1501,7 @@ impl JqRunner {
             self.cfg,
             self.chunk,
             &self.clock,
+            self.uuid_seed,
             &self.paths,
             &self.vars,
             &self.env_map,
@@ -2159,7 +2164,7 @@ fn try_run_ndjson_jq_parallel(
     o: &CliOptions,
     project_cfg: Option<&ProjectConfig>,
     eng: &QueryEngine,
-    clock: &MonotonicClock,
+    clock: &SystemClock,
     c: &CompiledJq,
     vars: &BTreeMap<String, ScalarValue>,
     paths: &[String],
@@ -2292,6 +2297,7 @@ fn try_run_ndjson_jq_parallel(
             })
             .collect();
 
+        let base_uuid_seed = os_seed();
         let (mut total_in, mut total_em, mut last_truthy) = (0u64, 0u64, None::<bool>);
         let mut wave_start = 0usize;
         while wave_start < num_chunks {
@@ -2300,6 +2306,8 @@ fn try_run_ndjson_jq_parallel(
             let stop_rel = AtomicUsize::new(wave_len);
 
             executor.run_parallel(workers, &|wid, _| {
+                let worker_seed =
+                    base_uuid_seed ^ (wid as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
                 let mut ws = worker_states[wid].lock().unwrap();
                 loop {
                     let rel = next_rel.fetch_add(1, Ordering::Relaxed);
@@ -2378,6 +2386,7 @@ fn try_run_ndjson_jq_parallel(
                                     cfg,
                                     64,
                                     clock,
+                                    worker_seed,
                                     paths,
                                     &live_vars,
                                     &env_map,
@@ -2530,7 +2539,7 @@ pub(crate) fn run_jq(o: &CliOptions, project_cfg: Option<&ProjectConfig>) -> Res
     let (mut out, cfg, clock, t0) = (
         OutWriter::for_options(o)?,
         jq_cfg(o),
-        MonotonicClock::new(),
+        SystemClock::new(),
         Instant::now(),
     );
     let mut route = "jq-vm";

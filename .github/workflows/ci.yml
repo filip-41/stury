@@ -122,15 +122,58 @@ jobs:
         run: |
           cargo fmt --manifest-path bindings/python/Cargo.toml -- --check
           cargo clippy --manifest-path bindings/python/Cargo.toml -- -D warnings
-      - name: Build and test Python bindings (PyO3 + Arrow PyCapsule)
+      - name: Build, test, and type-check Python bindings (PyO3 + Arrow PyCapsule)
         shell: bash
         run: |
           set -euo pipefail
           python3 -m venv .venv-py
-          .venv-py/bin/python -m pip install --upgrade pip "maturin>=1.7,<2.0" pytest pyarrow polars duckdb pandas
-          VIRTUAL_ENV="$PWD/.venv-py" .venv-py/bin/maturin develop --release --manifest-path bindings/python/Cargo.toml
+          .venv-py/bin/python -m pip install --upgrade pip "maturin>=1.7,<2.0" pytest mypy pyarrow polars duckdb pandas
+          VIRTUAL_ENV="$PWD/.venv-py" .venv-py/bin/maturin develop --release --locked --manifest-path bindings/python/Cargo.toml
           .venv-py/bin/pytest -v bindings/python/tests/
+          .venv-py/bin/mypy --config-file /dev/null --ignore-missing-imports bindings/python/python/stury
           .venv-py/bin/python bindings/python/bench/bench_python.py --require-stury --rows 2000 --warmup 1 --rounds 2 --json /tmp/bench-python-smoke.json
+
+  python-free-threaded:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.14t"
+          allow-prereleases: true
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: python-bindings-314t
+          workspaces: bindings/python
+      - name: Build and test free-threaded Python 3.14t bindings
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m venv .venv-py314t
+          .venv-py314t/bin/python -m pip install --upgrade pip "maturin>=1.8,<2.0" pytest
+          .venv-py314t/bin/python -c "import sys; assert not sys._is_gil_enabled(), 'expected GIL disabled on 3.14t'"
+          VIRTUAL_ENV="$PWD/.venv-py314t" .venv-py314t/bin/maturin develop --release --locked --manifest-path bindings/python/Cargo.toml
+          .venv-py314t/bin/pytest -v bindings/python/tests/test_api_contracts.py bindings/python/tests/test_model.py
+
+  supply-chain:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - name: Install cargo-deny
+        shell: bash
+        run: |
+          set -euo pipefail
+          ver="0.19.6"
+          tar="cargo-deny-${ver}-x86_64-unknown-linux-musl.tar.gz"
+          curl -fsSL "https://github.com/EmbarkStudios/cargo-deny/releases/download/${ver}/${tar}" -o "/tmp/${tar}"
+          tar -xzf "/tmp/${tar}" -C /tmp --strip-components=1 "cargo-deny-${ver}-x86_64-unknown-linux-musl/cargo-deny"
+          chmod +x /tmp/cargo-deny
+      - name: Run cargo-deny (advisories, licenses, bans, sources)
+        run: /tmp/cargo-deny check advisories licenses bans sources
 
   msrv:
     runs-on: ubuntu-latest

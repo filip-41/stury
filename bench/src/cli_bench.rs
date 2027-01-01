@@ -221,8 +221,185 @@ pub fn run_cli_suites(
     run_suite("cli_regex_log", suite_regex_log)?;
     run_suite("cli_edit_diff", suite_edit_diff)?;
     run_suite("cli_db", suite_db)?;
+    // Opt-in 2M–10M large-scale analytical suite (run explicitly with `--suite cli_scale`
+    // after `stury-bench fixtures --scale`).
+    if cfg
+        .suites
+        .iter()
+        .any(|s| s.eq_ignore_ascii_case("cli_scale"))
+    {
+        eprintln!("[cli] running suite: cli_scale");
+        let mut suite = Suite {
+            name: "cli_scale",
+            stury: &stury,
+            cfg,
+            cases: &mut cases,
+        };
+        suite_scale(&mut suite, fixtures_dir)?;
+    }
 
     Ok(cases)
+}
+
+fn suite_scale(s: &mut Suite<'_>, dir: &Path) -> Result<(), String> {
+    use ParityMode::*;
+    let sdir = dir.join("scale");
+    let (csv2m, pq10m, d500i, d500s, d6s) = (
+        sdir.join("table_2m.csv"),
+        sdir.join("table_10m.parquet"),
+        sdir.join("dim_500k_int.parquet"),
+        sdir.join("dim_500k_str.parquet"),
+        sdir.join("dim_6_str.parquet"),
+    );
+    for path in [&csv2m, &pq10m, &d500i, &d500s, &d6s] {
+        if !path.exists() {
+            return Err(format!(
+                "missing scale fixture {} (run `stury-bench fixtures --scale` first)",
+                path.display()
+            ));
+        }
+    }
+    let (csv2m_s, pq10m_s, d500i_s, d500s_s, d6s_s) = (
+        p(&csv2m),
+        p(&pq10m),
+        p(&d500i),
+        p(&d500s),
+        p(&d6s),
+    );
+    let (csv2m_len, pq10m_len) = (file_len(&csv2m)?, file_len(&pq10m)?);
+
+    s.run(
+        "pq_groupby_10m",
+        "GROUP BY region SUM(amount) over 10M Parquet rows",
+        pq10m_len,
+        SortedTableRoundedHash,
+        |c| {
+            c.stury(
+                "stury",
+                &[
+                    "--sql",
+                    "SELECT region, COUNT(*) AS n, SUM(amount) AS total FROM _ GROUP BY region ORDER BY region",
+                    "--to",
+                    "csv",
+                    &pq10m_s,
+                ],
+            )
+            .duckdb(
+                false,
+                format!(
+                    "SELECT region, COUNT(*) AS n, SUM(amount) AS total FROM read_parquet('{pq10m_s}') GROUP BY region ORDER BY region"
+                ),
+            )
+        },
+    )?;
+
+    s.run(
+        "csv_groupby_2m",
+        "GROUP BY region SUM(amount) over 2M CSV rows",
+        csv2m_len,
+        SortedTableRoundedHash,
+        |c| {
+            c.stury(
+                "stury",
+                &[
+                    "--sql",
+                    "SELECT region, COUNT(*) AS n, SUM(amount) AS total FROM _ GROUP BY region ORDER BY region",
+                    "--to",
+                    "csv",
+                    &csv2m_s,
+                ],
+            )
+            .duckdb(
+                false,
+                format!(
+                    "SELECT region, COUNT(*) AS n, SUM(amount) AS total FROM read_csv_auto('{csv2m_s}') GROUP BY region ORDER BY region"
+                ),
+            )
+        },
+    )?;
+
+    s.run(
+        "pq_join_500k_int_10m",
+        "Hash join 500k int dim x 10M Parquet fact + GROUP BY region",
+        pq10m_len,
+        SortedTableRoundedHash,
+        |c| {
+            c.stury(
+                "stury",
+                &[
+                    "--sql",
+                    "SELECT f.region, SUM(f.amount * d.weight) AS total FROM _ f JOIN d ON f.dim_int = d.dim_int GROUP BY f.region ORDER BY f.region",
+                    "--with",
+                    &format!("d={d500i_s}"),
+                    "--to",
+                    "csv",
+                    &pq10m_s,
+                ],
+            )
+            .duckdb(
+                false,
+                format!(
+                    "SELECT f.region, SUM(f.amount * d.weight) AS total FROM read_parquet('{pq10m_s}') f JOIN read_parquet('{d500i_s}') d ON f.dim_int = d.dim_int GROUP BY f.region ORDER BY f.region"
+                ),
+            )
+        },
+    )?;
+
+    s.run(
+        "pq_join_dim6_str_10m",
+        "Hash join 6-row dict string dim x 10M Parquet fact + GROUP BY region",
+        pq10m_len,
+        SortedTableRoundedHash,
+        |c| {
+            c.stury(
+                "stury",
+                &[
+                    "--sql",
+                    "SELECT f.region, SUM(f.amount * d.mult) AS total FROM _ f JOIN d ON f.region = d.region GROUP BY f.region ORDER BY f.region",
+                    "--with",
+                    &format!("d={d6s_s}"),
+                    "--to",
+                    "csv",
+                    &pq10m_s,
+                ],
+            )
+            .duckdb(
+                false,
+                format!(
+                    "SELECT f.region, SUM(f.amount * d.mult) AS total FROM read_parquet('{pq10m_s}') f JOIN read_parquet('{d6s_s}') d ON f.region = d.region GROUP BY f.region ORDER BY f.region"
+                ),
+            )
+        },
+    )?;
+
+    s.run(
+        "pq_join_500k_str_10m",
+        "Hash join 500k string dim x 10M Parquet fact + GROUP BY region",
+        pq10m_len,
+        SortedTableRoundedHash,
+        |c| {
+            c.stury(
+                "stury",
+                &[
+                    "--sql",
+                    "SELECT f.region, SUM(f.amount * d.weight) AS total FROM _ f JOIN d ON f.dim_str = d.dim_str GROUP BY f.region ORDER BY f.region",
+                    "--with",
+                    &format!("d={d500s_s}"),
+                    "--to",
+                    "csv",
+                    &pq10m_s,
+                ],
+            )
+            .duckdb(
+                false,
+                format!(
+                    "SELECT f.region, SUM(f.amount * d.weight) AS total FROM read_parquet('{pq10m_s}') f JOIN read_parquet('{d500s_s}') d ON f.dim_str = d.dim_str GROUP BY f.region ORDER BY f.region"
+                ),
+            )
+        },
+    )?;
+
+    Ok(())
 }
 
 fn suite_json(s: &mut Suite<'_>, dir: &Path) -> Result<(), String> {
@@ -749,6 +926,7 @@ fn run_cli_case(
     cfg: &CliBenchConfig,
 ) -> Result<CaseRecord, String> {
     let mut parity_digests = Vec::with_capacity(cmds.len());
+    let mut raw_stdouts: Vec<Vec<u8>> = Vec::with_capacity(cmds.len());
     let mut versions = Vec::with_capacity(cmds.len());
     for spec in cmds {
         let mut last_stdout = Vec::new();
@@ -757,7 +935,25 @@ fn run_cli_case(
             last_stdout = out;
         }
         parity_digests.push(canonical_parity(&last_stdout, spec.parity_mode));
+        raw_stdouts.push(last_stdout);
         versions.push(detect_tool_version(&spec.program));
+    }
+    // For numeric tabular outputs, verify exact integer/string cells and relative 1e-6 float
+    // agreement directly against the baseline (`cmds[0]`) instead of coarse 2-decimal rounding.
+    if cmds
+        .first()
+        .is_some_and(|c| matches!(c.parity_mode, ParityMode::SortedTableRoundedHash))
+    {
+        let base_rows = parse_sorted_csv_rows(&raw_stdouts[0]);
+        let base_tag = format!("table_tol1e-6 rows={}", base_rows.len());
+        parity_digests[0] = base_tag.clone();
+        for i in 1..cmds.len() {
+            let peer_rows = parse_sorted_csv_rows(&raw_stdouts[i]);
+            parity_digests[i] = match compare_csv_tables_tol(&base_rows, &peer_rows, 1e-6) {
+                Ok(()) => base_tag.clone(),
+                Err(diff) => format!("drift:{diff}"),
+            };
+        }
     }
 
     let mut all_round_ns: Vec<Vec<f64>> = vec![Vec::with_capacity(cfg.rounds); cmds.len()];
@@ -970,10 +1166,12 @@ fn canonical_parity(stdout: &[u8], mode: ParityMode) -> String {
                     line.split(',')
                         .map(|cell| {
                             let c = cell.trim();
-                            if let Ok(f) = c.parse::<f64>()
+                            if let Ok(iv) = c.parse::<i64>() {
+                                iv.to_string()
+                            } else if let Ok(f) = c.parse::<f64>()
                                 && f.is_finite()
                             {
-                                format!("{f:.2}")
+                                format!("{f:.6e}")
                             } else {
                                 c.to_owned()
                             }
@@ -985,6 +1183,57 @@ fn canonical_parity(stdout: &[u8], mode: ParityMode) -> String {
             hash_sorted_rows(rows)
         }
     }
+}
+
+fn parse_sorted_csv_rows(stdout: &[u8]) -> Vec<Vec<String>> {
+    let s = String::from_utf8_lossy(stdout);
+    let mut rows: Vec<Vec<String>> = s
+        .lines()
+        .skip(1)
+        .map(|l| l.trim().replace('"', ""))
+        .filter(|l| !l.is_empty())
+        .map(|line| line.split(',').map(|c| c.trim().to_owned()).collect())
+        .collect();
+    rows.sort();
+    rows
+}
+
+fn compare_csv_tables_tol(
+    base: &[Vec<String>],
+    peer: &[Vec<String>],
+    rel_tol: f64,
+) -> Result<(), String> {
+    if base.len() != peer.len() {
+        return Err(format!("rows {}!={}", base.len(), peer.len()));
+    }
+    for (ri, (br, pr)) in base.iter().zip(peer).enumerate() {
+        if br.len() != pr.len() {
+            return Err(format!("r{ri} cols {}!={}", br.len(), pr.len()));
+        }
+        for (ci, (bc, pc)) in br.iter().zip(pr).enumerate() {
+            if bc == pc {
+                continue;
+            }
+            if let (Ok(bi), Ok(pi)) = (bc.parse::<i64>(), pc.parse::<i64>()) {
+                if bi != pi {
+                    return Err(format!("r{ri}c{ci} int {bi}!={pi}"));
+                }
+                continue;
+            }
+            if let (Ok(bf), Ok(pf)) = (bc.parse::<f64>(), pc.parse::<f64>())
+                && bf.is_finite()
+                && pf.is_finite()
+            {
+                let scale = 1.0_f64.max(bf.abs()).max(pf.abs());
+                if (bf - pf).abs() <= rel_tol * scale {
+                    continue;
+                }
+                return Err(format!("r{ri}c{ci} float {bf}!={pf}"));
+            }
+            return Err(format!("r{ri}c{ci} '{bc}'!='{pc}'"));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(unix)]

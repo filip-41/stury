@@ -364,6 +364,9 @@ impl<'a, 'b> XmlSink<'a, 'b> {
                     i = super::cst::parse::scan_pi_span(rest, i)
                         .map_err(|_| bad())?
                         .1;
+                } else if super::cst::parse::is_safe_doctype_markup_decl(&rest[i..]) {
+                    i = super::cst::parse::scan_safe_doctype_markup_decl(rest, i)
+                        .map_err(|_| bad())?;
                 } else {
                     return Err(bad());
                 }

@@ -1430,9 +1430,11 @@ fn run_check_schema_with_cancel(
         return Ok(ex);
     }
     if o.files.is_empty() && io::stdin().is_terminal() {
-        return Err(E::usage(
-            "stury: check --schema requires input file(s) or piped stdin",
-        ));
+        let mut err = E::usage("stury: check --schema requires input file(s) or piped stdin");
+        if cfg.is_some() {
+            err = err.with_hint("pass '.' to check the current directory using stury.toml rules");
+        }
+        return Err(err);
     }
     let mut schema_cache: BTreeMap<String, SchemaDoc> = BTreeMap::new();
     if let Some(ref sp) = o.schema_path {

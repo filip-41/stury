@@ -4,7 +4,7 @@
 
 use std::io::{self, BufReader, IsTerminal, Write};
 
-use stury::host::MonotonicClock;
+use stury::host::SystemClock;
 use stury::model::columnar::ScalarValue;
 use stury::model::format::{CapFlags as C, FormatId as F};
 use stury::model::write::WriteOptions;
@@ -24,6 +24,9 @@ use super::input::{
     ReadLineOutcome, Res, batch_row_struct, read_bounded_line, table_source_from_input,
 };
 use super::io::{LazyExecutor, open_input_bounded};
+use super::line_edit::{
+    LineRead, load_history, read_interactive_line, resolve_history_path, save_history,
+};
 use super::out::{build_write_options_for, compact_json_scalar};
 use super::table::{TableStyle, write_scalars_as_display_table_styled};
 
@@ -325,7 +328,7 @@ struct ReplState<'a> {
     out_fmt: OutputFormat,
     doc: LoadedDoc,
     eng: QueryEngine,
-    clock: MonotonicClock,
+    clock: SystemClock,
     history: Vec<String>,
 }
 
@@ -506,6 +509,11 @@ pub(crate) fn run_repl(o: &CliOptions) -> Res {
         Some(path) => LoadedDoc::load_file(path, o, o.from)?,
         None => LoadedDoc::null_doc(),
     };
+    let hist_path = resolve_history_path(is_tty);
+    let initial_history = hist_path
+        .as_deref()
+        .map(|p| load_history(p, MAX_HISTORY_ENTRIES))
+        .unwrap_or_default();
     let mut st = ReplState {
         o,
         is_tty,
@@ -514,8 +522,8 @@ pub(crate) fn run_repl(o: &CliOptions) -> Res {
         out_fmt: o.to.unwrap_or(OutputFormat::Format(F::Json)),
         doc,
         eng: QueryEngine::new(),
-        clock: MonotonicClock::new(),
-        history: Vec::new(),
+        clock: SystemClock::new(),
+        history: initial_history,
     };
     let (mut reader, mut stdout, mut stderr) =
         (BufReader::new(io::stdin()), io::stdout(), io::stderr());
@@ -531,26 +539,51 @@ pub(crate) fn run_repl(o: &CliOptions) -> Res {
     }
 
     let (mut pending, mut empty_ctrl_c) = (String::new(), 0u8);
+    let mut exit_err: Option<E> = None;
     loop {
         if cancel::is_terminated() {
-            return Err(cancel::cancelled_error());
-        }
-        if is_tty {
-            let _ = if pending.is_empty() {
-                write!(stderr, "stury({})> ", st.lang.name())
-            } else {
-                write!(stderr, "...> ")
-            };
-            let _ = stderr.flush();
+            exit_err = Some(cancel::cancelled_error());
+            break;
         }
         let max_piece = MAX_REPL_LINE_BYTES.saturating_sub(pending.len());
-        let raw_line = match read_bounded_line(&mut reader, max_piece, true) {
+        let prompt = if pending.is_empty() {
+            format!("stury({})> ", st.lang.name())
+        } else {
+            "...> ".to_owned()
+        };
+        let interactive_res = if is_tty {
+            read_interactive_line(&prompt, &st.history, max_piece, &mut stderr)
+        } else {
+            Ok(None)
+        };
+        let mut interrupted_had_input = false;
+        let raw_outcome = match interactive_res {
+            Ok(Some(LineRead::Line(s))) => Ok(ReadLineOutcome::Line(s.into_bytes())),
+            Ok(Some(LineRead::Eof)) => Ok(ReadLineOutcome::Eof),
+            Ok(Some(LineRead::TooLarge)) => Ok(ReadLineOutcome::TooLarge),
+            Ok(Some(LineRead::Interrupted { had_input })) => {
+                interrupted_had_input = had_input;
+                Err(io::Error::from(io::ErrorKind::Interrupted))
+            }
+            Ok(None) => {
+                if is_tty {
+                    let _ = write!(stderr, "{prompt}");
+                    let _ = stderr.flush();
+                }
+                read_bounded_line(&mut reader, max_piece, true)
+            }
+            Err(e) => Err(e),
+        };
+        let raw_line = match raw_outcome {
             Ok(ReadLineOutcome::Eof) => {
                 if cancel::is_terminated() {
-                    return Err(cancel::cancelled_error());
+                    exit_err = Some(cancel::cancelled_error());
+                    break;
                 }
-                if !pending.trim().is_empty() {
-                    st.eval_and_print(pending.trim(), &mut stdout, &mut stderr)?;
+                if !pending.trim().is_empty()
+                    && let Err(e) = st.eval_and_print(pending.trim(), &mut stdout, &mut stderr)
+                {
+                    exit_err = Some(e);
                 }
                 break;
             }
@@ -563,10 +596,11 @@ pub(crate) fn run_repl(o: &CliOptions) -> Res {
             Ok(ReadLineOutcome::Line(b)) => b,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {
                 if cancel::is_terminated() {
-                    return Err(cancel::cancelled_error());
+                    exit_err = Some(cancel::cancelled_error());
+                    break;
                 }
                 cancel::reset();
-                if !pending.is_empty() {
+                if !pending.is_empty() || interrupted_had_input {
                     pending.clear();
                     empty_ctrl_c = 0;
                     if is_tty {
@@ -586,11 +620,15 @@ pub(crate) fn run_repl(o: &CliOptions) -> Res {
                 }
                 continue;
             }
-            Err(e) => return Err(E::rt_at("repl", e)),
+            Err(e) => {
+                exit_err = Some(E::rt_at("repl", e));
+                break;
+            }
         };
         if cancel::is_cancelled() {
             if cancel::is_terminated() {
-                return Err(cancel::cancelled_error());
+                exit_err = Some(cancel::cancelled_error());
+                break;
             }
             cancel::reset();
             pending.clear();
@@ -649,11 +687,22 @@ pub(crate) fn run_repl(o: &CliOptions) -> Res {
         if trimmed.is_empty() {
             continue;
         }
-        if st.history.len() >= MAX_HISTORY_ENTRIES {
-            st.history.remove(0);
+        if st.history.last().map(String::as_str) != Some(trimmed) {
+            if st.history.len() >= MAX_HISTORY_ENTRIES {
+                st.history.remove(0);
+            }
+            st.history.push(trimmed.to_owned());
         }
-        st.history.push(trimmed.to_owned());
-        st.eval_and_print(trimmed, &mut stdout, &mut stderr)?;
+        if let Err(e) = st.eval_and_print(trimmed, &mut stdout, &mut stderr) {
+            exit_err = Some(e);
+            break;
+        }
+    }
+    if let Some(ref p) = hist_path {
+        save_history(p, &st.history, MAX_HISTORY_ENTRIES);
+    }
+    if let Some(e) = exit_err {
+        return Err(e);
     }
     Ok(RunExit::Code(EXIT_OK))
 }

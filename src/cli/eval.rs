@@ -10,7 +10,7 @@ use stury::engine::nav::{
 };
 use stury::formats::dispatch::for_each_doc_tape;
 use stury::formats::{json as fjson, make_tree_writer};
-use stury::host::{InlineExecutor, MonotonicClock};
+use stury::host::{Clock, InlineExecutor, os_seed};
 use stury::ir::nav::{DisplaySuffix, NavPlan};
 use stury::lang::CompileError;
 use stury::model::columnar::ScalarValue;
@@ -263,7 +263,7 @@ pub(crate) fn eval_compiled(
     inp: QueryInput<'_>,
     o: &CliOptions,
     eng: &QueryEngine,
-    clock: &MonotonicClock,
+    clock: &dyn Clock,
 ) -> Result<Vec<ScalarValue>, EvalError> {
     eval_compiled_with_cancel(compiled, inp, o, eng, clock, cancel::token())
 }
@@ -273,7 +273,7 @@ pub(crate) fn eval_compiled_with_cancel(
     inp: QueryInput<'_>,
     o: &CliOptions,
     eng: &QueryEngine,
-    clock: &MonotonicClock,
+    clock: &dyn Clock,
     cancel_tok: &dyn stury::host::CancelToken,
 ) -> Result<Vec<ScalarValue>, EvalError> {
     if cancel_tok.is_cancelled() {
@@ -318,6 +318,7 @@ pub(crate) fn eval_compiled_with_cancel(
     eval_opts.max_depth = o.max_depth;
     eval_opts.engine = Some(&se);
     eval_opts.clock = Some(clock);
+    eval_opts.uuid_seed = os_seed();
 
     match compiled.lang() {
         FacadeQueryLang::Sq | FacadeQueryLang::Jq => {

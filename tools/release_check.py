@@ -69,6 +69,43 @@ def check_mcp_tool_parity(errs: list[str]) -> None:
         errs.append(f"server.json: extra MCP tool(s) absent from serve.rs: {extra}")
 
 
+def check_third_party_notices(errs: list[str]) -> None:
+    lock_path = REPO_ROOT / "Cargo.lock"
+    notices_path = REPO_ROOT / "THIRD_PARTY_NOTICES.md"
+    for p in (lock_path, notices_path):
+        if not p.is_file():
+            errs.append(f"missing file: {p.relative_to(REPO_ROOT)}")
+            return
+    workspace_pkgs = {"stury", "stury-derive", "stury-c"}
+    lock_versions: dict[str, set[str]] = {}
+    cur_name: str | None = None
+    for line in lock_path.read_text(encoding="utf-8").splitlines():
+        m_name = re.match(r'^name\s*=\s*"([^"]+)"', line)
+        if m_name:
+            cur_name = m_name.group(1)
+            continue
+        m_ver = re.match(r'^version\s*=\s*"([^"]+)"', line)
+        if m_ver and cur_name is not None:
+            if cur_name not in workspace_pkgs:
+                lock_versions.setdefault(cur_name, set()).add(m_ver.group(1))
+            cur_name = None
+    notice_versions: dict[str, set[str]] = {}
+    for m in re.finditer(
+        r"^\|\s*`([^`]+)`\s*\|\s*`([^`]+)`\s*\|",
+        notices_path.read_text(encoding="utf-8"),
+        re.M,
+    ):
+        notice_versions.setdefault(m.group(1), set()).add(m.group(2))
+    for crate, vers in sorted(lock_versions.items()):
+        got = notice_versions.get(crate)
+        if got != vers:
+            errs.append(
+                f"THIRD_PARTY_NOTICES.md: crate `{crate}` version mismatch (lock={sorted(vers)}, notices={sorted(got or ())})"
+            )
+    for crate in sorted(set(notice_versions) - set(lock_versions)):
+        errs.append(f"THIRD_PARTY_NOTICES.md: stale crate `{crate}` not in Cargo.lock")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Verify release version & C ABI consistency.")
     ap.add_argument(
@@ -202,6 +239,7 @@ def main() -> int:
 
     check_capi_symbol_parity(errs)
     check_mcp_tool_parity(errs)
+    check_third_party_notices(errs)
 
     if errs:
         for e in errs:

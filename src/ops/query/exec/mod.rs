@@ -624,7 +624,7 @@ fn execute_plan_with_budget_at_depth(
 ) -> Result<QueryStreamResult, QueryError> {
     let t0 = clock.now_ns();
     let mut run_plan = plan.optimized.plan.clone();
-    substitute_params(run_plan.exprs_mut(), engine.params_map())?;
+    substitute_params(run_plan.exprs_mut(), engine.params_map(), clock)?;
     let mut state = ExecState {
         engine,
         plan_ref: plan,
@@ -701,19 +701,58 @@ pub(super) fn execute_plan_at_depth(
 fn substitute_params(
     arena: &mut ExprArena,
     params: &BTreeMap<String, ScalarValue>,
+    clock: &dyn Clock,
 ) -> Result<(), QueryError> {
+    let mut cached_wall_us: Option<i64> = None;
+    let wall_us = |cache: &mut Option<i64>| -> i64 {
+        *cache.get_or_insert_with(|| (clock.wall_ns() / 1_000) as i64)
+    };
     for i in 0..arena.len() {
         let id = ExprId(i as u32);
-        if let Some(ExprNode::Param(pidx)) = arena.node(id) {
-            let name = arena.param_name(pidx).unwrap_or("");
-            let val = params
-                .get(name)
-                .cloned()
-                .ok_or_else(|| QueryError::MissingParam(String::from(name)))?;
-            let lit_id = arena.lit_expr(val);
-            if let Some(n) = arena.node(lit_id) {
-                arena.set_node(id, n);
+        match arena.node(id) {
+            Some(ExprNode::Param(pidx)) => {
+                let name = arena.param_name(pidx).unwrap_or("");
+                let val = params
+                    .get(name)
+                    .cloned()
+                    .ok_or_else(|| QueryError::MissingParam(String::from(name)))?;
+                let lit_id = arena.lit_expr(val);
+                if let Some(n) = arena.node(lit_id) {
+                    arena.set_node(id, n);
+                }
             }
+            Some(ExprNode::Call(
+                bi @ (BuiltinId::CurrentDate
+                | BuiltinId::CurrentTimestamp
+                | BuiltinId::CurrentTime),
+                _,
+                0,
+            )) => {
+                let us = wall_us(&mut cached_wall_us);
+                let val = match bi {
+                    BuiltinId::CurrentDate => {
+                        ScalarValue::Date32(us.div_euclid(86_400_000_000) as i32)
+                    }
+                    BuiltinId::CurrentTimestamp => ScalarValue::Timestamp64 {
+                        ticks: us,
+                        tz_id: 0,
+                        unit: crate::model::columnar::TimeUnit::Microsecond,
+                    },
+                    BuiltinId::CurrentTime => {
+                        let secs = us.rem_euclid(86_400_000_000) / 1_000_000;
+                        let h = secs / 3600;
+                        let m = (secs % 3600) / 60;
+                        let s = secs % 60;
+                        ScalarValue::Utf8(alloc::format!("{h:02}:{m:02}:{s:02}"))
+                    }
+                    _ => unreachable!(),
+                };
+                let lit_id = arena.lit_expr(val);
+                if let Some(n) = arena.node(lit_id) {
+                    arena.set_node(id, n);
+                }
+            }
+            _ => {}
         }
     }
     Ok(())
@@ -722,6 +761,15 @@ fn substitute_params(
 #[inline]
 fn count_rows(batches: &[OwnedBatch]) -> u64 {
     batches.iter().map(|b| b.len() as u64).sum()
+}
+
+fn has_distinct_agg(spec: &AggregateSpec) -> bool {
+    spec.aggs.iter().any(|a| {
+        matches!(
+            a,
+            AggOp::CountDistinct(_) | AggOp::SumDistinct(_) | AggOp::AvgDistinct(_)
+        )
+    })
 }
 
 fn single_distinct_agg_col(spec: &AggregateSpec) -> Option<usize> {
@@ -2043,16 +2091,13 @@ fn is_op_locally_dag_lowerable(plan: &PlanArena, node: &crate::ir::PlanNode) -> 
         | PlanOp::Unpivot { .. }
         | PlanOp::SharedCteScan { .. } => true,
         PlanOp::HashAggregate { spec, .. } => {
-            !spec.aggs.iter().any(|a| {
-                matches!(
-                    a,
-                    AggOp::CountDistinct(_) | AggOp::SumDistinct(_) | AggOp::AvgDistinct(_)
-                )
-            }) || single_distinct_agg_col(spec).is_some()
+            !has_distinct_agg(spec) || spec.grouping_sets.is_empty()
         }
         PlanOp::Distinct { on_cols, .. } => on_cols.is_empty() && !node.output_schema.is_empty(),
         PlanOp::HashJoin { spec, .. } => {
-            !spec.is_asof() && spec.range.is_none() && !spec.left_keys.is_empty()
+            !spec.is_asof()
+                && spec.range.is_none()
+                && (!spec.left_keys.is_empty() || spec.residual.is_none())
         }
         PlanOp::SetOp {
             kind: SetOpKind::Union,
@@ -2370,6 +2415,239 @@ impl ExecState<'_> {
         }
         let (id, names, schema) = dag.commit_lowered(Lowered::Open(st));
         Ok(Lowered::Stage { id, names, schema }.into_open(dialect))
+    }
+
+    #[inline(never)]
+    fn lower_multi_distinct_agg_dag(
+        &mut self,
+        plan: &PlanArena,
+        node: &crate::ir::PlanNode,
+        input: PlanId,
+        spec: &AggregateSpec,
+        dag: &mut DagBuilder,
+        dialect: EvalDialect,
+    ) -> Result<Lowered, QueryError> {
+        let in_low = self.lower_dag_node(plan, input, dag, Vec::new(), false)?;
+        let (in_sid, _, in_schema) = dag.commit_lowered(in_low);
+        let g_len = spec.group_by.len();
+
+        let mut distinct_cols: Vec<usize> = Vec::new();
+        let mut distinct_groups: Vec<Vec<(usize, AggOp)>> = Vec::new();
+        let mut plain_aggs: Vec<(usize, AggOp)> = Vec::new();
+        for (ai, agg) in spec.aggs.iter().enumerate() {
+            match *agg {
+                AggOp::CountDistinct(c) | AggOp::SumDistinct(c) | AggOp::AvgDistinct(c) => {
+                    if let Some(pos) = distinct_cols.iter().position(|&x| x == c) {
+                        distinct_groups[pos].push((ai, *agg));
+                    } else {
+                        distinct_cols.push(c);
+                        distinct_groups.push(vec![(ai, *agg)]);
+                    }
+                }
+                other => plain_aggs.push((ai, other)),
+            }
+        }
+
+        let mut branches: Vec<(StageId, Vec<LogicalType>, Vec<usize>)> = Vec::new();
+        for (&d_col, grp) in distinct_cols.iter().zip(&distinct_groups) {
+            let mut gb1 = spec.group_by.clone();
+            gb1.push(d_col);
+            let dedup_schema = project_schema(&in_schema, &gb1);
+            let s1_id = dag.commit_open(
+                OpenStage::upstream(vec![in_sid], dialect, Vec::new(), in_schema.clone()),
+                Sink::HashAggregate(AggregateSpec::new(gb1, Vec::new())),
+            );
+            let aggs2: Vec<AggOp> = grp
+                .iter()
+                .map(|(_, a)| match *a {
+                    AggOp::CountDistinct(_) => AggOp::Count(g_len),
+                    AggOp::SumDistinct(_) => AggOp::Sum(g_len),
+                    AggOp::AvgDistinct(_) => AggOp::Avg(g_len),
+                    other => other,
+                })
+                .collect();
+            let mut b_schema = project_schema(&in_schema, &spec.group_by);
+            let mut agg_indices = Vec::with_capacity(grp.len());
+            for &(ai, _) in grp {
+                b_schema.push(node.output_schema[g_len + ai].clone());
+                agg_indices.push(ai);
+            }
+            let s2_id = dag.commit_open(
+                OpenStage::upstream(vec![s1_id], dialect, Vec::new(), dedup_schema),
+                Sink::HashAggregate(AggregateSpec::new((0..g_len).collect(), aggs2)),
+            );
+            branches.push((s2_id, b_schema, agg_indices));
+        }
+        if !plain_aggs.is_empty() {
+            let aggs_only: Vec<AggOp> = plain_aggs.iter().map(|(_, a)| *a).collect();
+            let mut b_schema = project_schema(&in_schema, &spec.group_by);
+            let mut agg_indices = Vec::with_capacity(plain_aggs.len());
+            for &(ai, _) in &plain_aggs {
+                b_schema.push(node.output_schema[g_len + ai].clone());
+                agg_indices.push(ai);
+            }
+            let sid = dag.commit_open(
+                OpenStage::upstream(vec![in_sid], dialect, Vec::new(), in_schema.clone()),
+                Sink::HashAggregate(AggregateSpec::new(spec.group_by.clone(), aggs_only)),
+            );
+            branches.push((sid, b_schema, agg_indices));
+        }
+
+        let (first_sid, mut cur_schema, first_aggs) = branches.remove(0);
+        let mut cur_low = Lowered::Stage {
+            id: first_sid,
+            names: Vec::new(),
+            schema: cur_schema.clone(),
+        };
+        let mut agg_col_pos = vec![0usize; spec.aggs.len()];
+        for (k, &ai) in first_aggs.iter().enumerate() {
+            agg_col_pos[ai] = g_len + k;
+        }
+        for (r_sid, r_schema, r_aggs) in branches {
+            let (l_w, r_w) = (cur_schema.len(), r_schema.len());
+            let (join_spec, l_open, r_open, r_offset) = if g_len > 0 {
+                let mut js = JoinSpec::new(
+                    JoinKind::Inner,
+                    (0..g_len).collect(),
+                    (0..g_len).collect(),
+                );
+                js.null_eq = vec![true; g_len];
+                (
+                    js,
+                    cur_low.into_open(dialect),
+                    OpenStage::upstream(vec![r_sid], dialect, Vec::new(), r_schema.clone()),
+                    l_w + g_len,
+                )
+            } else {
+                let (l_open, _) = Self::append_const_zero_col(cur_low.into_open(dialect), dialect);
+                let (r_open, _) = Self::append_const_zero_col(
+                    OpenStage::upstream(vec![r_sid], dialect, Vec::new(), r_schema.clone()),
+                    dialect,
+                );
+                let js = JoinSpec::new(JoinKind::Inner, vec![l_w], vec![r_w]);
+                (js, l_open, r_open, l_w + 1)
+            };
+            let build_sid = dag.commit_open(
+                r_open,
+                Sink::Custom(Arc::new(HashJoinBuildSink::new(join_spec))),
+            );
+            let l_join_schema = l_open.schema.clone();
+            let mut next_schema = l_join_schema.clone();
+            next_schema.extend(r_schema.iter().cloned());
+            if g_len == 0 {
+                next_schema.push(LogicalType::Int64);
+            }
+            let joined = Self::finish_hash_join_stage(
+                dag,
+                l_open,
+                build_sid,
+                l_join_schema,
+                JoinKind::Inner,
+                dialect,
+                Vec::new(),
+                next_schema.clone(),
+            );
+            for (k, &ai) in r_aggs.iter().enumerate() {
+                agg_col_pos[ai] = r_offset + k;
+            }
+            cur_schema = next_schema;
+            cur_low = Lowered::Open(joined);
+        }
+
+        let mut out_st = cur_low.into_open(dialect);
+        let mut pa = ExprArena::new();
+        let mut proj_ex: Vec<ExprId> = (0..g_len).map(|c| pa.col(ColId(c as u32))).collect();
+        for &c in &agg_col_pos {
+            proj_ex.push(pa.col(ColId(c as u32)));
+        }
+        let arena = Arc::new(pa);
+        out_st.push_plain(move || {
+            Box::new(ProjectOp::from_arena(
+                (*arena).clone(),
+                proj_ex.clone(),
+                dialect,
+            ))
+        });
+        (out_st.names, out_st.schema) = (node.output_names.clone(), node.output_schema.clone());
+        Ok(Lowered::Open(out_st))
+    }
+
+    fn append_const_zero_col(mut st: OpenStage, dialect: EvalDialect) -> (OpenStage, usize) {
+        let w = st.schema.len();
+        let mut pa = ExprArena::new();
+        let mut ex: Vec<ExprId> = (0..w).map(|c| pa.col(ColId(c as u32))).collect();
+        ex.push(pa.lit_expr(ScalarValue::Int64(0)));
+        let arena = Arc::new(pa);
+        st.push_plain(move || {
+            Box::new(ProjectOp::from_arena(
+                (*arena).clone(),
+                ex.clone(),
+                dialect,
+            ))
+        });
+        st.schema.push(LogicalType::Int64);
+        (st, w)
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn lower_keyless_hash_join_dag(
+        &mut self,
+        plan: &PlanArena,
+        node: &crate::ir::PlanNode,
+        left: PlanId,
+        right: PlanId,
+        spec: &JoinSpec,
+        dag: &mut DagBuilder,
+        dialect: EvalDialect,
+    ) -> Result<Lowered, QueryError> {
+        let (r_st, r_w) = Self::append_const_zero_col(
+            self.lower_open(plan, right, dag, dialect, false)?,
+            dialect,
+        );
+        let (l_st, l_w) = Self::append_const_zero_col(
+            self.lower_open(plan, left, dag, dialect, false)?,
+            dialect,
+        );
+        let mut spec2 = spec.clone();
+        (spec2.left_keys, spec2.right_keys, spec2.null_eq) = (vec![l_w], vec![r_w], vec![false]);
+        let l_schema2 = l_st.schema.clone();
+        let mut joined_schema = l_schema2.clone();
+        if !matches!(spec.kind, JoinKind::Semi | JoinKind::Anti | JoinKind::Mark) {
+            joined_schema.extend(r_st.schema.iter().cloned());
+        } else if spec.kind == JoinKind::Mark {
+            joined_schema.push(LogicalType::Bool);
+        }
+        let build_sid = dag.commit_open(r_st, Sink::Custom(Arc::new(HashJoinBuildSink::new(spec2))));
+        let mut out_st = Self::finish_hash_join_stage(
+            dag,
+            l_st,
+            build_sid,
+            l_schema2,
+            spec.kind,
+            dialect,
+            Vec::new(),
+            joined_schema,
+        );
+        let mut pa = ExprArena::new();
+        let mut keep: Vec<ExprId> = (0..l_w).map(|c| pa.col(ColId(c as u32))).collect();
+        if !matches!(spec.kind, JoinKind::Semi | JoinKind::Anti | JoinKind::Mark) {
+            for c in 0..r_w {
+                keep.push(pa.col(ColId((l_w + 1 + c) as u32)));
+            }
+        } else if spec.kind == JoinKind::Mark {
+            keep.push(pa.col(ColId((l_w + 1) as u32)));
+        }
+        let arena = Arc::new(pa);
+        out_st.push_plain(move || {
+            Box::new(ProjectOp::from_arena(
+                (*arena).clone(),
+                keep.clone(),
+                dialect,
+            ))
+        });
+        (out_st.names, out_st.schema) = (node.output_names.clone(), node.output_schema.clone());
+        Ok(Lowered::Open(out_st))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3141,6 +3419,11 @@ impl ExecState<'_> {
                     schema: node.output_schema.clone(),
                 })
             }
+            PlanOp::HashAggregate { input, spec }
+                if has_distinct_agg(spec) && spec.grouping_sets.is_empty() =>
+            {
+                self.lower_multi_distinct_agg_dag(plan, node, *input, spec, dag, dialect)
+            }
             PlanOp::HashAggregate { input, .. }
             | PlanOp::Distinct { input, .. }
             | PlanOp::Sort { input, .. }
@@ -3213,6 +3496,9 @@ impl ExecState<'_> {
                 };
                 let id = dag.commit_open(st, sink);
                 Ok(Lowered::Stage { id, names, schema })
+            }
+            PlanOp::HashJoin { left, right, spec } if spec.left_keys.is_empty() => {
+                self.lower_keyless_hash_join_dag(plan, node, *left, *right, spec, dag, dialect)
             }
             PlanOp::HashJoin { left, right, spec } => {
                 if let Some(lowered) = self.try_lower_inlj(

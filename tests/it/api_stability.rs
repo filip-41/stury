@@ -153,6 +153,7 @@ fn non_exhaustive_and_proto_read_options_contract() {
             | EditError::InvalidTarget
             | EditError::Limit(_)
             | EditError::SyntaxError
+            | EditError::ForbiddenXmlEntity
             | EditError::InvalidResult => {}
             _ => {}
         }

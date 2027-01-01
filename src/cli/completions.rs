@@ -535,6 +535,10 @@ EXAMPLES:
   stury --repl --sq config.yaml
 
 NOTES:
+  Interactive TTY sessions support arrow/Home/End/word editing, Up/Down history,
+  Ctrl-R reverse search, Tab completion for :commands/:lang/:to/:from, and
+  persistent history ($STURY_HISTORY, $XDG_STATE_HOME/stury/history, or ~/.stury_history;
+  set STURY_HISTORY=\"\" to disable).
   Multi-line expressions continue automatically on unclosed (), [], {} or trailing '\\'.
   Pressing Ctrl-C cancels an in-flight query or pending multi-line buffer;
   pressing Ctrl-C twice on an empty prompt exits cleanly.

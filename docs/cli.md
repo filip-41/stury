@@ -134,7 +134,7 @@ stury inspect --table warehouse.parquet
   - Draft and dialect options: `--schema-draft 4|6|7|2019-09|2020-12`, `--dtd` (external `.dtd` or internal `<!DOCTYPE [...]>` subset), `--allow-files` / `--no-file-refs` (local `$ref`/`xs:include` resolution; enabled by default on CLI), `--format-assert` / `--no-format`.
   - Output and CI options: `--format text|json`, `--to json`, `-o`/`--output`/`--out FILE`, `--max-steps N`, `--report`, `--baseline`, `--max-errors`. Cannot combine with `-n`/`--null-input` or `--sq`.
 - `stury check --sq [OPTIONS] FILTER [FILE...]` (or `stury check -f rules.sq [FILE...]`): runs declarative `sq` validation rules (`check { ... }`, `assert`, `warn`, `shape`). Accepts `--max-steps N`, `--to json`, `--report`, `--baseline`, and `--arg`/`--argjson`/`--with` bindings.
-- When `stury.toml` defines `[[rules]]` with `schema = "..."`, plain `stury check` automatically runs schema validation for matching files.
+- When `stury.toml` defines `[[rules]]` with `schema = "..."`, running `stury check .` (or `stury check <dir|file...>`) automatically runs schema validation for matching files.
 
 #### `schema`
 

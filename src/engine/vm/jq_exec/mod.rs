@@ -136,8 +136,11 @@ impl<T: JqInputSource + ?Sized> JqInputSource for &mut T {
 
 /// Explicit runtime capabilities injected into jq evaluation (zero ambient OS access).
 pub struct JqRuntimeHooks<'a> {
-    /// Optional monotonic/wall clock backing `now/0`.
+    /// Optional monotonic/wall clock backing `now/0` and `uuid_v7/0`.
     pub clock: Option<&'a dyn Clock>,
+    /// Optional per-run RNG seed mixed into `uuid_v4`/`uuid_v7` generation (default `0` for
+    /// deterministic `no_std` execution; CLI injects OS entropy via `host::os_seed()`).
+    pub uuid_seed: u64,
     /// Optional cooperative cancellation token.
     pub cancel: Option<&'a dyn CancelToken>,
     /// Explicit environment variable map exposed as `$ENV`.
@@ -173,6 +176,7 @@ impl Default for JqRuntimeHooks<'_> {
     fn default() -> Self {
         Self {
             clock: None,
+            uuid_seed: 0,
             cancel: None,
             env: BTreeMap::new(),
             vars: BTreeMap::new(),

@@ -13,13 +13,13 @@ use stury::formats::sheet::{
     CellEdit, CellValue, PatchOptions, SheetLimits, SheetReadOptions, SheetReader, SheetSelector,
     SheetTarget, format_a1, parse_a1, patch_workbook,
 };
-use stury::host::MonotonicClock;
+use stury::host::SystemClock;
 use stury::lang::did_you_mean;
 use stury::model::columnar::ScalarValue;
 use stury::model::cst::{SourceEncoding, SyntaxKind as SK};
 use stury::model::facts::FactMask;
 use stury::model::format::{CapFlags as C, FormatId as F};
-use stury::ops::diff::{DiffOp, DiffValue, apply_patch_to_session, parse_json_patch};
+use stury::ops::diff::{DiffOp, DiffValue, apply_patch_cst, apply_patch_to_session, parse_json_patch};
 use stury::ops::edit::{
     BatchEditOp, CommitResult, EditError, EditOptions, EditSession, EditStep, EditTarget,
     InsertSpec, Position, ValueSpec,
@@ -53,6 +53,7 @@ enum EditOp {
     JsonPatch(Vec<DiffOp>),
 }
 
+#[derive(Clone)]
 enum Step {
     Key(String),
     Idx(isize),
@@ -463,7 +464,15 @@ fn parse_edit_script(script: &str) -> Result<Vec<EditOp>, E> {
     if tr.is_empty() || tr == "." {
         return Ok(Vec::new());
     }
-    let ce = |m: String| E::compile(m, Some(script), Some(0));
+    let ce = |m: String| {
+        let mut err = E::compile(m, Some(script), Some(0));
+        if Path::new(tr).exists() {
+            err = err.with_hint(
+                "first positional argument to 'stury edit' is an edit expression (e.g. '.key = value' or -f SCRIPT)",
+            );
+        }
+        err
+    };
     if tr.starts_with('[') {
         let patch_ops = parse_json_patch(tr.as_bytes()).map_err(|e| {
             E::compile(
@@ -758,7 +767,7 @@ pub(crate) fn verify_staged_edit(
     }
 
     if let Some((compiled, expr, opts)) = cfg.query {
-        let (eng, clk) = (QueryEngine::new(), MonotonicClock::new());
+        let (eng, clk) = (QueryEngine::new(), SystemClock::new());
         let inp = QueryInput::raw(&edit.new_bytes, edit.format, false);
         let vals = eval_compiled(compiled, inp, opts, &eng, &clk).map_err(|e| {
             let msg = match e {
@@ -1610,8 +1619,104 @@ fn commit_edit_ops(
     {
         return Ok(c);
     }
+    if fmt == F::Yaml {
+        let probe = EditSession::parse_encoded(raw, None, F::Yaml).map_err(ee)?;
+        let doc_count = stury::formats::yaml::cst::document_nodes(probe.tree()).len();
+        if doc_count > 1 {
+            return commit_yaml_multi_doc_edit_ops(&probe, nm, ops, create, eo, ee);
+        }
+    }
     run_session_edit(raw, fmt, eo, ee, |s| {
         apply_edit_ops_to_session(s, nm, ops, create)
+    })
+}
+
+fn commit_yaml_multi_doc_edit_ops(
+    initial: &EditSession,
+    nm: &str,
+    ops: &[EditOp],
+    create: bool,
+    eo: EditOptions,
+    ee: impl Fn(EditError) -> E,
+) -> Result<CommitResult, E> {
+    use stury::formats::yaml::cst::{
+        join_document_slices, join_document_slices_encoded, split_document_slices,
+    };
+
+    let encoding = initial.tree().source().encoding();
+    let (mut slices, mut trailing) = split_document_slices(initial.tree());
+    let mut dropped = FactMask::NONE;
+    let mut unshared = Vec::new();
+    let resolve_doc_idx = |steps: &[Step], len: usize| -> Result<usize, E> {
+        let Some(Step::Idx(raw_idx)) = steps.first() else {
+            return Err(E::rt_at(
+                nm,
+                format!("multi-document YAML has {len} documents; address a document by index (e.g. '.[0].key = ...' or '.[1].key = ...')"),
+            ));
+        };
+        let resolved = if *raw_idx < 0 {
+            len as isize + *raw_idx
+        } else {
+            *raw_idx
+        };
+        usize::try_from(resolved)
+            .ok()
+            .filter(|&i| i < len)
+            .ok_or_else(|| {
+                E::rt_at(
+                    nm,
+                    format!("YAML document index [{raw_idx}] out of range (stream has {len} documents)"),
+                )
+            })
+    };
+
+    for op in ops {
+        let (doc_i, sub_op) = match op {
+            EditOp::JsonPatch(patch_ops) => {
+                let joined = join_document_slices(&slices, &trailing);
+                let committed =
+                    apply_patch_cst(&joined, F::Yaml, patch_ops, eo).map_err(|e| E::rt_at(nm, e))?;
+                let next = EditSession::parse_encoded(&committed.bytes, None, F::Yaml).map_err(&ee)?;
+                (slices, trailing) = split_document_slices(next.tree());
+                dropped |= committed.dropped;
+                unshared.extend(committed.unshared);
+                continue;
+            }
+            EditOp::Del(steps) => {
+                let doc_i = resolve_doc_idx(steps, slices.len())?;
+                if steps.len() == 1 {
+                    slices.remove(doc_i);
+                    continue;
+                }
+                (doc_i, EditOp::Del(steps[1..].to_vec()))
+            }
+            EditOp::Set(steps, val) => (
+                resolve_doc_idx(steps, slices.len())?,
+                EditOp::Set(steps[1..].to_vec(), val.clone()),
+            ),
+            EditOp::Add(steps, val) => (
+                resolve_doc_idx(steps, slices.len())?,
+                EditOp::Add(steps[1..].to_vec(), val.clone()),
+            ),
+            EditOp::Rename(steps, new_key) => (
+                resolve_doc_idx(steps, slices.len())?,
+                EditOp::Rename(steps[1..].to_vec(), new_key.clone()),
+            ),
+        };
+        let c = run_session_edit(&slices[doc_i], F::Yaml, eo, &ee, |s| {
+            apply_edit_ops_to_session(s, nm, &[sub_op], create)
+        })?;
+        slices[doc_i] = c.bytes;
+        dropped |= c.dropped;
+        unshared.extend(c.unshared);
+    }
+
+    Ok(CommitResult {
+        bytes: join_document_slices_encoded(&slices, &trailing, encoding),
+        edits: Vec::new(),
+        dropped,
+        unshared,
+        encoding,
     })
 }
 
@@ -1627,6 +1732,9 @@ fn commit_json_patch(
     if matches!(fmt, F::Xlsx | F::Ods) {
         let edits = diff_ops_to_cell_edits(raw, nm, ops, sheet_opt)?;
         return patch_sheet_commit(raw, nm, &edits, max_memory);
+    }
+    if fmt == F::Yaml {
+        return apply_patch_cst(raw, fmt, ops, eo).map_err(|e| E::rt_at(nm, e));
     }
     run_session_edit(
         raw,

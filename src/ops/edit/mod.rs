@@ -816,6 +816,33 @@ impl EditSession {
             d.delete(t, c, policy)
         })?;
         self.record_delete_outcome(outcome, policy, record);
+        // When deleting by key path on formats that allow duplicate keys, also remove shadowed
+        // earlier duplicates so the deleted key does not silently reappear with an older value.
+        if let EditTarget::Path(steps) = target
+            && matches!(steps.last(), Some(EditStep::Key(_)))
+            && matches!(
+                self.format,
+                FormatId::Json
+                    | FormatId::Jsonc
+                    | FormatId::Json5
+                    | FormatId::Yaml
+                    | FormatId::Dotenv
+                    | FormatId::Ini
+                    | FormatId::Properties
+                    | FormatId::Lua
+                    | FormatId::Hcl
+            )
+        {
+            loop {
+                match self.mutate_target(target, MutationKind::DeleteEntry, |d, t, c| {
+                    d.delete(t, c, policy)
+                }) {
+                    Ok(extra) => self.record_delete_outcome(extra, policy, record),
+                    Err(EditError::NotFound) => break,
+                    Err(e) => return Err(e),
+                }
+            }
+        }
         Ok(())
     }
 

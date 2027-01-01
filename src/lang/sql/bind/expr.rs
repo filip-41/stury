@@ -120,6 +120,25 @@ impl<'a> Binder<'a> {
                 Ok((self.plan.exprs_mut().param_expr(name), LogicalType::Variant))
             }
             ExprKind::Ident(name, quoted) => {
+                if !*quoted {
+                    let niladic = match name.to_ascii_lowercase().as_str() {
+                        "current_date" => Some((BuiltinId::CurrentDate, LogicalType::Date32)),
+                        "current_timestamp" => Some((
+                            BuiltinId::CurrentTimestamp,
+                            LogicalType::Timestamp64 {
+                                unit: crate::model::columnar::TimeUnit::Microsecond,
+                                tz_id: 0,
+                            },
+                        )),
+                        "current_time" => Some((BuiltinId::CurrentTime, LogicalType::Utf8)),
+                        _ => None,
+                    };
+                    if let Some((bi, ty)) = niladic
+                        && scope.find_col(None, name, false, expr.offset)?.is_none()
+                    {
+                        return Ok((self.plan.exprs_mut().call(bi, &[]), ty));
+                    }
+                }
                 self.resolve_col_ref(None, name, *quoted, expr.offset, scope)
             }
             ExprKind::CompoundIdent(parts) => {

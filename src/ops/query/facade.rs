@@ -186,6 +186,8 @@ pub struct QueryEvalOptions<'a> {
     pub engine: Option<&'a QueryEngine>,
     /// Optional explicit [`Clock`] (`None` uses [`NoopClock`]).
     pub clock: Option<&'a dyn Clock>,
+    /// Optional per-run RNG seed mixed into `uuid_v4`/`uuid_v7` generation.
+    pub uuid_seed: u64,
     /// Permit matching a prefix of the input in `~peg` queries (default `true`).
     pub peg_allow_partial: bool,
     /// Return concatenated text instead of JSON objects for XML/HTML nav elements.
@@ -204,6 +206,7 @@ impl Default for QueryEvalOptions<'_> {
             table_name: None,
             engine: None,
             clock: None,
+            uuid_seed: 0,
             peg_allow_partial: true,
             raw_nav_elements: false,
         }
@@ -304,6 +307,7 @@ fn make_sq_opts<'a>(
 ) -> SqRunOptions<'a> {
     let mut so = SqRunOptions {
         clock: Some(clock),
+        uuid_seed: opts.uuid_seed,
         cancel: Some(cancel),
         executor: Some(exec),
         ..Default::default()
@@ -646,6 +650,7 @@ impl CompiledQuery {
                     let (mut session, mut cap_err) = (JqSession::new(&compiled.program), None);
                     let mut hooks = JqRuntimeHooks {
                         clock: Some(clock),
+                        uuid_seed: opts.uuid_seed,
                         cancel: Some(cancel),
                         ..Default::default()
                     };

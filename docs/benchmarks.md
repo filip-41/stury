@@ -157,9 +157,9 @@ Comparing 50k and 500k medians isolates steady-state per-row execution cost from
 
 On CSV `GROUP BY`, `stury` leads both end-to-end (6.60×) and in steady-state incremental throughput (2.92×). On `parquet_groupby_sum` (`5.96×` end-to-end) and `parquet_join` (`5.38×` end-to-end), `stury` reaches `524.9M` and `386.7M` incremental rows/s.
 
-#### Ad-hoc large-scale analytical scaling (`2M–10M` rows, Apple M5 Max)
+#### Large-scale analytical scaling (`2M–10M` rows, reproducible via `stury-bench`)
 
-To verify steady-state scaling beyond the tracked `stury-bench` 500k fixtures, we ran a separate ad-hoc comparison (5 interleaved rounds, exact output parity, `wait4` peak RSS) against `duckdb 2.0.1` on randomized `2M`-row CSV (`31.8 MiB`) and `10M`-row Snappy Parquet (`168.9 MiB`, covering dictionary-encoded 6-value string keys, 500k integer keys, and 500k plain-encoded string keys; ratios vary with file layout and compression):
+To verify steady-state scaling beyond the default `500k` CI fixtures, `stury-bench` includes an opt-in scaling suite (`stury-bench fixtures --scale && stury-bench cli --suite cli_scale`, 5 interleaved rounds, exact int/string + `1e-6` relative float parity, `wait4` peak RSS). Reference numbers on Apple M5 Max against `duckdb 2.0.1` on randomized `2M`-row CSV (`31.8 MiB`) and `10M`-row Snappy Parquet (`168.9 MiB`, covering dictionary-encoded 6-value string keys, 500k integer keys, and 500k plain-encoded string keys; ratios vary with file layout and compression):
 
 | Workload | `stury` | `duckdb 2.0.1` | Peak RSS (`stury` / `duckdb`) | Result |
 | --- | ---: | ---: | ---: | --- |

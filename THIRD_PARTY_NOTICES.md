@@ -16,7 +16,7 @@
 | `memchr` | `2.8.4` | `Unlicense OR MIT` | unconditional | https://github.com/BurntSushi/memchr |
 | `miniz_oxide` | `0.8.9` | `MIT OR Zlib OR Apache-2.0` | `io-gzip` | https://github.com/Frommi/miniz_oxide/tree/master/miniz_oxide |
 | `regex-automata` | `0.4.19` | `MIT OR Apache-2.0` | `__regex` | https://github.com/rust-lang/regex |
-| `ruzstd` | `0.8.3` | `MIT` | `io-zstd` | https://github.com/KillingSpark/zstd-rs |
+| `ruzstd` | `0.9.1` | `MIT` | `io-zstd` | https://github.com/KillingSpark/zstd-rs |
 | `serde` | `1.0.230` | `MIT OR Apache-2.0` | `serde` (opt-in only) | https://github.com/serde-rs/serde |
 | `zlib-rs` | `0.6.10` | `Zlib` | `io-gzip` (non-Wasm) | https://github.com/trifectatechfoundation/zlib-rs |
 | `zstd` | `0.14.6` | `BSD-3-Clause` | `io-zstd-c` (non-Wasm) | https://github.com/gyscos/zstd-rs |
@@ -30,9 +30,9 @@
 | `cc` | `1.15.0` | `MIT OR Apache-2.0` | `zstd-sys` (build) | https://github.com/rust-lang/cc-rs |
 | `cfg-if` | `1.0.5` | `MIT OR Apache-2.0` | `getrandom` | https://github.com/rust-lang/cfg-if |
 | `find-msvc-tools` | `0.1.18` | `MIT OR Apache-2.0` | `cc` (build) | https://github.com/rust-lang/cc-rs |
-| `getrandom` | `0.4.4` | `MIT OR Apache-2.0` | `ruzstd` | https://github.com/rust-random/getrandom |
+| `getrandom` | `0.4.4` | `MIT OR Apache-2.0` | `jobserver` | https://github.com/rust-random/getrandom |
 | `jobserver` | `0.1.36` | `MIT OR Apache-2.0` | `cc` (build) | https://github.com/rust-lang/jobserver-rs |
-| `libc` | `0.2.192` | `MIT OR Apache-2.0` | `getrandom`, `zstd-sys` | https://github.com/rust-lang/libc |
+| `libc` | `0.2.192` | `MIT OR Apache-2.0` | `cc`, `getrandom`, `jobserver` | https://github.com/rust-lang/libc |
 | `pkg-config` | `0.3.34` | `MIT OR Apache-2.0` | `zstd-sys` (build) | https://github.com/rust-lang/pkg-config-rs |
 | `proc-macro2` | `1.0.109` | `MIT OR Apache-2.0` | `serde_derive` (opt-in `serde`) | https://github.com/dtolnay/proc-macro2 |
 | `quote` | `1.0.47` | `MIT OR Apache-2.0` | `serde_derive` (opt-in `serde`) | https://github.com/dtolnay/quote |
@@ -46,7 +46,7 @@
 | `zstd-safe` | `8.5.0` | `BSD-3-Clause` | `zstd` (`io-zstd-c`) | https://github.com/gyscos/zstd-rs |
 | `zstd-sys` | `2.2.1+zstd.1.6.0` | `BSD-3-Clause AND BSD-2-Clause` | `zstd` (`io-zstd-c`, bundles Meta Zstandard 1.6.0) | https://github.com/gyscos/zstd-rs |
 
-*(Workspace crates `stury` and `stury-derive` are authored in this repository under the MIT License. `stury-derive` has zero external dependencies.)*
+*(Workspace crates `stury`, `stury-derive`, and `stury-c` are authored in this repository under the MIT License. `stury-derive` has zero external dependencies.)*
 
 ### License Summary
 

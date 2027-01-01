@@ -730,3 +730,116 @@ fn layer_checker_catches_all_bypass_vectors() {
         "engine->formats and layer 1-8 downward feature gate checks (including Windows backslash paths): {v11:?}"
     );
 }
+
+/// Exact sorted allowlist of `src/`-relative files permitted to contain `unsafe` blocks/items.
+/// Any file outside this list using `unsafe`, or any stale entry here that no longer uses
+/// `unsafe`, fails CI immediately.
+const UNSAFE_ALLOWLIST: &[&str] = &[
+    "cli/cancel.rs",
+    "cli/io.rs",
+    "cli/line_edit.rs",
+    "engine/hash_agg/state.rs",
+    "engine/hash_join/table.rs",
+    "engine/sort/gather.rs",
+    "engine/sort/merge.rs",
+    "engine/sort/radix.rs",
+    "formats/csv/scan.rs",
+    "formats/json/common.rs",
+    "formats/json/gaps.rs",
+    "formats/json/mod.rs",
+    "formats/json/ndjson.rs",
+    "formats/json/numblocks.rs",
+    "formats/json/parallel/boundary.rs",
+    "formats/json/parallel/mod.rs",
+    "formats/json/parallel/phase2a.rs",
+    "formats/json/parallel/phase2b.rs",
+    "formats/json/parser.rs",
+    "formats/json/scan.rs",
+    "formats/json/skip.rs",
+    "formats/json/tier.rs",
+    "host/mod.rs",
+    "host/parallel.rs",
+    "host/pool.rs",
+    "io/compress/mod.rs",
+    "kern/crc32c.rs",
+    "kern/csv/mod.rs",
+    "kern/json/mod.rs",
+    "kern/json/neon.rs",
+    "kern/json/par_scan.rs",
+    "kern/json/portable.rs",
+    "kern/json/wasm.rs",
+    "kern/json/x86/avx2.rs",
+    "kern/json/x86/avx512.rs",
+    "kern/json/x86/sse.rs",
+    "kern/logfmt.rs",
+    "kern/markdown.rs",
+    "kern/utf8.rs",
+    "kern/write.rs",
+    "model/columnar/decoded.rs",
+    "model/columnar/dynamic_filter/fuse.rs",
+    "model/columnar/dynamic_filter/sbbf.rs",
+    "model/parallel.rs",
+    "model/sink.rs",
+    "model/tape_sink.rs",
+];
+
+fn contains_unsafe_keyword(stripped: &str) -> bool {
+    let b = stripped.as_bytes();
+    let needle = b"unsafe";
+    let mut i = 0;
+    while i + needle.len() <= b.len() {
+        if &b[i..i + needle.len()] == needle {
+            let prev_ok = i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_');
+            let next_ok = i + needle.len() == b.len()
+                || !(b[i + needle.len()].is_ascii_alphanumeric()
+                    || b[i + needle.len()] == b'_');
+            if prev_ok && next_ok {
+                return true;
+            }
+            i += needle.len();
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
+#[test]
+fn enforce_unsafe_allowlist() {
+    let src_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    collect_rs(&src_root, &mut files);
+    files.sort();
+
+    let mut actual: Vec<String> = Vec::new();
+    for path in &files {
+        let rel = path
+            .strip_prefix(&src_root)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        let raw = fs::read_to_string(path).unwrap();
+        let stripped = strip_comments_and_strings(&raw);
+        if contains_unsafe_keyword(&stripped) {
+            actual.push(rel);
+        }
+    }
+    actual.sort();
+
+    let allowed: Vec<String> = UNSAFE_ALLOWLIST.iter().map(|s| (*s).to_owned()).collect();
+    let unexpected: Vec<&String> = actual.iter().filter(|f| !allowed.contains(f)).collect();
+    let stale: Vec<&String> = allowed.iter().filter(|f| !actual.contains(f)).collect();
+    assert!(
+        unexpected.is_empty() && stale.is_empty(),
+        "unsafe allowlist drift!\n  unexpected unsafe files: {unexpected:?}\n  stale allowlist entries: {stale:?}"
+    );
+
+    // Ensure safe-layer roots declare `#![forbid(unsafe_code)]`.
+    for root_rel in ["ir/mod.rs", "lang/mod.rs", "ops/mod.rs", "api.rs"] {
+        let content = fs::read_to_string(src_root.join(root_rel)).unwrap();
+        assert!(
+            content.contains("#![forbid(unsafe_code)]"),
+            "src/{root_rel} must declare #![forbid(unsafe_code)]"
+        );
+    }
+}

@@ -30,6 +30,8 @@ pub(crate) mod jq;
 #[cfg(not(target_family = "wasm"))]
 pub(crate) mod jsonrpc;
 #[cfg(not(target_family = "wasm"))]
+pub(crate) mod line_edit;
+#[cfg(not(target_family = "wasm"))]
 pub(crate) mod lsp;
 #[cfg(not(target_family = "wasm"))]
 pub(crate) mod merge_git;
@@ -157,7 +159,9 @@ fn run_query(o: &CliOptions, cfg: Option<&config::ProjectConfig>) -> input::Res 
                 o.lang.name()
             )));
         }
-        return jq::run_json_stream(o);
+        if !o.raw_input {
+            return jq::run_json_stream(o);
+        }
     }
     match o.lang {
         QueryLang::Sq => sq::run_sq(o, cfg),

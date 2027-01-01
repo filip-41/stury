@@ -2438,3 +2438,75 @@ fn markdown_new_views_nested_tables_row_insert_and_cross_format_parity() {
         &["6"],
     );
 }
+
+#[test]
+fn commonmark_0312_and_gfm_spec_conformance_matrix() {
+    use stury::formats::html::write_html;
+    use stury::formats::markdown::{MarkdownOptions, parse_markdown_with_options};
+
+    let render = |md: &str| -> String {
+        let opts = MarkdownOptions {
+            frontmatter: false,
+            ..MarkdownOptions::flat()
+        };
+        let (tape, facts) =
+            parse_markdown_with_options(md.as_bytes(), &opts, &stury::host::NeverCancel)
+                .unwrap_or_else(|e| panic!("parse failed for {md:?}: {e}"));
+        let mut wo = WriteOptions::default();
+        wo.compact = true;
+        let out = write_html(&tape, facts.as_ref(), &wo).expect("write_html");
+        String::from_utf8(out).expect("utf8")
+    };
+
+    // Representative CommonMark 0.31.2 + GFM 0.29 spec examples across all major sections.
+    let cases: &[(&str, &str, &[&str])] = &[
+        // Thematic breaks
+        ("thematic_break_stars", "***\n---\n___\n", &["<hr>", "<hr>", "<hr>"]),
+        // ATX headings (levels 1-6, closing hashes)
+        ("atx_headings", "# foo\n## bar ##\n###### baz\n", &["<h1>foo</h1>", "<h2>bar</h2>", "<h6>baz</h6>"]),
+        // Setext headings
+        ("setext_headings", "Foo\n===\n\nBar\n---\n", &["<h1>Foo</h1>", "<h2>Bar</h2>"]),
+        // Indented code blocks
+        ("indented_code", "    a simple\n      indented code block\n", &["<pre><code>a simple\n  indented code block\n</code></pre>"]),
+        // Fenced code blocks (backticks + tildes + info string)
+        ("fenced_code_lang", "```rust\nfn main() {}\n```\n", &["<pre><code class=\"language-rust\"", "fn main() {}\n</code></pre>"]),
+        ("fenced_code_tilde", "~~~\n<tag>&amp;\n~~~\n", &["<pre><code>&lt;tag&gt;&amp;amp;\n</code></pre>"]),
+        // Block quotes (nested)
+        ("blockquote_nested", "> # Foo\n> bar\n> > baz\n", &["<blockquote>", "<h1>Foo</h1>", "<p>bar</p>", "<blockquote><p>baz</p></blockquote>"]),
+        // Unordered & ordered lists
+        ("unordered_list", "- a\n- b\n- c\n", &["<ul>", "<li>a</li>", "<li>b</li>", "<li>c</li>", "</ul>"]),
+        ("ordered_list_start", "3. three\n4. four\n", &["<ol start=\"3\">", "<li>three</li>", "<li>four</li>", "</ol>"]),
+        // Backslash escapes & HTML entities
+        ("escapes_and_entities", "\\*not em\\* &amp; &copy; &#35;\n", &["*not em*", "&amp;", "©", "#"]),
+        // Code spans
+        ("code_spans", "Use `` `code` `` here.\n", &["<code>`code`</code>"]),
+        // Emphasis & strong emphasis
+        ("emphasis_strong", "*em* **strong** ***both***\n", &["<em>em</em>", "<strong>strong</strong>", "<em><strong>both</strong></em>"]),
+        // Inline links & reference links & images
+        ("inline_link", "[stury](https://example.com \"Title\")\n", &["<a href=\"https://example.com\" title=\"Title\">stury</a>"]),
+        ("ref_link", "[foo][bar]\n\n[bar]: /url \"title\"\n", &["<a href=\"/url\" title=\"title\">foo</a>"]),
+        ("image", "![alt text](/img.png \"pic\")\n", &["<img src=\"/img.png\" alt=\"alt text\" title=\"pic\">"]),
+        // Autolinks
+        ("autolink_url", "<https://example.com/a?b=1>\n", &["<a href=\"https://example.com/a?b=1\">https://example.com/a?b=1</a>"]),
+        // Hard line break
+        ("hard_break", "foo\\\nbar\n", &["<p>foo<br>bar</p>"]),
+        // GFM tables with alignment
+        ("gfm_table", "| L | C | R |\n| :--- | :---: | ---: |\n| 1 | 2 | 3 |\n", &["<table>", "<thead>", "<th align=\"left\">L</th>", "<th align=\"center\">C</th>", "<th align=\"right\">R</th>", "<tbody>", "<td align=\"left\">1</td>", "<td align=\"center\">2</td>", "<td align=\"right\">3</td>"]),
+        // GFM strikethrough
+        ("gfm_strikethrough", "~~deleted~~\n", &["<del>deleted</del>"]),
+        // GFM task list items
+        ("gfm_task_list", "- [x] done\n- [ ] todo\n", &["type=\"checkbox\"", "checked", "done", "todo"]),
+        // GFM extended autolink
+        ("gfm_ext_autolink", "Visit https://example.org/docs today.\n", &["<a href=\"https://example.org/docs\">https://example.org/docs</a>"]),
+    ];
+
+    for &(name, md, needles) in cases {
+        let html = render(md);
+        for &needle in needles {
+            assert!(
+                html.contains(needle),
+                "CommonMark/GFM case `{name}` missing `{needle}` in rendered HTML:\n{html}"
+            );
+        }
+    }
+}

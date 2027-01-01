@@ -703,15 +703,15 @@ fn json5_ident_unicode_escape_validation() {
 }
 
 #[test]
-fn duplicate_key_lookup_always_resolves_first_in_document_order() {
+fn duplicate_key_lookup_always_resolves_last_in_document_order() {
     for (src, fmt, expect) in [
         (
             r#"{"\u0061": 1, "a": 2}"#,
             FormatId::Json,
-            r#"{"\u0061": 99, "a": 2}"#,
+            r#"{"\u0061": 1, "a": 99}"#,
         ),
-        ("{a: 1, \"a\": 2}", FormatId::Json5, "{a: 99, \"a\": 2}"),
-        ("{'a': 1, \"a\": 2}", FormatId::Json5, "{'a': 99, \"a\": 2}"),
+        ("{a: 1, \"a\": 2}", FormatId::Json5, "{a: 1, \"a\": 99}"),
+        ("{'a': 1, \"a\": 2}", FormatId::Json5, "{'a': 1, \"a\": 99}"),
     ] {
         assert_eq!(
             edit_str(src, fmt, |s| s.set_k("a", ValueSpec::Int(99))),
@@ -719,15 +719,15 @@ fn duplicate_key_lookup_always_resolves_first_in_document_order() {
         );
     }
 
-    // Wide object (> 64 keys) using ContainerHashIndex also resolves first duplicate in order.
+    // Wide object (> 64 keys) using ContainerHashIndex also resolves last duplicate in order.
     let mut wide = String::from(r#"{"\u0061": 1"#);
     for i in 0..80 {
         wide.push_str(&format!(r#", "k{i}": {i}"#));
     }
     wide.push_str(r#", "a": 2}"#);
     let got = edit_str(&wide, FormatId::Json, |s| s.set_k("a", ValueSpec::Int(77)));
-    assert!(got.starts_with(r#"{"\u0061": 77"#), "{got}");
-    assert!(got.ends_with(r#""a": 2}"#), "{got}");
+    assert!(got.starts_with(r#"{"\u0061": 1"#), "{got}");
+    assert!(got.ends_with(r#""a": 77}"#), "{got}");
 }
 
 #[test]

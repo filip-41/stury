@@ -57,7 +57,6 @@ fn xml_writer_doctype_rejects_angle_brackets_bad_pi_and_entity_subsets() {
         b"<!DOCTYPE root [ <!ENTITY x \"y\"> ]>",
         b"<!DOCTYPE root [ ><injected/> ]>",
         b"<!DOCTYPE root [ %pe; ]>",
-        b"<!DOCTYPE root [ <!ELEMENT a ANY> ]>",
         b"<!DOCTYPE root [ <unclosed ]>",
         b"<!DOCTYPE root [ <?xml version=\"1.0\"?> ]>",
         b"<!DOCTYPE root [ <?1bad data?> ]>",
@@ -79,6 +78,7 @@ fn xml_writer_doctype_rejects_angle_brackets_bad_pi_and_entity_subsets() {
     for good in [
         b"<!DOCTYPE root [ <!-- ok --> ]>".as_slice(),
         b"<!DOCTYPE root [ <?valid-pi payload?> ]>",
+        b"<!DOCTYPE root [ <!ELEMENT a ANY> ]>",
     ] {
         let tree = make_xml_doctype_tree(good, b"root", true);
         let (tape, facts, _) = project_xml_tape(&tree).expect("project");

@@ -17,6 +17,9 @@ const HELP_SERVE: &str =
 #[cfg(target_family = "wasm")]
 const HELP_MCP: &str = "stury mcp - MCP server (not available in WebAssembly/WASI builds)\n";
 #[cfg(target_family = "wasm")]
+const HELP_LSP: &str =
+    "stury lsp - Language Server Protocol server (not available in WebAssembly/WASI builds)\n";
+#[cfg(target_family = "wasm")]
 const HELP_COMPLETIONS: &str =
     "stury completions - shell completion scripts (not available in WebAssembly/WASI builds)\n";
 
@@ -179,6 +182,7 @@ USAGE:
   stury outline [OPTIONS] [FILE...]
   stury anonymize [OPTIONS] [FILE]
   stury synth [OPTIONS]
+  stury pipeline <run|check> [OPTIONS] SPEC
   stury config [show|validate|schema] [OPTIONS]
   stury db <init|import|export|search|get|delete|drop|compact|verify|status|index> [OPTIONS] ...
   stury repl [OPTIONS] [FILE]
@@ -1632,6 +1636,9 @@ SEE ALSO:
         Some(HelpTopic::Follow) => HELP_FOLLOW,
         Some(HelpTopic::Serve) => HELP_SERVE,
         Some(HelpTopic::Mcp) => HELP_MCP,
+        #[cfg(target_family = "wasm")]
+        Some(HelpTopic::Lsp) => HELP_LSP,
+        #[cfg(not(target_family = "wasm"))]
         Some(HelpTopic::Lsp) => {
             "\
 stury lsp - lightweight synchronous stdio Language Server Protocol server
@@ -1847,9 +1854,9 @@ QUARANTINE & CIRCUIT BREAKERS (NDJSON / CSV / TSV):
 
 EXAMPLES:
   stury check --schema schemas/api.schema.json --report sarif -o results.sarif configs/
+  stury check --update-baseline .stury-baseline.json config/
   stury check --baseline .stury-baseline.json --report github config/
   stury fmt --check --report junit -o junit.xml manifests/
-  stury check --update-baseline .stury-baseline.json config/
 
 EXIT CODES:
   0  Clean / no new findings beyond baseline / baseline updated
@@ -2070,6 +2077,15 @@ EXAMPLES:
   stury pipeline etl.toml
   stury pipeline daily_orders --config stury.toml --dry-run
   stury pipeline etl.yaml --explain
+
+EXIT CODES:
+  0    Pipeline completed cleanly (or --dry-run / --explain succeeded)
+  1    A check stage reported schema validation findings
+  2    CLI usage error, invalid pipeline spec, or missing source/config file
+  5    Runtime, query, I/O, or memory-budget error
+
+SEE ALSO:
+  stury help config, stury help sql, stury help check, stury help anonymize
 "
         }
         Some(HelpTopic::ExitCodes) => HELP_EXIT_CODES,

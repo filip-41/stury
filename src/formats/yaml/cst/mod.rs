@@ -453,6 +453,105 @@ mod cst_helpers {
             .collect()
     }
 
+    /// Splits a YAML stream CST into per-document lossless UTF-8 byte slices plus any trailing
+    /// file-end trivia attached to the root `EOF` token.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn split_document_slices(tree: &CstTree) -> (Vec<Vec<u8>>, Vec<u8>) {
+        let docs = document_nodes(tree);
+        let mut slices = Vec::with_capacity(docs.len());
+        for doc in docs {
+            let mut buf = Vec::new();
+            tree.render_subtree_into(doc, &mut buf);
+            slices.push(buf);
+        }
+        let mut trailing = Vec::new();
+        if let Some(eof) = tree
+            .children_of(tree.root())
+            .last()
+            .and_then(|c| c.as_token())
+            .filter(|&t| tree.is_tok_kind(t, TK::EOF))
+        {
+            for &p in tree.leading_trivia(eof) {
+                trailing.extend_from_slice(tree.trivia_bytes(p));
+            }
+        }
+        (slices, trailing)
+    }
+
+    fn slice_has_doc_start(bytes: &[u8]) -> bool {
+        for line in bytes.split(|&b| b == b'\n') {
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            let trimmed = line.trim_ascii_start();
+            if trimmed.is_empty() || trimmed.starts_with(b"#") || trimmed.starts_with(b"%") {
+                continue;
+            }
+            return line.starts_with(b"---")
+                && matches!(line.get(3), None | Some(b' ' | b'\t' | b'\r' | b'\n'));
+        }
+        false
+    }
+
+    fn slice_ends_with_doc_end(bytes: &[u8]) -> bool {
+        for line in bytes.split(|&b| b == b'\n').rev() {
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            let trimmed = line.trim_ascii_start();
+            if trimmed.is_empty() || trimmed.starts_with(b"#") {
+                continue;
+            }
+            return line.starts_with(b"...")
+                && matches!(line.get(3), None | Some(b' ' | b'\t' | b'\r' | b'\n'));
+        }
+        false
+    }
+
+    /// Rejoins per-document YAML byte slices and optional trailing EOF trivia into one stream,
+    /// inserting a `---` boundary between adjacent documents whenever one is missing.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn join_document_slices(slices: &[Vec<u8>], trailing: &[u8]) -> Vec<u8> {
+        let cap: usize = slices.iter().map(Vec::len).sum::<usize>() + trailing.len() + slices.len() * 5;
+        let mut out = Vec::with_capacity(cap);
+        for (i, slice) in slices.iter().enumerate() {
+            if i > 0 {
+                if !out.is_empty() && !out.ends_with(b"\n") && !out.ends_with(b"\r") {
+                    out.push(b'\n');
+                }
+                if !slice_has_doc_start(slice) && !slice_ends_with_doc_end(&out) {
+                    out.extend_from_slice(b"---\n");
+                }
+            }
+            out.extend_from_slice(slice);
+        }
+        if !trailing.is_empty() {
+            if !out.is_empty() && !out.ends_with(b"\n") && !out.ends_with(b"\r") {
+                out.push(b'\n');
+            }
+            out.extend_from_slice(trailing);
+        }
+        out
+    }
+
+    /// Rejoins per-document YAML UTF-8 slices and re-encodes to the original `encoding`
+    /// (preserving UTF-8 BOM or UTF-16LE/BE).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn join_document_slices_encoded(
+        slices: &[Vec<u8>],
+        trailing: &[u8],
+        encoding: crate::model::cst::source::SourceEncoding,
+    ) -> Vec<u8> {
+        let utf8 = join_document_slices(slices, trailing);
+        if matches!(
+            encoding,
+            crate::model::cst::source::SourceEncoding::Utf8 { has_bom: false }
+        ) {
+            utf8
+        } else {
+            crate::model::cst::source::SourceBuf::encode_from_utf8(&utf8, encoding).unwrap_or(utf8)
+        }
+    }
+
     pub(crate) fn document_value_node(tree: &CstTree, doc: NodeId) -> Option<NodeId> {
         tree.children_of(doc).iter().find_map(|c| {
             let nid = c.as_node()?;
@@ -649,7 +748,10 @@ mod cst_helpers {
 #[cfg(feature = "cst")]
 pub(crate) use cst_helpers::*;
 #[cfg(feature = "cst")]
-pub use cst_helpers::{document_nodes, root_value_node};
+pub use cst_helpers::{
+    document_nodes, join_document_slices, join_document_slices_encoded, root_value_node,
+    split_document_slices,
+};
 
 #[cfg(all(test, feature = "cst"))]
 mod tests {

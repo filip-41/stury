@@ -82,6 +82,7 @@ pub(crate) enum DocEv {
     Start(bool),
     Decl(usize, usize),
     NoDecl,
+    Doctype(usize, usize),
     End(usize),
     Ws,
     Comment(usize, usize),
@@ -278,7 +279,14 @@ impl<P: XmlModePolicy> XmlParser<P> {
         } else {
             P::doc(&mut self.sink, &mut self.cx.pos, DocEv::NoDecl)?;
         }
-        self.parse_misc_run()?;
+        self.parse_misc_run(true)?;
+        if P::bytes(&self.sink)[self.cx.pos..].starts_with(b"<!DOCTYPE") {
+            let s = self.cx.pos;
+            let e = scan_doctype_decl(P::bytes(&self.sink), s)?;
+            self.cx.pos = e;
+            P::doc(&mut self.sink, &mut self.cx.pos, DocEv::Doctype(s, e))?;
+            self.parse_misc_run(false)?;
+        }
         let rem = &P::bytes(&self.sink)[self.cx.pos..];
         if !rem.starts_with(b"<")
             || rem.starts_with(b"</")
@@ -291,7 +299,7 @@ impl<P: XmlModePolicy> XmlParser<P> {
         while !self.cx.frames.is_empty() {
             self.parse_content_step()?;
         }
-        self.parse_misc_run()?;
+        self.parse_misc_run(false)?;
         if self.cx.pos < P::bytes(&self.sink).len() {
             return Err(EE::SyntaxError);
         }
@@ -300,7 +308,7 @@ impl<P: XmlModePolicy> XmlParser<P> {
         Ok(())
     }
 
-    fn parse_misc_run(&mut self) -> Result<(), EE> {
+    fn parse_misc_run(&mut self, allow_doctype: bool) -> Result<(), EE> {
         loop {
             P::doc(&mut self.sink, &mut self.cx.pos, DocEv::Ws)?;
             let src = P::bytes(&self.sink);
@@ -317,6 +325,8 @@ impl<P: XmlModePolicy> XmlParser<P> {
                 )?;
             } else if rem.starts_with(b"<?") {
                 self.parse_pi(false)?;
+            } else if allow_doctype && rem.starts_with(b"<!DOCTYPE") {
+                return Ok(());
             } else if rem.starts_with(b"<!") {
                 return Err(EE::SyntaxError);
             } else {
@@ -753,6 +763,17 @@ impl XmlModePolicy for CstPolicy {
                     });
             }
             DocEv::NoDecl => {}
+            DocEv::Doctype(lo, hi) => {
+                s.trail.clear();
+                scan_trailing::<Self>(s, pos)?;
+                return s
+                    .leaf(SK::XML_DOCTYPE, TK::DOCTYPE, (lo, hi), true)
+                    .inspect_err(|err| {
+                        if matches!(err, EE::Limit(CstLimitError::NodeLimitExceeded)) {
+                            *pos = lo;
+                        }
+                    });
+            }
             DocEv::End(p) => {
                 s.tok_lead(TK::EOF, (p, p))?;
                 s.b.finish_node()?;
@@ -1319,6 +1340,188 @@ fn scan_text_end_slow(
         validate_xml_chars_unicode(&bytes[start..i])?;
     }
     Ok((i, asc, amp_cr, ws))
+}
+
+#[inline]
+pub(crate) fn is_safe_doctype_markup_decl(rem: &[u8]) -> bool {
+    let check = |pfx: &[u8]| {
+        rem.starts_with(pfx) && rem.get(pfx.len()).is_some_and(|&b| is_xml_ws(b))
+    };
+    check(b"<!ELEMENT") || check(b"<!ATTLIST") || check(b"<!NOTATION")
+}
+
+/// Scans a non-entity DTD markup declaration (`<!ELEMENT ...>`, `<!ATTLIST ...>`, `<!NOTATION ...>`)
+/// inside a `DOCTYPE` internal subset, rejecting nested `<`, parameter-entity references (`%pe;`),
+/// unterminated quotes, and illegal XML characters.
+pub(crate) fn scan_safe_doctype_markup_decl(bytes: &[u8], start: usize) -> Result<usize, EE> {
+    let rem = &bytes[start..];
+    let mut i = if rem.starts_with(b"<!ELEMENT") || rem.starts_with(b"<!ATTLIST") {
+        start + 9
+    } else if rem.starts_with(b"<!NOTATION") {
+        start + 10
+    } else {
+        return Err(EE::SyntaxError);
+    };
+    if !bytes.get(i).is_some_and(|&b| is_xml_ws(b)) {
+        return Err(EE::SyntaxError);
+    }
+    let mut quote = 0u8;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if quote != 0 {
+            if b == quote {
+                quote = 0;
+            }
+            i += 1;
+        } else {
+            match b {
+                b'"' | b'\'' => {
+                    quote = b;
+                    i += 1;
+                }
+                b'>' => {
+                    validate_xml_chars_slice(&bytes[start..=i])?;
+                    return Ok(i + 1);
+                }
+                b'<' => return Err(EE::SyntaxError),
+                b'%' => return Err(EE::ForbiddenXmlEntity),
+                _ => i += 1,
+            }
+        }
+    }
+    Err(EE::SyntaxError)
+}
+
+fn is_pubid_char(b: u8) -> bool {
+    matches!(
+        b,
+        0x20 | 0x0D
+            | 0x0A
+            | b'a'..=b'z'
+            | b'A'..=b'Z'
+            | b'0'..=b'9'
+            | b'-'
+            | b'\''
+            | b'('
+            | b')'
+            | b'+'
+            | b','
+            | b'.'
+            | b'/'
+            | b':'
+            | b'='
+            | b'?'
+            | b';'
+            | b'!'
+            | b'*'
+            | b'#'
+            | b'@'
+            | b'$'
+            | b'_'
+            | b'%'
+    )
+}
+
+fn scan_doctype_quoted(bytes: &[u8], start: usize, pubid: bool) -> Result<usize, EE> {
+    let q = *bytes.get(start).filter(|&&b| b == b'"' || b == b'\'').ok_or(EE::SyntaxError)?;
+    let mut i = start + 1;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == q {
+            if !pubid {
+                validate_xml_chars_slice(&bytes[start + 1..i])?;
+            }
+            return Ok(i + 1);
+        }
+        if pubid && !is_pubid_char(b) {
+            return Err(EE::SyntaxError);
+        }
+        i += 1;
+    }
+    Err(EE::SyntaxError)
+}
+
+/// Scans a W3C XML 1.0 `doctypedecl` starting at `<!DOCTYPE`.
+///
+/// Accepts simple declarations, external `PUBLIC`/`SYSTEM` identifiers (never dereferenced), and
+/// harmless internal subsets (`<!--...-->`, `<?...?>`, `<!ELEMENT>`, `<!ATTLIST>`, `<!NOTATION>`).
+/// Rejects `<!ENTITY>` declarations and `%pe;` parameter-entity references with
+/// [`EditError::ForbiddenXmlEntity`].
+pub(crate) fn scan_doctype_decl(bytes: &[u8], start: usize) -> Result<usize, EE> {
+    if !bytes[start..].starts_with(b"<!DOCTYPE") {
+        return Err(EE::SyntaxError);
+    }
+    let mut i = start + 9;
+    if !bytes.get(i).is_some_and(|&b| is_xml_ws(b)) {
+        return Err(EE::SyntaxError);
+    }
+    skip_ws(bytes, &mut i);
+    let (name_end, _, _) = scan_name_end(bytes, i)?;
+    if name_end == i {
+        return Err(EE::SyntaxError);
+    }
+    i = name_end;
+    let had_ws_after_name = bytes.get(i).is_some_and(|&b| is_xml_ws(b));
+    skip_ws(bytes, &mut i);
+
+    // Optional ExternalID (`SYSTEM S SystemLiteral` | `PUBLIC S PubidLiteral S SystemLiteral`).
+    if had_ws_after_name && bytes[i..].starts_with(b"SYSTEM") && bytes.get(i + 6).is_some_and(|&b| is_xml_ws(b)) {
+        i += 6;
+        skip_ws(bytes, &mut i);
+        i = scan_doctype_quoted(bytes, i, false)?;
+        skip_ws(bytes, &mut i);
+    } else if had_ws_after_name
+        && bytes[i..].starts_with(b"PUBLIC")
+        && bytes.get(i + 6).is_some_and(|&b| is_xml_ws(b))
+    {
+        i += 6;
+        skip_ws(bytes, &mut i);
+        i = scan_doctype_quoted(bytes, i, true)?;
+        if !bytes.get(i).is_some_and(|&b| is_xml_ws(b)) {
+            return Err(EE::SyntaxError);
+        }
+        skip_ws(bytes, &mut i);
+        i = scan_doctype_quoted(bytes, i, false)?;
+        skip_ws(bytes, &mut i);
+    }
+
+    // Optional internal subset `[ intSubset ]`.
+    if bytes.get(i) == Some(&b'[') {
+        i += 1;
+        loop {
+            skip_ws(bytes, &mut i);
+            let rem = bytes.get(i..).ok_or(EE::SyntaxError)?;
+            if rem.is_empty() {
+                return Err(EE::SyntaxError);
+            }
+            if rem[0] == b']' {
+                i += 1;
+                skip_ws(bytes, &mut i);
+                break;
+            }
+            if rem[0] == b'%' {
+                return Err(EE::ForbiddenXmlEntity);
+            }
+            if rem.starts_with(b"<!--") {
+                i = scan_comment_end(bytes, i)?;
+            } else if rem.starts_with(b"<?") {
+                i = scan_pi_span(bytes, i)?.1;
+            } else if rem.starts_with(b"<!ENTITY")
+                && rem.get(8).is_some_and(|&b| is_xml_ws(b))
+            {
+                return Err(EE::ForbiddenXmlEntity);
+            } else if is_safe_doctype_markup_decl(rem) {
+                i = scan_safe_doctype_markup_decl(bytes, i)?;
+            } else {
+                return Err(EE::SyntaxError);
+            }
+        }
+    }
+
+    if bytes.get(i) != Some(&b'>') {
+        return Err(EE::SyntaxError);
+    }
+    Ok(i + 1)
 }
 
 #[inline]

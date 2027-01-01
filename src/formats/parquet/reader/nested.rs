@@ -13,7 +13,7 @@ use super::super::ParquetError;
 use super::super::encoding::RleDecoder;
 use super::super::prune::ColumnMeta;
 use super::super::thrift::{
-    ColumnMetaData, CompressionCodec, Encoding, PageHeader, PageType, PhysicalType,
+    ColumnMetaData, CompressionCodec, Encoding, PageHeader, PageType,
 };
 use super::cursor::DictionaryState;
 use super::metadata::column_chunk_bounds;
@@ -454,11 +454,6 @@ fn decode_leaf_chunk(
     if col_md.physical_type != meta.physical_type {
         return Err(ParquetError::Corrupt(
             "ColumnMetaData physical_type disagrees with SchemaElement",
-        ));
-    }
-    if meta.physical_type == PhysicalType::Int96 {
-        return Err(ParquetError::Unsupported(
-            "deprecated INT96 physical type is not supported",
         ));
     }
     let declared_vals = usize::try_from(col_md.num_values)

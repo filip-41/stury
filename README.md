@@ -14,10 +14,10 @@
 [![Playground](https://img.shields.io/badge/playground-try%20in%20browser-3a56d4)](https://filip-41.github.io/stury/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-**One fast native CLI and library for structured data.**
-Query, edit, validate, diff, merge, and convert JSON, YAML, TOML, XML, HTML, CSV, Parquet, Arrow, Excel, and more. Pick [`sq`](docs/sq/README.md), `jq`, SQL, JSONPath, XPath, CSS, or inline [`~peg`](docs/sq/peg.md) grammars, or mix them inside a single query.
+**The guardrail layer for structured data — one fast offline binary and library.**
+Check, edit, merge, query, and convert JSON, YAML, TOML, XML, HTML, CSV, Parquet, Arrow, Excel, and more without breaking comments, configs, or CI. Pick [`sq`](docs/sq/README.md), `jq`, SQL, JSONPath, XPath, CSS, or inline [`~peg`](docs/sq/peg.md) grammars, or mix them inside a single query.
 
-Try it in the [browser playground](https://filip-41.github.io/stury/) (the full CLI compiled to WebAssembly, running locally in your tab). Sample inputs below live in [playground/files](playground/files).
+Try it in the [browser playground](https://filip-41.github.io/stury/) (query, edit, validate, diff, merge, and convert compiled to `wasm32-wasip1`, running locally in your tab; interactive/daemon commands like `repl`, `serve`, `mcp`, `lsp`, and `--follow` are native-only). Sample inputs below live in [playground/files](playground/files).
 
 ![stury demo](docs/demo/intro.gif)
 
@@ -174,10 +174,11 @@ $ stury schema impact v1.schema.json v2.schema.json
 $ stury schema migrate v1.schema.json v2.schema.json
 $ stury schema infer data.ndjson
 $ stury schema codegen --target rust user.schema.json
+$ stury check --update-baseline .stury-baseline.json deploy/   # snapshot existing findings once
 ```
 
 ```toml
-# stury.toml
+# stury.toml (then run `stury check .` in CI)
 [check]
 baseline = ".stury-baseline.json"
 report = "sarif"
@@ -299,7 +300,7 @@ Representative highlights from [`bench/`](bench/README.md) (`Apple M5 Max`, `aar
 - **Eager mutable DOMs and generic `serde` (`yyjson`, `simd-json`, `sonic-rs`):** `stury`'s `TreeTape` validates spans lazily; if you need every float parsed and string unescaped up front (or go through the opt-in `serde` bridge instead of `#[derive(SturyDecode)]`), eager parsers avoid per-access decode overhead.
 - **Concurrent multi-writer OLTP (`sqlite`, PostgreSQL) and recursive grep (`rg`):** `.dbsty/` is a single-writer local store for analytics, point lookups, and embedded search; `rg` is specialized for recursive directory plain-text search.
 
-See [docs/benchmarks.md](docs/benchmarks.md) for full CLI and library scorecards, hardware instruction counts, scaling notes, and multi-platform CI results ([bench-peer.yml](.github/workflows/bench-peer.yml)).
+See [docs/benchmarks.md](docs/benchmarks.md) for full CLI and library scorecards, hardware instruction counts, scaling notes, and multi-platform CI results ([bench-peer.yml](.github/workflows/bench-peer.yml)), and [docs/conformance-and-limits.md](docs/conformance-and-limits.md) for per-format support tiers, SQL dialect rules, upstream conformance scores, and DuckDB/Polars interop recipes.
 
 ### Safety and verification
 
@@ -375,7 +376,7 @@ cargo build -p stury-c --release
 cc -std=c99 -Ibindings/c/include main.c target/release/libstury_c.a -lpthread -ldl -lm -o demo
 ```
 
-Core and format feature slices build for freestanding `wasm32-unknown-unknown` with `+simd128` (`@stury/wasm`, see [bindings/wasm/README.md](bindings/wasm/README.md)), and `playground/` ships the full CLI compiled to `wasm32-wasip1` in the browser.
+Core and format feature slices build for freestanding `wasm32-unknown-unknown` with `+simd128` (`@stury/wasm`, see [bindings/wasm/README.md](bindings/wasm/README.md)), and `playground/` ships the CLI's query, edit, validate, diff, merge, and convert workflows compiled to `wasm32-wasip1` in the browser (native-only daemon/interactive commands are omitted).
 
 </details>
 

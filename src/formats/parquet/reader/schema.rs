@@ -198,7 +198,11 @@ pub(super) fn map_logical_type(
     plain(match phys {
         PhysicalType::Boolean => LogicalType::Bool,
         PhysicalType::Int32 => LogicalType::Int32,
-        PhysicalType::Int64 | PhysicalType::Int96 => LogicalType::Int64,
+        PhysicalType::Int64 => LogicalType::Int64,
+        PhysicalType::Int96 => LogicalType::Timestamp64 {
+            unit: TimeUnit::Nanosecond,
+            tz_id: 1,
+        },
         PhysicalType::Float | PhysicalType::Double => LogicalType::Float64,
         PhysicalType::ByteArray | PhysicalType::FixedLenByteArray => LogicalType::Binary,
     })

@@ -1080,3 +1080,180 @@ fn ddl_checks_multitable_schema_locations_and_ordered_sql_sq_peg() {
         String::from_utf8_lossy(&out)
     );
 }
+
+#[test]
+fn clock_uuid_raw_stream_multidoc_yaml_and_duplicate_key_edits() {
+    let tmp = TmpDir::new("clock_multidoc_dup");
+
+    // 1. CLI jq `now`, `uuid_v4`, `uuid_v7` use wall-clock Unix time and OS RNG entropy.
+    let (rc, out1, err) = run_stury(&["-n", "[now, uuid_v4, uuid_v7]"], None);
+    assert_eq!(rc, 0, "jq now/uuid failed: {err}");
+    let (rc, out2, err) = run_stury(&["-n", "[now, uuid_v4, uuid_v7]"], None);
+    assert_eq!(rc, 0, "jq now/uuid second run failed: {err}");
+    let s1 = String::from_utf8_lossy(&out1);
+    let s2 = String::from_utf8_lossy(&out2);
+    assert_ne!(s1, s2, "uuid_v4/uuid_v7 must differ across invocations: {s1}");
+    let (rc, out_now, err) = run_stury(&["-n", "now > 1700000000"], None);
+    assert_eq!(rc, 0, "jq now check failed: {err}");
+    assert_eq!(String::from_utf8_lossy(&out_now).trim(), "true");
+    let (rc, out_v7, err) = run_stury(&["-n", "-r", "uuid_v7"], None);
+    assert_eq!(rc, 0, "jq uuid_v7 failed: {err}");
+    assert!(
+        !String::from_utf8_lossy(&out_v7).starts_with("00000000"),
+        "uuid_v7 timestamp prefix must not be zero: {}",
+        String::from_utf8_lossy(&out_v7)
+    );
+
+    // sq crypto.uuid_v7() produces distinct non-zero-timestamp UUIDs even within the same ms.
+    let (rc, sq_u, err) = run_stury(
+        &[
+            "--sq",
+            "-n",
+            "import \"std/crypto\" as crypto; let a = crypto.uuid_v7(); let b = crypto.uuid_v7(); a != b and not starts_with(a, \"00000000\")",
+        ],
+        None,
+    );
+    assert_eq!(rc, 0, "sq uuid_v7 check failed: {err}");
+    assert_eq!(String::from_utf8_lossy(&sq_u).trim(), "true");
+
+    // 2. `-R --stream` reads raw lines (matching jq 1.8.2 precedence).
+    let (rc, out_rs, err) = run_stury(&["-R", "--stream", "."], Some(b"hello\nworld\n"));
+    assert_eq!(rc, 0, "-R --stream failed: {err}");
+    assert_eq!(
+        String::from_utf8_lossy(&out_rs),
+        "\"hello\"\n\"world\"\n"
+    );
+
+    // 3. Multi-document YAML 3-way merge preserves edits across all documents (plus added docs).
+    let base_y = tmp.path().join("base.yaml");
+    let ours_y = tmp.path().join("ours.yaml");
+    let theirs_y = tmp.path().join("theirs.yaml");
+    fs::write(&base_y, b"# doc 0\na: 1\n---\n# doc 1\nb: 2\n").unwrap();
+    fs::write(&ours_y, b"# doc 0\na: 10\n---\n# doc 1\nb: 2\n").unwrap();
+    fs::write(&theirs_y, b"# doc 0\na: 1\n---\n# doc 1\nb: 20\n").unwrap();
+    let (rc, merged, err) = run_stury(
+        &[
+            "merge",
+            base_y.to_str().unwrap(),
+            ours_y.to_str().unwrap(),
+            theirs_y.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(rc, 0, "multi-doc YAML merge failed: {err}");
+    let merged_s = String::from_utf8_lossy(&merged);
+    assert!(merged_s.contains("a: 10"), "{merged_s}");
+    assert!(merged_s.contains("b: 20"), "theirs doc 1 edit lost: {merged_s}");
+    assert!(merged_s.contains("# doc 0") && merged_s.contains("# doc 1"), "{merged_s}");
+
+    // Multi-doc YAML merge with an added document on theirs.
+    let theirs_add = tmp.path().join("theirs_add.yaml");
+    fs::write(
+        &theirs_add,
+        b"# doc 0\na: 1\n---\n# doc 1\nb: 20\n---\nc: 30\n",
+    )
+    .unwrap();
+    let (rc, merged_add, err) = run_stury(
+        &[
+            "merge",
+            base_y.to_str().unwrap(),
+            ours_y.to_str().unwrap(),
+            theirs_add.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(rc, 0, "multi-doc YAML merge (add doc) failed: {err}");
+    let merged_add_s = String::from_utf8_lossy(&merged_add);
+    assert!(
+        merged_add_s.contains("a: 10")
+            && merged_add_s.contains("b: 20")
+            && merged_add_s.contains("c: 30"),
+        "{merged_add_s}"
+    );
+
+    // Multi-doc YAML edit by index and diff -> patch round-trip.
+    let (rc, edited_y, err) = run_stury(
+        &["edit", ".[1].b = 99", base_y.to_str().unwrap()],
+        None,
+    );
+    assert_eq!(rc, 0, "multi-doc YAML edit failed: {err}");
+    let edited_s = String::from_utf8_lossy(&edited_y);
+    assert!(edited_s.contains("a: 1") && edited_s.contains("b: 99"), "{edited_s}");
+    let (rc, patch_json, err) = run_stury(
+        &[
+            "diff",
+            "--emit-patch",
+            base_y.to_str().unwrap(),
+            theirs_add.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(rc, 1, "multi-doc YAML diff expected exit 1: {err}");
+    let (rc, patched_y, err) = run_stury(
+        &[
+            "patch",
+            String::from_utf8_lossy(&patch_json).trim(),
+            base_y.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(rc, 0, "multi-doc YAML patch failed: {err}");
+    let patched_s = String::from_utf8_lossy(&patched_y);
+    assert!(
+        patched_s.contains("a: 1")
+            && patched_s.contains("b: 20")
+            && patched_s.contains("c: 30"),
+        "{patched_s}"
+    );
+
+    // 4. Duplicate-key edit targets the winning (last) key and delete removes all shadowed copies.
+    let dup_j = tmp.path().join("dup.json");
+    fs::write(&dup_j, br#"{"a": 1, "a": 2}"#).unwrap();
+    let (rc, ed_j, err) = run_stury(&["edit", ".a = 9", dup_j.to_str().unwrap()], None);
+    assert_eq!(rc, 0, "dup key json edit failed: {err}");
+    assert_eq!(String::from_utf8_lossy(&ed_j).trim(), r#"{"a": 1, "a": 9}"#);
+    let (rc, rd_j, err) = run_stury(&[".a"], Some(&ed_j));
+    assert_eq!(rc, 0, "dup key json read failed: {err}");
+    assert_eq!(String::from_utf8_lossy(&rd_j).trim(), "9");
+
+    let (rc, del_j, err) = run_stury(&["edit", "del(.a)", dup_j.to_str().unwrap()], None);
+    assert_eq!(rc, 0, "dup key json del failed: {err}");
+    let (rc, rd_del, err) = run_stury(&[".a"], Some(&del_j));
+    assert_eq!(rc, 0, "dup key json read after del failed: {err}");
+    assert_eq!(String::from_utf8_lossy(&rd_del).trim(), "null");
+
+    // 5. REPL persistent history across sessions via STURY_HISTORY.
+    let hist_file = tmp.path().join("repl.history");
+    let repl_doc = tmp.path().join("repl.json");
+    fs::write(&repl_doc, br#"{"x": 41}"#).unwrap();
+    let run_repl_session = |script: &[u8]| {
+        use std::io::Write as _;
+        use std::process::Stdio;
+        let mut child = Command::new(stury_bin())
+            .args(["repl", repl_doc.to_str().unwrap()])
+            .env("STURY_HISTORY", &hist_file)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn stury repl");
+        child.stdin.as_mut().unwrap().write_all(script).unwrap();
+        let out = child.wait_with_output().unwrap();
+        (
+            out.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    let (rc, out1, err1) = run_repl_session(b".x + 1\n:quit\n");
+    assert_eq!(rc, 0, "repl session 1 failed: {err1}");
+    assert_eq!(out1.trim(), "42");
+    assert!(hist_file.exists(), "STURY_HISTORY file should be saved");
+
+    let (rc, out2, err2) = run_repl_session(b":history\n:quit\n");
+    assert_eq!(rc, 0, "repl session 2 failed: {err2}");
+    assert!(
+        out2.contains(".x + 1"),
+        "session 2 :history should load persisted history from session 1, got: {out2}"
+    );
+}

@@ -28,9 +28,10 @@
 
 - id: stury-edit-check
   name: Verify structured data edits with stury
-  description: Check that structured data files match a configured stury edit filter or JSON Patch (pass filter or --from-file in args).
+  description: Check that structured data files match a configured stury edit filter or JSON Patch (requires args, e.g. args: ['.version = "2"'] or args: ['-f', 'rules.sq']).
   entry: stury edit --check
   language: rust
+  stages: [manual]
   types: [file]
   files: '(?i)\.(json|jsonc|json5|ndjson|jsonl|ldjson|jsonlines|jsonseq|ya?ml|toml|hcl|tfvars?|ini|cfg|env|dotenv|properties|lua|xml|xhtml|svg|rss|atom|plist|html?|csv|tsv|tab|dsv)$'
 
@@ -70,9 +71,10 @@
 
 - id: stury-edit-check-system
   name: Verify structured data edits with stury (system)
-  description: Check that structured data files match a configured stury edit filter or JSON Patch using a pre-installed stury binary.
+  description: Check that structured data files match a configured stury edit filter or JSON Patch using a pre-installed stury binary (requires args, e.g. args: ['.version = "2"']).
   entry: stury edit --check
   language: system
+  stages: [manual]
   types: [file]
   files: '(?i)\.(json|jsonc|json5|ndjson|jsonl|ldjson|jsonlines|jsonseq|ya?ml|toml|hcl|tfvars?|ini|cfg|env|dotenv|properties|lua|xml|xhtml|svg|rss|atom|plist|html?|csv|tsv|tab|dsv)$'
 

@@ -1,6 +1,6 @@
 # The playground (`playground/`)
 
-A static page that runs the `stury` CLI directly in the browser via WASI (`wasm32-wasip1`).
+A static page that runs the `stury` CLI's query, edit, validate, diff, merge, and convert commands directly in the browser via WASI (`wasm32-wasip1`; native-only interactive/daemon commands such as `repl`, `serve`, `mcp`, `lsp`, `completions`, and `--follow` are omitted).
 [pages.yml](../.github/workflows/pages.yml) compiles `stury` to `wasm32-wasip1`, optimizes the module with `wasm-opt`,
 runs `node playground/check.mjs`, and deploys a content-hashed bundle to GitHub Pages on pushes to `main`.
 

@@ -488,13 +488,35 @@ impl<'a> XmlModePolicy for TapePolicy<'a> {
                     s.aux.comments.push((*pos + 4, end - *pos - 7));
                     *pos = end;
                 }
-                if *pos >= s.src.len() || s.src[*pos..].starts_with(b"<!") {
+                if *pos >= s.src.len()
+                    || (s.src[*pos..].starts_with(b"<!")
+                        && !s.src[*pos..].starts_with(b"<!DOCTYPE"))
+                {
                     return Err(EE::SyntaxError);
                 }
                 let _ = s.next_idx()?;
                 let r = s.sink.on_open(s.regs, *pos as u64, NK::Document, NR::Value);
                 s.chk(r)?;
                 s.flush_comments(0, pos)
+            }
+            DocEv::Doctype(lo, hi) => {
+                s.aux.facts.push(
+                    0,
+                    FactKind::XmlDoctype(FactSpan::source(lo as u64, (hi - lo) as u32)),
+                );
+                let asc = s.src[lo..hi].is_ascii();
+                at_node_limit_pos(
+                    s.emit(
+                        lo as u64,
+                        hi - lo,
+                        NK::Doctype,
+                        NR::Value,
+                        fl_if(asc, TF::PURE_ASCII),
+                    ),
+                    pos,
+                    lo,
+                )?;
+                scan_trailing::<Self>(s, pos)
             }
             DocEv::End(_) => {
                 let r = s.sink.on_close(s.regs, s.src.len() as u64, NK::Document);
@@ -1319,6 +1341,10 @@ mod tests {
             b"<r><a>  </a></r>",
             b"<r><a   >x</a   ></r>",
             b"<r xmlns='http://www.w3.org/1999/xhtml'><div class='x'/></r>",
+            b"<!DOCTYPE html><a/>",
+            b"<!DOCTYPE root SYSTEM \"foo.dtd\"><root/>",
+            b"<!DOCTYPE root PUBLIC \"-//Example//DTD 1.0//EN\" \"http://example.com/r.dtd\"><root/>",
+            b"<!DOCTYPE root [ <!ELEMENT root (#PCDATA)> <!ATTLIST root id ID #IMPLIED> ]><root>hi</root>",
         ];
         for &xml in valid_cases {
             assert_matches_cst(xml);
@@ -1330,7 +1356,8 @@ mod tests {
             b"<!-- only comment -->",
             b"<?xml version=\"2.0\"?><a/>",
             b"\xEF\xBB\xBF<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?><a/>",
-            b"<!DOCTYPE html><a/>",
+            b"<!DOCTYPE root [ <!ENTITY xxe \"boom\"> ]><root/>",
+            b"<!DOCTYPE a><!DOCTYPE b><a/>",
             b"<a></b>",
             b"<a>",
             b"<a/><b/>",

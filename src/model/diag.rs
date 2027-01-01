@@ -101,6 +101,8 @@ pub enum EditError {
     NotFound,
     /// Source document contains syntax errors.
     SyntaxError,
+    /// XML `DOCTYPE` contains forbidden entity declarations or parameter-entity references.
+    ForbiddenXmlEntity,
 }
 
 impl EditError {
@@ -121,7 +123,8 @@ impl EditError {
             | Self::Limit(_)
             | Self::InvalidTarget
             | Self::NotFound
-            | Self::SyntaxError => None,
+            | Self::SyntaxError
+            | Self::ForbiddenXmlEntity => None,
         }
     }
 }
@@ -152,6 +155,9 @@ impl fmt::Display for EditError {
                 Self::InvalidTarget => "invalid edit target node",
                 Self::NotFound => "target member or index not found",
                 Self::SyntaxError => "syntax error in source document",
+                Self::ForbiddenXmlEntity => {
+                    "XML DOCTYPE entity declarations are forbidden (XXE/entity-expansion protection)"
+                }
                 Self::Limit(_) => "",
             }),
         }

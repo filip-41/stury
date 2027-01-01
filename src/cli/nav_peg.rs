@@ -11,7 +11,7 @@ use std::time::Instant;
 use stury::engine::auto::{PegEngine, PegError, PegLimits, PegScratch};
 use stury::engine::nav::{DEFAULT_MAX_NAV_STEPS, NavOptions, eval_plan};
 use stury::formats::json as fjson;
-use stury::host::{ByteRead, ByteWrite, Executor, IoError, MonotonicClock, ReadAt};
+use stury::host::{ByteRead, ByteWrite, Executor, IoError, ReadAt, SystemClock};
 use stury::model::columnar::ScalarValue;
 use stury::model::format::{CapFlags as C, FormatId as F};
 use stury::model::write::WriteError;
@@ -483,7 +483,7 @@ pub(crate) fn run_nav(o: &CliOptions, cfg: Option<&ProjectConfig>) -> Res {
     let mut seen_default_xmlns: Option<String> = None;
     let has_embeds = stury::engine::nav::plan_has_embeds(&plan);
     let embed_eng = has_embeds.then(|| super::input::make_engine(o));
-    let embed_clock = has_embeds.then(MonotonicClock::new);
+    let embed_clock = has_embeds.then(SystemClock::new);
     let embed_cfg = cli_embed_cfg(o);
     let mut embed_hook = embed_eng
         .as_ref()
@@ -663,7 +663,7 @@ pub(crate) fn run_peg(o: &CliOptions, cfg: Option<&ProjectConfig>) -> Res {
         .position(|&i| peg.program().embeds[i as usize].lang == "sql");
     let total_post = peg.program().post_embeds.len();
     let embed_eng = has_embeds.then(|| super::input::make_engine(o));
-    let embed_clock = has_embeds.then(MonotonicClock::new);
+    let embed_clock = has_embeds.then(SystemClock::new);
     let embed_cfg = cli_embed_cfg(o);
     let mut embed_hook = embed_eng
         .as_ref()

@@ -10,9 +10,9 @@ use alloc::string::String;
 use alloc::{format, vec, vec::Vec};
 
 use crate::ir::{
-    AggOp, ColId, EvalDialect, ExprId, ExprNode, FrameBound, FrameKind, JoinKind, JoinSpec,
-    PlanArena, PlanId, PlanOp, SetOpKind, SortKey, WindowFrame, WindowOp, WindowSpec,
-    unify_logical_types as unify_types,
+    AggOp, AggregateSpec, BinaryOp, ColId, EvalDialect, ExprId, ExprNode, FrameBound, FrameKind,
+    JoinKind, JoinSpec, PlanArena, PlanId, PlanOp, SetOpKind, SortKey, WindowFrame, WindowOp,
+    WindowSpec, unify_logical_types as unify_types,
 };
 use crate::lang::CompileErrorKind;
 use crate::model::columnar::{LogicalType, ScalarValue};
@@ -1118,6 +1118,120 @@ impl<'a> Binder<'a> {
         }
         let scope = Scope { cols: out_cols };
         let dynamic = piv.in_values.is_empty() || piv.in_values.len() > 20;
+        // Static `PIVOT ... ON col IN (v1, ...)` with standard non-distinct aggregates lowers
+        // directly to a pipelined `Project` + `HashAggregate` (parallel & spillable on the DAG).
+        let can_pipeline_static = !dynamic
+            && aggs.iter().all(|(op, _)| {
+                matches!(
+                    op,
+                    AggOp::CountStar
+                        | AggOp::Count(_)
+                        | AggOp::Sum(_)
+                        | AggOp::Avg(_)
+                        | AggOp::Min(_)
+                        | AggOp::Max(_)
+                )
+            });
+        if can_pipeline_static {
+            let mut proj_exprs: Vec<ExprId> = group_by
+                .iter()
+                .map(|&g| self.plan.exprs_mut().col(ColId(g as u32)))
+                .collect();
+            let mut proj_cols: Vec<BoundCol> = group_by
+                .iter()
+                .map(|&g| in_scope.cols[g].clone())
+                .collect();
+            let mut pipe_aggs: Vec<AggOp> = Vec::with_capacity(piv.in_values.len() * aggs.len());
+            for val in &piv.in_values {
+                for ((op, _), aty) in aggs.iter().zip(&agg_tys) {
+                    let on_ref = self.plan.exprs_mut().col(ColId(on_col as u32));
+                    let cond = if matches!(val, ScalarValue::Null) {
+                        self.plan
+                            .exprs_mut()
+                            .unary(crate::ir::UnaryOp::IsNull, on_ref)
+                    } else {
+                        let val_lit = self.plan.exprs_mut().lit_expr(val.clone());
+                        self.plan
+                            .exprs_mut()
+                            .binary(BinaryOp::Eq, on_ref, val_lit)
+                    };
+                    let (then_expr, col_ty, next_op_kind) = match *op {
+                        AggOp::CountStar => (
+                            self.plan.exprs_mut().lit_expr(ScalarValue::Int64(1)),
+                            LogicalType::Int64,
+                            0u8, // Count
+                        ),
+                        AggOp::Count(c) => (
+                            self.plan.exprs_mut().col(ColId(c as u32)),
+                            in_scope.cols[c].ty.clone(),
+                            0u8,
+                        ),
+                        AggOp::Sum(c) => (
+                            self.plan.exprs_mut().col(ColId(c as u32)),
+                            in_scope.cols[c].ty.clone(),
+                            1u8,
+                        ),
+                        AggOp::Avg(c) => (
+                            self.plan.exprs_mut().col(ColId(c as u32)),
+                            in_scope.cols[c].ty.clone(),
+                            2u8,
+                        ),
+                        AggOp::Min(c) => (
+                            self.plan.exprs_mut().col(ColId(c as u32)),
+                            in_scope.cols[c].ty.clone(),
+                            3u8,
+                        ),
+                        AggOp::Max(c) => (
+                            self.plan.exprs_mut().col(ColId(c as u32)),
+                            in_scope.cols[c].ty.clone(),
+                            4u8,
+                        ),
+                        _ => unreachable!(),
+                    };
+                    let null_lit = self.plan.exprs_mut().lit_expr(ScalarValue::Null);
+                    let cond_col = self
+                        .plan
+                        .exprs_mut()
+                        .case_expr(&[(cond, then_expr)], Some(null_lit));
+                    let p_idx = proj_exprs.len();
+                    proj_exprs.push(cond_col);
+                    proj_cols.push(BoundCol::bare(
+                        format!("_piv_{p_idx}"),
+                        if col_ty == LogicalType::Null {
+                            aty.clone()
+                        } else {
+                            col_ty
+                        },
+                    ));
+                    pipe_aggs.push(match next_op_kind {
+                        0 => AggOp::Count(p_idx),
+                        1 => AggOp::Sum(p_idx),
+                        2 => AggOp::Avg(p_idx),
+                        3 => AggOp::Min(p_idx),
+                        _ => AggOp::Max(p_idx),
+                    });
+                }
+            }
+            let proj_scope = Scope { cols: proj_cols };
+            let proj_id = self.add(
+                PlanOp::Project {
+                    input: in_id,
+                    exprs: proj_exprs,
+                },
+                &proj_scope,
+            );
+            let agg_spec = AggregateSpec::new((0..group_by.len()).collect(), pipe_aggs);
+            return Ok((
+                self.add(
+                    PlanOp::HashAggregate {
+                        input: proj_id,
+                        spec: agg_spec,
+                    },
+                    &scope,
+                ),
+                scope,
+            ));
+        }
         Ok((
             self.add(
                 PlanOp::Pivot {
