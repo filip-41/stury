@@ -10,11 +10,11 @@
 
 | Crate | Version | License | Feature Scope | Repository |
 | --- | --- | --- | --- | --- |
-| `base64` | `0.22.1` | `MIT OR Apache-2.0` | `query-core` | https://github.com/marshallpierce/rust-base64 |
+| `base64` | `0.23.1` | `MIT OR Apache-2.0` | `query-core` | https://github.com/marshallpierce/rust-base64 |
 | `lexopt` | `0.3.2` | `MIT` | `cli` | https://github.com/blyxxyz/lexopt |
 | `libm` | `0.2.16` | `MIT` | `__sketches`, `fmt-sheet` | https://github.com/rust-lang/compiler-builtins |
 | `memchr` | `2.8.4` | `Unlicense OR MIT` | unconditional | https://github.com/BurntSushi/memchr |
-| `miniz_oxide` | `0.8.9` | `MIT OR Zlib OR Apache-2.0` | `io-gzip` | https://github.com/Frommi/miniz_oxide/tree/master/miniz_oxide |
+| `miniz_oxide` | `0.9.1` | `MIT OR Zlib OR Apache-2.0` | `io-gzip` | https://github.com/Frommi/miniz_oxide/tree/master/miniz_oxide |
 | `regex-automata` | `0.4.19` | `MIT OR Apache-2.0` | `__regex` | https://github.com/rust-lang/regex |
 | `ruzstd` | `0.9.1` | `MIT` | `io-zstd` | https://github.com/KillingSpark/zstd-rs |
 | `serde` | `1.0.230` | `MIT OR Apache-2.0` | `serde` (opt-in only) | https://github.com/serde-rs/serde |
