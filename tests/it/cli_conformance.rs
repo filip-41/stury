@@ -3147,24 +3147,34 @@ fn cli_ux_limits_crlf_raw_input_and_tty_guards() {
         .is_ok_and(|o| o.status.success())
     {
         let py_pty = |args: &[&str]| -> (i32, String) {
+            // Keep the slave fd `s` open in the parent until `m` is drained after the child
+            // exits: on macOS, closing the last slave fd discards unread bytes in the PTY buffer
+            // if the child exits before the parent calls `os.read(m, ...)`.
             let py = r#"
-import os, pty, select, subprocess, sys
+import os, pty, select, subprocess, sys, time
 m, s = pty.openpty()
+os.set_blocking(m, False)
 p = subprocess.Popen(sys.argv[1:], stdin=s, stdout=s, stderr=s, close_fds=True)
-os.close(s)
 buf = bytearray()
+deadline = time.monotonic() + 10.0
 while True:
-    r, _, _ = select.select([m], [], [], 5.0)
-    if not r:
+    exited = p.poll() is not None
+    rem = max(0.0, deadline - time.monotonic())
+    r, _, _ = select.select([m], [], [], 0.0 if exited else min(0.05, rem))
+    if r:
+        try:
+            chunk = os.read(m, 4096)
+            if chunk:
+                buf.extend(chunk)
+                continue
+        except (BlockingIOError, OSError):
+            pass
+    if exited:
+        break
+    if rem == 0.0:
         p.kill()
         break
-    try:
-        chunk = os.read(m, 4096)
-        if not chunk:
-            break
-        buf.extend(chunk)
-    except OSError:
-        break
+os.close(s)
 os.close(m)
 rc = p.wait(timeout=5)
 sys.stdout.buffer.write(f"{rc}\n".encode() + buf)
