@@ -197,11 +197,12 @@ pub fn canonical_tvf_key(
 
 fn decode_hex_bytes(hex: &str) -> Option<Vec<u8>> {
     let raw = hex.as_bytes();
-    if !raw.len().is_multiple_of(2) {
+    let (pairs, rem) = raw.as_chunks::<2>();
+    if !rem.is_empty() {
         return None;
     }
-    let mut out = Vec::with_capacity(raw.len() / 2);
-    for pair in raw.chunks_exact(2) {
+    let mut out = Vec::with_capacity(pairs.len());
+    for pair in pairs {
         let hi = crate::model::hex_nibble(pair[0]);
         let lo = crate::model::hex_nibble(pair[1]);
         if (hi | lo) >= 16 {

@@ -975,8 +975,8 @@ impl<'a> Binder<'a> {
                 })
             })
             .collect::<Result<_, SqlError>>()?;
-        let post_having = having_resolved.as_ref().map(&rewrite_post).transpose()?;
-        let post_qualify = qualify_resolved.as_ref().map(&rewrite_post).transpose()?;
+        let post_having = having_resolved.as_ref().map(rewrite_post).transpose()?;
+        let post_qualify = qualify_resolved.as_ref().map(rewrite_post).transpose()?;
         Ok((
             agg_id,
             post_scope,

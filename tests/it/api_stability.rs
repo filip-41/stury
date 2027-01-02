@@ -228,13 +228,7 @@ fn non_exhaustive_and_proto_read_options_contract() {
             _ => {}
         }
         match fmm {
-            FileMetaMode::None
-            | FileMetaMode::Attach {
-                show_file: _,
-                show_format: _,
-                meta_first: _,
-                ..
-            } => {}
+            FileMetaMode::None | FileMetaMode::Attach { .. } => {}
             _ => {}
         }
     }

@@ -679,6 +679,8 @@ mod tests {
         }
         impl BudgetAccount for CapAccount {
             fn try_reserve(&self, bytes: usize) -> bool {
+                // MSRV 1.89: AtomicUsize::try_update was added after 1.89.
+                #[allow(deprecated)]
                 self.used
                     .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |cur| {
                         cur.checked_add(bytes).filter(|&n| n <= self.limit)
