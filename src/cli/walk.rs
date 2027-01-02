@@ -69,7 +69,7 @@ impl CompiledGlob {
         self.matches_with_case(rel, is_dir, false)
     }
 
-    pub(crate) fn matches_with_case(&self, rel: &str, is_dir: bool, ic: bool) -> bool {
+    fn matches_with_case(&self, rel: &str, is_dir: bool, ic: bool) -> bool {
         if self.dir_only && !is_dir {
             return false;
         }
@@ -79,17 +79,17 @@ impl CompiledGlob {
             rel.rsplit('/').next().unwrap_or(rel)
         };
         self.patterns.iter().any(|p| {
-            glob_match_path_ci(p, rel, ic) || (!self.anchored && glob_match_path_ci(p, base, ic))
+            match_path_glob(p, rel, ic) || (!self.anchored && match_path_glob(p, base, ic))
         })
     }
 
-    pub(crate) fn matches_dir_ancestor(&self, rel: &str) -> bool {
+    fn matches_dir_ancestor(&self, rel: &str) -> bool {
         rel.bytes()
             .enumerate()
             .any(|(i, b)| b == b'/' && self.matches(&rel[..i], true))
     }
 
-    pub(crate) fn matches_file_or_ancestor(&self, rel: &str) -> bool {
+    fn matches_file_or_ancestor(&self, rel: &str) -> bool {
         self.matches(rel, false) || (self.dir_only && self.matches_dir_ancestor(rel))
     }
 }
@@ -171,12 +171,6 @@ fn find_brace_group(s: &str) -> Option<(usize, usize, Vec<String>)> {
         i += 1;
     }
     None
-}
-
-/// Segment-aware UTF-8 glob matcher supporting `*`, `?`, `**`, `[abc]`/`[a-z]`/`[!a-z]`, and `\x`.
-#[inline]
-pub(crate) fn glob_match_path_ci(pat: &str, text: &str, ic: bool) -> bool {
-    match_path_glob(pat, text, ic)
 }
 
 pub(crate) fn has_positive_glob(globs: &[CompiledGlob]) -> bool {
@@ -312,7 +306,7 @@ fn read_git_ignorecase(cfg: &Path) -> Option<bool> {
     None
 }
 
-pub(crate) const fn can_walk_command(cmd: Subcommand) -> bool {
+const fn can_walk_command(cmd: Subcommand) -> bool {
     matches!(
         cmd,
         Subcommand::Query
@@ -580,7 +574,7 @@ fn join_rel(a: &str, b: &str) -> String {
     }
 }
 
-pub(crate) fn norm_slash_path(p: &Path) -> String {
+fn norm_slash_path(p: &Path) -> String {
     p.to_string_lossy().replace('\\', "/")
 }
 
@@ -772,7 +766,7 @@ mod tests {
         {
             let mut cw = stury::io::compress::CompressWriter::new(
                 std::fs::File::create(&gz_path).unwrap(),
-                stury::io::compress::OutputCodec::Gzip,
+                stury::io::Compression::Gzip,
                 None,
             )
             .unwrap();

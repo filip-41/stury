@@ -14,7 +14,7 @@ use super::textproto::{
 use super::{DEFAULT_MAX_DEPTH, ProtobufOptions};
 use crate::model::cst::driver::{
     CstEditDriver, DeleteOutcome, EditStep, FactEdit, FactSelector, InsertSpec, Position,
-    ValueSpec, define_kv_format_adapter, impl_kv_cst_adapter,
+    ValueSpec, define_kv_format_adapter,
 };
 use crate::model::cst::editor::{BatchEditor, TapeProvenance};
 use crate::model::cst::helpers::{
@@ -46,32 +46,25 @@ const DEFAULT_TP_OPTS: ProtobufOptions = ProtobufOptions {
 };
 
 define_kv_format_adapter!(
+    pub(crate),
     TextprotoCstAdapter,
     ProtobufOptions,
     TEXTPROTO_DRIVER,
     textproto_driver,
     DEFAULT_TP_OPTS,
-    parse_textproto_cst_with_options,
-    project_textproto_tape_with_options,
+    parse_textproto_cst,
+    project_textproto_tape,
     root_value_node
 );
 
-/// Parses a `.textproto` source buffer into a lossless [`CstTree`] with default options.
-pub fn parse_textproto_cst(src: SourceBuf) -> Result<CstTree, EE> {
-    parse_textproto_cst_with_options(src, ProtobufOptions::default())
-}
-
 /// Parses a `.textproto` source buffer into a lossless [`CstTree`] under `opts`.
-pub fn parse_textproto_cst_with_options(
-    src: SourceBuf,
-    opts: ProtobufOptions,
-) -> Result<CstTree, EE> {
-    parse_textproto_cst_with_options_offset(src, opts).map_err(|(e, _)| e)
+pub fn parse_textproto_cst(src: SourceBuf, opts: ProtobufOptions) -> Result<CstTree, EE> {
+    parse_textproto_cst_offset(src, opts).map_err(|(e, _)| e)
 }
 
 /// Parses a `.textproto` source buffer into a lossless [`CstTree`] under `opts`, returning the
 /// failing byte offset on error.
-pub fn parse_textproto_cst_with_options_offset(
+pub(crate) fn parse_textproto_cst_offset(
     src: SourceBuf,
     opts: ProtobufOptions,
 ) -> Result<CstTree, (EE, usize)> {
@@ -104,13 +97,6 @@ pub fn parse_textproto_cst_with_options_offset(
 
 /// Projects a [`CstTree`] into a [`TreeTape`], optional [`TreeFacts`], and 1:1 [`TapeProvenance`].
 pub fn project_textproto_tape(
-    tree: &CstTree,
-) -> Result<(TreeTape<'_>, Option<TreeFacts>, Vec<TapeProvenance>), EE> {
-    project_textproto_tape_with_options(tree, ProtobufOptions::default())
-}
-
-/// Projects a [`CstTree`] into a [`TreeTape`], optional [`TreeFacts`], and 1:1 [`TapeProvenance`].
-pub fn project_textproto_tape_with_options(
     tree: &CstTree,
     opts: ProtobufOptions,
 ) -> Result<(TreeTape<'_>, Option<TreeFacts>, Vec<TapeProvenance>), EE> {
@@ -783,44 +769,41 @@ fn format_tp_scalar(val: &ValueSpec, old_flags: u8) -> Result<(TK, u8, Vec<u8>),
             if raw.contains(['\n', '\r']) {
                 return Err(EE::SyntaxError);
             }
-            let probe = alloc::format!("k: {raw}\n");
-            let t = parse_textproto_cst(SourceBuf::from_utf8(probe.into_bytes())?)?;
-            let root = root_value_node(&t).ok_or(EE::SyntaxError)?;
-            // Must contain exactly 1 member + EOF (rejects injected members/fields).
-            let members: Vec<NodeId> = t
-                .children_of(root)
-                .iter()
-                .filter_map(|c| c.as_node().filter(|&n| t.kind_of(n) == Some(SK::MEMBER)))
-                .collect();
-            if members.len() != 1 {
-                return Err(EE::SyntaxError);
-            }
-            let m = members[0];
-            let vn = member_val_node(&t, m).ok_or(EE::SyntaxError)?;
-            // Must be a single scalar value node with exactly one token and no comments.
-            if t.kind_of(vn) != Some(SK::SCALAR) || t.children_of(vn).len() != 1 {
-                return Err(EE::SyntaxError);
-            }
-            let tok = t.children_of(vn)[0].as_token().ok_or(EE::SyntaxError)?;
-            let ti = t.token(tok).ok_or(EE::SyntaxError)?;
-            if ti.has_comment() {
-                return Err(EE::SyntaxError);
-            }
-            // Reject trailing comments on key/colon/EOF as well.
-            if let Some(kt) = member_key_tok(&t, m)
-                && t.token(kt).is_some_and(|x| x.has_comment())
+            let trimmed = raw.trim();
+            let b = trimmed.as_bytes();
+            let &first = b.first().ok_or(EE::SyntaxError)?;
+            let (kind, flags) = if matches!(first, b'"' | b'\'') {
+                let end = scan_quoted_textproto_str(b, 0, first).map_err(|_| EE::SyntaxError)?;
+                if end != b.len() {
+                    return Err(EE::SyntaxError);
+                }
+                let fl = if first == b'\'' {
+                    TF::SINGLE_QUOTED
+                } else {
+                    TF::DOUBLE_QUOTED
+                };
+                (TK::STRING, fl)
+            } else if first.is_ascii_digit() || matches!(first, b'-' | b'+' | b'.') {
+                let (end, neg, body_start) = scan_tp_number(b, 0).map_err(|_| EE::SyntaxError)?;
+                if end != b.len() {
+                    return Err(EE::SyntaxError);
+                }
+                let body =
+                    core::str::from_utf8(&b[body_start..end]).map_err(|_| EE::SyntaxError)?;
+                let _ = parse_tp_number_str(body, neg).map_err(|_| EE::SyntaxError)?;
+                (TK::NUMBER, 0)
+            } else if (first.is_ascii_alphabetic() || first == b'_')
+                && b.iter().all(|&c| c.is_ascii_alphanumeric() || c == b'_')
             {
+                let kind = match b {
+                    b"true" | b"false" | b"True" | b"False" | b"t" | b"f" => TK::BOOL,
+                    _ => TK::IDENT,
+                };
+                (kind, 0)
+            } else {
                 return Err(EE::SyntaxError);
-            }
-            if let Some(eof) = t.last_child_token(root)
-                && t.token(eof).is_some_and(|x| x.has_comment())
-            {
-                return Err(EE::SyntaxError);
-            }
-            if t.token_bytes(tok) != raw.trim().as_bytes() {
-                return Err(EE::SyntaxError);
-            }
-            Ok((TK(ti.kind), ti.flags, t.token_bytes(tok).to_vec()))
+            };
+            Ok((kind, flags, b.to_vec()))
         }
         _ => Err(EE::UnspellableValue),
     }
@@ -954,11 +937,9 @@ fn ensure_child_nl(
     Ok(())
 }
 
-impl_kv_cst_adapter!(TextprotoCstAdapter, move_node);
-
 impl CstEditDriver for TextprotoCstAdapter {
     fn parse(&self, src: SourceBuf) -> Result<CstTree, EE> {
-        parse_textproto_cst_with_options(src, self.options)
+        parse_textproto_cst(src, self.options)
     }
 
     fn validate_bytes(&self, bytes: &[u8]) -> Result<(), EE> {
@@ -969,7 +950,7 @@ impl CstEditDriver for TextprotoCstAdapter {
         &self,
         tree: &'t CstTree,
     ) -> Result<(TreeTape<'t>, Option<TreeFacts>, Vec<TapeProvenance>), EE> {
-        project_textproto_tape_with_options(tree, self.options)
+        project_textproto_tape(tree, self.options)
     }
 
     fn root_value_node(&self, tree: &CstTree) -> Option<NodeId> {

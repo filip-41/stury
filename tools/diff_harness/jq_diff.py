@@ -608,16 +608,17 @@ def _run_module_and_serve_checks(env: Env, jq_bin: str, repro: ReproRecorder, re
         ]):
             inp = json.dumps(data) + "\n"
             src, sout_b, _ = run_cli(env.stury_bin, ["--jq", "-c", "--", prog], input_bytes=inp.encode("utf-8"), timeout=5.0, env=utc_env)
-            resp = srv.request({"op": "query", "lang": "jq", "filter": prog, "data": data})
+            resp = srv.request("query", {"lang": "jq", "filter": prog, "data": data})
             cli_ok = (src == 0)
-            srv_ok = bool(resp.get("ok"))
+            srv_ok = "result" in resp
             if cli_ok != srv_ok:
                 rp = repro.save("jq", f"serve_parity:{i}", "serve_cli_mismatch", f"prog={prog!r} cli_rc={src} srv={resp}")
                 res.note_failure(f"serve_parity:{i}", "serve_cli_mismatch", f"{prog!r}: cli_rc={src} srv_ok={srv_ok}", rp)
             elif cli_ok:
                 _, cli_vals = _parse_json_lines(sout_b.decode("utf-8", "replace"))
-                if not same_value(cli_vals, resp.get("results", []), strict_signed_zero=True):
-                    rp = repro.save("jq", f"serve_parity:{i}", "serve_value_mismatch", f"prog={prog!r} cli={cli_vals} srv={resp.get('results')}")
+                srv_vals = resp["result"].get("results", [])
+                if not same_value(cli_vals, srv_vals, strict_signed_zero=True):
+                    rp = repro.save("jq", f"serve_parity:{i}", "serve_value_mismatch", f"prog={prog!r} cli={cli_vals} srv={srv_vals}")
                     res.note_failure(f"serve_parity:{i}", "serve_value_mismatch", f"{prog!r}", rp)
                 else:
                     res.passed += 1

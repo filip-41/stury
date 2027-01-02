@@ -429,12 +429,8 @@ macro_rules! define_binary_decode_drivers {
             }
             e
         }
-        #[doc = concat!("Validates a single ", $single, " document with default options.")]
-        pub fn validate(src: &[u8]) -> Result<(), $err> {
-            validate_with_options(src, <$opts>::default())
-        }
-        #[doc = concat!("Validates a single ", $single, " document with explicit options.")]
-        pub fn validate_with_options(src: &[u8], opts: $opts) -> Result<(), $err> {
+        #[doc = concat!("Validates a single ", $single, " document under `opts`.")]
+        pub fn validate(src: &[u8], opts: $opts) -> Result<(), $err> {
             $crate::model::binary_codec::need(!src.is_empty(), $err::Empty)?;
             let mut dec = BinaryDecoder::<$driver, $crate::model::ValidateSink, false>::new(
                 src,
@@ -444,20 +440,12 @@ macro_rules! define_binary_decode_drivers {
             let end = dec.decode_one(0)?;
             $crate::model::binary_codec::need(end == src.len(), $err::TrailingBytes(end as u64))
         }
-        #[doc = concat!("Validates a ", $seq, " with default options.")]
-        pub fn validate_stream(src: &[u8]) -> Result<(), $err> {
-            validate_stream_with_options(src, <$opts>::default())
-        }
-        #[doc = concat!("Validates a ", $seq, " with explicit options.")]
-        pub fn validate_stream_with_options(src: &[u8], opts: $opts) -> Result<(), $err> {
+        #[doc = concat!("Validates a ", $seq, " under `opts`.")]
+        pub fn validate_stream(src: &[u8], opts: $opts) -> Result<(), $err> {
             decode_stream_to_sink(src, opts, $crate::model::ValidateSink, |_, _| Ok(())).map(|_| ())
         }
-        #[doc = concat!("Parses a single ", $single, " document with default options.")]
-        pub fn parse(src: &[u8]) -> Result<$doc<'_>, $err> {
-            parse_with_options(src, <$opts>::default())
-        }
-        #[doc = concat!("Parses a single ", $single, " document with explicit options.")]
-        pub fn parse_with_options(src: &[u8], opts: $opts) -> Result<$doc<'_>, $err> {
+        #[doc = concat!("Parses a single ", $single, " document under `opts`.")]
+        pub fn parse(src: &[u8], opts: $opts) -> Result<$doc<'_>, $err> {
             $crate::model::binary_codec::need(!src.is_empty(), $err::Empty)?;
             let mut dec = BinaryDecoder::<$driver, $crate::model::TapeSink<'_>, true>::new(
                 src,
@@ -473,14 +461,10 @@ macro_rules! define_binary_decode_drivers {
                 facts: dec.facts,
             })
         }
-        #[doc = concat!("Parses a ", $seq, " with default options.")]
-        pub fn parse_stream(src: &[u8]) -> Result<Vec<$doc<'_>>, $err> {
-            parse_stream_with_options(src, <$opts>::default())
-        }
-        #[doc = concat!("Parses a ", $seq, " with explicit options.")]
-        pub fn parse_stream_with_options(src: &[u8], opts: $opts) -> Result<Vec<$doc<'_>>, $err> {
+        #[doc = concat!("Parses a ", $seq, " under `opts`.")]
+        pub fn parse_stream(src: &[u8], opts: $opts) -> Result<Vec<$doc<'_>>, $err> {
             let (mut docs, mut total) = (Vec::new(), 0usize);
-            parse_stream_each_with_options(src, opts, |tape, facts| {
+            parse_stream_each(src, opts, |tape, facts| {
                 let (tape, facts) = (
                     tape.clone(),
                     facts.map_or_else(TreeFacts::new, Clone::clone),
@@ -496,15 +480,8 @@ macro_rules! define_binary_decode_drivers {
             })?;
             Ok(docs)
         }
-        #[doc = concat!("Streams a ", $seq, " record-by-record into a reused tape buffer.")]
+        #[doc = concat!("Streams a ", $seq, " record-by-record into a reused tape buffer under `opts`.")]
         pub fn parse_stream_each<'src, E: From<$err>>(
-            src: &'src [u8],
-            on_doc: impl FnMut(&TreeTape<'src>, Option<&TreeFacts>) -> Result<(), E>,
-        ) -> Result<(), E> {
-            parse_stream_each_with_options(src, <$opts>::default(), on_doc)
-        }
-        #[doc = concat!("Streams a ", $seq, " record-by-record with explicit options.")]
-        pub fn parse_stream_each_with_options<'src, E: From<$err>>(
             src: &'src [u8],
             opts: $opts,
             mut on_doc: impl FnMut(&TreeTape<'src>, Option<&TreeFacts>) -> Result<(), E>,
@@ -612,7 +589,7 @@ impl DemandSink for JsonEncodeSink<'_> {
             return ((), SinkAction::Continue);
         };
         match k {
-            NK::String => mw::write_json_escaped_str(b, false, &mut self.out),
+            NK::String => mw::write_quoted_escaped_str_sink(b, b'"', false, &mut self.out),
             NK::Bytes => {
                 self.out.push(b'"');
                 mw::encode_base64_std_sink(b, &mut self.out);
@@ -1338,12 +1315,13 @@ macro_rules! define_binary_encode_sink {
             #[inline(always)]
             fn on_scalar_bytes(&mut self, _: (), b: &[u8], k: $crate::model::NodeKind, _: $crate::model::NodeRole, fl: u16) -> ((), $crate::model::SinkAction) {
                 use $crate::model::binary_codec::{BinaryCodec as BC, write_num_raw_shared};
-                use $crate::model::{NodeKind as NK, SinkAction as SA, node_flags, unescape_json_string};
+                use $crate::model::{NodeKind as NK, SinkAction as SA, node_flags, unescape_json_string_append};
                 let (mut sk, mut res) = (None, Ok(()));
                 match k {
                     NK::String | NK::Text | NK::Attr if (fl & node_flags::NEEDS_DECODE) != 0 => {
                         sk = Some(true);
-                        res = unescape_json_string(b, &mut self.sc)
+                        self.sc.clear();
+                        res = unescape_json_string_append(b, &mut self.sc)
                             .map_err(|_| <$codec as BC>::err(None))
                             .and_then(|()| <$codec as BC>::write_str(&self.sc, &mut self.out));
                     }
@@ -1443,7 +1421,7 @@ macro_rules! define_binary_writer {
             }
         }
         /// Serializes `tape` (and optional `facts`) with explicit options.
-        pub fn to_bytes_with_options(
+        pub fn to_bytes(
             tape: &TreeTape<'_>,
             facts: Option<&TreeFacts>,
             opts: $opts,

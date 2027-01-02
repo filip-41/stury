@@ -22,26 +22,18 @@ use crate::model::{ParseError, SourceError, SourceErrorKind};
 pub use proto::{
     EmptyProtoResolver, MapProtoResolver, ProtoDefaultValue, ProtoEnum, ProtoField,
     ProtoFieldLabel, ProtoFieldType, ProtoMessage, ProtoOneof, ProtoResolver, ProtoScalarType,
-    ProtoSchema, ProtoSyntax, extract_proto_imports, parse_proto, parse_proto_named_with_resolver,
-    parse_proto_with_resolver,
+    ProtoSchema, ProtoSyntax, extract_proto_imports, parse_proto,
 };
-pub use textproto::{
-    TextprotoWriter, parse_textproto, parse_textproto_with_options, validate_textproto,
-};
-pub(crate) use textproto::{parse_textproto_tape_with_options, validate_textproto_with_options};
-pub(crate) use wire::parse_wire_tape_with_options;
+pub use textproto::{TextprotoWriter, parse_textproto, validate_textproto};
 pub use wire::{
-    ProtobufWriter, encode_wire_schemaless, encode_wire_schemaless_with_options, encode_wire_typed,
-    encode_wire_typed_with_options, parse_wire, parse_wire_typed, parse_wire_typed_with_options,
-    parse_wire_with_options, validate_wire, validate_wire_with_options,
+    ProtobufWriter, encode_wire_schemaless, encode_wire_typed, parse_wire, parse_wire_typed,
+    validate_wire,
 };
 
 #[cfg(feature = "cst")]
-pub use cst::{
-    TextprotoCstAdapter, parse_textproto_cst, parse_textproto_cst_with_options,
-    parse_textproto_cst_with_options_offset, project_textproto_tape,
-    project_textproto_tape_with_options,
-};
+pub(crate) use cst::parse_textproto_cst_offset;
+#[cfg(feature = "cst")]
+pub use cst::{TextprotoCstAdapter, parse_textproto_cst, project_textproto_tape};
 
 /// Default maximum nesting depth for wire binary and textproto decoding.
 pub const DEFAULT_MAX_DEPTH: usize = 128;
@@ -195,5 +187,118 @@ impl ProtobufError {
 impl From<ProtobufError> for SourceError {
     fn from(e: ProtobufError) -> Self {
         e.into_source_error("protobuf")
+    }
+}
+
+/// Shared zero-DOM [`TapeSink`] emitter used by both binary wire and textproto decoders.
+pub(crate) struct TapeSinkEmitter<'a, 'src> {
+    pub(crate) sink: &'a mut crate::model::TapeSink<'src>,
+    pub(crate) regs: &'a mut <crate::model::TapeSink<'src> as crate::model::DemandSink>::Regs,
+}
+
+impl<'src> TapeSinkEmitter<'_, 'src> {
+    #[inline(always)]
+    pub(crate) fn check(
+        &mut self,
+        (nr, act): (
+            <crate::model::TapeSink<'src> as crate::model::DemandSink>::Regs,
+            crate::model::SinkAction,
+        ),
+    ) -> Result<(), ProtobufError> {
+        *self.regs = nr;
+        if act == crate::model::SinkAction::Continue {
+            Ok(())
+        } else {
+            Err(ProtobufError::LimitExceeded(0, "tape node limit exceeded"))
+        }
+    }
+
+    #[inline]
+    pub(crate) fn open(&mut self, k: crate::model::NodeKind) -> Result<(), ProtobufError> {
+        use crate::model::DemandSink;
+        let r = self
+            .sink
+            .on_open(*self.regs, 0, k, crate::model::NodeRole::Value);
+        self.check(r)
+    }
+
+    #[inline]
+    pub(crate) fn close(&mut self, k: crate::model::NodeKind) -> Result<(), ProtobufError> {
+        use crate::model::DemandSink;
+        let r = self.sink.on_close(*self.regs, 0, k);
+        self.check(r)
+    }
+
+    #[inline]
+    pub(crate) fn i64(&mut self, v: i64) -> Result<(), ProtobufError> {
+        use crate::model::DemandSink;
+        let r = self.sink.on_typed_scalar(
+            *self.regs,
+            v as u64,
+            0,
+            crate::model::NodeKind::Int,
+            crate::model::NodeRole::Value,
+            0,
+        );
+        self.check(r)
+    }
+
+    #[inline]
+    pub(crate) fn u64(&mut self, v: u64) -> Result<(), ProtobufError> {
+        use crate::model::DemandSink;
+        let r = self.sink.on_typed_scalar(
+            *self.regs,
+            v,
+            0,
+            crate::model::NodeKind::Uint,
+            crate::model::NodeRole::Value,
+            0,
+        );
+        self.check(r)
+    }
+
+    #[inline]
+    pub(crate) fn f64(&mut self, v: f64) -> Result<(), ProtobufError> {
+        use crate::model::DemandSink;
+        let r = self.sink.on_typed_scalar(
+            *self.regs,
+            v.to_bits(),
+            0,
+            crate::model::NodeKind::Float,
+            crate::model::NodeRole::Value,
+            0,
+        );
+        self.check(r)
+    }
+
+    #[inline]
+    pub(crate) fn bool_val(&mut self, v: bool) -> Result<(), ProtobufError> {
+        use crate::model::DemandSink;
+        let r = self.sink.on_scalar(
+            *self.regs,
+            0,
+            0,
+            if v {
+                crate::model::NodeKind::True
+            } else {
+                crate::model::NodeKind::False
+            },
+            crate::model::NodeRole::Value,
+            0,
+        );
+        self.check(r)
+    }
+
+    #[inline]
+    pub(crate) fn bytes_val(&mut self, b: &[u8]) -> Result<(), ProtobufError> {
+        use crate::model::DemandSink;
+        let r = self.sink.on_scalar_bytes(
+            *self.regs,
+            b,
+            crate::model::NodeKind::Bytes,
+            crate::model::NodeRole::Value,
+            0,
+        );
+        self.check(r)
     }
 }

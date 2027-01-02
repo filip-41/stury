@@ -580,11 +580,11 @@ mod tests {
 
     #[test]
     fn ultraloglog_decode_rejects_overflow_and_oob_registers() {
-        let mut overflow_buf = vec![0u8];
+        let mut overflow_buf = vec![0u8, 12u8];
         overflow_buf.extend_from_slice(&u32::MAX.to_le_bytes());
         assert!(UltraLogLog::decode(&overflow_buf).is_none());
 
-        let mut oob_buf = vec![0u8];
+        let mut oob_buf = vec![0u8, 12u8];
         oob_buf.extend_from_slice(&1u32.to_le_bytes());
         let bad_tok = ((1u32 << 12) << 8) | 1;
         oob_buf.extend_from_slice(&bad_tok.to_le_bytes());

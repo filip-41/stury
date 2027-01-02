@@ -5,19 +5,14 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::model::columnar::{LogicalType, ScalarValue, VectorBatch};
-use crate::model::write::format_decimal128;
+use crate::model::write::write_decimal128_bytes;
 
 use super::{OutlineColumn, OutlineKind, OutlineOptions, OutlineReport, sanitize_preview};
 
 /// Formats a [`LogicalType`] into a concise human/agent-readable type label.
-pub(crate) fn format_logical_type(ty: &LogicalType) -> String {
+#[inline]
+fn format_logical_type(ty: &LogicalType) -> String {
     crate::ops::format_logical_type(ty, false, false)
-}
-
-/// Formats a [`LogicalType`] into an uppercase SQL `DESCRIBE`/`typeof` label with bounded depth.
-#[allow(dead_code)]
-pub(crate) fn format_logical_type_sql(ty: &LogicalType) -> String {
-    crate::ops::format_logical_type(ty, true, false)
 }
 
 fn format_scalar_preview(sv: &ScalarValue, max_bytes: usize) -> Option<String> {
@@ -31,7 +26,7 @@ fn format_scalar_preview(sv: &ScalarValue, max_bytes: usize) -> Option<String> {
         ScalarValue::Float64(f) => sanitize_preview(&format!("{f}"), max_bytes),
         ScalarValue::Decimal128 { value, scale, .. } => {
             let mut s = String::new();
-            format_decimal128(*value, *scale, &mut s);
+            write_decimal128_bytes(*value, *scale, &mut s);
             sanitize_preview(&s, max_bytes)
         }
         ScalarValue::Date32(d) => format!("date({d})"),
@@ -239,7 +234,7 @@ mod tests {
         assert_eq!(d35, expected_dict);
 
         assert_eq!(
-            format_logical_type_sql(&list_35),
+            crate::ops::format_logical_type(&list_35, true, false),
             format!("...{}", "[]".repeat(32))
         );
     }

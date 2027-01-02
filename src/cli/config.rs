@@ -13,7 +13,6 @@ use std::path::{Path, PathBuf};
 use stury::formats::toml::parse_toml_tape;
 use stury::host::ByteWrite;
 use stury::lang::did_you_mean;
-use stury::lang::sq::ShadowingPolicy;
 use stury::model::columnar::ScalarValue as SV;
 use stury::model::format::FormatId;
 
@@ -74,7 +73,7 @@ impl DsvConfig {
         if let Some(nh) = self.no_header
             && !s.header
         {
-            (d.no_header, d.header) = (nh, Some(!nh));
+            d.header = Some(!nh);
         }
         set_val(&mut d.ragged, self.ragged, s.ragged);
         set_val(&mut d.all_strings, self.all_strings, s.all_strings);
@@ -160,7 +159,6 @@ pub(crate) struct ConfigDefaults {
     pub(crate) max_nodes: Option<usize>,
     pub(crate) dsv: DsvConfig,
     pub(crate) facts_policy: Option<CliFactsPolicy>,
-    pub(crate) sq_shadowing: Option<ShadowingPolicy>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -236,11 +234,7 @@ impl ProjectConfig {
                 .map(|(f, _)| *f)
         })
     }
-    pub(crate) fn resolve_for_file(
-        &self,
-        base: &CliOptions,
-        path: &str,
-    ) -> (CliOptions, Vec<usize>) {
+    fn resolve_for_file(&self, base: &CliOptions, path: &str) -> (CliOptions, Vec<usize>) {
         let (mut eff, mut matched) = (base.clone(), Vec::new());
         let Some((rel, outside)) = (!self.rules.is_empty())
             .then(|| self.path_rel(Path::new(path)))
@@ -362,7 +356,6 @@ pub(crate) fn apply_config_to_options(o: &mut CliOptions, cfg: &ProjectConfig) {
     set_opt(&mut o.max_nodes, d.max_nodes, set.max_nodes);
     d.dsv.apply(o, set);
     set_val(&mut o.facts_policy, d.facts_policy, set.facts_policy);
-    set_val(&mut o.sq_shadowing, d.sq_shadowing, set.sq_shadowing);
     if cfg.files.respect_gitignore == Some(false) && !set.no_ignore {
         o.no_ignore = true;
     }
@@ -406,7 +399,7 @@ pub(crate) fn explain_config_header(cfg: Option<&ProjectConfig>) {
     };
 }
 
-pub(crate) fn explain_file_policy(path: &str, eff: &CliOptions, matched: &[usize]) {
+fn explain_file_policy(path: &str, eff: &CliOptions, matched: &[usize]) {
     let mut se = io::stderr().lock();
     let disp = if path == "-" || path.is_empty() {
         "<stdin>"
@@ -439,7 +432,7 @@ pub(crate) fn explain_file_policy(path: &str, eff: &CliOptions, matched: &[usize
 #[rustfmt::skip]
 const TOP_KEYS: &[&str] = &["version", "defaults", "files", "check", "fmt", "rules", "pipeline"];
 #[rustfmt::skip]
-const DEFAULTS_KEYS: &[&str] = &["query_lang", "color", "lib_dirs", "threads", "max_depth", "max_memory", "max_steps", "max_nodes", "delimiter", "comment", "quote", "no_header", "ragged", "all_strings", "facts_policy", "sq_shadowing_keywords"];
+const DEFAULTS_KEYS: &[&str] = &["query_lang", "color", "lib_dirs", "threads", "max_depth", "max_memory", "max_steps", "max_nodes", "delimiter", "comment", "quote", "no_header", "ragged", "all_strings", "facts_policy"];
 #[rustfmt::skip]
 const FILES_KEYS: &[&str] = &["include", "exclude", "respect_gitignore", "hidden"];
 #[rustfmt::skip]
@@ -452,8 +445,6 @@ const RULE_KEYS: &[&str] = &["files", "exclude", "format", "schema", "indent", "
 const FACTS_MAP: &[(&str, CliFactsPolicy)] = &[("preserve", CliFactsPolicy::Preserve), ("drop", CliFactsPolicy::Drop), ("strict", CliFactsPolicy::Strict), ("warn", CliFactsPolicy::Warn)];
 #[rustfmt::skip]
 const COLOR_MAP: &[(&str, ColorMode)] = &[("auto", ColorMode::Auto), ("always", ColorMode::Always), ("never", ColorMode::Never)];
-#[rustfmt::skip]
-const SHADOW_MAP: &[(&str, ShadowingPolicy)] = &[("warn", ShadowingPolicy::Warn), ("disabled", ShadowingPolicy::Disabled), ("enforce", ShadowingPolicy::Enforce), ("strict-enforce", ShadowingPolicy::StrictEnforce), ("strict_enforce", ShadowingPolicy::StrictEnforce)];
 
 #[derive(Clone, Copy)]
 struct CfgParser<'a> {
@@ -640,9 +631,6 @@ impl<'a> CfgParser<'a> {
                     out.max_steps = Some(n as u64);
                 }
                 "facts_policy" => out.facts_policy = Some(self.facts(&fq, dv)?),
-                "sq_shadowing_keywords" => {
-                    out.sq_shadowing = Some(self.enum_str(&fq, dv, SHADOW_MAP, "")?)
-                }
                 _ => {}
             }
         }
@@ -781,7 +769,7 @@ impl<'a> CfgParser<'a> {
     }
 }
 
-pub(crate) fn load_config_file(path: &Path, explicit: bool) -> Result<ProjectConfig, E> {
+fn load_config_file(path: &Path, explicit: bool) -> Result<ProjectConfig, E> {
     let (p_disp, abs) = (path.to_string_lossy(), canonicalize_best_effort(path));
     let root_dir = abs
         .parent()
@@ -800,7 +788,7 @@ pub(crate) fn load_config_file(path: &Path, explicit: bool) -> Result<ProjectCon
         return Err(cx.err("exceeds config size limit (16 MiB)"));
     }
     let raw = fs::read(path).map_err(|e| cx.err(format!("Could not read {p_disp}: {e}")))?;
-    let root = parse_toml_tape(&raw)
+    let root = parse_toml_tape(&raw, &stury::formats::toml::TomlParseOptions::default())
         .map_err(|e| cx.err(format!("TOML parse error: {e}")))?
         .to_scalar(0);
     let top = cx.table("root", &root)?;
@@ -861,7 +849,6 @@ pub(crate) fn run_config(o: &CliOptions, sub: ConfigSubcmd, cfg: Option<&Project
             }
             Ok(RunExit::Code(EXIT_OK))
         }
-        ConfigSubcmd::Show if o.check => run_config(o, ConfigSubcmd::Validate, cfg),
         ConfigSubcmd::Show => {
             let text = if matches!(o.to, Some(OutputFormat::Format(FormatId::Json))) {
                 format_config_json(cfg)
@@ -994,7 +981,7 @@ fn format_config_json(cfg: Option<&ProjectConfig>) -> String {
 const CONFIG_SCHEMA_JSON: &str = concat!(
     r#"{"$schema":"https://json-schema.org/draft/2020-12/schema","title":"stury.toml","type":"object","additionalProperties":false,"properties":{"#,
     r#""version":{"type":"integer","const":1},"#,
-    r#""defaults":{"type":"object","additionalProperties":false,"properties":{"query_lang":{"enum":["jq","sq","sql","jsonpath","xpath","css"]},"color":{"enum":["auto","always","never"]},"lib_dirs":{"type":"array","items":{"type":"string"}},"threads":{"type":"integer","minimum":1},"max_depth":{"type":"integer","minimum":1},"max_memory":{"type":"integer","minimum":1},"max_steps":{"type":"integer","minimum":1},"max_nodes":{"type":"integer","minimum":1},"delimiter":{"type":"string"},"comment":{"type":"string"},"quote":{"type":"string"},"no_header":{"type":"boolean"},"ragged":{"type":"boolean"},"all_strings":{"type":"boolean"},"facts_policy":{"enum":["preserve","drop","strict","warn"]},"sq_shadowing_keywords":{"enum":["warn","disabled","enforce","strict-enforce"]}}},"#,
+    r#""defaults":{"type":"object","additionalProperties":false,"properties":{"query_lang":{"enum":["jq","sq","sql","jsonpath","xpath","css"]},"color":{"enum":["auto","always","never"]},"lib_dirs":{"type":"array","items":{"type":"string"}},"threads":{"type":"integer","minimum":1},"max_depth":{"type":"integer","minimum":1},"max_memory":{"type":"integer","minimum":1},"max_steps":{"type":"integer","minimum":1},"max_nodes":{"type":"integer","minimum":1},"delimiter":{"type":"string"},"comment":{"type":"string"},"quote":{"type":"string"},"no_header":{"type":"boolean"},"ragged":{"type":"boolean"},"all_strings":{"type":"boolean"},"facts_policy":{"enum":["preserve","drop","strict","warn"]}}},"#,
     r#""files":{"type":"object","additionalProperties":false,"properties":{"include":{"type":"array","items":{"type":"string"}},"exclude":{"type":"array","items":{"type":"string"}},"respect_gitignore":{"type":"boolean"},"hidden":{"type":"boolean"}}},"#,
     r#""check":{"type":"object","additionalProperties":false,"properties":{"report":{"enum":["lines","json","sarif","github","gitlab","junit"]},"baseline":{"type":"string"},"max_errors":{"type":"integer","minimum":1},"skip_bad":{"type":"boolean"},"max_bad_rows":{"type":"integer","minimum":0},"max_bad_ratio":{"type":"number","minimum":0.0,"maximum":1.0}}},"#,
     r#""fmt":{"type":"object","additionalProperties":false,"properties":{"indent":{"type":"integer","minimum":0,"maximum":7},"tab":{"type":"boolean"},"compact":{"type":"boolean"},"sort_keys":{"type":"boolean"},"ascii":{"type":"boolean"},"facts_policy":{"enum":["preserve","drop","strict","warn"]},"report":{"enum":["lines","json","sarif","github","gitlab","junit"]}}},"#,

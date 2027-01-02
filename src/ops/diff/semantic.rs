@@ -13,10 +13,11 @@ use alloc::{
 
 use super::{
     DiffError, DiffOp, DiffOptions, DiffValue, GOLDEN_SEED, IndexTable, KeyedIndex, PatchError,
-    decode_pointer, encode_pointer, from_tape_depth, parse_json_value, parse_rfc6901_index,
-    write_diff_value_fmt, write_json_str,
+    decode_pointer, encode_pointer, from_tape_depth, parse_array_index, parse_json_value,
+    write_diff_value_fmt,
 };
 use crate::model::TreeTape;
+use crate::ops::push_json_str;
 
 const MAX_MYERS_WORK: usize = 1 << 22;
 const SMALL_ARRAY_CUTOFF: usize = 64;
@@ -120,20 +121,6 @@ pub fn diff_values(
     )
 }
 
-/// Computes a sequential structural diff transforming [`ScalarValue`](crate::model::columnar::ScalarValue) `a` into `b`.
-#[cfg(feature = "__columnar")]
-pub fn diff_scalars(
-    a: &crate::model::columnar::ScalarValue,
-    b: &crate::model::columnar::ScalarValue,
-    opts: &DiffOptions<'_>,
-) -> Result<Vec<DiffOp>, DiffError> {
-    let lhs = super::from_scalar_depth_checked(a, 0, opts.max_depth)
-        .map_err(|()| DiffError::DepthExceeded)?;
-    let rhs = super::from_scalar_depth_checked(b, 0, opts.max_depth)
-        .map_err(|()| DiffError::DepthExceeded)?;
-    diff_values(&lhs, &rhs, opts)
-}
-
 /// Serializes a slice of [`DiffOp`]s into an RFC 6902 JSON Patch document string.
 pub fn diff_to_json_patch(ops: &[DiffOp]) -> Result<String, DiffError> {
     let mut out = Vec::with_capacity(ops.len().saturating_mul(48) + 2);
@@ -155,10 +142,10 @@ pub fn diff_to_json_patch(ops: &[DiffOp]) -> Result<String, DiffError> {
         out.push(b'"');
         if let Some(f) = from {
             out.extend_from_slice(b",\"from\":");
-            write_json_str(f, &mut out);
+            push_json_str(&mut out, f);
         }
         out.extend_from_slice(b",\"path\":");
-        write_json_str(op.path(), &mut out);
+        push_json_str(&mut out, op.path());
         if let Some(v) = value {
             out.extend_from_slice(b",\"value\":");
             write_diff_value_fmt(v, &mut out, 0, true)?;
@@ -950,7 +937,7 @@ fn op_touches_or_shifts<V>(op: &RawOp<V>, target: &[String]) -> bool {
             || (!matches!(op.data, RawData::Replace(_, _))
                 && (0..target.len()).any(|d| {
                     let hits = |p: &[String]| p.len() == d + 1 && p.starts_with(&target[..d]);
-                    parse_rfc6901_index(&target[d]).is_some()
+                    parse_array_index(&target[d]).is_some()
                         && (hits(&op.path) || from.is_some_and(hits))
                 })))
 }
@@ -1059,8 +1046,9 @@ mod tests {
             "deep": {"nested": {"etag": "e2", "ok": true}},
             "kept_dst": "SHARED_PAYLOAD"
         }"#;
-        let ta = build(a_raw).unwrap();
-        let tb = build(b_raw).unwrap();
+        let po = crate::formats::json::ParseOptions::default();
+        let ta = build(a_raw, po).unwrap();
+        let tb = build(b_raw, po).unwrap();
         let va = DiffValue::from_tape(&ta, 0);
         let vb = DiffValue::from_tape(&tb, 0);
 
@@ -1137,16 +1125,18 @@ mod tests {
         }
         a.push('}');
         b.push('}');
-        let ta = build(a.as_bytes()).unwrap();
-        let tb = build(b.as_bytes()).unwrap();
+        let po = crate::formats::json::ParseOptions::default();
+        let ta = build(a.as_bytes(), po).unwrap();
+        let tb = build(b.as_bytes(), po).unwrap();
         let ops = diff_tapes(&ta, &tb, &DiffOptions::default()).unwrap();
         assert_eq!(ops.len(), n * 2);
     }
 
     #[test]
     fn diff_tapes_preserves_bigint_precision() {
-        let ta = build(b"18446744073709551616").unwrap();
-        let tb = build(b"18446744073709551617").unwrap();
+        let po = crate::formats::json::ParseOptions::default();
+        let ta = build(b"18446744073709551616", po).unwrap();
+        let tb = build(b"18446744073709551617", po).unwrap();
         let ops = diff_tapes(&ta, &tb, &DiffOptions::default()).unwrap();
         assert!(!ops.is_empty(), "distinct bigints must produce a diff op");
         assert_eq!(
@@ -1162,7 +1152,7 @@ mod tests {
         assert!(json.contains("18446744073709551617"), "{json}");
         assert!(!json.contains("\"18446744073709551617\""), "{json}");
 
-        let tc = build(b"18446744073709552000").unwrap();
+        let tc = build(b"18446744073709552000", po).unwrap();
         let ops_round = diff_tapes(&tc, &ta, &DiffOptions::default()).unwrap();
         assert!(
             !ops_round.is_empty(),
@@ -1177,7 +1167,7 @@ mod tests {
             }]
         );
 
-        let td = build(b"18446744073709552e3").unwrap();
+        let td = build(b"18446744073709552e3", po).unwrap();
         let ops_sci = diff_tapes(&td, &ta, &DiffOptions::default()).unwrap();
         assert!(
             !ops_sci.is_empty(),

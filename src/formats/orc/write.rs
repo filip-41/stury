@@ -15,9 +15,7 @@ use crate::model::columnar::{
 };
 use crate::model::format::FormatId;
 use crate::model::value_view::ValueView;
-use crate::model::write::{
-    FormatBatchWriter, WriteError, WriteOptions, WriteReport, format_decimal128,
-};
+use crate::model::write::{FormatBatchWriter, WriteError, WriteReport, write_decimal128_bytes};
 
 use super::OrcError;
 use super::compression::{
@@ -33,7 +31,7 @@ use super::proto::{
 use super::rle::{encode_bool_rle, encode_rle_v2, write_varint_i128};
 
 /// Default rows buffered per stripe before flushing.
-pub const DEFAULT_ORC_STRIPE_ROWS: usize = 65_536;
+pub(crate) const DEFAULT_ORC_STRIPE_ROWS: usize = 65_536;
 /// Deterministic hash seed for the open-addressing string dictionary table.
 const DICT_HASH_SEED: u64 = 0x4F52_435F_4449_4354;
 
@@ -541,13 +539,8 @@ pub struct OrcBatchWriter {
 }
 
 impl OrcBatchWriter {
-    /// Creates an [`OrcBatchWriter`] from [`WriteOptions`] (default uncompressed ORC v0.12).
-    pub fn new(_opts: WriteOptions) -> Result<Self, WriteError> {
-        Self::with_options(OrcWriteOptions::default())
-    }
-
-    /// Creates an [`OrcBatchWriter`] with explicit [`OrcWriteOptions`].
-    pub fn with_options(opts: OrcWriteOptions) -> Result<Self, WriteError> {
+    /// Creates an [`OrcBatchWriter`] with [`OrcWriteOptions`].
+    pub fn new(opts: OrcWriteOptions) -> Result<Self, WriteError> {
         validate_block_size(opts.compression_block_size as u64).map_err(map_orc_write_err)?;
         if opts.stripe_rows == 0 {
             return Err(WriteError::BadOption("ORC stripe_rows must be >= 1"));
@@ -1170,8 +1163,8 @@ fn encode_col_buf(
             let decimal_stats = (*count > 0).then(|| {
                 let mut min_s = String::new();
                 let mut max_s = String::new();
-                format_decimal128(*min_v, *scale, &mut min_s);
-                format_decimal128(*max_v, *scale, &mut max_s);
+                write_decimal128_bytes(*min_v, *scale, &mut min_s);
+                write_decimal128_bytes(*max_v, *scale, &mut max_s);
                 OrcDecimalStats {
                     minimum: Some(min_s),
                     maximum: Some(max_s),

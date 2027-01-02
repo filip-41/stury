@@ -17,7 +17,7 @@ use crate::model::format::FormatId;
 use crate::model::write::{
     FormatWriter, WriteError, WriteOptions, WriteReport, decode_tape_str_bytes,
     encode_base64_std_sink, finish_report, present_facts, validate_indent, write_f64_display_bytes,
-    write_single_doc, write_tape_json_at, write_tape_num_bool, write_tape_temporal,
+    write_tape_json_at, write_tape_num_bool, write_tape_temporal, write_tape_to_writer,
 };
 use crate::model::{DEFAULT_MAX_DEPTH, NodeKind, NodeRole, TreeTape, node_flags};
 
@@ -54,6 +54,16 @@ impl Default for MarkdownWriteOptions {
     }
 }
 
+impl From<WriteOptions> for MarkdownWriteOptions {
+    #[inline]
+    fn from(base: WriteOptions) -> Self {
+        Self {
+            base,
+            ..Self::default()
+        }
+    }
+}
+
 /// Streaming CommonMark / GFM serializer targeting any [`ByteWrite`].
 #[derive(Debug, Clone)]
 pub struct MarkdownWriter {
@@ -62,21 +72,8 @@ pub struct MarkdownWriter {
 }
 
 impl MarkdownWriter {
-    /// Creates a new [`MarkdownWriter`] with the given [`WriteOptions`].
-    pub fn new(opts: WriteOptions) -> Result<Self, WriteError> {
-        validate_indent(&opts)?;
-        Ok(Self {
-            opts: MarkdownWriteOptions {
-                base: opts,
-                preserve_styles: true,
-                max_width: None,
-            },
-            bytes_written: 0,
-        })
-    }
-
-    /// Creates a new [`MarkdownWriter`] with explicit [`MarkdownWriteOptions`].
-    pub fn with_options(opts: MarkdownWriteOptions) -> Result<Self, WriteError> {
+    /// Creates a new [`MarkdownWriter`] with [`MarkdownWriteOptions`].
+    pub fn new(opts: MarkdownWriteOptions) -> Result<Self, WriteError> {
         validate_indent(&opts.base)?;
         Ok(Self {
             opts,
@@ -92,7 +89,12 @@ pub fn write_markdown(
     opts: &WriteOptions,
 ) -> Result<Vec<u8>, WriteError> {
     let mut out = Vec::with_capacity(tape.src().len().max(64));
-    write_single_doc(MarkdownWriter::new(opts.clone())?, tape, facts, &mut out)?;
+    write_tape_to_writer(
+        tape,
+        facts,
+        &mut MarkdownWriter::new(opts.clone().into())?,
+        &mut out,
+    )?;
     Ok(out)
 }
 
@@ -113,25 +115,14 @@ pub fn write_markdown_at(
     ctx.finish(dropped)
 }
 
-/// Serializes multiple matched `TreeTape` node handles (e.g. from CSS/XPath queries) as Markdown:
+/// Serializes multiple matched `TreeTape` node handles (e.g. from CSS/XPath queries) as Markdown,
+/// returning `(WriteReport, emitted_count)`:
 /// 1. Deduplicates ancestor-subsumed matches in strict document order (suppressing any match whose
 ///    subtree interval lies inside an already-emitted match).
 /// 2. Reconstructs and prepends the enclosing `<thead>` + GFM alignment separator row when emitting
 ///    standalone `<tr>` matches so extracted rows remain valid GFM tables without duplicating header
 ///    rows.
 pub fn write_markdown_matches(
-    tape: &TreeTape<'_>,
-    handles: &[u32],
-    facts: Option<&TreeFacts>,
-    opts: &MarkdownWriteOptions,
-    out: &mut dyn ByteWrite,
-) -> Result<WriteReport, WriteError> {
-    write_markdown_matches_counted(tape, handles, facts, opts, out).map(|(rep, _)| rep)
-}
-
-/// Variant of [`write_markdown_matches`] that also returns the number of deduplicated non-empty
-/// matched nodes emitted.
-pub fn write_markdown_matches_counted(
     tape: &TreeTape<'_>,
     handles: &[u32],
     facts: Option<&TreeFacts>,
@@ -864,10 +855,8 @@ impl<'a, 'w> MarkupSerializer<'a, 'w> {
                         _ => "---",
                     };
                     let has_collision = |d: &str| {
-                        body.lines().any(|l| {
-                            let t = l.trim_end_matches([' ', '\t']);
-                            t == d || (d == "---" && t == "...")
-                        })
+                        let d2 = if d == "---" { "..." } else { d };
+                        super::frontmatter::fm_body_has_delim(&body, d, d2)
                     };
                     if !has_collision(primary) {
                         self.emit_delimited_fm(primary, primary, &body);

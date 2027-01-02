@@ -272,7 +272,7 @@ pub(crate) struct PreparedProfile<'a> {
 impl<'a> PreparedProfile<'a> {
     /// Indexes every path in `profile` and decodes each embedded [`DdSketch`] once.
     #[must_use]
-    pub fn new(profile: &'a SynthProfile) -> Self {
+    pub(crate) fn new(profile: &'a SynthProfile) -> Self {
         let mut by_path = BTreeMap::new();
         for p in &profile.paths {
             let dd_sketch = p.dd_sketch_bytes.as_deref().and_then(DdSketch::decode);
@@ -305,7 +305,7 @@ impl<'a> PreparedProfile<'a> {
 /// Derives a deterministic independent seed for morsel `morsel_idx`.
 #[inline]
 #[must_use]
-pub(crate) const fn derive_morsel_seed(base_seed: u64, morsel_idx: u64) -> u64 {
+const fn derive_morsel_seed(base_seed: u64, morsel_idx: u64) -> u64 {
     let mut z = base_seed ^ morsel_idx.wrapping_mul(0x9e37_79b9_7f4a_7c15);
     z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
@@ -480,7 +480,10 @@ impl SchemaSynth<'_> {
                             }
                         }
                         self.refs_left = sub_refs;
-                        if let Ok(tape) = crate::formats::json::build(&cand) {
+                        if let Ok(tape) = crate::formats::json::build(
+                            &cand,
+                            crate::formats::json::ParseOptions::default(),
+                        ) {
                             let mut matched = 0usize;
                             for &bid in ids {
                                 if crate::ops::schema::validate_tape_node_bool(self.doc, bid, &tape)
@@ -1043,16 +1046,9 @@ fn gen_format_string(fmt: StringFormat, rng: &mut SplitMix64) -> Option<String> 
             b[8..].copy_from_slice(&lo.to_le_bytes());
             b[6] = 0x40 | (b[6] & 0x0f);
             b[8] = 0x80 | (b[8] & 0x3f);
-            const HEX: &[u8; 16] = b"0123456789abcdef";
-            let mut s = String::with_capacity(36);
-            for (i, &byte) in b.iter().enumerate() {
-                if matches!(i, 4 | 6 | 8 | 10) {
-                    s.push('-');
-                }
-                s.push(HEX[(byte >> 4) as usize] as char);
-                s.push(HEX[(byte & 0x0f) as usize] as char);
-            }
-            Some(s)
+            let mut buf = [0u8; 36];
+            crate::model::wire::format_uuid_rfc4122(&b, &mut buf);
+            Some(String::from(core::str::from_utf8(&buf).unwrap_or("")))
         }
         StringFormat::Ipv4 => {
             let r = rng.next_word().to_le_bytes();
@@ -1211,8 +1207,13 @@ mod tests {
         let (bytes, _) = generate_ndjson(&SynthSource::Schema(&doc), &opts).unwrap();
         let mut sc = ValidateScratch::default();
         for line in core::str::from_utf8(&bytes).unwrap().lines() {
-            let rep =
-                validate_json_bytes(&doc, line.as_bytes(), &ValidateOptions::default(), &mut sc);
+            let rep = validate_json_bytes(
+                &doc,
+                line.as_bytes(),
+                &ValidateOptions::default(),
+                &mut sc,
+                None,
+            );
             assert!(rep.valid, "synthesized row failed validation: {line}");
         }
     }

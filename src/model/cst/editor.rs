@@ -75,17 +75,6 @@ pub fn apply_edits(base: &[u8], edits: &[TextEdit]) -> Vec<u8> {
     out
 }
 
-/// Summary of mutations applied by [`BatchEditor::commit`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) struct CommitStats {
-    /// Queued mutation operations applied.
-    pub(crate) applied_ops: usize,
-    /// Branch nodes marked dirty.
-    pub(crate) dirty_nodes: usize,
-    /// Leaf tokens marked dirty.
-    pub(crate) dirty_tokens: usize,
-}
-
 enum QueuedOp {
     TokenBytes(NodeId, TokenId, Vec<u8>),
     Trivia(
@@ -178,15 +167,11 @@ impl<'a> BatchEditor<'a> {
 
     /// Applies all queued edits and propagates [`super::node_flags::SUBTREE_DIRTY`] bottom-up in one pass.
     #[inline(never)]
-    pub(crate) fn commit(&mut self) -> Result<CommitStats, CstLimitError> {
+    pub(crate) fn commit(&mut self) -> Result<(), CstLimitError> {
         let ops = core::mem::take(&mut self.ops);
         if ops.is_empty() {
-            return Ok(CommitStats::default());
+            return Ok(());
         }
-        let mut stats = CommitStats {
-            applied_ops: ops.len(),
-            ..Default::default()
-        };
         let (mut dirty_roots, mut err) = (Vec::new(), None);
         for op in ops {
             let step: Result<(), CstLimitError> = match op {
@@ -195,7 +180,6 @@ impl<'a> BatchEditor<'a> {
                     self.tree.synth.push(&bytes).map(|span| {
                         if let Some(tok) = self.tree.tokens.get_mut(tid.0 as usize) {
                             (tok.span, tok.flags) = (span, tok.flags | TF::DIRTY);
-                            stats.dirty_tokens += 1;
                             dirty_roots.push(owner);
                         }
                     })
@@ -211,7 +195,6 @@ impl<'a> BatchEditor<'a> {
                             tok.flags = (tok.flags & !TF::HAS_COMMENT)
                                 | TF::DIRTY
                                 | if hc { TF::HAS_COMMENT } else { 0 };
-                            stats.dirty_tokens += 1;
                             dirty_roots.push(owner);
                         }
                     })
@@ -220,7 +203,6 @@ impl<'a> BatchEditor<'a> {
                 QueuedOp::Splice(parent, range, repl) => {
                     self.record_origin_hi_chain(parent);
                     self.apply_splice(parent, range, &repl).map(|()| {
-                        stats.dirty_nodes += 1;
                         dirty_roots.push(parent);
                     })
                 }
@@ -235,7 +217,6 @@ impl<'a> BatchEditor<'a> {
                     if let Some(n) = self.tree.nodes.get_mut(node.0 as usize) {
                         n.kind = kind.0;
                         n.flags = (flags & !NF::SYNTHETIC) | (n.flags & NF::SYNTHETIC) | NF::DIRTY;
-                        stats.dirty_nodes += 1;
                         dirty_roots.push(node);
                     }
                     Ok(())
@@ -247,7 +228,7 @@ impl<'a> BatchEditor<'a> {
             }
         }
         self.propagate_dirty(dirty_roots);
-        err.map_or(Ok(stats), Err)
+        err.map_or(Ok(()), Err)
     }
 
     fn record_origin_hi_chain(&mut self, mut cur: NodeId) {
@@ -563,7 +544,7 @@ mod tests {
         let val_owner = tree.find_token_parent(val_b).unwrap();
         let mut ed = BatchEditor::new(&mut tree);
         ed.replace_token_bytes_in(val_owner, val_b, b"999".to_vec());
-        assert_eq!(ed.commit().unwrap().dirty_tokens, 1);
+        ed.commit().unwrap();
 
         assert!(!tree.is_clean());
         let edits = tree.render_edits();

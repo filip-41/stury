@@ -17,7 +17,7 @@ pub fn verify_opts() -> EditOptions {
     }
 }
 
-pub fn opts_target(fmt: FormatId) -> EditOptions {
+fn opts_target(fmt: FormatId) -> EditOptions {
     EditOptions {
         target_format: Some(fmt),
         verify: true,
@@ -25,7 +25,7 @@ pub fn opts_target(fmt: FormatId) -> EditOptions {
     }
 }
 
-pub fn opts_delete_attached() -> EditOptions {
+fn opts_delete_attached() -> EditOptions {
     EditOptions {
         comment_policy: CommentPolicy::DeleteAttached,
         verify: true,
@@ -33,12 +33,35 @@ pub fn opts_delete_attached() -> EditOptions {
     }
 }
 
-pub fn opts_unshare() -> EditOptions {
+fn opts_unshare() -> EditOptions {
     EditOptions {
         verify: true,
         edit_anchors: true,
         ..Default::default()
     }
+}
+
+pub fn src_buf(src: impl AsRef<[u8]>) -> SourceBuf {
+    SourceBuf::from_utf8(src.as_ref().to_vec()).expect("utf8 source")
+}
+
+pub fn render_str(tree: &CstTree) -> String {
+    String::from_utf8(tree.render()).expect("utf8 render")
+}
+
+#[cfg(feature = "fmt-json")]
+pub fn tape_to_json(tape: &stury::model::TreeTape<'_>) -> String {
+    use stury::model::write::FormatWriter;
+
+    let mut out = Vec::new();
+    let mut w = stury::formats::json::write::JsonWriter::new(
+        FormatId::Json,
+        crate::common::compact_write_opts(),
+    )
+    .expect("json writer");
+    w.write_tree(tape, None, &mut out).expect("write json");
+    w.finish(&mut out).expect("finish json");
+    String::from_utf8(out).expect("utf8").trim_end().to_owned()
 }
 
 #[inline]
@@ -93,11 +116,7 @@ pub fn edit_commit(
     s.commit_ok()
 }
 
-pub fn edit_bytes(
-    src: impl AsRef<[u8]>,
-    fmt: FormatId,
-    f: impl FnOnce(&mut EditSession),
-) -> Vec<u8> {
+fn edit_bytes(src: impl AsRef<[u8]>, fmt: FormatId, f: impl FnOnce(&mut EditSession)) -> Vec<u8> {
     edit_commit(src, fmt, f).bytes
 }
 
@@ -208,7 +227,6 @@ pub trait SessionExt {
     fn commit_ok(&mut self) -> CommitResult;
     fn commit_str(&mut self) -> String;
     fn commit_with(&mut self, opts: EditOptions) -> CommitResult;
-    fn commit_str_with(&mut self, opts: EditOptions) -> String;
     fn commit_target(&mut self, fmt: FormatId) -> CommitResult;
     fn commit_del_attached(&mut self) -> String;
     fn commit_unshare(&mut self) -> CommitResult;
@@ -296,16 +314,12 @@ impl SessionExt for EditSession {
         self.commit(opts).expect("commit")
     }
 
-    fn commit_str_with(&mut self, opts: EditOptions) -> String {
-        String::from_utf8(self.commit_with(opts).bytes).expect("utf8 commit")
-    }
-
     fn commit_target(&mut self, fmt: FormatId) -> CommitResult {
         self.commit_with(opts_target(fmt))
     }
 
     fn commit_del_attached(&mut self) -> String {
-        self.commit_str_with(opts_delete_attached())
+        String::from_utf8(self.commit_with(opts_delete_attached()).bytes).expect("utf8 commit")
     }
 
     fn commit_unshare(&mut self) -> CommitResult {

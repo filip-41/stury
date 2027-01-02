@@ -183,7 +183,7 @@ fn apply_project_impl<'src>(
         outlier_mask,
         outlier_rows,
     };
-    out.compact_dead_buffers();
+    out.compact_dead_buffers(None);
     Ok(out)
 }
 
@@ -324,7 +324,7 @@ mod tests {
         )
         .unwrap();
         topk.push_batch(&projected).unwrap();
-        let top = topk.finish().unwrap();
+        let top = topk.finish(None).unwrap();
         assert_eq!(top.len(), 1);
         assert_eq!(top[0].len(), 2);
         assert_eq!(
@@ -417,11 +417,13 @@ mod tests {
             &[(&["n"], ColSpec::Int64), (&["v"], ColSpec::AdaptiveNumeric)],
             Duplicates::First,
             NumericDriftMode::Sql3vl,
+            None,
         )
         .unwrap();
         let mut batch = VectorBatch::new_with_schema(plan.schema(), 4);
         let dummy_chunk = BufferBacking::from_tracked(alloc::sync::Arc::new(TrackedBuf::new(
             alloc::vec![0u8; 4096],
+            None,
         )));
         let mut state = ColumnarProjectState::new(&plan);
         {

@@ -1,9 +1,8 @@
 //! YAML 1.2 projection budgets, CST unshare/depth limits, parser lookahead, and writer hardening.
 
-use stury::formats::xml::parse_xml_to_tape;
+use stury::formats::xml::parse_xml_tape;
 use stury::formats::yaml::cst::{
-    DuplicateKeyPolicy, YamlProjectionLimits, parse_yaml_cst,
-    project_yaml_document_tape_with_limits, project_yaml_tape,
+    DuplicateKeyPolicy, YamlProjectionLimits, parse_yaml_cst, project_yaml_document_tape,
 };
 use stury::formats::yaml::write::{YamlWriteOptions, YamlWriter};
 use stury::model::NodeKind;
@@ -21,7 +20,7 @@ fn write_yaml_default(
     tape: &stury::model::TreeTape<'_>,
     facts: Option<&stury::model::facts::TreeFacts>,
 ) -> Result<Vec<u8>, WriteError> {
-    let mut w = YamlWriter::new(WriteOptions::default())?;
+    let mut w = YamlWriter::new(WriteOptions::default().into())?;
     let mut out = Vec::new();
     w.write_tree(tape, facts, &mut out)?;
     w.finish(&mut out)?;
@@ -35,13 +34,25 @@ fn yaml_aliased_complex_key_and_merge_budget_enforced() {
     for i in 0..40 {
         doc.push_str(&format!("m{i}:\n  *k : {i}\n"));
     }
-    let tree = parse_yaml_cst(SourceBuf::from_utf8(doc.into_bytes()).unwrap()).expect("parse");
+    let tree = parse_yaml_cst(
+        SourceBuf::from_utf8(doc.into_bytes()).unwrap(),
+        stury::formats::yaml::DEFAULT_YAML_MAX_DEPTH,
+    )
+    .expect("parse");
     let tight = YamlProjectionLimits {
         max_alias_bytes: 32 * 1024,
         ..YamlProjectionLimits::default()
     };
-    let err = project_yaml_document_tape_with_limits(&tree, 0, DuplicateKeyPolicy::Last, tight)
-        .expect_err("aliased complex key must respect alias byte budget");
+    let err = project_yaml_document_tape(
+        &tree,
+        0,
+        stury::formats::yaml::YamlReadOptions {
+            dup_policy: DuplicateKeyPolicy::Last,
+            limits: tight,
+            ..stury::formats::yaml::YamlReadOptions::for_source_len(tree.source().len())
+        },
+    )
+    .expect_err("aliased complex key must respect alias byte budget");
     assert_eq!(err, EditError::Limit(CstLimitError::NodeLimitExceeded));
 
     // Merge key referencing aliased complex key also charges expansion budget.
@@ -49,18 +60,38 @@ fn yaml_aliased_complex_key_and_merge_budget_enforced() {
     for i in 0..20 {
         merge_doc.push_str(&format!("c{i}:\n  <<: *m\n"));
     }
-    let mtree =
-        parse_yaml_cst(SourceBuf::from_utf8(merge_doc.into_bytes()).unwrap()).expect("parse");
-    let merr = project_yaml_document_tape_with_limits(&mtree, 0, DuplicateKeyPolicy::Last, tight)
-        .expect_err("merged complex key must respect alias byte budget");
+    let mtree = parse_yaml_cst(
+        SourceBuf::from_utf8(merge_doc.into_bytes()).unwrap(),
+        stury::formats::yaml::DEFAULT_YAML_MAX_DEPTH,
+    )
+    .expect("parse");
+    let merr = project_yaml_document_tape(
+        &mtree,
+        0,
+        stury::formats::yaml::YamlReadOptions {
+            dup_policy: DuplicateKeyPolicy::Last,
+            limits: tight,
+            ..stury::formats::yaml::YamlReadOptions::for_source_len(mtree.source().len())
+        },
+    )
+    .expect_err("merged complex key must respect alias byte budget");
     assert_eq!(merr, EditError::Limit(CstLimitError::NodeLimitExceeded));
 }
 
 #[test]
 fn yaml_long_radix_literal_stays_string_without_quadratic_conversion() {
     let hex = format!("v: 0x{}\n", "f".repeat(32_768));
-    let tree = parse_yaml_cst(SourceBuf::from_utf8(hex.into_bytes()).unwrap()).expect("parse");
-    let (tape, _, _) = project_yaml_tape(&tree).expect("project");
+    let tree = parse_yaml_cst(
+        SourceBuf::from_utf8(hex.into_bytes()).unwrap(),
+        stury::formats::yaml::DEFAULT_YAML_MAX_DEPTH,
+    )
+    .expect("parse");
+    let (tape, _, _) = project_yaml_document_tape(
+        &tree,
+        0,
+        stury::formats::yaml::YamlReadOptions::for_source_len(tree.source().len()),
+    )
+    .expect("project");
     assert_eq!(tape.nodes()[2].kind(), Some(NodeKind::String));
 }
 
@@ -99,8 +130,17 @@ fn yaml_writer_many_anchors_aliases_and_xml_element_tags_linear_scaling() {
     for i in 0..512 {
         doc.push_str(&format!("r{i}: *a{i}\n"));
     }
-    let tree = parse_yaml_cst(SourceBuf::from_utf8(doc.into_bytes()).unwrap()).expect("parse");
-    let (tape, facts, _) = project_yaml_tape(&tree).expect("project");
+    let tree = parse_yaml_cst(
+        SourceBuf::from_utf8(doc.into_bytes()).unwrap(),
+        stury::formats::yaml::DEFAULT_YAML_MAX_DEPTH,
+    )
+    .expect("parse");
+    let (tape, facts, _) = project_yaml_document_tape(
+        &tree,
+        0,
+        stury::formats::yaml::YamlReadOptions::for_source_len(tree.source().len()),
+    )
+    .expect("project");
     let out = write_yaml_default(&tape, facts.as_ref()).expect("write yaml");
     let text = String::from_utf8(out).expect("utf8");
     assert!(text.contains("&a511"));
@@ -112,7 +152,11 @@ fn yaml_writer_many_anchors_aliases_and_xml_element_tags_linear_scaling() {
         xml.push_str(&format!("<tag_{i}>v</tag_{i}>"));
     }
     xml.push_str("</root>");
-    let (xml_tape, _) = parse_xml_to_tape(xml.as_bytes()).expect("xml tape");
+    let (xml_tape, _) = parse_xml_tape(
+        xml.as_bytes(),
+        &stury::formats::xml::XmlReadOptions::default(),
+    )
+    .expect("xml tape");
     let yml = write_yaml_default(&xml_tape, None).expect("xml to yaml");
     let yml_str = String::from_utf8(yml).expect("utf8");
     assert!(yml_str.contains("tag_63: v"));
@@ -130,8 +174,17 @@ fn yaml_deep_flow_lookahead_with_comments_and_nested_mappings_linear_scaling() {
         flow.push(']');
     }
     flow.push('\n');
-    let tree = parse_yaml_cst(SourceBuf::from_utf8(flow.into_bytes()).unwrap()).expect("parse");
-    let (tape, _, _) = project_yaml_tape(&tree).expect("project");
+    let tree = parse_yaml_cst(
+        SourceBuf::from_utf8(flow.into_bytes()).unwrap(),
+        stury::formats::yaml::DEFAULT_YAML_MAX_DEPTH,
+    )
+    .expect("parse");
+    let (tape, _, _) = project_yaml_document_tape(
+        &tree,
+        0,
+        stury::formats::yaml::YamlReadOptions::for_source_len(tree.source().len()),
+    )
+    .expect("project");
     assert!(!tape.nodes().is_empty());
 
     // Deeply nested block mappings without alias keys project linearly.
@@ -142,8 +195,17 @@ fn yaml_deep_flow_lookahead_with_comments_and_nested_mappings_linear_scaling() {
     }
     nested.push_str(&"  ".repeat(90));
     nested.push_str("leaf: 1\n");
-    let ntree = parse_yaml_cst(SourceBuf::from_utf8(nested.into_bytes()).unwrap()).expect("parse");
-    let (ntape, _, _) = project_yaml_tape(&ntree).expect("project nested");
+    let ntree = parse_yaml_cst(
+        SourceBuf::from_utf8(nested.into_bytes()).unwrap(),
+        stury::formats::yaml::DEFAULT_YAML_MAX_DEPTH,
+    )
+    .expect("parse");
+    let (ntape, _, _) = project_yaml_document_tape(
+        &ntree,
+        0,
+        stury::formats::yaml::YamlReadOptions::for_source_len(ntree.source().len()),
+    )
+    .expect("project nested");
     assert!(!ntape.nodes().is_empty());
 }
 
@@ -182,8 +244,13 @@ fn yaml_writer_comment_validation_edit_depth_cap_reorder_and_unicode_anchors() {
         .unwrap();
         b.finish_node().unwrap();
         let tree = b.finish().unwrap();
-        let (tape, facts, _) = project_yaml_tape(&tree).expect("project");
-        let mut w = YamlWriter::with_options(YamlWriteOptions::default()).unwrap();
+        let (tape, facts, _) = project_yaml_document_tape(
+            &tree,
+            0,
+            stury::formats::yaml::YamlReadOptions::for_source_len(tree.source().len()),
+        )
+        .expect("project");
+        let mut w = YamlWriter::new(YamlWriteOptions::default()).unwrap();
         let mut out = Vec::new();
         assert!(matches!(
             w.write_tree(&tape, facts.as_ref(), &mut out),
@@ -260,26 +327,51 @@ fn yaml_writer_comment_validation_edit_depth_cap_reorder_and_unicode_anchors() {
 
 #[test]
 fn yaml_complex_key_anchors_consistent_between_dedup_and_projection() {
-    use stury::formats::yaml::cst::project_yaml_tape_with_policy;
+    use stury::formats::yaml::cst::project_yaml_document_tape;
 
     // 1. Anchor on a complex key resolves identically in mapping dedup and alias emission.
     let same_key = b"? &k [1, 2]\n: first\n*k : second\n";
-    let tree = parse_yaml_cst(SourceBuf::from_utf8(same_key.to_vec()).unwrap()).expect("parse");
+    let tree = parse_yaml_cst(
+        SourceBuf::from_utf8(same_key.to_vec()).unwrap(),
+        stury::formats::yaml::DEFAULT_YAML_MAX_DEPTH,
+    )
+    .expect("parse");
 
-    let (all_tape, _, _) =
-        project_yaml_tape_with_policy(&tree, DuplicateKeyPolicy::All).expect("all policy");
+    let (all_tape, _, _) = project_yaml_document_tape(
+        &tree,
+        0,
+        stury::formats::yaml::YamlReadOptions {
+            dup_policy: DuplicateKeyPolicy::All,
+            ..stury::formats::yaml::YamlReadOptions::for_source_len(tree.source().len())
+        },
+    )
+    .expect("all policy");
     assert_eq!(all_tape.container_len(0), Some(2));
 
-    let (last_tape, _, _) =
-        project_yaml_tape_with_policy(&tree, DuplicateKeyPolicy::Last).expect("last policy");
+    let (last_tape, _, _) = project_yaml_document_tape(
+        &tree,
+        0,
+        stury::formats::yaml::YamlReadOptions {
+            dup_policy: DuplicateKeyPolicy::Last,
+            ..stury::formats::yaml::YamlReadOptions::for_source_len(tree.source().len())
+        },
+    )
+    .expect("last policy");
     assert_eq!(last_tape.container_len(0), Some(1));
     assert_eq!(
         last_tape.raw_bytes(last_tape.nodes()[2]),
         Some(b"second".as_slice())
     );
 
-    let (first_tape, _, _) =
-        project_yaml_tape_with_policy(&tree, DuplicateKeyPolicy::First).expect("first policy");
+    let (first_tape, _, _) = project_yaml_document_tape(
+        &tree,
+        0,
+        stury::formats::yaml::YamlReadOptions {
+            dup_policy: DuplicateKeyPolicy::First,
+            ..stury::formats::yaml::YamlReadOptions::for_source_len(tree.source().len())
+        },
+    )
+    .expect("first policy");
     assert_eq!(first_tape.container_len(0), Some(1));
     assert_eq!(
         first_tape.raw_bytes(first_tape.nodes()[2]),
@@ -287,30 +379,70 @@ fn yaml_complex_key_anchors_consistent_between_dedup_and_projection() {
     );
 
     assert_eq!(
-        project_yaml_tape_with_policy(&tree, DuplicateKeyPolicy::Refuse).unwrap_err(),
+        project_yaml_document_tape(
+            &tree,
+            0,
+            stury::formats::yaml::YamlReadOptions {
+                dup_policy: DuplicateKeyPolicy::Refuse,
+                ..stury::formats::yaml::YamlReadOptions::for_source_len(tree.source().len())
+            }
+        )
+        .unwrap_err(),
         EditError::SyntaxError
     );
 
     // 2. Redefined anchor nested inside a complex key overrides earlier anchor in both dedup and emission.
     let no_dup = b"a: &x old\nold: 0\n? [&x new]\n: 1\n*x : 2\n";
-    let nd_tree = parse_yaml_cst(SourceBuf::from_utf8(no_dup.to_vec()).unwrap()).expect("parse");
-    let (nd_tape, _, _) =
-        project_yaml_tape_with_policy(&nd_tree, DuplicateKeyPolicy::Refuse).expect("no collision");
+    let nd_tree = parse_yaml_cst(
+        SourceBuf::from_utf8(no_dup.to_vec()).unwrap(),
+        stury::formats::yaml::DEFAULT_YAML_MAX_DEPTH,
+    )
+    .expect("parse");
+    let (nd_tape, _, _) = project_yaml_document_tape(
+        &nd_tree,
+        0,
+        stury::formats::yaml::YamlReadOptions {
+            dup_policy: DuplicateKeyPolicy::Refuse,
+            ..stury::formats::yaml::YamlReadOptions::for_source_len(nd_tree.source().len())
+        },
+    )
+    .expect("no collision");
     assert_eq!(nd_tape.container_len(0), Some(4));
     let last_key = nd_tape.raw_bytes(nd_tape.nodes()[7]);
     assert_eq!(last_key, Some(b"new".as_slice()));
 
     let with_dup = b"a: &x old\nnew: 0\n? [&x new]\n: 1\n*x : 2\n";
-    let wd_tree = parse_yaml_cst(SourceBuf::from_utf8(with_dup.to_vec()).unwrap()).expect("parse");
+    let wd_tree = parse_yaml_cst(
+        SourceBuf::from_utf8(with_dup.to_vec()).unwrap(),
+        stury::formats::yaml::DEFAULT_YAML_MAX_DEPTH,
+    )
+    .expect("parse");
     assert_eq!(
-        project_yaml_tape_with_policy(&wd_tree, DuplicateKeyPolicy::Refuse).unwrap_err(),
+        project_yaml_document_tape(
+            &wd_tree,
+            0,
+            stury::formats::yaml::YamlReadOptions {
+                dup_policy: DuplicateKeyPolicy::Refuse,
+                ..stury::formats::yaml::YamlReadOptions::for_source_len(wd_tree.source().len())
+            }
+        )
+        .unwrap_err(),
         EditError::SyntaxError
     );
 
     // 3. Value alias after a complex key resolves to the nested complex-key anchor.
     let val_ref = b"? [&x inner_val]\n: 1\nafter: *x\n";
-    let vr_tree = parse_yaml_cst(SourceBuf::from_utf8(val_ref.to_vec()).unwrap()).expect("parse");
-    let (vr_tape, _, _) = project_yaml_tape(&vr_tree).expect("project value alias");
+    let vr_tree = parse_yaml_cst(
+        SourceBuf::from_utf8(val_ref.to_vec()).unwrap(),
+        stury::formats::yaml::DEFAULT_YAML_MAX_DEPTH,
+    )
+    .expect("parse");
+    let (vr_tape, _, _) = project_yaml_document_tape(
+        &vr_tree,
+        0,
+        stury::formats::yaml::YamlReadOptions::for_source_len(vr_tree.source().len()),
+    )
+    .expect("project value alias");
     assert_eq!(
         vr_tape.raw_bytes(vr_tape.nodes()[4]),
         Some(b"inner_val".as_slice())
@@ -341,8 +473,17 @@ fn yaml_cst_large_merge_and_multi_anchor_unshare_linear_scaling() {
         ..EditOptions::default()
     };
     let committed = sess.commit(unshare_opts).expect("commit");
-    let tree = parse_yaml_cst(SourceBuf::from_utf8(committed.bytes).unwrap()).expect("reparse");
-    let (tape, _, _) = project_yaml_tape(&tree).expect("project");
+    let tree = parse_yaml_cst(
+        SourceBuf::from_utf8(committed.bytes).unwrap(),
+        stury::formats::yaml::DEFAULT_YAML_MAX_DEPTH,
+    )
+    .expect("reparse");
+    let (tape, _, _) = project_yaml_document_tape(
+        &tree,
+        0,
+        stury::formats::yaml::YamlReadOptions::for_source_len(tree.source().len()),
+    )
+    .expect("project");
     assert!(!tape.nodes().is_empty());
 
     // 2. Deleting a mapping containing many anchored entries + key/value cross-reference unshares cleanly.
@@ -369,8 +510,17 @@ fn yaml_cst_large_merge_and_multi_anchor_unshare_linear_scaling() {
         !dtext.contains("*vref"),
         "dangling val alias remained:\n{dtext}"
     );
-    let dtree = parse_yaml_cst(SourceBuf::from_utf8(dcommit.bytes).unwrap()).expect("reparse");
-    let (dtape, _, _) = project_yaml_tape(&dtree).expect("project after unshare");
+    let dtree = parse_yaml_cst(
+        SourceBuf::from_utf8(dcommit.bytes).unwrap(),
+        stury::formats::yaml::DEFAULT_YAML_MAX_DEPTH,
+    )
+    .expect("reparse");
+    let (dtape, _, _) = project_yaml_document_tape(
+        &dtree,
+        0,
+        stury::formats::yaml::YamlReadOptions::for_source_len(dtree.source().len()),
+    )
+    .expect("project after unshare");
     assert!(!dtape.nodes().is_empty());
 }
 
@@ -426,7 +576,7 @@ fn yaml_test_suite_conformance() {
 
         let parse_res = SourceBuf::from_utf8(bytes.clone())
             .map_err(EditError::from)
-            .and_then(parse_yaml_cst)
+            .and_then(|sb| parse_yaml_cst(sb, stury::formats::yaml::DEFAULT_YAML_MAX_DEPTH))
             .and_then(|tree| {
                 assert_eq!(
                     tree.render(),
@@ -439,7 +589,12 @@ fn yaml_test_suite_conformance() {
                     let (tape, _, _) = stury::formats::yaml::cst::project_yaml_document_tape(
                         &tree,
                         doc_idx,
-                        DuplicateKeyPolicy::Last,
+                        stury::formats::yaml::YamlReadOptions {
+                            dup_policy: DuplicateKeyPolicy::Last,
+                            ..stury::formats::yaml::YamlReadOptions::for_source_len(
+                                tree.source().len(),
+                            )
+                        },
                     )?;
                     if doc_idx == 0 {
                         first = Some(tape.to_scalar(0));
@@ -448,12 +603,17 @@ fn yaml_test_suite_conformance() {
                 first.ok_or(EditError::NotFound)
             });
 
-        let validate_res = stury::formats::yaml::validate(&bytes);
+        let validate_res = stury::formats::yaml::validate(
+            &bytes,
+            stury::formats::yaml::YamlReadOptions::for_source_len(bytes.len()),
+        );
         let mut fast_first = None;
         let fast_res = stury::formats::yaml::cst::for_each_yaml_doc_tape::<EditError>(
             &bytes,
-            128,
-            DuplicateKeyPolicy::Last,
+            stury::formats::yaml::YamlReadOptions {
+                dup_policy: DuplicateKeyPolicy::Last,
+                ..stury::formats::yaml::YamlReadOptions::with_depth(bytes.len(), 128)
+            },
             |tape| {
                 if fast_first.is_none() {
                     fast_first = Some(tape.to_scalar(0));
@@ -498,7 +658,10 @@ fn yaml_test_suite_conformance() {
                     let json_path = dir.join("in.json");
                     if json_path.exists()
                         && let Ok(expected_bytes) = fs::read(&json_path)
-                        && let Ok(expected_tape) = stury::formats::json::build(&expected_bytes)
+                        && let Ok(expected_tape) = stury::formats::json::build(
+                            &expected_bytes,
+                            stury::formats::json::ParseOptions::default(),
+                        )
                     {
                         json_total += 1;
                         if scalar == expected_tape.to_scalar(0) {
@@ -554,13 +717,10 @@ fn yaml_test_suite_conformance() {
 
 #[test]
 fn yaml_schema_dialects_read_write_and_cli() {
-    use std::process::{Command, Stdio};
     use stury::formats::yaml::cst::{
-        DuplicateKeyPolicy, parse_yaml_cst, project_yaml_document_tape_with_schema,
+        DuplicateKeyPolicy, parse_yaml_cst, project_yaml_document_tape,
     };
-    use stury::formats::yaml::{
-        YamlSchema, YamlWriteOptions, YamlWriter, parse_yaml_to_tape_with_schema,
-    };
+    use stury::formats::yaml::{YamlSchema, YamlWriteOptions, YamlWriter, parse_yaml_to_tape};
     use stury::model::columnar::ScalarValue as SV;
     use stury::model::cst::SourceBuf;
     use stury::model::write::FormatWriter;
@@ -569,12 +729,30 @@ fn yaml_schema_dialects_read_write_and_cli() {
         b"enabled: yes\ncountry: NO\noctal: 010\nbin: 0b101\nunder: 1_000\nupper: True\ntilde: ~\n";
 
     let eval_both = |schema: YamlSchema| -> SV {
-        let direct =
-            parse_yaml_to_tape_with_schema(sample, 128, DuplicateKeyPolicy::Last, schema).unwrap();
-        let tree = parse_yaml_cst(SourceBuf::from_utf8(sample.to_vec()).unwrap()).unwrap();
-        let (cst_tape, _, _) =
-            project_yaml_document_tape_with_schema(&tree, 0, DuplicateKeyPolicy::Last, schema)
-                .unwrap();
+        let direct = parse_yaml_to_tape(
+            sample,
+            stury::formats::yaml::YamlReadOptions {
+                dup_policy: DuplicateKeyPolicy::Last,
+                schema,
+                ..stury::formats::yaml::YamlReadOptions::with_depth((sample).len(), 128)
+            },
+        )
+        .unwrap();
+        let tree = parse_yaml_cst(
+            SourceBuf::from_utf8(sample.to_vec()).unwrap(),
+            stury::formats::yaml::DEFAULT_YAML_MAX_DEPTH,
+        )
+        .unwrap();
+        let (cst_tape, _, _) = project_yaml_document_tape(
+            &tree,
+            0,
+            stury::formats::yaml::YamlReadOptions {
+                dup_policy: DuplicateKeyPolicy::Last,
+                schema,
+                ..stury::formats::yaml::YamlReadOptions::for_source_len(tree.source().len())
+            },
+        )
+        .unwrap();
         let d_sc = direct.to_scalar(0);
         let c_sc = cst_tape.to_scalar(0);
         assert_eq!(d_sc, c_sc, "direct vs CST mismatch for {schema:?}");
@@ -621,7 +799,7 @@ fn yaml_schema_dialects_read_write_and_cli() {
     assert_eq!(field(&fs_sc, "tilde"), SV::Utf8("~".into()));
 
     // Writer dialect enforcement: Failsafe rejects non-strings, Json rejects NaN/Inf, Json leaves "yes" unquoted.
-    let mut w_fs = YamlWriter::with_options(YamlWriteOptions {
+    let mut w_fs = YamlWriter::new(YamlWriteOptions {
         schema: YamlSchema::Failsafe,
         ..Default::default()
     })
@@ -633,7 +811,7 @@ fn yaml_schema_dialects_read_write_and_cli() {
     w_fs.write_scalar(&str_obj, &mut buf).unwrap();
     assert_eq!(String::from_utf8(buf).unwrap(), "flag: true\n");
 
-    let mut w_js = YamlWriter::with_options(YamlWriteOptions {
+    let mut w_js = YamlWriter::new(YamlWriteOptions {
         schema: YamlSchema::Json,
         ..Default::default()
     })
@@ -656,24 +834,8 @@ fn yaml_schema_dialects_read_write_and_cli() {
     );
 
     // CLI `--yaml-schema` and `--out-yaml-schema` end-to-end.
-    let run_yaml = |args: &[&str], input: &[u8]| -> String {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_stury"))
-            .args(args)
-            .env_remove("STURY_CONFIG")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn stury");
-        std::io::Write::write_all(child.stdin.as_mut().unwrap(), input).unwrap();
-        let out = child.wait_with_output().unwrap();
-        assert!(
-            out.status.success(),
-            "args={args:?} stderr={}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        String::from_utf8(out.stdout).unwrap()
-    };
+    let run_yaml =
+        |args: &[&str], input: &[u8]| -> String { crate::common::cli::cli_ok(args, Some(input)) };
 
     let cli_in = b"enabled: yes\ncountry: NO\noctal: 010\n";
     let o11 = run_yaml(

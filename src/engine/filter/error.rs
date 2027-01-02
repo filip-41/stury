@@ -121,8 +121,23 @@ impl ErrorMask {
     }
     /// Marks every row in `0..self.len` as errored with `code`.
     pub fn set_all_errors(&mut self, code: EvalErrorCode) {
-        for r in 0..self.len {
-            self.set_error(r, code);
+        if self.len == 0 {
+            return;
+        }
+        self.bitmap = Some(ValidityBitmap::all_valid(self.len));
+        if self.entries.len() == self.len {
+            return;
+        }
+        let existing = core::mem::take(&mut self.entries);
+        self.entries.reserve(self.len);
+        let mut idx = 0usize;
+        for r in 0..self.len as u32 {
+            if idx < existing.len() && existing[idx].0 == r {
+                self.entries.push(existing[idx]);
+                idx += 1;
+            } else {
+                self.entries.push((r, code));
+            }
         }
     }
 }

@@ -1,30 +1,28 @@
-//! Core top-level functions: `version`, `FORMATS`, `format_caps`, `sniff`, `validate`, `convert`,
-//! `format`, `diff`, `patch`, `merge`, `outline`, `inspect`, `compress`, `decompress`,
-//! `PartialJsonParser`, `query`, `query_arrow`, `sql`, and `write`.
+//! Core top-level functions: `FORMATS`, `format_caps`, `sniff`, `validate`, `convert`,
+//! `diff`, `patch`, `merge`, `outline`, `inspect`, `compress`, `decompress`,
+//! `PartialJsonParser`, `query`, and `query_arrow`.
 
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList, PySequence, PyString, PyTuple};
-use stury::formats::dispatch::{ReadOptions, serialize_batches};
+use stury::formats::dispatch::ReadOptions;
 use stury::formats::json::partial::{PartialError, PartialJsonParser as CorePartialJsonParser};
 use stury::host::InlineExecutor;
 use stury::io::compress::{
-    CompressError, DEFAULT_MAX_DECOMPRESSED_BYTES, OutputCodec, compress_bytes, decompress_auto,
-    decompress_stream,
+    CompressError, Compression, DEFAULT_MAX_DECOMPRESSED_BYTES, compress_bytes, decompress_auto,
+    decompress_with,
 };
 use stury::lang::sql::{ColumnDef, TableSchema};
 use stury::model::columnar::{LogicalType, OwnedBatch, ScalarValue, TimezoneTable};
 use stury::ops::diff::{
-    ConflictStrategy, MergeFavor, MergeOptions, MergeResult, PatchOptions,
-    apply_patch_to_session_with_options, parse_json_patch,
+    ConflictStrategy, MergeOptions, MergeResult, PatchOptions, apply_patch_to_session,
+    parse_json_patch,
 };
 use stury::ops::inspect::inspect_bytes_compact_with_read_at;
 use stury::ops::outline::{OutlineOptions, PathStyle, outline_bytes, outline_table_source};
 use stury::ops::query::facade::{QueryCompileOptions, QueryEvalOptions, QueryLang, query_scalars};
-use stury::ops::query::{BatchTableSource, QueryEngine, TableSource, table_source_from_bytes};
+use stury::ops::query::{BatchTableSource, QueryEngine, TableSource, table_source_from_read_at};
 use stury::{CapFlags, DiffOptions, EditOptions, FormatId};
 
 use crate::arrow::{
@@ -233,9 +231,9 @@ impl PartialJsonParser {
     #[pyo3(signature = (max_bytes=0))]
     fn new(max_bytes: usize) -> Self {
         let p = if max_bytes == 0 {
-            CorePartialJsonParser::new()
+            CorePartialJsonParser::default()
         } else {
-            CorePartialJsonParser::with_max_bytes(max_bytes)
+            CorePartialJsonParser::new(max_bytes, stury::model::DEFAULT_MAX_DEPTH)
         };
         Self {
             inner: Mutex::new(p),
@@ -274,12 +272,6 @@ impl PartialJsonParser {
     }
 }
 
-/// Returns the `stury` engine version string.
-#[pyfunction]
-pub fn version() -> &'static str {
-    stury::VERSION
-}
-
 /// Non-destructively sniffs format, outer compression, text encoding, confidence, and score.
 #[pyfunction]
 pub fn sniff(py: Python<'_>, data: &Bound<'_, PyAny>) -> PyResult<SniffResult> {
@@ -312,43 +304,10 @@ pub fn validate(
     run_detach_or_cancellable(py, input.len(), move |cancel| {
         let bytes = input.as_slice();
         let fmt = resolve_format(bytes, fmt_opt.as_deref())?;
-        Ok(stury::validate_with_exec_and_cancel(
+        Ok(stury::validate(
             bytes,
             fmt,
             &ro,
-            as_executor(exec.as_ref()),
-            &*cancel,
-        ))
-    })?
-    .map_err(|e| stury_err(py, e))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn convert_bytes_impl(
-    py: Python<'_>,
-    data: &Bound<'_, PyAny>,
-    to_fmt: Option<FormatId>,
-    from_format: Option<&str>,
-    mut ro: ReadOptions,
-    opts: stury::model::write::WriteOptions,
-    executor: Option<&ThreadPool>,
-) -> PyResult<Vec<u8>> {
-    let input = extract_input_bytes(data)?;
-    let from_opt = from_format.map(str::to_owned);
-    let exec = opt_executor(executor);
-    run_detach_or_cancellable(py, input.len(), move |cancel| {
-        let bytes = input.as_slice();
-        let from_fmt = resolve_format(bytes, from_opt.as_deref())?;
-        let target = to_fmt.unwrap_or(from_fmt);
-        ro.preserve_facts = !from_fmt.caps().native_facts.is_empty()
-            && (opts.facts_policy == stury::FactsPolicy::Refuse
-                || !target.caps().native_facts.is_empty());
-        Ok(stury::convert_with_exec_and_cancel(
-            bytes,
-            from_fmt,
-            target,
-            &ro,
-            &opts,
             as_executor(exec.as_ref()),
             &*cancel,
         ))
@@ -373,43 +332,30 @@ pub fn convert<'py>(
     options: Option<&Bound<'_, PyDict>>,
     executor: Option<&ThreadPool>,
 ) -> PyResult<Bound<'py, PyBytes>> {
-    let out = convert_bytes_impl(
-        py,
-        data,
-        Some(parse_format(to)?),
-        from_format,
-        parse_read_options(options)?,
-        make_write_options(compact, sort_keys, ascii, tab, refuse_facts),
-        executor,
-    )?;
-    Ok(PyBytes::new(py, &out))
-}
-
-/// Canonically reformats `data` within a single format.
-#[pyfunction]
-#[pyo3(signature = (data, format=None, *, compact=false, sort_keys=false, ascii=false, tab=false, refuse_facts=false, options=None, executor=None))]
-#[allow(clippy::too_many_arguments)]
-pub fn format<'py>(
-    py: Python<'py>,
-    data: &Bound<'py, PyAny>,
-    format: Option<&str>,
-    compact: bool,
-    sort_keys: bool,
-    ascii: bool,
-    tab: bool,
-    refuse_facts: bool,
-    options: Option<&Bound<'_, PyDict>>,
-    executor: Option<&ThreadPool>,
-) -> PyResult<Bound<'py, PyBytes>> {
-    let out = convert_bytes_impl(
-        py,
-        data,
-        None,
-        format,
-        parse_read_options(options)?,
-        make_write_options(compact, sort_keys, ascii, tab, refuse_facts),
-        executor,
-    )?;
+    let target = parse_format(to)?;
+    let mut ro = parse_read_options(options)?;
+    let opts = make_write_options(compact, sort_keys, ascii, tab, refuse_facts);
+    let input = extract_input_bytes(data)?;
+    let from_opt = from_format.map(str::to_owned);
+    let exec = opt_executor(executor);
+    let out = run_detach_or_cancellable(py, input.len(), move |cancel| {
+        let bytes = input.as_slice();
+        let from_fmt = resolve_format(bytes, from_opt.as_deref())?;
+        ro.preserve_facts = !from_fmt.caps().native_facts.is_empty()
+            && (opts.facts_policy == stury::FactsPolicy::Refuse
+                || !target.caps().native_facts.is_empty());
+        Ok(stury::convert(
+            bytes,
+            from_fmt,
+            target,
+            Some(&ro),
+            &opts,
+            as_executor(exec.as_ref()),
+            &*cancel,
+        )
+        .map(|(b, _)| b))
+    })?
+    .map_err(|e| stury_err(py, e))?;
     Ok(PyBytes::new(py, &out))
 }
 
@@ -518,7 +464,7 @@ pub fn patch<'py>(
                     Ok(s) => s,
                     Err(e) => return Ok(Err(e)),
                 };
-                apply_patch_to_session_with_options(&mut sess, &parsed, &popts)
+                apply_patch_to_session(&mut sess, &parsed, &popts)
                     .map_err(|e| SturyDiffError::new_err(e.to_string()))?;
                 Ok(sess
                     .commit(opts)
@@ -535,7 +481,7 @@ pub fn patch<'py>(
 
 /// Performs a 3-way semantic/CST merge of `(base, ours, theirs)`.
 #[pyfunction]
-#[pyo3(signature = (base, ours, theirs, format=None, *, strategy="fail", favor=None, diff3=false, base_label=None, ours_label=None, theirs_label=None, raise_on_conflict=false))]
+#[pyo3(signature = (base, ours, theirs, format=None, *, strategy="fail", diff3=false, base_label=None, ours_label=None, theirs_label=None, raise_on_conflict=false))]
 #[allow(clippy::too_many_arguments)]
 pub fn merge(
     py: Python<'_>,
@@ -544,7 +490,6 @@ pub fn merge(
     theirs: &Bound<'_, PyAny>,
     format: Option<&str>,
     strategy: &str,
-    favor: Option<&str>,
     diff3: bool,
     base_label: Option<&str>,
     ours_label: Option<&str>,
@@ -562,16 +507,6 @@ pub fn merge(
             strategy.to_ascii_lowercase()
         ))
     })?;
-    let fav = match favor.map(|s| s.to_ascii_lowercase()).as_deref() {
-        None | Some("none") => MergeFavor::None,
-        Some("ours") => MergeFavor::Ours,
-        Some("theirs") => MergeFavor::Theirs,
-        Some(other) => {
-            return Err(SturyInvalidOptionError::new_err(format!(
-                "invalid merge favor `{other}` (expected 'ours', 'theirs', or None)"
-            )));
-        }
-    };
     let fmt_opt = format.map(str::to_owned);
     let bl = base_label.map(str::to_owned);
     let ol = ours_label.map(str::to_owned);
@@ -585,7 +520,6 @@ pub fn merge(
         let fmt = resolve_format(b_in.as_slice(), fmt_opt.as_deref())?;
         let opts = MergeOptions {
             strategy: strat,
-            favor: fav,
             diff3,
             base_label: bl.as_deref(),
             ours_label: ol.as_deref(),
@@ -664,7 +598,7 @@ pub fn outline(
         return py.detach(move || {
             let rep = outline_table_source("arrow", src.as_ref(), &opts)
                 .map_err(|e| SturyQueryError::new_err(e.to_string()))?;
-            Ok(rep.render(&opts))
+            Ok(rep.render_with_meta(&opts).0)
         });
     }
 
@@ -675,7 +609,7 @@ pub fn outline(
         let fmt = resolve_format(bytes, fmt_opt.as_deref())?;
         let rep = outline_bytes(bytes, fmt, &ro, &opts)
             .map_err(|e| SturyError::new_err(e.to_string()))?;
-        Ok(rep.render(&opts))
+        Ok(rep.render_with_meta(&opts).0)
     })
 }
 
@@ -699,12 +633,12 @@ pub fn inspect(
     scalar_to_py(py, &summary)
 }
 
-fn parse_codec(name: &str) -> PyResult<OutputCodec> {
+fn parse_codec(name: &str) -> PyResult<Compression> {
     match name.to_ascii_lowercase().as_str() {
-        "none" => Ok(OutputCodec::None),
-        "gzip" | "gz" => Ok(OutputCodec::Gzip),
-        "zstd" | "zst" => Ok(OutputCodec::Zstd),
-        "lz4" => Ok(OutputCodec::Lz4),
+        "none" => Ok(Compression::None),
+        "gzip" => Ok(Compression::Gzip),
+        "zstd" => Ok(Compression::Zstd),
+        "lz4" => Ok(Compression::Lz4),
         other => Err(SturyUnsupportedError::new_err(format!(
             "unsupported compression codec `{other}` (expected 'none', 'gzip', 'zstd', or 'lz4')"
         ))),
@@ -752,7 +686,7 @@ pub fn decompress<'py>(
     let input = extract_input_bytes(data)?;
     let is_auto = codec.eq_ignore_ascii_case("auto");
     let out_codec = if is_auto {
-        OutputCodec::None
+        Compression::None
     } else {
         parse_codec(codec)?
     };
@@ -766,7 +700,7 @@ pub fn decompress<'py>(
         if is_auto {
             decompress_auto(input.as_slice(), &mut dst, cap).map(|_| ())
         } else {
-            decompress_stream(out_codec, input.as_slice(), &mut dst, cap)
+            decompress_with(out_codec, input.as_slice(), &mut dst, cap)
         }
         .map_err(map_compress_err)?;
         Ok::<_, PyErr>(dst)
@@ -781,7 +715,9 @@ fn batch_table_source_with_tz(
     src_tz: &TimezoneTable,
     dst_tz: &mut TimezoneTable,
 ) -> PyResult<Arc<dyn TableSource>> {
-    let remap = dst_tz.merge_from(src_tz);
+    let remap = dst_tz
+        .try_merge_from(src_tz)
+        .map_err(|e| stury_err_detached(stury::Error::from(e)))?;
     let mut eff_schema = schema.to_vec();
     let mut eff_batches = batches.to_vec();
     if !remap.is_empty() {
@@ -870,15 +806,13 @@ fn source_to_table_source(
     }
     let bytes = extract_bytes(source)?;
     let fmt = resolve_format(&bytes, format)?;
-    py.detach(|| table_source_from_bytes(bytes, fmt, ro))
-        .map_err(engine_err)
+    py.detach(|| {
+        table_source_from_read_at(Arc::new(stury::host::OwnedReadAt::from_vec(bytes)), fmt, ro)
+    })
+    .map_err(engine_err)
 }
 
-/// Evaluates SQL over `BytesLike`, `Table`, `RecordBatch`, `RecordBatchStream`, any Arrow
-/// PyCapsule object, or `dict[str, source]`, returning a lazy [`RecordBatchStream`].
-#[pyfunction]
-#[pyo3(signature = (source, query, *, params=None, format=None, options=None))]
-pub fn sql(
+fn query_sql_arrow(
     py: Python<'_>,
     source: &Bound<'_, PyAny>,
     query: &str,
@@ -910,77 +844,17 @@ pub fn sql(
     RecordBatchStream::from_query_plan_with_tz(eng, plan, tz)
 }
 
-/// Writes `BytesLike`, `Table`, `RecordBatch`, `RecordBatchStream`, or any Arrow PyCapsule object
-/// into target format `to` (returning `bytes` when `path=None` or writing directly to `path`).
-#[pyfunction]
-#[pyo3(signature = (source, to, *, path=None, compact=false, sort_keys=false, ascii=false, tab=false, refuse_facts=false, format=None, options=None))]
-#[allow(clippy::too_many_arguments)]
-pub fn write<'py>(
-    py: Python<'py>,
-    source: &Bound<'py, PyAny>,
-    to: &str,
-    path: Option<&Bound<'_, PyAny>>,
-    compact: bool,
-    sort_keys: bool,
-    ascii: bool,
-    tab: bool,
-    refuse_facts: bool,
-    format: Option<&str>,
-    options: Option<&Bound<'_, PyDict>>,
-) -> PyResult<Option<Bound<'py, PyBytes>>> {
-    let to_fmt = parse_format(to)?;
-    let opts = make_write_options(compact, sort_keys, ascii, tab, refuse_facts);
-    let ro = parse_read_options(options)?;
-
-    let out_bytes: Vec<u8> = if let Some(parts) = try_extract_table_parts(py, source)? {
-        py.detach(|| {
-            let mut buf = Vec::new();
-            serialize_batches(
-                &parts.names,
-                &parts.schema,
-                &parts.batches,
-                to_fmt,
-                opts,
-                Some((*parts.tz_table).clone()),
-                &mut buf,
-            )
-            .map_err(|e| stury_err_detached(stury::Error::from(e)))?;
-            Ok::<_, PyErr>(buf)
-        })?
-    } else {
-        convert_bytes_impl(py, source, Some(to_fmt), format, ro, opts, None)?
-    };
-
-    if let Some(p) = path {
-        let pb: PathBuf = p.extract()?;
-        py.detach(|| {
-            std::fs::write(&pb, &out_bytes).map_err(|e| SturyIoError::new_err(e.to_string()))
-        })?;
-        return Ok(None);
-    }
-    Ok(Some(PyBytes::new(py, &out_bytes)))
-}
-
 /// Evaluates query `expr` in `lang` (`sq`, `jq`, `sql`, `jsonpath`, `xpath`, `css`, `peg`).
 #[pyfunction]
-#[pyo3(signature = (data, expr, lang="sq", format=None, *, as_arrow=false, as_json=false))]
+#[pyo3(signature = (data, expr, lang="sq", format=None, *, as_json=false))]
 pub fn query(
     py: Python<'_>,
     data: &Bound<'_, PyAny>,
     expr: &str,
     lang: &str,
     format: Option<&str>,
-    as_arrow: bool,
     as_json: bool,
 ) -> PyResult<Py<PyAny>> {
-    if as_arrow && as_json {
-        return Err(PyValueError::new_err(
-            "as_arrow and as_json are mutually exclusive",
-        ));
-    }
-    if as_arrow {
-        return Ok(Py::new(py, query_arrow(py, data, expr, lang, format, None, None)?)?.into_any());
-    }
     let bytes = extract_bytes(data)?;
     let q_lang = QueryLang::from_name(lang).ok_or_else(|| {
         SturyInvalidOptionError::new_err(format!(
@@ -1025,8 +899,9 @@ pub fn query(
 
 /// Evaluates query `expr` in `lang` (default `"sql"`) and returns a zero-copy [`RecordBatchStream`].
 ///
-/// Accepts `BytesLike`, `Table`, `RecordBatch`, `RecordBatchStream`, or any Arrow PyCapsule object
-/// (routing Arrow streams directly through [`ArrowStreamTableSource`] for pushdown & projection).
+/// Accepts `BytesLike`, `Table`, `RecordBatch`, `RecordBatchStream`, any Arrow PyCapsule object
+/// (routing Arrow streams directly through [`ArrowStreamTableSource`] for pushdown & projection),
+/// or `dict[str, source]` for multi-table SQL queries.
 #[pyfunction]
 #[pyo3(signature = (data, expr, lang="sql", format=None, *, params=None, options=None))]
 pub fn query_arrow(
@@ -1039,7 +914,7 @@ pub fn query_arrow(
     options: Option<&Bound<'_, PyDict>>,
 ) -> PyResult<RecordBatchStream> {
     if lang.eq_ignore_ascii_case("sql") {
-        return sql(py, data, expr, params, format, options);
+        return query_sql_arrow(py, data, expr, params, format, options);
     }
     if params.is_some_and(|p| !p.is_empty()) {
         return Err(SturyInvalidOptionError::new_err(format!(

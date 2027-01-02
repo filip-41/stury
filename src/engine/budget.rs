@@ -861,7 +861,7 @@ mod tests {
         let r = pool.register_reservation(1);
         r.try_reserve(256).unwrap();
         let raw = r.into_raw();
-        let buf = TrackedBuf::with_budget(alloc::vec![0u8; 64], raw, Arc::clone(&pool) as _);
+        let buf = TrackedBuf::new(alloc::vec![0u8; 64], Some((raw, Arc::clone(&pool) as _)));
         assert_eq!(pool.used(), 256);
         drop(buf);
         assert_eq!(pool.used(), 0);
@@ -985,7 +985,10 @@ mod tests {
         let mut ur = unbounded.register_default_reservation();
         ur.track_add(128 * 1024).unwrap();
         let raw = ur.into_raw();
-        let tb = TrackedBuf::with_budget(alloc::vec![0u8; 64], raw, Arc::clone(&unbounded) as _);
+        let tb = TrackedBuf::new(
+            alloc::vec![0u8; 64],
+            Some((raw, Arc::clone(&unbounded) as _)),
+        );
         drop(tb);
         assert_eq!(unbounded.used(), 0);
     }

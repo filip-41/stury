@@ -49,16 +49,96 @@ pub(super) fn value_spec_to_string(value: &ValueSpec) -> Result<String, EditErro
     }
 }
 
+fn parse_task_bool_str(s: &str, allow_empty_and_digits: bool) -> Option<bool> {
+    if !allow_empty_and_digits && s == " " {
+        return Some(false);
+    }
+    match s.trim().to_ascii_lowercase().as_str() {
+        "true" | "x" | "checked" => Some(true),
+        "false" | "unchecked" => Some(false),
+        "1" | "" if allow_empty_and_digits => Some(true),
+        "0" if allow_empty_and_digits => Some(false),
+        _ => None,
+    }
+}
+
 fn parse_task_bool(value: &ValueSpec) -> Result<bool, EditError> {
     match value {
         ValueSpec::Bool(b) => Ok(*b),
-        ValueSpec::String(s) => match s.trim().to_ascii_lowercase().as_str() {
-            "true" | "x" | "checked" | "1" | "" => Ok(true),
-            "false" | "unchecked" | "0" => Ok(false),
-            _ => Err(EditError::UnspellableValue),
-        },
+        ValueSpec::String(s) => parse_task_bool_str(s, true).ok_or(EditError::UnspellableValue),
         ValueSpec::Null => Ok(false),
         _ => Err(EditError::UnspellableValue),
+    }
+}
+
+fn node_ends_with_nl(tree: &CstTree, nid: NodeId) -> bool {
+    let mut stack: Vec<ChildId> = tree.children_of(nid).to_vec();
+    while let Some(c) = stack.pop() {
+        if let Some(tid) = c.as_token() {
+            let bytes = tree.token_bytes(tid);
+            if !bytes.is_empty() {
+                return bytes.ends_with(b"\n");
+            }
+        } else if let Some(cn) = c.as_node() {
+            stack.extend_from_slice(tree.children_of(cn));
+        }
+    }
+    false
+}
+
+fn resolve_insert_slot(
+    kids: &[ChildId],
+    slots: &[usize],
+    pos: Position,
+    strict_anchors: bool,
+) -> Result<usize, EditError> {
+    let end_slot = if strict_anchors {
+        kids.len()
+    } else {
+        slots.last().map_or(kids.len(), |&s| s + 1)
+    };
+    match pos {
+        Position::First => Ok(slots.first().copied().unwrap_or(0)),
+        Position::Last => Ok(end_slot),
+        Position::At(i) => {
+            if let Some(&s) = slots.get(i) {
+                Ok(s)
+            } else if !strict_anchors || i == slots.len() {
+                Ok(end_slot)
+            } else {
+                Err(EditError::NotFound)
+            }
+        }
+        Position::Before(anchor) => {
+            if strict_anchors {
+                let nid = anchor.as_node().ok_or(EditError::InvalidTarget)?;
+                slots
+                    .iter()
+                    .copied()
+                    .find(|&s| kids[s].as_node() == Some(nid))
+                    .ok_or(EditError::NotFound)
+            } else {
+                kids.iter()
+                    .position(|&c| c == anchor)
+                    .ok_or(EditError::NotFound)
+            }
+        }
+        Position::After(anchor) => {
+            if strict_anchors {
+                let nid = anchor.as_node().ok_or(EditError::InvalidTarget)?;
+                slots
+                    .iter()
+                    .copied()
+                    .find(|&s| kids[s].as_node() == Some(nid))
+                    .map(|s| s + 1)
+                    .ok_or(EditError::NotFound)
+            } else {
+                kids.iter()
+                    .position(|&c| c == anchor)
+                    .map(|s| s + 1)
+                    .ok_or(EditError::NotFound)
+            }
+        }
     }
 }
 
@@ -530,7 +610,7 @@ fn extract_section_object(
 }
 
 /// Formats and inserts a new Markdown section into `scope` (`SK_MD_DOC` or `SK_SECTION`).
-pub(crate) fn insert_section(
+fn insert_section(
     tree: &mut CstTree,
     scope: NodeId,
     pos: Position,
@@ -576,46 +656,18 @@ pub(crate) fn insert_section(
         scope
     };
 
-    let existing_secs: Vec<(usize, NodeId)> = tree
-        .children_of(container)
+    let kids = tree.children_of(container);
+    let existing_sec_slots: Vec<usize> = kids
         .iter()
         .enumerate()
         .filter_map(|(slot, c)| {
             c.as_node()
                 .filter(|&n| is_kind(tree, n, SK_SECTION))
-                .map(|n| (slot, n))
+                .map(|_| slot)
         })
         .collect();
-    let total_children = tree.children_of(container).len();
-    let insert_slot = match pos {
-        Position::First => existing_secs.first().map_or(0, |&(s, _)| s),
-        Position::Last => total_children,
-        Position::At(i) => {
-            if i < existing_secs.len() {
-                existing_secs[i].0
-            } else if i == existing_secs.len() {
-                total_children
-            } else {
-                return Err(EditError::NotFound);
-            }
-        }
-        Position::Before(cid) => {
-            let nid = cid.as_node().ok_or(EditError::InvalidTarget)?;
-            existing_secs
-                .iter()
-                .find(|&&(_, n)| n == nid)
-                .map(|&(s, _)| s)
-                .ok_or(EditError::NotFound)?
-        }
-        Position::After(cid) => {
-            let nid = cid.as_node().ok_or(EditError::InvalidTarget)?;
-            existing_secs
-                .iter()
-                .find(|&&(_, n)| n == nid)
-                .map(|&(s, _)| s + 1)
-                .ok_or(EditError::NotFound)?
-        }
-    };
+    let total_children = kids.len();
+    let insert_slot = resolve_insert_slot(kids, &existing_sec_slots, pos, true)?;
 
     let mut lead_sep = Vec::new();
     if insert_slot > 0 {
@@ -950,14 +1002,7 @@ pub(super) fn set_node_value(
                 set_task_check_value(tree, ck, b)
             }
             ValueSpec::String(ref s) if find_task_check(tree, nid).is_some() => {
-                if let Some(b) = match s.as_str() {
-                    " " => Some(false),
-                    _ => match s.trim().to_ascii_lowercase().as_str() {
-                        "checked" | "x" | "true" => Some(true),
-                        "unchecked" | "false" => Some(false),
-                        _ => None,
-                    },
-                } {
+                if let Some(b) = parse_task_bool_str(s, false) {
                     let ck = find_task_check(tree, nid).ok_or(EditError::InvalidTarget)?;
                     set_task_check_value(tree, ck, b)
                 } else {
@@ -1271,23 +1316,7 @@ fn insert_table_row(
                     .map(|_| i)
             })
             .collect();
-        let mut insert_slot = match pos {
-            Position::First => row_slots.first().copied().unwrap_or(0),
-            Position::Last => row_slots.last().map_or(kids.len(), |&s| s + 1),
-            Position::At(i) => row_slots
-                .get(i)
-                .copied()
-                .unwrap_or_else(|| row_slots.last().map_or(kids.len(), |&s| s + 1)),
-            Position::Before(anchor) => kids
-                .iter()
-                .position(|&c| c == anchor)
-                .ok_or(EditError::NotFound)?,
-            Position::After(anchor) => kids
-                .iter()
-                .position(|&c| c == anchor)
-                .map(|i| i + 1)
-                .ok_or(EditError::NotFound)?,
-        };
+        let mut insert_slot = resolve_insert_slot(kids, &row_slots, pos, false)?;
         let after_row = matches!(pos, Position::Last | Position::After(_))
             || (matches!(pos, Position::At(i) if i >= row_slots.len()));
         if after_row
@@ -1304,7 +1333,7 @@ fn insert_table_row(
                 Some(t) => tree.token_bytes(t).ends_with(b"\n"),
                 None => kids[insert_slot - 1]
                     .as_node()
-                    .is_some_and(|n| node_text_string(tree, n).ends_with('\n')),
+                    .is_some_and(|n| node_ends_with_nl(tree, n)),
             };
             !prev_ends_nl
         };
@@ -1343,8 +1372,7 @@ fn insert_table_row(
             .position(|c| c.as_node() == Some(head_nid))
             .ok_or(EditError::InvalidTarget)?;
         let insert_slot = tree.children_of(table_nid).len();
-        let needs_lead_eol =
-            !node_text_string(tree, table_nid).ends_with('\n') && head_slot < insert_slot;
+        let needs_lead_eol = !node_ends_with_nl(tree, table_nid) && head_slot < insert_slot;
         BatchEditor::run(tree, |ed| {
             let mut body_children = Vec::with_capacity(3);
             if needs_lead_eol {

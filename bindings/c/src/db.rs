@@ -10,11 +10,11 @@ use std::sync::atomic::AtomicBool;
 
 use stury::engine::vm::JqRunConfig;
 use stury::host::{AtomicCancelToken, OsStoreVfs};
-use stury::model::columnar::{LogicalType, ScalarValue, TimezoneTable};
-use stury::ops::query::{QueryEngine, QueryPlan, SqRunOptions};
+use stury::model::columnar::{ScalarValue, TimezoneTable};
+use stury::ops::query::{QueryEngine, SqRunOptions};
 use stury::ops::store::{
-    ColumnSpec, DbEngine, DbOptions, IndexDef, IndexKind, ReadTx, SearchOptions, TableDef, TxError,
-    WriteTx, attach_db_tables,
+    DbEngine, DbOptions, IndexKind, ReadTx, SearchOptions, TableDef, TxError, WriteTx,
+    attach_db_tables,
 };
 
 use crate::arrow::ArrowArrayStream;
@@ -56,76 +56,23 @@ pub struct SturyDbWrite {
 
 impl_poisonable!(SturyDb, SturyDbRead, SturyDbWrite);
 
-fn parse_json_scalar(bytes: &[u8]) -> Result<ScalarValue, FfiError> {
-    let tape = stury::formats::json::build(bytes)
+pub(crate) fn parse_json_scalar(bytes: &[u8]) -> Result<ScalarValue, FfiError> {
+    let tape = stury::formats::json::build(bytes, stury::formats::json::ParseOptions::default())
         .map_err(|e| FfiError::new(STURY_ERR_SYNTAX, format!("invalid JSON argument: {e}")))?;
     Ok(tape.to_scalar(0))
 }
 
-pub fn decode_pk_scalar(def: &TableDef, raw: ScalarValue) -> Result<Vec<ScalarValue>, FfiError> {
-    stury::ops::store::decode_pk_scalar(def, &raw).map_err(FfiError::from)
-}
-
 fn decode_pk_values(def: &TableDef, pk_json: &[u8]) -> Result<Vec<ScalarValue>, FfiError> {
-    decode_pk_scalar(def, parse_json_scalar(pk_json)?)
-}
-
-pub fn decode_index_key_scalar(
-    def: &TableDef,
-    idx: &IndexDef,
-    raw: ScalarValue,
-) -> Result<Vec<ScalarValue>, FfiError> {
-    stury::ops::store::decode_index_key_scalar(def, &idx.cols, &raw).map_err(FfiError::from)
-}
-
-pub fn decode_row_scalar(def: &TableDef, raw: ScalarValue) -> Result<Vec<ScalarValue>, FfiError> {
-    def.decode_row_scalar(&raw).map_err(FfiError::from)
+    stury::ops::store::decode_pk_scalar(def, &parse_json_scalar(pk_json)?).map_err(FfiError::from)
 }
 
 fn decode_row_values(def: &TableDef, row_json: &[u8]) -> Result<Vec<ScalarValue>, FfiError> {
-    decode_row_scalar(def, parse_json_scalar(row_json)?)
-}
-
-pub fn parse_logical_type_name(name: &str) -> Result<LogicalType, FfiError> {
-    stury::ops::store::parse_logical_type_name(name).map_err(FfiError::invalid_arg)
+    def.decode_row_scalar(&parse_json_scalar(row_json)?)
+        .map_err(FfiError::from)
 }
 
 fn require_table(def: Option<TableDef>, name: &str) -> Result<TableDef, FfiError> {
     def.ok_or_else(|| FfiError::not_found(format!("table `{name}` not found")))
-}
-
-/// Parses a JSON/structured column specification array into `(Vec<ColumnSpec>, pk_cols)`.
-pub fn parse_columns_spec_scalar(
-    parsed: ScalarValue,
-) -> Result<(Vec<ColumnSpec>, Vec<usize>), FfiError> {
-    stury::ops::store::parse_columns_spec_scalar(&parsed).map_err(FfiError::invalid_arg)
-}
-
-/// Parses a human-readable `.dbsty/` index kind name (`unique`, `secondary`, `search`).
-pub fn parse_index_kind(kind: &str) -> Result<IndexKind, FfiError> {
-    stury::ops::store::parse_index_kind(kind).map_err(FfiError::invalid_arg)
-}
-
-/// Resolves column names (exact match first, then ASCII case-insensitive) into unique column indices.
-pub fn resolve_index_cols(def: &TableDef, cols: &[&str]) -> Result<Vec<usize>, FfiError> {
-    def.resolve_column_indices(cols).map_err(|msg| {
-        if msg.contains("not found") {
-            FfiError::not_found(msg)
-        } else {
-            FfiError::invalid_arg(msg)
-        }
-    })
-}
-
-/// Binds SQL query parameters onto `eng`, compiles `sql`, and verifies every referenced `$param`
-/// has a binding.
-pub fn compile_sql_with_params(
-    eng: QueryEngine,
-    sql: &str,
-    params: Vec<(String, ScalarValue)>,
-) -> Result<(QueryEngine, QueryPlan), FfiError> {
-    eng.compile_sql_with_params(sql, &params)
-        .map_err(|e| FfiError::query(e.to_string()))
 }
 
 /// Opens (or creates if `STURY_DB_CREATE` is set) a `.dbsty/` directory database at `path`.
@@ -154,7 +101,7 @@ pub unsafe extern "C" fn stury_db_open(
         }
         let vfs = Arc::new(OsStoreVfs::new(PathBuf::from(path_str)));
         let engine = if read_only {
-            DbEngine::open_read_only(vfs, DbOptions::read_only())?
+            DbEngine::open(vfs, DbOptions::read_only())?
         } else {
             let mut opts = DbOptions::read_write();
             opts.create_if_missing = create_if_missing;
@@ -237,7 +184,7 @@ pub unsafe extern "C" fn stury_db_read_get(
             Some(row) => {
                 // Serialize row JSON before writing any out-param so errors leave outputs untouched.
                 let json = if !out_row_json.is_null() {
-                    Some(scalar_to_json_bytes(&def.row_to_scalar_obj(row))?)
+                    Some(scalar_to_json_bytes(&def.row_to_scalar_obj(row, None))?)
                 } else {
                     None
                 };
@@ -332,7 +279,9 @@ pub unsafe extern "C" fn stury_db_write_create_table(
         let table_name = unsafe { req_str(table, table_len, "table")? };
         // SAFETY: Same as above.
         let spec_bytes = unsafe { req_bytes(cols_json, cols_json_len, "cols_json")? };
-        let (cols, pk_cols) = parse_columns_spec_scalar(parse_json_scalar(spec_bytes)?)?;
+        let (cols, pk_cols) =
+            stury::ops::store::parse_columns_spec_scalar(&parse_json_scalar(spec_bytes)?)
+                .map_err(FfiError::invalid_arg)?;
         let _table_id = w.tx.create_table(table_name, cols, pk_cols)?;
         Ok(())
     })
@@ -436,22 +385,6 @@ pub unsafe extern "C" fn stury_db_write_abort(tx: *mut SturyDbWrite) {
 /// Executes a SQL query against all visible tables in `db` (pinned to a single MVCC snapshot) and
 /// streams results as a zero-copy Apache Arrow `ArrowArrayStream`.
 ///
-/// # Safety
-/// `db`, `sql`, and `out_stream` must be valid pointers for their declared lengths.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn stury_db_query_stream(
-    db: *const SturyDb,
-    sql: *const c_char,
-    sql_len: usize,
-    out_stream: *mut ArrowArrayStream,
-) -> SturyErr {
-    // SAFETY: Forwarding pointer validity contract from caller.
-    unsafe { stury_db_query_stream_params(db, sql, sql_len, std::ptr::null(), 0, out_stream) }
-}
-
-/// Executes a parameterized SQL query against all visible tables in `db` (pinned to a single MVCC
-/// snapshot) and streams results as a zero-copy Apache Arrow `ArrowArrayStream`.
-///
 /// When non-empty, `params_json` must be a JSON object mapping parameter names (without `$`) to
 /// scalar values. Passing `(NULL, 0)` executes the query without bound parameters.
 ///
@@ -459,7 +392,7 @@ pub unsafe extern "C" fn stury_db_query_stream(
 /// `db`, `sql`, and `out_stream` must be valid pointers for their declared lengths; if
 /// `params_json_len > 0`, `params_json` must be readable for `params_json_len` bytes.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn stury_db_query_stream_params(
+pub unsafe extern "C" fn stury_db_query_stream(
     db: *const SturyDb,
     sql: *const c_char,
     sql_len: usize,
@@ -474,7 +407,7 @@ pub unsafe extern "C" fn stury_db_query_stream_params(
         // SAFETY: Caller guarantees `params_json` is readable for `params_json_len` bytes (or NULL, 0).
         let params_bytes = unsafe { opt_bytes(params_json, params_json_len, "params_json")? };
         let eng = attach_db_tables(QueryEngine::new(), Arc::clone(&d.engine))?;
-        let params = if params_bytes.is_empty() {
+        let params: Vec<(String, ScalarValue)> = if params_bytes.is_empty() {
             Vec::new()
         } else {
             let ScalarValue::Struct(fields) = parse_json_scalar(params_bytes)? else {
@@ -487,7 +420,9 @@ pub unsafe extern "C" fn stury_db_query_stream_params(
                 .map(|(k, v)| (k.into_string(), v))
                 .collect()
         };
-        let (eng, plan) = compile_sql_with_params(eng, sql_str, params)?;
+        let (eng, plan) = eng
+            .compile_sql_with_params(sql_str, &params)
+            .map_err(|e| FfiError::query(e.to_string()))?;
         let stream = stream_from_query_plan_with_cancel_with_tz(
             eng,
             plan,
@@ -537,11 +472,16 @@ pub unsafe extern "C" fn stury_db_read_get_by_index(
                 "get_by_index requires Unique or Secondary index",
             ));
         }
-        let key_vals = decode_index_key_scalar(&def, &idx, parse_json_scalar(key_bytes)?)?;
+        let key_vals = stury::ops::store::decode_index_key_scalar(
+            &def,
+            &idx.cols,
+            &parse_json_scalar(key_bytes)?,
+        )
+        .map_err(FfiError::from)?;
         let rows =
             r.tx.get_by_index(table_name, idx_name, &key_vals)?
                 .into_iter()
-                .map(|row| def.row_to_scalar_obj(row))
+                .map(|row| def.row_to_scalar_obj(row, None))
                 .collect();
         // SAFETY: `out_rows_json` was validated non-NULL above.
         unsafe { write_json_out(out_rows_json, &ScalarValue::List(rows), "out_rows_json") }
@@ -597,12 +537,14 @@ db_ref_fns! {
         let pk = decode_pk_values(&def, pkb)?;
         let mut w = d.engine.begin_write()?;
         let cur = w.get(tname, &pk)?.ok_or_else(|| FfiError::not_found("row not found"))?;
-        let cur_obj = def.row_to_scalar_obj(cur);
+        let cur_obj = def.row_to_scalar_obj(cur, None);
         let eng = QueryEngine::new();
         let vals = match lang {
             STURY_LANG_JQ => {
-                let c = eng.compile_jq(esrc).map_err(|e| FfiError::syntax(e.to_string()))?;
-                let res = eng.eval_jq_scalar(&c, &cur_obj, JqRunConfig::default());
+                let c = eng
+                    .compile_jq(esrc, &stury::lang::jq::JqCompileOptions::default())
+                    .map_err(|e| FfiError::syntax(e.to_string()))?;
+                let res = eng.eval_jq_scalar(&c, &cur_obj, JqRunConfig::default(), None, None);
                 if let Some(err) = res.error { return Err(FfiError::query(err.to_string())); }
                 res.values
             }
@@ -610,7 +552,7 @@ db_ref_fns! {
             o => return Err(FfiError::invalid_arg(format!("unsupported edit lang {o}"))),
         };
         if vals.len() != 1 { return Err(FfiError::query(format!("db edit must yield 1 row, got {}", vals.len()))); }
-        w.put(tname, decode_row_scalar(&def, vals.into_iter().next().expect("1"))?)?;
+        w.put(tname, def.decode_row_scalar(&vals.into_iter().next().expect("1")).map_err(FfiError::from)?)?;
         w.commit()?;
         Ok(())
     };
@@ -625,7 +567,13 @@ db_ref_fns! {
         };
         let def = require_table(d.engine.table_def(tname), tname)?;
         let col_names: Vec<&str> = cols.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
-        let cids = resolve_index_cols(&def, &col_names)?;
+        let cids = def.resolve_column_indices(&col_names).map_err(|msg| {
+            if msg.contains("not found") {
+                FfiError::not_found(msg)
+            } else {
+                FfiError::invalid_arg(msg)
+            }
+        })?;
         d.engine.create_index(&def.name, iname, cids, ikind)?;
         Ok(())
     };
@@ -642,7 +590,7 @@ db_ref_fns! {
             .iter()
             .map(|idx| {
                 let tbl = st.tables.iter().find(|t| t.def.table_id == idx.table_id).map(|t| &t.def);
-                idx.to_scalar_with_table(tbl)
+                idx.to_scalar(tbl)
             })
             .collect();
         // SAFETY: `out_json` validated non-NULL above.
@@ -662,7 +610,7 @@ db_ref_fns! {
             opts
         };
         let items: Vec<_> = rtx.search(tbl, idx, q, &opts)?
-            .into_iter().map(|h| sv_obj!("score" => h.score, "pk" => h.pk, "row" => def.row_to_scalar_obj(h.row))).collect();
+            .into_iter().map(|h| sv_obj!("score" => h.score, "pk" => h.pk, "row" => def.row_to_scalar_obj(h.row, None))).collect();
         // SAFETY: `out_json` validated non-NULL above.
         unsafe { write_json_out(out_json, &ScalarValue::List(items), "out_json") }
     };

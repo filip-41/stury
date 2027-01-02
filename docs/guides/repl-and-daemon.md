@@ -88,7 +88,7 @@ stury(sql)> :history
 stury(sql)> :quit
 ```
 
-Notice that tabular files like CSV and Parquet normalize to NDJSON rows when loaded into the REPL (`loaded users.csv (ndjson, ...)`), so you can query them with `FROM _` in SQL or iterate over rows in `sq` and `jq`.
+Notice that tabular files like CSV and Parquet normalize to NDJSON rows when loaded into the REPL (`loaded users.csv (ndjson, ...)`), so you can query them with `FROM _` in SQL or iterate over rows in `sq` and `jq`. In `:lang sql` mode, the REPL also resolves local `FROM '<glob>'` patterns and parameterized `read_*` / `read_docs(...)` table functions directly (preserving startup `--arg`/`--with` bindings and `:from` overrides).
 
 ### REPL colon commands
 
@@ -195,7 +195,7 @@ Before reading or writing any file, the daemon enforces three checks:
 For example, attempting to read outside the workspace returns an error without revealing whether the file exists:
 
 ```json
-{"id":2,"ok":false,"error":{"code":"INVALID_REQUEST","message":"path '../etc/passwd' escapes workspace root '/path/to/repo'"}}
+{"id":2,"ok":false,"error":{"code":"INVALID_REQUEST","message":"path '../etc/passwd' escapes workspace root '<workspace>'"}}
 ```
 
 ### Supported operations
@@ -204,7 +204,7 @@ For example, attempting to read outside the workspace returns an error without r
 | --- | --- | --- |
 | `ping`, `version` | *(none)* | `version` and active SIMD `isa` tier |
 | `stats` | *(none)* | Total `requests` count and `cache` stats (`entries`, `max`, `bytes`, `hits`, `misses`, `evictions`) |
-| `query` | `filter`, `lang` (`jq`, `sq`, `sql`, `jsonpath`, `xpath`, `css`; defaults to `jq`, or `defaults.query_lang` in `stury.toml`), `data` / `raw` / `path`, `format`, `xpath_ns`, `to` | `results` array (or formatted `output` string when `to` is set) and `cached` flag |
+| `query` | `filter`, `lang` (`jq`, `sq`, `sql`, `jsonpath`, `xpath`, `css`; defaults to `jq`, or `defaults.query_lang` in `stury.toml`), `data` / `raw` / `path`, `format`, `params` (JSON object for `$name` bindings), `md_view`, `sheet`, `all_sheets`, `xpath_ns`, `to`. In `sql`, workspace-jailed `FROM '<glob>'` and `read_*` / `read_docs(...)` table functions are supported directly. | `results` array (or formatted `output` string when `to` is set) and `cached` flag |
 | `validate`, `check` | `data` / `path`, `format` (delegates to `schema.check` if `schema` or `schema_path` is provided) | `valid`, `format`, and optional `error` string |
 | `convert`, `fmt` | `data` / `path`, `from`, `to`, `compact`, `sort_keys` | Formatted `output`, `from`, and `to` |
 | `diff` | `old` / `a` / `old_path`, `new` / `b` / `new_path`, `format` / `from`, `key`, `emit_patch` | `equal`, RFC 6902 `ops` array, and optional `patch` JSON string |

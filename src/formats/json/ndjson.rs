@@ -347,6 +347,7 @@ fn validate_concatenated(
         max_depth: opts.parse.max_depth,
         allow_bom: false,
         allow_trailing: true,
+        tier: opts.parse.tier,
     };
 
     loop {
@@ -619,6 +620,7 @@ pub(crate) fn per_record_parse_options(opts: StreamOptions<'_>) -> ParseOptions 
         max_depth: opts.parse.max_depth,
         allow_bom: false,
         allow_trailing: false,
+        tier: opts.parse.tier,
     }
 }
 
@@ -751,18 +753,20 @@ fn validate_ndjson_unbounded(
     })
 }
 
-/// Validates an NDJSON, RFC 7464, or concatenated JSON stream using an explicit [`IsaTier`].
-#[doc(hidden)]
+/// Validates an NDJSON, RFC 7464, or concatenated JSON stream according to strict RFC 8259.
 #[inline]
-pub fn validate_stream_with_tier(
+pub fn validate_stream(
     src: &[u8],
     framing: Framing,
     opts: StreamOptions<'_>,
-    tier: IsaTier,
     executor: &dyn Executor,
     cancel: &dyn CancelToken,
 ) -> Result<StreamStats, ParseError> {
-    let tier = tier.clamp_supported();
+    let tier = opts
+        .parse
+        .tier
+        .unwrap_or_else(detect_tier)
+        .clamp_supported();
     let Some(start_off) = stream_start_offset(src, framing, opts, cancel)? else {
         return Ok(StreamStats::default());
     };
@@ -840,18 +844,6 @@ pub fn validate_stream_with_tier(
             )
         },
     )
-}
-
-/// Validates an NDJSON, RFC 7464, or concatenated JSON stream according to strict RFC 8259.
-#[inline]
-pub fn validate_stream(
-    src: &[u8],
-    framing: Framing,
-    opts: StreamOptions<'_>,
-    executor: &dyn Executor,
-    cancel: &dyn CancelToken,
-) -> Result<StreamStats, ParseError> {
-    validate_stream_with_tier(src, framing, opts, detect_tier(), executor, cancel)
 }
 
 /// Shared `ReadAt` chunk boundary snapper used by both `validate_stream_read_at` and

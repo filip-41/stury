@@ -90,9 +90,8 @@ impl<'a> RleDecoder<'a> {
     }
 }
 
-/// Decodes a Parquet big-endian two's-complement `Decimal` byte slice (`1..=16` bytes) into `i128`.
 #[inline]
-pub(crate) fn decode_be_decimal_i128(bytes: &[u8]) -> Result<i128, ParquetError> {
+fn decode_dec_i128(bytes: &[u8]) -> Result<i128, ParquetError> {
     crate::model::wire::decode_be_decimal_i128(bytes).ok_or(ParquetError::Corrupt(
         "FIXED_LEN_BYTE_ARRAY decimal width must be 1..=16",
     ))
@@ -192,6 +191,16 @@ impl<'a> PlainDecoder<'a> {
     }
 
     #[inline(always)]
+    pub(crate) fn take_fixed_chunks<const W: usize>(
+        &mut self,
+        n: usize,
+        err: &'static str,
+    ) -> Result<&'a [[u8; W]], ParquetError> {
+        let bytes = self.take(n.checked_mul(W).ok_or(ParquetError::Corrupt(err))?)?;
+        Ok(bytes.as_chunks::<W>().0)
+    }
+
+    #[inline(always)]
     pub(crate) fn read_fixed<const W: usize, T>(
         &mut self,
         n: usize,
@@ -271,13 +280,13 @@ impl<'a> PlainDecoder<'a> {
                     .ok_or(ParquetError::Corrupt("PLAIN decimal length overflow"))?,
             )?;
             for chunk in bytes.chunks_exact(tl) {
-                let v = decode_be_decimal_i128(chunk)?;
+                let v = decode_dec_i128(chunk)?;
                 out.push(conv(v).ok_or(ParquetError::Corrupt(err))?);
             }
         } else {
             for _ in 0..n {
                 let len = self.take_u32_le()?;
-                let v = decode_be_decimal_i128(self.take(len)?)?;
+                let v = decode_dec_i128(self.take(len)?)?;
                 out.push(conv(v).ok_or(ParquetError::Corrupt(err))?);
             }
         }
@@ -562,7 +571,7 @@ impl DeltaByteArrayState {
     ) -> Result<Self, ParquetError> {
         if values_start >= page_buf.len() {
             return Ok(Self {
-                backing: crate::model::columnar::BufferBacking::from_vec(Vec::new()),
+                backing: crate::model::columnar::BufferBacking::from_vec(Vec::new(), None).unwrap(),
                 offsets: vec![0],
                 idx: 0,
                 has_outline: false,
@@ -578,16 +587,31 @@ impl DeltaByteArrayState {
         if count.saturating_mul(3 * core::mem::size_of::<u32>()) > max_page_bytes {
             return Err(ParquetError::OutOfMemory);
         }
-        let mut prefixes: Vec<u32> = Vec::new();
-        prefixes
-            .try_reserve_exact(count)
-            .map_err(|_| ParquetError::OutOfMemory)?;
-        for _ in 0..count {
-            let v = pfx_dec.next_i64()?;
-            let p = u32::try_from(v)
-                .map_err(|_| ParquetError::Corrupt("negative DELTA_BYTE_ARRAY prefix length"))?;
-            prefixes.push(p);
-        }
+        let decode_u32_vec = |dec: &mut DeltaBinaryPackedDecoder<'_>,
+                              neg_err: &'static str,
+                              sum_err: Option<&'static str>|
+         -> Result<(Vec<u32>, usize), ParquetError> {
+            let mut out: Vec<u32> = Vec::new();
+            out.try_reserve_exact(count)
+                .map_err(|_| ParquetError::OutOfMemory)?;
+            let mut total = 0usize;
+            for _ in 0..count {
+                let v = dec.next_i64()?;
+                let u = u32::try_from(v).map_err(|_| ParquetError::Corrupt(neg_err))?;
+                if let Some(err) = sum_err {
+                    total = total
+                        .checked_add(u as usize)
+                        .ok_or(ParquetError::Corrupt(err))?;
+                }
+                out.push(u);
+            }
+            Ok((out, total))
+        };
+        let (prefixes, _) = decode_u32_vec(
+            &mut pfx_dec,
+            "negative DELTA_BYTE_ARRAY prefix length",
+            None,
+        )?;
         let sfx_start = values_start + pfx_dec.consumed_bytes();
         let mut sfx_len_dec = DeltaBinaryPackedDecoder::new(
             page_buf
@@ -599,20 +623,11 @@ impl DeltaByteArrayState {
                 "DELTA_BYTE_ARRAY prefix/suffix count mismatch",
             ));
         }
-        let mut sfx_lens: Vec<u32> = Vec::new();
-        sfx_lens
-            .try_reserve_exact(count)
-            .map_err(|_| ParquetError::OutOfMemory)?;
-        let mut total_sfx = 0usize;
-        for _ in 0..count {
-            let v = sfx_len_dec.next_i64()?;
-            let l = u32::try_from(v)
-                .map_err(|_| ParquetError::Corrupt("negative DELTA_BYTE_ARRAY suffix length"))?;
-            total_sfx = total_sfx
-                .checked_add(l as usize)
-                .ok_or(ParquetError::Corrupt("DELTA_BYTE_ARRAY suffix overflow"))?;
-            sfx_lens.push(l);
-        }
+        let (sfx_lens, total_sfx) = decode_u32_vec(
+            &mut sfx_len_dec,
+            "negative DELTA_BYTE_ARRAY suffix length",
+            Some("DELTA_BYTE_ARRAY suffix overflow"),
+        )?;
         let sfx_bytes_start = sfx_start + sfx_len_dec.consumed_bytes();
         let sfx_bytes_end = sfx_bytes_start
             .checked_add(total_sfx)
@@ -672,7 +687,7 @@ impl DeltaByteArrayState {
         }
 
         Ok(Self {
-            backing: crate::model::columnar::BufferBacking::from_vec(data),
+            backing: crate::model::columnar::BufferBacking::from_vec(data, None).unwrap(),
             offsets,
             idx: 0,
             has_outline,
@@ -797,11 +812,10 @@ pub(crate) fn decode_byte_stream_split_range(
         .checked_add(count)
         .filter(|&e| e <= total_values)
         .ok_or(ParquetError::Corrupt("BYTE_STREAM_SPLIT values exhausted"))?;
-    let need = total_values
+    total_values
         .checked_mul(width)
         .filter(|&n| n <= encoded.len())
         .ok_or(ParquetError::Corrupt("BYTE_STREAM_SPLIT payload truncated"))?;
-    let _ = need;
     let out_bytes = count
         .checked_mul(width)
         .ok_or(ParquetError::Corrupt("BYTE_STREAM_SPLIT output overflow"))?;
@@ -980,11 +994,11 @@ mod tests {
 
     #[test]
     fn be_decimal_sign_extension() {
-        assert_eq!(decode_be_decimal_i128(&[0x00, 0x7B]).unwrap(), 123);
-        assert_eq!(decode_be_decimal_i128(&[0xFF, 0x85]).unwrap(), -123);
-        assert_eq!(decode_be_decimal_i128(&[0xFF]).unwrap(), -1);
-        assert_eq!(decode_be_decimal_i128(&[0x00]).unwrap(), 0);
-        assert!(decode_be_decimal_i128(&[]).is_err());
+        assert_eq!(decode_dec_i128(&[0x00, 0x7B]).unwrap(), 123);
+        assert_eq!(decode_dec_i128(&[0xFF, 0x85]).unwrap(), -123);
+        assert_eq!(decode_dec_i128(&[0xFF]).unwrap(), -1);
+        assert_eq!(decode_dec_i128(&[0x00]).unwrap(), 0);
+        assert!(decode_dec_i128(&[]).is_err());
     }
 
     #[test]

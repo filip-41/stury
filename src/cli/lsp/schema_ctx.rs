@@ -117,7 +117,7 @@ pub(super) fn format_scalar_display(v: &SV) -> String {
         SV::Float64(f) => f.to_string(),
         SV::Decimal128 { value, scale, .. } => {
             let mut s = String::new();
-            stury::model::write::format_decimal128(*value, *scale, &mut s);
+            stury::model::write::write_decimal128_bytes(*value, *scale, &mut s);
             s
         }
         SV::Utf8(s) => json_quote(s),
@@ -253,11 +253,7 @@ pub(super) fn extract_local_schema_path(
 
 /// Returns a UTF-8 char-boundary-aligned prefix of `text` up to 4 KiB.
 pub(super) fn head_slice_4k(text: &str) -> &str {
-    let mut end = text.len().min(4096);
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    &text[..end]
+    &text[..stury::ops::outline::floor_char_boundary(text, 4096)]
 }
 
 /// Decodes a `file://` URI (UTF-8 percent-encoded bytes) or raw filesystem path to a [`PathBuf`].

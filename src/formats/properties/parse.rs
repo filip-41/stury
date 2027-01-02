@@ -78,16 +78,8 @@ pub fn decode_properties_text(raw: &[u8]) -> Result<Cow<'_, [u8]>, EE> {
     Ok(Cow::Owned(out))
 }
 
-/// Parses `src` into a lossless Java `.properties` [`CstTree`] with default options.
-pub fn parse_properties_cst(src: SourceBuf) -> Result<CstTree, EE> {
-    parse_properties_cst_with_options(src, PropertiesOptions::default())
-}
-
 /// Parses `src` into a lossless Java `.properties` [`CstTree`] under `opts`.
-pub fn parse_properties_cst_with_options(
-    src: SourceBuf,
-    opts: PropertiesOptions,
-) -> Result<CstTree, EE> {
+pub fn parse_properties_cst(src: SourceBuf, opts: PropertiesOptions) -> Result<CstTree, EE> {
     parse_properties_cst_with_options_offset(src, opts).map_err(|(e, _)| e)
 }
 
@@ -289,15 +281,8 @@ fn parse_properties_direct<'a, const VALIDATE_ONLY: bool>(
     .map(Some)
 }
 
-/// Projects a [`TreeTape`], optional [`TreeFacts`], and provenance map from a `.properties` [`CstTree`].
-pub fn project_properties_tape(
-    tree: &CstTree,
-) -> Result<(TreeTape<'_>, Option<TreeFacts>, Vec<TapeProvenance>), EE> {
-    project_properties_tape_with_options(tree, PropertiesOptions::default())
-}
-
 /// Projects a [`TreeTape`], optional [`TreeFacts`], and provenance map from a `.properties` [`CstTree`] under `opts`.
-pub fn project_properties_tape_with_options(
+pub fn project_properties_tape(
     tree: &CstTree,
     opts: PropertiesOptions,
 ) -> Result<(TreeTape<'_>, Option<TreeFacts>, Vec<TapeProvenance>), EE> {

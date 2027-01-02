@@ -554,8 +554,8 @@ pub(crate) fn take_to_owned_batch(
     if batch.sel.is_some() {
         batch.compact();
     }
-    batch.compact_dead_buffers_with_budget(budget_acct);
+    batch.compact_dead_buffers(budget_acct);
     batch
-        .into_owned_with_budget(budget_acct)
+        .into_owned(budget_acct)
         .ok_or(EngineError::OutOfMemory)
 }

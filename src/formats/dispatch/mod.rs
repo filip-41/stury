@@ -15,7 +15,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 #[cfg(feature = "__columnar")]
-use crate::model::columnar::{LogicalType, OwnedBatch};
+use crate::model::columnar::{LogicalType, OwnedBatch, TimezoneTable};
 use crate::model::format::FormatId as F;
 use crate::model::{SourceError, SourceErrorKind as K, TreeTape};
 
@@ -23,27 +23,25 @@ use crate::model::{SourceError, SourceErrorKind as K, TreeTape};
 pub use cst::format_cst_bytes;
 #[cfg(feature = "cst")]
 pub(crate) use cst::{CstFormatError, cst_driver, try_format_json_cst};
+#[cfg(all(feature = "__columnar", feature = "fmt-markdown"))]
+pub use read::prepare_markdown_table_plan;
 #[cfg(feature = "__columnar")]
 pub(crate) use read::read_table_batches;
 pub use read::{
     duplicates_from_u8, for_each_doc_tape, is_truncated_rs_number, parse_json_stream_tape,
     validate_bytes, with_doc_tape,
 };
-#[cfg(all(feature = "__columnar", feature = "fmt-markdown"))]
-#[doc(hidden)]
-pub use read::{
-    parse_markdown_frontmatter_json, prepare_markdown_table_plan, read_markdown_table_read_at,
-};
 pub(crate) use stream::{
     StreamConvertError, StreamConvertOutcome, try_convert_stream, validate_stream_dyn,
 };
+pub(crate) use write::effective_native_facts;
 pub use write::make_tree_writer;
 pub(crate) use write::make_tree_writer_for_src;
 #[cfg(all(feature = "cst", feature = "__columnar"))]
 pub(crate) use write::table_batches_to_scalar_list;
 pub(crate) use write::wrap_json_docs_array;
 #[cfg(feature = "__columnar")]
-pub(crate) use write::{emit_batches_to, write_batches_to_tree};
+pub(crate) use write::write_batches_to_tree;
 #[cfg(feature = "__columnar")]
 pub use write::{make_batch_writer, serialize_batches};
 
@@ -118,7 +116,7 @@ impl ProtoReadOptions {
             resolver.insert(k.clone(), v.clone());
         }
         let schema =
-            crate::formats::protobuf::parse_proto_with_resolver(&self.schema, &mut resolver)?;
+            crate::formats::protobuf::parse_proto(&self.schema, Some(("<root>", &mut resolver)))?;
         Ok(alloc::sync::Arc::new(schema))
     }
 }
@@ -151,8 +149,6 @@ pub struct ReadOptions {
     pub csv_all_strings: bool,
     /// Optional single-byte CSV/TSV comment prefix (e.g. `Some(b'#')`).
     pub csv_comment: Option<u8>,
-    /// Optional TOML spec minor version (`Some(0)` = TOML 1.0, `Some(1)` = TOML 1.1; `None` = 1.1).
-    pub toml_spec: Option<u8>,
     /// Optional YAML tag-resolution schema (`0` = Core, `1` = Json, `2` = Failsafe, `3` = Yaml11;
     /// `None` = Core).
     pub yaml_schema: Option<u8>,
@@ -160,7 +156,8 @@ pub struct ReadOptions {
     /// `None` = Last).
     pub duplicates: Option<u8>,
     /// Optional Markdown tabular view override (`0` = Sections, `1` = Tables, `2` = Code,
-    /// `3` = Links; `None` = auto-select `Tables` when `sheet` is set, else `Sections`).
+    /// `3` = Links, `4` = Tasks, `5` = Frontmatter, `6` = Chunks; `None` = auto-select `Tables`
+    /// when `sheet` is set, else `Sections`).
     pub md_view: Option<u8>,
     /// Optional dialect mode override for [`crate::model::format::FormatId::Logfmt`].
     #[cfg(feature = "fmt-logfmt")]
@@ -180,6 +177,8 @@ pub(crate) struct TableBatches {
     pub(crate) schema: Vec<LogicalType>,
     /// Materialized owned batches in deterministic input order.
     pub(crate) batches: Vec<OwnedBatch>,
+    /// Optional interned timestamp timezone table (populated by formats such as `ArrowIpc`).
+    pub(crate) timezones: Option<TimezoneTable>,
 }
 
 pub(super) fn se(fmt: F, k: K, msg: &str) -> SourceError {
@@ -286,7 +285,11 @@ mod tests {
             F::Protobuf => b"\x08\x01\x12\x02ok".to_vec(),
             F::Textproto => b"a: 1\nb: \"ok\"\n".to_vec(),
             F::Cbor | F::MsgPack => {
-                let tape = crate::formats::json::build(br#"{"a":1}"#).unwrap();
+                let tape = crate::formats::json::build(
+                    br#"{"a":1}"#,
+                    crate::formats::json::ParseOptions::default(),
+                )
+                .unwrap();
                 let mut w = make_tree_writer(fmt, WriteOptions::default()).unwrap();
                 let mut out = Vec::new();
                 w.write_tree(&tape, None, &mut out).unwrap();
@@ -476,7 +479,11 @@ mod tests {
             sheets: vec![s1, s2],
             date_1904: false,
         };
-        let xlsx = super::super::sheet::write_xlsx_workbook(&wb).unwrap();
+        let xlsx = super::super::sheet::write_xlsx_workbook(
+            &wb,
+            &super::super::sheet::SheetWriteOptions::default(),
+        )
+        .unwrap();
 
         for (sheet, eval_formulas, want) in [("Second", false, 999i64), ("1", true, 5)] {
             let ro = ReadOptions {
@@ -495,38 +502,6 @@ mod tests {
     }
 
     #[test]
-    fn legacy_format_aliases_resolve() {
-        for (alias, expected) in [
-            ("sty", F::Sty),
-            ("styf", F::Sty),
-            ("xlsm", F::Xlsx),
-            ("excel", F::Xlsx),
-            ("odf", F::Ods),
-            ("opendocument", F::Ods),
-            ("mpk", F::MsgPack),
-            ("msgpk", F::MsgPack),
-            ("arrows", F::ArrowIpc),
-            ("arrow:stream", F::ArrowIpc),
-            ("arrow:file", F::ArrowIpc),
-            ("hcl2", F::Hcl),
-            ("java-properties", F::Properties),
-            ("lua5.4", F::Lua),
-            ("lua-config", F::Lua),
-            ("html5", F::Html),
-            ("ldjson", F::Ndjson),
-            ("jsonlines", F::Ndjson),
-            ("parq", F::Parquet),
-            ("tab", F::Tsv),
-            ("toml1.0", F::Toml),
-            ("toml1.1", F::Toml),
-            ("toml:1.0", F::Toml),
-            ("toml:1.1", F::Toml),
-        ] {
-            assert_eq!(F::from_name(alias), Some(expected), "alias {alias}");
-        }
-    }
-
-    #[test]
     fn format_parity_metadata_limits_offsets_and_rfc7464_streaming() {
         let def = ReadOptions::default();
         assert_eq!(
@@ -541,7 +516,11 @@ mod tests {
             K::OutOfMemory
         );
 
-        let nested_json = crate::formats::json::build(br#"[[[1]]]"#).unwrap();
+        let nested_json = crate::formats::json::build(
+            br#"[[[1]]]"#,
+            crate::formats::json::ParseOptions::default(),
+        )
+        .unwrap();
         for bin_fmt in [F::Cbor, F::MsgPack] {
             let mut w = make_tree_writer(bin_fmt, WriteOptions::default()).unwrap();
             let mut bin = Vec::new();
@@ -755,7 +734,11 @@ mod tests {
             crate::formats::sheet::CellData::value(crate::formats::sheet::CellValue::Int(2)),
         );
         wb.sheets.push(sh);
-        let xlsx = crate::formats::sheet::write_xlsx_workbook(&wb).unwrap();
+        let xlsx = crate::formats::sheet::write_xlsx_workbook(
+            &wb,
+            &crate::formats::sheet::SheetWriteOptions::default(),
+        )
+        .unwrap();
         let no_hdr = ReadOptions {
             csv_header: Some(false),
             ..Default::default()
@@ -782,7 +765,7 @@ mod tests {
             max_depth: 1,
             ..Default::default()
         };
-        let pb_tape = crate::formats::protobuf::parse_wire_with_options(&outer, po)
+        let pb_tape = crate::formats::protobuf::parse_wire(&outer, po)
             .expect("protobuf binary leaf at depth == max_depth must not fail with DepthExceeded");
         assert!(
             pb_tape
@@ -797,5 +780,26 @@ mod tests {
             stream_convert(b"{\"a\":1}\n", F::Ndjson, F::Json, usize::MAX, &cancelled),
             Err(StreamConvertError::Source(ref e)) if e.kind == K::Cancelled
         ));
+    }
+
+    #[cfg(feature = "fmt-logfmt")]
+    #[test]
+    fn logfmt_stream_convert_empty_and_blank_columnar_outputs_valid() {
+        for input in [b"".as_slice(), b"   \n\t\n  \r\n".as_slice()] {
+            for to in [F::ArrowIpc, F::Avro, F::Sty, F::Orc] {
+                let (outcome, out) = stream_convert(input, F::Logfmt, to, usize::MAX, &NeverCancel)
+                    .unwrap_or_else(|e| panic!("empty/blank logfmt -> {to} failed: {e:?}"));
+                assert!(matches!(outcome, StreamConvertOutcome::Done), "{to}");
+                assert!(!out.is_empty(), "empty/blank logfmt -> {to} wrote 0 bytes");
+                validate_bytes(
+                    &out,
+                    to,
+                    &ReadOptions::default(),
+                    &InlineExecutor,
+                    &NeverCancel,
+                )
+                .unwrap_or_else(|e| panic!("empty/blank logfmt -> {to} invalid output: {e:?}"));
+            }
+        }
     }
 }

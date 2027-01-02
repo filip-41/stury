@@ -1,7 +1,6 @@
 LIBRARY stury_c
 EXPORTS
     stury_version
-    stury_abi_version
     stury_last_error
     stury_last_error_clear
     stury_bytes_free
@@ -56,14 +55,12 @@ EXPORTS
     stury_inspect
     stury_doc_facts
     stury_doc_node_count
-    stury_doc_export_arrow
     stury_doc_export_arrow_stream
     stury_doc_from_arrow
     stury_query_compile
     stury_query_eval
     stury_query_free
-    stury_edit_apply_jq
-    stury_edit_apply_sq
+    stury_edit_apply
     stury_fmt_range
     stury_sheet_patch_json
     stury_schema_diff
@@ -74,7 +71,6 @@ EXPORTS
     stury_db_search_json
     stury_db_compact
     stury_db_stat_json
-    stury_db_query_stream_params
     stury_db_verify_json
     stury_db_read_get_by_index
     stury_db_write_savepoint
@@ -94,8 +90,6 @@ EXPORTS
     stury_html_el_remove_and_keep_content
     stury_compress
     stury_decompress
-    stury_zstd_compress
-    stury_zstd_decompress
     stury_partial_new
     stury_partial_feed
     stury_partial_snapshot_json

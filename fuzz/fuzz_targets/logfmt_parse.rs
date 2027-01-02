@@ -3,8 +3,7 @@
 use libfuzzer_sys::fuzz_target;
 use stury::formats::logfmt::{
     LogfmtMode, LogfmtOptions, LogfmtWriter, inspect_logfmt, parse_logfmt_tape,
-    read_logfmt_table_batches, read_logfmt_table_batches_parallel, sniff_logfmt_schema,
-    stream_logfmt_zero_dom, validate_logfmt_with_options,
+    read_logfmt_table_batches, sniff_logfmt_schema, stream_logfmt_zero_dom, validate_logfmt,
 };
 use stury::host::{InlineExecutor, NeverCancel};
 use stury::model::ValidateSink;
@@ -38,10 +37,11 @@ fuzz_target!(|data: &[u8]| {
         typed_scalars: (flags & 0x20) != 0,
         max_depth: 32,
         max_nodes: 8_192,
+        ..LogfmtOptions::default()
     };
 
     // 1. Validate vs zero-DOM ValidateSink parity.
-    let v_ok = validate_logfmt_with_options(bytes, opts).is_ok();
+    let v_ok = validate_logfmt(bytes, opts).is_ok();
     let mut sink = ValidateSink;
     let s_ok = stream_logfmt_zero_dom(bytes, opts, &mut sink).is_ok();
     assert_eq!(v_ok, s_ok, "validate_logfmt vs ValidateSink disagreement");
@@ -58,6 +58,12 @@ fuzz_target!(|data: &[u8]| {
 
     // 4. Schema sniff + serial & parallel columnar readers.
     let _ = sniff_logfmt_schema(bytes, opts);
-    let _ = read_logfmt_table_batches(bytes, opts, &NeverCancel);
-    let _ = read_logfmt_table_batches_parallel(bytes, opts, &InlineExecutor, &NeverCancel);
+    let _ = read_logfmt_table_batches(
+        bytes,
+        opts,
+        None,
+        &stury::host::InlineExecutor,
+        &NeverCancel,
+    );
+    let _ = read_logfmt_table_batches(bytes, opts, None, &InlineExecutor, &NeverCancel);
 });

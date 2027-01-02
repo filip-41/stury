@@ -135,6 +135,8 @@ struct Bz2State {
     max_block: usize,
     combined_crc: u32,
     tt: Vec<u32>,
+    selectors: Vec<u8>,
+    tables: Vec<HuffTable>,
     t_pos: u32,
     rem: usize,
     exp_crc: u32,
@@ -143,6 +145,21 @@ struct Bz2State {
     total_out: u64,
     max_out: Option<u64>,
     err: Option<IoError>,
+}
+
+impl Bz2State {
+    #[inline]
+    fn charge_out(&mut self, add: u64) -> Result<(), IoError> {
+        let next = self
+            .total_out
+            .checked_add(add)
+            .ok_or(IoError::OutOfMemory)?;
+        if self.max_out.is_some_and(|m| next > m) {
+            return Err(IoError::OutOfMemory);
+        }
+        self.total_out = next;
+        Ok(())
+    }
 }
 
 /// Streaming pure-Rust BZip2 (`.bz2`) reader implementing [`ByteRead`] (`no_std + alloc`,
@@ -239,8 +256,9 @@ impl<R: ByteRead> Bzip2Reader<R> {
         ok_io(n_in_use > 0 && (2..=6).contains(&n_groups) && n_sel > 0)?;
         let (alpha, eob) = (n_in_use + 2, (n_in_use + 1) as u16);
 
-        let (mut sel_mtf, mut selectors) = ([0u8, 1, 2, 3, 4, 5], Vec::new());
-        reserve_io(&mut selectors, n_sel)?;
+        let mut sel_mtf = [0u8, 1, 2, 3, 4, 5];
+        self.st.selectors.clear();
+        reserve_io(&mut self.st.selectors, n_sel)?;
         for _ in 0..n_sel {
             let mut idx = 0usize;
             while self.br.bits(1)? != 0 {
@@ -250,10 +268,17 @@ impl<R: ByteRead> Bzip2Reader<R> {
             let g = sel_mtf[idx];
             sel_mtf.copy_within(0..idx, 1);
             sel_mtf[0] = g;
-            selectors.push(g);
+            self.st.selectors.push(g);
         }
 
-        let (mut tables, mut lens) = (Vec::with_capacity(n_groups), [0u8; 258]);
+        self.st.tables.clear();
+        if self.st.tables.capacity() < n_groups {
+            self.st
+                .tables
+                .try_reserve(n_groups - self.st.tables.len())
+                .map_err(|_| IoError::OutOfMemory)?;
+        }
+        let mut lens = [0u8; 258];
         for _ in 0..n_groups {
             let mut curr = self.br.bits(5)? as i32;
             for l in &mut lens[..alpha] {
@@ -264,10 +289,11 @@ impl<R: ByteRead> Bzip2Reader<R> {
                 ok_io((1..=MAX_LEN as i32).contains(&curr))?;
                 *l = curr as u8;
             }
-            tables.push(HuffTable::build(&lens[..alpha])?);
+            self.st.tables.push(HuffTable::build(&lens[..alpha])?);
         }
 
         self.st.tt.clear();
+        let (selectors, tables) = (&self.st.selectors, &self.st.tables);
         let (mut unzftab, mut gno, mut gpos, mut cur) =
             ([0u32; 256], 0usize, 50usize, usize::from(selectors[0]));
         let mut next_sym = |br: &mut BitReader<R>| -> Result<u16, IoError> {
@@ -308,7 +334,9 @@ impl<R: ByteRead> Bzip2Reader<R> {
             let ch = mtf[idx];
             mtf.copy_within(0..idx, 1);
             mtf[0] = ch;
-            reserve_io(&mut self.st.tt, 1)?;
+            if self.st.tt.len() == self.st.tt.capacity() {
+                reserve_io(&mut self.st.tt, 1)?;
+            }
             self.st.tt.push(u32::from(ch));
             unzftab[usize::from(ch)] += 1;
             sym = next_sym(&mut self.br)?;
@@ -336,18 +364,12 @@ impl<R: ByteRead> Bzip2Reader<R> {
         while written < dst.len() {
             if st.rle[2] > 0 {
                 let take = usize::from(st.rle[2]).min(dst.len() - written);
-                let next = st
-                    .total_out
-                    .checked_add(take as u64)
-                    .ok_or(IoError::OutOfMemory)?;
-                if st.max_out.is_some_and(|m| next > m) {
-                    return Err(IoError::OutOfMemory);
-                }
+                st.charge_out(take as u64)?;
                 let b = st.rle[0];
                 for slot in &mut dst[written..written + take] {
                     (*slot, st.blk_crc) = (b, crc_byte(st.blk_crc, b));
                 }
-                (st.total_out, written, st.rle[2]) = (next, written + take, st.rle[2] - take as u8);
+                (written, st.rle[2]) = (written + take, st.rle[2] - take as u8);
                 continue;
             }
             if st.rem == 0 {
@@ -363,12 +385,8 @@ impl<R: ByteRead> Bzip2Reader<R> {
             if st.rle[1] == 4 {
                 (st.rle[2], st.rle[1]) = (b, 0);
             } else {
-                let next = st.total_out.checked_add(1).ok_or(IoError::OutOfMemory)?;
-                if st.max_out.is_some_and(|m| next > m) {
-                    return Err(IoError::OutOfMemory);
-                }
-                (dst[written], written, st.total_out, st.blk_crc) =
-                    (b, written + 1, next, crc_byte(st.blk_crc, b));
+                st.charge_out(1)?;
+                (dst[written], written, st.blk_crc) = (b, written + 1, crc_byte(st.blk_crc, b));
                 (st.rle[0], st.rle[1]) = if st.rle[1] > 0 && b == st.rle[0] {
                     (b, st.rle[1] + 1)
                 } else {

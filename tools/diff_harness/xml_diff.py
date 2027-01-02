@@ -405,15 +405,15 @@ def run_xml_suite(env: Env, cases: int, seed: int, extended: bool, repro: ReproR
 
     with tempfile.TemporaryDirectory() as td:
         # 1. Well-formedness, namespaces, malformed mutations
-        wf_cmd = f"{env.stury_bin} check --from xml doc.xml  # vs xmllint --noout --nonet doc.xml"
+        wf_cmd = f"{env.stury_bin} validate --from xml doc.xml  # vs xmllint --noout --nonet doc.xml"
         for cid, data in wf_cases:
-            _check_xml_validity_case(env, xmllint, td, repro, res, cid, "doc.xml", data, ["--noout", "--nonet"], ["check", "--from", "xml"], "wellformed_mismatch", {"doc.xml": data}, wf_cmd)
+            _check_xml_validity_case(env, xmllint, td, repro, res, cid, "doc.xml", data, ["--noout", "--nonet"], ["validate", "--from", "xml"], "wellformed_mismatch", {"doc.xml": data}, wf_cmd)
 
         # 2. Internal DTD (opt-in via --dtd; default XML check refuses DOCTYPE internal subsets)
         for cid, data in _INTERNAL_DTD_CASES:
-            x_ok = _check_xml_validity_case(env, xmllint, td, repro, res, cid, "dtd_int.xml", data, ["--noout", "--nonet", "--valid"], ["check", "--dtd", "--from", "xml"], "internal_dtd_mismatch", {"doc.xml": data})
+            x_ok = _check_xml_validity_case(env, xmllint, td, repro, res, cid, "dtd_int.xml", data, ["--noout", "--nonet", "--valid"], ["validate", "--dtd", "--from", "xml"], "internal_dtd_mismatch", {"doc.xml": data})
             if x_ok:
-                drc, _, derr = run_cli(env.stury_bin, ["check", "--from", "xml", os.path.join(td, "dtd_int.xml")])
+                drc, _, derr = run_cli(env.stury_bin, ["validate", "--from", "xml", os.path.join(td, "dtd_int.xml")])
                 derr_s = derr.decode("utf-8", "replace").strip()
                 if drc != 0 and ("XML DOCTYPE internal subset forbidden" in derr_s or "syntax error in source document" in derr_s):
                     res.note_ledger("default XML check refuses DOCTYPE internal subset without --dtd")
@@ -435,7 +435,7 @@ def run_xml_suite(env: Env, cases: int, seed: int, extended: bool, repro: ReproR
             )
             ext_docs.append((f"ext_rand_{i}", f"<root>{items}</root>".encode("utf-8")))
         for cid, data in ext_docs:
-            _check_xml_validity_case(env, xmllint, td, repro, res, cid, "dtd_ext.xml", data, ["--noout", "--nonet", "--dtdvalid", dtd_path], ["check", "--from", "xml", "--schema", dtd_path], "external_dtd_mismatch", {"ext.dtd": _EXTERNAL_DTD, "doc.xml": data})
+            _check_xml_validity_case(env, xmllint, td, repro, res, cid, "dtd_ext.xml", data, ["--noout", "--nonet", "--dtdvalid", dtd_path], ["validate", "--from", "xml", "--schema", dtd_path], "external_dtd_mismatch", {"ext.dtd": _EXTERNAL_DTD, "doc.xml": data})
 
         # 4. XSD 1.0 (choice, xs:date, targetNamespace + xs:all, scaled)
         xsd_path = os.path.join(td, "order.xsd")
@@ -448,7 +448,7 @@ def run_xml_suite(env: Env, cases: int, seed: int, extended: bool, repro: ReproR
             amt = rng.choice(["0", "50.5", "1001", "-1"])
             xsd_docs.append((f"xsd_rand_{i}", f'<order version="{ver}"><id>{oid}</id><status>{st}</status>{mid}<amount>{amt}</amount></order>'.encode("utf-8")))
         for cid, data in xsd_docs:
-            _check_xml_validity_case(env, xmllint, td, repro, res, cid, "xsd.xml", data, ["--noout", "--nonet", "--schema", xsd_path], ["check", "--from", "xml", "--schema", xsd_path], "xsd_mismatch", {"order.xsd": _XSD_SCHEMA, "doc.xml": data})
+            _check_xml_validity_case(env, xmllint, td, repro, res, cid, "xsd.xml", data, ["--noout", "--nonet", "--schema", xsd_path], ["validate", "--from", "xml", "--schema", xsd_path], "xsd_mismatch", {"order.xsd": _XSD_SCHEMA, "doc.xml": data})
 
         xsd_ns_path = os.path.join(td, "cfg.xsd")
         with open(xsd_ns_path, "wb") as f:
@@ -459,7 +459,7 @@ def run_xml_suite(env: Env, cases: int, seed: int, extended: bool, repro: ReproR
             ("xsd_all_bad_ns", b'<cfg><host>a</host><port>80</port></cfg>'),
             ("xsd_all_bad_port", b'<cfg xmlns="urn:cfg"><host>a</host><port>0</port></cfg>'),
         ]:
-            _check_xml_validity_case(env, xmllint, td, repro, res, cid, "cfg.xml", data, ["--noout", "--nonet", "--schema", xsd_ns_path], ["check", "--from", "xml", "--schema", xsd_ns_path], "xsd_ns_mismatch", {"cfg.xsd": _XSD_ALL_NS_SCHEMA, "cfg.xml": data})
+            _check_xml_validity_case(env, xmllint, td, repro, res, cid, "cfg.xml", data, ["--noout", "--nonet", "--schema", xsd_ns_path], ["validate", "--from", "xml", "--schema", xsd_ns_path], "xsd_ns_mismatch", {"cfg.xsd": _XSD_ALL_NS_SCHEMA, "cfg.xml": data})
 
         # 5. XPath 1.0 (avoid false-failing multi-node xmllint fallback when xmlstarlet is absent)
         xp_path = os.path.join(td, "books.xml")

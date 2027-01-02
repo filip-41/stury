@@ -205,7 +205,7 @@ def main() -> int:
         )
 
     # 4. Arrow PyCapsule export + zero-copy pointer check.
-    sql = "SELECT id, score, active FROM input WHERE active = true"
+    sql = "SELECT id, score, active FROM _ WHERE active = true"
     record(
         "arrow_query_ndjson",
         "stury.query_arrow",

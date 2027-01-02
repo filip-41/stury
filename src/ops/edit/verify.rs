@@ -4,7 +4,7 @@
 #![forbid(unsafe_code)]
 
 use alloc::borrow::Cow;
-use alloc::{string::String, vec, vec::Vec};
+use alloc::{vec, vec::Vec};
 use core::cmp::Ordering;
 
 use crate::model::columnar::hash::{cmp_i64_f64, cmp_u64_f64};
@@ -16,7 +16,7 @@ use crate::model::cst::layout::EditError;
 use crate::model::cst::source::SourceBuf;
 use crate::model::cst::tree::CstTree;
 use crate::model::write::{
-    format_decimal128, write_f64_json_bytes, write_i64_bytes, write_u64_bytes,
+    write_decimal128_bytes, write_f64_json_bytes, write_i64_bytes, write_u64_bytes,
 };
 use crate::model::{Node, NodeKind as NK, NodeRole as NR, TreeTape};
 use crate::ops::edit::{CommitResult, driver_for_format};
@@ -73,17 +73,7 @@ pub fn verify_commit(
     if !cross_spec {
         return Err(EditError::InvalidResult);
     }
-    #[cfg(feature = "fmt-xml")]
-    let expected = if tree.format() == FormatId::Xml && is_json {
-        crate::formats::xml::cst::xml_tape_to_json_bytes(&edited_tape)
-            .map_err(|_| EditError::InvalidResult)?
-    } else {
-        super::write_tape_to_format(&edited_tape, None, effective_format)
-            .map_err(|_| EditError::InvalidResult)?
-            .0
-    };
-    #[cfg(not(feature = "fmt-xml"))]
-    let expected = super::write_tape_to_format(&edited_tape, None, effective_format)
+    let expected = super::write_tape_to_format(&edited_tape, None, tree.format(), effective_format)
         .map_err(|_| EditError::InvalidResult)?
         .0;
     let exp_tree = parse_tree(eff_driver, expected)?;
@@ -101,26 +91,27 @@ enum TapeNum<'a> {
 }
 
 fn extract_tape_num<'a>(tape: &'a TreeTape<'_>, n: Node, k: NK) -> Option<TapeNum<'a>> {
-    let mut b = Vec::new();
     Some(match k {
         NK::Float => TapeNum::Float(f64::from_bits(n.lo())),
         NK::Number => TapeNum::Dec(Cow::Borrowed(tape.raw_bytes(n)?)),
         NK::Int => {
+            let mut b = Vec::new();
             write_i64_bytes(n.lo() as i64, &mut b);
             TapeNum::Dec(Cow::Owned(b))
         }
         NK::Uint => {
+            let mut b = Vec::new();
             write_u64_bytes(n.lo(), &mut b);
             TapeNum::Dec(Cow::Owned(b))
         }
         NK::Decimal64 => {
-            let mut s = String::new();
-            format_decimal128(
+            let mut b = Vec::new();
+            write_decimal128_bytes(
                 i128::from(n.lo() as i64),
                 ((n.n() >> 8) & 0xFF) as i8,
-                &mut s,
+                &mut b,
             );
-            TapeNum::Dec(Cow::Owned(s.into_bytes()))
+            TapeNum::Dec(Cow::Owned(b))
         }
         _ => return None,
     })
@@ -136,25 +127,11 @@ fn dec_eq_f64(raw: &[u8], f: f64) -> bool {
     if digs.is_empty() || neg != f.is_sign_negative() {
         return false;
     }
-    if exp >= 0
-        && (digs.len() as i128).saturating_add(exp) <= 20
-        && let Some(acc) = 10u128.checked_pow(exp as u32).and_then(|p| {
-            digs.iter()
-                .fold(0u128, |a, &d| a * 10 + u128::from(d - b'0'))
-                .checked_mul(p)
-        })
-    {
-        let sv = if neg {
-            (acc as i128).wrapping_neg()
-        } else {
-            acc as i128
+    if let Some(iv) = crate::ops::diff::decimal_to_i64_or_u64(neg, &digs, exp) {
+        return match iv {
+            Ok(i) => cmp_i64_f64(i, f) == Some(Ordering::Equal),
+            Err(u) => cmp_u64_f64(u, f) == Some(Ordering::Equal),
         };
-        if let Ok(i) = i64::try_from(sv) {
-            return cmp_i64_f64(i, f) == Some(Ordering::Equal);
-        }
-        if !neg && let Ok(u) = u64::try_from(acc) {
-            return cmp_u64_f64(u, f) == Some(Ordering::Equal);
-        }
     }
     if !raw.iter().any(|b| matches!(b, b'.' | b'e' | b'E'))
         || exp > 22

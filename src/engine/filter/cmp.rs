@@ -409,7 +409,18 @@ pub(super) fn eval_cmp_vectors<'src>(
         }
     }
 
-    if dialect != EvalDialect::Sql3vl {
+    let is_simple_valid = |c: &ColumnVector<'_>| {
+        c.is_fast_all_valid()
+            && !matches!(
+                c.data,
+                ColumnData::Constant { .. }
+                    | ColumnData::Dictionary { .. }
+                    | ColumnData::Variant(_)
+            )
+    };
+    if dialect != EvalDialect::Sql3vl
+        && (l_err.any_error() || r_err.any_error() || !is_simple_valid(l) || !is_simple_valid(r))
+    {
         for (i, slot) in out.iter_mut().enumerate() {
             if let Some(code) = l_err.code_at(i).or_else(|| r_err.code_at(i)) {
                 ctx.policy.record(i, code)?;

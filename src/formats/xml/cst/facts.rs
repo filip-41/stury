@@ -179,16 +179,19 @@ fn feed_interior_trivia(
 }
 
 fn sync_xml_space_elements(tree: &mut CstTree, elems: &[NodeId], preserve: bool) -> Result<(), EE> {
-    for &elem in elems {
-        let kids: Vec<ChildId> = tree.children_of(elem).to_vec();
-        if kids.len() < 2 {
-            continue;
-        }
-        let open_tag = kids[0].as_node().ok_or(EE::InvalidTarget)?;
-        let close_tag = kids[kids.len() - 1].as_node().ok_or(EE::InvalidTarget)?;
-        let interior = &kids[1..kids.len() - 1];
+    if elems.is_empty() {
+        return Ok(());
+    }
+    BatchEditor::run(tree, |ed| {
+        for &elem in elems {
+            let kids: Vec<ChildId> = ed.tree().children_of(elem).to_vec();
+            if kids.len() < 2 {
+                continue;
+            }
+            let open_tag = kids[0].as_node().ok_or(EE::InvalidTarget)?;
+            let close_tag = kids[kids.len() - 1].as_node().ok_or(EE::InvalidTarget)?;
+            let interior = &kids[1..kids.len() - 1];
 
-        BatchEditor::run(tree, |ed| {
             if preserve {
                 let (mut new_int, mut ws, mut comments) = (
                     Vec::with_capacity(interior.len() + 2),
@@ -295,10 +298,9 @@ fn sync_xml_space_elements(tree: &mut CstTree, elems: &[NodeId], preserve: bool)
                     ed.splice_children(elem, 1..kids.len() - 1, new_int);
                 }
             }
-            Ok(())
-        })?;
-    }
-    Ok(())
+        }
+        Ok(())
+    })
 }
 
 fn commit_with_xml_space(

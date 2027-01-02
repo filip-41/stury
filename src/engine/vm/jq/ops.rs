@@ -1,6 +1,5 @@
 //! Dialect-aware binary, unary, comparison, and exact-equality value operations.
 
-use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::{vec, vec::Vec};
 use core::cmp::Ordering;
@@ -9,7 +8,8 @@ use crate::host::CancelToken;
 use crate::ir::{DialectConfig, ErrorMode, JqBinOp as B, LogicMode, NumMode};
 
 use super::super::exec::{
-    cmp_values_jq, cmp_values_jq_with_work, cmp_values_strict, try_add_numbers, unbox_primitive,
+    VmHashIndex, cmp_values_jq, cmp_values_jq_with_work, cmp_values_strict, shallow_value_hash,
+    try_add_numbers, unbox_primitive,
 };
 use super::super::jq_math::handle_as_f64;
 use super::super::store::{MAX_JSON_DEPTH, VmStore};
@@ -45,20 +45,21 @@ pub(super) fn jq_equal_checked(
 }
 
 #[inline]
-pub(crate) fn jq_equal_with_work(
+fn run_cmp_jq_with_work(
     a: VH,
     b: VH,
     store: &VmStore<'_>,
+    nan_neq: bool,
     work: &mut usize,
     limits: EvalLimits<'_>,
-) -> Result<bool, String> {
+) -> Result<Option<Ordering>, String> {
     let mut total = limits.work_used.map_or(*work, core::cell::Cell::get);
     let res = cmp_values_jq_with_work(
         a,
         b,
         store,
         MAX_JSON_DEPTH,
-        true,
+        nan_neq,
         &mut total,
         limits.max_work,
         limits.cancel,
@@ -67,8 +68,29 @@ pub(crate) fn jq_equal_with_work(
         cell.set(total);
     }
     *work = total;
-    res.map(|o| o == Some(Ordering::Equal))
-        .map_err(String::from)
+    res.map_err(String::from)
+}
+
+#[inline]
+pub(crate) fn cmp_jq_with_work(
+    a: VH,
+    b: VH,
+    store: &VmStore<'_>,
+    work: &mut usize,
+    limits: EvalLimits<'_>,
+) -> Result<Ordering, String> {
+    run_cmp_jq_with_work(a, b, store, false, work, limits).map(|o| o.unwrap_or(Ordering::Equal))
+}
+
+#[inline]
+pub(crate) fn jq_equal_with_work(
+    a: VH,
+    b: VH,
+    store: &VmStore<'_>,
+    work: &mut usize,
+    limits: EvalLimits<'_>,
+) -> Result<bool, String> {
+    run_cmp_jq_with_work(a, b, store, true, work, limits).map(|o| o == Some(Ordering::Equal))
 }
 
 /// Exact jq `==` equality (`NaN != NaN`, `-0.0 == 0`, `bytes != string`).
@@ -201,10 +223,9 @@ pub(crate) fn eval_binop_dialect(
                 return Ok(VH::from_bool(false));
             }
             if rp.tag() == VT::ArenaObj {
-                if let Some(ks) = store.str_ref(&lhs) {
-                    let kb = ks.as_bytes().to_vec();
+                if store.str_ref(&lhs).is_some() {
                     let found = store
-                        .get_object_field(rp.arena_slot().unwrap(), &kb)
+                        .get_object_field_handle(rp.arena_slot().unwrap(), lhs)
                         .is_some();
                     return Ok(VH::from_bool(found));
                 }
@@ -634,25 +655,44 @@ fn eval_jq_sub(
         array_elements(rp, store).unwrap_or_default(),
     );
     let use_hash = a.len().saturating_mul(b.len()) > 4096;
-    let mut buckets: BTreeMap<u64, Vec<VH>> = BTreeMap::new();
-    if use_hash {
-        b.iter().for_each(|&y| {
-            buckets
-                .entry(super::super::exec::shallow_value_hash(y, store))
-                .or_default()
-                .push(y)
-        });
-    }
     let (mut out, mut work) = (Vec::with_capacity(a.len()), 0usize);
+    if use_hash {
+        let mut index = VmHashIndex::with_capacity(b.len());
+        let mut unique: Vec<(VH, u64)> = Vec::with_capacity(b.len());
+        for &y in &b {
+            limits.check_work(&mut work, "array subtraction work budget exceeded")?;
+            let hv = shallow_value_hash(y, store);
+            let (_, inserted) = index.find_or_insert(
+                hv,
+                |i| {
+                    Ok::<bool, String>(
+                        unique[i].1 == hv
+                            && jq_equal_with_work(unique[i].0, y, store, &mut work, limits)?,
+                    )
+                },
+                |i| unique[i].1,
+            )?;
+            if inserted {
+                unique.push((y, hv));
+            }
+        }
+        for x in a {
+            limits.check_work(&mut work, "array subtraction work budget exceeded")?;
+            let hv = shallow_value_hash(x, store);
+            let found = index.find(hv, |i| {
+                Ok::<bool, String>(
+                    unique[i].1 == hv
+                        && jq_equal_with_work(unique[i].0, x, store, &mut work, limits)?,
+                )
+            })?;
+            if found.is_none() {
+                out.push(x);
+            }
+        }
+        return Ok(store.alloc_array(out));
+    }
     'outer: for x in a {
-        let cands = if use_hash {
-            buckets
-                .get(&super::super::exec::shallow_value_hash(x, store))
-                .map_or(&[][..], Vec::as_slice)
-        } else {
-            &b
-        };
-        for &y in cands {
+        for &y in &b {
             limits.check_work(&mut work, "array subtraction work budget exceeded")?;
             if jq_equal_with_work(x, y, store, &mut work, limits)? {
                 continue 'outer;
@@ -727,16 +767,15 @@ pub(crate) fn deep_merge_objects_iter(
         }
         if let Some((kh, rv)) = stack.last_mut().unwrap().1.pop() {
             let cur_obj = stack.last().unwrap().0;
-            let kb = store.str_bytes(&kh).to_vec();
             if rfc7396 && unbox_primitive(rv, store).tag() == VT::Null {
                 stack.last_mut().unwrap().0 =
-                    store.remove_object_field_bytes(cur_obj.arena_slot().unwrap(), &kb);
+                    store.remove_object_field_handle(cur_obj.arena_slot().unwrap(), kh);
                 continue;
             }
             let rvp = promote_container(rv, store)?;
             if rvp.tag() == VT::ArenaObj {
                 let existing = store
-                    .get_object_field(cur_obj.arena_slot().unwrap(), &kb)
+                    .get_object_field_handle(cur_obj.arena_slot().unwrap(), kh)
                     .map(|ev| promote_container(ev, store))
                     .transpose()?;
                 let base_child = match existing {

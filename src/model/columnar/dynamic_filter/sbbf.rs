@@ -151,18 +151,12 @@ pub(crate) struct Sbbf256 {
 
 #[allow(dead_code)]
 impl Sbbf256 {
-    /// Allocates an empty [`Sbbf256`] sized for `expected_ndv` distinct keys (`>= 10 bits/key`).
+    /// Allocates an empty [`Sbbf256`] sized for `expected_ndv` distinct keys (`>= 10 bits/key`)
+    /// in `mode` (`SbbfMode::Internal` or `SbbfMode::Parquet`).
     #[must_use]
-    pub(crate) fn with_ndv(expected_ndv: usize) -> Self {
+    pub(crate) fn with_ndv(expected_ndv: usize, mode: SbbfMode) -> Self {
         let (num_blocks, _) = Self::layout_for_ndv(expected_ndv);
-        Self::from_blocks_with_mode(vec![[0u32; 8]; num_blocks], SbbfMode::Internal)
-    }
-
-    /// Allocates an empty Parquet/STYF-compatible [`Sbbf256`] sized for `expected_ndv` distinct keys.
-    #[must_use]
-    pub(crate) fn with_ndv_parquet(expected_ndv: usize) -> Self {
-        let (num_blocks, _) = Self::layout_for_ndv(expected_ndv);
-        Self::from_blocks_with_mode(vec![[0u32; 8]; num_blocks], SbbfMode::Parquet)
+        Self::from_blocks_with_mode(vec![[0u32; 8]; num_blocks], mode)
     }
 
     /// Allocates an empty Parquet/STYF-compatible [`Sbbf256`] with `num_blocks` rounded up to a
@@ -225,13 +219,6 @@ impl Sbbf256 {
         Some(Self::from_blocks_with_mode(blocks, mode))
     }
 
-    /// Deserializes a Parquet/STYF-compatible SBBF bitset from little-endian bytes.
-    #[inline]
-    #[must_use]
-    pub(crate) fn from_bytes_parquet(bytes: &[u8]) -> Option<Self> {
-        Self::from_bytes(bytes, SbbfMode::Parquet)
-    }
-
     /// Halves this filter in place while the exact SBBF false-positive probability for `ndv`
     /// distinct keys remains `<= target_fpp`, preserving zero false negatives.
     ///
@@ -276,7 +263,7 @@ impl Sbbf256 {
             .clamp(16, MAX_PARTS)
             .min(num_blocks / 4);
         if workers <= 1 || total_n < PAR_MIN || num_parts < 2 {
-            let mut f = Self::with_ndv(total_n);
+            let mut f = Self::with_ndv(total_n, SbbfMode::Internal);
             for &item in items {
                 f.insert_hash(hash_item(item));
             }
@@ -582,7 +569,7 @@ impl Sbbf256 {
                 return Self::from_blocks(blocks);
             }
         }
-        let mut f = Self::with_ndv(total_n);
+        let mut f = Self::with_ndv(total_n, SbbfMode::Internal);
         for w in worker_shards {
             for shard in w {
                 for &h in shard {
@@ -1202,11 +1189,11 @@ mod tests {
             }
         }
 
-        let rt = Sbbf256::from_bytes_parquet(bytes).unwrap();
+        let rt = Sbbf256::from_bytes(bytes, SbbfMode::Parquet).unwrap();
         assert_eq!(rt, f);
-        assert!(Sbbf256::from_bytes_parquet(&[]).is_none());
-        assert!(Sbbf256::from_bytes_parquet(&[0u8; 31]).is_none());
-        assert!(Sbbf256::from_bytes_parquet(&[0u8; 96]).is_none()); // 3 blocks != power of two
+        assert!(Sbbf256::from_bytes(&[], SbbfMode::Parquet).is_none());
+        assert!(Sbbf256::from_bytes(&[0u8; 31], SbbfMode::Parquet).is_none());
+        assert!(Sbbf256::from_bytes(&[0u8; 96], SbbfMode::Parquet).is_none()); // 3 blocks != power of two
 
         // Fold over-provisioned 64-block filter for 120 keys at 1% FPP -> shrinks cleanly with 0 FNs.
         let mut folded = f.clone();

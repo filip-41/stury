@@ -151,12 +151,7 @@ fn alloc_tape_str(tape: &TreeTape<'_>, node: Node, store: &mut VmStore<'_>) -> V
 
 #[inline]
 pub(crate) fn canonical_fact_name(raw: &str) -> &str {
-    match raw.strip_prefix('@').unwrap_or(raw) {
-        "comment_head" | "head_comment" => "comment",
-        "inline_comment" => "comment_inline",
-        "foot_comment" | "footer_comment" => "comment_foot",
-        other => other,
-    }
+    raw.strip_prefix('@').unwrap_or(raw)
 }
 
 #[inline]

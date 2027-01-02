@@ -25,14 +25,14 @@ use crate::ir::{
     BinaryOp, EvalDialect, ExprArena, ExprId, ExprNode, JqProgram, PlanArena, PlanOp, UnaryOp,
     try_lower_arena_conjunct_with,
 };
-use crate::lang::jq::{CompiledJq, JqCompileOptions, compile_jq_with_options};
+use crate::lang::jq::{CompiledJq, JqCompileOptions, compile_jq};
 use crate::model::columnar::{
     BatchSeq, BudgetAccount, BufferBacking, ColumnData, ColumnVector, LogicalType, OwnedBatch,
     ScalarValue, ScanPredicate, StringView, VectorBatch,
 };
 use crate::model::write::{
     JsonSink, WriteError, write_col_row_json, write_f64_json_bytes, write_i64_bytes,
-    write_json_escaped_str, write_u64_bytes,
+    write_quoted_escaped_str_sink, write_u64_bytes,
 };
 use crate::model::{SourceError, SourceErrorKind};
 
@@ -72,13 +72,12 @@ fn parse_json_persistent_to_handle(src: &[u8], store: &mut VmStore<'_>) -> Resul
     let (opts, outer) = (strict_json_opts(), store.chunk_src());
     let (os, ss) = (outer.as_ptr() as usize, bytes.as_ptr() as usize);
     if ss >= os && ss.saturating_add(bytes.len()) <= os + outer.len() {
-        let tape =
-            crate::formats::json::build_with_options(&outer[ss - os..ss - os + bytes.len()], opts)
-                .map_err(|e| format_json_parse_err(bytes, e))?;
+        let tape = crate::formats::json::build(&outer[ss - os..ss - os + bytes.len()], opts)
+            .map_err(|e| format_json_parse_err(bytes, e))?;
         return Ok(VH::from_tree_node(store.attach_inline_tape(tape), 0));
     }
-    let tape = crate::formats::json::build_with_options(bytes, opts)
-        .map_err(|e| format_json_parse_err(bytes, e))?;
+    let tape =
+        crate::formats::json::build(bytes, opts).map_err(|e| format_json_parse_err(bytes, e))?;
     store
         .promote_tape_node_owned(&tape, 0)
         .map_err(String::from)
@@ -99,11 +98,12 @@ impl JsonParseHook for StrictJsonParseHook {
             max_depth: MAX_JSON_DEPTH,
             allow_bom: false,
             allow_trailing: true,
+            ..Default::default()
         };
         while let Some(i) = b[pos..].iter().position(|c| !c.is_ascii_whitespace()) {
             pos += i;
             let mut sink = crate::model::TapeSink::new(&b[pos..]);
-            let Ok(n) = crate::formats::json::parse_with_options(&b[pos..], &mut sink, opts) else {
+            let Ok(n) = crate::formats::json::parse(&b[pos..], &mut sink, opts) else {
                 break;
             };
             let Some(val) = sink
@@ -160,7 +160,7 @@ impl QueryEngine {
         let bytes = src.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(src);
         let opts = strict_json_opts();
         if let Some(h) = store.parse_warm_line_with(bytes, |chunk, lo, hi, sink| {
-            crate::formats::json::parse_with_options(&chunk[lo..hi], sink, opts)
+            crate::formats::json::parse(&chunk[lo..hi], sink, opts)
                 .map_err(|e| format_json_parse_err(bytes, e))
         })? {
             return Ok(h);
@@ -198,7 +198,7 @@ pub(super) fn push_checked_str(dst: &mut String, part: &str, limit: usize) -> Re
 }
 
 pub(super) fn compile_jq_vars(body: &str, vars: &[&str]) -> Result<CompiledJq, String> {
-    compile_jq_with_options(
+    compile_jq(
         body,
         &JqCompileOptions {
             variables: vars,
@@ -679,7 +679,7 @@ fn build_json_prefixes(names: &[String]) -> Vec<Vec<u8>> {
         .map(|(i, name)| {
             let mut p = Vec::with_capacity(name.len() + 4);
             p.push(if i == 0 { b'{' } else { b',' });
-            write_json_escaped_str(name.as_bytes(), false, &mut p);
+            write_quoted_escaped_str_sink(name.as_bytes(), b'"', false, &mut p);
             p.push(b':');
             p
         })
@@ -731,7 +731,7 @@ impl<'a> DirectColReader<'a> {
                 }
             }
             Self::Str(views, bufs) => {
-                write_json_escaped_str(views[phys].as_bytes(bufs), false, out);
+                write_quoted_escaped_str_sink(views[phys].as_bytes(bufs), b'"', false, out);
             }
             Self::Bool(v) => out.extend_from_slice(if v[phys] != 0 { b"true" } else { b"false" }),
             Self::Generic(col) => {
@@ -770,18 +770,50 @@ fn format_batch_json_into(
     if n == 0 || (!is_obj_out && batch.columns.is_empty()) {
         return Ok(None);
     }
-    let readers: Vec<_> = batch
-        .columns
-        .iter()
-        .map(DirectColReader::from_col)
-        .collect();
+    let sel = batch.sel.as_deref();
+    if !is_obj_out {
+        let reader = DirectColReader::from_col(&batch.columns[0]);
+        buf.reserve(n.saturating_mul(20));
+        for r in 0..n {
+            let phys = sel.map_or(r, |s| s[r] as usize);
+            reader.write_row(phys, buf)?;
+            buf.push(b'\n');
+        }
+        let last_phys = sel.map_or(n - 1, |s| s[n - 1] as usize);
+        return Ok(Some(reader.is_truthy(last_phys)));
+    }
+    let col_count = batch.columns.len();
+    let stack_readers: [DirectColReader<'_>; 8];
+    let heap_readers: Vec<DirectColReader<'_>>;
+    let readers: &[DirectColReader<'_>] = if col_count <= 8 {
+        stack_readers = core::array::from_fn(|i| {
+            if i < col_count {
+                DirectColReader::from_col(&batch.columns[i])
+            } else {
+                DirectColReader::I32(&[])
+            }
+        });
+        &stack_readers[..col_count]
+    } else {
+        heap_readers = batch
+            .columns
+            .iter()
+            .map(DirectColReader::from_col)
+            .collect();
+        &heap_readers
+    };
     let padded_prefixes;
-    let pfx: &[Vec<u8>] = if is_obj_out && prefixes.len() < readers.len() {
+    let pfx: &[Vec<u8>] = if prefixes.len() < readers.len() {
         let mut p = prefixes.to_vec();
         for ci in prefixes.len()..readers.len() {
             let mut s = Vec::new();
             s.push(if ci == 0 { b'{' } else { b',' });
-            write_json_escaped_str(alloc::format!("col_{ci}").as_bytes(), false, &mut s);
+            write_quoted_escaped_str_sink(
+                alloc::format!("col_{ci}").as_bytes(),
+                b'"',
+                false,
+                &mut s,
+            );
             s.push(b':');
             p.push(s);
         }
@@ -790,15 +822,11 @@ fn format_batch_json_into(
     } else {
         prefixes
     };
-    let sel = batch.sel.as_deref();
-    let has_absent = is_obj_out
-        && batch
-            .columns
-            .iter()
-            .any(|c| c.absent().is_some_and(|bm| bm.count_valid() > 0));
-    let per_row = if !is_obj_out {
-        20
-    } else if readers.is_empty() {
+    let has_absent = batch
+        .columns
+        .iter()
+        .any(|c| c.absent().is_some_and(|bm| bm.count_valid() > 0));
+    let per_row = if readers.is_empty() {
         3
     } else {
         pfx.iter().map(Vec::len).sum::<usize>() + readers.len().saturating_mul(16) + 2
@@ -806,10 +834,7 @@ fn format_batch_json_into(
     buf.reserve(n.saturating_mul(per_row));
     for r in 0..n {
         let phys = sel.map_or(r, |s| s[r] as usize);
-        if !is_obj_out {
-            readers[0].write_row(phys, buf)?;
-            buf.push(b'\n');
-        } else if readers.is_empty() {
+        if readers.is_empty() {
             buf.extend_from_slice(b"{}\n");
         } else if !has_absent {
             for (reader, p) in readers.iter().zip(pfx) {
@@ -820,7 +845,7 @@ fn format_batch_json_into(
         } else {
             buf.push(b'{');
             let mut first = true;
-            for ((col, reader), p) in batch.columns.iter().zip(&readers).zip(pfx) {
+            for ((col, reader), p) in batch.columns.iter().zip(readers).zip(pfx) {
                 if col.is_absent(phys) {
                     continue;
                 }
@@ -834,8 +859,7 @@ fn format_batch_json_into(
             buf.extend_from_slice(b"}\n");
         }
     }
-    let last_phys = sel.map_or(n - 1, |s| s[n - 1] as usize);
-    Ok(Some(is_obj_out || readers[0].is_truthy(last_phys)))
+    Ok(Some(true))
 }
 
 /// Streaming columnar-to-JSON [`BatchSink`] for fixed-schema hybrid runs, fed in [`BatchSeq`]
@@ -968,6 +992,14 @@ struct RunEnv<'a> {
     clock: &'a dyn Clock,
 }
 
+struct HybridStagePlan<'a> {
+    plan: PlanArena,
+    out_names: Vec<String>,
+    is_obj_out: bool,
+    non_null: &'a [String],
+    tail: Option<&'a JqProgram>,
+}
+
 #[derive(Clone, Copy)]
 struct VmSinkCtx<'a> {
     engine: &'a QueryEngine,
@@ -1053,6 +1085,7 @@ struct JqVmBatchSink<'a> {
     window: Vec<OwnedBatch>,
     first_flushed: bool,
     store: VmStore<'static>,
+    embed_hook: RegistryEmbedHook<'a>,
     col_keys: Vec<VH>,
     last_compactions: u64,
     line_buf: Vec<u8>,
@@ -1073,6 +1106,11 @@ impl<'a> JqVmBatchSink<'a> {
         };
         let store = VmStore::new(b"");
         let last_compactions = store.compactions_run;
+        let embed_hook = RegistryEmbedHook::from_engine(ctx.engine).with_runtime(
+            ctx.cfg,
+            Some(ctx.env.clock),
+            Some(ctx.env.cancel),
+        );
         Self {
             ctx,
             out,
@@ -1080,6 +1118,7 @@ impl<'a> JqVmBatchSink<'a> {
             window: Vec::with_capacity(parallel_window_cap),
             first_flushed: false,
             store,
+            embed_hook,
             col_keys: Vec::new(),
             last_compactions,
             line_buf: Vec::with_capacity(256),
@@ -1091,18 +1130,13 @@ impl<'a> JqVmBatchSink<'a> {
 
     fn eval_serial_batch(&mut self, batch: &OwnedBatch) -> Result<(), EngineError> {
         let c = self.ctx;
-        let mut embed_hook = RegistryEmbedHook::from_engine(c.engine).with_runtime(
-            c.cfg,
-            Some(c.env.clock),
-            Some(c.env.cancel),
-        );
         let mut session = JqSession::new(c.program);
         let vars = params_to_vars(Some(c.engine), &mut self.store);
         let mut hooks = base_hooks(
             vars,
             Some(c.env.clock),
             Some(c.env.cancel),
-            Some(&mut embed_hook),
+            Some(&mut self.embed_hook),
         );
         let (line_buf, out, emitted, last_truthy) = (
             &mut self.line_buf,
@@ -1261,18 +1295,14 @@ impl BatchSink for JqVmBatchSink<'_> {
 }
 
 impl QueryEngine {
-    /// Compiles a jq 1.8.2 filter string (including 3-step compile-time hybrid prefix split).
-    pub fn compile_jq(&self, src: &str) -> Result<CompiledJq, QueryError> {
-        self.compile_jq_with_options(src, &JqCompileOptions::default())
-    }
-
-    /// Compiles a jq 1.8.2 filter string with explicit [`JqCompileOptions`].
-    pub fn compile_jq_with_options(
+    /// Compiles a jq 1.8.2 filter string with explicit [`JqCompileOptions`] (including 3-step
+    /// compile-time hybrid prefix split).
+    pub fn compile_jq(
         &self,
         src: &str,
         opts: &JqCompileOptions<'_>,
     ) -> Result<CompiledJq, QueryError> {
-        compile_jq_with_options(src, opts).map_err(|e| QueryError::Embed(alloc::format!("{e}")))
+        compile_jq(src, opts).map_err(|e| QueryError::Embed(alloc::format!("{e}")))
     }
 
     fn with_embed_hook<R>(
@@ -1368,19 +1398,9 @@ impl QueryEngine {
         })
     }
 
-    /// Evaluates a compiled jq query against a single [`ScalarValue`] input.
-    pub fn eval_jq_scalar(
-        &self,
-        compiled: &CompiledJq,
-        input: &ScalarValue,
-        cfg: JqRunConfig,
-    ) -> JqQueryResult {
-        self.eval_jq_scalar_with_runtime(compiled, input, cfg, None, None)
-    }
-
-    /// Evaluates a compiled jq query against a single [`ScalarValue`] input with explicit
+    /// Evaluates a compiled jq query against a single [`ScalarValue`] input with optional
     /// clock/cancellation hooks and full cross-language embed support.
-    pub fn eval_jq_scalar_with_runtime(
+    pub fn eval_jq_scalar(
         &self,
         compiled: &CompiledJq,
         input: &ScalarValue,
@@ -1400,14 +1420,14 @@ impl QueryEngine {
         filter: &str,
         json_src: &[u8],
     ) -> Result<JqQueryResult, QueryError> {
-        let compiled = self.compile_jq(filter)?;
+        let compiled = self.compile_jq(filter, &JqCompileOptions::default())?;
         let bytes = json_src
             .strip_prefix(&[0xEF, 0xBB, 0xBF])
             .unwrap_or(json_src);
-        let tape = crate::formats::json::build_with_options(bytes, strict_json_opts())
+        let tape = crate::formats::json::build(bytes, strict_json_opts())
             .map_err(|e| QueryError::Embed(alloc::format!("{e}")))?;
         let mut store = VmStore::new(bytes);
-        let tid = store.attach_tape(&tape);
+        let tid = store.attach_tape(&tape, None);
         Ok(self.eval_jq_handle(
             &compiled.program,
             VH::from_tree_node(tid, 0),
@@ -1465,6 +1485,30 @@ impl QueryEngine {
         PipelineGraph::empty(EngineConfig {
             budget_pool: Some(budget),
             ..self.options_ref().engine.clone()
+        })
+    }
+
+    fn build_hybrid_stage_plan<'a>(
+        compiled: &'a CompiledJq,
+        src: &dyn TableSource,
+        src_cols: &[(String, LogicalType)],
+        with_tail: bool,
+    ) -> Option<HybridStagePlan<'a>> {
+        let hybrid = compiled.hybrid.as_ref().filter(|h| {
+            !h.prefix.iterates_root
+                && if with_tail {
+                    h.residual_tail.is_some()
+                } else {
+                    h.residual_tail.is_none() && (h.prefix.has_project() || !src.may_drift_schema())
+                }
+        })?;
+        let (plan, out_names, _, is_obj_out) = hybrid.prefix.build_plan_arena(src_cols)?;
+        Some(HybridStagePlan {
+            plan,
+            out_names,
+            is_obj_out,
+            non_null: hybrid.prefix.non_null_guarded_cols.as_slice(),
+            tail: hybrid.residual_tail.as_ref(),
         })
     }
 
@@ -1584,20 +1628,19 @@ impl QueryEngine {
             });
         }
         let (batches, col_names) = scan_sorted_batches(src, src_cols, exec, cancel)?;
-        if compiled
-            .hybrid
-            .as_ref()
-            .is_some_and(|h| h.prefix.iterates_root)
+        if let Some(res) =
+            self.try_run_iterates_root(compiled, &batches, &col_names, |store, root| {
+                self.eval_jq_handle(
+                    &compiled.program,
+                    root,
+                    store,
+                    cfg,
+                    Some(clock),
+                    Some(cancel),
+                )
+            })
         {
-            let (mut store, root) = batches_to_root_array(&batches, &col_names);
-            return Ok(self.eval_jq_handle(
-                &compiled.program,
-                root,
-                &mut store,
-                cfg,
-                Some(clock),
-                Some(cancel),
-            ));
+            return Ok(res);
         }
         let (exit_code, error) = run_session_over_batches(
             &compiled.program,
@@ -1634,18 +1677,16 @@ impl QueryEngine {
         let (src, src_cols) = self.primary_source_cols(
             "try_query_jq_table_hybrid_into_json requires a registered primary TableSource",
         )?;
-        let Some(hybrid) = compiled.hybrid.as_ref().filter(|h| {
-            !h.prefix.iterates_root
-                && h.residual_tail.is_none()
-                && (h.prefix.has_project() || !src.may_drift_schema())
-        }) else {
-            return Ok(None);
-        };
-        let Some((plan, out_names, _, is_obj_out)) = hybrid.prefix.build_plan_arena(&src_cols)
+        let Some(HybridStagePlan {
+            plan,
+            out_names,
+            is_obj_out,
+            non_null,
+            ..
+        }) = Self::build_hybrid_stage_plan(compiled, src, &src_cols, false)
         else {
             return Ok(None);
         };
-        let non_null = &hybrid.prefix.non_null_guarded_cols;
         let prefixes = if is_obj_out {
             build_json_prefixes(&out_names)
         } else {
@@ -1776,15 +1817,14 @@ impl QueryEngine {
                 }
             };
         }
-        if let Some(hybrid) = compiled
-            .hybrid
-            .as_ref()
-            .filter(|h| !h.prefix.iterates_root && h.residual_tail.is_some())
-            && let Some((plan, out_names, _, is_obj_out)) =
-                hybrid.prefix.build_plan_arena(&src_cols)
+        if let Some(HybridStagePlan {
+            plan,
+            out_names,
+            is_obj_out,
+            non_null,
+            tail: Some(tail),
+        }) = Self::build_hybrid_stage_plan(compiled, src, &src_cols, true)
         {
-            let tail = hybrid.residual_tail.as_ref().unwrap();
-            let non_null = &hybrid.prefix.non_null_guarded_cols;
             if !hybrid_plan_has_drift_risk(src, &plan, non_null) {
                 let mut vm_sink =
                     JqVmBatchSink::new(vm_ctx!(tail, &out_names, is_obj_out, true), out);
@@ -1815,24 +1855,28 @@ impl QueryEngine {
             .is_some_and(|h| h.prefix.iterates_root)
         {
             let (batches, col_names) = scan_sorted_batches(src, src_cols, exec, cancel)?;
-            let (mut store, root) = batches_to_root_array(&batches, &col_names);
-            let mut session = JqSession::new(&compiled.program);
-            let mut hooks = base_hooks(
-                params_to_vars(Some(self), &mut store),
-                Some(clock),
-                Some(cancel),
-                None,
-            );
-            return Ok(self.eval_handle_json(
-                &mut session,
-                root,
-                &mut store,
-                cfg,
-                &mut hooks,
-                cancel,
-                &mut Vec::with_capacity(256),
-                out,
-            ));
+            let outcome = self
+                .try_run_iterates_root(compiled, &batches, &col_names, |store, root| {
+                    let mut session = JqSession::new(&compiled.program);
+                    let mut hooks = base_hooks(
+                        params_to_vars(Some(self), store),
+                        Some(clock),
+                        Some(cancel),
+                        None,
+                    );
+                    self.eval_handle_json(
+                        &mut session,
+                        root,
+                        store,
+                        cfg,
+                        &mut hooks,
+                        cancel,
+                        &mut Vec::with_capacity(256),
+                        out,
+                    )
+                })
+                .expect("iterates_root checked");
+            return Ok(outcome);
         }
         // Pure per-row jq: stream directly through `PipelineGraph`'s `OrderedStream` into
         // `JqVmBatchSink` (bounded memory, instant `BrokenPipe` early exit, parallel windows).
@@ -1853,6 +1897,24 @@ impl QueryEngine {
             JqVmBatchSink::new(vm_ctx!(&compiled.program, &col_names, true, false), out);
         vm_sink.execute_graph(graph.with_output_stage(sid), raw_src.as_ref())?;
         Ok(vm_sink.into_outcome())
+    }
+
+    fn try_run_iterates_root<R>(
+        &self,
+        compiled: &CompiledJq,
+        batches: &[OwnedBatch],
+        col_names: &[String],
+        f: impl FnOnce(&mut VmStore<'_>, VH) -> R,
+    ) -> Option<R> {
+        if !compiled
+            .hybrid
+            .as_ref()
+            .is_some_and(|h| h.prefix.iterates_root)
+        {
+            return None;
+        }
+        let (mut store, root) = batches_to_root_array(batches, col_names);
+        Some(f(&mut store, root))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2224,7 +2286,7 @@ mod tests {
     }
 
     fn run_jq_json(eng: &QueryEngine, expr: &str) -> (JqStreamOutcome, Vec<String>) {
-        let c = eng.compile_jq(expr).unwrap();
+        let c = eng.compile_jq(expr, &JqCompileOptions::default()).unwrap();
         let mut out = Vec::new();
         let oc = eng
             .query_jq_table_into_json(
@@ -2380,7 +2442,9 @@ mod tests {
         let eng = QueryEngine::new().with_primary(spy);
 
         // Filter-only `select(.val > 100)` runs vectorized AND pushes predicate to scan!
-        let c = eng.compile_jq("select(.val > 100)").unwrap();
+        let c = eng
+            .compile_jq("select(.val > 100)", &JqCompileOptions::default())
+            .unwrap();
         let mut out = PipeCapWriter {
             buf: Vec::new(),
             cap: 1 << 20,
@@ -2520,7 +2584,10 @@ mod tests {
     #[test]
     fn jq_vm_parallel_window_active_one_fallback_preserves_all_batches_in_order() {
         let eng = QueryEngine::new();
-        let mut program = eng.compile_jq(".id * 10 + 1").unwrap().program;
+        let mut program = eng
+            .compile_jq(".id * 10 + 1", &JqCompileOptions::default())
+            .unwrap()
+            .program;
         // Clear built-in globals so pure expr exercises `JqVmBatchSink::flush_parallel_window`.
         program.globals.clear();
         let col_names = vec![String::from("id")];
@@ -2593,7 +2660,9 @@ mod tests {
         let eng = QueryEngine::new().with_primary(Arc::new(DriftingSrc(BatchTableSource::new(
             schema, batches,
         ))));
-        let compiled = eng.compile_jq("{id: .id, opt: .opt}").unwrap();
+        let compiled = eng
+            .compile_jq("{id: .id, opt: .opt}", &JqCompileOptions::default())
+            .unwrap();
         let mut out = Vec::new();
         let oc = eng
             .try_query_jq_table_hybrid_into_json(

@@ -710,8 +710,8 @@ impl StagingArena {
         let (has_merged, any_colon) = (!self.merged_attrs.is_empty(), self.any_attr_colon);
         let mut out = TapeOut::new(
             src,
-            src.is_ascii(),
-            self.utf8.is_ascii(),
+            crate::kern::utf8::is_all_ascii(src),
+            crate::kern::utf8::is_all_ascii(&self.utf8),
             self.projected_tape_nodes.min(self.max_nodes),
             self.max_nodes,
             self.max_arena_bytes,
@@ -849,8 +849,8 @@ impl StagingArena {
                     } else {
                         &[]
                     };
-                    let total_attrs =
-                        (base_attrs.len() + extra_attrs.len()).min(u16::MAX as usize) as u16;
+                    let total_attrs = u16::try_from(base_attrs.len() + extra_attrs.len())
+                        .map_err(|_| HtmlError::NodeLimitExceeded)?;
                     let h16 = if ns == Namespace::Html && atom != TagAtom::Other {
                         atom.hash16()
                     } else {
@@ -1037,8 +1037,8 @@ impl<'src> TapeOut<'src> {
                 return Err(HtmlError::NodeLimitExceeded);
             }
         }
-        let is_ascii =
-            (self.src_is_ascii && (!in_arena || self.arena_is_ascii)) || bytes.is_ascii();
+        let is_ascii = (self.src_is_ascii && (!in_arena || self.arena_is_ascii))
+            || crate::kern::utf8::is_all_ascii(bytes);
         let fl = extra_fl | if is_ascii { node_flags::PURE_ASCII } else { 0 };
         let (r, act) = if !in_arena {
             let lo = if ns_id != 0 || h16 != 0 {

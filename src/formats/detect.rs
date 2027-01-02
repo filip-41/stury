@@ -53,6 +53,23 @@ pub enum CompressionKind {
     Brotli,
 }
 
+impl CompressionKind {
+    /// Returns the canonical lowercase identifier for this detected compression wrapper.
+    #[inline]
+    #[must_use]
+    pub const fn canonical_name(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Gzip => "gzip",
+            Self::Zstd => "zstd",
+            Self::Lz4 => "lz4",
+            Self::Bzip2 => "bzip2",
+            Self::Xz => "xz",
+            Self::Brotli => "brotli",
+        }
+    }
+}
+
 /// Detected character encoding or binary payload classification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum TextEncoding {

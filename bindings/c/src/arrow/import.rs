@@ -10,10 +10,7 @@ use stury::model::columnar::{
     VARIANT_EMPTY_METADATA, ValidityBitmap, VariantColumn, VariantMeta,
 };
 
-use super::{ArrowArray, ArrowFfiError, ArrowSchema};
-
-const VARIANT_EXT_NAME_KEY: &str = "ARROW:extension:name";
-const VARIANT_EXT_NAME_VAL: &str = "arrow.parquet.variant";
+use super::{ArrowArray, ArrowFfiError, ArrowSchema, VARIANT_EXT_NAME_KEY, VARIANT_EXT_NAME_VAL};
 
 /// Maximum schema/array nesting depth (`+l`/`+L`/`+s`/dictionary) guarding against stack overflow.
 pub const MAX_ARROW_DEPTH: usize = 128;
@@ -95,9 +92,11 @@ unsafe fn wrap_arrow_buf(
             .ok_or_else(|| ArrowFfiError::Runtime("foreign buffer budget denied".into()))
     } else {
         // SAFETY: Caller guarantees `ptr` is valid for `len <= isize::MAX` readable bytes.
-        Ok(BufferBacking::from_vec(
+        BufferBacking::from_vec(
             unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec(),
-        ))
+            budget,
+        )
+        .ok_or_else(|| ArrowFfiError::Runtime("buffer budget denied".into()))
     }
 }
 
@@ -762,7 +761,7 @@ unsafe fn import_view_bytes(
             // SAFETY: Buffer `2 + bi` is the `bi`-th variadic data buffer.
             let bptr = unsafe { get_buffer(array, 2 + bi)? };
             let backing = if sz_u == 0 {
-                BufferBacking::from_vec(Vec::new())
+                BufferBacking::from_vec(Vec::new(), None).unwrap()
             } else {
                 if bptr.is_null() {
                     return Err(ArrowFfiError::InvalidArgument(format!(

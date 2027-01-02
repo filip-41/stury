@@ -3,6 +3,7 @@
 
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::{format, vec, vec::Vec};
 
@@ -63,8 +64,8 @@ enum PendingBody {
 struct PendingUnit {
     func_id: u32,
     body: PendingBody,
-    parent_scopes: Vec<ScopeFrame>,
-    ctx: UnitCtx,
+    parent_scopes: Rc<[ScopeFrame]>,
+    unit_id: u32,
 }
 
 struct Compiler {
@@ -73,7 +74,8 @@ struct Compiler {
     pending: Vec<PendingUnit>,
     pulled_prelude: BTreeMap<(String, u16), u32>,
     used_prelude: BTreeSet<String>,
-    ctx: UnitCtx,
+    units: Vec<UnitCtx>,
+    cur_unit: u32,
     max_depth: usize,
     rec_depth: usize,
 }
@@ -107,12 +109,13 @@ pub(crate) fn compile_program(
         pending: Vec::new(),
         pulled_prelude: BTreeMap::new(),
         used_prelude: BTreeSet::new(),
-        ctx: UnitCtx {
+        units: vec![UnitCtx {
             file: String::from(file),
             src: String::from(src),
             own_ns: None,
             aliases: Vec::new(),
-        },
+        }],
+        cur_unit: 0,
         max_depth,
         rec_depth: 0,
     };
@@ -134,18 +137,19 @@ pub(crate) fn compile_program(
             .defs
             .insert((ld.qualified_name.clone(), ar), (fid, 0));
     }
-    let root_snap = c.scopes.clone();
+    let root_snap: Rc<[ScopeFrame]> = Rc::from(c.scopes.as_slice());
     for (idx, ld) in linked.defs.iter().enumerate() {
+        let uid = c.push_unit(UnitCtx {
+            file: ld.file.clone(),
+            src: ld.src.clone(),
+            own_ns: ld.own_ns.clone(),
+            aliases: ld.visible_aliases.clone(),
+        });
         c.push_pending_with(
             idx as u32,
             PendingBody::Decl(ld.decl.clone()),
-            root_snap.clone(),
-            UnitCtx {
-                file: ld.file.clone(),
-                src: ld.src.clone(),
-                own_ns: ld.own_ns.clone(),
-                aliases: ld.visible_aliases.clone(),
-            },
+            Rc::clone(&root_snap),
+            uid,
         );
     }
     emit!(c; LoadInput, e(&parsed.body), Ret);
@@ -217,30 +221,50 @@ impl Compiler {
         s
     }
 
+    #[inline]
+    fn cur_ctx(&self) -> &UnitCtx {
+        &self.units[self.cur_unit as usize]
+    }
+    fn push_unit(&mut self, ctx: UnitCtx) -> u32 {
+        let id = self.units.len() as u32;
+        self.units.push(ctx);
+        id
+    }
     fn push_pending_with(
         &mut self,
         func_id: u32,
         body: PendingBody,
-        parent_scopes: Vec<ScopeFrame>,
-        ctx: UnitCtx,
+        parent_scopes: Rc<[ScopeFrame]>,
+        unit_id: u32,
     ) {
         self.pending.push(PendingUnit {
             func_id,
             body,
             parent_scopes,
-            ctx,
+            unit_id,
         });
     }
 
     fn push_pending(&mut self, func_id: u32, body: PendingBody) {
-        let (scopes, ctx) = (self.scopes.clone(), self.ctx.clone());
-        self.push_pending_with(func_id, body, scopes, ctx);
+        let scopes: Rc<[ScopeFrame]> = Rc::from(self.scopes.as_slice());
+        let uid = self.cur_unit;
+        self.push_pending_with(func_id, body, scopes, uid);
     }
 
     #[inline]
     fn emit_lit(&mut self, val: SV) {
         emit!(self; Pop, c(val));
     }
+    #[inline]
+    fn emit_field_builtin(&mut self, bn: &str, path: &[String], extra: Option<SV>) {
+        let has_extra = extra.is_some();
+        if let Some(c) = extra {
+            self.emit_const(c);
+        }
+        self.emit_key_spec(path);
+        self.emit_builtin(bn, 1 + u16::from(has_extra));
+    }
+
     #[inline]
     fn emit_key_spec(&mut self, path: &[String]) {
         self.emit_const(match path {
@@ -261,15 +285,17 @@ impl Compiler {
     }
 
     fn err(&self, off: usize, kind: JqErrorKind, msg: impl Into<String>) -> JqError {
-        JqError::at(&self.ctx.src, &self.ctx.file, off, kind, msg)
+        let ctx = self.cur_ctx();
+        JqError::at(&ctx.src, &ctx.file, off, kind, msg)
     }
 
     fn loc_const(&self, off: usize) -> SV {
-        let (line, _) = line_col_of(&self.ctx.src, off);
+        let ctx = self.cur_ctx();
+        let (line, _) = line_col_of(&ctx.src, off);
         SV::Struct(vec![
             (
                 String::from("file").into_boxed_str(),
-                SV::Utf8(self.ctx.file.clone()),
+                SV::Utf8(ctx.file.clone()),
             ),
             (
                 String::from("line").into_boxed_str(),
@@ -284,7 +310,7 @@ impl Compiler {
             .iter()
             .rev()
             .all(|sc| !(sc.defs.contains_key(&key) || (arity == 0 && sc.params.contains_key(name))))
-            && self.ctx.own_ns.as_ref().is_none_or(|ns| {
+            && self.cur_ctx().own_ns.as_ref().is_none_or(|ns| {
                 !self.scopes[0]
                     .defs
                     .contains_key(&(format!("{ns}::{name}"), arity))
@@ -293,8 +319,8 @@ impl Compiler {
 
     fn compile_pending(&mut self, u: PendingUnit) -> Result<(), JqError> {
         let saved = (
-            core::mem::replace(&mut self.scopes, u.parent_scopes),
-            core::mem::replace(&mut self.ctx, u.ctx),
+            core::mem::replace(&mut self.scopes, u.parent_scopes.to_vec()),
+            core::mem::replace(&mut self.cur_unit, u.unit_id),
         );
         let entry_pc = self.code.len() as u32;
         let mut frame = ScopeFrame::default();
@@ -329,7 +355,7 @@ impl Compiler {
         self.op(Op::FuncRet);
         let m = &mut self.funcs[u.func_id as usize];
         (m.entry_pc, m.num_locals, m.num_accs) = (entry_pc, fin.next_local, fin.next_acc);
-        (self.scopes, self.ctx) = saved;
+        (self.scopes, self.cur_unit) = saved;
         res
     }
 
@@ -345,15 +371,16 @@ impl Compiler {
         let fid = self.reserve_func(name, arity);
         self.pulled_prelude.insert(key, fid);
         self.used_prelude.insert(format!("{name}/{arity}"));
+        let uid = self.push_unit(UnitCtx {
+            file: String::from("<builtin>"),
+            src: String::from(pdef_src),
+            ..UnitCtx::default()
+        });
         self.push_pending_with(
             fid,
             PendingBody::Decl(decl),
-            vec![ScopeFrame::default()],
-            UnitCtx {
-                file: String::from("<builtin>"),
-                src: String::from(pdef_src),
-                ..UnitCtx::default()
-            },
+            Rc::from([ScopeFrame::default()]),
+            uid,
         );
         Ok(Some(fid))
     }
@@ -438,9 +465,17 @@ impl Compiler {
         {
             let base_kid = self.key_consts.len() as u32;
             let mut unique = true;
-            for (i, &k) in keys.iter().enumerate() {
-                unique &= !keys[..i].contains(&k);
-                self.key_consts.push(String::from(k));
+            if keys.len() > 32 {
+                let mut seen = BTreeSet::new();
+                for &k in &keys {
+                    unique &= seen.insert(k);
+                    self.key_consts.push(String::from(k));
+                }
+            } else {
+                for (i, &k) in keys.iter().enumerate() {
+                    unique &= !keys[..i].contains(&k);
+                    self.key_consts.push(String::from(k));
+                }
             }
             return self.emit_paused(|c| {
                 for (idx, ent) in entries.iter().enumerate() {
@@ -772,9 +807,7 @@ impl Compiler {
                     && let Some(path) = extract_field_path(&args[0], None)
                     && let Some(k) = match_top_k_slice(stages[i + 1])
                 {
-                    emit!(self; c(SV::Int64(k)));
-                    self.emit_key_spec(&path);
-                    self.emit_builtin("_sort_field", 2);
+                    self.emit_field_builtin("_sort_field", &path, Some(SV::Int64(k)));
                     i += 2;
                     continue;
                 }
@@ -850,7 +883,7 @@ impl Compiler {
             }
         }
         let gid = self
-            .ctx
+            .cur_ctx()
             .own_ns
             .as_ref()
             .and_then(|ns| self.global_map.get(&format!("{ns}::{name}")).copied())
@@ -859,7 +892,7 @@ impl Compiler {
             self.op_i(Op::LoadGlobal, gid);
             return Ok(());
         }
-        let own_pfx = self.ctx.own_ns.as_ref().map(|ns| format!("{ns}::"));
+        let own_pfx = self.cur_ctx().own_ns.as_ref().map(|ns| format!("{ns}::"));
         let cands = self
             .scopes
             .iter()
@@ -1036,7 +1069,7 @@ impl Compiler {
     ) -> Result<(), JqError> {
         let (arity, ar_u16, depth) = (args.len(), args.len() as u16, self.scopes.len() - 1);
         if let Some((alias, rest)) = name.split_once("::") {
-            for (local, res) in self.ctx.aliases.iter().rev() {
+            for (local, res) in self.cur_ctx().aliases.iter().rev() {
                 if local == alias
                     && let Some(&(fid, _)) =
                         self.scopes[0].defs.get(&(format!("{res}::{rest}"), ar_u16))
@@ -1058,7 +1091,7 @@ impl Compiler {
             }
         }
         if !name.contains("::")
-            && let Some(ref ns) = self.ctx.own_ns
+            && let Some(ref ns) = self.cur_ctx().own_ns
             && let Some(&(fid, _)) = self.scopes[0].defs.get(&(format!("{ns}::{name}"), ar_u16))
         {
             return self.emit_call_def(fid, depth, args, tail);
@@ -1099,11 +1132,7 @@ impl Compiler {
                         "unique_by" => ("_unique_field", None),
                         _ => ("_minmax_field", Some(SV::Bool(name == "max_by"))),
                     };
-                    if let Some(c) = extra.clone() {
-                        self.emit_const(c);
-                    }
-                    self.emit_key_spec(&path);
-                    self.emit_builtin(bn, 1 + u16::from(extra.is_some()));
+                    self.emit_field_builtin(bn, &path, extra);
                     return Ok(());
                 }
             }

@@ -9,7 +9,7 @@ use crate::model::cst::driver::EditStep;
 use crate::model::cst::layout::EditError;
 use crate::model::cst::tree::{ChildId, CstTree, NodeId};
 
-use super::super::block::{SlugDedupTable, derive_hash_seed};
+use super::super::block::{SlugDedupTable, derive_hash_seed, write_slug_bytes};
 use super::super::inline_fast::{InlineScratch, extract_plain_text};
 use super::{
     ITEM_PLAIN, LIST_OL, LIST_UL, MdTarget, SK_CODE_BLOCK, SK_CODE_BODY, SK_CODE_LANG, SK_FM_BODY,
@@ -122,19 +122,43 @@ pub(super) fn first_descendant_of_kind(tree: &CstTree, root: NodeId, kind: SK) -
     nth_descendant_preorder(tree, root, 0, |n| is_kind(tree, n, kind))
 }
 
-fn collect_descendants_preorder(
+fn section_plain_title(
     tree: &CstTree,
-    root: NodeId,
-    mut pred: impl FnMut(NodeId) -> bool,
-) -> Vec<NodeId> {
-    let mut out = Vec::new();
-    visit_descendants_preorder(tree, root, |nid| {
-        if pred(nid) {
-            out.push(nid);
-        }
-        false
-    });
-    out
+    sec: NodeId,
+    raw_buf: &mut Vec<u8>,
+    scratch: &mut Option<InlineScratch>,
+    out: &mut String,
+) {
+    out.clear();
+    let Some(tn) = section_heading_text_node(tree, sec) else {
+        return;
+    };
+    raw_buf.clear();
+    tree.render_subtree_into(tn, raw_buf);
+    let raw = core::str::from_utf8(raw_buf)
+        .map(alloc::borrow::Cow::Borrowed)
+        .unwrap_or_else(|_| String::from_utf8_lossy(raw_buf));
+    let trimmed = raw.trim();
+    if !trimmed.is_empty() {
+        let sc = scratch.get_or_insert_with(InlineScratch::new);
+        extract_plain_text(sc, trimmed, None, None, out);
+    }
+}
+
+#[inline]
+fn base_slug_may_match_key(base: &[u8], key: &[u8]) -> bool {
+    let eff = if base.is_empty() {
+        b"section".as_slice()
+    } else {
+        base
+    };
+    if key == eff {
+        return true;
+    }
+    key.len() > eff.len() + 1
+        && key.starts_with(eff)
+        && key[eff.len()] == b'-'
+        && key[eff.len() + 1..].iter().all(u8::is_ascii_digit)
 }
 
 /// Computes `(NodeId, plain_title, deduped_slug)` for all sections in document preorder.
@@ -142,34 +166,26 @@ fn compute_all_section_slugs(tree: &CstTree) -> Vec<(NodeId, String, String)> {
     let Some(doc) = doc_node(tree) else {
         return Vec::new();
     };
-    let all = collect_descendants_preorder(tree, doc, |n| is_kind(tree, n, SK_SECTION));
+    let mut all = Vec::new();
+    visit_descendants_preorder(tree, doc, |nid| {
+        if is_kind(tree, nid, SK_SECTION) {
+            all.push(nid);
+        }
+        false
+    });
     let seed = derive_hash_seed(0, tree.source().len(), tree.source().as_bytes());
     let mut slugs = SlugDedupTable::new(all.len().max(8), seed);
     let mut scratch: Option<InlineScratch> = None;
+    let mut raw_buf = Vec::new();
     let mut out = Vec::with_capacity(all.len());
     for sec in all {
-        let raw = section_heading_text_node(tree, sec)
-            .map(|tn| node_text_string(tree, tn))
-            .unwrap_or_default();
-        let trimmed = raw.trim();
-        let title = if trimmed.is_empty() {
-            String::new()
-        } else {
-            let sc = scratch.get_or_insert_with(InlineScratch::new);
-            let mut plain = String::with_capacity(trimmed.len());
-            extract_plain_text(sc, trimmed, None, None, &mut plain);
-            plain
-        };
+        let mut title = String::new();
+        section_plain_title(tree, sec, &mut raw_buf, &mut scratch, &mut title);
         let (so, sl) = slugs.intern_title(&title);
         let slug = String::from(slugs.get_str(so, sl));
         out.push((sec, title, slug));
     }
     out
-}
-
-#[inline]
-fn is_descendant_of(tree: &CstTree, node: NodeId, ancestor: NodeId) -> bool {
-    node != ancestor && tree.is_ancestor_of(ancestor, node)
 }
 
 /// Finds a section matching `key` by deduplicated GFM slug or exact/case-insensitive heading title.
@@ -179,15 +195,34 @@ fn find_section_by_slug_or_title(
     key: &str,
     include_siblings_of_first: bool,
 ) -> Option<NodeId> {
-    let all = compute_all_section_slugs(tree);
-    let matches_key =
-        |title: &str, slug: &str| slug == key || title == key || title.eq_ignore_ascii_case(key);
-    // 1. Direct child sections of `scope` in O(1) parent check per section.
     let direct_parent = if is_kind(tree, scope, SK_SECTION) {
         section_body_node(tree, scope).unwrap_or(scope)
     } else {
         scope
     };
+    // Fast path: match a direct child by title without allocating slugs for the whole document,
+    // falling back only if an earlier direct child could match `key` by its deduplicated slug.
+    let mut scratch: Option<InlineScratch> = None;
+    let mut raw_buf = Vec::new();
+    let mut plain_buf = String::new();
+    let mut slug_buf = Vec::new();
+    let mut earlier_may_slug_match = false;
+    for nid in scope_children_of_kind(tree, direct_parent, SK_SECTION) {
+        section_plain_title(tree, nid, &mut raw_buf, &mut scratch, &mut plain_buf);
+        if !earlier_may_slug_match && (plain_buf == key || plain_buf.eq_ignore_ascii_case(key)) {
+            return Some(nid);
+        }
+        if !earlier_may_slug_match {
+            slug_buf.clear();
+            write_slug_bytes(&plain_buf, &mut slug_buf);
+            earlier_may_slug_match = base_slug_may_match_key(&slug_buf, key.as_bytes());
+        }
+    }
+
+    let all = compute_all_section_slugs(tree);
+    let matches_key =
+        |title: &str, slug: &str| slug == key || title == key || title.eq_ignore_ascii_case(key);
+    // 1. Direct child sections of `scope` in O(1) parent check per section.
     for &(nid, ref title, ref slug) in &all {
         if tree.parent_of(nid) == direct_parent && matches_key(title, slug) {
             return Some(nid);
@@ -195,7 +230,7 @@ fn find_section_by_slug_or_title(
     }
     // 2. Any descendant section inside `scope`.
     for &(nid, ref title, ref slug) in &all {
-        if is_descendant_of(tree, nid, scope) && matches_key(title, slug) {
+        if nid != scope && tree.is_ancestor_of(scope, nid) && matches_key(title, slug) {
             return Some(nid);
         }
     }
@@ -280,11 +315,6 @@ fn table_header_col_index(tree: &CstTree, row_nid: NodeId, col_name: &str) -> Op
         }
     }
     None
-}
-
-#[inline]
-fn nth_direct_child_of_kind(tree: &CstTree, scope: NodeId, kind: SK, n: usize) -> Option<NodeId> {
-    scope_children_of_kind(tree, scope, kind).nth(n)
 }
 
 pub(super) fn resolve_single_node_step(
@@ -422,11 +452,13 @@ pub(super) fn resolve_single_node_step(
         (SK_TABLE_HEAD, EditStep::Index(i)) => {
             let row =
                 first_direct_child_of_kind(tree, cur, SK_TABLE_ROW).ok_or(EditError::NotFound)?;
-            nth_direct_child_of_kind(tree, row, SK_TABLE_CELL, i)
+            scope_children_of_kind(tree, row, SK_TABLE_CELL)
+                .nth(i)
                 .map(MdTarget::Node)
                 .ok_or(EditError::NotFound)
         }
-        (SK_TABLE_BODY, EditStep::Index(i)) => nth_direct_child_of_kind(tree, cur, SK_TABLE_ROW, i)
+        (SK_TABLE_BODY, EditStep::Index(i)) => scope_children_of_kind(tree, cur, SK_TABLE_ROW)
+            .nth(i)
             .map(MdTarget::Node)
             .ok_or(EditError::NotFound),
         (SK_TABLE_ROW, EditStep::Key("td" | "th" | "cell")) => {
@@ -436,7 +468,8 @@ pub(super) fn resolve_single_node_step(
         }
         (SK_TABLE_ROW, EditStep::Key(col_name)) => {
             let idx = table_header_col_index(tree, cur, col_name).ok_or(EditError::NotFound)?;
-            nth_direct_child_of_kind(tree, cur, SK_TABLE_CELL, idx)
+            scope_children_of_kind(tree, cur, SK_TABLE_CELL)
+                .nth(idx)
                 .map(MdTarget::Node)
                 .ok_or(EditError::NotFound)
         }

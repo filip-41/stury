@@ -38,7 +38,6 @@ pub use chunk::{
     FIELD_CODE_IDENTIFIERS, FIELD_DOC_TITLE, FIELD_FRONTMATTER_META, FIELD_FRONTMATTER_TAGS,
     FIELD_HEADING_BREADCRUMB, FIELD_LINK_ANCHORS, FIELD_PROSE_BODY, FIELD_SECTION_HEADING,
     FIELD_TABLE_HEADERS_CELLS, MarkdownSectionChunk, chunk_markdown_bytes,
-    chunk_markdown_bytes_with_limit, chunk_markdown_with_index,
 };
 pub use scan::{
     CodeBlockSpan, FrontmatterSpan, HeadingEntry, HeadingStyle, MarkdownIndex, MarkdownStats,
@@ -48,13 +47,12 @@ pub use scan::{
 #[cfg(feature = "__columnar")]
 pub use table::{
     MarkdownMorselSource, MarkdownTableOptions, MarkdownTableResult, MarkdownView,
-    read_markdown_table_batches, read_markdown_table_batches_with_index,
+    read_markdown_table_batches,
 };
 #[cfg(feature = "__columnar")]
 pub use write::MarkdownBatchWriter;
 pub use write::{
-    MarkdownWriteOptions, MarkdownWriter, write_markdown, write_markdown_at,
-    write_markdown_matches, write_markdown_matches_counted,
+    MarkdownWriteOptions, MarkdownWriter, write_markdown, write_markdown_at, write_markdown_matches,
 };
 
 /// Default maximum block/inline nesting depth enforced by [`parse_markdown`].
@@ -246,13 +244,9 @@ impl MarkdownSummary {
     }
 }
 
-/// Parses CommonMark / GFM bytes into a `MARKUP_TREE` [`TreeTape`] and optional [`TreeFacts`].
-pub fn parse_markdown(src: &[u8]) -> Result<(TreeTape<'_>, Option<TreeFacts>), MarkdownError> {
-    parse_markdown_with_options(src, &MarkdownOptions::default(), &NeverCancel)
-}
-
-/// Parses CommonMark / GFM bytes using explicit [`MarkdownOptions`] and [`CancelToken`].
-pub fn parse_markdown_with_options<'src>(
+/// Parses CommonMark / GFM bytes into a `MARKUP_TREE` [`TreeTape`] and optional [`TreeFacts`]
+/// using [`MarkdownOptions`] and [`CancelToken`].
+pub fn parse_markdown<'src>(
     src: &'src [u8],
     opts: &MarkdownOptions,
     cancel: &dyn CancelToken,

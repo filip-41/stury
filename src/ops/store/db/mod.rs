@@ -34,7 +34,7 @@ use crate::host::{
     ByteWrite, CachePadded, CancelToken, InlineExecutor, IoError, NeverCancel, ReadAt, StoreFile,
     StoreLock, StoreVfs, SyncGate, SyncLock, SyncOnceLock, WriteAtByteWrite,
 };
-use crate::io::checksum::xxh64_seed0;
+use crate::io::checksum::xxh64;
 #[cfg(feature = "query-core")]
 use crate::model::columnar::BudgetAccount;
 use crate::model::columnar::{
@@ -55,7 +55,7 @@ use super::manifest::{
 };
 use super::sidx::{
     Bm25fDocInput, MODE_HAS_TERMS, MemSearchDelta, SearchOptions, SidxBuildSpec, SidxReader,
-    SidxWriter, bm25f_merge_hits, tokenize_unique, tokenize_utf8,
+    SidxWriter, bm25f_merge_hits, tokenize_field_tfs, tokenize_unique,
 };
 #[cfg(feature = "query-core")]
 use super::sidx::{CandidateDocs, MemTrigramResult, TrigramQuery};
@@ -63,9 +63,7 @@ use super::vlog::{
     VLogPtr, VLogWriter, compact_live_values, read_vlog_frame_with_len, recover_vlog_tail,
     verify_vlog_file,
 };
-use super::wal::{
-    BlockLogWriter, WalBatchEncoder, WalCommitBatch, WalOp, scan_block_log_with_mode,
-};
+use super::wal::{BlockLogWriter, WalBatchEncoder, WalCommitBatch, WalOp, scan_block_log};
 use super::wire::{
     DEFAULT_WAL_BLOCK_EXP, LeafValue, ROW_OP_DELETE, ROW_OP_PUT, STORAGE_TIER_STY_SEG,
     STORAGE_TIER_TOMBSTONE, STORAGE_TIER_VLOG_INLINE, SUPERBLOCK_FLAG_CLEAN_SHUTDOWN,
@@ -1069,14 +1067,24 @@ impl<'a> StoreRead<'a> {
     }
 }
 
-fn resolve_proj(def: &TableDef, projection: Option<&[usize]>) -> Result<Vec<usize>, DbError> {
+pub(crate) fn validate_proj_cols(
+    num_cols: usize,
+    projection: Option<&[usize]>,
+) -> Result<Vec<usize>, usize> {
     match projection {
-        Some(p) if p.iter().any(|&c| c >= def.columns.len()) => {
-            Err(DbError::InvalidArgument("projection OOB"))
+        Some(p) => {
+            if let Some(&bad) = p.iter().find(|&&c| c >= num_cols) {
+                return Err(bad);
+            }
+            Ok(p.to_vec())
         }
-        Some(p) => Ok(p.to_vec()),
-        None => Ok((0..def.columns.len()).collect()),
+        None => Ok((0..num_cols).collect()),
     }
+}
+
+fn resolve_proj(def: &TableDef, projection: Option<&[usize]>) -> Result<Vec<usize>, DbError> {
+    validate_proj_cols(def.columns.len(), projection)
+        .map_err(|_| DbError::InvalidArgument("projection OOB"))
 }
 
 fn active_indexes(
@@ -1436,10 +1444,9 @@ fn tx_err_to_db(e: TxError) -> DbError {
     }
 }
 fn validate_pk_len(pk: &[ScalarValue], def: &TableDef) -> Result<(), DbError> {
-    ensure!(
-        pk.len() == def.pk_cols.len(),
-        DbError::SchemaMismatch(format!("PK length {} != {}", pk.len(), def.pk_cols.len()))
-    );
+    if pk.len() != def.pk_cols.len() {
+        return Err(read::pk_len_mismatch(pk.len(), def.pk_cols.len()));
+    }
     Ok(())
 }
 pub(crate) fn rows_to_batches(
@@ -1461,7 +1468,7 @@ pub(crate) fn rows_to_batches(
         })
         .collect()
 }
-pub(crate) fn rows_to_owned_batch(
+fn rows_to_owned_batch(
     rows: &[Vec<ScalarValue>],
     schema: &[LogicalType],
 ) -> Result<OwnedBatch, DbError> {

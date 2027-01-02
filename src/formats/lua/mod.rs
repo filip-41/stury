@@ -17,9 +17,7 @@ use crate::model::format::Duplicates;
 
 #[doc(hidden)]
 pub use parse::{LuaNumber, decode_lua_string, parse_lua_number};
-pub use parse::{
-    parse_lua_cst, parse_lua_cst_with_options, project_lua_tape, project_lua_tape_with_options,
-};
+pub use parse::{parse_lua_cst, project_lua_tape};
 pub(crate) use parse::{
     parse_lua_cst_with_options_offset, parse_lua_tape_fast_offset, validate_lua_fast_offset,
 };
@@ -67,6 +65,6 @@ define_kv_format_adapter!(
         max_depth: DEFAULT_MAX_DEPTH,
         max_nodes: 0
     },
-    parse_lua_cst_with_options,
-    project_lua_tape_with_options
+    parse_lua_cst,
+    project_lua_tape
 );

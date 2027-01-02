@@ -9,7 +9,7 @@ use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::formats::json::common::ParseOptions;
-use crate::formats::json::parser::{build_with_tier, validate_with_tier};
+use crate::formats::json::parser::{build, validate};
 use crate::host::parallel::{DisjointBuf, parallel_chunks};
 use crate::host::{CancelToken, Executor};
 use crate::kern::json::{
@@ -370,7 +370,7 @@ pub fn validate_parallel(
     }
     let tier = detect_tier();
     if opts.allow_trailing || src.len() < PAR_MIN_BYTES || exec.parallelism() < PAR_MIN_THREADS {
-        return validate_with_tier(src, tier, opts);
+        return validate(src, opts.with_tier(tier));
     }
     let capped = CappedExec {
         inner: exec,
@@ -400,7 +400,7 @@ pub fn build_parallel<'src>(
     }
     let tier = detect_tier();
     if opts.allow_trailing || src.len() < PAR_MIN_BYTES || exec.parallelism() < PAR_MIN_THREADS {
-        return build_with_tier(src, tier, opts);
+        return build(src, opts.with_tier(tier));
     }
     let capped = CappedExec {
         inner: exec,
@@ -455,7 +455,7 @@ pub fn validate_parallel_with_tier_chunk_and_wave(
         return Err(ParseError::new(0, ParseErrorKind::Cancelled));
     }
     if opts.allow_trailing {
-        return validate_with_tier(src, tier, opts);
+        return validate(src, opts.with_tier(tier));
     }
     par_core::<false>(
         src,
@@ -483,7 +483,7 @@ pub fn build_parallel_with_tier_and_chunk<'src>(
         return Err(ParseError::new(0, ParseErrorKind::Cancelled));
     }
     if opts.allow_trailing {
-        return build_with_tier(src, tier, opts);
+        return build(src, opts.with_tier(tier));
     }
     par_core::<true>(
         src,

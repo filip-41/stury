@@ -658,7 +658,6 @@ impl JqVm<'_, '_, '_, '_, '_> {
     pub(super) fn exec_iter_slow(
         &mut self,
         pc: usize,
-        op: Op,
         opt: bool,
         top: VH,
         top_prov: u32,
@@ -697,10 +696,7 @@ impl JqVm<'_, '_, '_, '_, '_> {
             }
             self.push_val_prov(st.elem, st.elem_prov)?;
             Ok(None)
-        } else if matches!(type_name_of(top, self.store), "array" | "object")
-            || opt
-            || op == Op::Iter
-        {
+        } else if matches!(type_name_of(top, self.store), "array" | "object") || opt {
             Ok(Some((pc, true)))
         } else {
             let npc = self.throw_fmt(|vm| {
@@ -831,20 +827,14 @@ impl JqVm<'_, '_, '_, '_, '_> {
     pub(super) fn exec_builtin(
         &mut self,
         pc: usize,
-        flags: u8,
         arity: usize,
         imm32: u32,
     ) -> Result<Option<(usize, bool)>, JqEvalError> {
-        let by_id = (flags & Op::BUILTIN_BY_ID) != 0;
         if self.prog.dialect == crate::ir::EvalDialect::Sq {
-            return self.exec_sq_builtin(pc, by_id, arity, imm32);
+            return self.exec_sq_builtin(pc, arity, imm32);
         }
-        let Some(bid) = (if by_id {
-            Some(imm32 as u16)
-        } else {
-            Op::jq_builtin_id(self.key_str(imm32))
-        }) else {
-            let msg = alloc::format!("unknown builtin {}/{arity}", self.key_str(imm32));
+        let Ok(bid) = u16::try_from(imm32) else {
+            let msg = alloc::format!("unknown builtin #{imm32}/{arity}");
             return Ok(Some((self.throw_msg(msg)?, false)));
         };
         if matches!(bid, Op::JQ_BI_INPUT | Op::JQ_BI_INPUTS) && arity == 0 {
@@ -905,15 +895,10 @@ impl JqVm<'_, '_, '_, '_, '_> {
     fn exec_sq_builtin(
         &mut self,
         pc: usize,
-        by_id: bool,
         arity: usize,
         imm32: u32,
     ) -> Result<Option<(usize, bool)>, JqEvalError> {
-        let bid = if by_id {
-            Some(imm32 as u16)
-        } else {
-            Op::sq_builtin_id(self.key_str(imm32))
-        };
+        let bid = u16::try_from(imm32).ok();
         if bid == Some(Op::SQ_BI_INPUTS) && arity == 0 && self.hooks.next_input.is_some() {
             return self.exec_sq_inputs(pc);
         }
@@ -939,10 +924,7 @@ impl JqVm<'_, '_, '_, '_, '_> {
                 &mut self.s.uuid_counter,
                 limits,
             ),
-            None => Err(alloc::format!(
-                "unknown sq builtin '{}'",
-                self.key_str(imm32)
-            )),
+            None => Err(alloc::format!("unknown sq builtin #{imm32}")),
         };
         self.s.st.steps = self.s.st.steps.saturating_add(work.get() as u64);
         match out {

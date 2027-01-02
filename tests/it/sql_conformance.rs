@@ -64,7 +64,7 @@ fn end_to_end_csv_parquet_ndjson_and_tree_tape() {
         let eng = QueryEngine::new().with_primary(Arc::new(src));
         assert_rows(
             &eng,
-            "SELECT name, score FROM input WHERE score >= 90 ORDER BY score DESC",
+            "SELECT name, score FROM _ WHERE score >= 90 ORDER BY score DESC",
             &[vec![txt("Alice"), int(95)], vec![txt("Carol"), int(91)]],
         );
     }
@@ -78,7 +78,7 @@ fn end_to_end_csv_parquet_ndjson_and_tree_tape() {
         let eng = QueryEngine::new().with_primary(Arc::new(src));
         assert_rows(
             &eng,
-            "SELECT k, SUM(v) AS total FROM input GROUP BY k ORDER BY k ASC",
+            "SELECT k, SUM(v) AS total FROM _ GROUP BY k ORDER BY k ASC",
             &[vec![txt("a"), dec38(25)], vec![txt("b"), dec38(25)]],
         );
     }
@@ -87,7 +87,8 @@ fn end_to_end_csv_parquet_ndjson_and_tree_tape() {
     #[cfg(feature = "fmt-json")]
     {
         let json = br#"[{"city":"Prague","pop":1350},{"city":"Brno","pop":400}]"#;
-        let tape = stury::formats::json::build(json).unwrap();
+        let tape = stury::formats::json::build(json, stury::formats::json::ParseOptions::default())
+            .unwrap();
         let src = BatchTableSource::from_tree_tape(&tape).unwrap();
         let eng = QueryEngine::new().with_primary(Arc::new(src));
         assert_rows(
@@ -107,7 +108,7 @@ fn end_to_end_csv_parquet_ndjson_and_tree_tape() {
             let reader = Arc::new(stury::host::OwnedReadAt::new(bytes.into()));
             let src = ParquetTableSource::from_read_at(reader).unwrap();
             let eng = QueryEngine::new().with_primary(Arc::new(src));
-            let res = eng.query_sql_serial("SELECT COUNT(*) FROM input").unwrap();
+            let res = eng.query_sql_serial("SELECT COUNT(*) FROM _").unwrap();
             assert_eq!(res.row_count(), 1);
         }
     }
@@ -1595,12 +1596,13 @@ fn recursive_cte_limits_and_stdlib_edge_cases() {
     #[cfg(feature = "fmt-json")]
     {
         let json = br#"[{"k":"a\"b\nc","nested":{"x":42}}]"#;
-        let tape = stury::formats::json::build(json).unwrap();
+        let tape = stury::formats::json::build(json, stury::formats::json::ParseOptions::default())
+            .unwrap();
         let src = BatchTableSource::from_tree_tape(&tape).unwrap();
         let j_eng = QueryEngine::new().with_primary(Arc::new(src));
         assert_rows(
             &j_eng,
-            "SELECT k, nested IS NOT NULL FROM input",
+            "SELECT k, nested IS NOT NULL FROM _",
             &[vec![txt("a\"b\nc"), bval(true)]],
         );
     }
@@ -1714,7 +1716,8 @@ fn unnest_variant_arrays_from_json_handles_empty_null_scalars_and_ordinality() {
         {"id": 4, "tags": "not-an-array"},
         {"id": 5, "tags": [10, "x"]}
     ]"#;
-    let tape = stury::formats::json::build(json).unwrap();
+    let tape =
+        stury::formats::json::build(json, stury::formats::json::ParseOptions::default()).unwrap();
     let src = BatchTableSource::from_tree_tape(&tape).unwrap();
     let eng = QueryEngine::new().with_primary(Arc::new(src));
 
@@ -2031,7 +2034,7 @@ fn parquet_count_star_uses_zero_io_metadata_fast_path() {
     // Reset counter after footer load; metadata-only COUNT(*) must perform 0 additional reads.
     reader.reset();
     let eng = QueryEngine::new().with_primary(Arc::new(src));
-    assert_rows(&eng, "SELECT COUNT(*) FROM input", &[vec![int(8)]]);
+    assert_rows(&eng, "SELECT COUNT(*) FROM _", &[vec![int(8)]]);
     assert_eq!(
         reader.reads(),
         0,
@@ -2041,7 +2044,7 @@ fn parquet_count_star_uses_zero_io_metadata_fast_path() {
     // Column query still reads pages and returns exact filtered sum.
     assert_rows(
         &eng,
-        "SELECT SUM(k) FROM input WHERE k >= 50",
+        "SELECT SUM(k) FROM _ WHERE k >= 50",
         &[vec![ScalarValue::Decimal128 {
             value: 260,
             precision: 38,
@@ -2126,10 +2129,10 @@ fn read_at_csv_ndjson_union_all_and_hash_join_dag_execution() {
             &eng,
             &[
                 (
-                    "SELECT v FROM input WHERE k >= 2 ORDER BY k ASC",
+                    "SELECT v FROM _ WHERE k >= 2 ORDER BY k ASC",
                     vec![vec![txt("b")], vec![txt("c")]],
                 ),
-                ("SELECT COUNT(*) FROM input", vec![vec![int(3)]]),
+                ("SELECT COUNT(*) FROM _", vec![vec![int(3)]]),
             ],
         );
     }
@@ -2491,7 +2494,7 @@ fn using_natural_join_recursive_cte_modifiers_case_insensitive_estimates_and_pro
         let neng = QueryEngine::new().with_primary(src);
         assert_rows(
             &neng,
-            "SELECT id, extra FROM input WHERE tag = 'b'",
+            "SELECT id, extra FROM _ WHERE tag = 'b'",
             &[vec![fval(2.5), txt("ok")]],
         );
     }
@@ -3138,6 +3141,7 @@ fn sort_nan_struct_order_and_decimal_overflow() {
             std::slice::from_ref(&st_batch),
             &[key],
             CmpMode::Sql3vl,
+            None,
             &InlineExecutor,
             &NeverCancel,
         )
@@ -3175,6 +3179,7 @@ fn sort_nan_struct_order_and_decimal_overflow() {
         std::slice::from_ref(&za_batch),
         &[SortKey::asc(0)],
         CmpMode::Sql3vl,
+        None,
         &InlineExecutor,
         &NeverCancel,
     )
@@ -3183,6 +3188,7 @@ fn sort_nan_struct_order_and_decimal_overflow() {
         std::slice::from_ref(&za_batch),
         &[SortKey::asc(0)],
         CmpMode::JqTotalOrder,
+        None,
         &InlineExecutor,
         &NeverCancel,
     )
@@ -3243,6 +3249,7 @@ fn sort_nan_struct_order_and_decimal_overflow() {
         std::slice::from_ref(&f_batch),
         &[SortKey::asc(0)],
         CmpMode::JqTotalOrder,
+        None,
         &InlineExecutor,
         &NeverCancel,
     )
@@ -3668,7 +3675,7 @@ fn deep_cte_chain_diamond_and_huge_max_depth_are_bounded_without_stack_overflow(
     // A deeper CTE chain within MAX_SQL_DEPTH compiles & optimizes cleanly in O(N) time.
     let mut qo_deep = QueryOptions::default();
     qo_deep.sql.max_depth = MAX_SQL_DEPTH;
-    let compiled_deep = stury::lang::sql::compile_sql_with_options(
+    let compiled_deep = stury::lang::sql::compile_sql(
         &make_cte_chain(200),
         &stury::lang::sql::SqlCatalog::default(),
         &qo_deep.sql,
@@ -4204,7 +4211,7 @@ fn sql_per_row_scalar_embeds_all_languages_and_guards() {
                 vec![vec![txt("[1,2]")]],
             ),
             (
-                "SELECT ~sql(~jq(payload){ fromjson | .arr | map({v: .}) }):scalar{ SELECT SUM(v) FROM input } FROM _ WHERE payload IS NOT NULL",
+                "SELECT ~sql(~jq(payload){ fromjson | .arr | map({v: .}) }):scalar{ SELECT SUM(v) FROM _ } FROM _ WHERE payload IS NOT NULL",
                 vec![vec![int(3)]],
             ),
             (
@@ -5152,7 +5159,7 @@ fn generate_series_try_and_dict_agg_edge_cases() {
         "SELECT * FROM generate_series(DATE '2024-01-01', DATE '2024-01-02', -INTERVAL '-2147483648 days')",
     ] {
         assert!(
-            compile_sql(bad_gs, &empty_cat).is_err(),
+            compile_sql(bad_gs, &empty_cat, &Default::default()).is_err(),
             "must reject at bind time: {bad_gs}"
         );
     }
@@ -5432,4 +5439,36 @@ fn sql_current_time_within_group_postfix_pivot_and_pipelined_multi_distinct_cros
             vec![txt("y"), txt("y")],
         ]
     );
+
+    // 6. Scalar subquery ORDER BY prefers inner table column over outer scope,
+    //    while SELECT DISTINCT ORDER BY outer-only column still succeeds.
+    let sub_eng = QueryEngine::new()
+        .with_table(
+            "outer_t",
+            Arc::new(mk_table(
+                [
+                    ("x", LogicalType::Int64),
+                    ("outer_only", LogicalType::Int64),
+                ],
+                &[vec![int(100), int(1)], vec![int(1), int(2)]],
+            )),
+        )
+        .with_table(
+            "inner_t",
+            Arc::new(mk_table(
+                [("x", LogicalType::Int64), ("y", LogicalType::Utf8)],
+                &[vec![int(20), txt("high")], vec![int(5), txt("low")]],
+            )),
+        );
+    assert_rows(
+        &sub_eng,
+        "SELECT outer_t.x, (SELECT y FROM inner_t ORDER BY x LIMIT 1) FROM outer_t ORDER BY outer_t.x",
+        &[vec![int(1), txt("low")], vec![int(100), txt("low")]],
+    );
+    let dist_res = sub_eng
+        .query_sql_serial(
+            "SELECT (SELECT DISTINCT y FROM inner_t ORDER BY outer_only LIMIT 1) FROM outer_t",
+        )
+        .unwrap();
+    assert_eq!(dist_res.rows().len(), 2);
 }

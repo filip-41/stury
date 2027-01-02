@@ -86,8 +86,8 @@ fn need_f64(h: ValueHandle, store: &VmStore<'_>) -> Result<f64, String> {
 }
 
 #[inline]
-fn alloc_pair(store: &mut VmStore<'_>, a: ValueHandle, b: ValueHandle) -> Option<ValueHandle> {
-    Some(store.alloc_array(vec![a, b]))
+fn alloc_pair(store: &mut VmStore<'_>, a: ValueHandle, b: ValueHandle) -> ValueHandle {
+    store.alloc_array(vec![a, b])
 }
 
 #[inline]
@@ -164,27 +164,27 @@ fn eval_math0(
         Op::JQ_BI_Y1 => libm::y1,
         Op::JQ_BI_FREXP => {
             let (m, e) = libm::frexp(need_f64(input, store)?);
-            return Ok(alloc_pair(
+            return Ok(Some(alloc_pair(
                 store,
                 ValueHandle::from_f64(m),
                 ValueHandle::from_i64(i64::from(e)),
-            ));
+            )));
         }
         Op::JQ_BI_MODF => {
             let (frac, intg) = libm::modf(need_f64(input, store)?);
-            return Ok(alloc_pair(
+            return Ok(Some(alloc_pair(
                 store,
                 ValueHandle::from_f64(frac),
                 ValueHandle::from_f64(intg),
-            ));
+            )));
         }
         Op::JQ_BI_LGAMMA_R => {
             let (v, s) = libm::lgamma_r(need_f64(input, store)?);
-            return Ok(alloc_pair(
+            return Ok(Some(alloc_pair(
                 store,
                 ValueHandle::from_f64(v),
                 ValueHandle::from_i64(i64::from(s)),
-            ));
+            )));
         }
         _ => return Ok(None),
     };

@@ -18,7 +18,7 @@ use super::wire::{
     align_up_8, align_up_usize, cap_flags, check_disjoint, checked_subslice, compute_masked_crc,
     decode_varbytes_table, encode_varbytes_table, pad_to_align, push_le, time_unit_from_u8,
     try_reserve_bytes, try_vec, u8_enum, validate_cascade, verify_masked_crc, wire_len_to_usize,
-    wire_record, xxh64_seed0,
+    wire_record, xxh64,
 };
 
 pub(crate) const NUM_SECTIONS: usize = 10;
@@ -586,7 +586,7 @@ impl StyFooter {
             };
         }
         enc_sec!(sec::SCHEMA_COLS, self.schema_cols);
-        let schema_fp = xxh64_seed0(&s_bytes[sec::SCHEMA_COLS]);
+        let schema_fp = xxh64(&s_bytes[sec::SCHEMA_COLS], 0);
         enc_sec!(sec::VARIANT_SHRED, self.variant_shred);
         enc_sec!(sec::STRIPES, self.stripes);
         enc_sec!(sec::COL_CHUNKS, self.col_chunks);
@@ -652,7 +652,7 @@ impl StyFooter {
         Ok(Self {
             header,
             string_pool: StringPool::decode(slices[sec::STRING_POOL], ec(sec::STRING_POOL))?,
-            schema_raw_xxh64: xxh64_seed0(slices[sec::SCHEMA_COLS]),
+            schema_raw_xxh64: xxh64(slices[sec::SCHEMA_COLS], 0),
             schema_cols: dec!(
                 sec::SCHEMA_COLS,
                 MAX_SCHEMA_COLUMNS,

@@ -163,7 +163,7 @@ pub(super) fn eval_agg_builtin(
     let is_nullish = |u: VH| matches!(u.tag(), VT::Null | VT::Absent);
     match id {
         Op::SQ_BI_COUNT => one(VH::from_i64(c.arr(0)?.len() as i64)),
-        Op::SQ_BI_COUNT_DISTINCT | Op::SQ_BI_DISTINCT | Op::SQ_BI_DEDUP => {
+        Op::SQ_BI_COUNT_DISTINCT | Op::SQ_BI_DISTINCT => {
             let drop_null = id == Op::SQ_BI_COUNT_DISTINCT;
             let items = c.arr(0)?;
             let (lim, mut work) = (agg_limits(hooks, limits), 0usize);
@@ -275,10 +275,7 @@ pub(super) fn eval_agg_builtin(
         Op::SQ_BI_SORT => {
             let mut items = c.arr(0)?;
             let u1 = c.u(1);
-            let desc = u1.as_bool() == Some(true)
-                || c.st
-                    .str_ref(&u1)
-                    .is_some_and(|s| matches!(s, "desc" | "descending"));
+            let desc = u1.as_bool() == Some(true) || c.st.str_ref(&u1) == Some("desc");
             items.sort_by(|&a, &b| sq_cmp_sort(a, b, desc, None, c.st));
             c.ao(items)
         }
@@ -451,7 +448,7 @@ fn eval_stats_builtin(
     type StatScalar = fn(&[f64]) -> Option<f64>;
     type StatVec = fn(&[f64]) -> Vec<f64>;
     let f1: Option<StatScalar> = match id {
-        Op::SQ_BI_AVG | Op::SQ_BI_MEAN => Some(stats::mean),
+        Op::SQ_BI_AVG => Some(stats::mean),
         Op::SQ_BI_MEDIAN => Some(stats::median),
         Op::SQ_BI_VARIANCE => Some(|x| stats::variance(x, false)),
         Op::SQ_BI_STDDEV => Some(|x| stats::stddev(x, false)),
@@ -716,13 +713,26 @@ fn eval_wrangle(id: u16, args: &[VH], st: &mut VmStore<'_>) -> Result<VH, String
                 vh_to_arr(args[0], st)?,
                 args.get(1).copied().unwrap_or(VH::NULL),
             );
-            let (mut keys, mut parsed) = (Vec::new(), Vec::with_capacity(items.len()));
+            let seed = st.arena.hash_seed();
+            let mut keys: Vec<String> = Vec::new();
+            let mut key_hashes: Vec<u64> = Vec::new();
+            let mut key_idx = VmHashIndex::with_slots(32);
+            let mut parsed = Vec::with_capacity(items.len());
             for it in items {
                 let es = vh_to_obj(it, st).ok();
                 if let Some(ref e) = es {
                     for (k, _) in e {
-                        if !keys.contains(k) {
+                        let h = hash_bytes(k.as_bytes(), seed);
+                        let (_, inserted) = key_idx
+                            .find_or_insert(
+                                h,
+                                |i| Ok::<bool, core::convert::Infallible>(keys[i] == *k),
+                                |i| key_hashes[i],
+                            )
+                            .unwrap();
+                        if inserted {
                             keys.push(k.clone());
+                            key_hashes.push(h);
                         }
                     }
                 }
@@ -730,12 +740,19 @@ fn eval_wrangle(id: u16, args: &[VH], st: &mut VmStore<'_>) -> Result<VH, String
             }
             for (orig, es) in parsed {
                 out.push(match es {
-                    Some(e) => make_obj(
-                        keys.iter()
-                            .map(|k| (k.clone(), find_entry(&e, k).unwrap_or(def_v)))
-                            .collect(),
-                        st,
-                    ),
+                    Some(e) => {
+                        let mut vals = vec![def_v; keys.len()];
+                        for (k, v) in e {
+                            let h = hash_bytes(k.as_bytes(), seed);
+                            if let Some(ki) = key_idx
+                                .find(h, |i| Ok::<bool, core::convert::Infallible>(keys[i] == k))
+                                .unwrap()
+                            {
+                                vals[ki] = v;
+                            }
+                        }
+                        make_obj(keys.iter().cloned().zip(vals).collect(), st)
+                    }
                     None => orig,
                 });
             }
@@ -769,8 +786,13 @@ fn eval_wrangle(id: u16, args: &[VH], st: &mut VmStore<'_>) -> Result<VH, String
                 vh_str(args[2], st).ok_or_else(|| String::from("pivot col must be string"))?;
             let val_key =
                 vh_str(args[3], st).ok_or_else(|| String::from("pivot val must be string"))?;
-            type PivotGroups = Vec<(Vec<VH>, Vec<(String, VH)>)>;
-            let (mut groups, mut cnames): (PivotGroups, Vec<String>) = (Vec::new(), Vec::new());
+            let seed = st.arena.hash_seed();
+            type PivotGroups = Vec<(Vec<VH>, alloc::collections::BTreeMap<usize, VH>, u64)>;
+            let mut groups: PivotGroups = Vec::new();
+            let mut group_idx = VmHashIndex::with_capacity(items.len());
+            let mut cnames: Vec<String> = Vec::new();
+            let mut cname_hashes: Vec<u64> = Vec::new();
+            let mut cname_idx = VmHashIndex::with_slots(16);
             for row in items {
                 let ivals: Vec<VH> = id_keys
                     .iter()
@@ -779,30 +801,55 @@ fn eval_wrangle(id: u16, args: &[VH], st: &mut VmStore<'_>) -> Result<VH, String
                 let cname = vh_obj_get(row, &col_key, st)
                     .and_then(|v| vh_display(v, st).ok())
                     .unwrap_or_default();
-                if !cnames.contains(&cname) {
-                    cnames.push(cname.clone());
+                let ch = hash_bytes(cname.as_bytes(), seed);
+                let (ci, c_ins) = cname_idx
+                    .find_or_insert(
+                        ch,
+                        |i| Ok::<bool, core::convert::Infallible>(cnames[i] == cname),
+                        |i| cname_hashes[i],
+                    )
+                    .unwrap();
+                if c_ins {
+                    cnames.push(cname);
+                    cname_hashes.push(ch);
                 }
                 let vval = vh_obj_get(row, &val_key, st).unwrap_or(VH::NULL);
-                if let Some(p) = groups
-                    .iter()
-                    .position(|(g, _)| g.iter().zip(&ivals).all(|(&a, &b)| jq_equal(a, b, st)))
-                {
-                    upsert_entry(&mut groups[p].1, cname, vval);
+                let gh = hash_group_key(&ivals, st);
+                let (gi, g_ins) = group_idx
+                    .find_or_insert(
+                        gh,
+                        |i| {
+                            Ok::<bool, core::convert::Infallible>(
+                                groups[i].2 == gh
+                                    && groups[i]
+                                        .0
+                                        .iter()
+                                        .zip(&ivals)
+                                        .all(|(&a, &b)| jq_equal(a, b, st)),
+                            )
+                        },
+                        |i| groups[i].2,
+                    )
+                    .unwrap();
+                if g_ins {
+                    let mut cells = alloc::collections::BTreeMap::new();
+                    cells.insert(ci, vval);
+                    groups.push((ivals, cells, gh));
                 } else {
-                    groups.push((ivals, vec![(cname, vval)]));
+                    groups[gi].1.insert(ci, vval);
                 }
             }
-            for (ivals, es) in groups {
+            for (ivals, es, _) in groups {
+                let mut row_vals = vec![VH::NULL; cnames.len()];
+                for (ci, v) in es {
+                    row_vals[ci] = v;
+                }
                 out.push(make_obj(
                     id_keys
                         .iter()
                         .cloned()
                         .zip(ivals)
-                        .chain(
-                            cnames
-                                .iter()
-                                .map(|cn| (cn.clone(), find_entry(&es, cn).unwrap_or(VH::NULL))),
-                        )
+                        .chain(cnames.iter().cloned().zip(row_vals))
                         .collect(),
                     st,
                 ));

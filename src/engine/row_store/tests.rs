@@ -48,7 +48,7 @@ fn row_block_store_roundtrip_eq_cmp_gather_and_multi_block() {
         let vc = VariantColumn::from_meta_parts(
             VariantMeta::from_shared(meta),
             vvs,
-            BufferBackingList::One(BufferBacking::from_vec(var_arena)),
+            BufferBackingList::One(BufferBacking::from_vec(var_arena, None).unwrap()),
         );
         batch_of(
             vec![
@@ -57,7 +57,9 @@ fn row_block_store_roundtrip_eq_cmp_gather_and_multi_block() {
                     LogicalType::Utf8,
                     ColumnData::StringView {
                         views: svs,
-                        buffers: BufferBackingList::One(BufferBacking::from_vec(str_arena)),
+                        buffers: BufferBackingList::One(
+                            BufferBacking::from_vec(str_arena, None).unwrap(),
+                        ),
                     },
                     Some(valid),
                     Some(Box::new(absent)),

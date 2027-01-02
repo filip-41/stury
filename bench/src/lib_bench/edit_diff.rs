@@ -89,15 +89,28 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
         let b = read_fixture(fixtures_dir, "edit_b.json")?;
         let len = (a.len() + b.len()) as u64;
 
-        let diff_res = stury::diff(&a, &b, FormatId::Json, &DiffOptions::default())
-            .map_err(|e| format!("diff: {e}"))?;
+        let diff_res = stury::diff_formats(
+            &a,
+            FormatId::Json,
+            &b,
+            FormatId::Json,
+            &DiffOptions::default(),
+        )
+        .map_err(|e| format!("diff: {e}"))?;
         let patch_json = diff_res
             .to_json_patch()
             .map_err(|e| format!("to_json_patch: {e}"))?;
 
         let _ = patch_json;
         let entries = vec![measure_lib("stury", Some(stury_ver), len, cfg, || {
-            let res = stury::diff(&a, &b, FormatId::Json, &DiffOptions::default()).expect("diff");
+            let res = stury::diff_formats(
+                &a,
+                FormatId::Json,
+                &b,
+                FormatId::Json,
+                &DiffOptions::default(),
+            )
+            .expect("diff");
             ProbeOutcome::count(res.len() as u64)
         })];
         push_case(
@@ -136,7 +149,9 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
         let html = read_fixture(fixtures_dir, "page_edit_500.html")?;
         let len = html.len() as u64;
         let entries = vec![measure_lib("stury", Some(stury_ver), len, cfg, || {
-            let mut ed = HtmlEditor::parse(&html).expect("html editor parse");
+            let mut ed =
+                HtmlEditor::parse(&html, &stury::formats::html::HtmlParseOptions::default())
+                    .expect("html editor parse");
             let sections = ed.find_elements_by_tag("section");
             let mut updated = 0u64;
             for (i, sec) in sections.iter().enumerate() {
@@ -149,7 +164,7 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
                     updated += 1;
                 }
             }
-            let out = ed.commit_bytes().expect("html commit");
+            let out = ed.commit().expect("html commit").bytes;
             debug_assert!(updated == 100);
             debug_assert!(out.windows(20).any(|w| w == b"data-state=\"updated\""));
             debug_assert!(out.windows(16).any(|w| w == b"<!-- section 1 -"));
@@ -177,14 +192,15 @@ mod tests {
     #[test]
     fn html_edit_preserves_unclosed_li_comments_and_script() {
         let src = b"<!DOCTYPE html><html><body><!-- keep me --><section data-id=\"0\"><h2>Old</h2><ul><li>one<li>two</ul></section><script>if (a < b && c > d) { x = 1; }</script></body></html>";
-        let mut ed = HtmlEditor::parse(src).expect("parse html");
+        let mut ed = HtmlEditor::parse(src, &stury::formats::html::HtmlParseOptions::default())
+            .expect("parse html");
         let secs = ed.find_elements_by_tag("section");
         assert_eq!(secs.len(), 1);
         ed.set_attribute(secs[0], "data-state", "updated")
             .expect("set attr");
         let h2 = ed.find_child_by_tag(secs[0], "h2").expect("find h2");
         ed.set_text(h2, "New").expect("set text");
-        let out = ed.commit_bytes().expect("commit");
+        let out = ed.commit().expect("commit").bytes;
         let s = std::str::from_utf8(&out).expect("utf8");
         assert!(s.contains("data-state=\"updated\""));
         assert!(s.contains("<h2>New</h2>"));

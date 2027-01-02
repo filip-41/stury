@@ -17,7 +17,7 @@ pub(crate) const MAX_RECORD_COLUMNS: usize = 32_768;
 
 /// Returns the body byte length for a SQLite record serial type code.
 #[inline]
-pub fn serial_type_size(st: u64) -> Result<usize, SqliteError> {
+pub(crate) fn serial_type_size(st: u64) -> Result<usize, SqliteError> {
     let bytes: u64 = match st {
         0 | 8 | 9 => 0,
         1 => 1,
@@ -330,7 +330,7 @@ pub(crate) fn parse_record_header(
 }
 
 /// Decodes all columns of a SQLite record payload into `SqliteValue`s.
-pub fn decode_record(
+pub(crate) fn decode_record(
     payload: &[u8],
     encoding: SqliteEncoding,
 ) -> Result<Vec<SqliteValue>, SqliteError> {
@@ -344,7 +344,7 @@ pub fn decode_record(
 
 /// Decodes only columns where `want_col(storage_idx)` is `true` and returns `(storage_idx, value)`
 /// pairs while still strictly validating every serial type and body bound in the record.
-pub fn decode_record_filtered(
+pub(crate) fn decode_record_filtered(
     payload: &[u8],
     encoding: SqliteEncoding,
     want_col: &dyn Fn(usize) -> bool,
@@ -360,7 +360,7 @@ pub fn decode_record_filtered(
 
 /// Validates a SQLite record payload (every serial type, body bound, and text encoding) in a
 /// single streaming pass with zero heap allocations.
-pub fn validate_record(payload: &[u8], encoding: SqliteEncoding) -> Result<(), SqliteError> {
+pub(crate) fn validate_record(payload: &[u8], encoding: SqliteEncoding) -> Result<(), SqliteError> {
     let _ = walk_record_fields(payload, |_, st, s, e| {
         if st >= 13 && (st & 1) == 1 {
             let data = &payload[s..e];

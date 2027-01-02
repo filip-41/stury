@@ -230,8 +230,8 @@ pub struct BtreeCell {
     pub payload: Vec<u8>,
 }
 
-/// Zero-copy borrowed cell yielded by [`BtreeCursor::next_cell_ref`] /
-/// [`OwnedBtreeCursor::next_cell_ref`]. Local-only cells borrow directly from the cached page frame.
+/// Zero-copy borrowed cell yielded by [`BtreeCursor::next_cell_ref`]. Local-only cells borrow
+/// directly from the cached page frame.
 #[derive(Debug, Clone, Copy)]
 pub struct BtreeCellRef<'a> {
     /// Table rowid for table B-tree leaf cells (`None` for index / `WITHOUT ROWID` cells).
@@ -1375,10 +1375,6 @@ impl<R: ReadAt> BtreeCore<R> {
 pub struct BtreeCursor<R: ReadAt> {
     core: BtreeCore<R>,
 }
-
-/// Owned, `'static`-compatible alias of [`BtreeCursor`] for streaming
-/// [`crate::model::columnar::MorselSource`]s.
-pub type OwnedBtreeCursor<R> = BtreeCursor<R>;
 
 impl<R: ReadAt> BtreeCursor<R> {
     /// Opens a streaming B-tree cursor rooted at `root_page`.

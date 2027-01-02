@@ -46,26 +46,18 @@ pub(crate) use par_scan::{
     SUM_ALL_DIGITS, SUM_ALL_SCALAR, SUM_ENDS_SCALAR_0, SUM_ENDS_SCALAR_1, SUM_HAS_BS_OR_CTRL,
     SUM_KL_UTF8_ERR, SUM_QUOTE_PARITY_0, SUM_STARTS_SCALAR_0,
 };
-#[cfg(not(any(
-    all(target_arch = "aarch64", target_feature = "neon", not(test), not(miri)),
-    all(
-        target_arch = "wasm32",
-        target_feature = "simd128",
-        not(test),
-        not(miri)
-    )
-)))]
-pub(crate) use portable::Portable;
-#[cfg(any(
-    all(target_arch = "aarch64", target_feature = "neon", not(test), not(miri)),
-    all(
-        target_arch = "wasm32",
-        target_feature = "simd128",
-        not(test),
-        not(miri)
-    )
-))]
-#[allow(unused_imports)]
+#[cfg_attr(
+    any(
+        all(target_arch = "aarch64", target_feature = "neon", not(test), not(miri)),
+        all(
+            target_arch = "wasm32",
+            target_feature = "simd128",
+            not(test),
+            not(miri)
+        )
+    ),
+    allow(unused_imports)
+)]
 pub(crate) use portable::Portable;
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 pub(crate) use wasm::WasmSimd128;

@@ -28,7 +28,7 @@ use super::proto::{
 pub(crate) const ORC_MAGIC: &[u8; 3] = b"ORC";
 
 /// Maximum permitted nesting depth inside an ORC `Footer.types` schema tree.
-pub(crate) const MAX_ORC_TYPE_DEPTH: usize = 64;
+const MAX_ORC_TYPE_DEPTH: usize = 64;
 
 /// Hard ceiling on decoded rows per single stripe to block OOM amplification from corrupt headers.
 pub(crate) const MAX_STRIPE_ROWS: usize = 67_108_864;
@@ -52,7 +52,7 @@ const ORC_TAIL_PREFETCH_BYTES: usize = 16 * 1024;
 /// Validates and resolves ORC `DECIMAL` `(precision, scale)`:
 /// - If both `precision` and `scale` are omitted, defaults to Hive legacy `(38, 10)`.
 /// - If `precision` is specified and `scale` is omitted, `scale` defaults to `0`.
-pub(crate) fn orc_decimal_params(ty: &OrcType) -> Result<(u8, i8), OrcError> {
+fn orc_decimal_params(ty: &OrcType) -> Result<(u8, i8), OrcError> {
     let (p, s) = match (ty.precision, ty.scale) {
         (None, None) => (38, 10),
         (Some(p), s) => (p, s.unwrap_or(0)),
@@ -127,7 +127,7 @@ pub struct OrcColumnMeta {
 #[derive(Debug, Clone)]
 pub struct OrcFileMeta {
     /// Parsed `PostScript`.
-    pub(crate) postscript: OrcPostScript,
+    pub(super) postscript: OrcPostScript,
     /// Validated `compression_block_size` in bytes.
     pub block_size: usize,
     /// Parsed `Footer`.
@@ -526,14 +526,14 @@ pub(crate) fn stripe_may_match(
     if rows == 0 {
         return false;
     }
+    let col_stats = |col: usize| -> Option<(&OrcColumnMeta, &OrcColumnStats)> {
+        let &file_col = projection.get(col)?;
+        let col_meta = meta.columns.get(file_col)?;
+        let stats = meta.stripe_col_stats(stripe_idx, col_meta.type_id)?;
+        Some((col_meta, stats))
+    };
     for pred in predicates {
-        let Some(&file_col) = projection.get(pred.col) else {
-            continue;
-        };
-        let Some(col_meta) = meta.columns.get(file_col) else {
-            continue;
-        };
-        let Some(stats) = meta.stripe_col_stats(stripe_idx, col_meta.type_id) else {
+        let Some((col_meta, stats)) = col_stats(pred.col) else {
             continue;
         };
         if !col_stats_op_may_match(stats, col_meta, &pred.op) {
@@ -542,13 +542,7 @@ pub(crate) fn stripe_may_match(
     }
     if let Some(filters) = dynamic_filters {
         for df in filters {
-            let Some(&file_col) = projection.get(df.col()) else {
-                continue;
-            };
-            let Some(col_meta) = meta.columns.get(file_col) else {
-                continue;
-            };
-            let Some(stats) = meta.stripe_col_stats(stripe_idx, col_meta.type_id) else {
+            let Some((col_meta, stats)) = col_stats(df.col()) else {
                 continue;
             };
             for pred in df.to_scan_predicates() {
@@ -601,12 +595,6 @@ pub(crate) fn cmp_decimal_strings(a: &str, b: &str) -> Option<core::cmp::Orderin
     Some(if na { mag_ord.reverse() } else { mag_ord })
 }
 
-/// Parses a decimal string (e.g. `"-123.45"`) into scaled `i128` at `target_scale`,
-/// reusing the shared exact base-10 decimal parser.
-pub(crate) fn parse_decimal_scaled(s: &str, target_scale: i8) -> Option<i128> {
-    crate::model::columnar::parse_num::parse_decimal128_exact(s.trim().as_bytes(), 38, target_scale)
-}
-
 fn extract_orc_min_max(
     stats: &OrcColumnStats,
     col: &OrcColumnMeta,
@@ -655,24 +643,27 @@ fn extract_orc_min_max(
                 .decimal_stats
                 .as_ref()
                 .map(|d| {
-                    let lo = d
-                        .minimum
-                        .as_deref()
-                        .and_then(|s| parse_decimal_scaled(s, scale))
-                        .map(|value| ScalarValue::Decimal128 {
+                    let parse_dec = |s: &str| {
+                        crate::model::columnar::parse_num::parse_decimal128_exact(
+                            s.trim().as_bytes(),
+                            38,
+                            scale,
+                        )
+                    };
+                    let lo = d.minimum.as_deref().and_then(parse_dec).map(|value| {
+                        ScalarValue::Decimal128 {
                             value,
                             precision,
                             scale,
-                        });
-                    let hi = d
-                        .maximum
-                        .as_deref()
-                        .and_then(|s| parse_decimal_scaled(s, scale))
-                        .map(|value| ScalarValue::Decimal128 {
+                        }
+                    });
+                    let hi = d.maximum.as_deref().and_then(parse_dec).map(|value| {
+                        ScalarValue::Decimal128 {
                             value,
                             precision,
                             scale,
-                        });
+                        }
+                    });
                     (lo, hi)
                 })
                 .unwrap_or((None, None))

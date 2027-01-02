@@ -43,7 +43,7 @@ msrv:
 
 fmt:
 	cargo fmt --all -- --check
-	@for m in fuzz bindings/python bindings/wasm; do cargo fmt --manifest-path $$m/Cargo.toml -- --check || exit 1; done
+	@for m in fuzz bench bindings/python bindings/wasm; do cargo fmt --manifest-path $$m/Cargo.toml -- --check || exit 1; done
 
 test:
 	cargo test --workspace

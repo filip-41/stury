@@ -451,7 +451,7 @@ fn eval_unary_neg_variant<'src>(
         }
     }
     flush_arena_chunk(&mut owned, &mut buffers, None)?;
-    out_vc.buffers = buffers.into_owned();
+    out_vc.buffers = buffers.into_owned(None).expect("unbounded into_owned");
     Ok(ColumnVector::with_validity_and_absent(
         LogicalType::Variant,
         ColumnData::Variant(Box::new(out_vc)),
@@ -845,7 +845,7 @@ fn eval_utf8_add<'src>(ctx: &mut BinCtx<'_, '_, '_>) -> Result<ColumnVector<'src
         LogicalType::Utf8,
         ColumnData::StringView {
             views,
-            buffers: buffers.into_owned(),
+            buffers: buffers.into_owned(None).expect("unbounded into_owned"),
         },
     ))
 }
@@ -954,7 +954,7 @@ fn eval_variant_arith<'src>(
         }
     }
     flush_arena_chunk(&mut owned, &mut buffers, None)?;
-    out_vc.buffers = buffers.into_owned();
+    out_vc.buffers = buffers.into_owned(None).expect("unbounded into_owned");
     Ok(ctx.finish(LogicalType::Variant, ColumnData::Variant(Box::new(out_vc))))
 }
 

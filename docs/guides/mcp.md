@@ -124,7 +124,7 @@ Errors fall into two categories:
 - **Invalid parameters or blocked paths** (missing required field, unknown tool name, workspace escape, or blocked directory) return a JSON-RPC error object with code `-32602`:
 
   ```json
-  {"jsonrpc":"2.0","id":40,"error":{"code":-32602,"message":"path '../etc/passwd' escapes workspace root '/path/to/repo'"}}
+  {"jsonrpc":"2.0","id":40,"error":{"code":-32602,"message":"path '../etc/passwd' escapes workspace root '<workspace>'"}}
   ```
 
 - **Query compile or runtime errors** (syntax error in a filter, parse error in a file, failed edit) return a normal `result` with `"isError": true` and the diagnostic text in `content[0].text`.
@@ -139,12 +139,12 @@ Errors fall into two categories:
 | --- | --- | --- | --- |
 | `stury_inspect` | `data` or `path` | `format` | `format`, `bytes`, `root_kind`, plus `len` and `keys` for containers |
 | `stury_outline` | `data`, `input`, or `path` | `format`, `table`, `budget_bytes`, `budget_tokens`, `max_depth`, `sample_values`, `path_style` (`jq`, `sq`, `json-pointer`), `output` (`text`, `json`) | Budget-bounded structural outline with exact copyable paths across tree, stream, and columnar formats |
-| `stury_query` | `filter` | `lang`, `data`, `raw`, `path`, `format`, `xpath_ns`, `to` | `results` array (or formatted `output` string if `to` is set) and `cached` |
+| `stury_query` | `filter` | `lang`, `data`, `raw`, `path`, `format`, `params`, `md_view`, `sheet`, `all_sheets`, `xpath_ns`, `to` | `results` array (or formatted `output` string if `to` is set) and `cached` |
 | `stury_validate` | `data` or `path` | `format` | `valid`, `format`, and `error` when invalid |
 | `stury_convert` | `to`, plus `data` or `path` | `from`, `compact`, `sort_keys` | `output`, `from`, `to` |
 | `stury_diff` | `old`/`old_path` and `new`/`new_path` | `format`, `key`, `emit_patch` | `equal`, `ops` array, and `patch` string when `emit_patch: true` |
 
-`stury_query` accepts `lang` values `jq`, `sq`, `sql`, `jsonpath`, `xpath`, or `css`. If `lang` is omitted, it defaults to `jq` (or `defaults.query_lang` from `stury.toml`, when `stury` finds it from the server's current working directory or via `--config FILE`). Pass `xpath_ns` (an object mapping prefix strings to namespace URIs) to bind XML namespaces for `xpath` or `css` queries. Compiled non-SQL queries without custom `xpath_ns` bindings are cached in memory across calls.
+`stury_query` accepts `lang` values `jq`, `sq`, `sql`, `jsonpath`, `xpath`, or `css`. If `lang` is omitted, it defaults to `jq` (or `defaults.query_lang` from `stury.toml`, when `stury` finds it from the server's current working directory or via `--config FILE`). Pass `params` (a JSON object mapping parameter names to values) to bind `$name` in `sql` and `args.<name>` in `sq`, and `xpath_ns` (an object mapping prefix strings to namespace URIs) to bind XML namespaces for `xpath` or `css` queries. In `sql`, queries can also read workspace-jailed files directly via `FROM '<glob>'` and `read_*` / `read_docs(...)` table functions (bounded by `--max-memory` / cumulative file caps) without passing `path`. Compiled non-SQL queries without custom per-request options are cached in memory across calls.
 
 Examples of `tools/call` arguments:
 
@@ -206,12 +206,11 @@ Examples of `tools/call` arguments:
 | --- | --- | --- | --- |
 | `stury_edit` | `data` or `path`, `format` | `filter`, `patch`, `merge_patch`, `sheet`, `create`, `verify`, `edit_anchors` | `in_place`, `dry_run` |
 | `stury_edit_batch` | `files` (paths or per-file edit objects), `format` | `filter`, `patch`, `merge_patch`, `sheet`, `verify_schema`, `verify_schema_path`, `dialect`, `verify_query`, `verify_lang`, `create`, `verify`, `edit_anchors` | `in_place`, `dry_run` |
-| `stury_patch` | `data` or `path`, `format` | `patch`, `merge_patch`, `sheet`, `verify`, `edit_anchors` | `in_place`, `dry_run` |
 | `stury_merge` | `base`/`base_path`, `ours`/`ours_path`, `theirs`/`theirs_path`, `format` | `strategy`, `diff3`, `key` | `in_place`, `dry_run` |
 
 Format coverage:
 
-- `stury_edit`, `stury_edit_batch`, and `stury_patch` preserve comments and untouched formatting across YAML, TOML, JSON, JSONC, JSON5, HCL, XML, HTML, INI, Dotenv, Properties, Lua, Textproto, XLSX, and ODS. On XLSX and ODS workbooks, pass `sheet` (worksheet name or 0-based index) with `filter` or `patch` (`merge_patch` is not supported on spreadsheets).
+- `stury_edit` and `stury_edit_batch` preserve comments and untouched formatting across YAML, TOML, JSON, JSONC, JSON5, HCL, XML, HTML, INI, Dotenv, Properties, Lua, Textproto, XLSX, and ODS. On XLSX and ODS workbooks, pass `sheet` (worksheet name or 0-based index) with `filter` or `patch` (`merge_patch` is not supported on spreadsheets).
 - `stury_edit_batch` stages every file in memory, validates each staged output against optional `verify_schema`/`verify_schema_path` and `verify_query` (`verify_lang` defaults to `jq`), and commits via atomic rename only if every file passes.
 - `stury_merge` performs lossless 3-way merges across text config and markup formats (JSON, JSONC, JSON5, YAML, TOML, HCL, XML, INI, Dotenv, Properties, Lua, Textproto). Valid `strategy` values are `strict` (default), `ours`, `theirs`, and `conflict-markers`.
 
@@ -219,7 +218,7 @@ Examples of `tools/call` arguments:
 
 ```json
 {
-  "name": "stury_patch",
+  "name": "stury_edit",
   "arguments": {
     "path": "config/app.yaml",
     "patch": [
@@ -367,7 +366,7 @@ service:
    }
    ```
 
-When `in_place` is `false` and `dry_run` is `false`, `stury_edit` and `stury_patch` return the full edited text in `output` (except for binary `.xlsx`/`.ods` workbooks, which return a text summary `diff` instead).
+When `in_place` is `false` and `dry_run` is `false`, `stury_edit` returns the full edited text in `output` (except for binary `.xlsx`/`.ods` workbooks, which return a text summary `diff` instead).
 
 ## Workspace security and limits
 
@@ -402,13 +401,13 @@ Paths under `.git`, `.ssh`, `.gnupg`, `.aws`, or `.kube` are always blocked by t
 Desktop clients such as Claude Desktop often start with a minimal `PATH` that omits Homebrew or Cargo directories. Run `which stury` in your terminal and put that full path into the `"command"` field of your client config.
 
 **`'in_place' requires a workspace 'path' parameter`**
-`in_place: true` only works when reading from a workspace file (`path` for `stury_edit`/`stury_patch`, `ours_path` for `stury_merge`), not when passing inline `data` or `ours` text.
+`in_place: true` only works when reading from a workspace file (`path` for `stury_edit`, `ours_path` for `stury_merge`), not when passing inline `data` or `ours` text.
 
 **`Request exceeds --max-request-bytes`**
 Pass a workspace `path` parameter so `stury` reads the file directly from disk (up to 64 MiB by default) rather than sending large document contents inline inside a JSON-RPC request. If you genuinely need larger inline payloads, pass `--max-request-bytes N`.
 
 **YAML edit fails on an anchor or alias**
-By default, `stury_edit` and `stury_patch` refuse to silently unshare YAML anchors or aliases (`&anchor` / `*alias`). Pass `"edit_anchors": true` in the tool arguments if unsharing is intentional.
+By default, `stury_edit` refuses to silently unshare YAML anchors or aliases (`&anchor` / `*alias`). Pass `"edit_anchors": true` in the tool arguments if unsharing is intentional.
 
 **`stury_query` runs `jq` syntax when you wrote `sq`**
 `stury_query` defaults to `jq` unless `stury.toml` sets `query_lang = "sq"` under `[defaults]`. Remember that `stury` discovers `stury.toml` from its current working directory, not from `--baseline-root`, so GUI clients launched outside the repo need `--config /path/to/repo/stury.toml` in `"args"` (or pass `"lang": "sq"` explicitly in the tool call).

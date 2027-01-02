@@ -4,6 +4,8 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
+#[allow(unused_imports)]
+use super::super::BudgetLease;
 use super::super::builders::ChunkPacker;
 use super::super::hash::hash_null_key;
 use super::super::vector;
@@ -60,13 +62,52 @@ fn intern_meta_view_tracked(
     {
         return (StringView::new_outline(m, pos, 0), 0);
     }
-    let idx = buffers.push(BufferBacking::from_vec(m.to_vec()));
+    let idx = buffers.push(BufferBacking::from_vec(m.to_vec(), None).unwrap());
     (StringView::new_outline(m, idx, 0), m.len())
 }
 
 #[inline]
 fn intern_meta_view(meta: &[u8], buffers: &mut BufferBackingList<'static>) -> StringView {
     intern_meta_view_tracked(meta, buffers).0
+}
+
+#[allow(dead_code)]
+#[inline]
+fn intern_meta_view_with_budget(
+    meta: &[u8],
+    buffers: &mut BufferBackingList<'static>,
+    budget: Option<&Arc<dyn BudgetAccount>>,
+) -> Option<StringView> {
+    let m = if meta.is_empty() {
+        &VARIANT_EMPTY_METADATA[..]
+    } else {
+        meta
+    };
+    if let Some(sv) = StringView::try_new_inline(m) {
+        return Some(sv);
+    }
+    if m.len() > i32::MAX as usize {
+        return None;
+    }
+    if let Some(pos) = buffers
+        .as_slice()
+        .iter()
+        .enumerate()
+        .rev()
+        .take(8)
+        .find_map(|(i, b)| (b.as_slice() == m).then_some(i as u32))
+    {
+        return StringView::try_new_outline(m, pos, 0);
+    }
+    if buffers.len() > i32::MAX as usize {
+        return None;
+    }
+    let lease = BudgetLease::try_acquire(budget, m.len())?;
+    let mut owned = Vec::new();
+    owned.try_reserve_exact(m.len()).ok()?;
+    owned.extend_from_slice(m);
+    let idx = buffers.push(lease.into_backing(owned));
+    StringView::try_new_outline(m, idx, 0)
 }
 
 impl VariantMeta {
@@ -177,6 +218,101 @@ impl VariantMeta {
         added.saturating_add(16).saturating_add(m_bytes)
     }
 
+    /// Appends one row's metadata `meta` onto `self` (currently covering `self_rows`), charging
+    /// any newly allocated out-of-line metadata buffer to `budget` via a `Drop`-guarded
+    /// [`crate::model::columnar::TrackedBuf`] so bytes are released automatically when this
+    /// [`VariantMeta`] drops. Returns `false` if `budget` denies the reservation.
+    #[allow(dead_code)]
+    #[inline]
+    #[must_use]
+    pub(crate) fn push_row_meta_with_budget(
+        &mut self,
+        self_rows: usize,
+        meta: &[u8],
+        budget: Option<&Arc<dyn BudgetAccount>>,
+    ) -> bool {
+        if budget.is_none() {
+            self.push_row_meta(self_rows, meta);
+            return true;
+        }
+        let m = if meta.is_empty() {
+            &VARIANT_EMPTY_METADATA[..]
+        } else {
+            meta
+        };
+        if let Self::Shared(a) = &*self
+            && (a.as_ref() == m || m == VARIANT_EMPTY_METADATA)
+        {
+            return true;
+        }
+        self.push_row_meta_with_budget_slow(self_rows, m, budget)
+    }
+
+    #[allow(dead_code)]
+    #[inline(never)]
+    fn push_row_meta_with_budget_slow(
+        &mut self,
+        self_rows: usize,
+        m: &[u8],
+        budget: Option<&Arc<dyn BudgetAccount>>,
+    ) -> bool {
+        if self_rows == 0 {
+            if m.len() <= 12 {
+                *self = Self::from_shared(m);
+                return true;
+            }
+            let mut views = Vec::new();
+            if views.try_reserve(1).is_err() {
+                return false;
+            }
+            let mut buffers = BufferBackingList::Empty;
+            let Some(sv) = intern_meta_view_with_budget(m, &mut buffers, budget) else {
+                return false;
+            };
+            views.push(sv);
+            *self = Self::PerRow { views, buffers };
+            return true;
+        }
+        if let Self::Shared(a) = &*self
+            && a.as_ref() == VARIANT_EMPTY_METADATA
+            && m.len() <= 12
+        {
+            *self = Self::from_shared(m);
+            return true;
+        }
+        let Some((views, buffers)) = self.ensure_per_row_with_budget(self_rows, budget) else {
+            return false;
+        };
+        if views.try_reserve(1).is_err() {
+            return false;
+        }
+        let Some(sv) = intern_meta_view_with_budget(m, buffers, budget) else {
+            return false;
+        };
+        views.push(sv);
+        true
+    }
+
+    #[allow(dead_code)]
+    fn ensure_per_row_with_budget(
+        &mut self,
+        self_rows: usize,
+        budget: Option<&Arc<dyn BudgetAccount>>,
+    ) -> Option<(&mut Vec<StringView>, &mut BufferBackingList<'static>)> {
+        if let Self::Shared(a) = self {
+            let mut buffers = BufferBackingList::Empty;
+            let sv_a = intern_meta_view_with_budget(a, &mut buffers, budget)?;
+            let mut views = Vec::new();
+            views.try_reserve_exact(self_rows.saturating_add(1)).ok()?;
+            views.resize(self_rows, sv_a);
+            *self = Self::PerRow { views, buffers };
+        }
+        match self {
+            Self::PerRow { views, buffers } => Some((views, buffers)),
+            Self::Shared(_) => unreachable!(),
+        }
+    }
+
     fn ensure_per_row_tracked(
         &mut self,
         self_rows: usize,
@@ -247,6 +383,13 @@ impl VariantMeta {
                 .len()
                 .saturating_mul(16)
                 .saturating_add(buffers.untracked_bytes()),
+        }
+    }
+
+    pub(crate) fn tracked_bytes(&self) -> usize {
+        match self {
+            Self::Shared(_) => 0,
+            Self::PerRow { buffers, .. } => buffers.tracked_bytes(),
         }
     }
 }
@@ -411,14 +554,14 @@ impl<'src> VariantColumn<'src> {
 
     /// Converts all borrowed backing buffers into owned `'static` buffers.
     #[must_use]
-    pub fn into_owned_with_budget(
+    pub fn into_owned(
         self,
         budget: Option<&Arc<dyn BudgetAccount>>,
     ) -> Option<VariantColumn<'static>> {
         Some(VariantColumn {
             metadata: self.metadata,
             values: self.values,
-            buffers: self.buffers.into_owned_with_budget(budget)?,
+            buffers: self.buffers.into_owned(budget)?,
         })
     }
 
@@ -524,5 +667,71 @@ mod tests {
         assert_step(&mut m_outline, 0, &outline_a);
         assert!(m_outline.is_shared());
         assert_eq!(m_outline.meta_for_row(0), outline_a.as_slice());
+    }
+
+    #[test]
+    fn variant_meta_push_row_meta_with_budget_releases_on_drop_and_enforces_cap() {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CapAccount {
+            used: AtomicUsize,
+            limit: usize,
+        }
+        impl BudgetAccount for CapAccount {
+            fn try_reserve(&self, bytes: usize) -> bool {
+                self.used
+                    .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |cur| {
+                        cur.checked_add(bytes).filter(|&n| n <= self.limit)
+                    })
+                    .is_ok()
+            }
+            fn release(&self, bytes: usize) {
+                self.used.fetch_sub(bytes, Ordering::AcqRel);
+            }
+            fn budget_limit(&self) -> usize {
+                self.limit
+            }
+        }
+
+        let cap = Arc::new(CapAccount {
+            used: AtomicUsize::new(0),
+            limit: 64,
+        });
+        let acct: Arc<dyn BudgetAccount> = Arc::clone(&cap) as _;
+        let m1 = vec![b'a'; 32];
+        let m2 = vec![b'b'; 32];
+        let m3 = vec![b'c'; 32];
+
+        {
+            let mut vm = VariantMeta::empty();
+            assert!(vm.push_row_meta_with_budget(0, &m1, Some(&acct)));
+            assert_eq!(cap.used.load(Ordering::Acquire), 32);
+            // Duplicate metadata reuses the existing TrackedBuf (0 extra bytes).
+            assert!(vm.push_row_meta_with_budget(1, &m1, Some(&acct)));
+            assert_eq!(cap.used.load(Ordering::Acquire), 32);
+            // Distinct metadata reserves another 32 B -> hits 64 B cap.
+            assert!(vm.push_row_meta_with_budget(2, &m2, Some(&acct)));
+            assert_eq!(cap.used.load(Ordering::Acquire), 64);
+            // Third distinct metadata exceeds cap -> returns false without leaking.
+            assert!(!vm.push_row_meta_with_budget(3, &m3, Some(&acct)));
+            assert_eq!(cap.used.load(Ordering::Acquire), 64);
+            assert_eq!(vm.meta_for_row(0), m1.as_slice());
+            assert_eq!(vm.meta_for_row(1), m1.as_slice());
+            assert_eq!(vm.meta_for_row(2), m2.as_slice());
+
+            // `ColumnVector::tracked_buffer_bytes` includes `VariantMeta::PerRow` tracked buffers.
+            let vc = VariantColumn::from_meta_parts(
+                vm,
+                vec![VariantColumn::null_view(); 3],
+                BufferBackingList::Empty,
+            );
+            let cv = super::super::super::ColumnVector::new(
+                super::super::super::LogicalType::Variant,
+                super::super::super::ColumnData::Variant(alloc::boxed::Box::new(vc)),
+            );
+            assert_eq!(cv.tracked_buffer_bytes(), 64);
+        }
+        // Dropping `VariantMeta` releases every reserved byte back to 0.
+        assert_eq!(cap.used.load(Ordering::Acquire), 0);
     }
 }

@@ -7,10 +7,53 @@ use crate::engine::hash_join::asof_keys::{
 use crate::engine::hash_join::asof_sort::{lsd_radix_sort_16, lsd_radix_sort_32};
 use crate::engine::pipeline::CollectBatchSink;
 use crate::engine::test_util::{
-    CancelAfterN, CancelAfterSink, FlagCancel, batch_of, bm_with_nulls, col_bool, col_f64, col_i32,
-    col_i64, col_i64s, col_scalars, col_u64, make_outline_utf8_col, mk_dict_col, total_rows,
+    CancelAfterN, FlagCancel, batch_of, bm_with_nulls, col_bool, col_f64, col_i32, col_i64,
+    col_i64s, col_scalars, col_u64, make_outline_utf8_col, mk_dict_col, total_rows,
     variant_col_from_scalars,
 };
+
+struct CancelAfterSink {
+    batches: Vec<OwnedBatch>,
+    chunks: usize,
+    cancel_after: usize,
+    flag: Arc<AtomicBool>,
+    retain: bool,
+}
+
+impl CancelAfterSink {
+    fn collecting(cancel_after: usize, flag: Arc<AtomicBool>) -> Self {
+        Self {
+            batches: Vec::new(),
+            chunks: 0,
+            cancel_after,
+            flag,
+            retain: true,
+        }
+    }
+
+    fn counting(cancel_after: usize, flag: Arc<AtomicBool>) -> Self {
+        Self {
+            batches: Vec::new(),
+            chunks: 0,
+            cancel_after,
+            flag,
+            retain: false,
+        }
+    }
+}
+
+impl BatchSink for CancelAfterSink {
+    fn push_batch(&mut self, batch: OwnedBatch) -> Result<(), EngineError> {
+        self.chunks += 1;
+        if self.retain {
+            self.batches.push(batch);
+        }
+        if self.chunks >= self.cancel_after {
+            self.flag.store(true, AtomicOrdering::Release);
+        }
+        Ok(())
+    }
+}
 use crate::host::{InlineExecutor, MemSpillIo, NeverCancel};
 use crate::ir::{AsofSpec, AsofTolerance, ColId, ExprArena, FrameInterval};
 use crate::model::columnar::{DictKeys, TimeUnit, variant_enc};
@@ -1249,7 +1292,7 @@ fn splat_packed_row_variant_inline_outline_and_per_row_meta() {
     let mut vc = VariantColumn::with_capacity(2);
     let _ = vc
         .buffers
-        .push(BufferBacking::from_vec_with_budget(raw_outline.clone(), None).unwrap());
+        .push(BufferBacking::from_vec(raw_outline.clone(), None).unwrap());
     vc.values
         .push(StringView::try_new_inline(&raw_inline).unwrap());
     vc.values.push(StringView::new_outline(&raw_outline, 0, 0));

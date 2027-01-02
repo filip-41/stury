@@ -4,27 +4,15 @@
 use std::borrow::Cow;
 
 use pyo3::prelude::*;
-use pyo3::sync::PyOnceLock;
-use pyo3::types::{PyDict, PyList, PyTuple, PyType};
+use pyo3::types::{PyDict, PyList, PyTuple};
 
-use crate::error::SturySchemaError;
+use crate::error::{SturySchemaError, validation_error_cls};
 
 /// Maximum number of errors retained per validation pass to bound memory on pathological inputs.
 pub const MAX_ERRORS: usize = 100;
 
 /// Maximum UTF-8 byte length kept for each error's `input` preview string.
 const MAX_INPUT_PREVIEW_BYTES: usize = 128;
-
-static MODEL_VALIDATION_ERROR_CLS: PyOnceLock<Py<PyType>> = PyOnceLock::new();
-
-/// Returns the cached `stury._errors.SturyValidationError` Python exception type.
-pub(super) fn validation_error_cls(py: Python<'_>) -> PyResult<&'static Py<PyType>> {
-    MODEL_VALIDATION_ERROR_CLS.get_or_try_init(py, || -> PyResult<Py<PyType>> {
-        let mod_obj = py.import("stury._errors")?;
-        let cls = mod_obj.getattr("SturyValidationError")?;
-        Ok(cls.cast::<PyType>()?.clone().unbind())
-    })
-}
 
 /// One segment in a validation error location path.
 #[derive(Debug, Clone, PartialEq, Eq)]

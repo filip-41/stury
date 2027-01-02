@@ -32,7 +32,7 @@ use super::super::unwrap_dict_type;
 use super::probe::{eval_residual_3vl, materialize_join_chunk};
 
 /// Maximum integer key span eligible for [`JoinTableKind::PerfectArray`] (`1 << 20`).
-pub(crate) const PERFECT_ARRAY_MAX_SPAN: u64 = 1_048_576;
+const PERFECT_ARRAY_MAX_SPAN: u64 = 1_048_576;
 
 /// Compile-time 2,048-entry 16-bit Bloom tag lookup table (`4` set bits per entry, ~0.56% FPR).
 const TAG_LUT: [u16; 2048] = {
@@ -1367,6 +1367,43 @@ fn batch_flat_key_i64(b: &VectorBatch<'_>, kc: usize, phys: usize) -> i64 {
     }
 }
 
+fn parallel_radix_scatter_batches<S: Send>(
+    batches: &[&VectorBatch<'_>],
+    exec: &dyn Executor,
+    cancel: Option<&dyn CancelToken>,
+    init: impl Fn() -> S + Sync,
+    scatter: impl Fn(&mut S, usize, &VectorBatch<'_>) + Sync,
+) -> Result<Vec<S>, EngineError> {
+    let workers = exec.parallelism().min(batches.len()).max(1);
+    let next_b = AtomicUsize::new(0);
+    let aborted = AtomicBool::new(false);
+    let slots: Vec<SyncLock<Option<S>>> = (0..workers).map(|_| SyncLock::new(None)).collect();
+    exec.run_parallel(workers, &|wid, _| {
+        let mut state = init();
+        loop {
+            if aborted.load(AtomicOrdering::Acquire)
+                || cancel.is_some_and(CancelToken::is_cancelled)
+            {
+                aborted.store(true, AtomicOrdering::Release);
+                return;
+            }
+            let bi = next_b.fetch_add(1, AtomicOrdering::Relaxed);
+            if bi >= batches.len() {
+                break;
+            }
+            let b = batches[bi];
+            if !b.is_empty() {
+                scatter(&mut state, bi, b);
+            }
+        }
+        slots[wid].with(|dst| *dst = Some(state));
+    });
+    if aborted.load(AtomicOrdering::Acquire) || cancel.is_some_and(CancelToken::is_cancelled) {
+        return Err(EngineError::Cancelled);
+    }
+    Ok(slots.into_iter().filter_map(SyncLock::into_inner).collect())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_inline_radix_or_seq<P: Copy + Send + Sync>(
     batches: &[&VectorBatch<'_>],
@@ -1388,39 +1425,18 @@ fn build_inline_radix_or_seq<P: Copy + Send + Sync>(
         && total_rows >= 16_384
     {
         let workers = ex.parallelism().min(batches.len()).max(1);
-        let next_b = AtomicUsize::new(0);
-        let aborted = AtomicBool::new(false);
         let per = (total_rows / workers) / RADIX_PARTS + 32;
-        type PairSlot<P> = SyncLock<Option<RadixBuckets<(i64, P)>>>;
-        let slots: Vec<PairSlot<P>> = (0..workers).map(|_| SyncLock::new(None)).collect();
-        ex.run_parallel(workers, &|wid, _| {
-            let mut parts: RadixBuckets<(i64, P)> =
-                (0..RADIX_PARTS).map(|_| Vec::with_capacity(per)).collect();
-            loop {
-                if aborted.load(AtomicOrdering::Acquire)
-                    || cancel.is_some_and(CancelToken::is_cancelled)
-                {
-                    aborted.store(true, AtomicOrdering::Release);
-                    return;
-                }
-                let bi = next_b.fetch_add(1, AtomicOrdering::Relaxed);
-                if bi >= batches.len() {
-                    break;
-                }
-                let b = batches[bi];
-                if !b.is_empty() {
-                    scatter_batch(b, &mut |it| {
-                        parts[(it.hash >> RADIX_SHIFT) as usize].push(it);
-                    });
-                }
-            }
-            slots[wid].with(|dst| *dst = Some(parts));
-        });
-        if aborted.load(AtomicOrdering::Acquire) || cancel.is_some_and(CancelToken::is_cancelled) {
-            return Err(EngineError::Cancelled);
-        }
-        let worker_parts: Vec<RadixBuckets<(i64, P)>> =
-            slots.into_iter().filter_map(SyncLock::into_inner).collect();
+        let worker_parts: Vec<RadixBuckets<(i64, P)>> = parallel_radix_scatter_batches(
+            batches,
+            ex,
+            cancel,
+            || (0..RADIX_PARTS).map(|_| Vec::with_capacity(per)).collect(),
+            |parts: &mut RadixBuckets<(i64, P)>, _, b| {
+                scatter_batch(b, &mut |it| {
+                    parts[(it.hash >> RADIX_SHIFT) as usize].push(it);
+                });
+            },
+        )?;
         return Ok(finalize_unchained_radix(
             &worker_parts,
             total_rows,
@@ -1471,15 +1487,25 @@ impl<T> DfBounds<T> {
     }
 
     #[inline]
-    fn push_exact(&mut self, val: T, eq: impl Fn(&T, &T) -> bool) {
+    fn push_exact_with<V>(
+        &mut self,
+        val: V,
+        eq: impl Fn(&T, &V) -> bool,
+        to_owned: impl FnOnce(V) -> T,
+    ) {
         if self.keep_exact && !self.exact.iter().any(|x| eq(x, &val)) {
             if self.exact.len() >= TIER1_MAX_KEYS {
                 self.keep_exact = false;
                 self.exact.clear();
             } else {
-                self.exact.push(val);
+                self.exact.push(to_owned(val));
             }
         }
+    }
+
+    #[inline]
+    fn push_exact(&mut self, val: T, eq: impl Fn(&T, &T) -> bool) {
+        self.push_exact_with(val, eq, |v| v);
     }
 
     fn merge_by(
@@ -1533,14 +1559,8 @@ impl StrDfSummary {
         if self.0.max_v.as_deref().is_none_or(|m| bytes > m) {
             self.0.max_v = Some(bytes.to_vec());
         }
-        if self.0.keep_exact && !self.0.exact.iter().any(|x| x.as_slice() == bytes) {
-            if self.0.exact.len() >= TIER1_MAX_KEYS {
-                self.0.keep_exact = false;
-                self.0.exact.clear();
-            } else {
-                self.0.exact.push(bytes.to_vec());
-            }
-        }
+        self.0
+            .push_exact_with(bytes, |a, b| a.as_slice() == *b, <[u8]>::to_vec);
     }
 
     fn merge(&mut self, other: Self) {
@@ -2182,52 +2202,34 @@ impl JoinHashTable {
             && n_rows >= 16_384
         {
             let workers = ex.parallelism().min(batches.len()).max(1);
-            let next_b = AtomicUsize::new(0);
-            let aborted = AtomicBool::new(false);
             let per = (n_rows / workers) / RADIX_PARTS + 32;
-            type StrWorkerOut = (RadixBuckets<StrKeyEntry>, Vec<RowId>, StrDfSummary);
-            let slots: Vec<SyncLock<Option<StrWorkerOut>>> =
-                (0..workers).map(|_| SyncLock::new(None)).collect();
-            ex.run_parallel(workers, &|wid, _| {
-                let mut parts: RadixBuckets<StrKeyEntry> =
-                    (0..RADIX_PARTS).map(|_| Vec::with_capacity(per)).collect();
-                let mut local_nulls = Vec::new();
-                let mut local_df = StrDfSummary::new(build_dynamic_filter);
-                loop {
-                    if aborted.load(AtomicOrdering::Acquire)
-                        || cancel.is_some_and(CancelToken::is_cancelled)
-                    {
-                        aborted.store(true, AtomicOrdering::Release);
-                        return;
-                    }
-                    let bi = next_b.fetch_add(1, AtomicOrdering::Relaxed);
-                    if bi >= batches.len() {
-                        break;
-                    }
-                    let b = batches[bi];
-                    if !b.is_empty() {
-                        scatter_one(b, bases[bi], &mut local_df, &mut local_nulls, &mut |it| {
-                            parts[(it.hash >> RADIX_SHIFT) as usize].push(it);
-                        });
-                    }
-                }
-                slots[wid].with(|dst| *dst = Some((parts, local_nulls, local_df)));
-            });
-            if aborted.load(AtomicOrdering::Acquire)
-                || cancel.is_some_and(CancelToken::is_cancelled)
-            {
-                return Err(EngineError::Cancelled);
-            }
-            let mut worker_parts = Vec::with_capacity(workers);
+            let results = parallel_radix_scatter_batches(
+                batches,
+                ex,
+                cancel,
+                || {
+                    (
+                        (0..RADIX_PARTS)
+                            .map(|_| Vec::with_capacity(per))
+                            .collect::<RadixBuckets<StrKeyEntry>>(),
+                        Vec::new(),
+                        StrDfSummary::new(build_dynamic_filter),
+                    )
+                },
+                |(parts, local_nulls, local_df), bi, b| {
+                    scatter_one(b, bases[bi], local_df, local_nulls, &mut |it| {
+                        parts[(it.hash >> RADIX_SHIFT) as usize].push(it);
+                    });
+                },
+            )?;
+            let mut worker_parts = Vec::with_capacity(results.len());
             let mut all_nulls = Vec::new();
             let mut merged_df = StrDfSummary::new(build_dynamic_filter);
-            for slot in slots {
-                if let Some((parts, nulls, df)) = slot.into_inner() {
-                    worker_parts.push(parts);
-                    all_nulls.extend(nulls);
-                    if build_dynamic_filter {
-                        merged_df.merge(df);
-                    }
+            for (parts, nulls, df) in results {
+                worker_parts.push(parts);
+                all_nulls.extend(nulls);
+                if build_dynamic_filter {
+                    merged_df.merge(df);
                 }
             }
             let total_non_null = n_rows - all_nulls.len();

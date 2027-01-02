@@ -214,11 +214,9 @@ impl SlotCol {
     fn bytes_at(&self, slot: usize) -> &[u8] {
         match &self.kind {
             SlotKind::Bytes { views, arena, .. } => {
-                let sv = views[slot];
+                let sv = &views[slot];
                 if let Some(inl) = sv.inline_bytes() {
-                    // `inline_bytes` borrows from local `sv`; read from `views[slot]` instead.
-                    let _ = inl;
-                    views[slot].inline_bytes().unwrap()
+                    inl
                 } else {
                     let off = sv.offset().unwrap_or(0) as usize;
                     &arena[off..off + sv.len()]
@@ -1824,7 +1822,7 @@ impl TopKCollector {
 
     /// Emits the final sorted `<= limit` rows as [`OwnedBatch`]es, tracking newly allocated
     /// string backing buffers against `budget` when provided.
-    pub(crate) fn finish_with_budget(
+    pub fn finish(
         self,
         budget: Option<&Arc<dyn BudgetAccount>>,
     ) -> Result<Vec<OwnedBatch>, EngineError> {
@@ -1842,11 +1840,6 @@ impl TopKCollector {
         drop(store);
         drop(res);
         Ok(out_batches)
-    }
-
-    /// Emits the final sorted `<= limit` rows as [`OwnedBatch`]es.
-    pub fn finish(self) -> Result<Vec<OwnedBatch>, EngineError> {
-        self.finish_with_budget(None)
     }
 }
 
@@ -1875,7 +1868,7 @@ pub fn topk_batches(
     for b in batches {
         collector.push_batch(b)?;
     }
-    collector.finish()
+    collector.finish(None)
 }
 
 #[cfg(test)]
@@ -2113,7 +2106,7 @@ mod tests {
             if expect_heap {
                 assert_heap_root_gt_child1(&c);
             }
-            let out = c.finish().unwrap();
+            let out = c.finish(None).unwrap();
             assert_eq!((out.len(), out[0].len()), (1, want.len()));
             for (row, &(wk, wch)) in want.iter().enumerate() {
                 assert_eq!(
@@ -2226,7 +2219,7 @@ mod tests {
             0,
         );
         c_utf8.push_batch(&dict_batch).unwrap();
-        let dict_out = c_utf8.finish().unwrap();
+        let dict_out = c_utf8.finish(None).unwrap();
         assert_eq!(
             (
                 dict_out[0].len(),
@@ -2335,7 +2328,7 @@ mod tests {
                 && store_bytes + output_buf_bytes > tight_limit
         );
         assert_eq!(
-            c_tight.finish_with_budget(Some(&tight_acct)).unwrap_err(),
+            c_tight.finish(Some(&tight_acct)).unwrap_err(),
             EngineError::OutOfMemory
         );
         assert_eq!(tight_pool.used(), 0);
@@ -2352,7 +2345,7 @@ mod tests {
             if check_exact {
                 assert!(c.reservation.as_ref().unwrap().reserved() > store_bytes);
             }
-            let out = c.finish_with_budget(Some(&acct)).unwrap();
+            let out = c.finish(Some(&acct)).unwrap();
             if check_exact {
                 assert_eq!(pool.peak(), limit);
             } else {
@@ -2381,7 +2374,7 @@ mod tests {
         let vc = VariantColumn::from_parts(
             VARIANT_EMPTY_METADATA.as_slice(),
             vals,
-            BufferBackingList::One(BufferBacking::from_vec(arena)),
+            BufferBackingList::One(BufferBacking::from_vec(arena, None).unwrap()),
         );
         let batch = VectorBatch::dense(
             vec![
@@ -2432,7 +2425,7 @@ mod tests {
         c1.merge(c2).unwrap();
         assert_eq!(c1.accepts_since_sync, 0);
         assert_res_synced(&c1);
-        let out = c1.finish().unwrap();
+        let out = c1.finish(None).unwrap();
         assert_eq!((out.len(), out[0].len()), (1, 8));
         assert_i64_seq(&out, [10, 20, 30, 40, 50, 60, 70, 80]);
         assert_eq!(pool.used(), 0);
@@ -2504,7 +2497,7 @@ mod tests {
             other.push_batch(&batch2(vec![10], &[&d32], 2)).unwrap();
             c.merge(other).unwrap();
 
-            let out = c.finish().unwrap();
+            let out = c.finish(None).unwrap();
             assert_eq!((out.len(), out[0].len()), (1, 2));
             for (row, (want_k, want_s)) in [(10i64, &d32), (25, &c32)].into_iter().enumerate() {
                 assert_eq!(
@@ -2559,7 +2552,7 @@ mod tests {
             assert_eq!(c.merge(other), Err(EngineError::OutOfMemory));
             assert_heap_root_gt_child1(&c);
 
-            let out = c.finish().unwrap();
+            let out = c.finish(None).unwrap();
             assert_eq!(out.len(), 1);
             assert_4col_rows(&out, &[(50, &b32, &y40), (100, &a32, &x20)]);
         }
@@ -2583,7 +2576,7 @@ mod tests {
             assert!(tight_pool.peak() <= tight_limit && c_tight.estimated_bytes() == expected_post);
             assert_res_synced(&c_tight);
             assert_heap_root_gt_child1(&c_tight);
-            let out_tight = c_tight.finish().unwrap();
+            let out_tight = c_tight.finish(None).unwrap();
             assert_eq!(out_tight.len(), 1);
             assert_4col_rows(&out_tight, &[(25, &c512, &z200), (50, &b512, &y200)]);
             assert_eq!(tight_pool.used(), 0);
@@ -2611,7 +2604,7 @@ mod tests {
             );
             assert_res_synced(&c_atomic);
             assert_heap_root_gt_child1(&c_atomic);
-            let out_atomic = c_atomic.finish().unwrap();
+            let out_atomic = c_atomic.finish(None).unwrap();
             assert_4col_rows(&out_atomic, &[(50, &b512, &y200), (100, &a512, &x200)]);
             assert_eq!(atomic_pool.used(), 0);
 
@@ -2628,7 +2621,7 @@ mod tests {
             c_p2.push_batch(&repl_p2).unwrap();
             assert_eq!(p2_pool.peak(), p2_peak_limit);
             assert_res_synced(&c_p2);
-            let out_p2 = c_p2.finish().unwrap();
+            let out_p2 = c_p2.finish(None).unwrap();
             assert_i64_seq(&out_p2, [25, 50]);
             assert_eq!(p2_pool.used(), 0);
         }
@@ -2654,7 +2647,7 @@ mod tests {
             empty.merge(filled).unwrap();
             assert!(pool.peak() <= limit && empty.estimated_bytes() == expected_bytes);
             assert_res_synced(&empty);
-            let out = empty.finish().unwrap();
+            let out = empty.finish(None).unwrap();
             assert_eq!((out.len(), out[0].len()), (1, k));
             assert_i64_seq(&out, 0..k as i64);
             assert_eq!(pool.used(), 0);
@@ -2689,7 +2682,7 @@ mod tests {
                 TopKCollector::new(schema.clone(), keys.clone(), 16, CmpMode::Sql3vl).unwrap();
             bigger.push_batch(&make_batch(0, 32)).unwrap();
             small_limit.merge(bigger).unwrap();
-            assert_i64_seq(&small_limit.finish().unwrap(), 0..4);
+            assert_i64_seq(&small_limit.finish(None).unwrap(), 0..4);
         }
 
         // 4. Same-pool mismatched spillability (`pinned` vs `spillable`) fast-path merge shrinks slack.
@@ -2738,7 +2731,7 @@ mod tests {
             assert_res_synced(&c1);
             c1.merge(c2).unwrap();
             assert_res_synced(&c1);
-            assert_i64_seq(&c1.finish().unwrap(), 0..8);
+            assert_i64_seq(&c1.finish(None).unwrap(), 0..8);
 
             let with_spill = BudgetPool::new(
                 usize::MAX,
@@ -2775,7 +2768,7 @@ mod tests {
         dst.merge(mk_dirty()).unwrap();
         assert!(dst.heap_len() == 2 && dst.store.has_clean_arenas());
         dst.push_batch(&fill_row).unwrap();
-        let out = dst.finish().unwrap();
+        let out = dst.finish(None).unwrap();
         assert_eq!((out.len(), out[0].len()), (1, 3));
         for (row, (want_k, want_s)) in [
             (10i64, d20.as_slice()),
@@ -2800,7 +2793,7 @@ mod tests {
         dst_full.store.max_arena_bytes = 80;
         dst_full.merge(mk_dirty()).unwrap();
         dst_full.push_batch(&fill_row).unwrap();
-        assert_i64_seq(&dst_full.finish().unwrap(), [10, 25]);
+        assert_i64_seq(&dst_full.finish(None).unwrap(), [10, 25]);
     }
 
     #[test]
@@ -2867,7 +2860,7 @@ mod tests {
             (expected_peak, 520)
         );
 
-        let out = collector.finish().unwrap();
+        let out = collector.finish(None).unwrap();
         assert_eq!((out.len(), out[0].len()), (1, 2));
         for (row, (want_k, want_aux, want_strs)) in [(10i64, 100i64, &d), (25i64, 250i64, &c)]
             .into_iter()
@@ -2911,7 +2904,7 @@ mod tests {
 
         c0.merge(c1).unwrap();
         assert!(pool.peak() <= limit && c0.heap_len() == 406);
-        let out = c0.finish().unwrap();
+        let out = c0.finish(None).unwrap();
         assert_i64_seq(&out, (0..170).chain(1000..1236));
         assert_eq!(pool.used(), 0);
     }

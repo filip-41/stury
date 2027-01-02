@@ -185,7 +185,7 @@ pub fn backing_from_vec(buf: Vec<u8>) -> BufferBackingList<'static> {
     if buf.is_empty() {
         BufferBackingList::Empty
     } else {
-        BufferBackingList::One(BufferBacking::from_vec(buf))
+        BufferBackingList::One(BufferBacking::from_vec(buf, None).unwrap())
     }
 }
 

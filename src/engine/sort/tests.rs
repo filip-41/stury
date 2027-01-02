@@ -48,6 +48,7 @@ fn bit_skipping_radix_sort_and_topk_nulls_and_ties() {
         core::slice::from_ref(&batch),
         &keys,
         CmpMode::Sql3vl,
+        None,
         &InlineExecutor,
         &NeverCancel,
     )
@@ -157,7 +158,7 @@ fn external_kway_sort_spill_with_variant_keys_matches_in_memory() {
         let var_bufs = if arena.is_empty() {
             BufferBackingList::Empty
         } else {
-            BufferBackingList::One(BufferBacking::from_vec(arena))
+            BufferBackingList::One(BufferBacking::from_vec(arena, None).unwrap())
         };
         let mut var_col = ColumnVector::new(
             LogicalType::Variant,
@@ -186,7 +187,7 @@ fn external_kway_sort_spill_with_variant_keys_matches_in_memory() {
     let (ref_out, _) = PipelineGraph::new()
         .with_sink(Sink::Sort(keys.clone()))
         .execute(
-            &BatchSliceSource::from_batches(&batches),
+            &BatchSliceSource::new(&batches, None),
             &InlineExecutor,
             &NeverCancel,
             &NoopClock,
@@ -205,7 +206,7 @@ fn external_kway_sort_spill_with_variant_keys_matches_in_memory() {
     let (spill_out, prof) = PipelineGraph::with_config(cfg)
         .with_sink(Sink::Sort(keys))
         .execute(
-            &BatchSliceSource::from_batches(&batches),
+            &BatchSliceSource::new(&batches, None),
             &InlineExecutor,
             &NeverCancel,
             &NoopClock,
@@ -297,7 +298,7 @@ fn decimal_date32_timestamp64_external_sort_and_topk_preserve_values_and_order()
     let (sorted_out, prof) = PipelineGraph::with_config(cfg)
         .with_sink(Sink::Sort(keys.clone()))
         .execute(
-            &BatchSliceSource::from_batches(&batches),
+            &BatchSliceSource::new(&batches, None),
             &InlineExecutor,
             &NeverCancel,
             &NoopClock,
@@ -496,7 +497,7 @@ fn gather_sorted_into_sink_cancels_mid_wave() {
     let n = 16_384 + 2_048;
     let batch = i64_batch((0..n).map(|i| ((i * 7_919 + 13) % n) as i64).collect());
     let exec = crate::host::ThreadPoolExecutor::new(4);
-    let src = BatchSliceSource::from_batches(core::slice::from_ref(&batch));
+    let src = BatchSliceSource::new(core::slice::from_ref(&batch), None);
     let res = PipelineGraph::new()
         .with_sink(Sink::Sort(vec![SortKey::asc(0)]))
         .execute(&src, &exec, &CancelAfterN::new(8), &NoopClock);

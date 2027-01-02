@@ -19,7 +19,7 @@ use super::PipelineError;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[non_exhaustive]
 pub enum PipelineLang {
-    /// Stateless SQL over columnar batches (`input` / `_`).
+    /// Stateless SQL over columnar batches (`_`).
     #[default]
     Sql,
     /// Stury Query (`sq`) relational / VM pipeline.
@@ -78,8 +78,8 @@ impl CheckOnError {
     /// Parses `"fail"` or `"quarantine"` (case-insensitive).
     pub fn parse(raw: &str) -> Result<Self, PipelineError> {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "fail" | "error" | "abort" => Ok(Self::Fail),
-            "quarantine" | "skip" => Ok(Self::Quarantine),
+            "fail" => Ok(Self::Fail),
+            "quarantine" => Ok(Self::Quarantine),
             other => Err(PipelineError::Spec(format!(
                 "invalid check on_error policy '{other}' (expected fail or quarantine)"
             ))),
@@ -96,19 +96,8 @@ pub struct SourceSpec {
     pub format: Option<FormatId>,
     /// Optional SQLite table name or spreadsheet sheet selector.
     pub table: Option<String>,
-    /// Optional spreadsheet sheet selector (alias for `table`).
-    pub sheet: Option<String>,
     /// Optional Markdown tabular view (`"sections"`, `"tables"`, `"code"`, `"links"`).
     pub md_view: Option<String>,
-}
-
-impl SourceSpec {
-    /// Returns the effective table / sheet selector (`table` takes precedence over `sheet`).
-    #[inline]
-    #[must_use]
-    pub fn effective_table(&self) -> Option<&str> {
-        self.table.as_deref().or(self.sheet.as_deref())
-    }
 }
 
 /// Extra `--with` table binding for a `query` stage.
@@ -153,7 +142,7 @@ pub struct AnonymizeStageSpec {
     pub key: Option<String>,
     /// Environment variable name holding the secret key (resolved by CLI/host).
     pub key_env: Option<String>,
-    /// Optional path to a TOML rules file (`[[rule]]`).
+    /// Optional path to a TOML rules file (`[[rules]]`).
     pub rules_file: Option<String>,
     /// Inline anonymization rules evaluated in order (first match wins).
     pub rules: Vec<AnonRuleSpec>,
@@ -213,7 +202,7 @@ impl StageSpec {
     }
 }
 
-/// Declarative output sink specification (`[sink]` or `[write]`).
+/// Declarative output sink specification (`[sink]`).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SinkSpec {
     /// Output file path (or output directory when `partition_by` is non-empty).
@@ -242,7 +231,7 @@ pub struct PipelineSpec {
 }
 
 impl PipelineSpec {
-    /// Formats a clean human-readable execution plan for `--explain` and `--dry-run`.
+    /// Formats a clean human-readable execution plan for `--explain`.
     #[must_use]
     pub fn format_explain(&self) -> String {
         let mut out = String::new();
@@ -261,7 +250,7 @@ impl PipelineSpec {
                 self.source.path.as_str()
             }
         );
-        if let Some(tbl) = self.source.effective_table() {
+        if let Some(ref tbl) = self.source.table {
             let _ = write!(out, " table={tbl}");
         }
         if let Some(ref mv) = self.source.md_view {
@@ -334,44 +323,15 @@ impl PipelineSpec {
     }
 }
 
-/// Parses a human-readable byte size string (e.g. `"64M"`, `"1GiB"`, `"4096"`) or integer.
-fn parse_byte_size(v: &ScalarValue, field: &str) -> Result<usize, PipelineError> {
+/// Parses a positive integer byte count (matching CLI `--max-memory` and `stury.toml`).
+fn expect_positive_usize(v: &ScalarValue, field: &str) -> Result<usize, PipelineError> {
     match v {
         ScalarValue::Int64(n) if *n > 0 => usize::try_from(*n)
             .map_err(|_| PipelineError::Spec(format!("'{field}' overflows usize"))),
         ScalarValue::UInt64(n) if *n > 0 => usize::try_from(*n)
             .map_err(|_| PipelineError::Spec(format!("'{field}' overflows usize"))),
-        ScalarValue::Utf8(s) => {
-            let trimmed = s.trim();
-            let split = trimmed
-                .find(|c: char| !c.is_ascii_digit())
-                .unwrap_or(trimmed.len());
-            let (num_s, unit_s) = trimmed.split_at(split);
-            let num: u64 = num_s.parse().map_err(|_| {
-                PipelineError::Spec(format!("invalid byte size '{s}' for '{field}'"))
-            })?;
-            let mult: u64 = match unit_s.trim().to_ascii_lowercase().as_str() {
-                "" | "b" => 1,
-                "k" | "kb" | "kib" => 1024,
-                "m" | "mb" | "mib" => 1024 * 1024,
-                "g" | "gb" | "gib" => 1024 * 1024 * 1024,
-                other => {
-                    return Err(PipelineError::Spec(format!(
-                        "unknown size unit '{other}' in '{field}'"
-                    )));
-                }
-            };
-            let total = num
-                .checked_mul(mult)
-                .ok_or_else(|| PipelineError::Spec(format!("'{field}' size overflow")))?;
-            if total == 0 {
-                return Err(PipelineError::Spec(format!("'{field}' must be > 0")));
-            }
-            usize::try_from(total)
-                .map_err(|_| PipelineError::Spec(format!("'{field}' overflows usize")))
-        }
         _ => Err(PipelineError::Spec(format!(
-            "'{field}' must be a positive integer or size string (e.g. '64M')"
+            "'{field}' must be a positive integer byte count"
         ))),
     }
 }
@@ -419,22 +379,13 @@ fn parse_format_opt(v: &ScalarValue, ctx: &str) -> Result<FormatId, PipelineErro
 }
 
 fn parse_source(v: &ScalarValue) -> Result<SourceSpec, PipelineError> {
-    if let ScalarValue::Utf8(path) = v {
-        return Ok(SourceSpec {
-            path: path.clone(),
-            ..SourceSpec::default()
-        });
-    }
     let fields = expect_table(v, "source")?;
     let mut out = SourceSpec::default();
     for (k, fv) in fields {
         match k.as_ref() {
-            "path" | "file" | "glob" | "input" => {
-                out.path = String::from(expect_str(fv, "source.path")?);
-            }
-            "format" | "from" => out.format = Some(parse_format_opt(fv, "source.format")?),
+            "path" => out.path = String::from(expect_str(fv, "source.path")?),
+            "format" => out.format = Some(parse_format_opt(fv, "source.format")?),
             "table" => out.table = Some(String::from(expect_str(fv, "source.table")?)),
-            "sheet" => out.sheet = Some(String::from(expect_str(fv, "source.sheet")?)),
             "md_view" => out.md_view = Some(String::from(expect_str(fv, "source.md_view")?)),
             other => {
                 return Err(PipelineError::Spec(format!(
@@ -447,19 +398,13 @@ fn parse_source(v: &ScalarValue) -> Result<SourceSpec, PipelineError> {
 }
 
 fn parse_sink(v: &ScalarValue) -> Result<SinkSpec, PipelineError> {
-    if let ScalarValue::Utf8(path) = v {
-        return Ok(SinkSpec {
-            path: path.clone(),
-            ..SinkSpec::default()
-        });
-    }
     let fields = expect_table(v, "sink")?;
     let mut out = SinkSpec::default();
     for (k, fv) in fields {
         match k.as_ref() {
-            "path" | "file" | "output" => out.path = String::from(expect_str(fv, "sink.path")?),
-            "format" | "to" => out.format = Some(parse_format_opt(fv, "sink.format")?),
-            "table" | "sheet" => out.table = Some(String::from(expect_str(fv, "sink.table")?)),
+            "path" => out.path = String::from(expect_str(fv, "sink.path")?),
+            "format" => out.format = Some(parse_format_opt(fv, "sink.format")?),
+            "table" => out.table = Some(String::from(expect_str(fv, "sink.table")?)),
             "partition_by" => {
                 let ScalarValue::List(items) = fv else {
                     return Err(PipelineError::Spec(String::from(
@@ -485,81 +430,48 @@ fn parse_with_tables(v: &ScalarValue) -> Result<BTreeMap<String, WithTableSpec>,
     let fields = expect_table(v, "stage.with")?;
     let mut out = BTreeMap::new();
     for (alias, tv) in fields {
-        let spec = match tv {
-            ScalarValue::Utf8(path) => WithTableSpec {
-                path: path.clone(),
-                format: None,
-                table: None,
-            },
-            ScalarValue::Struct(sub) => {
-                let mut path = String::new();
-                let mut format = None;
-                let mut table = None;
-                for (sk, sv) in sub {
-                    match sk.as_ref() {
-                        "path" | "file" => {
-                            path = String::from(expect_str(sv, "stage.with.path")?);
-                        }
-                        "format" | "from" => {
-                            format = Some(parse_format_opt(sv, "stage.with.format")?);
-                        }
-                        "table" | "sheet" => {
-                            table = Some(String::from(expect_str(sv, "stage.with.table")?));
-                        }
-                        other => {
-                            return Err(PipelineError::Spec(format!(
-                                "unknown key '{other}' in stage.with.{alias}"
-                            )));
-                        }
-                    }
-                }
-                if path.is_empty() {
+        let sub = expect_table(tv, &format!("stage.with.{alias}"))?;
+        let mut path = String::new();
+        let mut format = None;
+        let mut table = None;
+        for (sk, sv) in sub {
+            match sk.as_ref() {
+                "path" => path = String::from(expect_str(sv, "stage.with.path")?),
+                "format" => format = Some(parse_format_opt(sv, "stage.with.format")?),
+                "table" => table = Some(String::from(expect_str(sv, "stage.with.table")?)),
+                other => {
                     return Err(PipelineError::Spec(format!(
-                        "stage.with.{alias} missing 'path'"
+                        "unknown key '{other}' in stage.with.{alias}"
                     )));
                 }
-                WithTableSpec {
-                    path,
-                    format,
-                    table,
-                }
             }
-            _ => {
-                return Err(PipelineError::Spec(format!(
-                    "stage.with.{alias} must be a path string or table"
-                )));
-            }
-        };
-        out.insert(String::from(alias.as_ref()), spec);
+        }
+        if path.is_empty() {
+            return Err(PipelineError::Spec(format!(
+                "stage.with.{alias} missing 'path'"
+            )));
+        }
+        out.insert(
+            String::from(alias.as_ref()),
+            WithTableSpec {
+                path,
+                format,
+                table,
+            },
+        );
     }
     Ok(out)
 }
 
 fn parse_anon_rule(v: &ScalarValue) -> Result<AnonRuleSpec, PipelineError> {
-    if let ScalarValue::Utf8(shorthand) = v {
-        let (p, c) = shorthand.split_once('=').ok_or_else(|| {
-            PipelineError::Spec(format!(
-                "anonymize rule shorthand must be 'PATH=CLASS', got '{shorthand}'"
-            ))
-        })?;
-        return Ok(AnonRuleSpec {
-            path: String::from(p.trim()),
-            class: String::from(c.trim()),
-            per_field: false,
-        });
-    }
     let fields = expect_table(v, "anonymize.rules[]")?;
     let mut path = None;
     let mut class = None;
     let mut per_field = false;
     for (k, fv) in fields {
         match k.as_ref() {
-            "path" | "field" | "column" => {
-                path = Some(String::from(expect_str(fv, "anonymize.rules[].path")?));
-            }
-            "class" | "action" => {
-                class = Some(String::from(expect_str(fv, "anonymize.rules[].class")?));
-            }
+            "path" => path = Some(String::from(expect_str(fv, "anonymize.rules[].path")?)),
+            "class" => class = Some(String::from(expect_str(fv, "anonymize.rules[].class")?)),
             "per_field" => per_field = expect_bool(fv, "anonymize.rules[].per_field")?,
             other => {
                 return Err(PipelineError::Spec(format!(
@@ -568,9 +480,8 @@ fn parse_anon_rule(v: &ScalarValue) -> Result<AnonRuleSpec, PipelineError> {
             }
         }
     }
-    let path = path.ok_or_else(|| {
-        PipelineError::Spec(String::from("anonymize rule missing 'path'/'column'"))
-    })?;
+    let path =
+        path.ok_or_else(|| PipelineError::Spec(String::from("anonymize rule missing 'path'")))?;
     let class = class
         .ok_or_else(|| PipelineError::Spec(format!("anonymize rule '{path}' missing 'class'")))?;
     Ok(AnonRuleSpec {
@@ -583,58 +494,30 @@ fn parse_anon_rule(v: &ScalarValue) -> Result<AnonRuleSpec, PipelineError> {
 fn parse_stage(v: &ScalarValue, idx: usize) -> Result<StageSpec, PipelineError> {
     let fields = expect_table(v, &format!("stages[{idx}]"))?;
     let mut explicit_kind: Option<&str> = None;
-    let mut has_expr = false;
-    let mut has_schema = false;
-    let mut has_anon = false;
     for (k, fv) in fields {
-        match k.as_ref() {
-            "kind" | "type" | "op" => {
-                explicit_kind = Some(expect_str(fv, &format!("stages[{idx}].kind"))?);
-            }
-            "expr" | "sql" | "sq" | "jq" => has_expr = true,
-            "schema" | "schema_inline" => has_schema = true,
-            "rules" | "rules_file" | "seed" | "key" | "key_env" => has_anon = true,
-            _ => {}
+        if k.as_ref() == "kind" {
+            explicit_kind = Some(expect_str(fv, &format!("stages[{idx}].kind"))?);
         }
     }
-    let kind = match explicit_kind {
-        Some(k) => k.trim().to_ascii_lowercase(),
-        None if has_expr => String::from("query"),
-        None if has_schema => String::from("check"),
-        None if has_anon => String::from("anonymize"),
-        None => {
-            return Err(PipelineError::Spec(format!(
+    let kind = explicit_kind
+        .ok_or_else(|| {
+            PipelineError::Spec(format!(
                 "stages[{idx}] missing 'kind' (expected query, anonymize, or check)"
-            )));
-        }
-    };
+            ))
+        })?
+        .trim()
+        .to_ascii_lowercase();
 
     match kind.as_str() {
-        "query" | "sql" | "sq" | "jq" => {
-            let mut lang = match kind.as_str() {
-                "sq" => PipelineLang::Sq,
-                "jq" => PipelineLang::Jq,
-                _ => PipelineLang::Sql,
-            };
+        "query" => {
+            let mut lang: Option<PipelineLang> = None;
             let mut expr: Option<String> = None;
             let mut with_tables = BTreeMap::new();
             for (k, fv) in fields {
                 match k.as_ref() {
-                    "kind" | "type" | "op" => {}
-                    "lang" => lang = PipelineLang::parse(expect_str(fv, "query.lang")?)?,
+                    "kind" => {}
+                    "lang" => lang = Some(PipelineLang::parse(expect_str(fv, "query.lang")?)?),
                     "expr" => expr = Some(String::from(expect_str(fv, "query.expr")?)),
-                    "sql" => {
-                        lang = PipelineLang::Sql;
-                        expr = Some(String::from(expect_str(fv, "query.sql")?));
-                    }
-                    "sq" => {
-                        lang = PipelineLang::Sq;
-                        expr = Some(String::from(expect_str(fv, "query.sq")?));
-                    }
-                    "jq" => {
-                        lang = PipelineLang::Jq;
-                        expr = Some(String::from(expect_str(fv, "query.jq")?));
-                    }
                     "with" => with_tables = parse_with_tables(fv)?,
                     other => {
                         return Err(PipelineError::Spec(format!(
@@ -643,6 +526,11 @@ fn parse_stage(v: &ScalarValue, idx: usize) -> Result<StageSpec, PipelineError> 
                     }
                 }
             }
+            let lang = lang.ok_or_else(|| {
+                PipelineError::Spec(format!(
+                    "query stage #{idx} missing 'lang' (expected sql, sq, or jq)"
+                ))
+            })?;
             let expr = expr.filter(|s| !s.trim().is_empty()).ok_or_else(|| {
                 PipelineError::Spec(format!("query stage #{idx} missing non-empty 'expr'"))
             })?;
@@ -652,11 +540,11 @@ fn parse_stage(v: &ScalarValue, idx: usize) -> Result<StageSpec, PipelineError> 
                 with_tables,
             }))
         }
-        "anonymize" | "anon" => {
+        "anonymize" => {
             let mut spec = AnonymizeStageSpec::default();
             for (k, fv) in fields {
                 match k.as_ref() {
-                    "kind" | "type" | "op" => {}
+                    "kind" => {}
                     "seed" => spec.seed = Some(expect_u64(fv, "anonymize.seed")?),
                     "key" => spec.key = Some(String::from(expect_str(fv, "anonymize.key")?)),
                     "key_env" => {
@@ -708,11 +596,11 @@ fn parse_stage(v: &ScalarValue, idx: usize) -> Result<StageSpec, PipelineError> 
             }
             Ok(StageSpec::Anonymize(spec))
         }
-        "check" | "validate" => {
+        "check" => {
             let mut spec = CheckStageSpec::default();
             for (k, fv) in fields {
                 match k.as_ref() {
-                    "kind" | "type" | "op" => {}
+                    "kind" => {}
                     "schema" => spec.schema = Some(String::from(expect_str(fv, "check.schema")?)),
                     "schema_inline" => {
                         spec.schema_inline =
@@ -761,15 +649,14 @@ pub fn parse_pipeline_scalar(
         name: default_name.map(String::from),
         ..PipelineSpec::default()
     };
-    let mut has_sink = false;
     for (k, fv) in fields {
         match k.as_ref() {
             "name" => spec.name = Some(String::from(expect_str(fv, "name")?)),
-            "max_memory" | "budget" => {
-                spec.max_memory = Some(parse_byte_size(fv, k.as_ref())?);
+            "max_memory" => {
+                spec.max_memory = Some(expect_positive_usize(fv, "max_memory")?);
             }
-            "source" | "read" => spec.source = parse_source(fv)?,
-            "stages" | "stage" => {
+            "source" => spec.source = parse_source(fv)?,
+            "stages" => {
                 let ScalarValue::List(items) = fv else {
                     return Err(PipelineError::Spec(String::from(
                         "'stages' must be an array of stage tables",
@@ -779,15 +666,7 @@ pub fn parse_pipeline_scalar(
                     spec.stages.push(parse_stage(item, i)?);
                 }
             }
-            "sink" | "write" => {
-                if has_sink {
-                    return Err(PipelineError::Spec(String::from(
-                        "pipeline cannot specify both 'sink' and 'write'",
-                    )));
-                }
-                spec.sink = parse_sink(fv)?;
-                has_sink = true;
-            }
+            "sink" => spec.sink = parse_sink(fv)?,
             other => {
                 return Err(PipelineError::Spec(format!(
                     "unknown top-level key '{other}' in pipeline spec"

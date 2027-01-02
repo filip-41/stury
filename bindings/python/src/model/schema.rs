@@ -4,7 +4,12 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use stury::model::pointer::encode_seg;
-use stury::model::write::push_json_escaped_str as write_json_str;
+use stury::model::write::write_quoted_escaped_str_sink;
+
+#[inline]
+fn write_json_str(s: &str, out: &mut String) {
+    write_quoted_escaped_str_sink(s.as_bytes(), b'"', false, out);
+}
 
 use super::plan::{ModelPlan, PlanNode, PlanNodeId, StructPlan, StructPlanId};
 use super::spec::{DefaultKind, ExtraMode, LiteralValue};

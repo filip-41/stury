@@ -257,8 +257,9 @@ fn pass2_3(s: &Sets, it: &UpdateIntent) -> Result<(), String> {
     let no_desc = |q: &[Step], tmpl: &str| -> Result<(), String> {
         let hit = s
             .val
-            .iter()
-            .find(|v| q.len() < v.len() && &v[..q.len()] == q);
+            .range::<[Step], _>((core::ops::Bound::Excluded(q), core::ops::Bound::Unbounded))
+            .next()
+            .filter(|v| v.len() > q.len() && v.starts_with(q));
         if let Some(vt) = hit {
             let b = tmpl.replacen("{}", &fp(q), 1).replacen("{}", &fp(vt), 1);
             return Err(format!("conflicting update: {b}"));

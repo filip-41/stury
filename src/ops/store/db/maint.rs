@@ -37,7 +37,7 @@ fn scan_prune_btree(
     if root.0 == 0 {
         return Ok(());
     }
-    let idx_r = ws.btree.reader_arc();
+    let idx_r = ws.btree.page_cache();
     let (mut cur_uk, mut anc) = (None::<Vec<u8>>, false);
     for (mk, val) in scan_prefix_in(idx_r.as_ref(), ws.btree.page_size_exp(), dom, root, prefix)? {
         let (uk, seq) = split_mvcc_key(&mk)?;
@@ -167,7 +167,7 @@ impl DbEngine {
     }
     pub(super) fn drain_pending_free_locked(&self, ws: &mut WriterState) -> Result<u64, DbError> {
         let (pub_seq, gc_h, _) = self.gc_params();
-        if ws.roots.pages[4] != 0 && pub_seq < gc_h {
+        if ws.roots.pages[PageDomain::PendingFree.root_index()] != 0 && pub_seq < gc_h {
             self.apply_cow_and_flip(
                 ws,
                 (&[], &[]),
@@ -264,37 +264,68 @@ impl DbEngine {
             }
             merge_stats(&mut total, &self.gc_vlogs_inner(ws, true)?);
             let (pub_seq, gc_h, elide) = self.gc_params();
-            let (mut pk_ops, mut sec_ops) = (Vec::new(), Vec::new());
-            let vdead = if ws.catalog.vlogs.is_empty() && ws.roots.pages[1] != 0 {
-                prune_mvcc_btree(ws, &[], gc_h, elide, &mut pk_ops)?.1
-            } else {
-                Vec::new()
-            };
-            prune_sec_btree(ws, None, gc_h, elide, &mut sec_ops)?;
-            if !pk_ops.is_empty() || !sec_ops.is_empty() || ws.roots.pages[4] != 0 {
-                let mut edits = Vec::new();
-                if !vdead.is_empty() {
-                    self.sync_vlog_stats_edits(ws, false, false, &vdead, &[], &mut edits)?;
-                }
-                let (r, u) = self.apply_cow_flip_and_unlink(
-                    ws,
-                    (&pk_ops, &sec_ops),
-                    &edits,
-                    (pub_seq, gc_h),
-                    &[],
-                    true,
-                    |ws| prune_dropped_indexes_mvcc(ws, None, gc_h),
-                )?;
-                total.reclaimed_pages = total.reclaimed_pages.saturating_add(r);
-                total.unlinked_files = total.unlinked_files.saturating_add(u);
-            } else {
-                prune_dropped_indexes_mvcc(ws, None, gc_h);
-                total.unlinked_files = total
-                    .unlinked_files
-                    .saturating_add(self.unlink_retired_inner(ws)?);
+            let (mut pk_ops, mut vdead) = (Vec::new(), Vec::new());
+            if ws.catalog.vlogs.is_empty() && ws.roots.pages[PageDomain::Pk.root_index()] != 0 {
+                vdead = prune_mvcc_btree(ws, &[], gc_h, elide, &mut pk_ops)?.1;
             }
+            let (r, u, _) = self.prune_and_flip(
+                ws,
+                None,
+                (pub_seq, gc_h, elide),
+                pk_ops,
+                Vec::new(),
+                vdead,
+                true,
+                |ws| prune_dropped_indexes_mvcc(ws, None, gc_h),
+            )?;
+            total.reclaimed_pages = total.reclaimed_pages.saturating_add(r);
+            total.unlinked_files = total.unlinked_files.saturating_add(u);
             Ok(total)
         })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prune_and_flip(
+        &self,
+        ws: &mut WriterState,
+        tid: Option<TableId>,
+        (pub_seq, gc_h, elide): (CommitSeq, CommitSeq, bool),
+        pk_ops: Vec<KvOp>,
+        mut edits: Vec<VersionEdit>,
+        vdead: Vec<(SegmentId, u64)>,
+        drain_pending: bool,
+        on_done: impl FnOnce(&mut WriterState),
+    ) -> Result<(u64, usize, bool), DbError> {
+        let mut sec_ops = Vec::new();
+        prune_sec_btree(ws, tid, gc_h, elide, &mut sec_ops)?;
+        let did_flip = !pk_ops.is_empty()
+            || !sec_ops.is_empty()
+            || !edits.is_empty()
+            || (drain_pending && ws.roots.pages[PageDomain::PendingFree.root_index()] != 0);
+        if did_flip {
+            if !vdead.is_empty() {
+                self.sync_vlog_stats_edits(ws, false, false, &vdead, &[], &mut edits)?;
+            }
+            let (r, u) = self.apply_cow_flip_and_unlink(
+                ws,
+                (&pk_ops, &sec_ops),
+                &edits,
+                (pub_seq, gc_h),
+                &[],
+                drain_pending,
+                on_done,
+            )?;
+            Ok((r, u, true))
+        } else {
+            on_done(ws);
+            let u = if drain_pending {
+                self.unlink_retired_inner(ws)?
+            } else {
+                self.publish_view(ws);
+                0
+            };
+            Ok((0, u, false))
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -511,24 +542,21 @@ impl DbEngine {
             let tid = key_prefix_u32(uk).ok_or(DbError::CorruptIndex("truncated table_id"))?;
             let is_shadowed = !seen_uk.insert(uk.to_vec());
             if !is_shadowed
-                && ws.roots.pages[1] != 0
-                && let Some((_, prev_raw)) = seek_mvcc_cached(
+                && ws.roots.pages[PageDomain::Pk.root_index()] != 0
+                && let Some((_, prev_lv)) = seek_mvcc_pk_cached(
                     idx_c.as_ref(),
-                    PageDomain::Pk,
-                    ws.roots.root(1),
+                    None,
+                    ws.roots.root(PageDomain::Pk.root_index()),
                     uk,
                     seq.saturating_sub(1),
                 )?
+                && prev_lv.storage_tier == STORAGE_TIER_STY_SEG
+                && let Some(sm) = ws.catalog.segments.get(&prev_lv.segment_id)
             {
-                let prev_lv = LeafValue::decode(&prev_raw)?;
-                if prev_lv.storage_tier == STORAGE_TIER_STY_SEG
-                    && let Some(sm) = ws.catalog.segments.get(&prev_lv.segment_id)
-                {
-                    let bm = seg_del_updates
-                        .entry(sm.seg_id)
-                        .or_insert_with(|| sm.deleted_bitmap.clone());
-                    set_bitmap_bit(bm, prev_lv.row_ordinal as usize);
-                }
+                let bm = seg_del_updates
+                    .entry(sm.seg_id)
+                    .or_insert_with(|| sm.deleted_bitmap.clone());
+                set_bitmap_bit(bm, prev_lv.row_ordinal as usize);
             }
             match entry {
                 MemEntry::PutInline(b) => {
@@ -731,25 +759,36 @@ impl DbEngine {
         self.write_staged_file(&seg_name, |file| {
             let (mut writer, mut sink) = (StyWriter::new(opts), WriteAtByteWrite::new(file));
             self.guard_write(writer.begin(&names, &schema, &mut sink).map_err(map_e))?;
+            let (mut cols, mut col_vals) = (Vec::new(), Vec::new());
+            try_reserve_exact_checked(&mut cols, schema.len())?;
+            try_reserve_exact_checked(&mut col_vals, entries.len().min(BATCH_SIZE))?;
             for chunk in entries.chunks(BATCH_SIZE) {
-                let rows: Vec<_> = chunk
-                    .iter()
-                    .map(|(_, s, r)| {
-                        [
-                            r.as_slice(),
-                            &[
-                                ScalarValue::UInt64(*s),
-                                ScalarValue::Int32(i32::from(ROW_OP_PUT)),
-                            ],
-                        ]
-                        .concat()
-                    })
-                    .collect();
-                self.guard_write(
-                    writer
-                        .write_batch(&rows_to_owned_batch(&rows, &schema)?, &mut sink)
-                        .map_err(map_e),
-                )?;
+                cols.clear();
+                for (ci, ty) in schema[..def.columns.len()].iter().enumerate() {
+                    col_vals.clear();
+                    col_vals.extend(chunk.iter().map(|(_, _, r)| r[ci].clone()));
+                    cols.push(
+                        ColumnVector::try_from_scalars(ty.clone(), &col_vals)
+                            .ok_or(DbError::OutOfMemory)?,
+                    );
+                }
+                col_vals.clear();
+                col_vals.extend(chunk.iter().map(|(_, s, _)| ScalarValue::UInt64(*s)));
+                cols.push(
+                    ColumnVector::try_from_scalars(LogicalType::UInt64, &col_vals)
+                        .ok_or(DbError::OutOfMemory)?,
+                );
+                col_vals.clear();
+                let put_op = ScalarValue::Int32(i32::from(ROW_OP_PUT));
+                col_vals.resize(chunk.len(), put_op);
+                cols.push(
+                    ColumnVector::try_from_scalars(LogicalType::Int32, &col_vals)
+                        .ok_or(DbError::OutOfMemory)?,
+                );
+                let batch = VectorBatch::dense(core::mem::take(&mut cols), chunk.len(), 0);
+                let res = self.guard_write(writer.write_batch(&batch, &mut sink).map_err(map_e));
+                cols = batch.columns;
+                res?;
             }
             self.guard_write(writer.finish(&mut sink).map_err(map_e))?;
             Ok(())
@@ -767,7 +806,6 @@ impl DbEngine {
             max_user_key: entries.last().map_or_else(Vec::new, |(k, _, _)| k.clone()),
             min_seq,
             max_seq,
-            bound_sidx_id: 0,
             deleted_bitmap,
         })
     }
@@ -839,36 +877,30 @@ impl DbEngine {
             .cloned()
             .collect();
         if is_purge {
-            let (mut pk_ops, mut sec_ops) = (Vec::new(), Vec::new());
+            let mut pk_ops = Vec::new();
             let (_, vdead) = prune_mvcc_btree(ws, &tid.to_be_bytes(), gc_h, true, &mut pk_ops)?;
-            prune_sec_btree(ws, Some(tid), gc_h, elide_tomb, &mut sec_ops)?;
-            let mut edits: Vec<_> = inputs
+            let edits: Vec<_> = inputs
                 .iter()
                 .map(|s| VersionEdit::RetireSegment(s.seg_id, pub_seq))
                 .collect();
-            if !vdead.is_empty() {
-                self.sync_vlog_stats_edits(ws, false, false, &vdead, &[], &mut edits)?;
-            }
-            let finish_purge = |ws: &mut WriterState| {
-                ws.rt.tables_mvcc.remove(&tid);
-                prune_dropped_indexes_mvcc(ws, Some(tid), gc_h);
-            };
-            if !pk_ops.is_empty() || !sec_ops.is_empty() || !edits.is_empty() {
-                (stats.reclaimed_pages, stats.unlinked_files) = self.apply_cow_flip_and_unlink(
-                    ws,
-                    (&pk_ops, &sec_ops),
-                    &edits,
-                    (pub_seq, gc_h),
-                    &[],
-                    false,
-                    finish_purge,
-                )?;
-                stats.merged_segments = inputs
-                    .len()
-                    .max(usize::from(!pk_ops.is_empty() || !sec_ops.is_empty()));
-            } else {
-                finish_purge(ws);
-                self.publish_view(ws);
+            let had_ops = !pk_ops.is_empty();
+            let (r, u, did_flip) = self.prune_and_flip(
+                ws,
+                Some(tid),
+                (pub_seq, gc_h, elide_tomb),
+                pk_ops,
+                edits,
+                vdead,
+                false,
+                |ws| {
+                    ws.rt.tables_mvcc.remove(&tid);
+                    prune_dropped_indexes_mvcc(ws, Some(tid), gc_h);
+                },
+            )?;
+            if did_flip {
+                stats.reclaimed_pages = r;
+                stats.unlinked_files = u;
+                stats.merged_segments = inputs.len().max(usize::from(had_ops || r > 0 || u > 0));
             }
             return Ok(stats);
         }
@@ -1001,7 +1033,11 @@ impl DbEngine {
                 v.total_bytes > 0
                     && !pinned_mem.contains(&v.vlog_id)
                     && if force {
-                        dead > 0 || !live_ptrs.iter().any(|&(id, _)| id == v.vlog_id)
+                        dead > 0
+                            || live_ptrs
+                                .range((v.vlog_id, 0)..=(v.vlog_id, u64::MAX))
+                                .next()
+                                .is_none()
                     } else {
                         dead.saturating_mul(2) >= v.total_bytes
                     }

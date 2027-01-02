@@ -63,7 +63,7 @@ pub(crate) use decoded::{DecodedSlice, EncodingMap, PhysData};
 #[cfg(feature = "__columnar")]
 #[allow(unused_imports)]
 pub(crate) use dynamic_filter::{
-    BloomProbePlan, SELECTIVITY_WINDOW, Sbbf256, TIER1_MAX_DENSE_SPAN, TIER1_MAX_KEYS,
+    BloomProbePlan, SELECTIVITY_WINDOW, Sbbf256, SbbfMode, TIER1_MAX_DENSE_SPAN, TIER1_MAX_KEYS,
     TIER2_MAX_KEYS, TIER3_MAX_KEYS, build_bloom_probe_plan, eval_between_is_tautology,
     intersect_dict_bitset, ln_f64, parquet_sbbf_block_contains, parquet_sbbf_block_offset,
     prefetch_read,
@@ -289,9 +289,9 @@ impl BudgetLease {
         if let Some(acct) = self.acct.take()
             && bytes > 0
         {
-            BufferBacking::from_tracked(Arc::new(TrackedBuf::with_budget(data, bytes, acct)))
+            BufferBacking::from_tracked(Arc::new(TrackedBuf::new(data, Some((bytes, acct)))))
         } else {
-            BufferBacking::from_vec(data)
+            BufferBacking::from_vec(data, None).expect("unbounded from_vec")
         }
     }
 }
@@ -395,7 +395,9 @@ pub(crate) fn coerce_column_for_stream(
 ) -> Result<ColumnVector<'static>, crate::model::SourceError> {
     use crate::model::SourceErrorKind::{OutOfMemory, TypeMismatch};
     if col.logical_type == *target {
-        return Ok(col.into_owned());
+        return col
+            .into_owned(None)
+            .ok_or_else(|| stream_err(OutOfMemory, "OOM"));
     }
     let abs = col.absent().cloned().map(Box::new);
     let wrap_dict_col = |keys, values, val, abs| {
@@ -432,7 +434,10 @@ pub(crate) fn coerce_column_for_stream(
         }
         if let ColumnData::Dictionary { keys, values } = &col.data {
             let coerced_vals = if values.logical_type == **value_type {
-                (**values).clone().into_owned()
+                (**values)
+                    .clone()
+                    .into_owned(None)
+                    .ok_or_else(|| stream_err(OutOfMemory, "OOM"))?
             } else {
                 coerce_column_for_stream((**values).clone(), value_type, values.len())?
             };
@@ -488,7 +493,7 @@ pub(crate) fn coerce_column_for_stream(
     let val = col.validity().cloned();
     if *target == LogicalType::Variant {
         let vc = variant::col_to_variant_column(&col, None)
-            .into_owned_with_budget(None)
+            .into_owned(None)
             .ok_or_else(|| {
                 stream_err(
                     OutOfMemory,
@@ -654,13 +659,18 @@ pub fn align_batch_to_schema(
         .zip(target_schema)
         .all(|(c, t)| c.logical_type == *t)
     {
-        return Ok(batch.into_owned());
+        return batch
+            .into_owned(None)
+            .ok_or_else(|| stream_err(SourceErrorKind::OutOfMemory, "OOM"));
     }
     let raw_len = batch.raw_len;
     let mut columns = Vec::with_capacity(target_schema.len());
     for (ci, (col, target)) in batch.columns.into_iter().zip(target_schema).enumerate() {
         if col.logical_type == *target {
-            columns.push(col.into_owned());
+            columns.push(
+                col.into_owned(None)
+                    .ok_or_else(|| stream_err(SourceErrorKind::OutOfMemory, "OOM"))?,
+            );
             continue;
         }
         match policy {
@@ -694,9 +704,13 @@ pub fn align_batch_to_schema(
             }
         }
     }
-    let outlier_rows = batch
-        .outlier_rows
-        .and_then(|o| o.into_owned_with_budget(None));
+    let outlier_rows = match batch.outlier_rows {
+        Some(o) => Some(
+            o.into_owned(None)
+                .ok_or_else(|| stream_err(SourceErrorKind::OutOfMemory, "OOM"))?,
+        ),
+        None => None,
+    };
     Ok(VectorBatch {
         columns,
         sel: batch.sel,
@@ -845,7 +859,7 @@ pub(crate) fn make_utf8_col_with_absent(
     });
     let mut buffers = BufferBackingList::Empty;
     if !raw.is_empty() {
-        buffers.push(BufferBacking::from_vec(raw));
+        buffers.push(BufferBacking::from_vec(raw, None).unwrap());
     }
     ColumnVector::with_validity_and_absent(
         LogicalType::Utf8,

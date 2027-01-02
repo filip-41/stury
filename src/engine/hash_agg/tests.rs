@@ -422,7 +422,7 @@ fn grouped_variant_keys_and_variant_aggregates_with_spill_parity() {
         let bufs = if arena.is_empty() {
             BufferBackingList::Empty
         } else {
-            BufferBackingList::One(BufferBacking::from_vec(arena))
+            BufferBackingList::One(BufferBacking::from_vec(arena, None).unwrap())
         };
         batch_of(
             vec![
@@ -802,7 +802,7 @@ fn scaled_decimal_avg_timestamp64_parallel_hash_and_nested_group_keys() {
             })
             .collect();
         let exec = crate::host::ThreadPoolExecutor::new(4);
-        let ts_src = crate::engine::BatchSliceSource::from_batches(&ts_batches);
+        let ts_src = crate::engine::BatchSliceSource::new(&ts_batches, None);
         let (ts_out, _) = crate::engine::PipelineGraph::new()
             .with_sink(crate::engine::Sink::HashAggregate(AggregateSpec::new(
                 vec![0],
@@ -1006,7 +1006,7 @@ fn extended_aggs_spill_under_tight_budget_and_parallel_parity() {
             AggOp::StddevPop(1),
             AggOp::VarSamp(1),
             AggOp::VarPop(1),
-            AggOp::Median(1),
+            AggOp::QuantileCont { col: 1, q: 0.5 },
             AggOp::QuantileCont { col: 1, q: 0.75 },
             AggOp::QuantileDisc { col: 2, q: 0.5 },
             AggOp::AnyValue(2),
@@ -1175,7 +1175,7 @@ fn ungrouped_budget_enforced_for_array_agg_and_median() {
             col: 0,
             filter_col: None,
         },
-        AggOp::Median(0),
+        AggOp::QuantileCont { col: 0, q: 0.5 },
     ] {
         let tight = BudgetPool::new(4096, None);
         assert!(matches!(

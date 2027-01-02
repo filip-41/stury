@@ -6,9 +6,6 @@ const api = createSturyApi(
     gen === 0 ? import("../pkg-all/stury_wasm.js") : import(`../pkg-all/stury_wasm.js?gen=${gen}`),
 );
 
-export const load = () => Promise.resolve(api);
-api.load = load;
-
 export const {
   SturyError,
   CompiledQuery,
@@ -17,7 +14,6 @@ export const {
   version,
   sniff,
   validate,
-  format,
   convert,
   query,
   diff,
@@ -27,5 +23,3 @@ export const {
   compileSchema,
   schema,
 } = api;
-
-export default api;

@@ -13,41 +13,24 @@ use crate::ir::{
     JoinSpec, NullTreatment, Op, PlanArena, PlanId, PlanOp, ScanSourceId, SortKey,
     UnaryOp as IrUnaryOp, WindowOp, WindowSpec,
 };
+use crate::lang::sql::TableSchema;
 use crate::model::columnar::{LogicalType, ScalarValue};
 
 use super::ast::*;
 use super::lower_vm::collect_window_exprs;
 
-/// Schema descriptor for a named or primary relational source passed into `sq` compilation.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct SqTableSchema {
-    /// Ordered `(column_name, logical_type)` pairs.
-    pub columns: Vec<(String, LogicalType)>,
+fn schema_col_index(sc: &TableSchema, name: &str) -> Option<usize> {
+    sc.columns.iter().position(|c| c.name == name)
 }
 
-impl SqTableSchema {
-    /// Constructs a [`SqTableSchema`] from `(name, type)` pairs.
-    #[must_use]
-    pub fn from_pairs(iter: impl IntoIterator<Item = (impl Into<String>, LogicalType)>) -> Self {
-        Self {
-            columns: iter.into_iter().map(|(k, v)| (k.into(), v)).collect(),
-        }
-    }
-    fn col_index(&self, name: &str) -> Option<usize> {
-        self.columns.iter().position(|(c, _)| c == name)
-    }
-    fn types(&self) -> Vec<LogicalType> {
-        self.columns.iter().map(|(_, t)| t.clone()).collect()
-    }
-    fn names(&self) -> Vec<String> {
-        self.columns.iter().map(|(n, _)| n.clone()).collect()
-    }
+fn schema_types(sc: &TableSchema) -> Vec<LogicalType> {
+    sc.columns.iter().map(|c| c.logical_type.clone()).collect()
 }
 
 /// Lowers a checked `sq` program into a [`PlanArena`] (`Ok((plan, is_scalar_yield))`) or `Err(why)`.
 pub(crate) fn try_lower_to_plan(
     prog: &Program,
-    schemas: &BTreeMap<String, SqTableSchema>,
+    schemas: &BTreeMap<String, TableSchema>,
 ) -> Result<(PlanArena, bool), &'static str> {
     let ProgramBody::Expr(expr) = &prog.body else {
         return Err("non-query-mode");
@@ -147,7 +130,7 @@ fn fold_const_let(expr: &Expr, consts: &BTreeMap<String, Expr>, in_array: bool) 
 
 struct PlanLowerer<'a> {
     plan: PlanArena,
-    schemas: &'a BTreeMap<String, SqTableSchema>,
+    schemas: &'a BTreeMap<String, TableSchema>,
     const_lets: BTreeMap<String, Expr>,
     is_scalar_yield: bool,
     decline_reason: Option<&'static str>,
@@ -155,7 +138,7 @@ struct PlanLowerer<'a> {
 
 #[derive(Clone)]
 struct RelScope {
-    bindings: Vec<(String, usize, SqTableSchema)>,
+    bindings: Vec<(String, usize, TableSchema)>,
     total_cols: usize,
     direct_cols: BTreeMap<String, usize>,
     col_types: Vec<LogicalType>,
@@ -163,8 +146,9 @@ struct RelScope {
 }
 
 impl RelScope {
-    fn from_source(alias: String, sc: SqTableSchema) -> Self {
-        let (total_cols, col_types, col_names) = (sc.columns.len(), sc.types(), sc.names());
+    fn from_source(alias: String, sc: TableSchema) -> Self {
+        let (total_cols, col_types, col_names) =
+            (sc.columns.len(), schema_types(&sc), sc.column_names());
         Self {
             bindings: vec![(alias, 0, sc)],
             total_cols,
@@ -174,10 +158,9 @@ impl RelScope {
         }
     }
     fn resolve_field(&self, alias: &str, field: &str) -> Option<usize> {
-        self.bindings
-            .iter()
-            .rev()
-            .find_map(|(a, off, sc)| (a == alias).then(|| sc.col_index(field).map(|c| off + c))?)
+        self.bindings.iter().rev().find_map(|(a, off, sc)| {
+            (a == alias).then(|| schema_col_index(sc, field).map(|c| off + c))?
+        })
     }
     fn resolve_expr_col(&self, e: &Expr) -> Option<usize> {
         match &e.kind {
@@ -203,11 +186,11 @@ impl RelScope {
         self.col_names.push(name);
         idx
     }
-    fn add_right(&mut self, alias: String, sc: SqTableSchema) {
+    fn add_right(&mut self, alias: String, sc: TableSchema) {
         let off = self.total_cols;
         self.total_cols += sc.columns.len();
-        self.col_types.extend(sc.types());
-        self.col_names.extend(sc.names());
+        self.col_types.extend(schema_types(&sc));
+        self.col_names.extend(sc.column_names());
         self.bindings.push((alias, off, sc));
     }
 }
@@ -259,7 +242,7 @@ impl PlanLowerer<'_> {
         }
     }
 
-    fn resolve_scan_source(&self, expr: &Expr) -> Option<(ScanSourceId, SqTableSchema)> {
+    fn resolve_scan_source(&self, expr: &Expr) -> Option<(ScanSourceId, TableSchema)> {
         match &expr.kind {
             ExprKind::Ident(n) if n == "inputs" || n == "input" => {
                 let sc = self
@@ -1038,9 +1021,6 @@ impl ExprCtx<'_> {
 /// `JqVm` (e.g., `log(x)` is natural log `Ln`, `reverse` supports arrays in VM so it stays on VM,
 /// and 4-arg `replace` declines to VM).
 fn sq_plan_builtin(fname: &str, arity: usize) -> Option<BuiltinId> {
-    if fname == "coalesce" {
-        return (arity >= 1).then_some(BuiltinId::Coalesce);
-    }
     let id = Op::sq_builtin_id(fname)?;
     let (bid, plan_safe) = Op::sq_builtin_to_stdlib(id)?;
     if !plan_safe {
@@ -1065,7 +1045,7 @@ fn extract_equi_keys(
     on: &Expr,
     left_sc: &RelScope,
     right_alias: &str,
-    right_sc: &SqTableSchema,
+    right_sc: &TableSchema,
 ) -> (Vec<usize>, Vec<usize>, Option<Expr>) {
     let mut conjuncts = Vec::new();
     split_and(on, &mut conjuncts);
@@ -1082,7 +1062,7 @@ fn extract_equi_keys(
             return None;
         };
         if a == right_alias {
-            right_sc.col_index(name).map(|c| (true, c))
+            schema_col_index(right_sc, name).map(|c| (true, c))
         } else {
             left_sc.resolve_field(a, name).map(|c| (false, c))
         }
@@ -1227,7 +1207,7 @@ fn parse_group_agg_op(
         pre_scope
             .bindings
             .iter()
-            .find_map(|(_, off, sc)| sc.col_index(name).map(|c| off + c))
+            .find_map(|(_, off, sc)| schema_col_index(sc, name).map(|c| off + c))
     };
     let num_lit = |e: &Expr| match e.kind {
         ExprKind::Lit(Literal::Float(f)) => Some(f),

@@ -14,14 +14,10 @@ use core::fmt;
 
 use crate::host::{ByteRead, IoError};
 pub use crate::io::bz2::{Bzip2Reader, decompress_bz2};
-use crate::io::checksum::{Xxh32, xxh32_seed0};
-pub use crate::io::xz::{
-    DEFAULT_XZ_MAX_DICT_BYTES, XzReader, decompress_xz, decompress_xz_with_limits,
-};
+use crate::io::checksum::{Xxh32, xxh32};
+pub use crate::io::xz::{XzReader, decompress_xz};
 pub use common::CompressError;
-use common::{drain_reader_inner, read_exact_from, reserve_buf};
-#[allow(unused_imports)]
-pub(crate) use common::{drain_reader_to_vec, ok_io, reserve_io};
+use common::{drain_reader_inner, read_exact_from, reserve_buf, reserve_io};
 
 /// Default maximum allowed decompressed block/page size (`256 MiB`).
 pub const DEFAULT_MAX_DECOMPRESSED_BYTES: usize = 256 * 1024 * 1024;
@@ -933,7 +929,7 @@ fn parse_lz4_frame_desc(flg: u8, bd: u8, rest: &[u8]) -> Result<Lz4FrameDesc, Co
     let &hchk = rest
         .get(pos)
         .ok_or(Corrupt("truncated LZ4 header checksum"))?;
-    if hchk != ((xxh32_seed0(&hdr[..pos + 2]) >> 8) as u8) {
+    if hchk != ((xxh32(&hdr[..pos + 2], 0) >> 8) as u8) {
         return Err(Corrupt("LZ4 header checksum mismatch"));
     }
     Ok(Lz4FrameDesc {
@@ -1183,8 +1179,7 @@ impl<R: ByteRead> Lz4FrameReader<R> {
             reserve_io(&mut self.out_buf, bsz)?;
             self.out_buf.resize(block_start + bsz, 0);
             read_exact_from(&mut self.reader, &mut self.out_buf[block_start..])?;
-            if desc.block_checksum
-                && self.read_u32_le()? != xxh32_seed0(&self.out_buf[block_start..])
+            if desc.block_checksum && self.read_u32_le()? != xxh32(&self.out_buf[block_start..], 0)
             {
                 return Err(IoError::Corrupt);
             }
@@ -1194,7 +1189,7 @@ impl<R: ByteRead> Lz4FrameReader<R> {
             reserve_io(&mut self.in_buf, bsz)?;
             self.in_buf.resize(bsz, 0);
             read_exact_from(&mut self.reader, &mut self.in_buf)?;
-            if desc.block_checksum && self.read_u32_le()? != xxh32_seed0(&self.in_buf) {
+            if desc.block_checksum && self.read_u32_le()? != xxh32(&self.in_buf, 0) {
                 return Err(IoError::Corrupt);
             }
             let hist = if desc.block_independent {
@@ -1982,32 +1977,17 @@ fn new_zstd_dec(window_log_max: u32) -> Result<zstd::bulk::Decompressor<'static>
     Ok(dec)
 }
 
-/// Decompresses a Zstandard frame into `out` enforcing [`DEFAULT_ZSTD_WINDOW_LOG_MAX`] (`25` =>
-/// `32 MiB` max window) and `expected_len <= max_bytes`.
+/// Decompresses a Zstandard frame into `out` enforcing `expected_len <= max_bytes` and an
+/// optional RFC 8878 `window_log_max` cap (`10..=31`, defaulting to
+/// [`DEFAULT_ZSTD_WINDOW_LOG_MAX`] = `25` => `32 MiB`).
 pub fn decompress_zstd(
     src: &[u8],
     expected_len: usize,
     out: &mut Vec<u8>,
     max_bytes: usize,
+    window_log_max: Option<u32>,
 ) -> Result<(), CompressError> {
-    decompress_zstd_with_window_log_max(
-        src,
-        expected_len,
-        out,
-        max_bytes,
-        DEFAULT_ZSTD_WINDOW_LOG_MAX,
-    )
-}
-
-/// Decompresses a Zstandard frame into `out` with an explicit RFC 8878 `window_log_max` cap
-/// (`10..=31`).
-pub fn decompress_zstd_with_window_log_max(
-    src: &[u8],
-    expected_len: usize,
-    out: &mut Vec<u8>,
-    max_bytes: usize,
-    window_log_max: u32,
-) -> Result<(), CompressError> {
+    let wlog = window_log_max.unwrap_or(DEFAULT_ZSTD_WINDOW_LOG_MAX);
     if expected_len > max_bytes {
         return Err(OutOfMemory);
     }
@@ -2017,17 +1997,17 @@ pub fn decompress_zstd_with_window_log_max(
         #[cfg(all(feature = "io-zstd-c", not(target_family = "wasm"), not(miri)))]
         {
             let mut dec = None;
-            decompress_zstd_c_with(&mut dec, src, expected_len, out, max_bytes, window_log_max)
+            decompress_zstd_c_with(&mut dec, src, expected_len, out, max_bytes, wlog)
         }
         #[cfg(not(all(feature = "io-zstd-c", not(target_family = "wasm"), not(miri))))]
         {
-            validate_zstd_frames(src, window_log_max, expected_len)?;
+            validate_zstd_frames(src, wlog, expected_len)?;
             decompress_zstd_ruzstd_incremental(src, out, expected_len, true)
         }
     }
     #[cfg(not(feature = "io-zstd"))]
     {
-        let _ = (src, out, window_log_max);
+        let _ = (src, out, wlog);
         Err(Unsupported(
             "Zstd decompression requires the `io-zstd` feature",
         ))
@@ -2085,7 +2065,7 @@ impl BlockDecompressor {
         }
         #[cfg(not(all(feature = "io-zstd-c", not(target_family = "wasm"), not(miri))))]
         {
-            decompress_zstd(src, expected_len, out, max_bytes)
+            decompress_zstd(src, expected_len, out, max_bytes, None)
         }
     }
 
@@ -2132,7 +2112,7 @@ pub fn decompress_block(
         }
         Codec::Lz4Raw => decompress_lz4_raw(src, expected_uncompressed_len, out, max_bytes),
         Codec::Gzip => decompress_gzip(src, expected_uncompressed_len, out, max_bytes),
-        Codec::Zstd => decompress_zstd(src, expected_uncompressed_len, out, max_bytes),
+        Codec::Zstd => decompress_zstd(src, expected_uncompressed_len, out, max_bytes, None),
         Codec::Lzo => {
             decompress_hadoop_blocks(src, expected_uncompressed_len, out, max_bytes, false)
         }
@@ -2816,7 +2796,7 @@ fn lz4_frame_header(content_checksum: bool) -> [u8; 7] {
     let flg = if content_checksum { 0x64u8 } else { 0x60u8 };
     let mut hdr = [0u8; 7];
     hdr[..4].copy_from_slice(&LZ4_FRAME_MAGIC.to_le_bytes());
-    hdr[4..].copy_from_slice(&[flg, 0x40, (xxh32_seed0(&[flg, 0x40]) >> 8) as u8]);
+    hdr[4..].copy_from_slice(&[flg, 0x40, (xxh32(&[flg, 0x40], 0) >> 8) as u8]);
     hdr
 }
 
@@ -2851,7 +2831,7 @@ fn append_lz4_frame_inner(
     reserve_buf(dst, if content_checksum { 8 } else { 4 })?;
     dst.extend_from_slice(&0u32.to_le_bytes());
     if content_checksum {
-        dst.extend_from_slice(&xxh32_seed0(src).to_le_bytes());
+        dst.extend_from_slice(&xxh32(src, 0).to_le_bytes());
     }
     Ok(())
 }
@@ -2859,12 +2839,6 @@ fn append_lz4_frame_inner(
 /// Appends a standard LZ4 Frame (`0x184D2204`, independent 64 KiB blocks) encoding `src` to `dst`.
 pub fn append_lz4_frame(src: &[u8], dst: &mut Vec<u8>) -> Result<(), CompressError> {
     append_lz4_frame_inner(src, dst, false)
-}
-
-/// Compresses `src` as a standard LZ4 Frame (`0x184D2204`, independent 64 KiB blocks) into `dst`.
-pub fn compress_lz4_frame(src: &[u8], dst: &mut Vec<u8>) -> Result<(), CompressError> {
-    dst.clear();
-    append_lz4_frame(src, dst)
 }
 
 #[cfg(all(feature = "io-gzip", any(target_family = "wasm", miri, test)))]
@@ -2982,98 +2956,33 @@ pub fn compress_block(codec: Codec, src: &[u8], dst: &mut Vec<u8>) -> Result<(),
     }
 }
 
-/// Streaming output compression codec (`none`, `gzip`, `zstd`, `lz4`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub enum OutputCodec {
-    /// Uncompressed pass-through.
-    #[default]
-    None,
-    /// RFC 1952 Gzip stream (`.gz`).
-    Gzip,
-    /// RFC 8878 Zstandard frame stream (`.zst`).
-    Zstd,
-    /// LZ4 Frame format (`0x184D2204`, `.lz4`).
-    Lz4,
-}
-
-impl OutputCodec {
-    const fn to_compression(self) -> Compression {
-        match self {
-            Self::None => Compression::None,
-            Self::Gzip => Compression::Gzip,
-            Self::Zstd => Compression::Zstd,
-            Self::Lz4 => Compression::Lz4,
-        }
-    }
-
-    /// Parses a compression codec name or common alias (ASCII case-insensitive, trimmed).
-    ///
-    /// Recognized names: `none`/`raw`/`uncompressed`/`identity`, `gzip`/`gz`, `zstd`/`zst`,
-    /// `lz4`/`lz4-frame`/`lz4_frame`.
-    #[must_use]
-    pub fn parse(name: &str) -> Option<Self> {
-        match Compression::parse(name)? {
-            Compression::None => Some(Self::None),
-            Compression::Gzip => Some(Self::Gzip),
-            Compression::Zstd => Some(Self::Zstd),
-            Compression::Lz4 => Some(Self::Lz4),
-            Compression::Bzip2 | Compression::Xz => None,
-        }
-    }
-
-    /// Infers an [`OutputCodec`] from a file extension (with or without leading `.`).
-    #[must_use]
-    pub fn from_extension(ext: &str) -> Option<Self> {
-        let ext = ext.trim().trim_start_matches('.');
-        if ext.eq_ignore_ascii_case("gz") || ext.eq_ignore_ascii_case("gzip") {
-            Some(Self::Gzip)
-        } else if ext.eq_ignore_ascii_case("zst") || ext.eq_ignore_ascii_case("zstd") {
-            Some(Self::Zstd)
-        } else if ext.eq_ignore_ascii_case("lz4") {
-            Some(Self::Lz4)
-        } else {
-            None
-        }
-    }
-
-    /// Returns the canonical lowercase name of this codec.
-    #[inline]
-    #[must_use]
-    pub const fn canonical_name(self) -> &'static str {
-        self.to_compression().canonical_name()
-    }
-}
-
-impl fmt::Display for OutputCodec {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.canonical_name())
-    }
-}
-
 /// Compresses `src` into `dst` as a complete standalone frame stream for `codec`.
 ///
-/// - [`OutputCodec::None`]: copies `src` verbatim.
-/// - [`OutputCodec::Gzip`]: RFC 1952 Gzip stream (default level `6`, clamped to `0..=9`).
-/// - [`OutputCodec::Zstd`]: RFC 8878 Zstandard frame (default level `3`).
-/// - [`OutputCodec::Lz4`]: standard LZ4 Frame (`0x184D2204`, independent 64 KiB blocks +
+/// - [`Compression::None`]: copies `src` verbatim.
+/// - [`Compression::Gzip`]: RFC 1952 Gzip stream (default level `6`, clamped to `0..=9`).
+/// - [`Compression::Zstd`]: RFC 8878 Zstandard frame (default level `3`).
+/// - [`Compression::Lz4`]: standard LZ4 Frame (`0x184D2204`, independent 64 KiB blocks +
 ///   `xxHash32` content checksum).
+/// - [`Compression::Bzip2`] and [`Compression::Xz`]: returns [`CompressError::Unsupported`].
 pub fn compress_bytes(
-    codec: OutputCodec,
+    codec: Compression,
     level: Option<i32>,
     src: &[u8],
     dst: &mut Vec<u8>,
 ) -> Result<(), CompressError> {
     match codec {
-        OutputCodec::None => copy_bytes(src, dst, None),
-        OutputCodec::Gzip => compress_deflate_inner(src, level.unwrap_or(6), true, dst),
-        OutputCodec::Zstd => {
+        Compression::None => copy_bytes(src, dst, None),
+        Compression::Gzip => compress_deflate_inner(src, level.unwrap_or(6), true, dst),
+        Compression::Zstd => {
             dst.clear();
             append_zstd_level(src, level.unwrap_or(3), dst)
         }
-        OutputCodec::Lz4 => {
+        Compression::Lz4 => {
             dst.clear();
             append_lz4_frame_inner(src, dst, true)
         }
+        Compression::Bzip2 => Err(Unsupported("Bzip2 compression unsupported")),
+        Compression::Xz => Err(Unsupported("XZ compression unsupported")),
     }
 }
 
@@ -3191,7 +3100,7 @@ pub fn decompress_with(
         Compression::Gzip => decompress_gzip_stream(src, out, max_bytes),
         Compression::Zstd => decompress_zstd_stream(src, out, max_bytes),
         Compression::Bzip2 => decompress_bz2(src, out, max_bytes),
-        Compression::Xz => decompress_xz(src, out, max_bytes),
+        Compression::Xz => decompress_xz(src, out, max_bytes, None),
     }
 }
 
@@ -3205,17 +3114,6 @@ pub fn decompress_auto(
     let codec = detect_compression(src);
     decompress_with(codec, src, out, max_bytes)?;
     Ok(codec)
-}
-
-/// Decompresses a complete frame stream produced for `codec` into `out` without requiring an
-/// up-front uncompressed length, enforcing `max_bytes` and [`DEFAULT_ZSTD_WINDOW_LOG_MAX`].
-pub fn decompress_stream(
-    codec: OutputCodec,
-    src: &[u8],
-    out: &mut Vec<u8>,
-    max_bytes: usize,
-) -> Result<(), CompressError> {
-    decompress_with(codec.to_compression(), src, out, max_bytes)
 }
 
 fn decompress_gzip_stream(
@@ -3495,7 +3393,7 @@ mod writer {
     use core::fmt;
     use std::io::{Error as StdIoError, Result as StdIoResult, Write};
 
-    use super::{OutputCodec, compress_lz4_block_frame, lz4_frame_header};
+    use super::{Compression, compress_lz4_block_frame, lz4_frame_header};
     use crate::io::checksum::Xxh32;
 
     const LZ4_BLOCK_MAX: usize = 64 << 10;
@@ -3698,7 +3596,7 @@ mod writer {
     /// underlying writer while surfacing I/O errors. Dropping an unfinished writer makes a
     /// best-effort attempt to write the trailer.
     pub struct CompressWriter<W: Write> {
-        codec: OutputCodec,
+        codec: Compression,
         inner: Option<CompressWriterInner<W>>,
     }
 
@@ -3711,10 +3609,6 @@ mod writer {
         }
     }
 
-    #[cfg(any(
-        not(feature = "io-gzip"),
-        not(all(feature = "io-zstd-c", not(target_family = "wasm"), not(miri)))
-    ))]
     fn unsupported_io(msg: &'static str) -> StdIoError {
         StdIoError::new(std::io::ErrorKind::Unsupported, msg)
     }
@@ -3722,11 +3616,14 @@ mod writer {
     impl<W: Write> CompressWriter<W> {
         /// Creates a new streaming [`CompressWriter`] for `codec` with an optional codec-specific
         /// compression `level` (Gzip defaults to `6` clamped to `0..=9`; Zstd defaults to `3`).
-        pub fn new(inner: W, codec: OutputCodec, level: Option<i32>) -> StdIoResult<Self> {
+        ///
+        /// Returns [`std::io::ErrorKind::Unsupported`] for [`Compression::Bzip2`] and
+        /// [`Compression::Xz`].
+        pub fn new(inner: W, codec: Compression, level: Option<i32>) -> StdIoResult<Self> {
             let state = match codec {
-                OutputCodec::None => CompressWriterInner::None(inner),
-                OutputCodec::Lz4 => CompressWriterInner::Lz4(Lz4FrameWriter::new(inner)),
-                OutputCodec::Gzip => {
+                Compression::None => CompressWriterInner::None(inner),
+                Compression::Lz4 => CompressWriterInner::Lz4(Lz4FrameWriter::new(inner)),
+                Compression::Gzip => {
                     #[cfg(feature = "io-gzip")]
                     {
                         CompressWriterInner::Gzip(GzipStreamWriter::new(inner, level.unwrap_or(6)))
@@ -3739,7 +3636,7 @@ mod writer {
                         ));
                     }
                 }
-                OutputCodec::Zstd => {
+                Compression::Zstd => {
                     #[cfg(all(feature = "io-zstd-c", not(target_family = "wasm"), not(miri)))]
                     {
                         CompressWriterInner::Zstd(zstd::stream::write::Encoder::new(
@@ -3759,6 +3656,14 @@ mod writer {
                         ));
                     }
                 }
+                Compression::Bzip2 => {
+                    let _ = (inner, level);
+                    return Err(unsupported_io("Bzip2 compression unsupported"));
+                }
+                Compression::Xz => {
+                    let _ = (inner, level);
+                    return Err(unsupported_io("XZ compression unsupported"));
+                }
             };
             Ok(Self {
                 codec,
@@ -3766,10 +3671,10 @@ mod writer {
             })
         }
 
-        /// Returns the configured [`OutputCodec`].
+        /// Returns the configured [`Compression`] codec.
         #[inline]
         #[must_use]
-        pub const fn codec(&self) -> OutputCodec {
+        pub const fn codec(&self) -> Compression {
             self.codec
         }
 

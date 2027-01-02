@@ -203,10 +203,7 @@ impl LineIndex {
             Err(i) => i.saturating_sub(1),
         };
         let start = self.line_starts[line];
-        let mut end = clamped.max(start);
-        while end > start && !text.is_char_boundary(end) {
-            end -= 1;
-        }
+        let end = stury::ops::outline::floor_char_boundary(text, clamped.max(start));
         let col = match enc {
             PosEncoding::Utf8 => end - start,
             PosEncoding::Utf16 => text[start..end].encode_utf16().count(),
@@ -685,7 +682,7 @@ impl LspState {
     }
 
     fn handle_message(&mut self, body: &[u8], out: &mut impl io::Write) {
-        let tape = match fjson::build_with_options(body, fjson::ParseOptions::default()) {
+        let tape = match fjson::build(body, fjson::ParseOptions::default()) {
             Ok(t) => t,
             Err(e) => {
                 let _ = write_content_length(
@@ -1353,16 +1350,16 @@ pub(crate) fn run_lsp(o: &CliOptions) -> Res {
         let stdin = io::stdin();
         let mut br = BufReader::new(stdin.lock());
         loop {
-            match read_rpc_message(&mut br, max_req, false) {
+            match read_rpc_message(&mut br, max_req) {
                 Ok(RpcRead::Eof) => {
                     let _ = tx.send(ReaderEvent::Eof);
                     break;
                 }
-                Ok(RpcRead::Err(m, _)) => {
+                Ok(RpcRead::Err(m)) => {
                     let _ = tx.send(ReaderEvent::FramingErr(m));
                     break;
                 }
-                Ok(RpcRead::Msg(body, _)) => {
+                Ok(RpcRead::Msg(body)) => {
                     if tx.send(ReaderEvent::Msg(body)).is_err() {
                         break;
                     }

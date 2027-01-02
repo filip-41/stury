@@ -8,10 +8,8 @@ use stury::formats::markdown::{
     MarkdownOptions, MarkdownTableOptions, MarkdownView, MarkdownWriteOptions,
     read_markdown_table_batches, write_markdown_at,
 };
-use stury::formats::orc::{has_orc_magic_and_tail, read_orc_batches};
-use stury::formats::protobuf::{
-    ProtobufOptions, parse_textproto_cst_with_options, parse_wire_with_options,
-};
+use stury::formats::orc::has_orc_magic_and_tail;
+use stury::formats::protobuf::{ProtobufOptions, parse_textproto_cst, parse_wire};
 use stury::formats::sqlite::SqliteReader;
 use stury::host::{InlineExecutor, NeverCancel, OwnedReadAt, ReadAt};
 use stury::model::cst::SourceBuf;
@@ -122,6 +120,7 @@ fn messy_csv_bom_crlf_embedded_newline_and_quotes() {
     let raw = "\u{FEFF}id,note,count\r\n1,\"line one\r\nline \"\"two\"\"\",10\r\n2,\"comma, here\",20\r\n";
     let (schema, batches) = read_csv_batches(
         raw.as_bytes(),
+        None,
         CsvOptions::default(),
         None,
         Vec::new(),
@@ -174,6 +173,7 @@ SELECT COUNT(*) FROM input;
         };
         let res = read_markdown_table_batches(
             Arc::clone(&ra),
+            None,
             &md_opts,
             &topts,
             &InlineExecutor,
@@ -193,7 +193,12 @@ SELECT COUNT(*) FROM input;
     let rendered = report.render_text(&opts);
     assert!(rendered.contains("Release Notes"), "{rendered}");
 
-    let (tape, facts) = stury::formats::markdown::parse_markdown(md).expect("parse md");
+    let (tape, facts) = stury::formats::markdown::parse_markdown(
+        md,
+        &stury::formats::markdown::MarkdownOptions::default(),
+        &stury::host::NeverCancel,
+    )
+    .expect("parse md");
     let mut round = Vec::new();
     write_markdown_at(
         &tape,
@@ -220,7 +225,19 @@ fn adversarial_sqlite_orc_avro_protobuf_and_textproto_reject_or_preserve() {
     let bad_orc = Arc::new(OwnedReadAt::from_vec(
         b"ORC\x00\x01\x02\x03\x04\xff".to_vec(),
     ));
-    assert!(read_orc_batches(bad_orc, None, Vec::new(), &InlineExecutor, &NeverCancel).is_err());
+    assert!(
+        stury::formats::orc::OrcSource::new(
+            bad_orc,
+            None,
+            stury::formats::orc::OrcReadOptions {
+                projection: None,
+                predicates: Vec::new(),
+                ..Default::default()
+            }
+        )
+        .and_then(|__s| stury::formats::orc::read_orc_batches(&__s, &InlineExecutor, &NeverCancel))
+        .is_err()
+    );
 
     // Avro: bad sync marker / truncated header must fail cleanly.
     let bad_avro = b"Obj\x01\x02\x04avro.codec\x08null\x00short";
@@ -230,12 +247,12 @@ fn adversarial_sqlite_orc_avro_protobuf_and_textproto_reject_or_preserve() {
 
     // Protobuf wire: unknown field tags preserved cleanly; truncated varint rejected.
     let wire = [0x08u8, 0x96, 0x01, 0x12, 0x02, b'h', b'i'];
-    assert!(parse_wire_with_options(&wire, ProtobufOptions::default()).is_ok());
-    assert!(parse_wire_with_options(&[0x08u8, 0x80], ProtobufOptions::default()).is_err());
+    assert!(parse_wire(&wire, ProtobufOptions::default()).is_ok());
+    assert!(parse_wire(&[0x08u8, 0x80], ProtobufOptions::default()).is_err());
 
     // Textproto CST preserves comments across edit.
     let tp = b"# service config\nname: \"api\" # svc name\nport: 8080\n";
-    let cst = parse_textproto_cst_with_options(
+    let cst = parse_textproto_cst(
         SourceBuf::from_utf8(tp.to_vec()).unwrap(),
         ProtobufOptions::default(),
     )

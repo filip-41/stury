@@ -1,4 +1,4 @@
-//! Streaming TOML 1.0/1.1 writer implementing [`crate::model::write::FormatWriter`]
+//! Streaming TOML 1.1 writer implementing [`crate::model::write::FormatWriter`]
 //! (`no_std + alloc`, `#![forbid(unsafe_code)]`) with iterative traversal, comment sanitization,
 //! and style preservation.
 
@@ -7,7 +7,6 @@
 use alloc::string::String;
 use alloc::{vec, vec::Vec};
 
-use crate::host::ByteWrite;
 use crate::model::cst::helpers::{
     collect_tape_members, decode_tape_raw_or_alloc, finish_buf_write, impl_config_format_writer,
     push_write_indent, tape_style_of,
@@ -15,13 +14,11 @@ use crate::model::cst::helpers::{
 use crate::model::facts::{FactKind, FactMask, FactStyle, TreeFacts};
 use crate::model::format::FormatId;
 use crate::model::write::{
-    WriteError as WE, WriteOptions, WriteReport, collect_tape_member_vals, emit_comments_with,
-    for_each_obj_pair, present_facts, validate_indent, write_i64_bytes, write_single_doc,
-    write_tape_temporal, write_u64_bytes,
+    WriteError as WE, WriteOptions, emit_comments_with, for_each_obj_pair, present_facts,
+    validate_indent, write_i64_bytes, write_tape_temporal, write_u64_bytes,
 };
 use crate::model::{NodeKind as NK, TreeTape};
 
-use super::TomlSpec;
 use super::scalar::{
     can_single_quote, is_valid_bare_key, parse_toml_datetime, parse_toml_number,
     write_toml_basic_string, write_toml_f64,
@@ -31,34 +28,18 @@ use super::scalar::{
 #[derive(Debug, Clone)]
 pub struct TomlWriter {
     opts: WriteOptions,
-    spec: TomlSpec,
     bytes_written: u64,
 }
 
 impl TomlWriter {
     /// Creates a new TOML 1.1 [`TomlWriter`] with `opts`.
     pub fn new(opts: WriteOptions) -> Result<Self, WE> {
-        Self::with_spec(TomlSpec::V1_1, opts)
-    }
-    /// Creates a new [`TomlWriter`] targeting an explicit [`TomlSpec`].
-    pub fn with_spec(spec: TomlSpec, opts: WriteOptions) -> Result<Self, WE> {
         validate_indent(&opts)?;
         Ok(Self {
             opts,
-            spec,
             bytes_written: 0,
         })
     }
-}
-
-/// Convenience helper writing `tape` (and optional `facts`) as TOML to `out`.
-pub fn write_toml(
-    tape: &TreeTape<'_>,
-    facts: Option<&TreeFacts>,
-    opts: WriteOptions,
-    out: &mut dyn ByteWrite,
-) -> Result<WriteReport, WE> {
-    write_single_doc(TomlWriter::new(opts)?, tape, facts, out)
 }
 
 fn emit_key_raw(k: &str, ascii: bool, out: &mut Vec<u8>) {
@@ -94,7 +75,6 @@ impl_config_format_writer!(
             tape,
             facts,
             opts: &w.opts,
-            spec: w.spec,
             out: &mut buf,
             wrote: false,
             scratch: Vec::new(),
@@ -113,14 +93,13 @@ struct TableJob(
 enum InlineJob {
     Val(usize),
     Arr(usize, usize, bool),
-    Obj(Vec<(String, usize)>, usize),
+    Obj(Vec<(String, usize, usize)>, usize),
 }
 
 struct TomlEmitCtx<'a> {
     tape: &'a TreeTape<'a>,
     facts: Option<&'a TreeFacts>,
     opts: &'a WriteOptions,
-    spec: TomlSpec,
     out: &'a mut Vec<u8>,
     wrote: bool,
     scratch: Vec<u8>,
@@ -293,16 +272,36 @@ impl<'a> TomlEmitCtx<'a> {
                         Some(NK::False) => self.out.extend_from_slice(b"false"),
                         Some(NK::Int) => {
                             let v = n.lo() as i64;
-                            let styled = (v >= 0)
-                                .then(|| match self.style_of(idx) {
-                                    Some(FactStyle::Hex) => Some(alloc::format!("0x{v:x}")),
-                                    Some(FactStyle::Octal) => Some(alloc::format!("0o{v:o}")),
-                                    Some(FactStyle::Binary) => Some(alloc::format!("0b{v:b}")),
+                            let radix = if v >= 0 {
+                                match self.style_of(idx) {
+                                    Some(FactStyle::Hex) => Some((16u64, b'x')),
+                                    Some(FactStyle::Octal) => Some((8u64, b'o')),
+                                    Some(FactStyle::Binary) => Some((2u64, b'b')),
                                     _ => None,
-                                })
-                                .flatten();
-                            if let Some(s) = styled {
-                                self.out.extend_from_slice(s.as_bytes());
+                                }
+                            } else {
+                                None
+                            };
+                            if let Some((base, pfx)) = radix {
+                                const HEX: &[u8; 16] = b"0123456789abcdef";
+                                let mut rbuf = [0u8; 66];
+                                let mut pos = rbuf.len();
+                                let mut val = v as u64;
+                                if val == 0 {
+                                    pos -= 1;
+                                    rbuf[pos] = b'0';
+                                } else {
+                                    while val > 0 {
+                                        pos -= 1;
+                                        rbuf[pos] = HEX[(val % base) as usize];
+                                        val /= base;
+                                    }
+                                }
+                                pos -= 1;
+                                rbuf[pos] = pfx;
+                                pos -= 1;
+                                rbuf[pos] = b'0';
+                                self.out.extend_from_slice(&rbuf[pos..]);
                             } else {
                                 write_i64_bytes(v, self.out);
                             }
@@ -328,14 +327,14 @@ impl<'a> TomlEmitCtx<'a> {
                             write_tape_temporal(n, true, self.out);
                         }
                         Some(NK::String) => {
-                            let mut tmp = Vec::new();
-                            let raw = decode_tape_raw_or_alloc(self.tape, n, &mut tmp);
-                            if (self.style_of(idx) == Some(FactStyle::Temporal)
-                                || self.has_temporal_tag(idx))
-                                && parse_toml_datetime(raw, self.spec).is_ok()
+                            let style = self.style_of(idx);
+                            let has_temp_tag = self.has_temporal_tag(idx);
+                            let raw = decode_tape_raw_or_alloc(self.tape, n, &mut self.scratch);
+                            if (style == Some(FactStyle::Temporal) || has_temp_tag)
+                                && parse_toml_datetime(raw).is_ok()
                             {
                                 self.out.extend_from_slice(raw);
-                            } else if self.style_of(idx) == Some(FactStyle::Single)
+                            } else if style == Some(FactStyle::Single)
                                 && core::str::from_utf8(raw)
                                     .is_ok_and(|s| can_single_quote(s, self.opts.ascii))
                             {
@@ -351,7 +350,7 @@ impl<'a> TomlEmitCtx<'a> {
                             st.push(InlineJob::Arr(idx + 1, idx + n.n() as usize, true));
                         }
                         Some(NK::Object) => {
-                            let ms = collect_tape_member_vals(
+                            let ms = collect_tape_members(
                                 self.tape,
                                 idx,
                                 self.opts.sort_keys,
@@ -384,7 +383,7 @@ impl<'a> TomlEmitCtx<'a> {
                     if *n > 0 {
                         self.out.extend_from_slice(b", ");
                     }
-                    let (ref k, vi) = ms[*n];
+                    let (ref k, _, vi) = ms[*n];
                     emit_key_raw(k, self.opts.ascii, self.out);
                     self.out.extend_from_slice(b" = ");
                     *n += 1;

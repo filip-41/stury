@@ -21,7 +21,7 @@ use crate::ir::nav::{DisplaySuffix, NavPlan};
 use crate::ir::{EmbedMode, EmbedSpec};
 use crate::lang::is_format_tag;
 use crate::lang::jq::CompiledJq;
-use crate::lang::sq::{CompiledSq, ShadowingPolicy, SqWrapMode};
+use crate::lang::sq::{CompiledSq, SqWrapMode};
 use crate::model::SourceError;
 use crate::model::columnar::{LogicalType, OwnedBatch, ScalarValue};
 
@@ -153,15 +153,19 @@ impl EmbedRegistry {
     /// then static zero-allocation built-in fallback).
     #[must_use]
     pub fn get(&self, lang: &str) -> Option<&dyn EmbedProvider> {
-        let key = lang.to_ascii_lowercase();
-        if let Some(p) = self.providers.get(&key) {
+        let lower: alloc::borrow::Cow<'_, str> = if lang.bytes().any(|b| b.is_ascii_uppercase()) {
+            alloc::borrow::Cow::Owned(lang.to_ascii_lowercase())
+        } else {
+            alloc::borrow::Cow::Borrowed(lang)
+        };
+        if let Some(p) = self.providers.get(lower.as_ref()) {
             return Some(p.as_ref());
         }
         if !self.include_builtins {
             return None;
         }
         matches!(
-            key.as_str(),
+            lower.as_ref(),
             "sql" | "jq" | "sq" | "peg" | "jsonpath" | "xpath" | "css"
         )
         .then_some(&BUILTIN_EMBED as &dyn EmbedProvider)
@@ -275,39 +279,6 @@ fn eval_builtin_embed_batches(
                 true,
             )
         }
-        "sq" if sq_parse_single_json => {
-            let eng = QueryEngine::new();
-            let vals = super::sq_wire::batches_to_scalars(in_batches, None, false, false);
-            let opts = SqRunOptions {
-                extra_inputs: vals.clone(),
-                ..SqRunOptions::default()
-            };
-            let doc = match vals.len() {
-                0 => ScalarValue::Null,
-                1 => {
-                    let single = vals.into_iter().next().unwrap();
-                    #[cfg(feature = "fmt-json")]
-                    if let ScalarValue::Utf8(ref s) = single
-                        && matches!(s.trim().as_bytes().first(), Some(b'{' | b'['))
-                        && let Ok(tape) = crate::formats::json::build(s.trim().as_bytes())
-                        && !tape.nodes().is_empty()
-                    {
-                        tape.to_scalar(0)
-                    } else {
-                        single
-                    }
-                    #[cfg(not(feature = "fmt-json"))]
-                    single
-                }
-                _ => ScalarValue::List(vals),
-            };
-            let compiled = eng.compile_sq_with_options(body, &opts.compile)?;
-            let out = eng.eval_compiled_sq_scalar_at_depth(&compiled, doc, &opts, next_depth)?;
-            Ok((
-                vec![String::from("value")],
-                single_col_batch(LogicalType::Variant, &out.values)?,
-            ))
-        }
         "sq" => eval_sq_embed_batches_at_depth(
             body,
             in_names,
@@ -316,6 +287,7 @@ fn eval_builtin_embed_batches(
             Some(clock),
             Some(cancel),
             next_depth,
+            sq_parse_single_json,
         ),
         "sql" => {
             let mut sub_eng = child_for_embed(engine, reg, !has_input, None);
@@ -384,8 +356,8 @@ impl CachedPegRunner {
         if self.cache.len() >= max_entries {
             self.cache.clear();
         }
-        let prog =
-            crate::lang::peg::compile(src).map_err(|e| alloc::format!("PEG compile error: {e}"))?;
+        let prog = crate::lang::peg::compile(src, &crate::lang::peg::PegCompileOptions::default())
+            .map_err(|e| alloc::format!("PEG compile error: {e}"))?;
         let eng = Arc::new(
             crate::engine::auto::PegEngine::new(prog)
                 .map_err(|e| alloc::format!("PEG engine error: {e}"))?,
@@ -405,10 +377,7 @@ impl CachedPegRunner {
     ) -> Result<Option<(VH, usize)>, String> {
         let eng = self.get_or_compile(src, 16)?;
         let sc = self.scratch.get_or_insert_default();
-        let tr = match rule {
-            Some(r) => eng.parse_to_tape_with_rule(input, r, partial, lim, sc),
-            None => eng.parse_to_tape(input, partial, lim, sc),
-        };
+        let tr = eng.parse_to_tape(input, rule, partial, lim, sc);
         let Ok(tr) = tr else { return Ok(None) };
         let vh = if !tr.tape.nodes().is_empty() {
             store.from_scalar(&tr.tape.to_scalar(0))
@@ -505,21 +474,18 @@ fn compile_nav_plan(
     xpath_ns: &[(String, String)],
 ) -> Result<NavPlan, QueryError> {
     match lang_lc {
-        "jsonpath" => crate::lang::jsonpath::compile(body.trim()),
-        "xpath" => {
-            if xpath_ns.is_empty() {
-                crate::lang::xpath::compile(body)
-            } else {
-                crate::lang::xpath::compile_with_options(
-                    body,
-                    &crate::lang::xpath::XPathOptions {
-                        namespaces: xpath_ns.to_vec(),
-                        ..Default::default()
-                    },
-                )
-            }
-        }
-        "css" => crate::lang::css::compile(body),
+        "jsonpath" => crate::lang::jsonpath::compile(
+            body.trim(),
+            &crate::lang::jsonpath::JsonPathOptions::default(),
+        ),
+        "xpath" => crate::lang::xpath::compile(
+            body,
+            &crate::lang::xpath::XPathOptions {
+                namespaces: xpath_ns.to_vec(),
+                ..Default::default()
+            },
+        ),
+        "css" => crate::lang::css::compile(body, &crate::lang::css::CssOptions::default()),
         other => {
             return Err(QueryError::Embed(alloc::format!(
                 "unsupported embed '{other}'"
@@ -793,7 +759,8 @@ fn eval_nav_on_tape_inner(
     if has_embeds {
         check_embed_depth(hook.embed_depth)?;
     }
-    let res = eval_plan_with_embed(tape, plan, opts, has_embeds.then_some(&mut *hook))?;
+    let idx = crate::engine::nav::TapeIndex::new(tape);
+    let res = eval_plan_with_embed(&idx, plan, opts, has_embeds.then_some(&mut *hook))?;
     let post = plan.post_embeds_slice();
     let first_post_markup = plan.display_suffix == DisplaySuffix::Default
         && post
@@ -847,7 +814,7 @@ fn eval_peg_bytes_diag(
     if prog.has_embeds() {
         check_embed_depth(hook.embed_depth)?;
     }
-    let tr = match peg.parse_to_tape(raw, true, lim, sc) {
+    let tr = match peg.parse_to_tape(raw, None, true, lim, sc) {
         Ok(tr) => tr,
         Err(e @ crate::engine::auto::PegError::NoMatch(_)) => return Ok(Err(e)),
         Err(e) => return Err(QueryError::Embed(alloc::format!("{e}"))),
@@ -887,7 +854,7 @@ impl QueryEngine {
     }
 
     /// Evaluates a compiled [`NavPlan`] on `tape`, supporting inline `NavPred::Embed` and
-    /// trailing `post_embeds` with full cross-language runtime hooks.
+    /// trailing `post_embeds`, optionally reusing an existing [`RegistryEmbedHook`].
     pub fn eval_nav_on_tape(
         &self,
         tape: &crate::model::TreeTape<'_>,
@@ -895,21 +862,14 @@ impl QueryEngine {
         opts: &crate::engine::nav::NavOptions,
         clock: Option<&dyn Clock>,
         cancel: Option<&dyn CancelToken>,
+        embed_hook: Option<&mut RegistryEmbedHook<'_>>,
     ) -> Result<Vec<ScalarValue>, QueryError> {
-        let mut hook = self.embed_hook(DEFAULT_WIRE_CFG, clock, cancel);
-        eval_nav_on_tape_inner(tape, plan, opts, &mut hook)
-    }
-
-    /// Evaluates a compiled [`NavPlan`] on `tape` reusing an existing [`RegistryEmbedHook`].
-    #[doc(hidden)]
-    pub fn eval_nav_on_tape_with_hook(
-        &self,
-        tape: &crate::model::TreeTape<'_>,
-        plan: &NavPlan,
-        opts: &crate::engine::nav::NavOptions,
-        hook: &mut RegistryEmbedHook<'_>,
-    ) -> Result<Vec<ScalarValue>, QueryError> {
-        eval_nav_on_tape_inner(tape, plan, opts, hook)
+        if let Some(hook) = embed_hook {
+            eval_nav_on_tape_inner(tape, plan, opts, hook)
+        } else {
+            let mut hook = self.embed_hook(DEFAULT_WIRE_CFG, clock, cancel);
+            eval_nav_on_tape_inner(tape, plan, opts, &mut hook)
+        }
     }
 
     /// Evaluates a compiled [`crate::engine::auto::PegEngine`] against `raw`, applying field-level and (when
@@ -1054,6 +1014,7 @@ pub(super) fn eval_plan_embed(
     apply_sql_embed_mode(mode, names, batches)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn eval_sq_embed_batches_at_depth(
     body: &str,
     col_names: &[String],
@@ -1062,16 +1023,54 @@ fn eval_sq_embed_batches_at_depth(
     clock: Option<&dyn Clock>,
     cancel: Option<&dyn CancelToken>,
     embed_depth: usize,
+    parse_single_json: bool,
 ) -> Result<(Vec<String>, Vec<OwnedBatch>), QueryError> {
     check_embed_depth(embed_depth)?;
     let owned = engine.is_none().then(QueryEngine::new);
     let eng = engine.unwrap_or_else(|| owned.as_ref().unwrap());
+    if parse_single_json {
+        let vals = super::sq_wire::batches_to_scalars(batches, None, false, false);
+        let opts = SqRunOptions {
+            extra_inputs: vals.clone(),
+            clock,
+            cancel,
+            ..SqRunOptions::default()
+        };
+        let doc = match vals.len() {
+            0 => ScalarValue::Null,
+            1 => {
+                let single = vals.into_iter().next().unwrap();
+                #[cfg(feature = "fmt-json")]
+                if let ScalarValue::Utf8(ref s) = single
+                    && matches!(s.trim().as_bytes().first(), Some(b'{' | b'['))
+                    && let Ok(tape) = crate::formats::json::build(
+                        s.trim().as_bytes(),
+                        crate::formats::json::ParseOptions::default(),
+                    )
+                    && !tape.nodes().is_empty()
+                {
+                    tape.to_scalar(0)
+                } else {
+                    single
+                }
+                #[cfg(not(feature = "fmt-json"))]
+                single
+            }
+            _ => ScalarValue::List(vals),
+        };
+        let compiled = eng.compile_sq(body, &opts.compile)?;
+        let out = eng.eval_compiled_sq_scalar_at_depth(&compiled, doc, &opts, embed_depth)?;
+        return Ok((
+            vec![String::from("value")],
+            single_col_batch(LogicalType::Variant, &out.values)?,
+        ));
+    }
     let opts = SqRunOptions {
         clock,
         cancel,
         ..SqRunOptions::default()
     };
-    let compiled = eng.compile_sq_with_options(body, &opts.compile)?;
+    let compiled = eng.compile_sq(body, &opts.compile)?;
     let rows = if batches.is_empty() {
         vec![ScalarValue::Null]
     } else {
@@ -1163,15 +1162,14 @@ fn apply_sql_embed_mode(
 // Per-session compiled-embed cache & `RegistryEmbedHook`
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, PartialEq, Eq)]
 struct SqCompileCacheKey {
     file_name: String,
     search_paths: Vec<String>,
     max_depth: usize,
     wrap_mode: u8,
-    shadowing_policy: u8,
     has_loader: bool,
-    schemas: Vec<(String, Vec<(String, String)>)>,
+    schemas: Vec<(String, Vec<(String, LogicalType)>)>,
 }
 
 impl SqCompileCacheKey {
@@ -1181,13 +1179,7 @@ impl SqCompileCacheKey {
             SqWrapMode::Edit => 1,
             SqWrapMode::Check => 2,
         };
-        let shadowing_policy = match opts.shadowing_policy {
-            ShadowingPolicy::Disabled => 0,
-            ShadowingPolicy::Warn => 1,
-            ShadowingPolicy::Enforce => 2,
-            ShadowingPolicy::StrictEnforce => 3,
-        };
-        let mut schemas: Vec<(String, Vec<(String, String)>)> = opts
+        let mut schemas: Vec<(String, Vec<(String, LogicalType)>)> = opts
             .table_schemas
             .iter()
             .map(|(k, s)| {
@@ -1195,7 +1187,7 @@ impl SqCompileCacheKey {
                     k.clone(),
                     s.columns
                         .iter()
-                        .map(|(n, ty)| (n.clone(), alloc::format!("{ty:?}")))
+                        .map(|c| (c.name.clone(), c.logical_type.clone()))
                         .collect(),
                 )
             })
@@ -1206,7 +1198,7 @@ impl SqCompileCacheKey {
                 p.table_schema()
                     .columns
                     .iter()
-                    .map(|c| (c.name.clone(), alloc::format!("{:?}", c.logical_type)))
+                    .map(|c| (c.name.clone(), c.logical_type.clone()))
                     .collect(),
             ));
         }
@@ -1215,14 +1207,13 @@ impl SqCompileCacheKey {
             search_paths: opts.search_paths.iter().map(|&s| String::from(s)).collect(),
             max_depth: opts.max_depth,
             wrap_mode,
-            shadowing_policy,
             has_loader: opts.loader.is_some(),
             schemas,
         }
     }
 }
 
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, PartialEq, Eq)]
 struct EmbedCacheKey {
     lang: String,
     body: String,
@@ -1248,7 +1239,7 @@ pub struct RegistryEmbedHook<'a> {
     clock: Option<&'a dyn Clock>,
     cancel: Option<&'a dyn CancelToken>,
     sq_opts: Option<&'a SqRunOptions<'a>>,
-    cache: BTreeMap<EmbedCacheKey, CachedEmbed>,
+    cache: Vec<(EmbedCacheKey, CachedEmbed)>,
     sq_store: Option<(Box<VmStore<'static>>, VmConstWatermark)>,
     hook_store: Option<(Box<VmStore<'static>>, VmConstWatermark)>,
     peg: CachedPegRunner,
@@ -1271,7 +1262,7 @@ macro_rules! cached_embed {
             param_names: $params,
             sq_ctx: $sq_ctx,
         };
-        if let Some(CachedEmbed::$var(c)) = $self.cache.get(&key) {
+        if let Some((_, CachedEmbed::$var(c))) = $self.cache.iter().find(|(k, _)| k == &key) {
             return Ok(Arc::clone(c));
         }
         let c = Arc::new(($build)(&key)?);
@@ -1290,7 +1281,7 @@ impl<'a> RegistryEmbedHook<'a> {
             clock: None,
             cancel: None,
             sq_opts: None,
-            cache: BTreeMap::new(),
+            cache: Vec::new(),
             sq_store: None,
             hook_store: None,
             peg: CachedPegRunner::new(),
@@ -1346,7 +1337,7 @@ impl<'a> RegistryEmbedHook<'a> {
         if self.cache.len() >= MAX_EMBED_CACHE_ENTRIES {
             self.cache.clear();
         }
-        self.cache.insert(key, val);
+        self.cache.push((key, val));
     }
 
     fn get_or_compile_jq(
@@ -1378,7 +1369,7 @@ impl<'a> RegistryEmbedHook<'a> {
         let sq_ctx = Some(SqCompileCacheKey::from_opts(&sq_opts.compile, sub_eng));
         cached_embed!(self, "sq", body, param_names, sq_ctx, Sq, |_| {
             sub_eng
-                .compile_sq_with_options(body, &sq_opts.compile)
+                .compile_sq(body, &sq_opts.compile)
                 .map_err(|e| alloc::format!("{e}"))
         })
     }
@@ -1550,24 +1541,33 @@ impl JqEmbedHook for RegistryEmbedHook<'_> {
         }
         let (lang, _) = validate_embed_tag(&spec.lang).map_err(|e| alloc::format!("{e}"))?;
         let (byte_lim, _, work_lim) = wire_limits(self.cfg);
-        let mut params = self
-            .engine
-            .map(|e| e.params_map().clone())
-            .unwrap_or_default();
+        let mut params_owned: Option<BTreeMap<String, ScalarValue>> = None;
         if let Some(bh) = arg2 {
             match handle_to_scalar_checked(bh, store, byte_lim, work_lim, self.cancel)? {
-                ScalarValue::Struct(fs) => fs.into_iter().for_each(|(k, v)| {
-                    params.insert(String::from(k.as_ref()), v);
-                }),
+                ScalarValue::Struct(fs) => {
+                    let m = params_owned.insert(
+                        self.engine
+                            .map(|e| e.params_map().clone())
+                            .unwrap_or_default(),
+                    );
+                    fs.into_iter().for_each(|(k, v)| {
+                        m.insert(String::from(k.as_ref()), v);
+                    });
+                }
                 ScalarValue::Null => {}
                 _ => return Err(String::from("embed bindings argument must be an object")),
             }
         }
+        let empty_params = BTreeMap::new();
+        let params_ref = params_owned
+            .as_ref()
+            .or_else(|| self.engine.map(QueryEngine::params_map))
+            .unwrap_or(&empty_params);
         let use_builtin = self.registry.is_builtin_active(&lang);
         if lang == "sql" && use_builtin {
             let sc = handle_to_scalar_checked(input, store, byte_lim, work_lim, self.cancel)?;
             let src = BatchTableSource::from_scalar(sc).map_err(|e| alloc::format!("{e}"))?;
-            let eng = child_for_embed(self.engine, self.registry, false, Some(params))
+            let eng = child_for_embed(self.engine, self.registry, false, params_owned)
                 .with_primary(Arc::new(src));
             let plan = eng
                 .compile_sql(&spec.body)
@@ -1592,8 +1592,8 @@ impl JqEmbedHook for RegistryEmbedHook<'_> {
         }
         if lang == "sq" && use_builtin {
             let in_sv = handle_to_scalar_checked(input, store, byte_lim, work_lim, self.cancel)?;
-            let param_names: Vec<String> = params.keys().cloned().collect();
-            let sub_eng = child_for_embed(self.engine, self.registry, false, Some(params));
+            let param_names: Vec<String> = params_ref.keys().cloned().collect();
+            let sub_eng = child_for_embed(self.engine, self.registry, false, params_owned);
             let mut sq_opts = self.sq_opts.cloned().unwrap_or_else(|| SqRunOptions {
                 max_steps: self.cfg.max_steps,
                 max_mem_bytes: self.cfg.max_mem_bytes,
@@ -1622,9 +1622,9 @@ impl JqEmbedHook for RegistryEmbedHook<'_> {
             return project_embed_handles(spec.mode, outs, self.cfg, self.cancel, store);
         }
         if lang == "jq" && use_builtin {
-            let param_names: Vec<String> = params.keys().cloned().collect();
+            let param_names: Vec<String> = params_ref.keys().cloned().collect();
             let compiled = self.get_or_compile_jq(&spec.body, param_names)?;
-            let vars = params_map_to_vars(&params, store);
+            let vars = params_map_to_vars(params_ref, store);
             let (cfg, clock, cancel) = (self.cfg, self.clock, self.cancel);
             let out = self.with_next_depth(|this| {
                 let mut hooks = JqRuntimeHooks {
@@ -1738,8 +1738,13 @@ mod tests {
             opts.xpath_ns
                 .push((String::from("p"), String::from("urn:test")));
             let eng = QueryEngine::new().with_options(opts);
-            let jq_c = eng.compile_jq("~xpath{string(//p:item)}").unwrap();
-            let jq_res = eng.eval_jq_scalar(&jq_c, &ns_xml, JqRunConfig::default());
+            let jq_c = eng
+                .compile_jq(
+                    "~xpath{string(//p:item)}",
+                    &crate::lang::jq::JqCompileOptions::default(),
+                )
+                .unwrap();
+            let jq_res = eng.eval_jq_scalar(&jq_c, &ns_xml, JqRunConfig::default(), None, None);
             assert_eq!(jq_res.values, vec![ScalarValue::Utf8(String::from("42"))]);
             let (_, xp_b) = eval_nav_on_batches(
                 "xpath",
@@ -1762,9 +1767,14 @@ mod tests {
     #[test]
     fn registry_embed_hook_caches_across_rows() {
         let eng = QueryEngine::new();
-        let compiled = eng.compile_jq(".[] | ~jq{. * 2}").unwrap();
+        let compiled = eng
+            .compile_jq(
+                ".[] | ~jq{. * 2}",
+                &crate::lang::jq::JqCompileOptions::default(),
+            )
+            .unwrap();
         let arr = ScalarValue::List((1..=20i64).map(ScalarValue::Int64).collect());
-        let res = eng.eval_jq_scalar(&compiled, &arr, JqRunConfig::default());
+        let res = eng.eval_jq_scalar(&compiled, &arr, JqRunConfig::default(), None, None);
         assert!(res.error.is_none());
         assert_eq!(res.values.len(), 20);
         assert_eq!(res.values[0], ScalarValue::Int64(2));

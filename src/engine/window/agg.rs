@@ -13,8 +13,8 @@ use crate::model::columnar::{
 
 use super::super::eval_ops::{extract_col_f64, extract_col_i128};
 use super::super::sort::{
-    cmp_col_non_null_with_mode, col_row_is_null, copy_non_null_row, flush_col_arena,
-    push_default_slot, push_scalar_into_col_data_checked, record_null_absent,
+    cmp_col_non_null, col_row_is_null, copy_non_null_row, flush_col_arena, push_default_slot,
+    push_scalar_into_col_data_checked, record_null_absent,
 };
 use super::super::{EngineError, unwrap_dict_type};
 use super::frame::excluded_subranges;
@@ -244,6 +244,7 @@ pub(super) struct PartitionFrame<'a> {
     pub(super) bounds: &'a [(usize, usize)],
     pub(super) kind: FrameKind,
     pub(super) exclude: FrameExclude,
+    pub(super) hash_seed: u64,
 }
 
 impl<'a> PartitionFrame<'a> {
@@ -391,39 +392,194 @@ pub(super) fn eval_op_on_partition(
             eval_framed_value_op(&batch.columns[col], pf, null_treatment, pos)
         }
         WindowOp::CountDistinct(col_idx) => {
+            use crate::model::columnar::hash::hash_bytes;
+            const MAX_PROBE_LEN: usize = 64;
+            let seed = pf.hash_seed;
             let col = &batch.columns[col_idx];
             // Assign each non-null row in the partition a dense u32 distinct-value ID once
-            // (O(N log N)) with canonical float normalization (-0.0 -> +0.0, canonical NaN).
-            let mut dict: alloc::collections::BTreeMap<Vec<u8>, u32> =
-                alloc::collections::BTreeMap::new();
+            // in O(N) amortized time with canonical float normalization (-0.0 -> +0.0, NaN).
+            // Starts small so memory scales with NDV rather than partition size, and falls back
+            // to a BTreeMap if collision probes ever exceed MAX_PROBE_LEN.
             let mut row_ids: Vec<u32> = Vec::with_capacity(n);
-            let mut key_buf = Vec::new();
-            for &r in pf.order {
-                let p = r as usize;
-                if col_row_is_null(col, p) {
-                    row_ids.push(u32::MAX);
-                    continue;
+            let num_distinct = match &col.data {
+                ColumnData::FlatI32(_)
+                | ColumnData::FlatI64(_)
+                | ColumnData::FlatU64(_)
+                | ColumnData::FlatF64(_) => {
+                    let mut slots = alloc::vec![u32::MAX; 16];
+                    let mut vals: Vec<(u64, u64)> = Vec::new();
+                    let mut fallback: Option<alloc::collections::BTreeMap<u64, u32>> = None;
+                    let canon_nan = f64::NAN.to_bits();
+                    for &r in pf.order {
+                        let p = r as usize;
+                        if col_row_is_null(col, p) {
+                            row_ids.push(u32::MAX);
+                            continue;
+                        }
+                        let bits = match &col.data {
+                            ColumnData::FlatI32(v) => v[p] as u32 as u64,
+                            ColumnData::FlatI64(v) => v[p] as u64,
+                            ColumnData::FlatU64(v) => v[p],
+                            ColumnData::FlatF64(v) => {
+                                let f = v[p];
+                                if f.is_nan() {
+                                    canon_nan
+                                } else if f == 0.0 {
+                                    0.0f64.to_bits()
+                                } else {
+                                    f.to_bits()
+                                }
+                            }
+                            _ => unreachable!(),
+                        };
+                        if let Some(map) = fallback.as_mut() {
+                            let next_id = map.len() as u32;
+                            let id = *map.entry(bits).or_insert(next_id);
+                            row_ids.push(id);
+                            continue;
+                        }
+                        let h = hash_bytes(&bits.to_le_bytes(), seed);
+                        if (vals.len() + 1) * 10 >= slots.len() * 7 {
+                            let new_cap = slots.len() * 2;
+                            slots.clear();
+                            slots.resize(new_cap, u32::MAX);
+                            let mask = new_cap - 1;
+                            for (i, &(_, eh)) in vals.iter().enumerate() {
+                                let mut s = (eh as usize) & mask;
+                                while slots[s] != u32::MAX {
+                                    s = (s + 1) & mask;
+                                }
+                                slots[s] = i as u32;
+                            }
+                        }
+                        let mask = slots.len() - 1;
+                        let mut s = (h as usize) & mask;
+                        let mut probes = 0usize;
+                        let id = loop {
+                            let raw = slots[s];
+                            if raw == u32::MAX {
+                                let next_id = vals.len() as u32;
+                                vals.push((bits, h));
+                                slots[s] = next_id;
+                                break next_id;
+                            }
+                            let (eb, eh) = vals[raw as usize];
+                            if eh == h && eb == bits {
+                                break raw;
+                            }
+                            probes += 1;
+                            if probes > MAX_PROBE_LEN {
+                                let mut map = alloc::collections::BTreeMap::new();
+                                for (i, &(k, _)) in vals.iter().enumerate() {
+                                    map.insert(k, i as u32);
+                                }
+                                vals.clear();
+                                vals.shrink_to_fit();
+                                slots.clear();
+                                slots.shrink_to_fit();
+                                let next_id = map.len() as u32;
+                                let id = *map.entry(bits).or_insert(next_id);
+                                fallback = Some(map);
+                                break id;
+                            }
+                            s = (s + 1) & mask;
+                        };
+                        row_ids.push(id);
+                    }
+                    fallback.map_or(vals.len(), |m| m.len())
                 }
-                let sc = match col.slice_row_typed_scalar(p) {
-                    ScalarValue::Float64(f) if f.to_bits() == (-0.0f64).to_bits() => {
-                        ScalarValue::Float64(0.0)
+                _ => {
+                    let mut slots = alloc::vec![u32::MAX; 16];
+                    let mut entries: Vec<(usize, usize, u64)> = Vec::new();
+                    let mut arena: Vec<u8> = Vec::new();
+                    let mut fallback: Option<alloc::collections::BTreeMap<Vec<u8>, u32>> = None;
+                    let mut key_buf = Vec::new();
+                    for &r in pf.order {
+                        let p = r as usize;
+                        if col_row_is_null(col, p) {
+                            row_ids.push(u32::MAX);
+                            continue;
+                        }
+                        let sc = match col.slice_row_typed_scalar(p) {
+                            ScalarValue::Float64(f) if f.to_bits() == (-0.0f64).to_bits() => {
+                                ScalarValue::Float64(0.0)
+                            }
+                            ScalarValue::Float64(f) if f.is_nan() => ScalarValue::Float64(f64::NAN),
+                            other => other,
+                        };
+                        key_buf.clear();
+                        super::super::spill::encode_scalar_into(&mut key_buf, &sc)?;
+                        if let Some(map) = fallback.as_mut() {
+                            let id = if let Some(&existing) = map.get(&key_buf) {
+                                existing
+                            } else {
+                                let next_id = map.len() as u32;
+                                map.insert(key_buf.clone(), next_id);
+                                next_id
+                            };
+                            row_ids.push(id);
+                            continue;
+                        }
+                        let h = hash_bytes(&key_buf, seed);
+                        if (entries.len() + 1) * 10 >= slots.len() * 7 {
+                            let new_cap = slots.len() * 2;
+                            slots.clear();
+                            slots.resize(new_cap, u32::MAX);
+                            let mask = new_cap - 1;
+                            for (i, &(_, _, eh)) in entries.iter().enumerate() {
+                                let mut s = (eh as usize) & mask;
+                                while slots[s] != u32::MAX {
+                                    s = (s + 1) & mask;
+                                }
+                                slots[s] = i as u32;
+                            }
+                        }
+                        let mask = slots.len() - 1;
+                        let mut s = (h as usize) & mask;
+                        let mut probes = 0usize;
+                        let id = loop {
+                            let raw = slots[s];
+                            if raw == u32::MAX {
+                                let next_id = entries.len() as u32;
+                                let off = arena.len();
+                                arena.extend_from_slice(&key_buf);
+                                entries.push((off, key_buf.len(), h));
+                                slots[s] = next_id;
+                                break next_id;
+                            }
+                            let (off, len, eh) = entries[raw as usize];
+                            if eh == h && arena[off..off + len] == key_buf[..] {
+                                break raw;
+                            }
+                            probes += 1;
+                            if probes > MAX_PROBE_LEN {
+                                let mut map = alloc::collections::BTreeMap::new();
+                                for (i, &(eoff, elen, _)) in entries.iter().enumerate() {
+                                    map.insert(arena[eoff..eoff + elen].to_vec(), i as u32);
+                                }
+                                entries.clear();
+                                entries.shrink_to_fit();
+                                arena.clear();
+                                arena.shrink_to_fit();
+                                slots.clear();
+                                slots.shrink_to_fit();
+                                let id = if let Some(&existing) = map.get(&key_buf) {
+                                    existing
+                                } else {
+                                    let next_id = map.len() as u32;
+                                    map.insert(key_buf.clone(), next_id);
+                                    next_id
+                                };
+                                fallback = Some(map);
+                                break id;
+                            }
+                            s = (s + 1) & mask;
+                        };
+                        row_ids.push(id);
                     }
-                    ScalarValue::Float64(f) if f.is_nan() => ScalarValue::Float64(f64::NAN),
-                    other => other,
-                };
-                key_buf.clear();
-                super::super::spill::encode_scalar_into(&mut key_buf, &sc)?;
-                let next_id = dict.len() as u32;
-                let id = match dict.get(&key_buf) {
-                    Some(&existing) => existing,
-                    None => {
-                        dict.insert(key_buf.clone(), next_id);
-                        next_id
-                    }
-                };
-                row_ids.push(id);
-            }
-            let num_distinct = dict.len();
+                    fallback.map_or(entries.len(), |m| m.len())
+                }
+            };
             // Fast path: full-partition frame without exclusions (e.g. `OVER (PARTITION BY g)`).
             if pf.exclude == FrameExclude::NoOthers
                 && pf.bounds.iter().all(|&(lo, hi)| lo == 0 && hi + 1 == n)
@@ -879,7 +1035,7 @@ fn eval_framed_minmax(
                 let phys = pf.order[cur_hi] as usize;
                 if !col_row_is_null(col, phys) {
                     while deq.back().is_some_and(|&(_, bp)| {
-                        let ord = cmp_col_non_null_with_mode(col, phys, bp, cmp_mode);
+                        let ord = cmp_col_non_null(col, phys, bp, cmp_mode);
                         if is_max {
                             ord != Ordering::Less
                         } else {

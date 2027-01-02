@@ -320,7 +320,7 @@ pub struct TreeTape<'src> {
     // Sorted by `ChildCount::node`; populated only when a container reaches `CONTAINER_MAX_CHILDREN`.
     pub(super) counts: Vec<ChildCount>,
     // Sparse read-only XML namespace scope table; `None` (zero heap allocation) when unused.
-    pub(super) ns_scopes: Option<Arc<facts::NsScopeTable>>,
+    pub(super) ns_scopes: Option<Arc<facts::NamespaceTable>>,
     pub(super) root_close: u64,
 }
 
@@ -369,7 +369,7 @@ impl<'src> TreeTape<'src> {
         /// Returns the byte offset immediately past the root value's closing byte.
         fn root_close -> u64 = |s| s.root_close;
         /// Returns the sparse read-only XML namespace scope table attached to this tape, if any.
-        fn ns_scopes -> Option<&facts::NsScopeTable> = |s| s.ns_scopes.as_deref();
+        fn ns_scopes -> Option<&facts::NamespaceTable> = |s| s.ns_scopes.as_deref();
     }
 
     /// Classifies the direct content children of `doc_idx` in O(children), terminating immediately

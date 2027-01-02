@@ -7,8 +7,7 @@ use alloc::vec::Vec;
 use core::cmp::Ordering;
 
 pub(crate) use crate::io::checksum::{
-    hash_scalar_xxh64_parquet_le as hash_scalar_xxh64, xxh64_seed0_fast, xxh64_seed0_u32,
-    xxh64_seed0_u64,
+    hash_scalar_xxh64_parquet_le as hash_scalar_xxh64, xxh64, xxh64_seed0_u32, xxh64_seed0_u64,
 };
 use crate::model::columnar::encoding::{ByteBounds, MAX_BOUND_PREFIX};
 use crate::model::columnar::hash::mix64;
@@ -26,7 +25,7 @@ use super::variant_shred::{
 };
 use super::wire::{
     compute_masked_crc, push_le, try_reserve_bytes, u8_enum, verify_masked_crc, wire_len_to_usize,
-    wire_record, xxh64_seed0,
+    wire_record,
 };
 
 pub(crate) const MAX_SBBF_BLOCKS: u32 = 524_288;
@@ -852,7 +851,7 @@ pub(crate) fn hash_dict_slices_into(
     mut sbbf: Option<&mut Sbbf256>,
 ) -> usize {
     for &b in vals {
-        emit_hash(xxh64_seed0(b), &mut ull, &mut sbbf);
+        emit_hash(xxh64(b, 0), &mut ull, &mut sbbf);
     }
     vals.len()
 }
@@ -934,10 +933,10 @@ pub(crate) fn try_hash_small_int_domain(
         let ndv = if lo == hi { 1 } else { 2 };
         let mut sbbf = want_sbbf.then(|| build_sbbf_parquet(ndv));
         if lo == 0 {
-            emit_hash(xxh64_seed0(&[0]), &mut ull, &mut sbbf.as_mut());
+            emit_hash(xxh64(&[0], 0), &mut ull, &mut sbbf.as_mut());
         }
         if hi == 1 {
-            emit_hash(xxh64_seed0(&[1]), &mut ull, &mut sbbf.as_mut());
+            emit_hash(xxh64(&[1], 0), &mut ull, &mut sbbf.as_mut());
         }
         return Some((ndv, sbbf));
     }
@@ -1024,6 +1023,36 @@ fn hash_slice_sparse<T: Copy, F: Fn(T) -> u64>(
     n
 }
 
+macro_rules! dispatch_hash_targets {
+    ($ull:expr, $sbbf:expr, $run:ident) => {
+        match ($ull, $sbbf) {
+            (Some(u), Some(f)) => $run!(
+                |h0, h1, h2, h3| {
+                    u.insert_hash_4(h0, h1, h2, h3);
+                    for h in [h0, h1, h2, h3] {
+                        f.insert_hash(h);
+                    }
+                },
+                |h| {
+                    u.insert_hash(h);
+                    f.insert_hash(h);
+                }
+            ),
+            (Some(u), None) => $run!(|h0, h1, h2, h3| u.insert_hash_4(h0, h1, h2, h3), |h| u
+                .insert_hash(h)),
+            (None, Some(f)) => $run!(
+                |h0, h1, h2, h3| {
+                    for h in [h0, h1, h2, h3] {
+                        f.insert_hash(h);
+                    }
+                },
+                |h| f.insert_hash(h)
+            ),
+            (None, None) => {}
+        }
+    };
+}
+
 #[inline(never)]
 fn hash_slice_loop_4<T: Copy, F: Fn(T) -> u64>(
     slice: &[T],
@@ -1036,6 +1065,7 @@ fn hash_slice_loop_4<T: Copy, F: Fn(T) -> u64>(
     if !all_valid {
         return hash_slice_sparse(slice, col, hash_fn, ull, sbbf);
     }
+    let mut n = 0usize;
     macro_rules! run_dense {
         (|$h0:ident, $h1:ident, $h2:ident, $h3:ident| $emit4:expr, |$h:ident| $emit1:expr) => {{
             let (chunks, rem) = slice.as_chunks::<4>();
@@ -1047,34 +1077,11 @@ fn hash_slice_loop_4<T: Copy, F: Fn(T) -> u64>(
                 let $h = hash_fn(x);
                 $emit1;
             }
-            slice.len()
+            n = slice.len();
         }};
     }
-    match (ull, sbbf) {
-        (Some(u), Some(f)) => run_dense!(
-            |h0, h1, h2, h3| {
-                u.insert_hash_4(h0, h1, h2, h3);
-                for h in [h0, h1, h2, h3] {
-                    f.insert_hash(h);
-                }
-            },
-            |h| {
-                u.insert_hash(h);
-                f.insert_hash(h);
-            }
-        ),
-        (Some(u), None) => run_dense!(|h0, h1, h2, h3| u.insert_hash_4(h0, h1, h2, h3), |h| u
-            .insert_hash(h)),
-        (None, Some(f)) => run_dense!(
-            |h0, h1, h2, h3| {
-                for h in [h0, h1, h2, h3] {
-                    f.insert_hash(h);
-                }
-            },
-            |h| f.insert_hash(h)
-        ),
-        (None, None) => 0,
-    }
+    dispatch_hash_targets!(ull, sbbf, run_dense);
+    n
 }
 
 #[inline(never)]
@@ -1144,33 +1151,7 @@ fn hash_f64_slice_fast(
             }
         }};
     }
-    match (ull, sbbf) {
-        (Some(u), Some(f)) => run_f64!(
-            |h0, h1, h2, h3| {
-                u.insert_hash_4(h0, h1, h2, h3);
-                for h in [h0, h1, h2, h3] {
-                    f.insert_hash(h);
-                }
-            },
-            |h| {
-                u.insert_hash(h);
-                f.insert_hash(h);
-            }
-        ),
-        (Some(u), None) => {
-            run_f64!(|h0, h1, h2, h3| u.insert_hash_4(h0, h1, h2, h3), |h| u
-                .insert_hash(h))
-        }
-        (None, Some(f)) => run_f64!(
-            |h0, h1, h2, h3| {
-                for h in [h0, h1, h2, h3] {
-                    f.insert_hash(h);
-                }
-            },
-            |h| f.insert_hash(h)
-        ),
-        (None, None) => {}
-    }
+    dispatch_hash_targets!(ull, sbbf, run_f64);
     n
 }
 
@@ -1192,11 +1173,11 @@ pub(crate) fn hash_column_fast(
         };
     }
     let hashed = match &col.data {
-        ColumnData::FlatBool(v) => hs4!(v, |x: u8| xxh64_seed0(&[u8::from(x != 0)])),
+        ColumnData::FlatBool(v) => hs4!(v, |x: u8| xxh64(&[u8::from(x != 0)], 0)),
         ColumnData::FlatI32(v) => hs4!(v, |x: i32| xxh64_seed0_u32(x as u32)),
         ColumnData::FlatI64(v) => hs4!(v, |x: i64| xxh64_seed0_u64(x as u64)),
         ColumnData::FlatU64(v) => hs4!(v, |x: u64| xxh64_seed0_u64(x)),
-        ColumnData::FlatI128(v) => hs4!(v, |x: i128| xxh64_seed0_fast(&x.to_le_bytes())),
+        ColumnData::FlatI128(v) => hs4!(v, |x: i128| xxh64(&x.to_le_bytes(), 0)),
         ColumnData::FlatF64(v) => {
             hash_f64_slice_fast(v, col, all_valid, dense_ull.as_mut(), sbbf.as_deref_mut())
         }
@@ -1212,7 +1193,7 @@ pub(crate) fn hash_column_fast(
                 } else {
                     sv.as_bytes(bufs)
                 };
-                xxh64_seed0_fast(b)
+                xxh64(b, 0)
             };
             hash_slice_loop_4(views, col, all_valid, hash_sv, dense_ull.as_mut(), sbbf)
         }
@@ -1307,7 +1288,8 @@ pub(crate) fn decode_sbbf_parquet(
         return Err(StyError::CorruptFormat("SBBF len mismatch"));
     }
     verify_masked_crc(raw, entry.bitset_crc32c_masked, "SBBF bitset")?;
-    let f = Sbbf256::from_bytes_parquet(raw).ok_or(StyError::CorruptFormat("invalid SBBF"))?;
+    let f = Sbbf256::from_bytes(raw, crate::model::columnar::SbbfMode::Parquet)
+        .ok_or(StyError::CorruptFormat("invalid SBBF"))?;
     if f.as_bytes().len() != raw.len() {
         return Err(StyError::CorruptFormat("SBBF block mismatch"));
     }

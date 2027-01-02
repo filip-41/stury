@@ -2,7 +2,6 @@
 //! (`stury edit`) and `sq update`.
 
 use alloc::borrow::Cow;
-use alloc::string::ToString;
 use alloc::{vec, vec::Vec};
 
 #[cfg(feature = "query-core")]
@@ -67,35 +66,46 @@ fn quote_verified_json(s: &str, verify: bool) -> Option<Vec<u8>> {
     (!verify
         || (buf.first() == Some(&b'"')
             && buf.last() == Some(&b'"')
-            && crate::formats::json::validate(&buf).is_ok()))
+            && crate::formats::json::validate(&buf, crate::formats::json::ParseOptions::default())
+                .is_ok()))
     .then_some(buf)
 }
 
 #[cfg(feature = "query-core")]
 pub(crate) fn format_verified_json_scalar(value: &ScalarValue, verify: bool) -> Option<Vec<u8>> {
-    let out = match value {
-        ScalarValue::Null | ScalarValue::Absent => b"null".to_vec(),
-        ScalarValue::Bool(b) => (if *b { &b"true"[..] } else { &b"false"[..] }).to_vec(),
-        ScalarValue::Int32(i) => i.to_string().into_bytes(),
-        ScalarValue::Int64(i) => i.to_string().into_bytes(),
-        ScalarValue::UInt64(u) => u.to_string().into_bytes(),
-        ScalarValue::Float64(f) if f.is_finite() => alloc::format!("{f}").into_bytes(),
+    use crate::model::write::{write_f64_display_bytes, write_i64_bytes, write_u64_bytes};
+    let mut out = Vec::new();
+    match value {
+        ScalarValue::Null | ScalarValue::Absent => out.extend_from_slice(b"null"),
+        ScalarValue::Bool(b) => out.extend_from_slice(if *b { b"true" } else { b"false" }),
+        ScalarValue::Int32(i) => write_i64_bytes(i64::from(*i), &mut out),
+        ScalarValue::Int64(i) => write_i64_bytes(*i, &mut out),
+        ScalarValue::UInt64(u) => write_u64_bytes(*u, &mut out),
+        ScalarValue::Float64(f) if f.is_finite() => write_f64_display_bytes(*f, &mut out),
         ScalarValue::Utf8(s) => return quote_verified_json(s, verify),
         _ => return None,
-    };
-    (!verify || crate::formats::json::validate(&out).is_ok()).then_some(out)
+    }
+    (!verify
+        || crate::formats::json::validate(&out, crate::formats::json::ParseOptions::default())
+            .is_ok())
+    .then_some(out)
 }
 
 fn format_verified_json_value(value: &ValueSpec, verify: bool) -> Option<Vec<u8>> {
-    let out = match value {
-        ValueSpec::Null => b"null".to_vec(),
-        ValueSpec::Bool(b) => (if *b { &b"true"[..] } else { &b"false"[..] }).to_vec(),
-        ValueSpec::Int(i) => i.to_string().into_bytes(),
-        ValueSpec::Float(f) if f.is_finite() => alloc::format!("{f}").into_bytes(),
+    use crate::model::write::{write_f64_display_bytes, write_i64_bytes};
+    let mut out = Vec::new();
+    match value {
+        ValueSpec::Null => out.extend_from_slice(b"null"),
+        ValueSpec::Bool(b) => out.extend_from_slice(if *b { b"true" } else { b"false" }),
+        ValueSpec::Int(i) => write_i64_bytes(*i, &mut out),
+        ValueSpec::Float(f) if f.is_finite() => write_f64_display_bytes(*f, &mut out),
         ValueSpec::String(s) => return quote_verified_json(s, verify),
         _ => return None,
-    };
-    (!verify || crate::formats::json::validate(&out).is_ok()).then_some(out)
+    }
+    (!verify
+        || crate::formats::json::validate(&out, crate::formats::json::ParseOptions::default())
+            .is_ok())
+    .then_some(out)
 }
 
 fn finalize_surgical_json_edits(
@@ -265,7 +275,12 @@ fn try_apply_static_root_json_sets(
         found: 0,
         fallback: false,
     };
-    let _ = crate::formats::json::parse(src_utf8, &mut sink).map_err(|_| EditError::SyntaxError)?;
+    let _ = crate::formats::json::parse(
+        src_utf8,
+        &mut sink,
+        crate::formats::json::ParseOptions::default(),
+    )
+    .map_err(|_| EditError::SyntaxError)?;
     if sink.fallback || sink.found != sets.len() {
         return Ok(None);
     }
@@ -355,7 +370,8 @@ pub(crate) fn try_fast_json_commit(
     {
         return Ok(None);
     }
-    let tape = crate::formats::json::build(src).map_err(|_| EditError::SyntaxError)?;
+    let tape = crate::formats::json::build(src, crate::formats::json::ParseOptions::default())
+        .map_err(|_| EditError::SyntaxError)?;
     let resolve =
         |p: &[EditStep<'_>]| resolve_tape_path(&tape, p, true).and_then(|i| u32::try_from(i).ok());
     let Some(tape_edits) = ops

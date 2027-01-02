@@ -1,8 +1,8 @@
-//! Compression and decompression (`stury_compress`, `stury_decompress`, `stury_zstd_*`).
+//! Compression and decompression (`stury_compress`, `stury_decompress`).
 
 use stury::io::compress::{
-    CompressError, DEFAULT_MAX_DECOMPRESSED_BYTES, OutputCodec, compress_bytes, decompress_auto,
-    decompress_stream,
+    CompressError, Compression, DEFAULT_MAX_DECOMPRESSED_BYTES, compress_bytes, decompress_auto,
+    decompress_with,
 };
 
 use crate::bytes::{SturyBytes, check_out_ptr, req_bytes, write_out};
@@ -27,12 +27,12 @@ fn map_compress_err(e: CompressError) -> FfiError {
     }
 }
 
-fn codec_out(c: SturyCodec) -> Result<OutputCodec, FfiError> {
+fn codec_out(c: SturyCodec) -> Result<Compression, FfiError> {
     match c {
-        STURY_CODEC_NONE => Ok(OutputCodec::None),
-        STURY_CODEC_GZIP => Ok(OutputCodec::Gzip),
-        STURY_CODEC_ZSTD => Ok(OutputCodec::Zstd),
-        STURY_CODEC_LZ4 => Ok(OutputCodec::Lz4),
+        STURY_CODEC_NONE => Ok(Compression::None),
+        STURY_CODEC_GZIP => Ok(Compression::Gzip),
+        STURY_CODEC_ZSTD => Ok(Compression::Zstd),
+        STURY_CODEC_LZ4 => Ok(Compression::Lz4),
         o => Err(FfiError::invalid_arg(format!("unknown codec {o}"))),
     }
 }
@@ -56,7 +56,7 @@ fn do_decompress(b: &[u8], c: SturyCodec, max: usize) -> Result<Vec<u8>, FfiErro
     let r = if c == STURY_CODEC_AUTO {
         decompress_auto(b, &mut d, cap).map(|_| ())
     } else {
-        decompress_stream(codec_out(c)?, b, &mut d, cap)
+        decompress_with(codec_out(c)?, b, &mut d, cap)
     };
     r.map_err(map_compress_err)?;
     Ok(d)
@@ -97,44 +97,6 @@ pub unsafe extern "C" fn stury_decompress(
         // SAFETY: Caller guarantees `data[..len]` is readable.
         let b = unsafe { req_bytes(data, len, "data")? };
         let res = do_decompress(b, codec, max_bytes)?;
-        // SAFETY: `out` validated non-NULL above.
-        unsafe { write_out(out, SturyBytes::from_vec(res), "out") }
-    })
-}
-
-/// # Safety
-/// `data[..len]` must be readable; `out` must be a valid non-NULL pointer.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn stury_zstd_compress(
-    data: *const u8,
-    len: usize,
-    level: i32,
-    out: *mut SturyBytes,
-) -> SturyErr {
-    ffi_guard!({
-        check_out_ptr(out, "out")?;
-        // SAFETY: Caller guarantees `data[..len]` is readable.
-        let b = unsafe { req_bytes(data, len, "data")? };
-        let res = do_compress(b, STURY_CODEC_ZSTD, level)?;
-        // SAFETY: `out` validated non-NULL above.
-        unsafe { write_out(out, SturyBytes::from_vec(res), "out") }
-    })
-}
-
-/// # Safety
-/// `data[..len]` must be readable; `out` must be a valid non-NULL pointer.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn stury_zstd_decompress(
-    data: *const u8,
-    len: usize,
-    max_bytes: usize,
-    out: *mut SturyBytes,
-) -> SturyErr {
-    ffi_guard!({
-        check_out_ptr(out, "out")?;
-        // SAFETY: Caller guarantees `data[..len]` is readable.
-        let b = unsafe { req_bytes(data, len, "data")? };
-        let res = do_decompress(b, STURY_CODEC_ZSTD, max_bytes)?;
         // SAFETY: `out` validated non-NULL above.
         unsafe { write_out(out, SturyBytes::from_vec(res), "out") }
     })

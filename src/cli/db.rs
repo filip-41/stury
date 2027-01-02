@@ -88,7 +88,7 @@ pub(crate) fn open_db(path: &str, rw: bool, create_if_missing: bool) -> Result<A
     } else {
         let mut opts = DbOptions::read_only();
         opts.busy_timeout_ms = 5_000;
-        DbEngine::open_read_only(vfs, opts)
+        DbEngine::open(vfs, opts)
     };
     res.map_err(|e| match e {
         DbError::Io(IoError::NotFound) => E::usage(format!("stury: {path}: {e}")),
@@ -168,7 +168,7 @@ fn status_indexes_to_scalars(st: &DbStatus, filter_tid: Option<u32>) -> Vec<Scal
                 .iter()
                 .find(|t| t.def.table_id == idx.table_id)
                 .map(|t| &t.def);
-            idx.to_scalar_with_table(tbl)
+            idx.to_scalar(tbl)
         })
         .collect()
 }
@@ -464,7 +464,7 @@ fn run_db_import(o: &CliOptions) -> Res {
     let (src_schema, rt) = (src.table_schema(), db_err(db_dir));
     let (rows_imported, commit_seq, created_table) = with_db_rw(db_dir, false, |db| {
         let (created_table, target_def, col_order) = if let Some(def) = db.table_def(table) {
-            let order = prepare_existing_import(&src_schema, &def, &o.keys, o.no_header)?;
+            let order = prepare_existing_import(&src_schema, &def, &o.keys, o.no_header())?;
             (false, def, order)
         } else {
             let (cols, pk_cols) = infer_columns_and_pk(&src_schema, &o.keys)?;
@@ -859,8 +859,11 @@ fn run_db_index_drop(o: &CliOptions) -> Res {
 }
 
 fn decode_cli_pk(def: &TableDef, pk_json: &str) -> Result<Vec<ScalarValue>, E> {
-    let tape = stury::formats::json::build(pk_json.as_bytes())
-        .map_err(|e| E::usage(format!("stury: invalid PK JSON '{pk_json}': {e}")))?;
+    let tape = stury::formats::json::build(
+        pk_json.as_bytes(),
+        stury::formats::json::ParseOptions::default(),
+    )
+    .map_err(|e| E::usage(format!("stury: invalid PK JSON '{pk_json}': {e}")))?;
     decode_pk_scalar(def, &tape.to_scalar(0)).map_err(|e| E::usage(format!("stury: {e}")))
 }
 
@@ -890,7 +893,7 @@ fn run_db_search(o: &CliOptions) -> Res {
         .map_err(db_err(db_dir))?;
     let rows: Vec<ScalarValue> = hits
         .into_iter()
-        .map(|h| def.row_to_scalar_obj_with_score(h.row, Some(h.score)))
+        .map(|h| def.row_to_scalar_obj(h.row, Some(h.score)))
         .collect();
     emit_scalar_report(o, &rows)
 }
@@ -914,7 +917,7 @@ fn run_db_get(o: &CliOptions) -> Res {
         .get(table, &pk)
         .map_err(db_err(db_dir))?
         .into_iter()
-        .map(|r| def.row_to_scalar_obj(r))
+        .map(|r| def.row_to_scalar_obj(r, None))
         .collect();
     emit_scalar_report(o, &rows)
 }

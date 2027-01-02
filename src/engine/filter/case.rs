@@ -330,7 +330,7 @@ fn gather_case_strings<'src>(
                         Some(inl) => inl,
                         None => {
                             let idx = u32::try_from(buffers.len()).ok()?;
-                            buffers.push(BufferBacking::from_vec(bytes.to_vec()));
+                            buffers.push(BufferBacking::from_vec(bytes.to_vec(), None).unwrap());
                             StringView::new_outline(bytes, idx, 0)
                         }
                     };

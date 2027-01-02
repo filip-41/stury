@@ -8,7 +8,7 @@ use std::path::Path;
 use saphyr::LoadableYamlNode as _;
 use serde::Deserialize;
 use stury::formats::{html, toml as stury_toml, xml as stury_xml, yaml as stury_yaml};
-use stury::model::typed_model::{IssueList, ValidationIssue};
+use stury::model::typed_model::ValidationIssue;
 use stury::ops::html_rewrite::{HtmlRewriter, RewriterConfig};
 use stury::{FormatId, SturyDecode, SturyModel};
 
@@ -19,7 +19,7 @@ use super::{
 use crate::model::CaseRecord;
 use crate::timing::{BenchConfig, ProbeOutcome, measure_lib};
 
-fn validate_services(cfg: &ServiceConfig, issues: &mut IssueList) {
+fn validate_services(cfg: &ServiceConfig, issues: &mut Vec<ValidationIssue>) {
     for (i, s) in cfg.services.iter().enumerate() {
         let mut sub: Vec<ValidationIssue> = Vec::new();
         s.validate_into(&format!("/services/{i}"), &mut sub);
@@ -113,7 +113,11 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
 
         let entries = vec![
             measure_lib("stury", Some(stury_ver), len, cfg, || {
-                let tape = stury_yaml::parse_yaml_to_tape(&yaml_data).expect("stury yaml tape");
+                let tape = stury_yaml::parse_yaml_to_tape(
+                    &yaml_data,
+                    stury::formats::yaml::YamlReadOptions::for_source_len(yaml_data.len()),
+                )
+                .expect("stury yaml tape");
                 ProbeOutcome::count(tape.container_len(0).unwrap_or(0) as u64)
             }),
             measure_lib("saphyr", Some("0.3"), len, cfg, || {
@@ -150,7 +154,11 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
 
         let entries = vec![
             measure_lib("stury", Some(stury_ver), len, cfg, || {
-                let tape = stury_toml::parse_toml_tape(&data).expect("stury toml tape");
+                let tape = stury_toml::parse_toml_tape(
+                    &data,
+                    &stury::formats::toml::TomlParseOptions::default(),
+                )
+                .expect("stury toml tape");
                 ProbeOutcome::count(tape.container_len(0).unwrap_or(0) as u64)
             }),
             measure_lib("toml", Some("0.8"), len, cfg, || {
@@ -177,7 +185,11 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
 
         let entries = vec![
             measure_lib("stury", Some(stury_ver), len, cfg, || {
-                let (tape, _) = stury_xml::parse_xml_to_tape(&data).expect("stury xml tape");
+                let (tape, _) = stury_xml::parse_xml_tape(
+                    &data,
+                    &stury::formats::xml::XmlReadOptions::default(),
+                )
+                .expect("stury xml tape");
                 let mut elems = 0u64;
                 for n in tape.nodes() {
                     if n.kind() == Some(stury::model::NodeKind::Element) {
@@ -223,8 +235,9 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
         let data = read_fixture(fixtures_dir, "page.html")?;
         let len = data.len() as u64;
         let entries = vec![measure_lib("stury", Some(stury_ver), len, cfg, || {
-            let (tape, _) = html::parse_html(&data).expect("stury html");
-            ProbeOutcome::count(tape.nodes().len() as u64)
+            let doc =
+                html::parse_html(&data, &html::HtmlParseOptions::default()).expect("stury html");
+            ProbeOutcome::count(doc.tape.nodes().len() as u64)
         })];
         push_case(
             &mut cases,
@@ -286,7 +299,14 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
         let data = read_fixture(fixtures_dir, file)?;
         let len = data.len() as u64;
         let entries = vec![measure_lib("stury", Some(stury_ver), len, cfg, || {
-            stury::validate(&data, fmt).expect("stury validate");
+            stury::validate(
+                &data,
+                fmt,
+                &stury::ReadOptions::default(),
+                &stury::host::InlineExecutor,
+                &stury::host::NeverCancel,
+            )
+            .expect("stury validate");
             ProbeOutcome::count(len)
         })];
         push_case(&mut cases, "markup_config", case_id, desc, len, entries);
@@ -354,7 +374,11 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
         let len = yaml_data.len() as u64;
         let entries = vec![
             measure_lib("stury", Some(stury_ver), len, cfg, || {
-                let tape = stury_yaml::parse_yaml_to_tape(&yaml_data).expect("yaml tape");
+                let tape = stury_yaml::parse_yaml_to_tape(
+                    &yaml_data,
+                    stury::formats::yaml::YamlReadOptions::for_source_len(yaml_data.len()),
+                )
+                .expect("yaml tape");
                 let model =
                     ServiceConfig::load_validated_tape(&tape).expect("yaml validated model");
                 ProbeOutcome::checksum(digest_service_config::<false>(&model))
@@ -398,8 +422,12 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
 
         let entries = vec![
             measure_lib("stury", Some(stury_ver), len, cfg, || {
-                let (tape, _facts) =
-                    stury::formats::markdown::parse_markdown(&data).expect("stury markdown");
+                let (tape, _facts) = stury::formats::markdown::parse_markdown(
+                    &data,
+                    &stury::formats::markdown::MarkdownOptions::default(),
+                    &stury::host::NeverCancel,
+                )
+                .expect("stury markdown");
                 let nodes = tape.nodes();
                 let (mut h2, mut code, mut links) = (0u64, 0u64, 0u64);
                 for (i, n) in nodes.iter().enumerate() {
@@ -588,7 +616,11 @@ message ServiceFleet {
 
         let mut entries = Vec::new();
         entries.push(measure_lib("stury", Some(stury_ver), len, cfg, || {
-            let tape = stury::formats::protobuf::parse_textproto(&data).expect("stury textproto");
+            let tape = stury::formats::protobuf::parse_textproto(
+                &data,
+                stury::formats::protobuf::ProtobufOptions::default(),
+            )
+            .expect("stury textproto");
             ProbeOutcome::count(tape_object_field_array_len(&tape, b"services"))
         }));
         entries.push(measure_lib("prost-reflect", Some("0.16"), len, cfg, || {

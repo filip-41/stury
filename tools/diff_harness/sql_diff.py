@@ -165,12 +165,12 @@ def _multiset_key(rows: list[dict[str, Any]]) -> collections.Counter:
 
 def _serve_sql(srv: ServeClient, sql: str, rows: list[dict[str, Any]]) -> tuple[bool, Any]:
     try:
-        resp = srv.request({"op": "query", "lang": "sql", "filter": sql, "data": rows})
+        resp = srv.request("query", {"lang": "sql", "filter": sql, "data": rows})
     except TimeoutError as e:
         return False, f"TIMEOUT: {e}"
-    if resp.get("ok"):
-        return True, resp.get("results", [])
-    err = resp.get("error", {})
+    if "result" in resp:
+        return True, resp["result"].get("results", [])
+    err = resp.get("error") or {}
     return False, f"{err.get('code')}: {err.get('message')}"
 
 
@@ -581,7 +581,7 @@ def _run_ddl_strict_diff(
             finally:
                 conn.close()
 
-            rc, _, err_b = run_cli(env.stury_bin, ["check", "--schema", schema_path], input_bytes=json.dumps(row).encode("utf-8"), timeout=10.0)
+            rc, _, err_b = run_cli(env.stury_bin, ["validate", "--schema", schema_path], input_bytes=json.dumps(row).encode("utf-8"), timeout=10.0)
             st_ok, st_err = (rc == 0), err_b.decode("utf-8", "replace").strip()
 
             if sq_ok != st_ok:
@@ -622,7 +622,7 @@ def _run_ddl_strict_diff(
             ("csv_uniq_dup", "csv", b"id,qty,max_qty,price,name,note\n1,5,10,2.5,same,hi\n2,3,10,1.5,same,\n", False),
         ]
         for cid, fmt, payload, want_ok in multi_cases:
-            args = ["check", "--from", fmt, "--schema", schema_path]
+            args = ["validate", "--from", fmt, "--schema", schema_path]
             rc, _, err_b = run_cli(env.stury_bin, args, input_bytes=payload, timeout=10.0)
             if (rc == 0) != want_ok:
                 rp = repro.save("sql", f"ddl:{cid}", "ddl_multi_mismatch", f"want_ok={want_ok} rc={rc} err={err_b.decode('utf-8','replace').strip()}")
@@ -635,7 +635,7 @@ def _run_ddl_strict_diff(
         fk_path = os.path.join(td, "fk.sql")
         with open(fk_path, "w", encoding="utf-8") as f:
             f.write(fk_ddl)
-        rc, _, err_b = run_cli(env.stury_bin, ["check", "--schema", fk_path], input_bytes=b'{"id":1,"pid":99}', timeout=10.0)
+        rc, _, err_b = run_cli(env.stury_bin, ["validate", "--schema", fk_path], input_bytes=b'{"id":1,"pid":99}', timeout=10.0)
         if rc not in (0, 1):
             rp = repro.save("sql", "ddl:fk_parse", "ddl_fk_error", f"rc={rc} err={err_b.decode('utf-8','replace')}")
             res.note_failure("ddl:fk_parse", "ddl_fk_error", f"rc={rc}", rp)

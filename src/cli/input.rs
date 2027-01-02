@@ -12,22 +12,25 @@ use std::time::Instant;
 use stury::engine::{EngineConfig, EngineError};
 use stury::formats::dispatch::{ReadOptions, for_each_doc_tape, validate_bytes, with_doc_tape};
 use stury::formats::json as fjson;
-use stury::formats::sheet::{SheetReadOptions, SheetReader, SheetSelector};
-use stury::formats::xml::{XmlReadOptions, parse_xml_tape_with_options};
-use stury::host::{ByteRead, ByteWrite, Executor, IoError, OwnedReadAt, ReadAt, ReadAtByteRead};
+use stury::formats::sheet::{SheetLimits, SheetReadOptions, SheetReader, SheetSelector};
+use stury::formats::xml::{XmlReadOptions, parse_xml_tape};
+use stury::host::{
+    ByteRead, ByteWrite, CancelToken, Executor, IoError, OwnedReadAt, ReadAt, ReadAtByteRead,
+};
 use stury::model::columnar::{OwnedBatch, ScalarValue};
 use stury::model::format::{CapFlags as C, FormatId as F};
 use stury::model::write::WriteError;
 use stury::model::{SourceError, TreeTape};
+use stury::ops::query::table_func::ReadMode;
 use stury::ops::query::{
-    BatchTableSource, CsvTableSource, QueryEngine, QueryOptions, TableSource, UnionTableSource,
-    table_source_from_read_at,
+    BatchTableSource, CsvTableSource, DocTableSource, FileMetaMode, FileMetaTableSource,
+    QueryEngine, QueryOptions, TableSource, UnionTableSource, table_source_from_read_at,
 };
 
 use super::RunExit;
-use super::args::{ArgBinding, CliDupsPolicy, CliOptions, QueryLang};
+use super::args::{ArgBinding, CliDupsPolicy, CliOptions, QueryLang, Subcommand};
 use super::baseline::CiSession;
-use super::cancel;
+use super::cancel::{self, check_cancel_tok};
 use super::config::{ProjectConfig, resolve_opt_for_file};
 use super::diag::{
     CliError as E, EXIT_FALSE_OR_DIRTY, EXIT_NO_OUTPUT, EXIT_OK, EXIT_RUNTIME, EXIT_USAGE,
@@ -37,6 +40,7 @@ use super::io::{
     ByteReadToStd, InputSource, LazyExecutor, map_stream_err, open_input_cli, peek_read_at,
     read_retry, read_text_file, write_in_place_atomic,
 };
+use super::jail::JailedWorkspace;
 use super::out::OutWriter;
 use super::quarantine::{
     DsvScreenOpts, QuarantineGuard, is_circuit_breaker_error, screen_dsv_bytes,
@@ -121,10 +125,6 @@ pub(crate) fn batch_row_struct(batch: &OwnedBatch, r: usize, names: &[String]) -
             })
             .collect(),
     )
-}
-
-pub(crate) fn source_err_to_cli(f: &str, e: SourceError) -> E {
-    E::rt_at(f, e)
 }
 
 pub(crate) fn source_err_with_snippet(
@@ -290,7 +290,7 @@ fn read_bounded_line_into<R: BufRead>(
     drain_on_overflow: bool,
 ) -> io::Result<ReadLineInto> {
     out.clear();
-    let mut too_large = false;
+    let (mut too_large, mut pending_cr) = (false, false);
     let done = |tl| {
         if tl {
             ReadLineInto::TooLarge
@@ -301,6 +301,10 @@ fn read_bounded_line_into<R: BufRead>(
     loop {
         let avail = match r.fill_buf() {
             Ok([]) => {
+                if pending_cr {
+                    out.clear();
+                    return Ok(ReadLineInto::TooLarge);
+                }
                 return Ok(if out.is_empty() && !too_large {
                     ReadLineInto::Eof
                 } else {
@@ -314,20 +318,47 @@ fn read_bounded_line_into<R: BufRead>(
         let nl = memchr::memchr(b'\n', avail);
         let plen = nl.unwrap_or(avail.len());
         if !too_large {
-            if out.len().saturating_add(plen) > max_bytes {
+            if pending_cr {
+                if nl == Some(0) {
+                    r.consume(1);
+                    return Ok(ReadLineInto::Line);
+                }
                 if !drain_on_overflow {
+                    out.clear();
                     return Ok(ReadLineInto::TooLarge);
                 }
+                pending_cr = false;
                 too_large = true;
                 out.clear();
             } else {
-                out.extend_from_slice(&avail[..plen]);
+                let slice = &avail[..plen];
+                let slice = if nl.is_some() {
+                    slice.strip_suffix(b"\r").unwrap_or(slice)
+                } else {
+                    slice
+                };
+                if out.len().saturating_add(slice.len()) > max_bytes {
+                    if nl.is_none()
+                        && slice.last() == Some(&b'\r')
+                        && out.len().saturating_add(slice.len() - 1) == max_bytes
+                    {
+                        out.extend_from_slice(&slice[..slice.len() - 1]);
+                        pending_cr = true;
+                    } else if !drain_on_overflow {
+                        return Ok(ReadLineInto::TooLarge);
+                    } else {
+                        too_large = true;
+                        out.clear();
+                    }
+                } else {
+                    out.extend_from_slice(slice);
+                }
             }
         }
         let len = avail.len();
         r.consume(nl.map_or(len, |i| i + 1));
         if nl.is_some() {
-            if !too_large && out.last() == Some(&b'\r') {
+            if !too_large && plen == 0 && out.last() == Some(&b'\r') {
                 out.pop();
             }
             return Ok(done(too_large));
@@ -369,11 +400,22 @@ pub(crate) fn emit_scalar_report(o: &CliOptions, vals: &[ScalarValue]) -> Res {
 }
 
 pub(crate) fn into_ra(src: InputSource, mem: Option<usize>) -> Result<Arc<dyn ReadAt>, E> {
+    into_ra_with_cancel(src, mem, cancel::token())
+}
+
+fn into_ra_with_cancel(
+    src: InputSource,
+    mem: Option<usize>,
+    cancel_tok: &dyn CancelToken,
+) -> Result<Arc<dyn ReadAt>, E> {
     match src {
-        InputSource::Random { reader, .. } => Ok(reader),
-        InputSource::Stream { .. } => {
-            Ok(Arc::new(OwnedReadAt::from_vec(src.read_all_bounded(mem)?)))
+        InputSource::Random { reader, .. } => {
+            check_cancel_tok(cancel_tok)?;
+            Ok(reader)
         }
+        InputSource::Stream { .. } => Ok(Arc::new(OwnedReadAt::from_vec(
+            src.read_all_bounded_with_cancel(mem, cancel_tok)?,
+        ))),
     }
 }
 
@@ -482,6 +524,7 @@ pub(crate) fn jopts(md: Option<usize>, tr: bool) -> fjson::ParseOptions {
         max_depth: md.unwrap_or(10_000),
         allow_bom: false,
         allow_trailing: tr,
+        ..Default::default()
     }
 }
 
@@ -525,8 +568,8 @@ pub(crate) fn for_each_json(
             break;
         }
         let sl = &body[pos..];
-        let t = fjson::build_with_options(sl, po)
-            .map_err(|e| jerr(f, body, pos + e.offset as usize, e.kind, u))?;
+        let t =
+            fjson::build(sl, po).map_err(|e| jerr(f, body, pos + e.offset as usize, e.kind, u))?;
         check_tape_node_cap(f, mn, &t)?;
         ln += memchr::memchr_iter(b'\n', &body[sc..pos]).count() as i64;
         sc = pos;
@@ -676,7 +719,7 @@ fn dsv_screen_opts(o: &CliOptions, fmt: F, count_good: bool) -> DsvScreenOpts {
         delim: dsv_delim(o, fmt),
         quote: o.quote.unwrap_or(b'"'),
         comment: o.comment,
-        has_header: o.header.unwrap_or(!o.no_header),
+        has_header: o.header.unwrap_or(true),
         ragged: o.ragged,
         count_good,
     }
@@ -697,7 +740,7 @@ pub(crate) fn has_xml_opts(o: &CliOptions) -> bool {
     !o.xml_arrays.is_empty() || o.xml_mixed.is_some() || o.xml_with_attrs
 }
 
-pub(crate) fn xml_read_opts(o: &CliOptions) -> XmlReadOptions {
+fn xml_read_opts(o: &CliOptions) -> XmlReadOptions {
     let mut xo = XmlReadOptions {
         arrays: o.xml_arrays.clone(),
         mixed_mode: o.xml_mixed.unwrap_or_default(),
@@ -720,6 +763,16 @@ pub(crate) fn has_sheet_read_opts(o: &CliOptions) -> bool {
         || o.skip_hidden_cols
 }
 
+fn sheet_limits_from_cli(o: &CliOptions) -> SheetLimits {
+    let mut limits = SheetLimits::default();
+    if let Some(cap) = o.max_memory {
+        limits.max_uncompressed_bytes = limits.max_uncompressed_bytes.min(cap);
+        limits.max_dense_cells = limits.max_dense_cells.min((cap / 8).max(64));
+        limits.max_repeat_cells = limits.max_repeat_cells.min(limits.max_dense_cells);
+    }
+    limits
+}
+
 pub(crate) fn sheet_read_opts(
     o: &CliOptions,
     reader: Option<&SheetReader<'_>>,
@@ -734,9 +787,10 @@ pub(crate) fn sheet_read_opts(
                 .map_or_else(|_| SheetSelector::Name(s.to_owned()), SheetSelector::Index)
         })
     };
+    let limits = sheet_limits_from_cli(o);
     SheetReadOptions {
         sheet,
-        has_header: !o.no_header,
+        has_header: o.header.unwrap_or(!o.no_header()),
         header_row: o.header_row,
         evaluate_formulas: o.eval_formulas,
         values_only: o.values_only,
@@ -744,6 +798,7 @@ pub(crate) fn sheet_read_opts(
         skip_hidden_sheets: o.skip_hidden_sheets,
         skip_hidden_rows: o.skip_hidden_rows,
         skip_hidden_cols: o.skip_hidden_cols,
+        limits,
         ..Default::default()
     }
 }
@@ -755,14 +810,14 @@ pub(crate) fn parse_custom_doc_scalar(
     o: &CliOptions,
 ) -> Result<Option<ScalarValue>, E> {
     if fmt == F::Xml && has_xml_opts(o) {
-        let (tape, _) =
-            parse_xml_tape_with_options(raw, &xml_read_opts(o)).map_err(|e| E::rt_at(nm, e))?;
+        let (tape, _) = parse_xml_tape(raw, &xml_read_opts(o)).map_err(|e| E::rt_at(nm, e))?;
         return Ok(Some(apply_dups_to_scalar(tape.to_scalar(0), o.dups, nm)?));
     }
     if matches!(fmt, F::Xlsx | F::Ods)
-        && (o.no_header || o.sheet.is_some() || o.eval_formulas || has_sheet_read_opts(o))
+        && (o.no_header() || o.sheet.is_some() || o.eval_formulas || has_sheet_read_opts(o))
     {
-        let r = SheetReader::open(raw).map_err(|e| E::rt_at(nm, e))?;
+        let limits = sheet_limits_from_cli(o);
+        let r = SheetReader::open_with_limits(raw, limits).map_err(|e| E::rt_at(nm, e))?;
         let tape = r
             .to_tree_tape(&sheet_read_opts(o, Some(&r)))
             .map_err(|e| E::rt_at(nm, e))?;
@@ -771,67 +826,120 @@ pub(crate) fn parse_custom_doc_scalar(
     Ok(None)
 }
 
-pub(crate) fn load_proto_bundle(
+fn load_proto_bundle(
     proto_file: &str,
     max_memory: Option<usize>,
+    ws_jail: Option<&JailedWorkspace>,
+    cancel_tok: &dyn CancelToken,
 ) -> Result<(String, Vec<(String, String)>), E> {
+    cancel::check_cancel_tok(cancel_tok)?;
     use super::io::{canonicalize_no_verbatim, has_uri_scheme};
-    use super::jail::{JailError, JailPolicy, JailedWorkspace};
+    use super::jail::{JailError, JailPolicy};
     use std::collections::BTreeSet;
     use std::path::{Component, Path};
 
     const MAX_PROTO_IMPORTS: usize = 64;
     const MAX_PROTO_QUEUE: usize = 256;
     const MAX_PROTO_TOTAL_BYTES: usize = 16 * 1024 * 1024;
-    const PROTO_POLICY: JailPolicy = JailPolicy {
-        allow_intra_symlinks: false,
-        block_sensitive: false,
-        require_relative: true,
-    };
 
-    let root_path = Path::new(proto_file);
     let cap = max_memory
         .unwrap_or(MAX_PROTO_TOTAL_BYTES)
         .min(MAX_PROTO_TOTAL_BYTES);
-    let root_name = root_path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .ok_or_else(|| {
+    let import_policy = JailPolicy {
+        allow_intra_symlinks: false,
+        block_sensitive: ws_jail.is_some(),
+        require_relative: true,
+    };
+
+    let sanitize_jailed =
+        |msg: String| -> String { ws_jail.map_or(msg.clone(), |ws| ws.sanitize_msg(msg)) };
+
+    let (root_canon, base_canon, display_label, base_jail) = if let Some(ws) = ws_jail {
+        let map_ws_err = |e: JailError| match e {
+            JailError::TooLarge(m) => E::runtime(format!("stury: --proto: {}", sanitize_jailed(m))),
+            other => E::usage(format!(
+                "stury: --proto: {}",
+                sanitize_jailed(other.to_string())
+            )),
+        };
+        let root_canon = ws
+            .resolve_existing(proto_file, JailPolicy::STRICT)
+            .map_err(map_ws_err)?;
+        let display_label = root_canon
+            .strip_prefix(ws.canon_root())
+            .ok()
+            .map(|r| r.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_else(|| String::from("<proto>"));
+        let base_canon = root_canon
+            .parent()
+            .unwrap_or_else(|| ws.canon_root())
+            .to_path_buf();
+        let base_jail = JailedWorkspace::from_canon_and_raw(base_canon.clone(), None);
+        (root_canon, base_canon, display_label, base_jail)
+    } else {
+        let root_path = Path::new(proto_file);
+        let root_name = root_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| {
+                E::usage(format!(
+                    "stury: --proto '{}': not a regular file",
+                    root_path.display()
+                ))
+            })?;
+        let base_dir = root_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let base_canon = canonicalize_no_verbatim(base_dir).map_err(|err| {
             E::usage(format!(
-                "stury: --proto '{}': not a regular file",
-                root_path.display()
+                "stury: --proto '{}': failed to canonicalize base directory '{}': {err}",
+                root_path.display(),
+                base_dir.display()
             ))
         })?;
-    let base_dir = root_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let base_canon = canonicalize_no_verbatim(base_dir).map_err(|err| {
-        E::usage(format!(
-            "stury: --proto '{}': failed to canonicalize base directory '{}': {err}",
-            root_path.display(),
-            base_dir.display()
-        ))
-    })?;
-    let jail = JailedWorkspace::from_canon_and_raw(base_canon.clone(), None);
+        let base_jail = JailedWorkspace::from_canon_and_raw(base_canon.clone(), None);
+        let root_canon = base_jail
+            .resolve_existing(root_name, import_policy)
+            .map_err(|e| match e {
+                JailError::TooLarge(m) => {
+                    E::runtime(format!("stury: --proto '{}': {m}", root_path.display()))
+                }
+                other => E::usage(format!("stury: --proto '{}': {other}", root_path.display())),
+            })?;
+        (
+            root_canon,
+            base_canon,
+            root_path.display().to_string(),
+            base_jail,
+        )
+    };
+
     let map_jerr = |e: JailError| match e {
-        JailError::TooLarge(m) => {
-            E::runtime(format!("stury: --proto '{}': {m}", root_path.display()))
-        }
-        other => E::usage(format!("stury: --proto '{}': {other}", root_path.display())),
+        JailError::TooLarge(m) => E::runtime(format!(
+            "stury: --proto '{display_label}': {}",
+            sanitize_jailed(m)
+        )),
+        other => E::usage(format!(
+            "stury: --proto '{display_label}': {}",
+            sanitize_jailed(other.to_string())
+        )),
     };
     let read_utf8 = |canon: &Path, label: &str, limit: usize| -> Result<String, E> {
-        let bytes = jail
-            .read_resolved_capped(canon, label, limit as u64)
+        let reader_jail = ws_jail.unwrap_or(&base_jail);
+        let read_policy = if ws_jail.is_some() {
+            JailPolicy::STRICT
+        } else {
+            import_policy
+        };
+        let bytes = reader_jail
+            .read_resolved_capped_with_policy(canon, label, limit as u64, read_policy)
             .map_err(map_jerr)?;
         String::from_utf8(bytes)
             .map_err(|_| E::usage(format!("stury: --proto '{label}': invalid UTF-8")))
     };
 
-    let root_canon = jail
-        .resolve_existing(root_name, PROTO_POLICY)
-        .map_err(map_jerr)?;
-    let root_src = read_utf8(&root_canon, proto_file, cap)?;
+    let root_src = read_utf8(&root_canon, &display_label, cap)?;
 
     let mut total = root_src.len();
     let mut visited_canon = BTreeSet::from([root_canon]);
@@ -841,18 +949,21 @@ pub(crate) fn load_proto_bundle(
     extract_proto_imports(&root_src, &mut queue, MAX_PROTO_QUEUE)?;
 
     while let Some(imp) = queue.pop() {
+        check_cancel_tok(cancel_tok)?;
         if !seen_raw.insert(imp.clone()) {
             continue;
         }
         if has_uri_scheme(&imp) {
             return Err(E::usage(format!(
-                "stury: --proto '{}': disallowed import path '{imp}'",
-                root_path.display()
+                "stury: --proto '{display_label}': disallowed import path '{imp}'"
             )));
         }
-        let canon = jail
-            .resolve_existing(&imp, PROTO_POLICY)
+        let canon = base_jail
+            .resolve_existing(&imp, import_policy)
             .map_err(map_jerr)?;
+        if let Some(ws) = ws_jail {
+            ws.check_sensitive_rel(&canon, &imp).map_err(map_jerr)?;
+        }
         if !visited_canon.insert(canon.clone()) {
             continue;
         }
@@ -889,32 +1000,61 @@ fn extract_proto_imports(src: &str, out: &mut Vec<String>, max_queue: usize) -> 
     Ok(())
 }
 
+pub(crate) fn load_proto_read_options(
+    proto_file: &str,
+    proto_message: Option<String>,
+    max_memory: Option<usize>,
+    ws_jail: Option<&JailedWorkspace>,
+    cancel_tok: &dyn CancelToken,
+) -> Result<(stury::ProtoReadOptions, usize), E> {
+    let (schema, imports) = load_proto_bundle(proto_file, max_memory, ws_jail, cancel_tok)?;
+    let total_bytes = imports
+        .iter()
+        .fold(schema.len(), |acc, (_, s)| acc.saturating_add(s.len()));
+    let mut resolver = stury::formats::protobuf::MapProtoResolver::new();
+    for (k, v) in &imports {
+        resolver.insert(k.clone(), v.clone());
+    }
+    let root_key = std::path::Path::new(proto_file)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(proto_file);
+    let mut po = stury::ProtoReadOptions::default();
+    po.message = proto_message;
+    if let Ok(parsed) =
+        stury::formats::protobuf::parse_proto(&schema, Some((root_key, &mut resolver)))
+    {
+        po = po.with_parsed_schema(Arc::new(parsed));
+    } else {
+        po.schema = schema;
+        po.imports = imports;
+    }
+    Ok((po, total_bytes))
+}
+
 pub(crate) fn read_opts_from_cli(o: &CliOptions) -> Result<ReadOptions, E> {
-    let proto = match o.proto_file.as_deref() {
-        Some(path) => {
-            let (schema, imports) = load_proto_bundle(path, o.max_memory)?;
-            let mut resolver = stury::formats::protobuf::MapProtoResolver::new();
-            for (k, v) in &imports {
-                resolver.insert(k.clone(), v.clone());
-            }
-            let root_key = std::path::Path::new(path)
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or(path);
-            let mut po = stury::ProtoReadOptions::default();
-            po.schema = schema;
-            po.message = o.proto_message.clone();
-            po.imports = imports;
-            if let Ok(parsed) = stury::formats::protobuf::parse_proto_named_with_resolver(
-                root_key,
-                &po.schema,
-                &mut resolver,
-            ) {
-                po = po.with_parsed_schema(Arc::new(parsed));
-            }
-            Some(Box::new(po))
-        }
-        None => None,
+    read_opts_from_cli_with_proto(o, None, None, cancel::token())
+}
+
+fn read_opts_from_cli_with_proto(
+    o: &CliOptions,
+    jail: Option<&JailedWorkspace>,
+    preloaded_proto: Option<&stury::ProtoReadOptions>,
+    cancel_tok: &dyn CancelToken,
+) -> Result<ReadOptions, E> {
+    let proto = if let Some(po) = preloaded_proto {
+        Some(Box::new(po.clone()))
+    } else if let Some(path) = o.proto_file.as_deref() {
+        let (po, _) = load_proto_read_options(
+            path,
+            o.proto_message.clone(),
+            o.max_memory,
+            jail,
+            cancel_tok,
+        )?;
+        Some(Box::new(po))
+    } else {
+        None
     };
     let mut ro = ReadOptions::default();
     ro.delimiter = o.delimiter;
@@ -923,11 +1063,10 @@ pub(crate) fn read_opts_from_cli(o: &CliOptions) -> Result<ReadOptions, E> {
     ro.sheet = o.sheet.clone();
     ro.eval_formulas = o.eval_formulas;
     ro.dotenv_expand = o.expand_env;
-    ro.csv_header = o.header.or(o.no_header.then_some(false));
+    ro.csv_header = o.header;
     ro.csv_quote = o.quote;
     ro.csv_all_strings = o.all_strings;
     ro.csv_comment = o.comment;
-    ro.toml_spec = o.toml_spec;
     ro.yaml_schema = o.yaml_schema.map(stury::formats::yaml::YamlSchema::to_u8);
     ro.duplicates = Some(super::transform::yaml_dup_u8(o.dups));
     ro.logfmt_mode = o.logfmt_mode;
@@ -1025,7 +1164,7 @@ fn check_pushed_range(rows: &[ScalarValue], used: &mut usize, cap: Option<usize>
     Ok(())
 }
 
-fn scan_table_bounded(
+pub(crate) fn scan_table_bounded(
     tbl: &dyn TableSource,
     ex: &dyn Executor,
     lbl: &str,
@@ -1033,14 +1172,23 @@ fn scan_table_bounded(
     used: &mut usize,
     cap: Option<usize>,
 ) -> Result<(), E> {
-    let names: Vec<String> = tbl
-        .table_schema()
-        .columns
-        .into_iter()
-        .map(|c| c.name)
-        .collect();
+    let schema_cols = tbl.table_schema().columns;
+    let has_hidden = schema_cols.iter().any(|c| c.hidden);
+    let (proj_opt, names): (Option<Vec<usize>>, Vec<String>) = if has_hidden {
+        let mut idx = Vec::with_capacity(schema_cols.len());
+        let mut nms = Vec::with_capacity(schema_cols.len());
+        for (i, c) in schema_cols.into_iter().enumerate() {
+            if !c.hidden {
+                idx.push(i);
+                nms.push(c.name);
+            }
+        }
+        (Some(idx), nms)
+    } else {
+        (None, schema_cols.into_iter().map(|c| c.name).collect())
+    };
     let ms = tbl
-        .open_source(None, &[], None, None, ex, cancel::token())
+        .open_source(proj_opt.as_deref(), &[], None, None, ex, cancel::token())
         .map_err(|e| map_engine_err(lbl, e))?;
     let schema = ms.schema().to_vec();
     if let Some(mut cursor) = ms.into_cursor() {
@@ -1058,7 +1206,7 @@ fn scan_table_bounded(
         return Ok(());
     }
     let bs = tbl
-        .scan(None, &[], ex, cancel::token())
+        .scan(proj_opt.as_deref(), &[], ex, cancel::token())
         .map_err(|e| map_engine_err(lbl, e))?;
     for b in &bs {
         let start = out.len();
@@ -1271,7 +1419,7 @@ fn drive_inputs_dyn(
                         )?
                         .flatten());
                     }
-                    let t = fjson::build_with_options(b, po).map_err(|e| {
+                    let t = fjson::build(b, po).map_err(|e| {
                         if cancel::is_cancelled() {
                             cancel::cancelled_error()
                         } else {
@@ -1296,7 +1444,7 @@ fn drive_inputs_dyn(
                     &nm,
                     eff.max_memory,
                     true,
-                    |ri, _, seg| match fjson::build_with_options(seg, po) {
+                    |ri, _, seg| match fjson::build(seg, po) {
                         Ok(t) => {
                             check_tape_node_cap(&nm, eff.max_nodes, &t)?;
                             emit_json_item(eff.dups, &nm, fidx, ri as i64, seg, &t, visit)
@@ -1403,12 +1551,10 @@ pub(crate) fn cross_dialect_hint(o: &CliOptions, src: &str, current: QueryLang) 
         let t = src.trim();
         if !t.is_empty() && t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
             const SUBS: &[&str] = &[
-                "check",
                 "validate",
                 "fmt",
                 "edit",
                 "diff",
-                "patch",
                 "rewrite",
                 "merge",
                 "inspect",
@@ -1506,7 +1652,7 @@ pub(crate) fn resolve_filter(o: &CliOptions) -> Result<(String, String), E> {
     Ok((id.into(), "<default>".into()))
 }
 
-pub(crate) fn make_query_options(o: &CliOptions) -> QueryOptions {
+fn make_query_options(o: &CliOptions) -> QueryOptions {
     let mut qo = QueryOptions::default();
     qo.engine.hash_seed = stury::host::os_seed();
     qo.sql.null_missing_columns = o.null_missing_columns;
@@ -1535,7 +1681,7 @@ pub(crate) fn make_engine(o: &CliOptions) -> QueryEngine {
     QueryEngine::new().with_options(make_query_options(o))
 }
 
-pub(crate) fn parse_jscalars(b: &[u8], n: &str, u: bool) -> Result<Vec<ScalarValue>, E> {
+fn parse_jscalars(b: &[u8], n: &str, u: bool) -> Result<Vec<ScalarValue>, E> {
     let mut out = Vec::new();
     for_each_json(b, n, None, None, u, |_, t, _| {
         out.push(t.to_scalar(0));
@@ -1544,7 +1690,7 @@ pub(crate) fn parse_jscalars(b: &[u8], n: &str, u: bool) -> Result<Vec<ScalarVal
     Ok(out)
 }
 
-pub(crate) type ResolvedBindings = (Vec<(String, ScalarValue)>, Vec<ScalarValue>);
+type ResolvedBindings = (Vec<(String, ScalarValue)>, Vec<ScalarValue>);
 
 pub(crate) fn resolve_bindings(o: &CliOptions) -> Result<ResolvedBindings, E> {
     let mut named: Vec<(String, ScalarValue)> = Vec::new();
@@ -1600,16 +1746,25 @@ pub(crate) fn resolve_bindings(o: &CliOptions) -> Result<ResolvedBindings, E> {
     Ok((named, pos))
 }
 
-pub(crate) fn load_table(p: &str, f: Option<F>, o: &CliOptions) -> Result<Arc<dyn TableSource>, E> {
+fn load_table_with_format(
+    p: &str,
+    f: Option<F>,
+    o: &CliOptions,
+) -> Result<(Arc<dyn TableSource>, F), E> {
     if super::db::is_dbsty_dir(p) {
-        return super::db::load_dbsty_table(p, None);
+        return Ok((super::db::load_dbsty_table(p, None)?, F::Sty));
     }
     let path_opt = (p != "-").then_some(p);
     let mut sub = o.clone();
     sub.from = f;
     let mut src = open_input_cli(path_opt, &sub)?;
     let fmt = src.detect_format(f, path_opt);
-    table_source_from_input(src, fmt, o, None)
+    let tbl = table_source_from_input(src, fmt, o, None)?;
+    Ok((tbl, fmt))
+}
+
+pub(crate) fn load_table(p: &str, f: Option<F>, o: &CliOptions) -> Result<Arc<dyn TableSource>, E> {
+    load_table_with_format(p, f, o).map(|(tbl, _)| tbl)
 }
 
 pub(crate) fn table_source_from_input(
@@ -1619,6 +1774,106 @@ pub(crate) fn table_source_from_input(
     qg: Option<&mut QuarantineGuard>,
 ) -> Result<Arc<dyn TableSource>, E> {
     table_source_from_input_ex(src, fmt, o, qg, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn table_source_for_mode(
+    src: InputSource,
+    fmt: F,
+    o: &CliOptions,
+    mode: ReadMode,
+    multi_doc: bool,
+    jail: Option<&JailedWorkspace>,
+    preloaded_proto: Option<&stury::ProtoReadOptions>,
+    cancel_tok: &dyn CancelToken,
+) -> Result<Arc<dyn TableSource>, E> {
+    match mode {
+        ReadMode::Rows => table_source_from_input_with_opts(
+            src,
+            fmt,
+            o,
+            None,
+            true,
+            multi_doc,
+            jail,
+            preloaded_proto,
+            cancel_tok,
+        ),
+        ReadMode::Doc => match fmt {
+            F::Parquet
+            | F::Orc
+            | F::ArrowIpc
+            | F::Avro
+            | F::Sty
+            | F::Sqlite
+            | F::Csv
+            | F::Tsv
+            | F::Xlsx
+            | F::Ods => {
+                let tbl = table_source_from_input_with_opts(
+                    src,
+                    fmt,
+                    o,
+                    None,
+                    true,
+                    multi_doc,
+                    jail,
+                    preloaded_proto,
+                    cancel_tok,
+                )?;
+                Ok(Arc::new(DocTableSource::from_table_source(tbl)))
+            }
+            F::Json
+            | F::Jsonc
+            | F::Json5
+            | F::Ndjson
+            | F::Rfc7464
+            | F::Logfmt
+            | F::Yaml
+            | F::Toml
+            | F::Hcl
+            | F::Xml
+            | F::Html
+            | F::Markdown
+            | F::Ini
+            | F::Dotenv
+            | F::Properties
+            | F::Lua
+            | F::Cbor
+            | F::MsgPack
+            | F::Protobuf
+            | F::Textproto
+            | _ => {
+                let nm = src.name().to_owned();
+                let mut raw = src.read_all_bounded_with_cancel(o.max_memory, cancel_tok)?;
+                if jail.is_none() {
+                    raw = maybe_expand_xinclude(
+                        raw,
+                        (nm != "<stdin>").then_some(nm.as_str()),
+                        fmt,
+                        o,
+                    )?;
+                }
+                let ro = read_opts_from_cli_with_proto(o, jail, preloaded_proto, cancel_tok)?;
+                let doc = DocTableSource::from_doc_bytes_with_options(
+                    &raw, fmt, &ro, multi_doc, cancel_tok,
+                )
+                .map_err(|e| map_engine_err(&nm, e))?;
+                Ok(Arc::new(doc))
+            }
+        },
+        _ => table_source_from_input_with_opts(
+            src,
+            fmt,
+            o,
+            None,
+            true,
+            multi_doc,
+            jail,
+            preloaded_proto,
+            cancel_tok,
+        ),
+    }
 }
 
 fn with_qg_or_local<T>(
@@ -1650,47 +1905,87 @@ pub(crate) fn table_source_from_input_ex(
     qg: Option<&mut QuarantineGuard>,
     dsv_count_good: bool,
 ) -> Result<Arc<dyn TableSource>, E> {
+    table_source_from_input_with_opts(
+        src,
+        fmt,
+        o,
+        qg,
+        dsv_count_good,
+        true,
+        None,
+        None,
+        cancel::token(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn table_source_from_input_with_opts(
+    src: InputSource,
+    fmt: F,
+    o: &CliOptions,
+    qg: Option<&mut QuarantineGuard>,
+    dsv_count_good: bool,
+    multi_doc: bool,
+    jail: Option<&JailedWorkspace>,
+    preloaded_proto: Option<&stury::ProtoReadOptions>,
+    cancel_tok: &dyn CancelToken,
+) -> Result<Arc<dyn TableSource>, E> {
     let nm = src.name().to_owned();
     let rt = |e: EngineError| E::rt_at(&nm, e);
-    let ra = |s| into_ra(s, o.max_memory);
+    let ra = |s| into_ra_with_cancel(s, o.max_memory, cancel_tok);
     let owned_ra = |v| Arc::new(OwnedReadAt::from_vec(v)) as Arc<dyn ReadAt>;
     match fmt {
         F::Parquet | F::Orc | F::ArrowIpc | F::Avro | F::Sty | F::Logfmt | F::Sqlite => {
-            let ro = read_opts_from_cli(o)?;
+            let ro = read_opts_from_cli_with_proto(o, jail, preloaded_proto, cancel_tok)?;
             table_source_from_read_at(ra(src)?, fmt, &ro).map_err(rt)
         }
         F::Markdown => {
-            let ro = read_opts_from_cli(o)?;
+            let ro = read_opts_from_cli_with_proto(o, jail, preloaded_proto, cancel_tok)?;
             Ok(Arc::new(
-                stury::ops::query::MarkdownTableSource::from_read_at(ra(src)?, &ro, o.all_sheets)
-                    .map_err(rt)?,
+                stury::ops::query::MarkdownTableSource::from_read_at_with_cancel(
+                    ra(src)?,
+                    &ro,
+                    o.all_sheets,
+                    cancel_tok,
+                )
+                .map_err(rt)?,
             ))
         }
         F::Xlsx | F::Ods => {
-            let bytes = src.read_all_bounded(o.max_memory)?;
-            let r = SheetReader::open(&bytes).map_err(|e| E::rt_at(&nm, e))?;
+            let bytes = src.read_all_bounded_with_cancel(o.max_memory, cancel_tok)?;
+            let limits = sheet_limits_from_cli(o);
+            let r = SheetReader::open_with_limits(&bytes, limits).map_err(|e| E::rt_at(&nm, e))?;
             let sopts = sheet_read_opts(o, Some(&r));
-            Ok(Arc::new(
-                stury::ops::query::SheetTableSource::from_reader(&r, &sopts).map_err(rt)?,
-            ))
+            if o.all_sheets {
+                stury::ops::query::SheetTableSource::from_reader_all_sheets(
+                    &r,
+                    &sopts,
+                    o.null_missing_columns,
+                )
+                .map_err(rt)
+            } else {
+                Ok(Arc::new(
+                    stury::ops::query::SheetTableSource::from_reader(&r, &sopts).map_err(rt)?,
+                ))
+            }
         }
         F::Csv | F::Tsv => {
             let co = stury::formats::csv::CsvOptions {
                 delimiter: o.delimiter.or((fmt == F::Tsv).then_some(b'\t')),
                 quote: o.quote.unwrap_or(b'"'),
-                has_header: o.header.or(o.no_header.then_some(false)),
+                has_header: o.header,
                 reject_errors: !o.ragged,
                 all_strings: o.all_strings,
                 comment: o.comment,
                 ..Default::default()
             };
             let reader = match with_qg_or_local(o, qg, src, |s, guard| {
-                let raw = s.read_all_bounded(o.max_memory)?;
+                let raw = s.read_all_bounded_with_cancel(o.max_memory, cancel_tok)?;
                 screen_dsv_bytes(&raw, &nm, dsv_screen_opts(o, fmt, dsv_count_good), guard)
             })? {
                 Ok(clean) => owned_ra(clean),
                 Err(src) if o.dups == CliDupsPolicy::Refuse && co.has_header.unwrap_or(true) => {
-                    let raw = src.read_all_bounded(o.max_memory)?;
+                    let raw = src.read_all_bounded_with_cancel(o.max_memory, cancel_tok)?;
                     check_dsv_duplicate_headers(
                         &raw,
                         dsv_delim(o, fmt),
@@ -1709,7 +2004,7 @@ pub(crate) fn table_source_from_input_ex(
         F::Ndjson | F::Rfc7464 => {
             let reader = if fmt == F::Ndjson {
                 match with_qg_or_local(o, qg, src, |s, guard| {
-                    let raw = s.read_all_bounded(o.max_memory)?;
+                    let raw = s.read_all_bounded_with_cancel(o.max_memory, cancel_tok)?;
                     screen_ndjson_bytes(&raw, &nm, jopts(o.max_depth, false), o.max_nodes, guard)
                 })? {
                     Ok(clean) => owned_ra(clean),
@@ -1718,20 +2013,59 @@ pub(crate) fn table_source_from_input_ex(
             } else {
                 ra(src)?
             };
-            let ro = read_opts_from_cli(o)?;
+            let ro = read_opts_from_cli_with_proto(o, jail, preloaded_proto, cancel_tok)?;
             table_source_from_read_at(reader, fmt, &ro).map_err(rt)
         }
         other => {
-            let raw = maybe_expand_xinclude(
-                src.read_all_bounded(o.max_memory)?,
-                (nm != "<stdin>").then_some(nm.as_str()),
-                other,
-                o,
-            )?;
-            with_tape(&raw, other, &nm, None, &read_opts_from_cli(o)?, |t| {
-                Ok(Arc::new(BatchTableSource::from_tree_tape(t).map_err(rt)?)
-                    as Arc<dyn TableSource>)
-            })
+            let mut raw = src.read_all_bounded_with_cancel(o.max_memory, cancel_tok)?;
+            if jail.is_none() {
+                raw =
+                    maybe_expand_xinclude(raw, (nm != "<stdin>").then_some(nm.as_str()), other, o)?;
+            }
+            if !other.caps().flags.contains(C::READ_TREE) {
+                return Err(E::usage(format!(
+                    "stury: unsupported input format '{}'",
+                    other.name()
+                )));
+            }
+            let ro = read_opts_from_cli_with_proto(o, jail, preloaded_proto, cancel_tok)?;
+            enum MultiDocW {
+                Src(SourceError),
+                Cli(E),
+                Stop,
+            }
+            impl From<SourceError> for MultiDocW {
+                fn from(e: SourceError) -> Self {
+                    Self::Src(e)
+                }
+            }
+            let mut docs: Vec<Arc<dyn TableSource>> = Vec::new();
+            let res = for_each_doc_tape::<MultiDocW>(&raw, other, &ro, |t, _| {
+                check_cancel_tok(cancel_tok).map_err(MultiDocW::Cli)?;
+                let b = BatchTableSource::from_tree_tape(t)
+                    .map_err(|e| MultiDocW::Cli(E::rt_at(&nm, e)))?;
+                docs.push(Arc::new(b));
+                if !multi_doc {
+                    return Err(MultiDocW::Stop);
+                }
+                Ok(())
+            });
+            match res {
+                Ok(()) | Err(MultiDocW::Stop) => {}
+                Err(MultiDocW::Src(s)) => return Err(source_err_with_snippet(&nm, &raw, s, None)),
+                Err(MultiDocW::Cli(c)) => return Err(c),
+            }
+            match docs.len() {
+                0 => Ok(Arc::new(BatchTableSource::new(
+                    stury::lang::sql::TableSchema::from_pairs([(
+                        "value",
+                        stury::model::columnar::LogicalType::Variant,
+                    )]),
+                    Vec::new(),
+                ))),
+                1 => Ok(docs.pop().unwrap()),
+                _ => Ok(Arc::new(UnionTableSource::new_raw(docs, true).map_err(rt)?)),
+            }
         }
     }
 }
@@ -1745,10 +2079,27 @@ pub(crate) fn prepare_engine(o: &CliOptions) -> Result<QueryEngine, E> {
         eng = eng.with_param("positional", ScalarValue::List(pos));
     }
     for w in &o.with_tables {
-        let tbl = if super::db::is_dbsty_dir(&w.path) {
+        let tbl: Arc<dyn TableSource> = if super::db::is_dbsty_dir(&w.path) {
             super::db::load_dbsty_table(&w.path, Some(&w.name))?
         } else {
-            load_table(&w.path, w.format, o)?
+            let (raw_tbl, fmt) = load_table_with_format(&w.path, w.format, o)?;
+            if o.lang == QueryLang::Sql || o.subcommand == Subcommand::Repl {
+                let disp = if w.path == "-" {
+                    String::from("<stdin>")
+                } else {
+                    w.path.clone()
+                };
+                Arc::new(FileMetaTableSource::new(
+                    disp,
+                    fmt.name(),
+                    raw_tbl,
+                    o.with_filename,
+                    false,
+                    false,
+                ))
+            } else {
+                raw_tbl
+            }
         };
         eng = eng.with_table(&w.name, tbl);
     }
@@ -1872,15 +2223,43 @@ pub(crate) fn attach_sqlite_tables(o: &CliOptions, mut eng: QueryEngine) -> Resu
 }
 
 fn wrap_union(
-    mut sources: Vec<(String, Arc<dyn TableSource>)>,
+    mut sources: Vec<(String, &'static str, Arc<dyn TableSource>)>,
     with_filename: bool,
     null_missing: bool,
+    attach_hidden_meta: bool,
 ) -> Result<Arc<dyn TableSource>, E> {
-    if sources.len() == 1 && !with_filename {
-        Ok(sources.pop().unwrap().1)
-    } else {
+    if attach_hidden_meta {
+        if sources.len() == 1 {
+            let (file, fmt_name, tbl) = sources.pop().unwrap();
+            Ok(Arc::new(FileMetaTableSource::new(
+                file,
+                fmt_name,
+                tbl,
+                with_filename,
+                false,
+                false,
+            )))
+        } else {
+            Ok(Arc::new(
+                UnionTableSource::new_with_meta(
+                    sources,
+                    FileMetaMode::attach(with_filename, false, false),
+                    null_missing,
+                )
+                .map_err(E::rt)?,
+            ))
+        }
+    } else if sources.len() == 1 && !with_filename {
+        Ok(sources.pop().unwrap().2)
+    } else if with_filename {
+        let pairs = sources.into_iter().map(|(f, _, s)| (f, s)).collect();
         Ok(Arc::new(
-            UnionTableSource::new(sources, with_filename, null_missing).map_err(E::rt)?,
+            UnionTableSource::new(pairs, true, null_missing).map_err(E::rt)?,
+        ))
+    } else {
+        let raw = sources.into_iter().map(|(_, _, s)| s).collect();
+        Ok(Arc::new(
+            UnionTableSource::new_raw(raw, null_missing).map_err(E::rt)?,
         ))
     }
 }
@@ -1893,6 +2272,7 @@ pub(crate) fn probe_primary(
     if o.null_input || (tab_only && (o.raw_input || o.slurp)) {
         return Ok(None);
     }
+    let attach_hidden_meta = o.lang == QueryLang::Sql;
     if !o.files.is_empty() {
         let (mut qg, mut sources) = (
             QuarantineGuard::open_if_enabled(o)?,
@@ -1923,7 +2303,12 @@ pub(crate) fn probe_primary(
                 Err(_) if tab_only && fmt == F::Ndjson => return Ok(None),
                 Err(e) => return Err(e),
             };
-            sources.push((fp.clone(), tbl));
+            let disp = if fp == "-" {
+                String::from("<stdin>")
+            } else {
+                fp.clone()
+            };
+            sources.push((disp, fmt.name(), tbl));
         }
         finish_qg(&mut qg)?;
         let len = if sources.len() == 1 && !o.with_filename {
@@ -1931,7 +2316,12 @@ pub(crate) fn probe_primary(
         } else {
             Some(total_len)
         };
-        let table = wrap_union(sources, o.with_filename, o.null_missing_columns)?;
+        let table = wrap_union(
+            sources,
+            o.with_filename,
+            o.null_missing_columns,
+            attach_hidden_meta,
+        )?;
         return Ok(Some(PrimaryTable {
             table,
             len,
@@ -1957,9 +2347,10 @@ pub(crate) fn probe_primary(
             };
             let tbl = table_source_from_input(owned, fmt, o, None)?;
             let table = wrap_union(
-                vec![("<stdin>".into(), tbl)],
+                vec![("<stdin>".into(), fmt.name(), tbl)],
                 o.with_filename,
                 o.null_missing_columns,
+                attach_hidden_meta,
             )?;
             return Ok(Some(PrimaryTable {
                 table,
@@ -1994,13 +2385,11 @@ pub(crate) fn validate_one_file(
             if let Some(ref mut g) = qg {
                 let _ = screen_ndjson_line(b, ln, &nm, po, o.max_nodes, false, g, |_, _| Ok(()))?;
             } else if o.max_nodes.is_some() || o.dups == CliDupsPolicy::Refuse {
-                let t = fjson::build_with_options(b, po)
-                    .map_err(|e| jline_err(&nm, ln, b, e.offset, e.kind))?;
+                let t = fjson::build(b, po).map_err(|e| jline_err(&nm, ln, b, e.offset, e.kind))?;
                 check_tape_node_cap(&nm, o.max_nodes, &t)?;
                 check_tape_dups(&t, o.dups, &nm)?;
             } else {
-                fjson::validate_with_options(b, po)
-                    .map_err(|e| jline_err(&nm, ln, b, e.offset, e.kind))?;
+                fjson::validate(b, po).map_err(|e| jline_err(&nm, ln, b, e.offset, e.kind))?;
             }
             Ok(None)
         })?;
@@ -2104,7 +2493,7 @@ pub(crate) fn validate_one_file(
     };
     if o.dups != CliDupsPolicy::Default {
         if matches!(fmt, F::Csv | F::Tsv) {
-            if o.dups == CliDupsPolicy::Refuse && o.header.unwrap_or(!o.no_header) {
+            if o.dups == CliDupsPolicy::Refuse && o.header.unwrap_or(true) {
                 check_dsv_duplicate_headers(
                     &raw,
                     dsv_delim(o, fmt),
@@ -2123,12 +2512,12 @@ pub(crate) fn validate_one_file(
         }
     }
     if o.canonical_jcs && fmt == F::Json {
-        use stury::formats::json::jcs::{JcsError, validate_jcs_with_options};
+        use stury::formats::json::jcs::{JcsError, validate_jcs};
         let po = fjson::ParseOptions {
             max_depth: o.max_depth.unwrap_or(10_000),
             ..Default::default()
         };
-        return validate_jcs_with_options(&raw, po).map_err(|e| match e {
+        return validate_jcs(&raw, po).map_err(|e| match e {
             JcsError::NotCanonical { offset, message } => E::rt_at(
                 &nm,
                 format!("non-canonical JCS at byte {offset}: {message}"),
@@ -2182,15 +2571,16 @@ pub(crate) fn run_validate(o: &CliOptions, cfg: Option<&ProjectConfig>) -> Res {
         return Ok(ex);
     }
     if !o.null_input && o.files.is_empty() && io::stdin().is_terminal() {
-        let mut err = E::usage("stury: validate/check requires input file(s) or piped stdin");
+        let mut err = E::usage("stury: validate requires input file(s) or piped stdin");
         if cfg.is_some() {
-            err = err.with_hint("pass '.' to check the current directory using stury.toml rules");
+            err =
+                err.with_hint("pass '.' to validate the current directory using stury.toml rules");
         }
         return Err(err);
     }
     if o.explicit_lang {
         return Err(E::usage(format!(
-            "stury: check does not support --{} (use --sq for declarative checks)",
+            "stury: validate does not support --{} (use --sq for declarative checks)",
             o.lang.name()
         )));
     }
@@ -2295,7 +2685,8 @@ mod tests {
             "syntax = \"proto3\";\n/* import \"../evil.proto\"; */\nimport\t\"./common.proto\"; import\"common.proto\";\nmessage Main { Common c = 1; }\n",
         )
         .unwrap();
-        let (main_src, imports) = load_proto_bundle(main.to_str().unwrap(), None).unwrap();
+        let (main_src, imports) =
+            load_proto_bundle(main.to_str().unwrap(), None, None, cancel::token()).unwrap();
         assert_eq!(
             imports.len(),
             1,
@@ -2306,7 +2697,8 @@ mod tests {
             resolver.insert(k, v);
         }
         assert!(
-            stury::formats::protobuf::parse_proto_with_resolver(&main_src, &mut resolver).is_ok()
+            stury::formats::protobuf::parse_proto(&main_src, Some(("<root>", &mut resolver)))
+                .is_ok()
         );
 
         // Flooding 120+ distinct alias spellings must still store only 1 copy of the file.
@@ -2318,16 +2710,25 @@ mod tests {
         flood.push_str("message Flood { Common c = 1; }\n");
         let flood_path = dir.join("flood.proto");
         std::fs::write(&flood_path, &flood).unwrap();
-        let (flood_src, flood_imports) =
-            load_proto_bundle(flood_path.to_str().unwrap(), Some(32_768)).unwrap();
+        let (flood_src, flood_imports) = load_proto_bundle(
+            flood_path.to_str().unwrap(),
+            Some(32_768),
+            None,
+            cancel::token(),
+        )
+        .unwrap();
         assert_eq!(flood_imports.len(), 1, "alias flood must not duplicate src");
         let mut flood_resolver = stury::formats::protobuf::MapProtoResolver::new();
         for (k, v) in flood_imports {
+            resolver.insert(k.clone(), v.clone());
             flood_resolver.insert(k, v);
         }
         assert!(
-            stury::formats::protobuf::parse_proto_with_resolver(&flood_src, &mut flood_resolver)
-                .is_ok()
+            stury::formats::protobuf::parse_proto(
+                &flood_src,
+                Some(("<root>", &mut flood_resolver))
+            )
+            .is_ok()
         );
 
         // Intra-jail symlink inside base_canon must be rejected before canonicalize().
@@ -2342,11 +2743,12 @@ mod tests {
             )
             .unwrap();
             assert!(
-                load_proto_bundle(sym_main.to_str().unwrap(), None).is_err(),
+                load_proto_bundle(sym_main.to_str().unwrap(), None, None, cancel::token()).is_err(),
                 "expected intra-jail symlink import to be rejected"
             );
             assert!(
-                load_proto_bundle(link_path.to_str().unwrap(), None).is_err(),
+                load_proto_bundle(link_path.to_str().unwrap(), None, None, cancel::token())
+                    .is_err(),
                 "expected symlink root --proto to be rejected"
             );
         }
@@ -2354,7 +2756,29 @@ mod tests {
         // Parent traversal import must be rejected explicitly.
         let bad = dir.join("bad.proto");
         std::fs::write(&bad, "syntax = \"proto3\";\nimport \"../escape.proto\";\n").unwrap();
-        assert!(load_proto_bundle(bad.to_str().unwrap(), None).is_err());
+        assert!(load_proto_bundle(bad.to_str().unwrap(), None, None, cancel::token()).is_err());
+
+        // Jailed workspace blocks transitive sensitive imports like `.git/config` and hides host path.
+        let git_dir = dir.join(".git");
+        std::fs::create_dir_all(&git_dir).unwrap();
+        std::fs::write(git_dir.join("config"), "syntax = \"proto3\";\n").unwrap();
+        let sens = dir.join("sens.proto");
+        std::fs::write(&sens, "syntax = \"proto3\";\nimport \".git/config\";\n").unwrap();
+        let ws = JailedWorkspace::from_root(&dir);
+        let sens_err =
+            load_proto_bundle("sens.proto", None, Some(&ws), cancel::token()).unwrap_err();
+        assert!(
+            sens_err.message.contains("sensitive"),
+            "expected sensitive dir rejection: {}",
+            sens_err.message
+        );
+        assert!(
+            !sens_err
+                .message
+                .contains(ws.canon_root().to_string_lossy().as_ref()),
+            "must not leak host workspace path: {}",
+            sens_err.message
+        );
 
         // Missing root --proto must error in read_opts_from_cli (never silently fall back).
         let o = CliOptions {

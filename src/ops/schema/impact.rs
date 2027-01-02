@@ -9,9 +9,6 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::formats::json;
-use crate::ops::diff::{DiffOp, DiffOptions, diff_tapes};
-
 use super::ir::{
     NodeKind, ObjectSpec, SchemaDoc, SchemaNodeId, escape_json_pointer_seg, json_object_string,
     sql_quote_ident as sql_ident, sql_scalar_literal,
@@ -19,7 +16,6 @@ use super::ir::{
 use super::subsumption::{
     SubsumptionOptions, SubsumptionVerdict, is_subschema, is_subschema_nodes,
 };
-use super::{SchemaError, SchemaLoadOptions, SchemaResolver, load_json_schema};
 
 /// Schema compatibility direction checked during evolution analysis.
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
@@ -254,47 +250,6 @@ pub fn analyze_impact(
     };
     report.migration = plan_migration(old, new, &report);
     report
-}
-
-/// Diffs two raw JSON Schema documents via [`diff_tapes`], correlates changed JSON Pointers to
-/// their tightest enclosing containers, runs directional [`is_subschema`], and produces an [`ImpactReport`].
-pub fn analyze_json_schema_impact(
-    old_json: &[u8],
-    new_json: &[u8],
-    mode: CompatMode,
-    load_opts: &SchemaLoadOptions,
-    resolver: &dyn SchemaResolver,
-    sub_opts: &SubsumptionOptions,
-) -> Result<ImpactReport, SchemaError> {
-    let old_doc = load_json_schema(old_json, load_opts, resolver)?;
-    let new_doc = load_json_schema(new_json, load_opts, resolver)?;
-    let mut report = analyze_impact(&old_doc, &new_doc, mode, sub_opts);
-    if let (Ok(t_old), Ok(t_new)) = (json::build(old_json), json::build(new_json))
-        && let Ok(ops) = diff_tapes(&t_old, &t_new, &DiffOptions::default())
-    {
-        let mut seen: BTreeSet<String> =
-            report.findings.iter().map(|f| f.pointer.clone()).collect();
-        let cls = verdict_to_compat(&report.overall);
-        for op in &ops {
-            let raw_path = diff_op_path(op);
-            let container = tightest_enclosing_container(raw_path);
-            if seen.insert(container.clone()) {
-                let change_kind = classify_diff_op(op, raw_path);
-                report.findings.push(ImpactFinding {
-                    pointer: container.clone(),
-                    change_kind: String::from(change_kind),
-                    classification: cls,
-                    verdict: report.overall.clone(),
-                    summary: format!(
-                        "schema diff `{change_kind}` at `{raw_path}` (container `{container}`)"
-                    ),
-                });
-            }
-        }
-        report.verdict = aggregate_compat(&report.overall, &report.findings);
-        report.migration = plan_migration(&old_doc, &new_doc, &report);
-    }
-    Ok(report)
 }
 
 struct PhaseAcc {
@@ -707,66 +662,18 @@ fn infer_table_name(doc: &SchemaDoc) -> Option<String> {
     doc.sym(m.name_hint.or(m.title)?).map(String::from)
 }
 
-fn diff_op_path(op: &DiffOp) -> &str {
-    match op {
-        DiffOp::Add { path, .. }
-        | DiffOp::Remove { path }
-        | DiffOp::Replace { path, .. }
-        | DiffOp::Move { path, .. }
-        | DiffOp::Copy { path, .. }
-        | DiffOp::Test { path, .. } => path.as_str(),
-    }
-}
-
-fn classify_diff_op(op: &DiffOp, path: &str) -> &'static str {
-    let (a, r, c) = if path.contains("/required") {
-        ("required_added", "required_removed", "required_changed")
-    } else if path.contains("/properties/") {
-        ("property_added", "property_removed", "constraint_changed")
-    } else {
-        (
-            "constraint_added",
-            "constraint_removed",
-            "constraint_changed",
-        )
-    };
-    match op {
-        DiffOp::Add { .. } => a,
-        DiffOp::Remove { .. } => r,
-        _ => c,
-    }
-}
-
-fn tightest_enclosing_container(path: &str) -> String {
-    let mut segs = path.split('/').filter(|s| !s.is_empty());
-    match (segs.next(), segs.next()) {
-        (
-            Some(
-                s0 @ ("properties" | "$defs" | "definitions" | "patternProperties"
-                | "dependentSchemas" | "prefixItems" | "allOf" | "anyOf" | "oneOf"),
-            ),
-            Some(s1),
-        ) => format!("/{s0}/{s1}"),
-        _ => String::new(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::super::test_util as tu;
     use super::*;
-    use crate::ops::schema::EmptyResolver;
 
     fn json_imp(old: &[u8], new: &[u8], mode: CompatMode) -> ImpactReport {
-        analyze_json_schema_impact(
-            old,
-            new,
+        analyze_impact(
+            &tu::json_doc(old),
+            &tu::json_doc(new),
             mode,
-            &SchemaLoadOptions::default(),
-            &EmptyResolver,
             &SubsumptionOptions::default(),
         )
-        .unwrap()
     }
 
     #[test]

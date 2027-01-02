@@ -15,25 +15,77 @@ use super::expr::{
     canonical_expr, eval_const_f64, eval_const_scalar, expand_select_aliases, ident_expr,
     infer_expr_name, map_sql_expr,
 };
-use super::{AliasedExpr, Binder, BoundCol, Scope, expand_order_by_all, sem, unbounded_rows_frame};
+use super::{
+    AliasedExpr, Binder, BoundCol, Scope, expand_order_by_all, fmt_qual, sem, unbounded_rows_frame,
+};
 
-pub(super) const AGG_NAMES: &str = "\
-count sum avg mean min max approx_count_distinct approx_distinct \
-approx_quantile approx_percentile approx_quantile_rel grouping grouping_id \
-string_agg group_concat array_agg list arg_min arg_max any_value \
-bool_and every bool_or bit_and bit_or bit_xor \
-stddev stddev_samp stddev_pop var_samp variance var_pop \
-median quantile_cont quantile_disc percentile_cont percentile_disc";
+pub(super) const AGG_NAMES: &[&str] = &[
+    "count",
+    "sum",
+    "avg",
+    "mean",
+    "min",
+    "max",
+    "approx_count_distinct",
+    "approx_distinct",
+    "approx_quantile",
+    "approx_percentile",
+    "approx_quantile_rel",
+    "grouping",
+    "grouping_id",
+    "string_agg",
+    "group_concat",
+    "array_agg",
+    "list",
+    "arg_min",
+    "arg_max",
+    "any_value",
+    "bool_and",
+    "every",
+    "bool_or",
+    "bit_and",
+    "bit_or",
+    "bit_xor",
+    "stddev",
+    "stddev_samp",
+    "stddev_pop",
+    "var_samp",
+    "variance",
+    "var_pop",
+    "median",
+    "quantile_cont",
+    "quantile_disc",
+    "percentile_cont",
+    "percentile_disc",
+];
 
-pub(super) const ARG_WIN_FNS: &str =
-    "count avg mean sum min max first_value last_value nth_value lag lead ntile";
-pub(super) const RANK_WIN_FNS: &str = "row_number rank dense_rank percent_rank cume_dist";
-const FRAMED_AGG_WIN_FNS: &str = "count avg mean sum min max";
+pub(super) const ARG_WIN_FNS: &[&str] = &[
+    "count",
+    "avg",
+    "mean",
+    "sum",
+    "min",
+    "max",
+    "first_value",
+    "last_value",
+    "nth_value",
+    "lag",
+    "lead",
+    "ntile",
+];
+pub(super) const RANK_WIN_FNS: &[&str] = &[
+    "row_number",
+    "rank",
+    "dense_rank",
+    "percent_rank",
+    "cume_dist",
+];
+const FRAMED_AGG_WIN_FNS: &[&str] = &["count", "avg", "mean", "sum", "min", "max"];
 
 const MAX_GROUPING_SETS: usize = 4096;
 
 pub(super) fn is_agg_name(name: &str) -> bool {
-    AGG_NAMES.split(' ').any(|a| name.eq_ignore_ascii_case(a))
+    AGG_NAMES.iter().any(|a| name.eq_ignore_ascii_case(a))
 }
 
 fn bit_output_type(arg_ty: &LogicalType) -> LogicalType {
@@ -122,7 +174,7 @@ fn collect_win_exprs(
                     e.offset,
                     "DISTINCT is only supported for COUNT(DISTINCT ...) in window functions",
                 ));
-            } else if filter.is_some() && !FRAMED_AGG_WIN_FNS.split(' ').any(|f| f == lname) {
+            } else if filter.is_some() && !FRAMED_AGG_WIN_FNS.contains(&lname.as_str()) {
                 err = Some(sem(
                     e.offset,
                     format!(
@@ -297,7 +349,7 @@ fn build_group_exprs(
     items: &[AliasedExpr],
 ) -> Result<(Vec<GroupExpr>, Vec<Vec<usize>>), SqlError> {
     let (mut ge, mut gsets, mut plain_prefix) = (Vec::new(), Vec::<Vec<usize>>::new(), Vec::new());
-    let is_in_col = |n: &str| in_scope.has_col(n);
+    let is_in_col = |n: &str| in_scope.has_visible_col(n);
     let mut add_ge = |e: &SqlExpr| -> usize {
         let expanded: SqlExpr;
         let resolved = if let ExprKind::Lit(ScalarValue::Int64(ord)) = e.kind
@@ -312,7 +364,13 @@ fn build_group_exprs(
         if let Some(pos) = find_group(&ge, resolved, in_scope) {
             return pos;
         }
-        let base = infer_expr_name(resolved);
+        let base = match resolved.kind {
+            ExprKind::BoundColIdx(idx) => in_scope
+                .cols
+                .get(idx)
+                .map_or_else(|| infer_expr_name(resolved), |c| c.name.clone()),
+            _ => infer_expr_name(resolved),
+        };
         let name = if ge
             .iter()
             .any(|g: &GroupExpr| g.name.eq_ignore_ascii_case(&base))
@@ -387,6 +445,25 @@ fn build_group_exprs(
 }
 
 impl<'a> Binder<'a> {
+    fn bind_agg_order_keys(
+        &mut self,
+        ai: usize,
+        order_by: &[OrderByItem],
+        in_scope: &Scope,
+        pre_exprs: &mut Vec<ExprId>,
+        pre_cols: &mut Vec<BoundCol>,
+    ) -> Result<([(u32, u8); 4], u8), SqlError> {
+        let mut order_keys = [(0u32, 0u8); 4];
+        for (oi, item) in order_by.iter().enumerate() {
+            let (oeid, oty) = self.bind_expr(&item.expr, in_scope)?;
+            let ocol = push_agg_input(pre_exprs, pre_cols, "_agg_ord", ai * 4 + oi, oeid, oty);
+            let flags = u8::from(item.descending)
+                | (u8::from(item.nulls_first.unwrap_or(item.descending)) << 1);
+            order_keys[oi] = (ocol as u32, flags);
+        }
+        Ok((order_keys, order_by.len() as u8))
+    }
+
     fn bind_agg_filter_col(
         &mut self,
         filter: Option<&SqlExpr>,
@@ -526,21 +603,15 @@ impl<'a> Binder<'a> {
             if !*distinct && order_by.is_empty() {
                 return Ok((AggOp::ArrayAgg { col, filter_col }, out_ty));
             }
-            let mut order_keys = [(0u32, 0u8); 4];
-            for (oi, item) in order_by.iter().enumerate() {
-                let (oeid, oty) = self.bind_expr(&item.expr, in_scope)?;
-                let ocol = push_agg_input(pre_exprs, pre_cols, "_agg_ord", ai * 4 + oi, oeid, oty);
-                let flags = u8::from(item.descending)
-                    | (u8::from(item.nulls_first.unwrap_or(item.descending)) << 1);
-                order_keys[oi] = (ocol as u32, flags);
-            }
+            let (order_keys, order_len) =
+                self.bind_agg_order_keys(ai, order_by, in_scope, pre_exprs, pre_cols)?;
             return Ok((
                 AggOp::ArrayAggExt {
                     col,
                     filter_col,
                     distinct: *distinct,
                     order_keys,
-                    order_len: order_by.len() as u8,
+                    order_len,
                 },
                 out_ty,
             ));
@@ -594,21 +665,15 @@ impl<'a> Binder<'a> {
             if !*distinct && order_by.is_empty() {
                 return Ok((AggOp::StringAgg { col, sep }, LogicalType::Utf8));
             }
-            let mut order_keys = [(0u32, 0u8); 4];
-            for (oi, item) in order_by.iter().enumerate() {
-                let (oeid, oty) = self.bind_expr(&item.expr, in_scope)?;
-                let ocol = push_agg_input(pre_exprs, pre_cols, "_agg_ord", ai * 4 + oi, oeid, oty);
-                let flags = u8::from(item.descending)
-                    | (u8::from(item.nulls_first.unwrap_or(item.descending)) << 1);
-                order_keys[oi] = (ocol as u32, flags);
-            }
+            let (order_keys, order_len) =
+                self.bind_agg_order_keys(ai, order_by, in_scope, pre_exprs, pre_cols)?;
             return Ok((
                 AggOp::StringAggExt {
                     col,
                     sep,
                     distinct: *distinct,
                     order_keys,
-                    order_len: order_by.len() as u8,
+                    order_len,
                 },
                 LogicalType::Utf8,
             ));
@@ -686,7 +751,10 @@ impl<'a> Binder<'a> {
             "stddev_pop" => (AggOp::StddevPop(pi), LogicalType::Float64),
             "var_samp" | "variance" => (AggOp::VarSamp(pi), LogicalType::Float64),
             "var_pop" => (AggOp::VarPop(pi), LogicalType::Float64),
-            "median" => (AggOp::Median(pi), LogicalType::Float64),
+            "median" => (
+                AggOp::QuantileCont { col: pi, q: 0.5 },
+                LogicalType::Float64,
+            ),
             "quantile_cont" => (
                 AggOp::QuantileCont {
                     col: pi,
@@ -755,7 +823,7 @@ impl<'a> Binder<'a> {
     > {
         let (group_exprs, gsets) = build_group_exprs(&sel.group_by, in_scope, items)?;
         let is_in_or_group = |name: &str| {
-            in_scope.has_col(name)
+            in_scope.has_visible_col(name)
                 || group_exprs
                     .iter()
                     .any(|g| g.name.eq_ignore_ascii_case(name))
@@ -839,12 +907,18 @@ impl<'a> Binder<'a> {
             },
             &post_scope,
         );
-        let rewrite_post = |expr: &SqlExpr| -> SqlExpr {
-            map_sql_expr(expr, &mut |sub| {
+        let rewrite_post = |expr: &SqlExpr| -> Result<SqlExpr, SqlError> {
+            let mut err: Option<SqlError> = None;
+            let mut out = expr.clone();
+            visit_sql_expr_mut(&mut out, &mut |sub| {
+                if err.is_some() {
+                    return false;
+                }
                 if !expr_contains_agg(sub)
                     && let Some(pos) = find_group(&group_exprs, sub, in_scope)
                 {
-                    return Some(ident_expr(&group_exprs[pos].name, sub.offset));
+                    *sub = ident_expr(&group_exprs[pos].name, sub.offset);
+                    return false;
                 }
                 if let ExprKind::Call {
                     name, over: None, ..
@@ -853,38 +927,63 @@ impl<'a> Binder<'a> {
                 {
                     let sig = canonical_expr(sub);
                     if let Some((_, col_name)) = agg_sigs.iter().find(|(k, _)| k == &sig) {
-                        return Some(ident_expr(col_name, sub.offset));
+                        *sub = ident_expr(col_name, sub.offset);
+                        return false;
                     }
                 }
-                None
-            })
+                if let ExprKind::BoundColIdx(idx) = &sub.kind {
+                    err = Some(match in_scope.cols.get(*idx) {
+                        Some(c) => sem(
+                            sub.offset,
+                            format!(
+                                "column '{}' must appear in the GROUP BY clause or be used in an aggregate function",
+                                fmt_qual(c.table.as_deref(), &c.name)
+                            ),
+                        ),
+                        None => sem(
+                            sub.offset,
+                            "column must appear in the GROUP BY clause or be used in an aggregate function",
+                        ),
+                    });
+                    return false;
+                }
+                true
+            });
+            if let Some(e) = err {
+                return Err(e);
+            }
+            Ok(out)
         };
-        let post_items = items
+        let post_items: Vec<AliasedExpr> = items
             .iter()
             .map(|(e, a)| {
-                (
-                    rewrite_post(e),
+                Ok((
+                    rewrite_post(e)?,
                     a.clone().or_else(|| Some(infer_expr_name(e))),
-                )
+                ))
             })
-            .collect();
-        let post_order = sel
+            .collect::<Result<_, SqlError>>()?;
+        let post_order: Vec<OrderByItem> = sel
             .order_limit
             .order_by
             .iter()
-            .map(|oi| OrderByItem {
-                expr: rewrite_post(&oi.expr),
-                descending: oi.descending,
-                nulls_first: oi.nulls_first,
+            .map(|oi| {
+                Ok(OrderByItem {
+                    expr: rewrite_post(&oi.expr)?,
+                    descending: oi.descending,
+                    nulls_first: oi.nulls_first,
+                })
             })
-            .collect();
+            .collect::<Result<_, SqlError>>()?;
+        let post_having = having_resolved.as_ref().map(&rewrite_post).transpose()?;
+        let post_qualify = qualify_resolved.as_ref().map(&rewrite_post).transpose()?;
         Ok((
             agg_id,
             post_scope,
             post_items,
-            having_resolved.as_ref().map(rewrite_post),
+            post_having,
             post_order,
-            qualify_resolved.as_ref().map(rewrite_post),
+            post_qualify,
         ))
     }
 
@@ -895,7 +994,35 @@ impl<'a> Binder<'a> {
         scope: &Scope,
         proj_exprs: &[ExprId],
         out_cols: &[BoundCol],
+        visible_count: usize,
     ) -> Result<Result<usize, (ExprId, LogicalType)>, SqlError> {
+        let vis_out = &out_cols[..visible_count];
+        let find_unique_vis = |name: &str, quoted: bool| -> Option<usize> {
+            let mut hit = None;
+            for (i, c) in vis_out.iter().enumerate() {
+                let name_ok = if quoted {
+                    c.name == name
+                } else {
+                    c.name.eq_ignore_ascii_case(name)
+                };
+                if !c.hidden && name_ok {
+                    if hit.is_some() {
+                        return None;
+                    }
+                    hit = Some(i);
+                }
+            }
+            hit
+        };
+        if let ExprKind::Ident(name, quoted) = &e.kind
+            && matches!(
+                scope.find_visible_col(None, name, *quoted, e.offset),
+                Ok(None)
+            )
+            && let Some(c) = find_unique_vis(name, *quoted)
+        {
+            return Ok(Ok(c));
+        }
         let in_res = self.with_suppress_null_missing(|this| this.bind_expr(rewritten, scope));
         if let Ok((eid, ty)) = in_res {
             if let Some(ExprNode::Col(cid)) = self.plan.exprs().node(eid)
@@ -907,15 +1034,25 @@ impl<'a> Binder<'a> {
             }
             return Ok(Err((eid, ty)));
         }
-        let cur_out = Scope {
-            cols: out_cols.to_vec(),
-        };
-        if let Ok((eid, _)) = self.bind_expr(e, &cur_out)
-            && let Some(ExprNode::Col(ColId(c))) = self.plan.exprs().node(eid)
-        {
-            return Ok(Ok(c as usize));
+        if let ExprKind::Ident(name, quoted) = &e.kind {
+            if let Some(c) = find_unique_vis(name, *quoted) {
+                return Ok(Ok(c));
+            }
+        } else {
+            let cur_out = Scope {
+                cols: vis_out.to_vec(),
+            };
+            if let Ok((eid, _)) =
+                self.with_suppress_null_missing(|this| this.bind_expr(e, &cur_out))
+                && let Some(ExprNode::Col(ColId(c))) = self.plan.exprs().node(eid)
+            {
+                return Ok(Ok(c as usize));
+            }
         }
-        Ok(Err(self.bind_expr(rewritten, scope)?))
+        if self.options.null_missing_columns {
+            return Ok(Err(self.bind_expr(rewritten, scope)?));
+        }
+        Err(in_res.unwrap_err())
     }
 
     pub(super) fn bind_post_agg_stages(
@@ -928,7 +1065,7 @@ impl<'a> Binder<'a> {
         qualify: Option<&SqlExpr>,
     ) -> Result<(PlanId, Scope), SqlError> {
         let qualify_resolved =
-            qualify.map(|q| expand_select_aliases(q, items, &|name| scope.has_col(name)));
+            qualify.map(|q| expand_select_aliases(q, items, &|name| scope.has_visible_col(name)));
 
         let mut win_calls = Vec::new();
         for e in items
@@ -1008,15 +1145,20 @@ impl<'a> Binder<'a> {
         };
         let (mut hidden_order_cols, mut has_hidden) = (Vec::with_capacity(order_by.len()), false);
         for oi in &order_by {
-            if matches!(oi.expr.kind, ExprKind::Lit(ScalarValue::Int64(_)))
-                || self.bind_expr_probe(&oi.expr, &visible_scope).is_ok()
+            if self.bind_expr_probe(&oi.expr, &visible_scope, false)
+                || (!self.bind_expr_probe(&oi.expr, &scope, false)
+                    && self.bind_expr_probe(&oi.expr, &visible_scope, true))
             {
                 hidden_order_cols.push(None);
                 continue;
             }
             if matches!(sel.distinct, DistinctClause::All) {
                 let ok_key = canonical_expr(&oi.expr);
-                if let Some(pos) = items.iter().position(|(e, _)| canonical_expr(e) == ok_key) {
+                let ok_col = scope.find_expr_col(&oi.expr);
+                if let Some(pos) = items.iter().position(|(e, _)| {
+                    canonical_expr(e) == ok_key
+                        || (ok_col.is_some() && scope.find_expr_col(e) == ok_col)
+                }) {
                     hidden_order_cols.push(Some(pos));
                     continue;
                 }
@@ -1051,6 +1193,7 @@ impl<'a> Binder<'a> {
                     &scope,
                     &proj_exprs,
                     &out_cols,
+                    visible_count,
                 )? {
                     Ok(pos) => pos,
                     Err((eid, ty)) => {
@@ -1204,7 +1347,7 @@ impl<'a> Binder<'a> {
                 LogicalType::Int64,
             ));
         }
-        if !ARG_WIN_FNS.split(' ').any(|f| f == lname) {
+        if !ARG_WIN_FNS.contains(&lname.as_str()) {
             return Err(sem(offset, format!("unsupported window function '{name}'")));
         }
         let arg = args.first().ok_or_else(|| {

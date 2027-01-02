@@ -74,6 +74,7 @@ pub(super) fn eval_grouping_ordered(
 }
 
 enum GroupingSetSlot {
+    Empty,
     Ungrouped(UngroupedState),
     Grouped(Box<WorkerGroupedState>, AggregateSpec),
 }
@@ -125,6 +126,7 @@ impl WorkerGroupingSetsState {
         }
         for slot in &mut self.slots {
             match slot {
+                GroupingSetSlot::Empty => {}
                 GroupingSetSlot::Ungrouped(u) => u.consume_batch(batch)?,
                 GroupingSetSlot::Grouped(w, sub_spec) => {
                     w.consume_batch(batch, sub_spec, seed, spilled_counter)?;
@@ -241,14 +243,9 @@ pub(crate) fn merge_grouping_sets_workers_into_sink(
         if gs.is_empty() {
             let mut combined: Option<UngroupedState> = None;
             for w in &mut workers {
-                if let GroupingSetSlot::Ungrouped(u) = core::mem::replace(
-                    &mut w.slots[s_idx],
-                    GroupingSetSlot::Ungrouped(UngroupedState::new(
-                        &[],
-                        input_schema,
-                        budget.register_reservation(0),
-                    )?),
-                ) {
+                if let GroupingSetSlot::Ungrouped(u) =
+                    core::mem::replace(&mut w.slots[s_idx], GroupingSetSlot::Empty)
+                {
                     match &mut combined {
                         None => combined = Some(u),
                         Some(acc) => acc.merge(&u)?,
@@ -268,14 +265,9 @@ pub(crate) fn merge_grouping_sets_workers_into_sink(
             let sub_out_schema = aggregate_output_schema(input_schema, &sub_spec)?;
             let mut sub_workers = Vec::with_capacity(workers.len());
             for w in &mut workers {
-                if let GroupingSetSlot::Grouped(gw, _) = core::mem::replace(
-                    &mut w.slots[s_idx],
-                    GroupingSetSlot::Ungrouped(UngroupedState::new(
-                        &[],
-                        input_schema,
-                        budget.register_reservation(0),
-                    )?),
-                ) {
+                if let GroupingSetSlot::Grouped(gw, _) =
+                    core::mem::replace(&mut w.slots[s_idx], GroupingSetSlot::Empty)
+                {
                     sub_workers.push(*gw);
                 }
             }

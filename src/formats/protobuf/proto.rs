@@ -15,11 +15,11 @@ use super::{
 };
 
 /// Maximum legal protobuf field number (`2^29 - 1`).
-pub const MAX_FIELD_NUMBER: u32 = (1 << 29) - 1;
+pub(crate) const MAX_FIELD_NUMBER: u32 = (1 << 29) - 1;
 /// Start of the protobuf implementation-reserved field number range (inclusive).
-pub const RESERVED_RANGE_START: u32 = 19_000;
+pub(crate) const RESERVED_RANGE_START: u32 = 19_000;
 /// End of the protobuf implementation-reserved field number range (inclusive).
-pub const RESERVED_RANGE_END: u32 = 19_999;
+pub(crate) const RESERVED_RANGE_END: u32 = 19_999;
 
 /// Protocol Buffers schema syntax edition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -436,26 +436,19 @@ impl ProtoResolver for MapProtoResolver {
     }
 }
 
-/// Parses a single `.proto` source with no external imports.
-pub fn parse_proto(src: &str) -> Result<ProtoSchema, ProtobufError> {
-    parse_proto_with_resolver(src, &mut EmptyProtoResolver)
-}
-
-/// Parses a `.proto` source and resolves `import` statements through `resolver`.
-pub fn parse_proto_with_resolver(
+/// Parses a `.proto` source, optionally resolving `import` statements through `(root_id, resolver)`.
+///
+/// Pass `None` when no external imports are needed, or `Some((root_id, resolver))` (e.g.
+/// `Some(("<root>", &mut resolver))` or a filename for root self-import cycle detection).
+pub fn parse_proto(
     src: &str,
-    resolver: &mut dyn ProtoResolver,
+    resolver: Option<(&str, &mut dyn ProtoResolver)>,
 ) -> Result<ProtoSchema, ProtobufError> {
-    parse_proto_named_with_resolver("<root>", src, resolver)
-}
-
-/// Parses a named `.proto` source (enabling root self-import cycle detection) and resolves
-/// `import` statements through `resolver`.
-pub fn parse_proto_named_with_resolver(
-    root_id: &str,
-    src: &str,
-    resolver: &mut dyn ProtoResolver,
-) -> Result<ProtoSchema, ProtobufError> {
+    let mut empty = EmptyProtoResolver;
+    let (root_id, resolver): (&str, &mut dyn ProtoResolver) = match resolver {
+        Some((id, r)) => (id, r),
+        None => ("<root>", &mut empty),
+    };
     let mut builder = SchemaBuilder {
         schema: ProtoSchema::default(),
         seen_type_names: BTreeSet::new(),
@@ -780,21 +773,7 @@ impl SchemaBuilder<'_> {
                 Some("export" | "local") if file_feat.edition_2024 => {
                     saw_decl = true;
                     lex.next()?;
-                    match lex.peek()?.and_then(Tok::as_ident) {
-                        Some("message") => {
-                            lex.next()?;
-                            self.parse_message(&mut lex, &pkg, syntax, file_feat, None, 0)?;
-                        }
-                        Some("enum") => {
-                            lex.next()?;
-                            self.parse_enum(&mut lex, &pkg, syntax, file_feat, None)?;
-                        }
-                        _ => {
-                            return Err(
-                                lex.err("expected 'message' or 'enum' after visibility modifier")
-                            );
-                        }
-                    }
+                    self.parse_type_decl(&mut lex, &pkg, syntax, file_feat, None, 0)?;
                 }
                 Some("message") => {
                     saw_decl = true;
@@ -831,6 +810,30 @@ impl SchemaBuilder<'_> {
             self.loaded.insert(id.to_string());
         }
         Ok((syntax, pkg))
+    }
+
+    fn parse_type_decl(
+        &mut self,
+        lex: &mut Lexer<'_>,
+        scope: &str,
+        syntax: ProtoSyntax,
+        feat: EditionFeatures,
+        parent_idx: Option<usize>,
+        depth: usize,
+    ) -> Result<(), ProtobufError> {
+        match lex.peek()?.and_then(Tok::as_ident) {
+            Some("message") => {
+                lex.next()?;
+                self.parse_message(lex, scope, syntax, feat, parent_idx, depth)?;
+                Ok(())
+            }
+            Some("enum") => {
+                lex.next()?;
+                self.parse_enum(lex, scope, syntax, feat, parent_idx)?;
+                Ok(())
+            }
+            _ => Err(lex.err("expected 'message' or 'enum' after visibility modifier")),
+        }
     }
 
     fn parse_message(
@@ -907,28 +910,7 @@ impl SchemaBuilder<'_> {
             let field = match tok.as_ident() {
                 Some("export" | "local") if feat.edition_2024 => {
                     lex.next()?;
-                    match lex.peek()?.and_then(Tok::as_ident) {
-                        Some("message") => {
-                            lex.next()?;
-                            self.parse_message(
-                                lex,
-                                &full_name,
-                                syntax,
-                                feat,
-                                Some(msg_idx),
-                                depth + 1,
-                            )?;
-                        }
-                        Some("enum") => {
-                            lex.next()?;
-                            self.parse_enum(lex, &full_name, syntax, feat, Some(msg_idx))?;
-                        }
-                        _ => {
-                            return Err(
-                                lex.err("expected 'message' or 'enum' after visibility modifier")
-                            );
-                        }
-                    }
+                    self.parse_type_decl(lex, &full_name, syntax, feat, Some(msg_idx), depth + 1)?;
                     continue;
                 }
                 Some("message") => {
@@ -1121,7 +1103,10 @@ impl SchemaBuilder<'_> {
             }
             if tok.as_ident() == Some("option") {
                 lex.next()?;
-                skip_option_stmt(lex)?;
+                let _ = lex.parse_option_name()?;
+                lex.expect_sym(b'=')?;
+                skip_option_value(lex)?;
+                lex.expect_sym(b';')?;
                 continue;
             }
             let ty = parse_field_type(lex)?;
@@ -1187,21 +1172,20 @@ impl SchemaBuilder<'_> {
             }
             if tok.as_ident() == Some("option") {
                 lex.next()?;
-                let opt_name = lex.parse_option_name()?;
-                lex.expect_sym(b'=')?;
-                if opt_name == "allow_alias" {
-                    let v = lex.expect_bare_ident()?;
-                    allow_alias = match v.as_str() {
-                        "true" => true,
-                        "false" => false,
-                        _ => {
-                            return Err(lex.err("allow_alias option must be true or false"));
-                        }
-                    };
-                } else if !feat.apply_feature(&opt_name, lex)? {
-                    skip_option_value(lex)?;
-                }
-                lex.expect_sym(b';')?;
+                parse_option_stmt_with(lex, &mut feat, |opt_name, lex| {
+                    if opt_name == "allow_alias" {
+                        let v = lex.expect_bare_ident()?;
+                        allow_alias = match v.as_str() {
+                            "true" => true,
+                            "false" => false,
+                            _ => {
+                                return Err(lex.err("allow_alias option must be true or false"));
+                            }
+                        };
+                        return Ok(true);
+                    }
+                    Ok(false)
+                })?;
                 continue;
             }
             if tok.as_ident() == Some("reserved") {
@@ -1615,20 +1599,21 @@ fn to_lower_camel(s: &str) -> String {
     out
 }
 
-fn parse_option_stmt(lex: &mut Lexer<'_>, feat: &mut EditionFeatures) -> Result<(), ProtobufError> {
+fn parse_option_stmt_with(
+    lex: &mut Lexer<'_>,
+    feat: &mut EditionFeatures,
+    handle: impl FnOnce(&str, &mut Lexer<'_>) -> Result<bool, ProtobufError>,
+) -> Result<(), ProtobufError> {
     let opt_name = lex.parse_option_name()?;
     lex.expect_sym(b'=')?;
-    if !feat.apply_feature(&opt_name, lex)? {
+    if !handle(&opt_name, lex)? && !feat.apply_feature(&opt_name, lex)? {
         skip_option_value(lex)?;
     }
     lex.expect_sym(b';')
 }
 
-fn skip_option_stmt(lex: &mut Lexer<'_>) -> Result<(), ProtobufError> {
-    let _ = lex.parse_option_name()?;
-    lex.expect_sym(b'=')?;
-    skip_option_value(lex)?;
-    lex.expect_sym(b';')
+fn parse_option_stmt(lex: &mut Lexer<'_>, feat: &mut EditionFeatures) -> Result<(), ProtobufError> {
+    parse_option_stmt_with(lex, feat, |_, _| Ok(false))
 }
 
 fn skip_option_value(lex: &mut Lexer<'_>) -> Result<(), ProtobufError> {

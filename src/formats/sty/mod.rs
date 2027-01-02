@@ -594,7 +594,9 @@ mod tests {
                 let mut vbuf = Vec::new();
                 variant_enc::encode_i64(&mut vbuf, i as i64);
                 let sv = StringView::try_new_inline(&vbuf).unwrap_or_else(|| {
-                    let bidx = vc.buffers.push(BufferBacking::from_vec(vbuf.clone()));
+                    let bidx = vc
+                        .buffers
+                        .push(BufferBacking::from_vec(vbuf.clone(), None).unwrap());
                     StringView::new_outline(&vbuf, bidx, 0)
                 });
                 vc.values.push(sv);
@@ -1047,7 +1049,7 @@ mod tests {
 
     #[test]
     fn fast_bitpack_xxh64_dense_ull_and_borrowed_parity() {
-        use super::stats::{DenseUll12, xxh64_seed0_fast, xxh64_seed0_u32, xxh64_seed0_u64};
+        use super::stats::{DenseUll12, xxh64_seed0_u32, xxh64_seed0_u64};
         use super::wire::{pack_u32_groups, pack_u64_groups, unpack_u32_groups, unpack_u64_groups};
         use crate::model::columnar::encoding::{pack32_u32, pack32_u64};
 
@@ -1112,14 +1114,6 @@ mod tests {
             assert_eq!(xxh64_seed0_u32(v32), xxh64(&v32.to_le_bytes(), 0));
             let v64 = u64::from(v32) | (u64::from(i ^ 0x55AA) << 32);
             assert_eq!(xxh64_seed0_u64(v64), xxh64(&v64.to_le_bytes(), 0));
-        }
-        let sample: Vec<u8> = (0..80).map(|i| (i * 37 + 11) as u8).collect();
-        for len in 0..=sample.len() {
-            assert_eq!(
-                xxh64_seed0_fast(&sample[..len]),
-                xxh64(&sample[..len], 0),
-                "xxh64_seed0_fast mismatch len={len}"
-            );
         }
 
         let mut ref_ull = UltraLogLog::with_precision(ULL_P);

@@ -792,27 +792,28 @@ fn single_distinct_agg_col(spec: &AggregateSpec) -> Option<usize> {
 }
 
 pub(super) fn is_pure_jq_vm_program(program: &JqProgram) -> bool {
-    program.embeds.is_empty()
+    program.dialect != EvalDialect::Sq
+        && program.embeds.is_empty()
         && program.module_meta.is_empty()
         && program.patterns.is_empty()
-        && !program
-            .code
-            .iter()
-            .any(|ins| matches!(ins.op, Op::Embed | Op::LoadGlobal | Op::Halt))
-        && !program.key_consts.iter().any(|k| {
-            matches!(
-                k.as_str(),
-                "env"
-                    | "now"
-                    | "modulemeta"
-                    | "fromjson"
-                    | "debug"
-                    | "stderr"
-                    | "input"
-                    | "inputs"
-                    | "input_filename"
-                    | "input_line_number"
-            )
+        && !program.code.iter().any(|ins| {
+            matches!(ins.op, Op::Embed | Op::LoadGlobal | Op::Halt)
+                || matches!(
+                    program.builtin_name(*ins),
+                    Some(
+                        "now"
+                            | "uuid_v4"
+                            | "uuid_v7"
+                            | "modulemeta"
+                            | "fromjson"
+                            | "debug"
+                            | "stderr"
+                            | "input"
+                            | "inputs"
+                            | "input_filename"
+                            | "input_line_number"
+                    )
+                )
         })
 }
 
@@ -824,7 +825,7 @@ pub(super) fn is_pure_jq_vm_program(program: &JqProgram) -> bool {
 fn gather_col_by_sel(col: &ColumnVector<'_>, sel: &[u32]) -> ColumnVector<'static> {
     let mut c = col.clone();
     c.compact_by_sel(sel);
-    c.into_owned()
+    c.into_owned(None).unwrap()
 }
 
 fn gather_batch_by_sel(batch: &VectorBatch<'_>, sel: &[u32]) -> OwnedBatch {
@@ -1115,6 +1116,31 @@ impl PushOperator for UnnestOp {
             } else {
                 OpStatus::HaveMoreOutput
             });
+        }
+        Ok(OpStatus::NeedMoreInput)
+    }
+}
+
+struct AppendConstZeroOp;
+
+impl PushOperator for AppendConstZeroOp {
+    fn name(&self) -> &'static str {
+        "AppendConstZero"
+    }
+    fn execute(
+        &mut self,
+        input: Option<OwnedBatch>,
+        output: &mut Option<OwnedBatch>,
+    ) -> Result<OpStatus, EngineError> {
+        if let Some(mut batch) = input {
+            batch.columns.push(ColumnVector::new(
+                LogicalType::Int64,
+                ColumnData::Constant {
+                    value: ScalarValue::Int64(0),
+                    len: batch.raw_len,
+                },
+            ));
+            *output = Some(batch);
         }
         Ok(OpStatus::NeedMoreInput)
     }
@@ -2198,17 +2224,26 @@ fn eval_dag_state(
     state
 }
 
-fn compute_dag_eligibility(plan: &PlanArena, root: PlanId) -> Vec<bool> {
+fn compute_dag_eligibility(plan: &PlanArena, root: PlanId) -> (bool, Vec<bool>) {
     let mut memo = vec![None; plan.len()];
-    let _ = eval_dag_state(plan, root, &mut memo);
-    memo.into_iter()
+    let can_root = eval_dag_state(plan, root, &mut memo).can_lower;
+    let table = memo
+        .into_iter()
         .map(|slot| slot.is_some_and(|s| s.can_lower))
-        .collect()
+        .collect();
+    (can_root, table)
 }
 
-fn can_lower_to_dag(plan: &PlanArena, id: PlanId) -> bool {
-    let mut memo = vec![None; plan.len()];
-    eval_dag_state(plan, id, &mut memo).can_lower
+#[inline]
+fn rewrite_distinct_agg(agg: AggOp, col: usize) -> AggOp {
+    match agg {
+        AggOp::CountDistinct(_) => AggOp::Count(col),
+        AggOp::SumDistinct(_) => AggOp::Sum(col),
+        AggOp::AvgDistinct(_) => AggOp::Avg(col),
+        AggOp::Min(_) => AggOp::Min(col),
+        AggOp::Max(_) => AggOp::Max(col),
+        other => other,
+    }
 }
 
 fn can_push_df(plan: &PlanArena, left: PlanId, spec: &JoinSpec, force_grace: bool) -> bool {
@@ -2301,11 +2336,13 @@ impl ExecState<'_> {
         });
     }
 
-    fn exec_node_into_sink(
+    fn exec_node_into_sink_with_eligibility(
         &mut self,
         plan: &PlanArena,
         id: PlanId,
         sink: &mut dyn BatchSink,
+        use_dag: bool,
+        can_lower: Option<Vec<bool>>,
     ) -> Result<(Vec<String>, Vec<LogicalType>), QueryError> {
         struct EmitTrackSink<'a> {
             inner: &'a mut dyn BatchSink,
@@ -2327,14 +2364,17 @@ impl ExecState<'_> {
         }
         check_cancel(self.cancel)?;
         let prev = self.force_grace_join;
-        let use_dag = can_lower_to_dag(plan, id);
+        let mut can_lower = can_lower;
         let mut tracked = EmitTrackSink {
             inner: sink,
             emitted_any: false,
         };
         let res = loop {
             if use_dag {
-                match self.exec_dag_into_sink(plan, id, &mut tracked) {
+                let table = can_lower
+                    .take()
+                    .unwrap_or_else(|| compute_dag_eligibility(plan, id).1);
+                match self.exec_dag_into_sink(plan, id, &mut tracked, table.clone()) {
                     Ok(meta) => break Ok(meta),
                     Err(QueryError::Engine(EngineError::OutOfMemory))
                         if !tracked.emitted_any
@@ -2343,6 +2383,7 @@ impl ExecState<'_> {
                             && subtree_has_hash_join(plan, id) =>
                     {
                         self.force_grace_join = true;
+                        can_lower = Some(table);
                         continue;
                     }
                     Err(e) => break Err(e),
@@ -2360,11 +2401,28 @@ impl ExecState<'_> {
         res
     }
 
+    fn exec_node_into_sink(
+        &mut self,
+        plan: &PlanArena,
+        id: PlanId,
+        sink: &mut dyn BatchSink,
+    ) -> Result<(Vec<String>, Vec<LogicalType>), QueryError> {
+        let (use_dag, can_lower) = compute_dag_eligibility(plan, id);
+        self.exec_node_into_sink_with_eligibility(plan, id, sink, use_dag, Some(can_lower))
+    }
+
     fn eval_node(&mut self, plan: &PlanArena, id: PlanId) -> Result<EvalOut, QueryError> {
         check_cancel(self.cancel)?;
-        if can_lower_to_dag(plan, id) {
+        let (use_dag, can_lower) = compute_dag_eligibility(plan, id);
+        if use_dag {
             let mut collect = make_collect_sink(&self.budget);
-            let (names, expected_schema) = self.exec_node_into_sink(plan, id, &mut collect)?;
+            let (names, expected_schema) = self.exec_node_into_sink_with_eligibility(
+                plan,
+                id,
+                &mut collect,
+                true,
+                Some(can_lower),
+            )?;
             let batches = collect.into_batches();
             return Ok((
                 names,
@@ -2380,12 +2438,12 @@ impl ExecState<'_> {
         plan: &PlanArena,
         id: PlanId,
         sink: &mut dyn BatchSink,
+        can_lower: Vec<bool>,
     ) -> Result<(Vec<String>, Vec<LogicalType>), QueryError> {
         let cfg = EngineConfig {
             budget_pool: Some(Arc::clone(&self.budget)),
             ..self.engine.options_ref().engine.clone()
         };
-        let can_lower = compute_dag_eligibility(plan, id);
         let mut dag = DagBuilder::new(cfg, Arc::new(plan.exprs().clone()), can_lower);
         let lowered = self.lower_dag_node(plan, id, &mut dag, Vec::new(), false)?;
         let (out_sid, names, expected_schema) = dag.commit_lowered(lowered);
@@ -2414,6 +2472,32 @@ impl ExecState<'_> {
         }
         let (id, names, schema) = dag.commit_lowered(Lowered::Open(st));
         Ok(Lowered::Stage { id, names, schema }.into_open(dialect))
+    }
+
+    fn lower_distinct_stage(
+        dag: &mut DagBuilder,
+        in_open: OpenStage,
+        group_by: &[usize],
+        d_col: usize,
+        aggs: Vec<AggOp>,
+        dialect: EvalDialect,
+    ) -> StageId {
+        let mut gb1 = group_by.to_vec();
+        gb1.push(d_col);
+        let dedup_schema = project_schema(&in_open.schema, &gb1);
+        let s1_id = dag.commit_open(
+            in_open,
+            Sink::HashAggregate(AggregateSpec::new(gb1, Vec::new())),
+        );
+        let g_len = group_by.len();
+        let aggs2: Vec<AggOp> = aggs
+            .into_iter()
+            .map(|a| rewrite_distinct_agg(a, g_len))
+            .collect();
+        dag.commit_open(
+            OpenStage::upstream(vec![s1_id], dialect, Vec::new(), dedup_schema),
+            Sink::HashAggregate(AggregateSpec::new((0..g_len).collect(), aggs2)),
+        )
     }
 
     #[inline(never)]
@@ -2449,31 +2533,21 @@ impl ExecState<'_> {
 
         let mut branches: Vec<(StageId, Vec<LogicalType>, Vec<usize>)> = Vec::new();
         for (&d_col, grp) in distinct_cols.iter().zip(&distinct_groups) {
-            let mut gb1 = spec.group_by.clone();
-            gb1.push(d_col);
-            let dedup_schema = project_schema(&in_schema, &gb1);
-            let s1_id = dag.commit_open(
-                OpenStage::upstream(vec![in_sid], dialect, Vec::new(), in_schema.clone()),
-                Sink::HashAggregate(AggregateSpec::new(gb1, Vec::new())),
-            );
-            let aggs2: Vec<AggOp> = grp
-                .iter()
-                .map(|(_, a)| match *a {
-                    AggOp::CountDistinct(_) => AggOp::Count(g_len),
-                    AggOp::SumDistinct(_) => AggOp::Sum(g_len),
-                    AggOp::AvgDistinct(_) => AggOp::Avg(g_len),
-                    other => other,
-                })
-                .collect();
             let mut b_schema = project_schema(&in_schema, &spec.group_by);
             let mut agg_indices = Vec::with_capacity(grp.len());
-            for &(ai, _) in grp {
+            let mut grp_aggs = Vec::with_capacity(grp.len());
+            for &(ai, agg) in grp {
                 b_schema.push(node.output_schema[g_len + ai].clone());
                 agg_indices.push(ai);
+                grp_aggs.push(agg);
             }
-            let s2_id = dag.commit_open(
-                OpenStage::upstream(vec![s1_id], dialect, Vec::new(), dedup_schema),
-                Sink::HashAggregate(AggregateSpec::new((0..g_len).collect(), aggs2)),
+            let s2_id = Self::lower_distinct_stage(
+                dag,
+                OpenStage::upstream(vec![in_sid], dialect, Vec::new(), in_schema.clone()),
+                &spec.group_by,
+                d_col,
+                grp_aggs,
+                dialect,
             );
             branches.push((s2_id, b_schema, agg_indices));
         }
@@ -2568,15 +2642,9 @@ impl ExecState<'_> {
         Ok(Lowered::Open(out_st))
     }
 
-    fn append_const_zero_col(mut st: OpenStage, dialect: EvalDialect) -> (OpenStage, usize) {
+    fn append_const_zero_col(mut st: OpenStage, _dialect: EvalDialect) -> (OpenStage, usize) {
         let w = st.schema.len();
-        let mut pa = ExprArena::new();
-        let mut ex: Vec<ExprId> = (0..w).map(|c| pa.col(ColId(c as u32))).collect();
-        ex.push(pa.lit_expr(ScalarValue::Int64(0)));
-        let arena = Arc::new(pa);
-        st.push_plain(move || {
-            Box::new(ProjectOp::from_arena((*arena).clone(), ex.clone(), dialect))
-        });
+        st.push_plain(|| Box::new(AppendConstZeroOp));
         st.schema.push(LogicalType::Int64);
         (st, w)
     }
@@ -3121,7 +3189,7 @@ impl ExecState<'_> {
         plan: &PlanArena,
         id: PlanId,
         dag: &mut DagBuilder,
-        mut pending_dfs: Vec<PendingDynFilter>,
+        pending_dfs: Vec<PendingDynFilter>,
         zero_col_scan: bool,
     ) -> Result<Lowered, QueryError> {
         check_cancel(self.cancel)?;
@@ -3239,60 +3307,18 @@ impl ExecState<'_> {
                 name_col,
                 value_col,
                 include_nulls,
-            } => {
-                let in_low = self.lower_dag_node(plan, *input, dag, Vec::new(), false)?;
-                let (in_sid, in_names, in_schema) = dag.commit_lowered(in_low);
-                let keep: Vec<usize> = (0..in_schema.len())
-                    .filter(|i| !value_cols.contains(i))
-                    .collect();
-                let mut comp_names: Vec<_> = keep.iter().map(|&i| col_name(&in_names, i)).collect();
-                comp_names.extend([name_col.clone(), value_col.clone()]);
-                let mut out_schema = project_schema(&in_schema, &keep);
-                out_schema.push(LogicalType::Utf8);
-                let val_ty = node
-                    .output_schema
-                    .last()
-                    .cloned()
-                    .or_else(|| value_cols.first().and_then(|&c| in_schema.get(c)).cloned())
-                    .unwrap_or(LogicalType::Variant);
-                out_schema.push(val_ty.clone());
-                let out_names = pick_names(&node.output_names, &comp_names, out_schema.len());
-                if value_cols.is_empty() {
-                    return Ok(dag.open_batches(Vec::new(), dialect, out_names, out_schema));
-                }
-                let mut branches = Vec::with_capacity(value_cols.len());
-                for (vi, &vc) in value_cols.iter().enumerate() {
-                    let mut ba = ExprArena::new();
-                    let filt = (!include_nulls).then(|| {
-                        let c = ba.col(ColId(vc as u32));
-                        ba.unary(UnaryOp::IsNotNull, c)
-                    });
-                    let mut proj: Vec<ExprId> =
-                        keep.iter().map(|&k| ba.col(ColId(k as u32))).collect();
-                    proj.push(ba.lit_expr(ScalarValue::Utf8(value_col_names[vi].clone())));
-                    let vcol = ba.col(ColId(vc as u32));
-                    proj.push(if in_schema.get(vc) != Some(&val_ty) {
-                        ba.cast(vcol, val_ty.clone())
-                    } else {
-                        vcol
-                    });
-                    let ba = Arc::new(ba);
-                    let mut st = OpenStage::upstream(
-                        vec![in_sid],
-                        dialect,
-                        out_names.clone(),
-                        out_schema.clone(),
-                    );
-                    if let Some(fid) = filt {
-                        st.filter = Some((Arc::clone(&ba), fid));
-                    }
-                    st.project = Some((ba, proj));
-                    branches.push(dag.commit_open(st, Sink::Collect));
-                }
-                Ok(Lowered::Open(OpenStage::upstream(
-                    branches, dialect, out_names, out_schema,
-                )))
-            }
+            } => self.lower_unpivot_dag(
+                plan,
+                node,
+                *input,
+                value_cols,
+                value_col_names,
+                name_col,
+                value_col,
+                *include_nulls,
+                dag,
+                dialect,
+            ),
             PlanOp::Scan { .. } => {
                 self.lower_scan_node(plan, id, dag, pending_dfs, zero_col_scan, Vec::new(), None)
             }
@@ -3376,33 +3402,13 @@ impl ExecState<'_> {
             PlanOp::HashAggregate { input, spec } if single_distinct_agg_col(spec).is_some() => {
                 let d_col = single_distinct_agg_col(spec).unwrap();
                 let st = self.lower_open(plan, *input, dag, dialect, false)?;
-                let mut gb1 = spec.group_by.clone();
-                gb1.push(d_col);
-                let dedup_schema = project_schema(&st.schema, &gb1);
-                let s1_id =
-                    dag.commit_open(st, Sink::HashAggregate(AggregateSpec::new(gb1, Vec::new())));
-                let g_len = spec.group_by.len();
-                let aggs2 = spec
-                    .aggs
-                    .iter()
-                    .map(|a| match *a {
-                        AggOp::CountDistinct(_) => AggOp::Count(g_len),
-                        AggOp::SumDistinct(_) => AggOp::Sum(g_len),
-                        AggOp::AvgDistinct(_) => AggOp::Avg(g_len),
-                        AggOp::Min(_) => AggOp::Min(g_len),
-                        AggOp::Max(_) => AggOp::Max(g_len),
-                        other => other,
-                    })
-                    .collect();
-                let s2_open = Lowered::Stage {
-                    id: s1_id,
-                    names: Vec::new(),
-                    schema: dedup_schema,
-                }
-                .into_open(dialect);
-                let id = dag.commit_open(
-                    s2_open,
-                    Sink::HashAggregate(AggregateSpec::new((0..g_len).collect(), aggs2)),
+                let id = Self::lower_distinct_stage(
+                    dag,
+                    st,
+                    &spec.group_by,
+                    d_col,
+                    spec.aggs.clone(),
+                    dialect,
                 );
                 Ok(Lowered::Stage {
                     id,
@@ -3421,138 +3427,13 @@ impl ExecState<'_> {
             | PlanOp::TopK { input, .. }
             | PlanOp::Window { input, .. }
             | PlanOp::Limit { input, .. } => {
-                let mut zero_col = false;
-                if let PlanOp::HashAggregate { spec, .. } = &node.op
-                    && is_count_star_only(spec)
-                    && let Some(PlanOp::Scan {
-                        source,
-                        pushed_predicates,
-                        limit,
-                        ..
-                    }) = plan.node(*input).map(|n| &n.op)
-                    && pushed_predicates.is_empty()
-                {
-                    if let Some(cnt) = self
-                        .engine
-                        .resolve_source(source)
-                        .and_then(|s| s.exact_row_count())
-                        .map(|c| limit.map_or(c, |l| c.min(l as u64)))
-                        .and_then(|c| i64::try_from(c).ok())
-                    {
-                        let cols = (0..spec.aggs.len())
-                            .map(|_| {
-                                ColumnVector::new(
-                                    LogicalType::Int64,
-                                    ColumnData::FlatI64(vec![cnt]),
-                                )
-                            })
-                            .collect();
-                        return Ok(dag.open_batches(
-                            vec![make_batch(cols, 1)],
-                            dialect,
-                            node.output_names.clone(),
-                            node.output_schema.clone(),
-                        ));
-                    }
-                    zero_col = true;
-                }
-                let st = self.lower_open(plan, *input, dag, dialect, zero_col)?;
-                let (names, schema) = if matches!(
-                    node.op,
-                    PlanOp::HashAggregate { .. } | PlanOp::Window { .. }
-                ) {
-                    (node.output_names.clone(), node.output_schema.clone())
-                } else {
-                    (
-                        pick_names(&node.output_names, &st.names, st.schema.len()),
-                        st.schema.clone(),
-                    )
-                };
-                let sink = match &node.op {
-                    PlanOp::HashAggregate { spec, .. } => Sink::HashAggregate(spec.clone()),
-                    PlanOp::Distinct { .. } => Sink::HashAggregate(AggregateSpec::new(
-                        (0..st.schema.len()).collect(),
-                        Vec::new(),
-                    )),
-                    PlanOp::Sort { keys, .. } => Sink::Sort(keys.clone()),
-                    PlanOp::TopK { keys, limit, .. } => Sink::TopK {
-                        keys: keys.clone(),
-                        limit: *limit,
-                    },
-                    PlanOp::Window { spec, .. } => Sink::Window(spec.clone()),
-                    PlanOp::Limit { limit, offset, .. } => {
-                        Sink::Custom(Arc::new(LimitSink::with_offset(*limit, *offset)))
-                    }
-                    _ => unreachable!(),
-                };
-                let id = dag.commit_open(st, sink);
-                Ok(Lowered::Stage { id, names, schema })
+                self.lower_barrier_sink_dag(plan, node, *input, dag, dialect)
             }
             PlanOp::HashJoin { left, right, spec } if spec.left_keys.is_empty() => {
                 self.lower_keyless_hash_join_dag(plan, node, *left, *right, spec, dag, dialect)
             }
             PlanOp::HashJoin { left, right, spec } => {
-                if let Some(lowered) = self.try_lower_inlj(
-                    plan,
-                    *left,
-                    *right,
-                    spec,
-                    dialect,
-                    &node.output_names,
-                    &node.output_schema,
-                    dag,
-                    &mut pending_dfs,
-                )? {
-                    return Ok(lowered);
-                }
-                if self.force_grace_join {
-                    let l_open = self.lower_open(plan, *left, dag, dialect, false)?;
-                    let r_open = self.lower_open(plan, *right, dag, dialect, false)?;
-                    return Ok(self.lower_grace_join_stage(
-                        dag,
-                        l_open,
-                        r_open,
-                        spec,
-                        dialect,
-                        node.output_names.clone(),
-                        node.output_schema.clone(),
-                    ));
-                }
-                let df_slot = can_push_df(plan, *left, spec, self.force_grace_join)
-                    .then(|| Arc::new(DynamicFilterSlot::new()));
-                let r_st = self.lower_open(plan, *right, dag, dialect, false)?;
-                let mut build_sink = HashJoinBuildSink::new(spec.clone());
-                if let Some(slot) = &df_slot {
-                    build_sink = build_sink.with_dynamic_filter_slot(Arc::clone(slot));
-                }
-                let build_sid = dag.commit_open(r_st, Sink::Custom(Arc::new(build_sink)));
-                let mut left_dfs: Vec<PendingDynFilter> = pending_dfs
-                    .into_iter()
-                    .filter(|pdf| {
-                        plan.node(*left)
-                            .is_some_and(|ln| pdf.probe_col < ln.output_schema.len())
-                    })
-                    .collect();
-                if let Some(slot) = df_slot {
-                    left_dfs.push(PendingDynFilter {
-                        slot,
-                        build_sid,
-                        probe_col: spec.left_keys[0],
-                    });
-                }
-                let l_low = self.lower_dag_node(plan, *left, dag, left_dfs, false)?;
-                let left_schema = l_low.schema().to_vec();
-                let probe_st = l_low.into_open(dialect);
-                Ok(Lowered::Open(Self::finish_hash_join_stage(
-                    dag,
-                    probe_st,
-                    build_sid,
-                    left_schema,
-                    spec.kind,
-                    dialect,
-                    node.output_names.clone(),
-                    node.output_schema.clone(),
-                )))
+                self.lower_hash_join_dag(plan, node, *left, *right, spec, dag, pending_dfs, dialect)
             }
             PlanOp::DelimJoin {
                 left,
@@ -3561,80 +3442,18 @@ impl ExecState<'_> {
                 delim_id,
                 delim_cols,
                 agg_null_defaults,
-            } => {
-                // Stage 1: Materialize `left` into a spillable `BatchSpool` shared by both the
-                // distinct-delim aggregate and the final join probe.
-                let l_low = self.lower_dag_node(plan, *left, dag, Vec::new(), false)?;
-                let (left_sid, _, left_schema) = dag.commit_lowered(l_low);
-
-                // Stage 2: Distinct `delim_cols` from `left_sid` into a spillable `BatchSpool`.
-                let d_schema = project_schema(&left_schema, delim_cols);
-                let delim_sid = if delim_cols.is_empty() {
-                    let empty = dag.open_batches(Vec::new(), dialect, Vec::new(), d_schema.clone());
-                    dag.commit_lowered(empty).0
-                } else {
-                    dag.commit_open(
-                        OpenStage::upstream(
-                            vec![left_sid],
-                            dialect,
-                            Vec::new(),
-                            left_schema.clone(),
-                        ),
-                        Sink::HashAggregate(AggregateSpec::new(delim_cols.clone(), Vec::new())),
-                    )
-                };
-
-                // Stage 3: Lower `right` with `DelimGet { delim_id }` bound to `delim_sid`.
-                let prev_delim = dag.delim_stages.insert(*delim_id, (delim_sid, d_schema));
-                let r_low_res = self.lower_dag_node(plan, *right, dag, Vec::new(), false);
-                restore_map(&mut dag.delim_stages, *delim_id, prev_delim);
-                let r_low = r_low_res?;
-
-                // Stage 4: Join `left_sid` (probe) with `right` (build).
-                let l_open =
-                    OpenStage::upstream(vec![left_sid], dialect, Vec::new(), left_schema.clone());
-                let r_open = r_low.into_open(dialect);
-                let mut out_stage = if self.force_grace_join {
-                    self.lower_grace_join_stage(
-                        dag,
-                        l_open,
-                        r_open,
-                        spec,
-                        dialect,
-                        node.output_names.clone(),
-                        node.output_schema.clone(),
-                    )
-                    .into_open(dialect)
-                } else {
-                    let build_sid = dag.commit_open(
-                        r_open,
-                        Sink::Custom(Arc::new(HashJoinBuildSink::new(spec.clone()))),
-                    );
-                    Self::finish_hash_join_stage(
-                        dag,
-                        l_open,
-                        build_sid,
-                        left_schema.clone(),
-                        spec.kind,
-                        dialect,
-                        node.output_names.clone(),
-                        node.output_schema.clone(),
-                    )
-                };
-
-                // Stage 5: Optional streaming `agg_null_defaults` replacement for unmatched groups.
-                if !agg_null_defaults.is_empty() {
-                    let match_col = delim_match_col(&node.output_names, left_schema.len());
-                    let defs = agg_null_defaults.clone();
-                    out_stage.push_plain(move || {
-                        Box::new(NullDefaultsOp {
-                            defaults: defs.clone(),
-                            match_col,
-                        })
-                    });
-                }
-                Ok(Lowered::Open(out_stage))
-            }
+            } => self.lower_delim_join_dag(
+                plan,
+                node,
+                *left,
+                *right,
+                spec,
+                *delim_id,
+                delim_cols,
+                agg_null_defaults,
+                dag,
+                dialect,
+            ),
             PlanOp::WithCte { cte_id, def, body } => {
                 if !plan_any(
                     plan,
@@ -3723,60 +3542,366 @@ impl ExecState<'_> {
                 program,
                 passthrough_cols,
                 input_col,
-            } => {
-                let mut st = self.lower_open(plan, *input, dag, dialect, false)?;
-                let in_cols = st.schema.len();
-                let mut prog = program.clone();
-                prog.passthrough_cols = passthrough_cols.clone();
-                if prog.output_type.is_none()
-                    && let Some(out_ty) = node.output_schema.last()
-                {
-                    prog.output_type = Some(out_ty.clone());
-                }
-                let (prog_arc, in_col, budget) =
-                    (Arc::new(prog), *input_col, Arc::clone(&self.budget));
-                st.push_plain(move || {
-                    Box::new(VmPushOp::new(&prog_arc, in_col).with_budget(Arc::clone(&budget)))
-                });
-                let single_out = passthrough_cols.is_empty() && node.output_schema.len() == 1;
-                if single_out {
-                    let mut pa = ExprArena::new();
-                    let out_col = pa.col(ColId(in_cols as u32));
-                    st.push_plain(move || {
-                        Box::new(ProjectOp::from_arena(pa.clone(), vec![out_col], dialect))
-                    });
-                }
-                st.names = if node.output_names.is_empty() {
-                    let mut ns = if single_out {
-                        Vec::new()
-                    } else if passthrough_cols.is_empty() {
-                        st.names.clone()
-                    } else {
-                        passthrough_cols
-                            .iter()
-                            .map(|&c| col_name(&st.names, c))
-                            .collect()
-                    };
-                    ns.push(String::from("value"));
-                    ns
-                } else {
-                    node.output_names.clone()
-                };
-                st.schema = if !node.output_schema.is_empty() {
-                    node.output_schema.clone()
-                } else {
-                    let mut sc = if passthrough_cols.is_empty() {
-                        st.schema.clone()
-                    } else {
-                        project_schema(&st.schema, passthrough_cols)
-                    };
-                    sc.push(program.output_type.clone().unwrap_or(LogicalType::Variant));
-                    sc
-                };
-                Ok(Lowered::Open(st))
-            }
+            } => self.lower_jq_vm_dag(
+                plan,
+                node,
+                *input,
+                program,
+                passthrough_cols,
+                *input_col,
+                dag,
+                dialect,
+            ),
             _ => unreachable!("can_lower_to_dag guarded"),
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lower_unpivot_dag(
+        &mut self,
+        plan: &PlanArena,
+        node: &crate::ir::PlanNode,
+        input: PlanId,
+        value_cols: &[usize],
+        value_col_names: &[String],
+        name_col: &str,
+        value_col: &str,
+        include_nulls: bool,
+        dag: &mut DagBuilder,
+        dialect: EvalDialect,
+    ) -> Result<Lowered, QueryError> {
+        let in_low = self.lower_dag_node(plan, input, dag, Vec::new(), false)?;
+        let (in_sid, in_names, in_schema) = dag.commit_lowered(in_low);
+        let keep: Vec<usize> = (0..in_schema.len())
+            .filter(|i| !value_cols.contains(i))
+            .collect();
+        let mut comp_names: Vec<_> = keep.iter().map(|&i| col_name(&in_names, i)).collect();
+        comp_names.extend([String::from(name_col), String::from(value_col)]);
+        let mut out_schema = project_schema(&in_schema, &keep);
+        out_schema.push(LogicalType::Utf8);
+        let val_ty = node
+            .output_schema
+            .last()
+            .cloned()
+            .or_else(|| value_cols.first().and_then(|&c| in_schema.get(c)).cloned())
+            .unwrap_or(LogicalType::Variant);
+        out_schema.push(val_ty.clone());
+        let out_names = pick_names(&node.output_names, &comp_names, out_schema.len());
+        if value_cols.is_empty() {
+            return Ok(dag.open_batches(Vec::new(), dialect, out_names, out_schema));
+        }
+        let mut branches = Vec::with_capacity(value_cols.len());
+        for (vi, &vc) in value_cols.iter().enumerate() {
+            let mut ba = ExprArena::new();
+            let filt = (!include_nulls).then(|| {
+                let c = ba.col(ColId(vc as u32));
+                ba.unary(UnaryOp::IsNotNull, c)
+            });
+            let mut proj: Vec<ExprId> = keep.iter().map(|&k| ba.col(ColId(k as u32))).collect();
+            proj.push(ba.lit_expr(ScalarValue::Utf8(value_col_names[vi].clone())));
+            let vcol = ba.col(ColId(vc as u32));
+            proj.push(if in_schema.get(vc) != Some(&val_ty) {
+                ba.cast(vcol, val_ty.clone())
+            } else {
+                vcol
+            });
+            let ba = Arc::new(ba);
+            let mut st =
+                OpenStage::upstream(vec![in_sid], dialect, out_names.clone(), out_schema.clone());
+            if let Some(fid) = filt {
+                st.filter = Some((Arc::clone(&ba), fid));
+            }
+            st.project = Some((ba, proj));
+            branches.push(dag.commit_open(st, Sink::Collect));
+        }
+        Ok(Lowered::Open(OpenStage::upstream(
+            branches, dialect, out_names, out_schema,
+        )))
+    }
+
+    fn lower_barrier_sink_dag(
+        &mut self,
+        plan: &PlanArena,
+        node: &crate::ir::PlanNode,
+        input: PlanId,
+        dag: &mut DagBuilder,
+        dialect: EvalDialect,
+    ) -> Result<Lowered, QueryError> {
+        let mut zero_col = false;
+        if let PlanOp::HashAggregate { spec, .. } = &node.op
+            && is_count_star_only(spec)
+            && let Some(PlanOp::Scan {
+                source,
+                pushed_predicates,
+                limit,
+                ..
+            }) = plan.node(input).map(|n| &n.op)
+            && pushed_predicates.is_empty()
+        {
+            if let Some(cnt) = self
+                .engine
+                .resolve_source(source)
+                .and_then(|s| s.exact_row_count())
+                .map(|c| limit.map_or(c, |l| c.min(l as u64)))
+                .and_then(|c| i64::try_from(c).ok())
+            {
+                let cols = (0..spec.aggs.len())
+                    .map(|_| ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![cnt])))
+                    .collect();
+                return Ok(dag.open_batches(
+                    vec![make_batch(cols, 1)],
+                    dialect,
+                    node.output_names.clone(),
+                    node.output_schema.clone(),
+                ));
+            }
+            zero_col = true;
+        }
+        let st = self.lower_open(plan, input, dag, dialect, zero_col)?;
+        let (names, schema) = if matches!(
+            node.op,
+            PlanOp::HashAggregate { .. } | PlanOp::Window { .. }
+        ) {
+            (node.output_names.clone(), node.output_schema.clone())
+        } else {
+            (
+                pick_names(&node.output_names, &st.names, st.schema.len()),
+                st.schema.clone(),
+            )
+        };
+        let sink = match &node.op {
+            PlanOp::HashAggregate { spec, .. } => Sink::HashAggregate(spec.clone()),
+            PlanOp::Distinct { .. } => Sink::HashAggregate(AggregateSpec::new(
+                (0..st.schema.len()).collect(),
+                Vec::new(),
+            )),
+            PlanOp::Sort { keys, .. } => Sink::Sort(keys.clone()),
+            PlanOp::TopK { keys, limit, .. } => Sink::TopK {
+                keys: keys.clone(),
+                limit: *limit,
+            },
+            PlanOp::Window { spec, .. } => Sink::Window(spec.clone()),
+            PlanOp::Limit { limit, offset, .. } => {
+                Sink::Custom(Arc::new(LimitSink::with_offset(*limit, *offset)))
+            }
+            _ => unreachable!(),
+        };
+        let id = dag.commit_open(st, sink);
+        Ok(Lowered::Stage { id, names, schema })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lower_hash_join_dag(
+        &mut self,
+        plan: &PlanArena,
+        node: &crate::ir::PlanNode,
+        left: PlanId,
+        right: PlanId,
+        spec: &JoinSpec,
+        dag: &mut DagBuilder,
+        mut pending_dfs: Vec<PendingDynFilter>,
+        dialect: EvalDialect,
+    ) -> Result<Lowered, QueryError> {
+        if let Some(lowered) = self.try_lower_inlj(
+            plan,
+            left,
+            right,
+            spec,
+            dialect,
+            &node.output_names,
+            &node.output_schema,
+            dag,
+            &mut pending_dfs,
+        )? {
+            return Ok(lowered);
+        }
+        if self.force_grace_join {
+            let l_open = self.lower_open(plan, left, dag, dialect, false)?;
+            let r_open = self.lower_open(plan, right, dag, dialect, false)?;
+            return Ok(self.lower_grace_join_stage(
+                dag,
+                l_open,
+                r_open,
+                spec,
+                dialect,
+                node.output_names.clone(),
+                node.output_schema.clone(),
+            ));
+        }
+        let df_slot = can_push_df(plan, left, spec, self.force_grace_join)
+            .then(|| Arc::new(DynamicFilterSlot::new()));
+        let r_st = self.lower_open(plan, right, dag, dialect, false)?;
+        let mut build_sink = HashJoinBuildSink::new(spec.clone());
+        if let Some(slot) = &df_slot {
+            build_sink = build_sink.with_dynamic_filter_slot(Arc::clone(slot));
+        }
+        let build_sid = dag.commit_open(r_st, Sink::Custom(Arc::new(build_sink)));
+        let mut left_dfs: Vec<PendingDynFilter> = pending_dfs
+            .into_iter()
+            .filter(|pdf| {
+                plan.node(left)
+                    .is_some_and(|ln| pdf.probe_col < ln.output_schema.len())
+            })
+            .collect();
+        if let Some(slot) = df_slot {
+            left_dfs.push(PendingDynFilter {
+                slot,
+                build_sid,
+                probe_col: spec.left_keys[0],
+            });
+        }
+        let l_low = self.lower_dag_node(plan, left, dag, left_dfs, false)?;
+        let left_schema = l_low.schema().to_vec();
+        let probe_st = l_low.into_open(dialect);
+        Ok(Lowered::Open(Self::finish_hash_join_stage(
+            dag,
+            probe_st,
+            build_sid,
+            left_schema,
+            spec.kind,
+            dialect,
+            node.output_names.clone(),
+            node.output_schema.clone(),
+        )))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lower_delim_join_dag(
+        &mut self,
+        plan: &PlanArena,
+        node: &crate::ir::PlanNode,
+        left: PlanId,
+        right: PlanId,
+        spec: &JoinSpec,
+        delim_id: u32,
+        delim_cols: &[usize],
+        agg_null_defaults: &[(usize, ScalarValue)],
+        dag: &mut DagBuilder,
+        dialect: EvalDialect,
+    ) -> Result<Lowered, QueryError> {
+        let l_low = self.lower_dag_node(plan, left, dag, Vec::new(), false)?;
+        let (left_sid, _, left_schema) = dag.commit_lowered(l_low);
+
+        let d_schema = project_schema(&left_schema, delim_cols);
+        let delim_sid = if delim_cols.is_empty() {
+            let empty = dag.open_batches(Vec::new(), dialect, Vec::new(), d_schema.clone());
+            dag.commit_lowered(empty).0
+        } else {
+            dag.commit_open(
+                OpenStage::upstream(vec![left_sid], dialect, Vec::new(), left_schema.clone()),
+                Sink::HashAggregate(AggregateSpec::new(delim_cols.to_vec(), Vec::new())),
+            )
+        };
+
+        let prev_delim = dag.delim_stages.insert(delim_id, (delim_sid, d_schema));
+        let r_low_res = self.lower_dag_node(plan, right, dag, Vec::new(), false);
+        restore_map(&mut dag.delim_stages, delim_id, prev_delim);
+        let r_low = r_low_res?;
+
+        let l_open = OpenStage::upstream(vec![left_sid], dialect, Vec::new(), left_schema.clone());
+        let r_open = r_low.into_open(dialect);
+        let mut out_stage = if self.force_grace_join {
+            self.lower_grace_join_stage(
+                dag,
+                l_open,
+                r_open,
+                spec,
+                dialect,
+                node.output_names.clone(),
+                node.output_schema.clone(),
+            )
+            .into_open(dialect)
+        } else {
+            let build_sid = dag.commit_open(
+                r_open,
+                Sink::Custom(Arc::new(HashJoinBuildSink::new(spec.clone()))),
+            );
+            Self::finish_hash_join_stage(
+                dag,
+                l_open,
+                build_sid,
+                left_schema.clone(),
+                spec.kind,
+                dialect,
+                node.output_names.clone(),
+                node.output_schema.clone(),
+            )
+        };
+
+        if !agg_null_defaults.is_empty() {
+            let match_col = delim_match_col(&node.output_names, left_schema.len());
+            let defs = agg_null_defaults.to_vec();
+            out_stage.push_plain(move || {
+                Box::new(NullDefaultsOp {
+                    defaults: defs.clone(),
+                    match_col,
+                })
+            });
+        }
+        Ok(Lowered::Open(out_stage))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lower_jq_vm_dag(
+        &mut self,
+        plan: &PlanArena,
+        node: &crate::ir::PlanNode,
+        input: PlanId,
+        program: &JqProgram,
+        passthrough_cols: &[usize],
+        input_col: usize,
+        dag: &mut DagBuilder,
+        dialect: EvalDialect,
+    ) -> Result<Lowered, QueryError> {
+        let mut st = self.lower_open(plan, input, dag, dialect, false)?;
+        let in_cols = st.schema.len();
+        let mut prog = program.clone();
+        prog.passthrough_cols = passthrough_cols.to_vec();
+        if prog.output_type.is_none()
+            && let Some(out_ty) = node.output_schema.last()
+        {
+            prog.output_type = Some(out_ty.clone());
+        }
+        let (prog_arc, budget) = (Arc::new(prog), Arc::clone(&self.budget));
+        st.push_plain(move || {
+            Box::new(VmPushOp::new(&prog_arc, input_col).with_budget(Arc::clone(&budget)))
+        });
+        let single_out = passthrough_cols.is_empty() && node.output_schema.len() == 1;
+        if single_out {
+            let mut pa = ExprArena::new();
+            let out_col = pa.col(ColId(in_cols as u32));
+            st.push_plain(move || {
+                Box::new(ProjectOp::from_arena(pa.clone(), vec![out_col], dialect))
+            });
+        }
+        st.names = if node.output_names.is_empty() {
+            let mut ns = if single_out {
+                Vec::new()
+            } else if passthrough_cols.is_empty() {
+                st.names.clone()
+            } else {
+                passthrough_cols
+                    .iter()
+                    .map(|&c| col_name(&st.names, c))
+                    .collect()
+            };
+            ns.push(String::from("value"));
+            ns
+        } else {
+            node.output_names.clone()
+        };
+        st.schema = if !node.output_schema.is_empty() {
+            node.output_schema.clone()
+        } else {
+            let mut sc = if passthrough_cols.is_empty() {
+                st.schema.clone()
+            } else {
+                project_schema(&st.schema, passthrough_cols)
+            };
+            sc.push(program.output_type.clone().unwrap_or(LogicalType::Variant));
+            sc
+        };
+        Ok(Lowered::Open(st))
     }
 
     #[inline]
@@ -4232,10 +4357,7 @@ impl ExecState<'_> {
                 if !using_key.is_empty() {
                     let k: Vec<OrdScalar> =
                         using_key.iter().map(|&c| OrdScalar(r[c].clone())).collect();
-                    if state_map
-                        .get(&k)
-                        .is_none_or(|prev| ord_row(prev) != ord_row(&r))
-                    {
+                    if state_map.get(&k).is_none_or(|prev| !rows_eq_ord(prev, &r)) {
                         let kb = core::mem::size_of::<Vec<OrdScalar>>()
                             .saturating_add(k.iter().map(|o| o.0.heap_size()).sum::<usize>());
                         if let Some(old) = state_map.insert(k, r.clone()) {
@@ -4513,63 +4635,53 @@ impl ExecState<'_> {
             (None, None);
         let (mut ls2, mut rs2) = (ls.to_vec(), rs.to_vec());
         let mut tmp_res = self.budget.register_pinned_reservation();
-        let mut materialize = |expr: ExprId,
-                               is_left: bool,
-                               l_work: &mut Option<Vec<OwnedBatch>>,
-                               r_work: &mut Option<Vec<OwnedBatch>>,
-                               ls2: &mut Vec<LogicalType>,
-                               rs2: &mut Vec<LogicalType>|
-         -> Result<Option<usize>, EngineError> {
-            if let Some(ExprNode::Col(ColId(c))) = arena.node(expr) {
-                return Ok(Some(if is_left {
-                    c as usize
-                } else {
-                    c as usize - l_len
-                }));
-            }
-            let (orig, dst, schema, eval_expr) = if is_left {
-                (lb, l_work, ls2, expr)
-            } else {
-                (rb, r_work, rs2, work_arena.remap_cols(expr, |c| c - l_len))
-            };
-            let batches = dst.get_or_insert_with(|| {
-                orig.iter()
-                    .filter(|b| !b.is_empty())
-                    .map(|b| {
-                        let mut nb = b.clone();
-                        if nb.sel.is_some() {
-                            nb.compact();
-                        }
-                        nb
-                    })
-                    .collect()
-            });
-            let mut col_ty: Option<LogicalType> = None;
-            for b in batches.iter_mut() {
-                check_cancel_every(self.cancel, 0, 0)?;
-                let Ok(col) = eval_expr_arena(b, &work_arena, eval_expr, spec.dialect) else {
-                    return Ok(None);
-                };
-                if col_ty.as_ref().is_some_and(|p| p != &col.logical_type) {
-                    return Ok(None);
-                }
-                col_ty.get_or_insert_with(|| col.logical_type.clone());
-                tmp_res.track_add(col.estimated_bytes())?;
-                b.columns.push(col);
-            }
-            let Some(ty) = col_ty else {
-                return Ok(None);
-            };
-            let idx = schema.len();
-            schema.push(ty);
-            Ok(Some(idx))
-        };
-
         let (swapped, range, c0, c1) = if let Some((sw, pt, lo, hi, li, hi_inc, i0, i1)) = btw {
             let (Some(p_col), Some(lo_col), Some(hi_col)) = (
-                materialize(pt, !sw, &mut l_work, &mut r_work, &mut ls2, &mut rs2)?,
-                materialize(lo, sw, &mut l_work, &mut r_work, &mut ls2, &mut rs2)?,
-                materialize(hi, sw, &mut l_work, &mut r_work, &mut ls2, &mut rs2)?,
+                self.materialize_bound_col(
+                    arena,
+                    &mut work_arena,
+                    pt,
+                    !sw,
+                    l_len,
+                    lb,
+                    rb,
+                    &mut l_work,
+                    &mut r_work,
+                    &mut ls2,
+                    &mut rs2,
+                    spec.dialect,
+                    &mut tmp_res,
+                )?,
+                self.materialize_bound_col(
+                    arena,
+                    &mut work_arena,
+                    lo,
+                    sw,
+                    l_len,
+                    lb,
+                    rb,
+                    &mut l_work,
+                    &mut r_work,
+                    &mut ls2,
+                    &mut rs2,
+                    spec.dialect,
+                    &mut tmp_res,
+                )?,
+                self.materialize_bound_col(
+                    arena,
+                    &mut work_arena,
+                    hi,
+                    sw,
+                    l_len,
+                    lb,
+                    rb,
+                    &mut l_work,
+                    &mut r_work,
+                    &mut ls2,
+                    &mut rs2,
+                    spec.dialect,
+                    &mut tmp_res,
+                )?,
             ) else {
                 return Ok(None);
             };
@@ -4588,8 +4700,36 @@ impl ExecState<'_> {
         } else {
             let (le, re, cmp, consumed) = ineq_pick.unwrap();
             let (Some(lc), Some(rc)) = (
-                materialize(le, true, &mut l_work, &mut r_work, &mut ls2, &mut rs2)?,
-                materialize(re, false, &mut l_work, &mut r_work, &mut ls2, &mut rs2)?,
+                self.materialize_bound_col(
+                    arena,
+                    &mut work_arena,
+                    le,
+                    true,
+                    l_len,
+                    lb,
+                    rb,
+                    &mut l_work,
+                    &mut r_work,
+                    &mut ls2,
+                    &mut rs2,
+                    spec.dialect,
+                    &mut tmp_res,
+                )?,
+                self.materialize_bound_col(
+                    arena,
+                    &mut work_arena,
+                    re,
+                    false,
+                    l_len,
+                    lb,
+                    rb,
+                    &mut l_work,
+                    &mut r_work,
+                    &mut ls2,
+                    &mut rs2,
+                    spec.dialect,
+                    &mut tmp_res,
+                )?,
             ) else {
                 return Ok(None);
             };
@@ -4652,20 +4792,19 @@ impl ExecState<'_> {
             .with_dialect(spec.dialect)
             .with_range(range);
         if !rem_conjs.is_empty() {
-            let mut res_arena = arena.clone();
             let folded = rem_conjs
                 .into_iter()
-                .reduce(|acc, e| res_arena.binary(BinaryOp::And, acc, e))
+                .reduce(|acc, e| work_arena.binary(BinaryOp::And, acc, e))
                 .unwrap();
             let (l_extra, r_total) = (ls2.len() - l_len, rs2.len());
             let remapped = if swapped {
-                res_arena.remap_cols(folded, |c| if c < l_len { r_total + c } else { c - l_len })
+                work_arena.remap_cols(folded, |c| if c < l_len { r_total + c } else { c - l_len })
             } else if l_extra > 0 {
-                res_arena.remap_cols(folded, |c| if c >= l_len { c + l_extra } else { c })
+                work_arena.remap_cols(folded, |c| if c >= l_len { c + l_extra } else { c })
             } else {
                 folded
             };
-            spec2.residual = Some((res_arena, remapped));
+            spec2.residual = Some((work_arena, remapped));
         }
 
         drop(tmp_res);
@@ -4704,6 +4843,68 @@ impl ExecState<'_> {
             }
         }
         Ok(Some(out))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn materialize_bound_col(
+        &self,
+        orig_arena: &ExprArena,
+        work_arena: &mut ExprArena,
+        expr: ExprId,
+        is_left: bool,
+        l_len: usize,
+        lb: &[OwnedBatch],
+        rb: &[OwnedBatch],
+        l_work: &mut Option<Vec<OwnedBatch>>,
+        r_work: &mut Option<Vec<OwnedBatch>>,
+        ls2: &mut Vec<LogicalType>,
+        rs2: &mut Vec<LogicalType>,
+        dialect: EvalDialect,
+        tmp_res: &mut MemoryReservation,
+    ) -> Result<Option<usize>, EngineError> {
+        if let Some(ExprNode::Col(ColId(c))) = orig_arena.node(expr) {
+            return Ok(Some(if is_left {
+                c as usize
+            } else {
+                c as usize - l_len
+            }));
+        }
+        let (orig, dst, schema, eval_expr) = if is_left {
+            (lb, l_work, ls2, expr)
+        } else {
+            (rb, r_work, rs2, work_arena.remap_cols(expr, |c| c - l_len))
+        };
+        let batches = dst.get_or_insert_with(|| {
+            orig.iter()
+                .filter(|b| !b.is_empty())
+                .map(|b| {
+                    let mut nb = b.clone();
+                    if nb.sel.is_some() {
+                        nb.compact();
+                    }
+                    nb
+                })
+                .collect()
+        });
+        let mut col_ty: Option<LogicalType> = None;
+        for b in batches.iter_mut() {
+            check_cancel(self.cancel)?;
+            let Ok(col) = eval_expr_arena(b, work_arena, eval_expr, dialect) else {
+                return Ok(None);
+            };
+            if col_ty.as_ref().is_some_and(|p| p != &col.logical_type) {
+                return Ok(None);
+            }
+            col_ty.get_or_insert_with(|| col.logical_type.clone());
+            tmp_res.track_add(col.estimated_bytes())?;
+            b.columns.push(col);
+        }
+        let Some(ty) = col_ty else {
+            return Ok(None);
+        };
+        let idx = schema.len();
+        schema.push(ty);
+        Ok(Some(idx))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4784,36 +4985,43 @@ impl ExecState<'_> {
             .and_then(|b| b.checked_add(128))
             .ok_or(EngineError::OutOfMemory)?;
         let mut ridx = 0usize;
+        let mut key_buf: Vec<OrdScalar> = Vec::with_capacity(g_len);
+        let sv_sz = core::mem::size_of::<ScalarValue>();
         for b in &agg_batches {
             for bi in 0..b.len() {
                 check_cancel_every(self.cancel, ridx, 255)?;
                 ridx += 1;
                 let r = batch_row_scalars(b, bi);
-                let entry = match grouped.entry(ord_row(&r[..g_len])) {
-                    alloc::collections::btree_map::Entry::Occupied(o) => o.into_mut(),
-                    alloc::collections::btree_map::Entry::Vacant(v) => {
-                        grouped_bytes = grouped_bytes
-                            .checked_add(base_row_bytes)
-                            .and_then(|n| n.checked_add(estimate_row_bytes(&r[..g_len])))
-                            .ok_or(EngineError::OutOfMemory)?;
-                        grouped_res.set_usage(grouped_bytes)?;
-                        let mut row = Vec::with_capacity(out_schema.len());
-                        row.extend_from_slice(&r[..g_len]);
-                        for _ in 0..pivot_vals.len() {
-                            row.extend(agg_defaults.iter().cloned());
-                        }
-                        v.insert(row)
+                key_buf.clear();
+                key_buf.extend(r[..g_len].iter().cloned().map(OrdScalar));
+                let entry = if let Some(existing) = grouped.get_mut(&key_buf) {
+                    existing
+                } else {
+                    grouped_bytes = grouped_bytes
+                        .checked_add(base_row_bytes)
+                        .and_then(|n| n.checked_add(estimate_row_bytes(&r[..g_len])))
+                        .ok_or(EngineError::OutOfMemory)?;
+                    grouped_res.set_usage(grouped_bytes)?;
+                    let mut row = Vec::with_capacity(out_schema.len());
+                    row.extend_from_slice(&r[..g_len]);
+                    for _ in 0..pivot_vals.len() {
+                        row.extend(agg_defaults.iter().cloned());
                     }
+                    grouped.entry(core::mem::take(&mut key_buf)).or_insert(row)
                 };
                 if let Some(&pidx) = pivot_idx.get(&OrdScalar(r[g_len].clone())) {
                     for ai in 0..aggs.len() {
                         let val = r[g_len + 1 + ai].clone();
-                        let vbytes = val.heap_size();
-                        if vbytes > core::mem::size_of::<ScalarValue>() {
-                            grouped_bytes = grouped_bytes.saturating_add(vbytes);
+                        let slot = &mut entry[g_len + pidx * aggs.len() + ai];
+                        let old_extra = slot.heap_size().saturating_sub(sv_sz);
+                        let new_extra = val.heap_size().saturating_sub(sv_sz);
+                        if new_extra != old_extra {
+                            grouped_bytes = grouped_bytes
+                                .saturating_sub(old_extra)
+                                .saturating_add(new_extra);
                             grouped_res.set_usage(grouped_bytes)?;
                         }
-                        entry[g_len + pidx * aggs.len() + ai] = val;
+                        *slot = val;
                     }
                 }
             }
@@ -4835,6 +5043,11 @@ fn estimate_row_bytes(row: &[ScalarValue]) -> usize {
 #[inline]
 fn ord_row(r: &[ScalarValue]) -> Vec<OrdScalar> {
     r.iter().cloned().map(OrdScalar).collect()
+}
+
+#[inline]
+fn rows_eq_ord(a: &[ScalarValue], b: &[ScalarValue]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| OrdScalar::eq_ref(x, y))
 }
 
 #[inline]
@@ -4870,22 +5083,27 @@ fn apply_null_defaults(
             let Some(col) = b.columns.get(ci) else {
                 continue;
             };
-            let (mut vals, mut any) = (Vec::with_capacity(len), false);
-            for r in 0..len {
-                let s = col.slice_row_typed_scalar(r);
-                let unmatched = ind
-                    .as_ref()
-                    .is_none_or(|m| m.slice_row_typed_scalar(r).is_null_or_absent());
-                if unmatched && s.is_null_or_absent() {
-                    any = true;
+            let is_unmatched_null = |r: usize| {
+                ind.as_ref()
+                    .is_none_or(|m| m.slice_row_typed_scalar(r).is_null_or_absent())
+                    && col.slice_row_typed_scalar(r).is_null_or_absent()
+            };
+            let Some(first) = (0..len).find(|&r| is_unmatched_null(r)) else {
+                continue;
+            };
+            let mut vals = Vec::with_capacity(len);
+            for r in 0..first {
+                vals.push(col.slice_row_typed_scalar(r));
+            }
+            vals.push(def_val.clone());
+            for r in first + 1..len {
+                if is_unmatched_null(r) {
                     vals.push(def_val.clone());
                 } else {
-                    vals.push(s);
+                    vals.push(col.slice_row_typed_scalar(r));
                 }
             }
-            if any {
-                b.columns[ci] = scalars_to_column(col.logical_type.clone(), &vals)?;
-            }
+            b.columns[ci] = scalars_to_column(col.logical_type.clone(), &vals)?;
         }
     }
     Ok(())

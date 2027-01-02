@@ -5,8 +5,8 @@ use std::sync::Arc;
 use libfuzzer_sys::fuzz_target;
 use stury::formats::markdown::{
     MarkdownOptions, MarkdownTableOptions, MarkdownView, MarkdownWriteOptions, inspect_markdown,
-    parse_markdown_with_options, parse_markdown_with_sink, read_markdown_table_batches,
-    validate_markdown, write_markdown_at,
+    parse_markdown, parse_markdown_with_sink, read_markdown_table_batches, validate_markdown,
+    write_markdown_at,
 };
 use stury::host::{InlineExecutor, NeverCancel, OwnedReadAt};
 use stury::model::{DemandSink, NodeKind, NodeRole, SinkAction, ValidateSink};
@@ -119,7 +119,7 @@ fuzz_target!(|data: &[u8]| {
     let _ = parse_markdown_with_sink(bytes, &opts, &NeverCancel, &mut ss);
 
     // 4. Full TreeTape parse and Markdown serializer roundtrip.
-    if let Ok((tape, facts)) = parse_markdown_with_options(bytes, &opts, &NeverCancel) {
+    if let Ok((tape, facts)) = parse_markdown(bytes, &opts, &NeverCancel) {
         let mut out = Vec::new();
         let wopts = MarkdownWriteOptions {
             preserve_styles: (flags & 1) != 0,
@@ -143,5 +143,5 @@ fuzz_target!(|data: &[u8]| {
         ..Default::default()
     };
     let ra = Arc::new(OwnedReadAt::from_vec(bytes.to_vec()));
-    let _ = read_markdown_table_batches(ra, &opts, &topts, &InlineExecutor, &NeverCancel);
+    let _ = read_markdown_table_batches(ra, None, &opts, &topts, &InlineExecutor, &NeverCancel);
 });

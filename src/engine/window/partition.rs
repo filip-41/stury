@@ -249,6 +249,7 @@ pub(super) fn eval_materialized_bucket_into_sink(
     single_group: bool,
     spec: &WindowSpec,
     cmp_mode: CmpMode,
+    hash_seed: u64,
     in_row_w: usize,
     out_row_w: usize,
     mut eval_budget: Option<(&mut MemoryReservation, usize)>,
@@ -288,6 +289,7 @@ pub(super) fn eval_materialized_bucket_into_sink(
                 ord,
                 spec,
                 cmp_mode,
+                hash_seed,
                 pool.as_deref_mut(),
             )?;
             drop(bucket_batch);
@@ -305,8 +307,14 @@ pub(super) fn eval_materialized_bucket_into_sink(
                 locked_sink,
             );
         }
-        let out =
-            build_partition_batches_auto(&bucket_batch, ord, spec, cmp_mode, pool.as_deref_mut())?;
+        let out = build_partition_batches_auto(
+            &bucket_batch,
+            ord,
+            spec,
+            cmp_mode,
+            hash_seed,
+            pool.as_deref_mut(),
+        )?;
         drop(bucket_batch);
         return locked_sink.with(|s| s.push_batches(out));
     }
@@ -347,6 +355,7 @@ pub(super) fn eval_materialized_bucket_into_sink(
                 ord,
                 spec,
                 cmp_mode,
+                hash_seed,
                 pool.as_deref_mut(),
             )?;
             let min_used = if is_last {
@@ -374,6 +383,7 @@ pub(super) fn eval_materialized_bucket_into_sink(
                 ord,
                 spec,
                 cmp_mode,
+                hash_seed,
                 pool.as_deref_mut(),
             )?;
             if is_last {
@@ -412,7 +422,8 @@ pub(super) fn eval_heavy_hitter_bucket_into_sink(
         .max(n.saturating_mul(in_row_w));
     let mut sc = BucketScratch::default();
     if group_bucket_rows(&bucket_batch, spec, seed, &mut sc) {
-        let batches = eval_single_partition_dispatch(&bucket_batch, spec, cmp_mode, exec, cancel)?;
+        let batches =
+            eval_single_partition_dispatch(&bucket_batch, spec, cmp_mode, seed, exec, cancel)?;
         drop(bucket_batch);
         drop(reload_res);
         stream_batches_releasing_guard(
@@ -445,7 +456,7 @@ pub(super) fn eval_heavy_hitter_bucket_into_sink(
             if glen >= SINGLE_PART_PAR_MIN_ROWS && exec.parallelism() > 1 {
                 let sub_cols = copy_input_columns_range(bb, Some(&sc.row_ids[lo..hi]), 0, glen)?;
                 let sub_batch = VectorBatch::dense(sub_cols, glen, 0);
-                eval_single_partition_dispatch(&sub_batch, spec, cmp_mode, exec, cancel)?
+                eval_single_partition_dispatch(&sub_batch, spec, cmp_mode, seed, exec, cancel)?
             } else {
                 let _ = sort_partition_rows(
                     bb,
@@ -454,7 +465,14 @@ pub(super) fn eval_heavy_hitter_bucket_into_sink(
                     &mut sc.row_ids,
                     Some((lo, hi)),
                 );
-                build_partition_batches_auto(bb, Some(&sc.row_ids[lo..hi]), spec, cmp_mode, None)?
+                build_partition_batches_auto(
+                    bb,
+                    Some(&sc.row_ids[lo..hi]),
+                    spec,
+                    cmp_mode,
+                    seed,
+                    None,
+                )?
             }
         };
         let is_last = g + 1 == ng;
@@ -763,6 +781,7 @@ pub(crate) fn eval_window_partitioned_into_sink(
             single_group,
             spec,
             cmp_mode,
+            seed,
             in_row_w,
             out_row_w,
             None,
@@ -1028,6 +1047,7 @@ mod tests {
             core::slice::from_ref(&batch),
             &spec,
             CmpMode::Sql3vl,
+            None,
             &InlineExecutor,
             &NeverCancel,
         )
@@ -1080,6 +1100,7 @@ mod tests {
                 core::slice::from_ref(&batch),
                 &spec,
                 CmpMode::Sql3vl,
+                None,
                 &InlineExecutor,
                 &NeverCancel,
             )
@@ -1363,6 +1384,7 @@ mod tests {
             true,
             &spec,
             CmpMode::Sql3vl,
+            SEED,
             16,
             24,
             Some((&mut empty_res, 256)),

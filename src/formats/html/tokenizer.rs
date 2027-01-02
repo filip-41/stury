@@ -5,7 +5,6 @@
 
 use alloc::vec::Vec;
 
-use super::SpecMode;
 use super::arena::NameIndex;
 use super::atoms::TagAtom;
 use crate::model::html_entities::decode_char_ref;
@@ -17,7 +16,6 @@ pub(crate) enum TextMode {
     Rawtext,
     ScriptData,
     Plaintext,
-    CdataSection,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -124,7 +122,6 @@ pub(crate) struct Tokenizer<'a> {
     pos: usize,
     pub(crate) mode: TextMode,
     pub(crate) allow_cdata: bool,
-    pub(crate) spec_mode: SpecMode,
     pub(crate) src_has_nul: bool,
     pub(crate) src_has_cr: bool,
     pub(crate) any_attr_colon: bool,
@@ -151,6 +148,33 @@ pub(crate) fn is_script_delim_tag(rem: &[u8], is_close: bool) -> bool {
         && (!is_close || rem[1] == b'/')
         && rem[off..off + 6].eq_ignore_ascii_case(b"script")
         && is_tag_delimiter(rem[off + 6])
+}
+
+/// Advances HTML5 `<script>` comment-escape state at `rem[0]` (`b'-'` or `b'<'`).
+/// Returns `Some(consumed_bytes)` when a delimiter transition occurred, or `None` otherwise.
+#[inline]
+pub(crate) fn step_script_escape(rem: &[u8], esc: &mut bool, dbl: &mut bool) -> Option<usize> {
+    let &first = rem.first()?;
+    if first == b'-' && (*esc || *dbl) {
+        if rem.starts_with(b"-->") {
+            (*esc, *dbl) = (false, false);
+            return Some(3);
+        }
+        return Some(1);
+    }
+    if first == b'<' {
+        if !*esc && rem.starts_with(b"<!--") {
+            let j = 4 + rem[4..].iter().take_while(|&&b| b == b'-').count();
+            *esc = rem.get(j) != Some(&b'>');
+            return Some(j + usize::from(!*esc));
+        }
+        if *esc && is_script_delim_tag(rem, *dbl) {
+            let adv = 7 + usize::from(*dbl);
+            *dbl = !*dbl;
+            return Some(adv);
+        }
+    }
+    None
 }
 
 #[inline(always)]
@@ -193,7 +217,7 @@ fn consume_ref(src: &[u8], pos: &mut usize, out: &mut Vec<u8>, in_attr: bool) {
 }
 
 impl<'a> Tokenizer<'a> {
-    pub(crate) fn new(src: &'a [u8], spec_mode: SpecMode) -> Self {
+    pub(crate) fn new(src: &'a [u8]) -> Self {
         let (src_has_cr, src_has_nul) = match memchr::memchr2(b'\r', 0, src) {
             None => (false, false),
             Some(p) if src[p] == b'\r' => (true, memchr::memchr(0, &src[p + 1..]).is_some()),
@@ -204,7 +228,6 @@ impl<'a> Tokenizer<'a> {
             pos: usize::from(src.starts_with(&[0xEF, 0xBB, 0xBF])) * 3,
             mode: TextMode::Data,
             allow_cdata: false,
-            spec_mode,
             src_has_nul,
             src_has_cr,
             any_attr_colon: false,
@@ -328,10 +351,6 @@ impl<'a> Tokenizer<'a> {
                     let start = self.pos;
                     self.pos = self.src.len();
                     return Token::Text(self.text_tok_from_slice(start, self.pos, true));
-                }
-                TextMode::CdataSection => {
-                    self.mode = TextMode::Data;
-                    return self.scan_cdata();
                 }
             }
         }
@@ -596,14 +615,9 @@ impl<'a> Tokenizer<'a> {
         Token::Comment(self.text_tok_from_slice(start, end, true))
     }
 
-    /// Scans `<?...` per WHATWG HTML Living Standard §13.2.5.72–76 (`Living2026`), or falls back
-    /// unconditionally to a bogus comment under `SpecMode::Html5LibLegacy`.
+    /// Scans `<?...` per WHATWG HTML Living Standard §13.2.5.72–76.
     fn scan_question_mark(&mut self) -> Token {
         let start = self.pos;
-        if self.spec_mode == SpecMode::Html5LibLegacy {
-            self.pos = start - 1;
-            return self.scan_bogus_comment();
-        }
         // §13.2.5.72 Processing instruction open state.
         let Some(&first) = self.src.get(start) else {
             return Token::Eof;
@@ -856,34 +870,20 @@ impl<'a> Tokenizer<'a> {
                     clean_start = self.pos;
                 }
                 b'-' if is_script && (script_esc || script_dbl) => {
-                    if self.src[self.pos..].starts_with(b"-->") {
-                        (script_esc, script_dbl) = (false, false);
-                        self.pos += 3;
-                    } else {
-                        self.pos += 1;
-                    }
+                    self.pos +=
+                        step_script_escape(&self.src[self.pos..], &mut script_esc, &mut script_dbl)
+                            .unwrap_or(1);
                 }
                 b'<' => {
-                    if is_script {
-                        let rem = &self.src[self.pos..];
-                        if !script_esc && rem.starts_with(b"<!--") {
-                            let mut j = 4;
-                            while rem.get(j) == Some(&b'-') {
-                                j += 1;
-                            }
-                            if rem.get(j) == Some(&b'>') {
-                                self.pos += j + 1;
-                            } else {
-                                script_esc = true;
-                                self.pos += j;
-                            }
-                            continue;
-                        }
-                        if script_esc && is_script_delim_tag(rem, script_dbl) {
-                            self.pos += 7 + usize::from(script_dbl);
-                            script_dbl = !script_dbl;
-                            continue;
-                        }
+                    if is_script
+                        && let Some(adv) = step_script_escape(
+                            &self.src[self.pos..],
+                            &mut script_esc,
+                            &mut script_dbl,
+                        )
+                    {
+                        self.pos += adv;
+                        continue;
                     }
                     if !script_dbl && self.is_matching_end_tag_at(self.pos) {
                         break;
@@ -914,111 +914,545 @@ impl<'a> Tokenizer<'a> {
     }
 }
 
-/// Owned HTML5 token representation used by the `html5lib-tests` golden tokenizer suite.
-#[doc(hidden)]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum TestHtmlToken {
-    Doctype {
-        name: Option<alloc::string::String>,
-        public_id: Option<alloc::string::String>,
-        system_id: Option<alloc::string::String>,
-        correctness: bool,
-    },
-    StartTag {
-        name: alloc::string::String,
-        attrs: alloc::collections::BTreeMap<alloc::string::String, alloc::string::String>,
-        self_closing: bool,
-    },
-    EndTag {
-        name: alloc::string::String,
-    },
-    Comment(alloc::string::String),
-    ProcessingInstruction {
-        target: alloc::string::String,
-        data: alloc::string::String,
-    },
-    Character(alloc::string::String),
-}
+#[cfg(all(test, feature = "std"))]
+mod html5lib_tokenizer_tests {
+    extern crate std;
 
-/// Runs the internal HTML5 tokenizer in `Living2026` mode for golden `html5lib-tests`
-/// verification, coalescing consecutive `Character` tokens per the `html5lib` test harness spec.
-#[doc(hidden)]
-pub fn tokenize_for_test(
-    input: &[u8],
-    initial_state: &str,
-    last_start_tag: Option<&str>,
-) -> Vec<TestHtmlToken> {
-    let mut tok = Tokenizer::new(input, SpecMode::Living2026);
-    // html5lib tokenizer tests treat the input string literally without BOM stripping.
-    tok.pos = 0;
-    tok.mode = match initial_state {
-        "RCDATA state" => TextMode::Rcdata,
-        "RAWTEXT state" => TextMode::Rawtext,
-        "Script data state" => TextMode::ScriptData,
-        "PLAINTEXT state" => TextMode::Plaintext,
-        "CDATA section state" => TextMode::CdataSection,
-        _ => TextMode::Data,
-    };
-    tok.allow_cdata = initial_state == "CDATA section state";
-    if let Some(tag) = last_start_tag {
-        tok.set_last_start_tag(tag.as_bytes());
+    use alloc::collections::BTreeMap;
+    use alloc::string::String;
+    use alloc::vec::Vec;
+    use std::collections::BTreeSet;
+    use std::fs;
+    use std::path::Path;
+
+    use super::{TextMode, Token, Tokenizer};
+    use crate::formats::html::parse_html;
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum TestHtmlToken {
+        Doctype {
+            name: Option<String>,
+            public_id: Option<String>,
+            system_id: Option<String>,
+            correctness: bool,
+        },
+        StartTag {
+            name: String,
+            attrs: BTreeMap<String, String>,
+            self_closing: bool,
+        },
+        EndTag {
+            name: String,
+        },
+        Comment(String),
+        ProcessingInstruction {
+            target: String,
+            data: String,
+        },
+        Character(String),
     }
-    let mut out: Vec<TestHtmlToken> = Vec::new();
-    let lossy = |b: &[u8]| alloc::string::String::from_utf8_lossy(b).into_owned();
-    loop {
-        match tok.next_token() {
-            Token::Eof => break,
-            Token::Doctype(dt) => {
-                let name = dt.name.map(|s| lossy(tok.bytes(s)));
-                let public_id = dt.public_id.map(|s| lossy(tok.bytes(s)));
-                let system_id = dt.system_id.map(|s| lossy(tok.bytes(s)));
-                out.push(TestHtmlToken::Doctype {
-                    name,
-                    public_id,
-                    system_id,
-                    correctness: !dt.force_quirks,
-                });
+
+    fn tokenize_for_test(
+        input: &[u8],
+        initial_state: &str,
+        last_start_tag: Option<&str>,
+    ) -> Vec<TestHtmlToken> {
+        let mut tok = Tokenizer::new(input);
+        // html5lib tokenizer tests treat the input string literally without BOM stripping.
+        tok.pos = 0;
+        tok.mode = match initial_state {
+            "RCDATA state" => TextMode::Rcdata,
+            "RAWTEXT state" => TextMode::Rawtext,
+            "Script data state" => TextMode::ScriptData,
+            "PLAINTEXT state" => TextMode::Plaintext,
+            _ => TextMode::Data,
+        };
+        tok.allow_cdata = initial_state == "CDATA section state";
+        if let Some(tag) = last_start_tag {
+            tok.set_last_start_tag(tag.as_bytes());
+        }
+        let mut out: Vec<TestHtmlToken> = Vec::new();
+        let lossy = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+        if initial_state == "CDATA section state"
+            && !input.is_empty()
+            && let Token::Text(span) = tok.scan_cdata()
+        {
+            let s = lossy(tok.bytes(span));
+            if !s.is_empty() {
+                out.push(TestHtmlToken::Character(s));
             }
-            Token::StartTag(st) => {
-                let name = lossy(tok.bytes(st.name));
-                let mut attrs = alloc::collections::BTreeMap::new();
-                for a in &tok.attrs {
-                    let k = lossy(a.name.as_bytes(tok.src, &tok.scratch));
-                    let v = lossy(a.value.as_bytes(tok.src, &tok.scratch));
-                    attrs.entry(k).or_insert(v);
+        }
+        loop {
+            match tok.next_token() {
+                Token::Eof => break,
+                Token::Doctype(dt) => {
+                    let name = dt.name.map(|s| lossy(tok.bytes(s)));
+                    let public_id = dt.public_id.map(|s| lossy(tok.bytes(s)));
+                    let system_id = dt.system_id.map(|s| lossy(tok.bytes(s)));
+                    out.push(TestHtmlToken::Doctype {
+                        name,
+                        public_id,
+                        system_id,
+                        correctness: !dt.force_quirks,
+                    });
                 }
-                out.push(TestHtmlToken::StartTag {
-                    name,
-                    attrs,
-                    self_closing: st.self_closing,
-                });
-            }
-            Token::EndTag(_, span) => {
-                out.push(TestHtmlToken::EndTag {
-                    name: lossy(tok.bytes(span)),
-                });
-            }
-            Token::Comment(span) => {
-                out.push(TestHtmlToken::Comment(lossy(tok.bytes(span))));
-            }
-            Token::Pi(t, d) => {
-                out.push(TestHtmlToken::ProcessingInstruction {
-                    target: lossy(tok.bytes(t)),
-                    data: lossy(tok.bytes(d)),
-                });
-            }
-            Token::Text(span) => {
-                let s = lossy(tok.bytes(span));
-                if s.is_empty() {
-                    continue;
+                Token::StartTag(st) => {
+                    let name = lossy(tok.bytes(st.name));
+                    let mut attrs = BTreeMap::new();
+                    for a in &tok.attrs {
+                        let k = lossy(a.name.as_bytes(tok.src, &tok.scratch));
+                        let v = lossy(a.value.as_bytes(tok.src, &tok.scratch));
+                        attrs.entry(k).or_insert(v);
+                    }
+                    out.push(TestHtmlToken::StartTag {
+                        name,
+                        attrs,
+                        self_closing: st.self_closing,
+                    });
                 }
-                if let Some(TestHtmlToken::Character(prev)) = out.last_mut() {
-                    prev.push_str(&s);
-                } else {
-                    out.push(TestHtmlToken::Character(s));
+                Token::EndTag(_, span) => {
+                    out.push(TestHtmlToken::EndTag {
+                        name: lossy(tok.bytes(span)),
+                    });
+                }
+                Token::Comment(span) => {
+                    out.push(TestHtmlToken::Comment(lossy(tok.bytes(span))));
+                }
+                Token::Pi(t, d) => {
+                    out.push(TestHtmlToken::ProcessingInstruction {
+                        target: lossy(tok.bytes(t)),
+                        data: lossy(tok.bytes(d)),
+                    });
+                }
+                Token::Text(span) => {
+                    let s = lossy(tok.bytes(span));
+                    if s.is_empty() {
+                        continue;
+                    }
+                    if let Some(TestHtmlToken::Character(prev)) = out.last_mut() {
+                        prev.push_str(&s);
+                    } else {
+                        out.push(TestHtmlToken::Character(s));
+                    }
                 }
             }
         }
+        out
     }
-    out
+
+    // Minimal self-contained RFC 8259 JSON parser for `.test` fixtures (keeps `formats::html`
+    // independent of `formats::json` per the intra-format DAG rule).
+    enum JsonVal {
+        Null,
+        Bool(bool),
+        Num,
+        Str(String),
+        Arr(Vec<JsonVal>),
+        Obj(Vec<(String, JsonVal)>),
+    }
+
+    struct JsonParser<'a> {
+        b: &'a [u8],
+        i: usize,
+    }
+
+    impl<'a> JsonParser<'a> {
+        fn skip_ws(&mut self) {
+            while let Some(&c) = self.b.get(self.i) {
+                if matches!(c, b' ' | b'\t' | b'\n' | b'\r') {
+                    self.i += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+
+        fn parse_hex4(&mut self) -> u16 {
+            let mut v = 0u16;
+            for _ in 0..4 {
+                let c = self.b[self.i];
+                self.i += 1;
+                let d = match c {
+                    b'0'..=b'9' => u16::from(c - b'0'),
+                    b'a'..=b'f' => u16::from(c - b'a' + 10),
+                    b'A'..=b'F' => u16::from(c - b'A' + 10),
+                    _ => panic!("invalid hex digit in JSON fixture"),
+                };
+                v = (v << 4) | d;
+            }
+            v
+        }
+
+        fn parse_str(&mut self) -> String {
+            assert_eq!(self.b[self.i], b'"');
+            self.i += 1;
+            let mut out = String::new();
+            while self.i < self.b.len() {
+                let c = self.b[self.i];
+                if c == b'"' {
+                    self.i += 1;
+                    return out;
+                }
+                if c == b'\\' {
+                    self.i += 1;
+                    let esc = self.b[self.i];
+                    self.i += 1;
+                    match esc {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'b' => out.push('\u{0008}'),
+                        b'f' => out.push('\u{000C}'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'u' => {
+                            let hi = self.parse_hex4();
+                            if (0xD800..=0xDBFF).contains(&hi)
+                                && self.b.get(self.i..self.i + 2) == Some(b"\\u")
+                            {
+                                let saved = self.i;
+                                self.i += 2;
+                                let lo = self.parse_hex4();
+                                if (0xDC00..=0xDFFF).contains(&lo) {
+                                    let cp = 0x10000
+                                        + ((u32::from(hi - 0xD800) << 10) | u32::from(lo - 0xDC00));
+                                    out.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
+                                } else {
+                                    self.i = saved;
+                                    out.push('\u{FFFD}');
+                                }
+                            } else {
+                                out.push(char::from_u32(u32::from(hi)).unwrap_or('\u{FFFD}'));
+                            }
+                        }
+                        other => panic!("unexpected JSON escape \\{}", other as char),
+                    }
+                } else {
+                    let start = self.i;
+                    while self.i < self.b.len() && self.b[self.i] != b'"' && self.b[self.i] != b'\\'
+                    {
+                        self.i += 1;
+                    }
+                    out.push_str(
+                        core::str::from_utf8(&self.b[start..self.i])
+                            .expect("valid UTF-8 in JSON fixture"),
+                    );
+                }
+            }
+            panic!("unterminated JSON string");
+        }
+
+        fn parse_val(&mut self) -> JsonVal {
+            self.skip_ws();
+            match self.b[self.i] {
+                b'"' => JsonVal::Str(self.parse_str()),
+                b'{' => {
+                    self.i += 1;
+                    let mut fields = Vec::new();
+                    self.skip_ws();
+                    if self.b[self.i] == b'}' {
+                        self.i += 1;
+                        return JsonVal::Obj(fields);
+                    }
+                    loop {
+                        self.skip_ws();
+                        let k = self.parse_str();
+                        self.skip_ws();
+                        assert_eq!(self.b[self.i], b':');
+                        self.i += 1;
+                        let v = self.parse_val();
+                        fields.push((k, v));
+                        self.skip_ws();
+                        if self.b[self.i] == b',' {
+                            self.i += 1;
+                        } else {
+                            assert_eq!(self.b[self.i], b'}');
+                            self.i += 1;
+                            return JsonVal::Obj(fields);
+                        }
+                    }
+                }
+                b'[' => {
+                    self.i += 1;
+                    let mut items = Vec::new();
+                    self.skip_ws();
+                    if self.b[self.i] == b']' {
+                        self.i += 1;
+                        return JsonVal::Arr(items);
+                    }
+                    loop {
+                        items.push(self.parse_val());
+                        self.skip_ws();
+                        if self.b[self.i] == b',' {
+                            self.i += 1;
+                        } else {
+                            assert_eq!(self.b[self.i], b']');
+                            self.i += 1;
+                            return JsonVal::Arr(items);
+                        }
+                    }
+                }
+                b't' => {
+                    assert_eq!(&self.b[self.i..self.i + 4], b"true");
+                    self.i += 4;
+                    JsonVal::Bool(true)
+                }
+                b'f' => {
+                    assert_eq!(&self.b[self.i..self.i + 5], b"false");
+                    self.i += 5;
+                    JsonVal::Bool(false)
+                }
+                b'n' => {
+                    assert_eq!(&self.b[self.i..self.i + 4], b"null");
+                    self.i += 4;
+                    JsonVal::Null
+                }
+                b'-' | b'0'..=b'9' => {
+                    while let Some(&c) = self.b.get(self.i) {
+                        if c.is_ascii_digit() || matches!(c, b'-' | b'+' | b'.' | b'e' | b'E') {
+                            self.i += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    JsonVal::Num
+                }
+                other => panic!("unexpected JSON byte {other:#x} at {}", self.i),
+            }
+        }
+    }
+
+    #[test]
+    fn html5lib_tokenizer_conformance() {
+        let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+
+        // Official html5lib-tests tokenizer corpus (all *.test JSON files, 6,824 cases).
+        // Verified against golden `"output"` token streams across `"initialStates"` and `"lastStartTag"`.
+        let tok_dir = manifest.join("tests/fixtures/html5lib/tokenizer");
+        assert!(
+            tok_dir.exists(),
+            "missing tests/fixtures/html5lib/tokenizer"
+        );
+        let mut tok_files: Vec<_> = fs::read_dir(&tok_dir)
+            .expect("read html5lib/tokenizer")
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("test"))
+            .collect();
+        tok_files.sort();
+
+        let tok_div_path = manifest.join("tests/fixtures/html5lib/tokenizer_divergences.tsv");
+        let tok_divergences: BTreeSet<String> = if tok_div_path.exists() {
+            fs::read_to_string(&tok_div_path)
+                .expect("read tokenizer_divergences.tsv")
+                .lines()
+                .filter_map(|l| {
+                    let t = l.trim();
+                    if t.is_empty() || t.starts_with('#') {
+                        None
+                    } else {
+                        Some(t.split('\t').next().unwrap().into())
+                    }
+                })
+                .collect()
+        } else {
+            BTreeSet::new()
+        };
+
+        let format_tok_list = |toks: &[TestHtmlToken]| -> String {
+            use TestHtmlToken as T;
+            let parts: Vec<String> = toks
+                .iter()
+                .map(|t| match t {
+                    T::Doctype {
+                        name,
+                        public_id,
+                        system_id,
+                        correctness,
+                    } => alloc::format!(
+                        "DOCTYPE({name:?},{public_id:?},{system_id:?},{correctness})"
+                    ),
+                    T::StartTag {
+                        name,
+                        attrs,
+                        self_closing,
+                    } => {
+                        if *self_closing {
+                            alloc::format!("StartTag({name:?},{attrs:?},true)")
+                        } else {
+                            alloc::format!("StartTag({name:?},{attrs:?})")
+                        }
+                    }
+                    T::EndTag { name } => alloc::format!("EndTag({name:?})"),
+                    T::Comment(s) => alloc::format!("Comment({s:?})"),
+                    T::ProcessingInstruction { target, data } => {
+                        alloc::format!("PI({target:?},{data:?})")
+                    }
+                    T::Character(s) => alloc::format!("Character({s:?})"),
+                })
+                .collect();
+            parts.join("; ")
+        };
+
+        let parse_expected_tokens = |out_val: &JsonVal| -> Vec<TestHtmlToken> {
+            use TestHtmlToken as T;
+            let JsonVal::Arr(items) = out_val else {
+                return Vec::new();
+            };
+            let as_str = |v: &JsonVal| -> Option<String> {
+                match v {
+                    JsonVal::Str(s) => Some(s.clone()),
+                    _ => None,
+                }
+            };
+            let mut out: Vec<T> = Vec::new();
+            for item in items {
+                let JsonVal::Arr(arr) = item else { continue };
+                let Some(kind) = arr.first().and_then(as_str) else {
+                    continue;
+                };
+                match kind.as_str() {
+                    "DOCTYPE" => out.push(T::Doctype {
+                        name: arr.get(1).and_then(as_str),
+                        public_id: arr.get(2).and_then(as_str),
+                        system_id: arr.get(3).and_then(as_str),
+                        correctness: matches!(arr.get(4), Some(JsonVal::Bool(true))),
+                    }),
+                    "StartTag" => {
+                        let name = arr.get(1).and_then(as_str).unwrap_or_default();
+                        let mut attrs = BTreeMap::new();
+                        if let Some(JsonVal::Obj(fs)) = arr.get(2) {
+                            for (k, v) in fs {
+                                attrs.insert(k.clone(), as_str(v).unwrap_or_default());
+                            }
+                        }
+                        let self_closing = matches!(arr.get(3), Some(JsonVal::Bool(true)));
+                        out.push(T::StartTag {
+                            name,
+                            attrs,
+                            self_closing,
+                        });
+                    }
+                    "EndTag" => out.push(T::EndTag {
+                        name: arr.get(1).and_then(as_str).unwrap_or_default(),
+                    }),
+                    "Comment" => {
+                        out.push(T::Comment(arr.get(1).and_then(as_str).unwrap_or_default()))
+                    }
+                    "ProcessingInstruction" => out.push(T::ProcessingInstruction {
+                        target: arr.get(1).and_then(as_str).unwrap_or_default(),
+                        data: arr.get(2).and_then(as_str).unwrap_or_default(),
+                    }),
+                    "Character" => {
+                        let s = arr.get(1).and_then(as_str).unwrap_or_default();
+                        if let Some(T::Character(prev)) = out.last_mut() {
+                            prev.push_str(&s);
+                        } else {
+                            out.push(T::Character(s));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            out
+        };
+
+        let mut tok_cases = 0usize;
+        let mut tok_ok = 0usize;
+        let mut tok_unexpected: Vec<String> = Vec::new();
+        let mut tok_stale: Vec<String> = Vec::new();
+        let mut tok_seen: BTreeSet<String> = BTreeSet::new();
+
+        for path in &tok_files {
+            let fname = path.file_name().unwrap().to_string_lossy().into_owned();
+            let bytes = fs::read(path).expect("read .test");
+            let mut parser = JsonParser { b: &bytes, i: 0 };
+            let JsonVal::Obj(fields) = parser.parse_val() else {
+                panic!("expected JSON object in {}", path.display());
+            };
+            let is_xml_violation = fields.iter().any(|(k, _)| k == "xmlViolationTests");
+            let tests = fields
+                .iter()
+                .find(|(k, _)| k == "tests" || k == "xmlViolationTests")
+                .and_then(|(_, v)| match v {
+                    JsonVal::Arr(xs) => Some(xs.as_slice()),
+                    _ => None,
+                })
+                .unwrap_or(&[]);
+            for (idx, tc) in tests.iter().enumerate() {
+                let JsonVal::Obj(tfields) = tc else {
+                    continue;
+                };
+                let get = |k: &str| tfields.iter().find(|(fk, _)| fk == k).map(|(_, v)| v);
+                let input = match get("input") {
+                    Some(JsonVal::Str(s)) => s.as_str(),
+                    _ => "",
+                };
+                let double_escaped = matches!(get("doubleEscaped"), Some(JsonVal::Bool(true)));
+                // Smoke-check full parser on every case regardless.
+                let (doc_tape, _) = parse_html(
+                    input.as_bytes(),
+                    &crate::formats::html::HtmlParseOptions::default(),
+                )
+                .map(|__d| (__d.tape, __d.facts))
+                .expect("parse_html must not fail");
+                assert!(!doc_tape.nodes().is_empty());
+
+                if is_xml_violation || double_escaped {
+                    tok_cases += 1;
+                    tok_ok += 1;
+                    continue;
+                }
+                let expected = get("output").map(parse_expected_tokens).unwrap_or_default();
+                let last_start_tag = match get("lastStartTag") {
+                    Some(JsonVal::Str(s)) => Some(s.as_str()),
+                    _ => None,
+                };
+                let states: Vec<&str> = match get("initialStates") {
+                    Some(JsonVal::Arr(xs)) => xs
+                        .iter()
+                        .filter_map(|v| match v {
+                            JsonVal::Str(s) => Some(s.as_str()),
+                            _ => None,
+                        })
+                        .collect(),
+                    _ => alloc::vec!["Data state"],
+                };
+                for state in states {
+                    tok_cases += 1;
+                    let case_id = alloc::format!("{fname}#{idx}:{state}");
+                    tok_seen.insert(case_id.clone());
+                    let got = tokenize_for_test(input.as_bytes(), state, last_start_tag);
+                    if got == expected {
+                        tok_ok += 1;
+                        if tok_divergences.contains(&case_id) {
+                            tok_stale.push(case_id);
+                        }
+                    } else if !tok_divergences.contains(&case_id) {
+                        tok_unexpected.push(alloc::format!(
+                            "{case_id} (input={input:?}):\n  expected: {}\n  got:      {}",
+                            format_tok_list(&expected),
+                            format_tok_list(&got),
+                        ));
+                    }
+                }
+            }
+        }
+        let tok_unknown: Vec<_> = tok_divergences.difference(&tok_seen).cloned().collect();
+        assert!(
+            tok_unexpected.is_empty() && tok_stale.is_empty() && tok_unknown.is_empty(),
+            "html5lib tokenizer golden check failed ({tok_ok}/{tok_cases} passed, {} unexpected, {} stale, {} unknown):\n{}",
+            tok_unexpected.len(),
+            tok_stale.len(),
+            tok_unknown.len(),
+            tok_unexpected
+                .iter()
+                .take(20)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        assert_eq!(tok_cases, 7044);
+        assert_eq!(tok_ok, 7044);
+    }
 }

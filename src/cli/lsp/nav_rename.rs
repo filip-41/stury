@@ -16,10 +16,11 @@ use stury::model::pointer::{decode_seg, encode_seg, lookup_tape};
 use stury::model::{NodeKind, NodeRole, TreeTape};
 use stury::ops::edit::EditSession;
 
-use super::position::prov_byte_span;
+use super::position::{
+    for_each_object_member, json_escape_inner, prov_byte_span, scan_quoted, skip_comment,
+};
 use super::{DocEntry, PosEncoding, lsp_range};
 use crate::cli::input::{s_obj, sf, ss};
-use crate::cli::io::json_quote;
 
 type Span = (usize, usize);
 type NamedDefMap = HashMap<String, (usize, String, Span, Span)>;
@@ -289,15 +290,10 @@ fn format_site_replacement(site: &SymbolSite, new_name: &str) -> String {
             new_name.to_owned()
         }
         SiteKind::JsonDefKey | SiteKind::JsonAnchorValue | SiteKind::JsonRefAnchor => {
-            escape_json_inner(new_name)
+            json_escape_inner(new_name)
         }
-        SiteKind::JsonRefPointer => escape_json_inner(&encode_seg(new_name)),
+        SiteKind::JsonRefPointer => json_escape_inner(&encode_seg(new_name)),
     }
-}
-
-fn escape_json_inner(s: &str) -> String {
-    let q = json_quote(s);
-    q[1..q.len().saturating_sub(1)].to_owned()
 }
 
 fn collect_symbol_sites(doc: &DocEntry, session: Option<&EditSession>) -> Vec<SymbolSite> {
@@ -384,22 +380,28 @@ fn collect_json_schema_sites(text: &str, session: &EditSession) -> Vec<SymbolSit
         return Vec::new();
     }
 
-    let mut def_map: NamedDefMap = HashMap::new();
-    let mut anchor_map: NamedDefMap = HashMap::new();
-    let mut refs: RefOccList = Vec::new();
-    let mut tb = SiteTable::new();
-
-    collect_json_defs_and_refs(
+    let mut scan = JsonScan {
         tree,
-        &tape,
-        &prov,
-        0,
-        &mut Vec::new(),
-        &mut def_map,
-        &mut anchor_map,
-        &mut refs,
-        &mut tb,
-    );
+        tape: &tape,
+        prov: &prov,
+        ptr_stack: Vec::new(),
+        def_map: HashMap::new(),
+        anchor_map: HashMap::new(),
+        refs: Vec::new(),
+        tb: SiteTable::new(),
+        key_buf: Vec::new(),
+        val_buf: Vec::new(),
+    };
+
+    scan.visit(0);
+
+    let JsonScan {
+        def_map,
+        anchor_map,
+        refs,
+        mut tb,
+        ..
+    } = scan;
 
     for &(gid, ref name, hit_span, inner_span) in def_map.values() {
         tb.push(
@@ -574,95 +576,98 @@ fn json_raw_after_hash_span(raw_inner: &str, base: usize) -> Option<Span> {
     Some((base + start, base + raw_inner.len()))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn collect_json_defs_and_refs(
-    tree: &CstTree,
-    tape: &TreeTape<'_>,
-    prov: &[TapeProvenance],
-    nid: usize,
-    ptr_stack: &mut Vec<String>,
-    def_map: &mut NamedDefMap,
-    anchor_map: &mut NamedDefMap,
-    refs: &mut RefOccList,
-    tb: &mut SiteTable,
-) {
-    if ptr_stack.len() > 64 {
-        return;
-    }
-    let nodes = tape.nodes();
-    let Some(node) = nodes.get(nid) else {
-        return;
-    };
-    let mut buf = Vec::new();
+struct JsonScan<'a> {
+    tree: &'a CstTree,
+    tape: &'a TreeTape<'a>,
+    prov: &'a [TapeProvenance],
+    ptr_stack: Vec<String>,
+    def_map: NamedDefMap,
+    anchor_map: NamedDefMap,
+    refs: RefOccList,
+    tb: SiteTable,
+    key_buf: Vec<u8>,
+    val_buf: Vec<u8>,
+}
 
-    match node.kind() {
-        Some(NodeKind::Object) => {
-            let is_defs_container =
-                ptr_stack.len() == 1 && matches!(ptr_stack[0].as_str(), "$defs" | "definitions");
-            let mut cur = nid + 1;
-            let end = tape.next_sibling(nid).min(nodes.len());
-            while cur < end {
-                let kn = nodes[cur];
-                let val_idx = tape.next_sibling(cur);
-                if val_idx >= end {
-                    break;
-                }
-                if !kn.is_container()
-                    && let Ok(key) = core::str::from_utf8(tape.decode_key_bytes(kn, &mut buf))
-                {
-                    let key_owned = key.to_owned();
-                    if is_defs_container && let Some((ks, ke)) = prov_byte_span(tree, prov[cur]) {
-                        let inner = strip_outer_quotes(tree.source().as_bytes(), (ks, ke));
-                        let gid = tb.alloc_group();
+impl JsonScan<'_> {
+    fn visit(&mut self, nid: usize) {
+        if self.ptr_stack.len() > 64 {
+            return;
+        }
+        let nodes = self.tape.nodes();
+        let Some(node) = nodes.get(nid) else {
+            return;
+        };
+
+        match node.kind() {
+            Some(NodeKind::Object) => {
+                let is_defs_container = self.ptr_stack.len() == 1
+                    && matches!(self.ptr_stack[0].as_str(), "$defs" | "definitions");
+                let mut pairs = Vec::new();
+                for_each_object_member(self.tape, nid, |cur, val_idx| {
+                    let kn = nodes[cur];
+                    if !kn.is_container()
+                        && let Ok(key) =
+                            core::str::from_utf8(self.tape.decode_key_bytes(kn, &mut self.key_buf))
+                    {
+                        pairs.push((cur, val_idx, key.to_owned()));
+                    }
+                    true
+                });
+                for (cur, val_idx, key_owned) in pairs {
+                    if is_defs_container
+                        && let Some((ks, ke)) = prov_byte_span(self.tree, self.prov[cur])
+                    {
+                        let inner = strip_outer_quotes(self.tree.source().as_bytes(), (ks, ke));
+                        let gid = self.tb.alloc_group();
                         let enc_key = encode_seg(&key_owned);
-                        let ptr = format!("#/{}/{enc_key}", ptr_stack[0]);
-                        def_map.insert(ptr, (gid, key_owned.clone(), (ks, ke), inner));
+                        let ptr = format!("#/{}/{enc_key}", self.ptr_stack[0]);
+                        self.def_map
+                            .insert(ptr, (gid, key_owned.clone(), (ks, ke), inner));
                     }
                     if key_owned == "$anchor"
                         && nodes[val_idx].kind() == Some(NodeKind::String)
-                        && let Some((vs, ve)) = prov_byte_span(tree, prov[val_idx])
+                        && let Some((vs, ve)) = prov_byte_span(self.tree, self.prov[val_idx])
                     {
-                        let mut vbuf = Vec::new();
-                        let aname = tape.decode_string_lossy(nodes[val_idx], &mut vbuf);
+                        let aname = self
+                            .tape
+                            .decode_string_lossy(nodes[val_idx], &mut self.val_buf);
                         if !aname.is_empty() {
-                            let inner = strip_outer_quotes(tree.source().as_bytes(), (vs, ve));
-                            let gid = tb.alloc_group();
-                            anchor_map.insert(format!("#{aname}"), (gid, aname, (vs, ve), inner));
+                            let inner = strip_outer_quotes(self.tree.source().as_bytes(), (vs, ve));
+                            let gid = self.tb.alloc_group();
+                            self.anchor_map
+                                .insert(format!("#{aname}"), (gid, aname, (vs, ve), inner));
                         }
                     }
                     if key_owned == "$ref"
                         && nodes[val_idx].kind() == Some(NodeKind::String)
-                        && let Some((vs, ve)) = prov_byte_span(tree, prov[val_idx])
+                        && let Some((vs, ve)) = prov_byte_span(self.tree, self.prov[val_idx])
                     {
-                        let mut vbuf = Vec::new();
-                        let rval = tape.decode_string_lossy(nodes[val_idx], &mut vbuf);
-                        let inner = strip_outer_quotes(tree.source().as_bytes(), (vs, ve));
-                        refs.push((rval, (vs, ve), inner));
+                        let rval = self
+                            .tape
+                            .decode_string_lossy(nodes[val_idx], &mut self.val_buf);
+                        let inner = strip_outer_quotes(self.tree.source().as_bytes(), (vs, ve));
+                        self.refs.push((rval, (vs, ve), inner));
                     }
-                    ptr_stack.push(key_owned);
-                    collect_json_defs_and_refs(
-                        tree, tape, prov, val_idx, ptr_stack, def_map, anchor_map, refs, tb,
-                    );
-                    ptr_stack.pop();
+                    self.ptr_stack.push(key_owned);
+                    self.visit(val_idx);
+                    self.ptr_stack.pop();
                 }
-                cur = tape.next_sibling(val_idx);
             }
-        }
-        Some(NodeKind::Array) => {
-            let mut cur = nid + 1;
-            let end = tape.next_sibling(nid).min(nodes.len());
-            let mut i = 0usize;
-            while cur < end {
-                ptr_stack.push(i.to_string());
-                collect_json_defs_and_refs(
-                    tree, tape, prov, cur, ptr_stack, def_map, anchor_map, refs, tb,
-                );
-                ptr_stack.pop();
-                cur = tape.next_sibling(cur);
-                i += 1;
+            Some(NodeKind::Array) => {
+                let mut cur = nid + 1;
+                let end = self.tape.next_sibling(nid).min(nodes.len());
+                let mut i = 0usize;
+                while cur < end {
+                    self.ptr_stack.push(i.to_string());
+                    self.visit(cur);
+                    self.ptr_stack.pop();
+                    cur = self.tape.next_sibling(cur);
+                    i += 1;
+                }
             }
+            _ => {}
         }
-        _ => {}
     }
 }
 
@@ -825,37 +830,14 @@ fn has_hcl_template(s: &str) -> bool {
 
 /// Advances `*i` past an HCL `#` / `//` line comment or `/* ... */` block comment if present.
 fn skip_hcl_comment(b: &[u8], i: &mut usize) -> bool {
-    if b[*i] == b'#' || (b[*i] == b'/' && b.get(*i + 1) == Some(&b'/')) {
-        while *i < b.len() && b[*i] != b'\n' {
-            *i += 1;
-        }
-        return true;
-    }
-    if b[*i] == b'/' && b.get(*i + 1) == Some(&b'*') {
-        *i += 2;
-        while *i + 1 < b.len() && !(b[*i] == b'*' && b[*i + 1] == b'/') {
-            *i += 1;
-        }
-        *i = (*i + 2).min(b.len());
-        return true;
-    }
-    false
+    skip_comment(b, i, true, true, false)
 }
 
 /// Scans an HCL double-quoted string starting at `b[start] == b'"'`, returning the byte offset
 /// immediately after the closing `"` (or `b.len()` if unclosed).
 fn scan_hcl_quoted(b: &[u8], start: usize) -> usize {
-    let mut i = start + 1;
-    while i < b.len() {
-        if b[i] == b'\\' {
-            i = (i + 2).min(b.len());
-        } else if b[i] == b'"' {
-            return i + 1;
-        } else {
-            i += 1;
-        }
-    }
-    b.len()
+    let (end, closed) = scan_quoted(b, start, b'"');
+    if closed { end + 1 } else { end }
 }
 
 fn collect_hcl_local_sites(tree: &CstTree) -> Vec<SymbolSite> {

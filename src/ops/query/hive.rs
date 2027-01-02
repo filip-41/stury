@@ -9,13 +9,17 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::fmt;
 
 use crate::engine::eval_expr_arena;
 use crate::host::is_windows_reserved_name;
-use crate::ir::{BinaryOp, EvalDialect, ExprArena, ExprId, UnaryOp};
-use crate::lang::sql::SqlError;
-use crate::lang::sql::glob_extract::extract_raw_glob_targets;
-pub use crate::lang::sql::glob_extract::{RawPartExpr as PartExpr, RawPartUnaryOp as PartUnaryOp};
+use crate::ir::{BinaryOp, BuiltinId, EvalDialect, ExprArena, ExprId, UnaryOp};
+use crate::lang::sql::glob_extract::extract_raw_table_sources_ex;
+pub use crate::lang::sql::glob_extract::{
+    RawPartExpr as PartExpr, RawPartPatternKind as PartPatternKind, RawPartUnaryOp as PartUnaryOp,
+    RawSourceKind as SourceKind, RawTableExtraction as TableExtraction,
+    RawTableSourceTarget as TableSourceTarget, TableExtractError,
+};
 use crate::model::columnar::{LogicalType, ScalarValue, VariantRef, VectorBatch};
 use crate::model::datetime::parse_iso_date32;
 
@@ -23,44 +27,256 @@ use crate::model::datetime::parse_iso_date32;
 pub const HIVE_DEFAULT_PARTITION: &str = "__HIVE_DEFAULT_PARTITION__";
 /// Maximum filesystem byte length permitted for a single encoded Hive partition directory segment.
 pub const MAX_HIVE_SEGMENT_BYTES: usize = 255;
+/// Hard cap on total patterns produced by brace expansion (`{a,b,c}`).
+pub const MAX_BRACE_EXPANSIONS: usize = 64;
+/// Hard cap on nested `{...}` brace depth during brace expansion.
+const MAX_BRACE_DEPTH: usize = 4;
 
-/// String-literal SQL `FROM '<pattern>'` target extracted before binding.
-#[derive(Debug, Clone)]
-pub struct GlobTarget {
-    /// Raw pattern or local file path literal from `FROM '<pattern>'`.
-    pub pattern: String,
-    /// Optional table alias (only populated when `single_table_prunable` is `true`).
-    pub alias: Option<String>,
-    /// Top-level `WHERE` conjuncts split on `AND` only (empty when not single-table prunable).
-    pub where_conjuncts: Vec<PartExpr>,
-    /// `true` iff this pattern appeared once as a standalone `SELECT ... FROM '<pattern>'`.
-    pub single_table_prunable: bool,
+/// Error returned when a glob brace-alternation pattern exceeds safety bounds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum BraceExpandError {
+    /// Expansion would exceed the allowed maximum number of branches.
+    TooManyExpansions {
+        /// Maximum permitted expanded patterns.
+        max: usize,
+    },
+    /// Brace nesting depth exceeds `MAX_BRACE_DEPTH`.
+    NestingTooDeep {
+        /// Maximum permitted brace nesting depth.
+        max_depth: usize,
+    },
 }
 
-/// Parses `sql` and returns all string-literal `FROM '<pattern>'` targets paired with any
-/// top-level single-table `WHERE` conjuncts eligible for Hive partition pruning.
-pub fn extract_glob_targets(sql: &str) -> Result<Vec<GlobTarget>, SqlError> {
-    let raw = extract_raw_glob_targets(sql)?;
-    Ok(raw
-        .into_iter()
-        .map(|t| GlobTarget {
-            pattern: t.pattern,
-            alias: t.alias,
-            where_conjuncts: t.where_conjuncts,
-            single_table_prunable: t.single_table_prunable,
-        })
-        .collect())
+impl fmt::Display for BraceExpandError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TooManyExpansions { max } => write!(
+                f,
+                "glob brace expansion exceeds maximum of {max} expanded patterns"
+            ),
+            Self::NestingTooDeep { max_depth } => {
+                write!(f, "glob brace nesting exceeds maximum depth of {max_depth}")
+            }
+        }
+    }
+}
+
+impl core::error::Error for BraceExpandError {}
+
+/// Parses `sql` and returns all string-literal `FROM '<glob>'` and table-function (`read_*`)
+/// targets along with whether the query references an unshadowed primary input placeholder.
+pub fn extract_table_source_targets_ex(
+    sql: &str,
+    params: &BTreeMap<String, ScalarValue>,
+) -> Result<TableExtraction, TableExtractError> {
+    extract_raw_table_sources_ex(sql, params)
+}
+
+// ---------------------------------------------------------------------------
+// Bounded `{a,b,c}` brace expansion (`no_std + alloc`)
+// ---------------------------------------------------------------------------
+
+/// If `bytes[start] == b'['` starts a closed glob character class `[...]`, returns the byte index
+/// immediately past its closing `]`. Unclosed `[` returns `None` (treated literally).
+fn find_char_class_end(bytes: &[u8], start: usize) -> Option<usize> {
+    let n = bytes.len();
+    let mut i = start + 1;
+    if i >= n {
+        return None;
+    }
+    if matches!(bytes[i], b'!' | b'^') {
+        i += 1;
+    }
+    let first_pos = i;
+    while i < n {
+        if bytes[i] == b']' && i > first_pos {
+            return Some(i + 1);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Advances past a `[...]` character class when one exists at `i`, returning the next index.
+#[inline]
+fn skip_char_class(bytes: &[u8], i: usize, no_closing_bracket: &mut bool) -> usize {
+    if !*no_closing_bracket {
+        if let Some(end) = find_char_class_end(bytes, i) {
+            return end;
+        }
+        *no_closing_bracket = true;
+    }
+    i + 1
+}
+
+/// Scans `bytes` starting at `open` (where `bytes[open] == b'{'`) to locate its matching `}`
+/// (skipping `[...]` character classes and nested `{...}` pairs) and collects top-level comma
+/// byte positions at level 1.
+fn scan_brace_group(bytes: &[u8], open: usize) -> Option<(usize, Vec<usize>)> {
+    let n = bytes.len();
+    let mut i = open + 1;
+    let mut depth = 1usize;
+    let mut commas = Vec::new();
+    let mut no_closing_bracket = false;
+    while i < n {
+        match bytes[i] {
+            b'[' => i = skip_char_class(bytes, i, &mut no_closing_bracket),
+            b'{' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((i, commas));
+                }
+                i += 1;
+            }
+            b',' if depth == 1 => {
+                commas.push(i);
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn check_brace_depth(pattern: &str) -> Result<(), BraceExpandError> {
+    let bytes = pattern.as_bytes();
+    let mut i = 0usize;
+    let mut depth = 0usize;
+    let mut no_closing_bracket = false;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'[' => i = skip_char_class(bytes, i, &mut no_closing_bracket),
+            b'{' => {
+                depth += 1;
+                if depth > MAX_BRACE_DEPTH {
+                    return Err(BraceExpandError::NestingTooDeep {
+                        max_depth: MAX_BRACE_DEPTH,
+                    });
+                }
+                i += 1;
+            }
+            b'}' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    Ok(())
+}
+
+/// Finds the first expandable `{...,...}` group in `s` (skipping `[...]` character classes and
+/// non-expandable `{single}` groups).
+fn find_first_expandable_brace(s: &str) -> Option<(usize, usize, Vec<usize>)> {
+    let bytes = s.as_bytes();
+    let last_rbrace = bytes.iter().rposition(|&b| b == b'}')?;
+    let mut i = 0usize;
+    let mut no_closing_bracket = false;
+    while i < last_rbrace {
+        match bytes[i] {
+            b'[' => i = skip_char_class(bytes, i, &mut no_closing_bracket),
+            b'{' => {
+                if let Some((close, commas)) = scan_brace_group(bytes, i)
+                    && !commas.is_empty()
+                {
+                    return Some((i, close, commas));
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn expand_braces_inner(
+    s: &str,
+    depth: usize,
+    budget: usize,
+    orig_max: usize,
+) -> Result<Vec<String>, BraceExpandError> {
+    if budget == 0 {
+        return Err(BraceExpandError::TooManyExpansions { max: orig_max });
+    }
+    let Some((open, close, commas)) = find_first_expandable_brace(s) else {
+        return Ok(vec![String::from(s)]);
+    };
+    if depth + 1 > MAX_BRACE_DEPTH {
+        return Err(BraceExpandError::NestingTooDeep {
+            max_depth: MAX_BRACE_DEPTH,
+        });
+    }
+    let prefix = &s[..open];
+    let suffix = &s[close + 1..];
+
+    let mut expanded_alts = Vec::new();
+    let mut alt_start = open + 1;
+    for comma in commas.into_iter().chain(core::iter::once(close)) {
+        let alt = &s[alt_start..comma];
+        let rem = budget.saturating_sub(expanded_alts.len());
+        if rem == 0 {
+            return Err(BraceExpandError::TooManyExpansions { max: orig_max });
+        }
+        let mut sub = expand_braces_inner(alt, depth + 1, rem, orig_max)?;
+        if expanded_alts.len().saturating_add(sub.len()) > budget {
+            return Err(BraceExpandError::TooManyExpansions { max: orig_max });
+        }
+        expanded_alts.append(&mut sub);
+        alt_start = comma + 1;
+    }
+
+    let suffix_budget = budget / expanded_alts.len().max(1);
+    let expanded_suffixes = expand_braces_inner(suffix, depth, suffix_budget, orig_max)?;
+    let total = expanded_alts
+        .len()
+        .checked_mul(expanded_suffixes.len())
+        .filter(|&n| n <= budget)
+        .ok_or(BraceExpandError::TooManyExpansions { max: orig_max })?;
+
+    let mut out = Vec::with_capacity(total);
+    for alt in &expanded_alts {
+        for suf in &expanded_suffixes {
+            let mut joined = String::with_capacity(prefix.len() + alt.len() + suf.len());
+            joined.push_str(prefix);
+            joined.push_str(alt);
+            joined.push_str(suf);
+            out.push(joined);
+        }
+    }
+    Ok(out)
+}
+
+/// Expands bounded `{a,b,c}` brace alternations in `pattern` (`no_std + alloc`).
+///
+/// - Braces inside `[...]` character classes are treated literally.
+/// - Only `{...}` groups containing at least one top-level `,` are expanded (literal `{id}` stays
+///   untouched).
+/// - Empty alternatives (e.g. `foo{,.bak}.yaml`) and nested braces up to `MAX_BRACE_DEPTH` are
+///   supported.
+/// - Rejects patterns exceeding `max_expansions` or `MAX_BRACE_DEPTH`.
+pub fn expand_braces(
+    pattern: &str,
+    max_expansions: usize,
+) -> Result<Vec<String>, BraceExpandError> {
+    check_brace_depth(pattern)?;
+    expand_braces_inner(pattern, 0, max_expansions, max_expansions)
 }
 
 // ---------------------------------------------------------------------------
 // Pure glob matcher (`*`, `**`, `?`, `[...]`)
 // ---------------------------------------------------------------------------
 
-/// Returns `true` if `s` contains unescaped glob metacharacters (`*`, `?`, `[`).
+/// Returns `true` if `s` contains glob metacharacters (`*`, `?`, `[`) or an expandable
+/// `{...,...}` brace group.
 #[inline]
 #[must_use]
 pub fn has_glob_meta(s: &str) -> bool {
-    s.bytes().any(|b| matches!(b, b'*' | b'?' | b'['))
+    s.bytes().any(|b| matches!(b, b'*' | b'?' | b'[')) || find_first_expandable_brace(s).is_some()
 }
 
 fn normalize_slashes(s: &str) -> String {
@@ -70,41 +286,26 @@ fn normalize_slashes(s: &str) -> String {
     s.replace('\\', "/")
 }
 
-fn split_norm_segments(s: &str) -> (bool, Vec<&str>) {
-    let abs = s.starts_with('/');
-    let segs = s
-        .split('/')
-        .filter(|seg| !seg.is_empty() && *seg != ".")
-        .collect();
-    (abs, segs)
-}
-
 /// Splits `pattern` into `(literal_base_dir, relative_glob_pattern)` with `/` separators.
 ///
 /// When `pattern` has no glob metacharacters, returns `(normalized_pattern, "")`.
 #[must_use]
 pub fn glob_base_dir(pattern: &str) -> (String, String) {
     let norm = normalize_slashes(pattern);
-    if !has_glob_meta(&norm) {
-        return (norm, String::new());
-    }
+    let first_wild = norm.bytes().position(|b| matches!(b, b'*' | b'?' | b'['));
+    let first_brace = find_first_expandable_brace(&norm).map(|(open, _, _)| open);
+    let first_meta = match (first_wild, first_brace) {
+        (Some(a), Some(b)) => a.min(b),
+        (Some(a), None) | (None, Some(a)) => a,
+        (None, None) => return (norm, String::new()),
+    };
     let abs = norm.starts_with('/');
-    let mut lit_parts: Vec<&str> = Vec::new();
-    let mut glob_parts: Vec<&str> = Vec::new();
-    let mut in_glob = false;
-    for part in norm.split('/') {
-        if part.is_empty() {
-            continue;
-        }
-        if !in_glob && has_glob_meta(part) {
-            in_glob = true;
-        }
-        if in_glob {
-            glob_parts.push(part);
-        } else {
-            lit_parts.push(part);
-        }
-    }
+    let (lit_prefix, glob_suffix) = match norm[..first_meta].rfind('/') {
+        Some(slash) => (&norm[..slash], &norm[slash + 1..]),
+        None => ("", norm.as_str()),
+    };
+    let lit_parts: Vec<&str> = lit_prefix.split('/').filter(|p| !p.is_empty()).collect();
+    let glob_parts: Vec<&str> = glob_suffix.split('/').filter(|p| !p.is_empty()).collect();
     let base = if lit_parts.is_empty() {
         if abs {
             String::from("/")
@@ -115,8 +316,7 @@ pub fn glob_base_dir(pattern: &str) -> (String, String) {
         format!("/{}", lit_parts.join("/"))
     } else if lit_parts.len() == 1
         && lit_parts[0].len() == 2
-        && lit_parts[0].as_bytes()[0].is_ascii_alphabetic()
-        && lit_parts[0].as_bytes()[1] == b':'
+        && crate::model::glob::is_ascii_drive_prefix(lit_parts[0])
     {
         format!("{}/", lit_parts[0])
     } else {
@@ -128,118 +328,10 @@ pub fn glob_base_dir(pattern: &str) -> (String, String) {
 /// Matches `path` against `pattern` supporting `*` (single segment), `**` (zero or more path
 /// segments), `?` (single char within segment), and `[abc]` / `[a-z]` / `[!abc]` / `[^abc]`
 /// character classes.
+#[inline]
 #[must_use]
 pub fn match_glob(pattern: &str, path: &str) -> bool {
-    let pnorm = normalize_slashes(pattern);
-    let snorm = normalize_slashes(path);
-    let (p_abs, p_segs) = split_norm_segments(&pnorm);
-    let (s_abs, s_segs) = split_norm_segments(&snorm);
-    if p_abs != s_abs {
-        return false;
-    }
-    // Segment-level two-pointer matcher for `**` (linear/quadratic, never exponential).
-    let (mut pi, mut si) = (0usize, 0usize);
-    let (mut star_pi, mut star_si) = (None::<usize>, 0usize);
-    while si < s_segs.len() {
-        if pi < p_segs.len() && p_segs[pi] == "**" {
-            star_pi = Some(pi);
-            star_si = si;
-            pi += 1;
-        } else if pi < p_segs.len() && match_glob_segment(p_segs[pi], s_segs[si]) {
-            pi += 1;
-            si += 1;
-        } else if let Some(sp) = star_pi {
-            star_si += 1;
-            si = star_si;
-            pi = sp + 1;
-        } else {
-            return false;
-        }
-    }
-    while pi < p_segs.len() && p_segs[pi] == "**" {
-        pi += 1;
-    }
-    pi == p_segs.len()
-}
-
-fn match_char_class(pat: &[char], start: usize, ch: char) -> Option<(bool, usize)> {
-    let n = pat.len();
-    let mut i = start + 1; // skip '['
-    if i >= n {
-        return None;
-    }
-    let negated = matches!(pat[i], '!' | '^');
-    if negated {
-        i += 1;
-    }
-    let mut matched = false;
-    let first_pos = i;
-    while i < n {
-        if pat[i] == ']' && i > first_pos {
-            return Some((if negated { !matched } else { matched }, i + 1));
-        }
-        let lo = pat[i];
-        if i + 2 < n && pat[i + 1] == '-' && pat[i + 2] != ']' {
-            let hi = pat[i + 2];
-            if lo <= ch && ch <= hi {
-                matched = true;
-            }
-            i += 3;
-        } else {
-            if lo == ch {
-                matched = true;
-            }
-            i += 1;
-        }
-    }
-    None // unclosed '[': treat literally
-}
-
-fn match_glob_segment(pat_s: &str, text_s: &str) -> bool {
-    if pat_s == "*" {
-        return true;
-    }
-    let pat: Vec<char> = pat_s.chars().collect();
-    let text: Vec<char> = text_s.chars().collect();
-    let (mut pi, mut ti) = (0usize, 0usize);
-    let (mut star_pi, mut star_ti) = (None::<usize>, 0usize);
-    while ti < text.len() {
-        if pi < pat.len() && pat[pi] == '*' {
-            star_pi = Some(pi);
-            star_ti = ti;
-            pi += 1;
-        } else if pi < pat.len() && pat[pi] == '?' {
-            pi += 1;
-            ti += 1;
-        } else if pi < pat.len()
-            && pat[pi] == '['
-            && let Some((hit, next_pi)) = match_char_class(&pat, pi, text[ti])
-        {
-            if hit {
-                pi = next_pi;
-                ti += 1;
-            } else if let Some(sp) = star_pi {
-                star_ti += 1;
-                ti = star_ti;
-                pi = sp + 1;
-            } else {
-                return false;
-            }
-        } else if pi < pat.len() && pat[pi] == text[ti] {
-            pi += 1;
-            ti += 1;
-        } else if let Some(sp) = star_pi {
-            star_ti += 1;
-            ti = star_ti;
-            pi = sp + 1;
-        } else {
-            return false;
-        }
-    }
-    while pi < pat.len() && pat[pi] == '*' {
-        pi += 1;
-    }
-    pi == pat.len()
+    crate::model::glob::match_normalized_path_glob(pattern, path)
 }
 
 // ---------------------------------------------------------------------------
@@ -248,26 +340,11 @@ fn match_glob_segment(pat_s: &str, text_s: &str) -> bool {
 
 pub use crate::model::format_validate::percent_decode;
 
-#[inline]
-fn push_pct_byte(out: &mut String, byte: u8) {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    out.push('%');
-    out.push(HEX[(byte >> 4) as usize] as char);
-    out.push(HEX[(byte & 0x0F) as usize] as char);
-}
-
 /// Percent-encodes any byte outside `[A-Za-z0-9._-]` using uppercase `%XX` escapes.
+#[inline]
 #[must_use]
-pub fn percent_encode_component(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for &b in s.as_bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.') {
-            out.push(b as char);
-        } else {
-            push_pct_byte(&mut out, b);
-        }
-    }
-    out
+fn percent_encode_component(s: &str) -> String {
+    crate::model::format_validate::percent_encode(s, b"")
 }
 
 /// Extracts `(decoded_key, Option<decoded_value>)` pairs from directory segments of `path`.
@@ -519,7 +596,7 @@ impl TriBool {
 /// Returns `true` iff every column reference in `expr` belongs to `table_alias` (if qualified)
 /// and is present in `hive_cols_lower`, and `expr` contains no `Unknown` sub-expression.
 #[must_use]
-pub fn expr_is_partition_only(
+fn expr_is_partition_only(
     expr: &PartExpr,
     table_alias: Option<&str>,
     hive_cols_lower: &BTreeSet<String>,
@@ -551,6 +628,18 @@ pub fn expr_is_partition_only(
                 && list
                     .iter()
                     .all(|e| expr_is_partition_only(e, table_alias, hive_cols_lower))
+        }
+        PartExpr::Pattern {
+            expr,
+            pattern,
+            escape,
+            ..
+        } => {
+            expr_is_partition_only(expr, table_alias, hive_cols_lower)
+                && expr_is_partition_only(pattern, table_alias, hive_cols_lower)
+                && escape
+                    .as_deref()
+                    .is_none_or(|e| expr_is_partition_only(e, table_alias, hive_cols_lower))
         }
         PartExpr::Unknown => false,
     }
@@ -654,6 +743,31 @@ fn lower_part_expr(
         PartExpr::Cast { expr, ty } => {
             let e = lower_part_expr(arena, expr, table_alias, row)?;
             Some(arena.cast(e, ty.clone()))
+        }
+        PartExpr::Pattern {
+            kind,
+            expr,
+            pattern,
+            escape,
+            negated,
+        } => {
+            let bi = match kind {
+                PartPatternKind::Like => BuiltinId::Like,
+                PartPatternKind::ILike => BuiltinId::ILike,
+                PartPatternKind::SimilarTo => BuiltinId::SimilarTo,
+            };
+            let e = lower_part_expr(arena, expr, table_alias, row)?;
+            let p = lower_part_expr(arena, pattern, table_alias, row)?;
+            let mut args = vec![e, p];
+            if let Some(esc) = escape {
+                args.push(lower_part_expr(arena, esc, table_alias, row)?);
+            }
+            let call = arena.call(bi, &args);
+            Some(if *negated {
+                arena.unary(UnaryOp::Not, call)
+            } else {
+                call
+            })
         }
     }
 }
@@ -783,7 +897,7 @@ fn encode_variant_value(framed: &[u8]) -> Result<String, String> {
 /// - All `NaN` bit patterns canonicalize to `"NaN"`.
 /// - `Variant` payloads are decoded to their underlying scalar (rejecting arrays/objects/binary).
 /// - Unsafe bytes outside `[A-Za-z0-9._-]` and trailing `.` are percent-encoded.
-pub fn encode_hive_value(value: &ScalarValue) -> Result<String, String> {
+fn encode_hive_value(value: &ScalarValue) -> Result<String, String> {
     let plain = match value {
         ScalarValue::Null | ScalarValue::Absent => return Ok(String::from(HIVE_DEFAULT_PARTITION)),
         ScalarValue::Utf8(s) if s.is_empty() => return Ok(String::from(HIVE_DEFAULT_PARTITION)),
@@ -829,6 +943,10 @@ pub fn encode_hive_value(value: &ScalarValue) -> Result<String, String> {
     Ok(encode_plain_encoded(&plain))
 }
 
+fn escape_first(s: &str) -> String {
+    format!("%{:02X}{}", s.as_bytes()[0], &s[1..])
+}
+
 /// Encodes a `(key, value)` pair as a filesystem-safe Hive directory segment `key=value`,
 /// guarding against percent-unsafe bytes, trailing dots, Windows reserved device names, and the
 /// 255-byte filesystem component limit.
@@ -837,11 +955,7 @@ pub fn encode_hive_segment(key: &str, value: &ScalarValue) -> Result<String, Str
     if enc_key.is_empty() {
         enc_key.push_str("%5F");
     } else if enc_key == "." || enc_key == ".." || is_windows_reserved_name(&enc_key) {
-        let first = enc_key.as_bytes()[0];
-        let mut guarded = String::with_capacity(enc_key.len() + 2);
-        push_pct_byte(&mut guarded, first);
-        guarded.push_str(&enc_key[1..]);
-        enc_key = guarded;
+        enc_key = escape_first(&enc_key);
     }
     if enc_key.ends_with('.') {
         enc_key.pop();
@@ -850,11 +964,7 @@ pub fn encode_hive_segment(key: &str, value: &ScalarValue) -> Result<String, Str
     let enc_val = encode_hive_value(value)?;
     let seg = format!("{enc_key}={enc_val}");
     let seg = if is_windows_reserved_name(&seg) {
-        let first = seg.as_bytes()[0];
-        let mut guarded = String::with_capacity(seg.len() + 2);
-        push_pct_byte(&mut guarded, first);
-        guarded.push_str(&seg[1..]);
-        guarded
+        escape_first(&seg)
     } else {
         seg
     };
@@ -872,7 +982,9 @@ mod tests {
     use super::*;
 
     fn keep(sql: &str, cols: &BTreeSet<String>, row: &BTreeMap<String, ScalarValue>) -> bool {
-        let t = extract_glob_targets(sql).unwrap();
+        let t = extract_table_source_targets_ex(sql, &BTreeMap::new())
+            .unwrap()
+            .targets;
         should_keep_partition(&t[0].where_conjuncts, t[0].alias.as_deref(), cols, row)
     }
 
@@ -1021,10 +1133,12 @@ mod tests {
             ),
         ]);
 
-        let t1 = extract_glob_targets(
+        let t1 = extract_table_source_targets_ex(
             "SELECT * FROM 'logs/*.parquet' WHERE year = 2024 AND (region = 'eu' OR region = 'ap')",
+            &BTreeMap::new(),
         )
-        .unwrap();
+        .unwrap()
+        .targets;
         assert!(t1.len() == 1 && t1[0].single_table_prunable);
         assert!(!should_keep_partition(
             &t1[0].where_conjuncts,
@@ -1074,10 +1188,12 @@ mod tests {
         }
 
         // Self-join disables single-table pruning.
-        let t6 = extract_glob_targets(
+        let t6 = extract_table_source_targets_ex(
             "SELECT * FROM 'logs/*.parquet' a JOIN 'logs/*.parquet' b ON a.year = b.year",
+            &BTreeMap::new(),
         )
-        .unwrap();
+        .unwrap()
+        .targets;
         assert!(t6.len() == 1 && !t6[0].single_table_prunable && t6[0].where_conjuncts.is_empty());
     }
 
@@ -1146,10 +1262,12 @@ mod tests {
             ScalarValue::Date32(parse_iso_date32("2024-02-01").unwrap()),
         )]);
 
-        let t_dist = extract_glob_targets(
+        let t_dist = extract_table_source_targets_ex(
             "SELECT * FROM 'logs/*.parquet' WHERE dt IS DISTINCT FROM '2024-01-15'",
+            &BTreeMap::new(),
         )
-        .unwrap();
+        .unwrap()
+        .targets;
         assert_eq!(
             eval_part_expr(&t_dist[0].where_conjuncts[0], None, &row_jan),
             TriBool::Indeterminate
@@ -1188,6 +1306,50 @@ mod tests {
             ),
         ] {
             assert_eq!(keep(sql, &cols, r), want, "sql={sql}");
+        }
+
+        // Pattern predicates (`LIKE`, `ILIKE`, `SIMILAR TO`, optional `ESCAPE`, `NOT`).
+        let mut pcols = BTreeSet::new();
+        pcols.insert(String::from("_file"));
+        pcols.insert(String::from("region"));
+        let mut row_prod = BTreeMap::new();
+        row_prod.insert(
+            String::from("_file"),
+            ScalarValue::Utf8(String::from("prod/app_1.yaml")),
+        );
+        row_prod.insert(
+            String::from("region"),
+            ScalarValue::Utf8(String::from("US-East")),
+        );
+        for (sql, want) in [
+            ("SELECT * FROM 'x' WHERE _file LIKE 'prod/%'", true),
+            ("SELECT * FROM 'x' WHERE _file LIKE 'dev/%'", false),
+            ("SELECT * FROM 'x' WHERE _file NOT LIKE 'prod/%'", false),
+            (
+                "SELECT * FROM 'x' WHERE _file LIKE 'prod/app!_1%' ESCAPE '!'",
+                true,
+            ),
+            (
+                "SELECT * FROM 'x' WHERE _file LIKE 'prod/app!_2%' ESCAPE '!'",
+                false,
+            ),
+            // Invalid non-string ESCAPE degrades conservatively to Indeterminate (keep).
+            (
+                "SELECT * FROM 'x' WHERE _file LIKE 'dev/%' ESCAPE 123",
+                true,
+            ),
+            ("SELECT * FROM 'x' WHERE region ILIKE 'us-%'", true),
+            ("SELECT * FROM 'x' WHERE region ILIKE 'eu-%'", false),
+            (
+                "SELECT * FROM 'x' WHERE region SIMILAR TO '(US|EU)-%'",
+                true,
+            ),
+            (
+                "SELECT * FROM 'x' WHERE region SIMILAR TO '(AP|SA)-%'",
+                false,
+            ),
+        ] {
+            assert_eq!(keep(sql, &pcols, &row_prod), want, "sql={sql}");
         }
     }
 
@@ -1253,5 +1415,199 @@ mod tests {
 
         let err = encode_hive_segment("k", &ScalarValue::Utf8("x".repeat(254))).unwrap_err();
         assert!(err.contains("255"), "got: {err}");
+    }
+
+    #[test]
+    fn expand_braces_handles_alternation_nesting_classes_and_limits() {
+        assert_eq!(
+            expand_braces("configs/**/*.{yaml,yml,toml,json}", MAX_BRACE_EXPANSIONS).unwrap(),
+            vec![
+                "configs/**/*.yaml",
+                "configs/**/*.yml",
+                "configs/**/*.toml",
+                "configs/**/*.json",
+            ]
+        );
+        // Empty alternatives.
+        assert_eq!(
+            expand_braces("foo{,.bak}.yaml", MAX_BRACE_EXPANSIONS).unwrap(),
+            vec!["foo.yaml", "foo.bak.yaml"]
+        );
+        // Literal single-element brace group (no top-level comma) stays untouched.
+        assert_eq!(
+            expand_braces("template/{id}.yaml", MAX_BRACE_EXPANSIONS).unwrap(),
+            vec!["template/{id}.yaml"]
+        );
+        assert!(!has_glob_meta("template/{id}.yaml"));
+        assert!(has_glob_meta("configs/app.{yaml,yml}"));
+        assert!(has_glob_meta("foo{,.bak}.yaml"));
+        assert_eq!(
+            glob_base_dir("configs/app.{yaml,yml}"),
+            (String::from("configs"), String::from("app.{yaml,yml}"))
+        );
+
+        // Braces inside `[...]` character classes are literal.
+        assert_eq!(
+            expand_braces("a[x{1,2}y]b", MAX_BRACE_EXPANSIONS).unwrap(),
+            vec!["a[x{1,2}y]b"]
+        );
+        assert_eq!(
+            expand_braces("a[{,}]/{x,y}", MAX_BRACE_EXPANSIONS).unwrap(),
+            vec!["a[{,}]/x", "a[{,}]/y"]
+        );
+
+        // Nested braces up to depth 4 succeed.
+        assert_eq!(
+            expand_braces("{a,{b,{c,{d,e}}}}", MAX_BRACE_EXPANSIONS).unwrap(),
+            vec!["a", "b", "c", "d", "e"]
+        );
+        // Depth 5 exceeds MAX_BRACE_DEPTH.
+        assert_eq!(
+            expand_braces("{a,{b,{c,{d,{e,f}}}}}", MAX_BRACE_EXPANSIONS).unwrap_err(),
+            BraceExpandError::NestingTooDeep {
+                max_depth: MAX_BRACE_DEPTH
+            }
+        );
+        // Even unmatched `{` nesting exceeding depth 4 is rejected.
+        assert_eq!(
+            expand_braces("{{{{{a", MAX_BRACE_EXPANSIONS).unwrap_err(),
+            BraceExpandError::NestingTooDeep {
+                max_depth: MAX_BRACE_DEPTH
+            }
+        );
+        // Literal outer braces wrapping expandable inner braces.
+        assert_eq!(
+            expand_braces("{a{b,c}}", MAX_BRACE_EXPANSIONS).unwrap(),
+            vec!["{ab}", "{ac}"]
+        );
+
+        // Cartesian product within cap (2^6 = 64) succeeds; 2^7 = 128 fails.
+        let ok64 = expand_braces("{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}", MAX_BRACE_EXPANSIONS).unwrap();
+        assert_eq!(ok64.len(), 64);
+        assert_eq!(
+            expand_braces("{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}", MAX_BRACE_EXPANSIONS).unwrap_err(),
+            BraceExpandError::TooManyExpansions {
+                max: MAX_BRACE_EXPANSIONS
+            }
+        );
+        // Tight caller-supplied cap.
+        assert_eq!(
+            expand_braces("x.{a,b,c}", 2).unwrap_err(),
+            BraceExpandError::TooManyExpansions { max: 2 }
+        );
+    }
+
+    #[test]
+    fn should_keep_partition_omitted_format_stays_indeterminate() {
+        let mut cols = BTreeSet::new();
+        cols.insert(String::from("_file"));
+        cols.insert(String::from("_format"));
+        cols.insert(String::from("env"));
+
+        // Extensionless / `.log` file: `_file` and `env` are known, `_format` is omitted.
+        let mut row = BTreeMap::new();
+        row.insert(
+            String::from("_file"),
+            ScalarValue::Utf8(String::from("env=prod/app.log")),
+        );
+        row.insert(String::from("env"), ScalarValue::Utf8(String::from("prod")));
+
+        let targets = extract_table_source_targets_ex(
+            "SELECT * FROM read_docs('**/*.log') WHERE _format = 'logfmt'",
+            &BTreeMap::new(),
+        )
+        .unwrap()
+        .targets;
+        assert_eq!(targets.len(), 1);
+        assert!(should_keep_partition(
+            &targets[0].where_conjuncts,
+            targets[0].alias.as_deref(),
+            &cols,
+            &row,
+        ));
+
+        // Still prunes on `_file` or Hive column even when `_format` is omitted.
+        for (sql, want) in [
+            (
+                "SELECT * FROM read_docs('**/*.log') WHERE _format = 'logfmt' AND env = 'dev'",
+                false,
+            ),
+            (
+                "SELECT * FROM read_docs('**/*.log') WHERE _format = 'logfmt' AND _file LIKE 'env=dev/%'",
+                false,
+            ),
+            (
+                "SELECT * FROM read_docs('**/*.log') WHERE _format = 'logfmt' OR _file LIKE 'env=dev/%'",
+                true,
+            ),
+            (
+                "SELECT * FROM read_docs('**/*.log') WHERE NOT (_format = 'logfmt')",
+                true,
+            ),
+            (
+                "SELECT * FROM read_docs('**/*.log') WHERE _format IS NULL",
+                true,
+            ),
+            (
+                "SELECT * FROM read_docs('**/*.log') WHERE env = 'prod' AND _file LIKE 'env=prod/%'",
+                true,
+            ),
+        ] {
+            let ts = extract_table_source_targets_ex(sql, &BTreeMap::new())
+                .unwrap()
+                .targets;
+            assert_eq!(
+                should_keep_partition(&ts[0].where_conjuncts, ts[0].alias.as_deref(), &cols, &row),
+                want,
+                "sql={sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn glob_base_dir_cross_dir_braces_and_unclosed_bracket_linear_time() {
+        assert_eq!(
+            glob_base_dir("configs/{a/b,c/d}.yaml"),
+            (String::from("configs"), String::from("{a/b,c/d}.yaml"))
+        );
+        assert_eq!(
+            glob_base_dir("a/{b/c,d}/*.yaml"),
+            (String::from("a"), String::from("{b/c,d}/*.yaml"))
+        );
+        assert_eq!(
+            glob_base_dir("/{a/b,c/d}.yaml"),
+            (String::from("/"), String::from("{a/b,c/d}.yaml"))
+        );
+        assert_eq!(
+            glob_base_dir("{a/b,c/d}.yaml"),
+            (String::from("."), String::from("{a/b,c/d}.yaml"))
+        );
+        assert_eq!(
+            glob_base_dir("template/{id}/data/*.yaml"),
+            (String::from("template/{id}/data"), String::from("*.yaml"))
+        );
+
+        // Unclosed `[` runs in linear O(N) time across brace expansion, meta detection, and matching.
+        let many_lbrackets = "[".repeat(50_000);
+        assert!(has_glob_meta(&many_lbrackets));
+        assert_eq!(
+            expand_braces(&many_lbrackets, MAX_BRACE_EXPANSIONS).unwrap(),
+            vec![many_lbrackets.clone()]
+        );
+        assert!(match_glob(&many_lbrackets, &many_lbrackets));
+        assert!(!match_glob(&many_lbrackets, "x"));
+
+        // Backtracking `*` past a closed char class followed by an unclosed `[` remains exact.
+        assert!(match_glob("*[a-z][unclosed", "123a[unclosed"));
+        assert!(!match_glob("*[a-z][unclosed", "1239[unclosed"));
+
+        // `extract_table_source_targets_ex` exposes `references_primary`.
+        let ext = extract_table_source_targets_ex(
+            "SELECT * FROM read_csv('a.csv') JOIN _ ON x = y",
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert_eq!(ext.targets.len(), 1);
+        assert!(ext.references_primary);
     }
 }

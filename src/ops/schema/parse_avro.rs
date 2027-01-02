@@ -89,21 +89,17 @@ impl<'a> AvroLowerer<'a> {
         i64::try_from(d.mantissa).ok()
     }
 
-    fn obj_entries(&mut self, idx: usize) -> Option<Vec<(String, usize)>> {
-        (self.kind(idx) == Some(TapeKind::Object)).then(|| {
-            tape_obj_entries(self.tape, idx, &mut self.scratch)
-                .into_iter()
-                .map(|(k, _, v)| (k, v))
-                .collect()
-        })
+    fn obj_entries(&mut self, idx: usize) -> Option<Vec<(String, usize, usize)>> {
+        (self.kind(idx) == Some(TapeKind::Object))
+            .then(|| tape_obj_entries(self.tape, idx, &mut self.scratch))
     }
 
-    fn obj_get(entries: &[(String, usize)], key: &str) -> Option<usize> {
+    fn obj_get(entries: &[(String, usize, usize)], key: &str) -> Option<usize> {
         entries
             .iter()
             .rev()
-            .find(|(k, _)| k == key)
-            .map(|&(_, v)| v)
+            .find(|(k, _, _)| k == key)
+            .map(|&(_, _, v)| v)
     }
 
     fn arr_items(&self, idx: usize) -> Option<Vec<usize>> {
@@ -135,7 +131,7 @@ impl<'a> AvroLowerer<'a> {
 
     fn parse_decimal_params(
         &self,
-        entries: &[(String, usize)],
+        entries: &[(String, usize, usize)],
         fixed_size: Option<usize>,
     ) -> Option<(u8, u8)> {
         let prec_raw = Self::obj_get(entries, "precision").and_then(|i| self.decode_i64(i))?;
@@ -407,7 +403,7 @@ impl<'a> AvroLowerer<'a> {
 
     fn parse_named_header(
         &mut self,
-        entries: &[(String, usize)],
+        entries: &[(String, usize, usize)],
         enclosing_ns: Option<&str>,
         ptr: &str,
         kind: &str,
@@ -447,7 +443,7 @@ impl<'a> AvroLowerer<'a> {
 
     fn lower_record(
         &mut self,
-        entries: &[(String, usize)],
+        entries: &[(String, usize, usize)],
         enclosing_ns: Option<&str>,
         depth: usize,
         ptr: &str,
@@ -551,7 +547,7 @@ impl<'a> AvroLowerer<'a> {
 
     fn lower_enum(
         &mut self,
-        entries: &[(String, usize)],
+        entries: &[(String, usize, usize)],
         enclosing_ns: Option<&str>,
         ptr: &str,
         doc_str: Option<String>,
@@ -610,7 +606,7 @@ impl<'a> AvroLowerer<'a> {
 
     fn lower_fixed(
         &mut self,
-        entries: &[(String, usize)],
+        entries: &[(String, usize, usize)],
         enclosing_ns: Option<&str>,
         ptr: &str,
         logical: Option<&str>,
@@ -643,8 +639,11 @@ impl<'a> AvroLowerer<'a> {
 }
 
 /// Parses and compiles an Apache Avro 1.11.1 `.avsc` JSON schema into a compiled [`SchemaDoc`].
-pub fn parse_avro_schema(src: &[u8], opts: &SchemaLoadOptions) -> Result<SchemaDoc, SchemaError> {
-    let tape = json::build(src).map_err(|e| {
+pub(crate) fn parse_avro_schema(
+    src: &[u8],
+    opts: &SchemaLoadOptions,
+) -> Result<SchemaDoc, SchemaError> {
+    let tape = json::build(src, json::ParseOptions::default()).map_err(|e| {
         avro_syn(
             usize::try_from(e.offset).unwrap_or(usize::MAX),
             format!("{e}"),
@@ -664,10 +663,6 @@ pub fn parse_avro_schema(src: &[u8], opts: &SchemaLoadOptions) -> Result<SchemaD
 mod tests {
     use super::super::test_util as tu;
     use super::*;
-
-    fn valid(doc: &SchemaDoc, json: &[u8]) -> bool {
-        tu::check_json(doc, json).valid
-    }
 
     #[test]
     fn avro_record_primitives_logical_types_and_unions() {
@@ -691,26 +686,26 @@ mod tests {
             br#"{"id":"550e8400-e29b-41d4-a716-446655440000","created_at":"2025-05-01T12:00:00Z","day":"2025-05-01","amount":12.34,"kind":"CLICK","tags":["x"],"attrs":{"a":1},"digest":"abcd","payload":"ok"}"#.as_slice(),
             br#"{"id":"550e8400-e29b-41d4-a716-446655440000","created_at":"2025-05-01T12:00:00Z","day":"2025-05-01","amount":12.34,"kind":"VIEW","tags":[],"attrs":{},"digest":"abcd","note":null,"payload":42}"#,
         ] {
-            assert!(valid(&doc, ok));
+            assert!(tu::valid(&doc, ok));
         }
         for bad in [
             br#"{"id":"not-a-uuid","created_at":"2025-05-01T12:00:00Z","day":"2025-05-01","amount":12.34,"kind":"CLICK","tags":[],"attrs":{},"digest":"abcd","payload":1}"#.as_slice(),
             br#"{"id":"550e8400-e29b-41d4-a716-446655440000","created_at":"2025-05-01T12:00:00Z","day":"2025-05-01","amount":12.34,"kind":"CLICK","tags":[],"attrs":{},"digest":"ab","payload":1}"#,
             br#"{"id":"550e8400-e29b-41d4-a716-446655440000","created_at":"2025-05-01T12:00:00Z","day":"2025-05-01","amount":12.34,"kind":"CLICK","tags":[],"attrs":{},"digest":"abcd"}"#,
         ] {
-            assert!(!valid(&doc, bad));
+            assert!(!tu::valid(&doc, bad));
         }
     }
 
     #[test]
     fn avro_recursive_record_and_named_refs() {
         let doc = tu::avro_doc(br#"{"type":"record","name":"ListNode","namespace":"ds","fields":[{"name":"value","type":"int"},{"name":"next","type":["null","ListNode"],"default":null}]}"#);
-        assert!(valid(&doc, br#"{"value":1}"#));
-        assert!(valid(
+        assert!(tu::valid(&doc, br#"{"value":1}"#));
+        assert!(tu::valid(
             &doc,
             br#"{"value":1,"next":{"value":2,"next":null}}"#
         ));
-        assert!(!valid(&doc, br#"{"value":1,"next":{"value":"bad"}}"#));
+        assert!(!tu::valid(&doc, br#"{"value":1,"next":{"value":"bad"}}"#));
     }
 
     #[test]
@@ -729,9 +724,12 @@ mod tests {
     fn avro_error_record_type_supported() {
         let doc = tu::avro_doc(br#"{"type":"error","name":"AuthError","namespace":"com.acme","fields":[{"name":"code","type":"int"},{"name":"message","type":"string"}]}"#);
         assert_eq!(doc.dialect, SchemaDialect::Avro);
-        assert!(valid(&doc, br#"{"code":401,"message":"unauthorized"}"#));
-        assert!(!valid(&doc, br#"{"code":"bad","message":"unauthorized"}"#));
-        assert!(!valid(&doc, br#"{"code":401}"#));
+        assert!(tu::valid(&doc, br#"{"code":401,"message":"unauthorized"}"#));
+        assert!(!tu::valid(
+            &doc,
+            br#"{"code":"bad","message":"unauthorized"}"#
+        ));
+        assert!(!tu::valid(&doc, br#"{"code":401}"#));
     }
 
     #[test]

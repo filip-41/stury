@@ -59,7 +59,7 @@ mod unescape;
 use alloc::vec::Vec;
 use core::fmt;
 
-pub use facts::NsScopeTable;
+pub use facts::NamespaceTable;
 #[doc(hidden)]
 pub use sink::InternalToken;
 pub use sink::{DemandSink, SinkAction, ValidateSink};
@@ -67,16 +67,29 @@ use sink::{default_close_array_run, default_close_inline_run, default_open_array
 pub(crate) use tape::ChildCount;
 #[allow(unused_imports)]
 pub(crate) use tape::MarkupField;
-#[allow(unused_imports)]
+#[cfg(feature = "cst")]
 pub(crate) use tape::TagGroups;
 #[cfg(any(feature = "fmt-xml", feature = "fmt-markdown"))]
 pub(crate) use tape::pack_element_lo;
 pub use tape::{DocElemRoots, Node, TreeTape};
 #[allow(unused_imports)]
 pub(crate) use tape_sink::TapeSink;
+pub use unescape::unescape_json_string_append;
 #[allow(unused_imports)]
 pub(crate) use unescape::{decode_hex4_bytes, hex_nibble};
-pub use unescape::{unescape_json_string, unescape_json_string_append};
+
+/// Lowercases ASCII bytes from `bytes` into `buf`, returning `None` if `bytes` exceeds `buf`.
+#[allow(dead_code)]
+#[inline]
+pub(crate) fn lower_ascii_into<'a>(bytes: &[u8], buf: &'a mut [u8]) -> Option<&'a [u8]> {
+    if bytes.len() > buf.len() {
+        return None;
+    }
+    for (dst, &b) in buf[..bytes.len()].iter_mut().zip(bytes) {
+        *dst = b.to_ascii_lowercase();
+    }
+    Some(&buf[..bytes.len()])
+}
 
 /// Non-generic stable index sort backing [`sort_by_cold`] so `core::slice::sort` is only
 /// monomorphized once across all cold call sites.
@@ -95,7 +108,6 @@ fn sort_indices_stable(
 /// Uses zero-allocation in-place insertion sort for small slices (`<= 16`) and a single
 /// non-generic index sort + in-place cycle permutation for larger slices.
 #[doc(hidden)]
-#[allow(dead_code)]
 #[inline(never)]
 pub fn sort_by_cold<T>(s: &mut [T], cmp: &mut dyn FnMut(&T, &T) -> core::cmp::Ordering) {
     let n = s.len();
@@ -281,7 +293,7 @@ pub enum NodeRole {
 /// count in bits `0..15` (saturating at [`node_flags::CONTAINER_MAX_CHILDREN`]).
 pub mod node_flags {
     /// Set on [`NodeKind::String`](super::NodeKind::String) spans containing RFC 8259 escape
-    /// sequences that require [`unescape_json_string`](super::unescape_json_string) to decode.
+    /// sequences that require [`unescape_json_string_append`](super::unescape_json_string_append) to decode.
     pub const NEEDS_DECODE: u16 = 1 << 0;
     /// Set when the decoded string consists solely of ASCII bytes (`0x00..=0x7F`).
     pub const PURE_ASCII: u16 = 1 << 1;
@@ -366,7 +378,6 @@ pub const fn hash_name16(name: &[u8]) -> u16 {
 
 /// Packs `(offset, ns_id, name_hash16)` into the 64-bit `lo` word of a span-backed node when
 /// `offset` fits in 40 bits.
-#[allow(dead_code)]
 #[inline(always)]
 pub(crate) const fn pack_span_meta(offset: u64, ns_id: u8, name_hash16: u16) -> u64 {
     if offset <= SPAN_OFFSET_MASK {

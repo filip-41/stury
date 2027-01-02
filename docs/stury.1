@@ -134,8 +134,10 @@ Set \fBsq\fR keyword shadowing policy: \fBwarn\fR (default), \fBdisabled\fR,
 .B \-\-sql
 Evaluate as stateless vectorized SQL over any format (primary input bound as
 \fB_\fR or
-\fBinput\fR; attach auxiliary sources with \fB\-\-with\fR or query
-\fB.dbsty/\fR tables directly).
+\fBinput\fR; supports \fBFROM '<glob>'\fR with bounded \fB{a,b}\fR braces,
+parameterized \fBread_*\fR / \fBread_docs(...)\fR table functions, hidden
+\fB_file\fR and \fB_format\fR provenance columns, \fB\-\-with\fR, and
+\fB.dbsty/\fR tables).
 .TP
 .B \-\-jsonpath
 Evaluate as RFC 9535 JSONPath over tree formats (streams NDJSON and RFC 7464
@@ -174,7 +176,8 @@ and UTF\-16/UTF\-32/Latin\-1/Windows\-1252 inputs can be transcoded to UTF\-8.
 \fBlogfmt\fR (\fBclf\fR, \fBcombined\-log\fR, \fBaccess\-log\fR), \fByaml\fR
 (\fByml\fR),
 \fBtoml\fR (\fBtoml:1.1\fR, \fBtoml1.1\fR, \fBtoml:1.0\fR, \fBtoml1.0\fR),
-\fBhcl\fR (\fBhcl2\fR, \fBtf\fR, \fBtfvars\fR), \fBxml\fR, \fBhtml\fR
+\fBhcl\fR (\fBhcl2\fR, \fBtf\fR, \fBtfvars\fR), \fBxml\fR
+(\fB.xml\fR, \fB.xhtml\fR, \fB.svg\fR), \fBhtml\fR
 (\fBhtm\fR, \fBhtml5\fR), \fBmarkdown\fR (\fBmd\fR),
 \fBini\fR (\fBcfg\fR), \fBdotenv\fR (\fBenv\fR), \fBproperties\fR (\fBprops\fR,
 \fBjava\-properties\fR),
@@ -331,7 +334,9 @@ Register an auxiliary table or variable (repeatable; names must be unique
 case\-insensitively).
 .TP
 .B \-\-with\-filename
-Include a \fB_filename\fR provenance column on SQL/relational queries.
+Promote the hidden \fB_file\fR provenance column into \fBSELECT *\fR on
+SQL/relational queries (\fB_file\fR and \fB_format\fR are always selectable
+explicitly by name).
 .TP
 .B \-\-no\-filename
 Suppress filename prefixes on multi\-file output and diagnostics.
@@ -404,7 +409,8 @@ Override the wrapper root element name when writing \fB\-\-to xml\fR.
 .B \-\-xinclude
 Expand sandboxed W3C XInclude 1.0 \fB<xi:include>\fR directives on XML inputs
 (not valid with
-\fBedit\fR, \fBpatch\fR, \fBinspect\fR, or \fBconfig\fR).
+\fBedit\fR, \fBpatch\fR, \fBdiff\fR, \fBmerge\fR, \fBinspect\fR,
+\fBconfig\fR, \fBserve\fR, or \fBmcp\fR).
 Rejects URI schemes and escaping/dangling symlinks; bounded to depth 32, 256
 includes, and
 \fBmin(max_memory, 16 MiB)\fR.
@@ -962,7 +968,7 @@ Supports newline and \fBContent\-Length\fR framing over stdio (or loopback
 \fBresources/templates/list\fR, \fBresources/read\fR, \fBprompts/list\fR,
 \fBprompts/get\fR, and tools \fBstury_query\fR, \fBstury_validate\fR,
 \fBstury_convert\fR, \fBstury_diff\fR, \fBstury_edit\fR,
-\fBstury_edit_batch\fR, \fBstury_patch\fR, \fBstury_merge\fR,
+\fBstury_edit_batch\fR, \fBstury_merge\fR,
 \fBstury_inspect\fR, \fBstury_outline\fR, \fBstury_schema_check\fR,
 \fBstury_schema_infer\fR, and \fBstury_schema_impact\fR.
 .PP

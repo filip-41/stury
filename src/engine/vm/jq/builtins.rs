@@ -12,7 +12,7 @@ use crate::model::columnar::hash::{f64_to_sortable_u64, hash_bytes, mix64};
 use crate::model::{NodeKind as NK, TreeTape, node_flags};
 
 use super::super::eval_vm_stdlib_builtin;
-use super::super::exec::{VmHashIndex, lookup_field_bytes, unbox_primitive};
+use super::super::exec::{VmHashIndex, lookup_field_bytes, lookup_field_handle, unbox_primitive};
 use super::super::jq_exec::ModuleMetaHook;
 use super::super::jq_math::{abs_exact, handle_as_f64, try_eval_math_builtin_id};
 use super::super::jq_time::{
@@ -22,7 +22,10 @@ use super::super::store::{JsonParseHook, MAX_JSON_DEPTH, TapeView, VmStore, tape
 use super::super::value::{ArenaSlotKind as ASK, BigIntVal, ValueHandle as VH, ValueTag as VT};
 use super::format::eval_jq_format;
 use super::json_ser::{format_json_short, handle_to_json_checked};
-use super::ops::{cmp_jq_checked, eval_jq_add, eval_jq_binop, jq_equal_checked};
+use super::ops::{
+    cmp_jq_checked, cmp_jq_with_work, eval_jq_add, eval_jq_binop, jq_equal_checked,
+    jq_equal_with_work,
+};
 use super::regex::eval_match_impl;
 use super::{
     EvalLimits, MAX_FLATTEN_ELEMS, arena_kind, array_elements, err_bin, err_val,
@@ -192,7 +195,7 @@ pub(crate) fn eval_native_builtin_id(
         (Op::JQ_BI_CONTAINS, 1) => eval_contains(input, uargs[0], store, env.limits)?,
         (Op::JQ_BI_ADD, 0) => eval_add0(input, store, env.limits)?,
         (Op::JQ_BI_SORT..=Op::JQ_BI_MINMAX_FIELD, _) => {
-            eval_order_op(id, input, args, store, env.limits.cancel)?
+            eval_order_op(id, input, args, store, env.limits)?
         }
         (Op::JQ_BI_MAP_FIELD_ADD, 1) => eval_field_fold(
             input,
@@ -505,12 +508,9 @@ fn eval_has(input: VH, key: VH, store: &mut VmStore<'_>) -> Result<VH, String> {
         )
     };
     match ty {
-        "object" if matches!(key.tag(), VT::StrInline | VT::StrSpan) => {
-            let kb = store.str_bytes(&key).to_vec();
-            Ok(VH::from_bool(
-                lookup_field_bytes(input, &kb, store).is_some(),
-            ))
-        }
+        "object" if matches!(key.tag(), VT::StrInline | VT::StrSpan) => Ok(VH::from_bool(
+            lookup_field_handle(input, key, store).is_some(),
+        )),
         "array" => {
             let f = handle_as_f64(key, store).ok_or_else(bad)?;
             let len = eval_length(input, store)?.as_i64().unwrap_or(0) as usize;
@@ -543,7 +543,7 @@ fn eval_contains(
     }
     enum Fr {
         Arr(Vec<VH>, Vec<VH>, usize, usize, usize),
-        Obj(u32, Vec<(Vec<u8>, VH)>, usize, usize),
+        Obj(u32, Vec<(VH, VH)>, usize, usize),
     }
     let (mut stk, mut cur, mut work) = (Vec::new(), (ap, bp, 0usize), 0usize);
     loop {
@@ -577,17 +577,13 @@ fn eval_contains(
             }
         } else if ta == "object" {
             let bs: Vec<_> = match arena_kind(cb, store) {
-                Some(ASK::Object(o)) => o
-                    .entries
-                    .iter()
-                    .map(|&(k, v)| (store.str_bytes(&k).to_vec(), v))
-                    .collect(),
+                Some(ASK::Object(o)) => o.entries.clone(),
                 _ => Vec::new(),
             };
             let aslot = ca.arena_slot().unwrap();
             if bs.is_empty() {
                 Some(true)
-            } else if let Some(av) = store.get_object_field(aslot, &bs[0].0) {
+            } else if let Some(av) = store.get_object_field_handle(aslot, bs[0].0) {
                 cur = (av, bs[0].1, d + 1);
                 stk.push(Fr::Obj(aslot, bs, 0, d + 1));
                 None
@@ -595,7 +591,7 @@ fn eval_contains(
                 Some(false)
             }
         } else {
-            Some(jq_equal_checked(ca, cb, store, cancel)?)
+            Some(jq_equal_with_work(ca, cb, store, &mut work, limits)?)
         };
         let Some(mut res) = imm else { continue };
         while let Some(top) = stk.last_mut() {
@@ -616,7 +612,7 @@ fn eval_contains(
                 }
                 Fr::Obj(slot, bs, idx, d) if res && *idx + 1 < bs.len() => {
                     *idx += 1;
-                    if let Some(av) = store.get_object_field(*slot, &bs[*idx].0) {
+                    if let Some(av) = store.get_object_field_handle(*slot, bs[*idx].0) {
                         cur = (av, bs[*idx].1, *d);
                         break;
                     }
@@ -1098,8 +1094,9 @@ fn eval_order_op(
     input: VH,
     args: &[VH],
     store: &mut VmStore<'_>,
-    cancel: Option<&dyn CancelToken>,
+    limits: EvalLimits<'_>,
 ) -> Result<VH, String> {
+    let cancel = limits.cancel;
     if matches!(
         id,
         Op::JQ_BI_SORT_FIELD
@@ -1124,19 +1121,21 @@ fn eval_order_op(
     ) {
         extract_field_elems_and_keys(input, args[0], verb, store)?
     } else {
-        let elems = array_child_handles(input, store)?.ok_or_else(|| {
+        let mut elems = array_child_handles(input, store)?.ok_or_else(|| {
             err_val(
                 input,
                 store,
                 &alloc::format!("cannot be {verb}, as it is not an array"),
             )
         })?;
-        let keys = match args.first().copied() {
+        let mut keys = match args.first().copied() {
             Some(kh) => array_child_handles(kh, store)?.unwrap_or_default(),
             None => elems.clone(),
         };
         let n = elems.len().min(keys.len());
-        (elems[..n].to_vec(), keys[..n].to_vec())
+        elems.truncate(n);
+        keys.truncate(n);
+        (elems, keys)
     };
     let uw = unwrap_scalar_keys(&raw_keys, store);
     let keys = uw.as_deref().unwrap_or(&raw_keys);
@@ -1162,9 +1161,9 @@ fn eval_order_op(
             }
             let is_max = matches!(id, Op::JQ_BI_MAX | Op::JQ_BI_MAX_BY_IMPL)
                 || (id == Op::JQ_BI_MINMAX_FIELD && args[1].as_bool().unwrap_or(false));
-            let mut best = 0usize;
+            let (mut best, mut work) = (0usize, 0usize);
             for i in 1..elems.len() {
-                let o = cmp_jq_checked(keys[i], keys[best], store, cancel)?;
+                let o = cmp_jq_with_work(keys[i], keys[best], store, &mut work, limits)?;
                 if (is_max && o != Ordering::Less) || (!is_max && o == Ordering::Less) {
                     best = i;
                 }
@@ -1639,6 +1638,12 @@ pub(super) fn eval_split_handles(
     }
     if s_ref.is_empty() {
         return Ok(store.alloc_array(Vec::new()));
+    }
+    if !s_ref.contains(sep_ref) {
+        if avail == 0 {
+            return Err(String::from("split result exceeds memory limit"));
+        }
+        return Ok(store.alloc_array(vec![lhs]));
     }
     let (s, sep) = (String::from(s_ref), String::from(sep_ref));
     let mut out = Vec::new();

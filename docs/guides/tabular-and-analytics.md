@@ -221,26 +221,65 @@ for s in input.services {
 
 Notice how `to_int(s.replicas)` also normalizes the quoted `"4"` on `worker` into a real integer.
 
-### Unioning multiple files with `--with-filename` and `--null-missing-columns`
+### Unioning multiple files, hidden `_file` / `_format` columns, brace globs & `read_*` table functions
 
-Passing multiple input files to `--sql` unions them into `_`. Add `--with-filename` to expose a `_filename` provenance column, and add `--null-missing-columns` when newer files introduce extra columns that older files lack:
+Every file-backed SQL relation (positional files, `--with NAME=FILE`, `FROM '<glob>'`, and `read_*` table functions) attaches two virtual provenance columns: `_file` (the input path, or `<stdin>`) and `_format` (the detected format name, such as `csv`, `yaml`, or `parquet`). In row mode both are **hidden** by default so `SELECT *`, `NATURAL JOIN`, `DESCRIBE`, `SUMMARIZE`, `PIVOT`, and `UNPIVOT` stay clean, while remaining directly selectable by name (`SELECT _file, _format, * FROM _`). In `read_docs(...)` (document mode), both `_file` and `_format` are **visible** by default. Pass `--with-filename` (or `filename = true`) to promote `_file` into `SELECT *`, `format_col = true` in a table function to promote `_format`, and `--null-missing-columns` (or `union_by_name = true`) when newer files introduce extra columns that older files lack:
 
 ```sh
 stury --sql --with-filename --null-missing-columns --table '
-SELECT _filename, city, country, population, metro_pop
+SELECT _file, city, country, population, metro_pop
 FROM _
 ORDER BY city
 ' q1.csv q2.csv
 ```
 
 ```text
-┌───────────┬───────────┬─────────┬────────────┬───────────┐
-│ _filename │ city      │ country │ population │ metro_pop │
-├───────────┼───────────┼─────────┼────────────┼───────────┤
-│ q1.csv    │ Oslo      │ NO      │     709000 │ null      │
-│ q2.csv    │ Stockholm │ SE      │     984000 │   2400000 │
-└───────────┴───────────┴─────────┴────────────┴───────────┘
+┌────────┬───────────┬─────────┬────────────┬───────────┐
+│ _file  │ city      │ country │ population │ metro_pop │
+├────────┼───────────┼─────────┼────────────┼───────────┤
+│ q1.csv │ Oslo      │ NO      │     709000 │ null      │
+│ q2.csv │ Stockholm │ SE      │     984000 │   2400000 │
+└────────┴───────────┴─────────┴────────────┴───────────┘
 (2 rows)
+```
+
+`FROM '<glob>'` supports all readable formats as well as bounded `{a,b,c}` brace alternation (up to 64 expanded patterns, max nesting depth 4) and Hive partition discovery. For per-source options or explicit file lists (`['a.csv', 'b.csv']`), call any of the 33 parameterized table functions (`read_file`, `read_docs`, `read_csv`, `read_tsv`, `read_parquet`, `read_yaml`, `read_toml`, `read_json`, `read_ndjson`, `read_markdown`, `read_sheet`, `read_xlsx`, `read_ods`, `read_sqlite`, `read_protobuf`, etc.) with `key = val` or `key => val` options and `$param` bindings:
+
+| Option | Applies to | Description |
+| --- | --- | --- |
+| `filename` / `format_col` | All `read_*` | Promote `_file` / `_format` into `SELECT *` (both `true` by default on `read_docs`). |
+| `union_by_name` / `hive_partitioning` | All `read_*` | Union heterogeneous schemas by name (`false` default) / attach Hive `k=v/` partitions (`true` default). |
+| `compression` | All `read_*` | `auto` (default), `none`, `gzip`, `zstd`, `lz4`, `bzip2`, or `xz`. |
+| `mode` | All `read_*` | `'rows'` (default) or `'doc'` (`read_docs` is fixed to `'doc'`). |
+| `format` | `read_file`, `read_docs` | Explicit format name (overrides per-file extension/content sniffing). |
+| `delimiter`, `quote`, `header`, `all_strings`, `comment`, `ragged` | `read_csv`, `read_tsv`, `read_file` | CSV/TSV parsing controls (`header` also applies to spreadsheets; `all_strings` also applies to `read_markdown`). |
+| `sheet`, `all_sheets`, `eval_formulas` | `read_sheet`, `read_xlsx`, `read_ods`, `read_file` | Worksheet selection, multi-sheet union (`_sheet`), and formula evaluation (`sheet`/`all_sheets` also apply to `read_markdown`, and `sheet` also aliases `table` on `read_sqlite`). |
+| `view` / `table` | `read_markdown`, `read_sqlite` | Markdown relational view (`sections`, `tables`, `code`, `links`, `tasks`, `frontmatter`, `chunks`) or SQLite table name. |
+| `proto`, `message` | `read_protobuf`, `read_file` | `.proto` schema path and root message name (both required together; omit both for schemaless wire decoding). |
+| `multi_doc`, `yaml_schema`, `expand_env` | `read_yaml`, `read_cbor`, `read_msgpack`, `read_dotenv` | Multi-doc streaming (`true` default), YAML schema dialect, and `.env` `$VAR` expansion. |
+
+```sh
+# Explicit file list with per-source CSV options
+stury --sql --table "
+SELECT _file, city, population
+FROM read_csv(['q1.csv', 'q2.csv'], delimiter = ',', union_by_name = true)
+ORDER BY population DESC
+"
+
+# Cross-format join with per-source options
+stury --sql --table "
+SELECT y.service, s.budget, m.owner
+FROM read_yaml('services/*.{yaml,yml}') y
+JOIN read_sheet('budgets.xlsx', sheet = 'Q2', eval_formulas = true) s ON y.service = s.service
+JOIN read_markdown('owners.md', view = 'tables') m ON y.service = m.service
+"
+
+# Uniform document mode across heterogeneous config/log formats: (_file, _format, _doc_index, doc Variant)
+stury --sql --table "
+SELECT _file, _format, doc->>'service' AS service
+FROM read_docs('configs/**/*.{yaml,toml,json,log}')
+WHERE _file LIKE 'configs/prod/%'
+"
 ```
 
 ## CSV and TSV options

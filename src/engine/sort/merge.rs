@@ -1186,51 +1186,24 @@ impl SortCollector {
                 }
                 Err(e) => return Err(e),
             };
-            let Some((combined, codec, sorted)) = prepared else {
-                return Ok(());
-            };
-            let res = if combined.is_none() && matches!(sorted, SortedRows::Identity { .. }) {
-                emit_identity_batches(all_batches, &schema, cancel, sink)
-            } else {
-                if combined.is_none()
-                    && sorted.primary_reconstruct().is_some()
-                    && let Some(primary) = keys.first()
-                {
-                    let mut freed = 0usize;
-                    for b in &mut all_batches {
-                        if let Some(col) = b.columns.get_mut(primary.col) {
-                            freed = freed.saturating_add(match &col.data {
-                                ColumnData::FlatI64(v) => v.len() * 8,
-                                ColumnData::FlatU64(v) => v.len() * 8,
-                                ColumnData::FlatF64(v) => v.len() * 8,
-                                ColumnData::FlatI32(v) => v.len() * 4,
-                                ColumnData::FlatBool(v) => v.len(),
-                                _ => 0,
-                            });
-                            col.data = ColumnData::FlatBool(Vec::new());
-                        }
-                    }
-                    for r in &mut held_res {
-                        let rel = r.used().min(freed);
-                        r.release(rel);
-                        freed -= rel;
-                    }
-                }
-                emit_prepared_sort(
-                    &all_batches,
+            if let Some((combined, codec, sorted)) = prepared {
+                let res = finish_or_spill_prepared(
+                    &mut all_batches,
                     combined,
                     codec,
                     &sorted,
                     &schema,
                     &keys,
                     Some(&pool),
+                    &mut held_res,
                     exec,
                     cancel,
                     sink,
-                )
-            };
-            drop((sorted, held_res));
-            return res;
+                );
+                drop((sorted, held_res));
+                return res;
+            }
+            return Ok(());
         }
 
         let mut runs = Vec::new();
@@ -1612,26 +1585,78 @@ pub(super) fn kway_merge_spill_runs_into_sink(
     )
 }
 
-/// Sorts all rows across `batches` according to `keys` and `cmp_mode`, enforcing an optional
-/// [`BudgetPool`] ceiling, spilling sorted runs via [`SortCollector`] when `SpillIo` is attached,
-/// and streaming sorted output batches into `sink`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn sort_batches_into_sink(
-    batches: &[VectorBatch<'_>],
+fn finish_or_spill_prepared(
+    all_batches: &mut Vec<OwnedBatch>,
+    combined: Option<(OwnedBatch, Option<MemoryReservation>)>,
+    codec: RowAddrCodec,
+    sorted: &SortedRows,
+    schema: &[LogicalType],
     keys: &[SortKey],
-    cmp_mode: CmpMode,
     budget: Option<&BudgetPool>,
-    spilled_counter: Option<&AtomicU64>,
+    held_res: &mut [MemoryReservation],
     exec: &dyn Executor,
     cancel: &dyn CancelToken,
     sink: &mut dyn BatchSink,
 ) -> Result<(), EngineError> {
+    if combined.is_none() && matches!(sorted, SortedRows::Identity { .. }) {
+        return emit_identity_batches(core::mem::take(all_batches), schema, cancel, sink);
+    }
+    if combined.is_none()
+        && sorted.primary_reconstruct().is_some()
+        && let Some(primary) = keys.first()
+    {
+        let mut freed = 0usize;
+        for b in all_batches.iter_mut() {
+            if let Some(col) = b.columns.get_mut(primary.col) {
+                freed = freed.saturating_add(match &col.data {
+                    ColumnData::FlatI64(v) => v.len() * 8,
+                    ColumnData::FlatU64(v) => v.len() * 8,
+                    ColumnData::FlatF64(v) => v.len() * 8,
+                    ColumnData::FlatI32(v) => v.len() * 4,
+                    ColumnData::FlatBool(v) => v.len(),
+                    _ => 0,
+                });
+                col.data = ColumnData::FlatBool(Vec::new());
+            }
+        }
+        for r in held_res.iter_mut() {
+            let rel = r.used().min(freed);
+            r.release(rel);
+            freed -= rel;
+        }
+    }
+    emit_prepared_sort(
+        all_batches,
+        combined,
+        codec,
+        sorted,
+        schema,
+        keys,
+        budget,
+        exec,
+        cancel,
+        sink,
+    )
+}
+
+/// Sorts all rows across `batches` according to `keys` and `cmp_mode`, enforcing an optional
+/// [`BudgetPool`] ceiling and leveraging parallel concatenation on `exec`.
+pub fn sort_batches(
+    batches: &[VectorBatch<'_>],
+    keys: &[SortKey],
+    cmp_mode: CmpMode,
+    budget: Option<&BudgetPool>,
+    exec: &dyn Executor,
+    cancel: &dyn CancelToken,
+) -> Result<Vec<OwnedBatch>, EngineError> {
     if cancel.is_cancelled() {
         return Err(EngineError::Cancelled);
     }
     let Some(first) = batches.iter().find(|b| !b.columns.is_empty()) else {
-        return Ok(());
+        return Ok(Vec::new());
     };
+    let mut sink = CollectBatchSink::new();
     let schema: Vec<LogicalType> = first
         .columns
         .iter()
@@ -1648,15 +1673,9 @@ pub(crate) fn sort_batches_into_sink(
             if cancel.is_cancelled() {
                 return Err(EngineError::Cancelled);
             }
-            collector.push_batch(b, None, spilled_counter)?;
+            collector.push_batch(b, None, None)?;
         }
-        SortCollector::merge_and_finish_into_sink(
-            vec![collector],
-            spilled_counter,
-            exec,
-            cancel,
-            sink,
-        )
+        SortCollector::merge_and_finish_into_sink(vec![collector], None, exec, cancel, sink)
     };
     let input_guard = if let Some(pool) = budget {
         let est = estimate_input_bytes(batches, &schema);
@@ -1667,7 +1686,8 @@ pub(crate) fn sort_batches_into_sink(
         } {
             Ok(g) => g,
             Err(EngineError::OutOfMemory) if pool.spill_io().is_some() => {
-                return spill_via_collector(pool, sink);
+                spill_via_collector(pool, &mut sink)?;
+                return Ok(sink.into_batches());
             }
             Err(e) => return Err(e),
         }
@@ -1679,52 +1699,19 @@ pub(crate) fn sort_batches_into_sink(
             Ok(p) => p,
             Err(EngineError::OutOfMemory) if budget.and_then(BudgetPool::spill_io).is_some() => {
                 drop(input_guard);
-                return spill_via_collector(budget.unwrap(), sink);
+                spill_via_collector(budget.unwrap(), &mut sink)?;
+                return Ok(sink.into_batches());
             }
             Err(e) => return Err(e),
         };
-    let Some((combined, codec, sorted)) = prepared else {
-        return Ok(());
-    };
-    if combined.is_none() && matches!(sorted, SortedRows::Identity { .. }) {
-        return emit_identity_batches(batches.iter().cloned(), &schema, cancel, sink);
+    if let Some((combined, codec, sorted)) = prepared {
+        if combined.is_none() && matches!(sorted, SortedRows::Identity { .. }) {
+            emit_identity_batches(batches.iter().cloned(), &schema, cancel, &mut sink)?;
+        } else {
+            emit_prepared_sort(
+                batches, combined, codec, &sorted, &schema, keys, budget, exec, cancel, &mut sink,
+            )?;
+        }
     }
-    emit_prepared_sort(
-        batches, combined, codec, &sorted, &schema, keys, budget, exec, cancel, sink,
-    )
-}
-
-/// Sorts all rows across `batches` according to `keys` and `cmp_mode`, enforcing an optional
-/// [`BudgetPool`] ceiling and leveraging parallel concatenation on `exec`.
-pub(crate) fn sort_batches_with_budget(
-    batches: &[VectorBatch<'_>],
-    keys: &[SortKey],
-    cmp_mode: CmpMode,
-    budget: Option<&BudgetPool>,
-    exec: &dyn Executor,
-    cancel: &dyn CancelToken,
-) -> Result<Vec<OwnedBatch>, EngineError> {
-    let mut collect = CollectBatchSink::new();
-    sort_batches_into_sink(
-        batches,
-        keys,
-        cmp_mode,
-        budget,
-        None,
-        exec,
-        cancel,
-        &mut collect,
-    )?;
-    Ok(collect.into_batches())
-}
-
-/// Sorts all rows across `batches` according to `keys` and `cmp_mode`.
-pub fn sort_batches(
-    batches: &[VectorBatch<'_>],
-    keys: &[SortKey],
-    cmp_mode: CmpMode,
-    exec: &dyn Executor,
-    cancel: &dyn CancelToken,
-) -> Result<Vec<OwnedBatch>, EngineError> {
-    sort_batches_with_budget(batches, keys, cmp_mode, None, exec, cancel)
+    Ok(sink.into_batches())
 }

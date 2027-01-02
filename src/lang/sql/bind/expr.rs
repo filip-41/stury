@@ -90,11 +90,68 @@ impl<'a> Binder<'a> {
         &mut self,
         expr: &SqlExpr,
         scope: &Scope,
-    ) -> Result<(), SqlError> {
-        let saved = core::mem::take(&mut self.plan);
-        let res = self.with_suppress_null_missing(|this| this.bind_expr(expr, scope).map(|_| ()));
-        self.plan = saved;
-        res
+        allow_outer: bool,
+    ) -> bool {
+        match &expr.kind {
+            ExprKind::Lit(_) | ExprKind::Interval(_) | ExprKind::Param(_) => true,
+            ExprKind::BoundColIdx(idx) => *idx < scope.cols.len(),
+            ExprKind::Ident(name, quoted) => {
+                match scope.find_col(None, name, *quoted, expr.offset) {
+                    Ok(Some(_)) => return true,
+                    Err(_) => return false,
+                    Ok(None) => {}
+                }
+                if !*quoted
+                    && matches!(
+                        name.to_ascii_lowercase().as_str(),
+                        "current_date" | "current_timestamp" | "current_time"
+                    )
+                {
+                    return true;
+                }
+                if allow_outer {
+                    for (outer, _) in self.outer_scopes.iter().rev() {
+                        match outer.find_col(None, name, *quoted, expr.offset) {
+                            Ok(Some(_)) => return true,
+                            Err(_) => return false,
+                            Ok(None) => {}
+                        }
+                    }
+                }
+                false
+            }
+            _ => {
+                let saved_plan = core::mem::take(&mut self.plan);
+                let saved_depths = core::mem::take(&mut self.plan_depths);
+                let saved_cte_id = self.next_cte_id;
+                let saved_params = self.param_names.clone();
+                let (saved_outer, saved_corr_lens) = if allow_outer {
+                    let lens: Vec<usize> = self
+                        .outer_scopes
+                        .iter()
+                        .map(|(_, corr)| corr.len())
+                        .collect();
+                    (None, lens)
+                } else {
+                    (Some(core::mem::take(&mut self.outer_scopes)), Vec::new())
+                };
+                let ok = self
+                    .with_suppress_null_missing(|this| this.bind_expr(expr, scope))
+                    .is_ok();
+                self.plan = saved_plan;
+                self.plan_depths = saved_depths;
+                self.next_cte_id = saved_cte_id;
+                self.param_names = saved_params;
+                if let Some(outer) = saved_outer {
+                    self.outer_scopes = outer;
+                } else {
+                    for ((_, corr), len) in self.outer_scopes.iter_mut().zip(saved_corr_lens) {
+                        corr.truncate(len);
+                    }
+                }
+                ok
+            }
+        }
     }
 
     pub(super) fn bind_expr(
@@ -118,6 +175,18 @@ impl<'a> Binder<'a> {
             ExprKind::Param(name) => {
                 self.register_param(name);
                 Ok((self.plan.exprs_mut().param_expr(name), LogicalType::Variant))
+            }
+            ExprKind::BoundColIdx(idx) => {
+                let Some(col) = scope.cols.get(*idx) else {
+                    return Err(sem(
+                        expr.offset,
+                        format!("internal column index {idx} out of bounds"),
+                    ));
+                };
+                Ok((
+                    self.plan.exprs_mut().col(ColId(*idx as u32)),
+                    col.ty.clone(),
+                ))
             }
             ExprKind::Ident(name, quoted) => {
                 if !*quoted {
@@ -172,7 +241,7 @@ impl<'a> Binder<'a> {
                                     || self.outer_scopes.iter().any(|(os, _)| {
                                         os.cols.iter().any(|c| c.matches_table(&parts[0].0))
                                     });
-                            if is_known_table && !scope.has_col(&parts[0].0) {
+                            if is_known_table && !scope.has_visible_col(&parts[0].0) {
                                 return Err(e);
                             }
                         }
@@ -463,25 +532,36 @@ impl<'a> Binder<'a> {
                         ));
                     }
                 }
-                let bi = BuiltinId::from_name(name).ok_or_else(|| {
-                    let msg = if name.eq_ignore_ascii_case("unnest") {
-                        format!(
-                            "unknown SQL function '{name}' in SELECT expression (hint: UNNEST is a FROM/JOIN table function in stury SQL — write 'SELECT u.x FROM _ CROSS JOIN UNNEST(_.items) AS u(x)', or use '--sq' / '--jq -c \".items[]\"')"
-                        )
-                    } else {
-                        let candidates = BuiltinId::ALL_NAMES
-                            .iter()
-                            .copied()
-                            .chain(super::agg_win::AGG_NAMES.split(' '))
-                            .chain(super::agg_win::ARG_WIN_FNS.split(' '))
-                            .chain(super::agg_win::RANK_WIN_FNS.split(' '));
-                        match crate::lang::did_you_mean(name, candidates) {
-                            Some(s) => format!("unknown SQL function '{name}'; did you mean '{s}'?"),
-                            None => format!("unknown SQL function '{name}'"),
-                        }
-                    };
-                    sem(expr.offset, msg)
-                })?;
+                let bi = if name.eq_ignore_ascii_case("ifnull") || name.eq_ignore_ascii_case("nvl")
+                {
+                    if args.len() != 2 {
+                        return Err(sem(
+                            expr.offset,
+                            format!("{name} requires exactly 2 arguments"),
+                        ));
+                    }
+                    BuiltinId::Coalesce
+                } else {
+                    BuiltinId::from_name(name).ok_or_else(|| {
+                        let msg = if name.eq_ignore_ascii_case("unnest") {
+                            format!(
+                                "unknown SQL function '{name}' in SELECT expression (hint: UNNEST is a FROM/JOIN table function in stury SQL — write 'SELECT u.x FROM _ CROSS JOIN UNNEST(_.items) AS u(x)', or use '--sq' / '--jq -c \".items[]\"')"
+                            )
+                        } else {
+                            let candidates = BuiltinId::ALL_NAMES
+                                .iter()
+                                .copied()
+                                .chain(super::agg_win::AGG_NAMES.iter().copied())
+                                .chain(super::agg_win::ARG_WIN_FNS.iter().copied())
+                                .chain(super::agg_win::RANK_WIN_FNS.iter().copied());
+                            match crate::lang::did_you_mean(name, candidates) {
+                                Some(s) => format!("unknown SQL function '{name}'; did you mean '{s}'?"),
+                                None => format!("unknown SQL function '{name}'"),
+                            }
+                        };
+                        sem(expr.offset, msg)
+                    })?
+                };
                 let (mut bound, mut tys) = (
                     Vec::with_capacity(args.len()),
                     Vec::with_capacity(args.len()),
@@ -492,7 +572,7 @@ impl<'a> Binder<'a> {
                     tys.push(ty);
                 }
                 let out_ty = bi.infer_return_type(&tys, self.plan.exprs(), &bound);
-                if matches!(bi, BuiltinId::Coalesce | BuiltinId::IfNull)
+                if bi == BuiltinId::Coalesce
                     && !matches!(out_ty, LogicalType::Variant | LogicalType::Null)
                 {
                     for (id, ty) in bound.iter_mut().zip(&tys) {
@@ -617,14 +697,20 @@ impl<'a> Binder<'a> {
                 LogicalType::Null,
             ));
         }
-        let avail: Vec<&str> = scope.cols.iter().map(|c| c.name.as_str()).collect();
+        let avail: Vec<&str> = scope
+            .cols
+            .iter()
+            .filter(|c| !c.hidden)
+            .map(|c| c.name.as_str())
+            .collect();
+        let all_names: Vec<&str> = scope.cols.iter().map(|c| c.name.as_str()).collect();
         let qual = fmt_qual(table, name);
         let avail_str = if avail.len() > 12 {
             format!("{}, (+{} more)", avail[..12].join(", "), avail.len() - 12)
         } else {
             avail.join(", ")
         };
-        let hint = crate::lang::did_you_mean(name, avail.iter().copied())
+        let hint = crate::lang::did_you_mean(name, all_names.iter().copied())
             .map_or_else(String::new, |s| format!("; did you mean '{s}'?"));
         Err(sem(
             offset,
@@ -666,12 +752,15 @@ pub(super) fn expand_select_items(
                 replace,
                 rename,
             } => {
-                // 1. EXCLUDE -> 2. REPLACE
+                // 1. EXCLUDE -> 2. REPLACE (skipping hidden virtual metadata columns)
                 let mut kept: Vec<(SqlExpr, String)> = Vec::new();
-                for c in &scope.cols {
-                    if table.as_deref().is_some_and(|t| !c.matches_table(t))
-                        || exclude.iter().any(|ex| ex.eq_ignore_ascii_case(&c.name))
-                    {
+                let mut matched_visible = 0usize;
+                for (i, c) in scope.cols.iter().enumerate() {
+                    if c.hidden || table.as_deref().is_some_and(|t| !c.matches_table(t)) {
+                        continue;
+                    }
+                    matched_visible += 1;
+                    if exclude.iter().any(|ex| ex.eq_ignore_ascii_case(&c.name)) {
                         continue;
                     }
                     if let Some((re, rn)) = replace
@@ -680,15 +769,31 @@ pub(super) fn expand_select_items(
                     {
                         kept.push((re.clone(), rn.clone()));
                     } else {
-                        let kind = match &c.table {
-                            Some(t) => ExprKind::CompoundIdent(vec![
-                                (t.clone(), false),
-                                (c.name.clone(), true),
-                            ]),
-                            None => ExprKind::Ident(c.name.clone(), true),
-                        };
-                        kept.push((SqlExpr { kind, offset: 0 }, c.name.clone()));
+                        kept.push((
+                            SqlExpr {
+                                kind: ExprKind::BoundColIdx(i),
+                                offset: 0,
+                            },
+                            c.name.clone(),
+                        ));
                     }
+                }
+                if matched_visible == 0 {
+                    return match table {
+                        Some(t) if scope.cols.iter().any(|c| c.matches_table(t)) => Err(sem(
+                            0,
+                            format!("table '{t}' has no visible columns for '{t}.*'"),
+                        )),
+                        Some(t) => Err(sem(0, format!("table '{t}' not found for '{t}.*'"))),
+                        None if !scope.cols.is_empty() => Err(sem(
+                            0,
+                            "SELECT * requires at least one visible column (all columns in scope are hidden)",
+                        )),
+                        None => Err(sem(
+                            0,
+                            "SELECT * requires a FROM clause with at least one visible column",
+                        )),
+                    };
                 }
                 // 3. RENAME (resolve against original kept names first so swaps & chains work;
                 // only check post-rename collisions involving at least one renamed column).
@@ -808,33 +913,22 @@ pub(super) fn eval_const_expr(e: &SqlExpr, ctx: &str) -> Result<ConstVal, SqlErr
         ExprKind::Lit(v) => Ok(ConstVal::Scalar(v.clone())),
         ExprKind::Interval(iv) => Ok(ConstVal::Interval(*iv)),
         ExprKind::Unary(UnaryOp::Neg, inner) => match eval_const_expr(inner, ctx)? {
-            ConstVal::Scalar(ScalarValue::Int64(x)) => Ok(ConstVal::Scalar(ScalarValue::Int64(
-                x.checked_neg()
-                    .ok_or_else(|| sem(e.offset, format!("{ctx}: integer overflow")))?,
-            ))),
-            ConstVal::Scalar(ScalarValue::Int32(x)) => Ok(ConstVal::Scalar(
-                x.checked_neg()
-                    .map(ScalarValue::Int32)
-                    .unwrap_or_else(|| ScalarValue::Int64(-i64::from(x))),
-            )),
-            ConstVal::Scalar(ScalarValue::Int128(x)) => Ok(ConstVal::Scalar(ScalarValue::Int128(
-                x.checked_neg()
-                    .ok_or_else(|| sem(e.offset, format!("{ctx}: integer overflow")))?,
-            ))),
-            ConstVal::Scalar(ScalarValue::Float64(x)) => {
-                Ok(ConstVal::Scalar(ScalarValue::Float64(-x)))
-            }
-            ConstVal::Scalar(ScalarValue::Decimal128 {
-                value,
-                precision,
-                scale,
-            }) => Ok(ConstVal::Scalar(ScalarValue::Decimal128 {
-                value: value
-                    .checked_neg()
-                    .ok_or_else(|| sem(e.offset, format!("{ctx}: decimal overflow")))?,
-                precision,
-                scale,
-            })),
+            ConstVal::Scalar(v) => super::super::glob_extract::negate_scalar(v, false, false)
+                .map(ConstVal::Scalar)
+                .map_err(|err| {
+                    let msg = match err {
+                        super::super::glob_extract::NegateError::IntOverflow => {
+                            format!("{ctx}: integer overflow")
+                        }
+                        super::super::glob_extract::NegateError::DecimalOverflow => {
+                            format!("{ctx}: decimal overflow")
+                        }
+                        super::super::glob_extract::NegateError::InvalidType => {
+                            format!("invalid negated expression in {ctx}")
+                        }
+                    };
+                    sem(e.offset, msg)
+                }),
             ConstVal::Interval(iv) => {
                 let ovf = || sem(e.offset, format!("{ctx}: interval overflow"));
                 Ok(ConstVal::Interval(FrameInterval::new(
@@ -843,10 +937,6 @@ pub(super) fn eval_const_expr(e: &SqlExpr, ctx: &str) -> Result<ConstVal, SqlErr
                     iv.nanos.checked_neg().ok_or_else(ovf)?,
                 )))
             }
-            _ => Err(sem(
-                e.offset,
-                format!("invalid negated expression in {ctx}"),
-            )),
         },
         ExprKind::Cast(inner, ty, _) => {
             let ConstVal::Scalar(v) = eval_const_expr(inner, ctx)? else {
@@ -1006,6 +1096,7 @@ pub(super) fn canonical_expr(expr: &SqlExpr) -> SqlExpr {
 
 pub(super) fn infer_expr_name(expr: &SqlExpr) -> String {
     match &expr.kind {
+        ExprKind::BoundColIdx(idx) => format!("_col_{idx}"),
         ExprKind::Ident(name, _) => name.clone(),
         ExprKind::CompoundIdent(parts) => parts
             .last()
@@ -1092,7 +1183,8 @@ mod tests {
                     COUNT(*) FILTER (WHERE x IN (SELECT b FROM t2)) AS c2 \
              FROM _",
         ] {
-            let compiled = compile_sql(sql, &cat).expect("SQL should compile");
+            let compiled = compile_sql(sql, &cat, &crate::lang::sql::SqlOptions::default())
+                .expect("SQL should compile");
             let agg_count = (0..compiled.plan.len())
                 .filter_map(|i| compiled.plan.node(PlanId(i as u32)))
                 .find_map(|n| match &n.op {
@@ -1102,5 +1194,45 @@ mod tests {
                 .expect("plan must contain HashAggregate");
             assert_eq!(agg_count, 2, "distinct subqueries collided in: {sql}");
         }
+    }
+
+    #[test]
+    fn distinct_on_ambiguous_join_col_resolves_unique_output_alias() {
+        let cat = SqlCatalog::new()
+            .with_table("a", TableSchema::from_pairs([("id", LogicalType::Int64)]))
+            .with_table(
+                "b",
+                TableSchema::from_pairs([
+                    ("id", LogicalType::Int64),
+                    ("score", LogicalType::Int64),
+                ]),
+            );
+        let compiled = compile_sql(
+            "SELECT DISTINCT ON (id) a.id AS id, b.score FROM a JOIN b ON a.id = b.id",
+            &cat,
+            &crate::lang::sql::SqlOptions::default(),
+        )
+        .expect("DISTINCT ON (id) should fall through to unique output alias 'id'");
+        assert_eq!(compiled.output_names, vec!["id", "score"]);
+    }
+
+    #[test]
+    fn correlated_select_distinct_order_by_outer_col() {
+        let cat = SqlCatalog::new()
+            .with_table(
+                "outer_t",
+                TableSchema::from_pairs([("outer_col", LogicalType::Int64)]),
+            )
+            .with_table(
+                "inner_t",
+                TableSchema::from_pairs([("val", LogicalType::Int64)]),
+            );
+        let compiled = compile_sql(
+            "SELECT outer_col, (SELECT DISTINCT val FROM inner_t ORDER BY outer_col LIMIT 1) AS x FROM outer_t",
+            &cat,
+            &crate::lang::sql::SqlOptions::default(),
+        )
+        .expect("correlated SELECT DISTINCT ... ORDER BY outer_col should compile");
+        assert_eq!(compiled.output_names, vec!["outer_col", "x"]);
     }
 }

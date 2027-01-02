@@ -226,16 +226,64 @@ impl ValidityBitmap {
         if a.is_none() && b.is_none() {
             return None;
         }
-        let mut bm = Self::with_capacity(a_len + b_len);
-        for (side, len) in [(a, a_len), (b, b_len)] {
-            for i in 0..len {
-                bm.push(match side {
-                    None => default_bit,
-                    Some(v) if i < v.len() => v.is_valid(i),
-                    Some(_) => default_bit,
-                });
+        let total = a_len + b_len;
+        let mut words = vec![0u64; total.div_ceil(64)];
+        let set_fill = |dst: &mut [u64], start: usize, count: usize| {
+            if !default_bit || count == 0 {
+                return;
             }
+            let end = start + count;
+            let (ws, we) = (start >> 6, (end - 1) >> 6);
+            let lo = u64::MAX << (start & 63);
+            let hi = u64::MAX >> ((64 - (end & 63)) & 63);
+            if ws == we {
+                dst[ws] |= lo & hi;
+            } else {
+                dst[ws] |= lo;
+                dst[ws + 1..we].fill(u64::MAX);
+                dst[we] |= hi;
+            }
+        };
+        let mut pos = 0usize;
+        for (side, len) in [(a, a_len), (b, b_len)] {
+            let Some(src) = side else {
+                set_fill(&mut words, pos, len);
+                pos += len;
+                continue;
+            };
+            let take = src.len().min(len);
+            if take > 0 {
+                let shift = pos & 63;
+                let base = pos >> 6;
+                let full_words = take >> 6;
+                let tail_bits = take & 63;
+                if shift == 0 {
+                    words[base..base + full_words].copy_from_slice(&src.words[..full_words]);
+                    if tail_bits != 0 {
+                        let mask = (1u64 << tail_bits) - 1;
+                        words[base + full_words] = src.words[full_words] & mask;
+                    }
+                } else {
+                    for wi in 0..full_words {
+                        let w = src.words[wi];
+                        words[base + wi] |= w << shift;
+                        words[base + wi + 1] |= w >> (64 - shift);
+                    }
+                    if tail_bits != 0 {
+                        let w = src.words[full_words] & ((1u64 << tail_bits) - 1);
+                        words[base + full_words] |= w << shift;
+                        if shift + tail_bits > 64 {
+                            words[base + full_words + 1] |= w >> (64 - shift);
+                        }
+                    }
+                }
+            }
+            if len > take {
+                set_fill(&mut words, pos + take, len - take);
+            }
+            pos += len;
         }
+        let bm = Self { words, len: total };
         let keep = if default_bit {
             !bm.all_are_valid()
         } else {

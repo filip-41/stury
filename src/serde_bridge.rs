@@ -29,7 +29,7 @@ use crate::model::{
 };
 
 /// Default maximum container nesting depth for recursive [`TapeDeserializer`] calls.
-pub(crate) const DEFAULT_TAPE_MAX_DEPTH: usize = 128;
+pub const DEFAULT_TAPE_MAX_DEPTH: usize = 128;
 const MAX_TAPE_RECURSIVE_DEPTH: usize = 256;
 
 /// Error returned by `serde` serialization or deserialization through [`crate::serde_bridge`].
@@ -237,21 +237,13 @@ macro_rules! impl_enum_access {
 
 // 1. Direct zero-DOM JSON Deserializer backed by JsonCursor<'de>
 
-/// Deserializes any `serde::Deserialize<'de>` value directly from UTF-8 JSON bytes (zero DOM).
+/// Deserializes any `serde::Deserialize<'de>` value directly from UTF-8 JSON bytes with options (zero DOM).
 #[cfg(feature = "fmt-json")]
-#[inline]
 pub fn from_json_slice<'de, T: serde::Deserialize<'de>>(
-    bytes: &'de [u8],
-) -> Result<T, BridgeError> {
-    from_json_slice_with_options(bytes, ParseOptions::default())
-}
-/// Deserializes any `serde::Deserialize<'de>` value directly from UTF-8 JSON bytes with options.
-#[cfg(feature = "fmt-json")]
-pub fn from_json_slice_with_options<'de, T: serde::Deserialize<'de>>(
     bytes: &'de [u8],
     opts: ParseOptions,
 ) -> Result<T, BridgeError> {
-    let mut de = JsonDeserializer::with_options(bytes, opts);
+    let mut de = JsonDeserializer::new(bytes, opts);
     if de.cur.is_eof() {
         return Err(ParseError::new(de.cur.pos(), ParseErrorKind::Empty).into());
     }
@@ -272,20 +264,12 @@ pub struct JsonDeserializer<'de> {
 }
 #[cfg(feature = "fmt-json")]
 impl<'de> JsonDeserializer<'de> {
-    /// Creates a new [`JsonDeserializer`] over `src` with default [`ParseOptions`].
+    /// Creates a new [`JsonDeserializer`] over `src` with [`ParseOptions`].
     #[inline]
     #[must_use]
-    pub fn new(src: &'de [u8]) -> Self {
+    pub fn new(src: &'de [u8], opts: ParseOptions) -> Self {
         Self {
-            cur: JsonCursor::new(src),
-        }
-    }
-    /// Creates a new [`JsonDeserializer`] over `src` with custom [`ParseOptions`].
-    #[inline]
-    #[must_use]
-    pub fn with_options(src: &'de [u8], opts: ParseOptions) -> Self {
-        Self {
-            cur: JsonCursor::with_options(src, opts),
+            cur: JsonCursor::new(src, opts),
         }
     }
     /// Returns a reference to the underlying [`JsonCursor`].
@@ -379,6 +363,7 @@ impl<'de> SeqAccess<'de> for JsonAccess<'_, 'de> {
         seed.deserialize(&mut *self.de).map(Some)
     }
 }
+#[cfg(feature = "fmt-json")]
 impl<'de> MapAccess<'de> for JsonAccess<'_, 'de> {
     type Error = BridgeError;
     #[inline]
@@ -435,20 +420,13 @@ impl_enum_access!(JsonEnumAccess<'_, 'de>, |s|
 
 // 2. Multi-format TreeTape Deserializer
 
-/// Deserializes any `serde::Deserialize<'de>` value from the root of a [`TreeTape`].
+/// Deserializes any `serde::Deserialize<'de>` value from node `root` of a [`TreeTape`].
 #[inline]
 pub fn from_tape<'de, T: serde::Deserialize<'de>>(
     tape: &'de TreeTape<'de>,
+    root: usize,
 ) -> Result<T, BridgeError> {
-    from_tape_at(tape, 0)
-}
-/// Deserializes any `serde::Deserialize<'de>` value from node `idx` of a [`TreeTape`].
-#[inline]
-pub fn from_tape_at<'de, T: serde::Deserialize<'de>>(
-    tape: &'de TreeTape<'de>,
-    idx: usize,
-) -> Result<T, BridgeError> {
-    T::deserialize(TapeDeserializer::new(tape, idx))
+    T::deserialize(TapeDeserializer::new(tape, root, DEFAULT_TAPE_MAX_DEPTH))
 }
 
 /// Format-agnostic `serde::Deserializer<'de>` walking a [`TreeTape`] directly.
@@ -461,19 +439,14 @@ pub struct TapeDeserializer<'de> {
 }
 
 impl<'de> TapeDeserializer<'de> {
-    /// Creates a [`TapeDeserializer`] positioned at preorder node index `idx` with default depth cap.
+    /// Creates a [`TapeDeserializer`] positioned at preorder node index `root` with an explicit
+    /// recursion depth cap (clamped to `<= 256`; pass [`DEFAULT_TAPE_MAX_DEPTH`] for the default).
     #[inline]
     #[must_use]
-    pub const fn new(tape: &'de TreeTape<'de>, idx: usize) -> Self {
-        Self::with_max_depth(tape, idx, DEFAULT_TAPE_MAX_DEPTH)
-    }
-    /// Creates a [`TapeDeserializer`] with an explicit recursion depth cap (clamped to `<= 256`).
-    #[inline]
-    #[must_use]
-    pub const fn with_max_depth(tape: &'de TreeTape<'de>, idx: usize, max_depth: usize) -> Self {
+    pub const fn new(tape: &'de TreeTape<'de>, root: usize, max_depth: usize) -> Self {
         Self {
             tape,
-            idx,
+            idx: root,
             depth: 0,
             max_depth: if max_depth > MAX_TAPE_RECURSIVE_DEPTH {
                 MAX_TAPE_RECURSIVE_DEPTH
@@ -995,15 +968,6 @@ pub fn to_writer<T: serde::Serialize + ?Sized, W: FormatWriter + ?Sized>(
     crate::model::write::write_tape_to_writer(&to_tape(val)?, None, writer, out)
         .map_err(|e| msg(&e.to_string()))
 }
-/// Serializes any `serde::Serialize` value into a byte `Vec` using any [`FormatWriter`].
-pub fn to_format_bytes<T: serde::Serialize + ?Sized, W: FormatWriter + ?Sized>(
-    val: &T,
-    writer: &mut W,
-) -> Result<Vec<u8>, BridgeError> {
-    let mut buf = Vec::new();
-    to_writer(val, writer, &mut buf)?;
-    Ok(buf)
-}
 
 /// Format-agnostic `serde::Serializer` emitting directly into a [`TapeBuilder`].
 pub struct TapeSerializer {
@@ -1105,7 +1069,62 @@ fn serialize_value_view<S: serde::Serializer>(
             }
             map.end()
         }
-        VV::BigInt { .. } => s.serialize_unit(),
+        VV::BigInt { neg, limbs } => match limbs {
+            [] => s.serialize_i64(0),
+            &[lo] if !neg => s.serialize_u64(lo),
+            &[lo] if lo <= (i64::MIN as u64) => s.serialize_i64(0i64.wrapping_sub(lo as i64)),
+            &[lo] => s.serialize_i128(-i128::from(lo)),
+            &[lo, hi] if !neg && hi <= (i64::MAX as u64) => {
+                s.serialize_i128(i128::from(lo) | (i128::from(hi) << 64))
+            }
+            &[lo, hi]
+                if neg && (u128::from(lo) | (u128::from(hi) << 64)) <= (i128::MIN as u128) =>
+            {
+                let mag = u128::from(lo) | (u128::from(hi) << 64);
+                s.serialize_i128(0i128.wrapping_sub(mag as i128))
+            }
+            _ => ser_fmt_str(s, |b| {
+                const BASE: u64 = 1_000_000_000;
+                let mut tmp = limbs.to_vec();
+                while let Some(&0) = tmp.last() {
+                    tmp.pop();
+                }
+                if tmp.is_empty() {
+                    b.push('0');
+                    return;
+                }
+                let mut chunks = Vec::new();
+                while !tmp.is_empty() {
+                    let mut rem = 0u128;
+                    for limb in tmp.iter_mut().rev() {
+                        let cur = (rem << 64) | u128::from(*limb);
+                        *limb = (cur / u128::from(BASE)) as u64;
+                        rem = cur % u128::from(BASE);
+                    }
+                    chunks.push(rem as u32);
+                    while let Some(&0) = tmp.last() {
+                        tmp.pop();
+                    }
+                }
+                if neg {
+                    b.push('-');
+                }
+                if let Some(&top) = chunks.last() {
+                    let mut buf = [0u8; 20];
+                    let digits = crate::model::write::format_u64_buf(u64::from(top), &mut buf);
+                    b.push_str(core::str::from_utf8(digits).unwrap());
+                }
+                for &c in chunks.iter().rev().skip(1) {
+                    let mut buf = [b'0'; 9];
+                    let mut v = c;
+                    for slot in buf.iter_mut().rev() {
+                        *slot = b'0' + (v % 10) as u8;
+                        v /= 10;
+                    }
+                    b.push_str(core::str::from_utf8(&buf).unwrap());
+                }
+            }),
+        },
     }
 }
 
@@ -1265,7 +1284,7 @@ mod tests {
         };
 
         let tape = to_tape(&sample).expect("to_tape");
-        let compact = crate::model::typed_model::tape_to_compact_json(&tape);
+        let compact = crate::model::typed_model::tape_node_to_compact_json(&tape, 0);
         assert_eq!(
             compact,
             r#"{"name":"stury","count":-42,"active":true,"tags":["fast","lean"],"meta":{"v":7}}"#
@@ -1281,20 +1300,27 @@ mod tests {
                 },
             )
             .unwrap();
-            let bytes = to_format_bytes(&sample, &mut jw).expect("to_format_bytes JSON");
+            let mut bytes = Vec::new();
+            to_writer(&sample, &mut jw, &mut bytes).expect("to_writer JSON");
             let s = core::str::from_utf8(&bytes).unwrap().trim();
             assert_eq!(s, compact);
-            let parsed = crate::formats::json::build(s.as_bytes()).unwrap();
-            let map: BTreeMap<String, String> = from_tape_at(&parsed, 11).unwrap_or_default();
-            let _ = map;
+            let parsed = crate::formats::json::build(
+                s.as_bytes(),
+                crate::formats::json::ParseOptions::default(),
+            )
+            .unwrap();
+            let map: BTreeMap<String, u32> = from_tape(&parsed, 12).expect("decode meta map");
+            assert_eq!(map.get("v"), Some(&7));
         }
 
         #[cfg(feature = "fmt-yaml")]
         {
-            let mut yw =
-                crate::formats::yaml::YamlWriter::new(crate::model::write::WriteOptions::default())
-                    .unwrap();
-            let bytes = to_format_bytes(&sample, &mut yw).expect("to_format_bytes YAML");
+            let mut yw = crate::formats::yaml::YamlWriter::new(
+                crate::model::write::WriteOptions::default().into(),
+            )
+            .unwrap();
+            let mut bytes = Vec::new();
+            to_writer(&sample, &mut yw, &mut bytes).expect("to_writer YAML");
             let ys = core::str::from_utf8(&bytes).unwrap();
             assert!(ys.contains("name: stury"));
             assert!(ys.contains("count: -42"));
@@ -1304,7 +1330,7 @@ mod tests {
     #[cfg(feature = "fmt-markdown")]
     #[test]
     fn document_option_and_enum_deserialization() {
-        use crate::formats::markdown::{MarkdownOptions, parse_markdown_with_options};
+        use crate::formats::markdown::{MarkdownOptions, parse_markdown};
         use crate::host::NeverCancel;
         use serde::de::{self, EnumAccess, VariantAccess, Visitor};
 
@@ -1344,39 +1370,30 @@ mod tests {
         // Empty Document & comment-only Document -> Option<T> = None, enum = Err.
         for empty_src in [b"".as_slice(), b"<!-- only comment -->\n".as_slice()] {
             let (tape, _) =
-                parse_markdown_with_options(empty_src, &MarkdownOptions::flat(), &NeverCancel)
-                    .unwrap();
-            let opt: Option<BTreeMap<String, String>> =
-                de::Deserialize::deserialize(TapeDeserializer::new(&tape, 0)).unwrap();
+                parse_markdown(empty_src, &MarkdownOptions::flat(), &NeverCancel).unwrap();
+            let opt: Option<BTreeMap<String, String>> = from_tape(&tape, 0).unwrap();
             assert_eq!(opt, None);
-            let en: Result<DocEnum, _> =
-                de::Deserialize::deserialize(TapeDeserializer::new(&tape, 0));
+            let en: Result<DocEnum, _> = from_tape(&tape, 0);
             assert!(en.is_err());
         }
 
         // Single-root Document (`<p>SingleText</p>`) -> Option<String> = Some, enum = SingleText.
         let (single_tape, _) =
-            parse_markdown_with_options(b"SingleText\n", &MarkdownOptions::flat(), &NeverCancel)
-                .unwrap();
-        let opt_s: Option<String> =
-            de::Deserialize::deserialize(TapeDeserializer::new(&single_tape, 0)).unwrap();
+            parse_markdown(b"SingleText\n", &MarkdownOptions::flat(), &NeverCancel).unwrap();
+        let opt_s: Option<String> = from_tape(&single_tape, 0).unwrap();
         assert_eq!(opt_s.as_deref(), Some("SingleText"));
-        let en_s: DocEnum =
-            de::Deserialize::deserialize(TapeDeserializer::new(&single_tape, 0)).unwrap();
+        let en_s: DocEnum = from_tape(&single_tape, 0).unwrap();
         assert_eq!(en_s, DocEnum::SingleText);
 
         // Multi-root Document (`<p>a</p><p>b</p>`) -> Option<BTreeMap> = Some, enum = P(["a", "b"]).
         let (multi_tape, _) =
-            parse_markdown_with_options(b"a\n\nb\n", &MarkdownOptions::flat(), &NeverCancel)
-                .unwrap();
-        let opt_m: Option<BTreeMap<String, Vec<String>>> =
-            de::Deserialize::deserialize(TapeDeserializer::new(&multi_tape, 0)).unwrap();
+            parse_markdown(b"a\n\nb\n", &MarkdownOptions::flat(), &NeverCancel).unwrap();
+        let opt_m: Option<BTreeMap<String, Vec<String>>> = from_tape(&multi_tape, 0).unwrap();
         assert_eq!(
             opt_m.as_ref().and_then(|m| m.get("p")).map(Vec::as_slice),
             Some(&[String::from("a"), String::from("b")][..])
         );
-        let en_m: DocEnum =
-            de::Deserialize::deserialize(TapeDeserializer::new(&multi_tape, 0)).unwrap();
+        let en_m: DocEnum = from_tape(&multi_tape, 0).unwrap();
         assert_eq!(
             en_m,
             DocEnum::P(alloc::vec![String::from("a"), String::from("b")])
@@ -1395,8 +1412,8 @@ mod tests {
                 sink.on_typed_scalar(regs, val.to_bits(), 0, NodeKind::Float, NodeRole::Value, 0);
             sink.finish_regs(regs);
             let tape = sink.finish(0).unwrap();
-            let got64: f64 = de::Deserialize::deserialize(TapeDeserializer::new(&tape, 0)).unwrap();
-            let got32: f32 = de::Deserialize::deserialize(TapeDeserializer::new(&tape, 0)).unwrap();
+            let got64: f64 = from_tape(&tape, 0).unwrap();
+            let got32: f32 = from_tape(&tape, 0).unwrap();
             if val.is_nan() {
                 assert!(got64.is_nan());
                 assert!(got32.is_nan());
@@ -1412,16 +1429,16 @@ mod tests {
         let (regs, _) = sink.on_scalar(regs, 0, 5, NodeKind::Number, NodeRole::Value, 0);
         sink.finish_regs(regs);
         let tape = sink.finish(5).unwrap();
-        assert!(<f64 as de::Deserialize>::deserialize(TapeDeserializer::new(&tape, 0)).is_err());
-        assert!(<f32 as de::Deserialize>::deserialize(TapeDeserializer::new(&tape, 0)).is_err());
+        assert!(from_tape::<f64>(&tape, 0).is_err());
+        assert!(from_tape::<f32>(&tape, 0).is_err());
     }
 
     #[cfg(all(feature = "derive", feature = "fmt-json"))]
     mod derive_typed_model_tests {
         use crate::formats::json::JsonWriter;
         use crate::model::typed_model::{
-            DumpOptions, IssueList, SturyModel, ValidationIssue, filter_and_redact_tape,
-            tape_to_compact_json,
+            DumpOptions, SturyModel, ValidationIssue, filter_and_redact_tape,
+            tape_node_to_compact_json,
         };
         use crate::model::write::WriteOptions;
         use alloc::string::String;
@@ -1433,7 +1450,7 @@ mod tests {
             8080
         }
 
-        fn check_user_invariants(u: &User, issues: &mut IssueList) {
+        fn check_user_invariants(u: &User, issues: &mut Vec<ValidationIssue>) {
             if u.name == "admin" && u.age < 21 {
                 issues.push(ValidationIssue::new(
                     "/age",
@@ -1606,12 +1623,16 @@ mod tests {
                 "password": "p",
                 "auth": {"token": "t", "scope": "all"}
             }"#;
-            let tape = crate::formats::json::build(json_src).unwrap();
+            let tape = crate::formats::json::build(
+                json_src,
+                crate::formats::json::ParseOptions::default(),
+            )
+            .unwrap();
             let u = User::load_validated_tape(&tape).expect("load_validated_tape JSON");
             assert_eq!(u.name, "grace_9");
             assert_eq!(u.port, 8080);
 
-            let red = tape_to_compact_json(
+            let red = tape_node_to_compact_json(
                 &filter_and_redact_tape(
                     &tape,
                     &DumpOptions {
@@ -1624,19 +1645,28 @@ mod tests {
                     &[],
                 )
                 .unwrap(),
+                0,
             );
             assert!(!red.contains("nickname"));
             assert!(red.contains(r#""password":"***""#));
             assert!(red.contains(r#""token":"***""#));
 
             let bytes = crate::formats::json::to_json_vec(&u);
-            let back: User = crate::formats::json::from_json_slice(&bytes).unwrap();
+            let back: User = crate::formats::json::from_json_slice(
+                &bytes,
+                crate::formats::json::ParseOptions::default(),
+            )
+            .unwrap();
             assert_eq!(back, u);
 
             #[cfg(feature = "fmt-yaml")]
             {
                 let yaml_src = b"name: grace_9\nemail: grace@navy.mil\nid: 550e8400-e29b-41d4-a716-446655440000\nip: 10.1.2.3\nage: 42\nscore: 88.5\ntags:\n  - cobol\n  - compiler\npassword: p\nauth:\n  token: t\n  scope: all\n";
-                let ytape = crate::formats::yaml::parse_yaml_to_tape(yaml_src).unwrap();
+                let ytape = crate::formats::yaml::parse_yaml_to_tape(
+                    yaml_src,
+                    crate::formats::yaml::YamlReadOptions::for_source_len((yaml_src).len()),
+                )
+                .unwrap();
                 let yu = User::load_validated_tape(&ytape).expect("load_validated_tape YAML");
                 assert_eq!(yu, u);
             }
@@ -1644,7 +1674,11 @@ mod tests {
             #[cfg(feature = "fmt-config")]
             {
                 let toml_src = b"name = \"grace_9\"\nemail = \"grace@navy.mil\"\nid = \"550e8400-e29b-41d4-a716-446655440000\"\nip = \"10.1.2.3\"\nage = 42\nscore = 88.5\ntags = [\"cobol\", \"compiler\"]\npassword = \"p\"\n[auth]\ntoken = \"t\"\nscope = \"all\"\n";
-                let ttape = crate::formats::toml::parse_toml_tape(toml_src).unwrap();
+                let ttape = crate::formats::toml::parse_toml_tape(
+                    toml_src,
+                    &crate::formats::toml::TomlParseOptions::default(),
+                )
+                .unwrap();
                 let tu = User::load_validated_tape(&ttape).expect("load_validated_tape TOML");
                 assert_eq!(tu, u);
             }

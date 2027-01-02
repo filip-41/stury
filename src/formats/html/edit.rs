@@ -20,7 +20,7 @@ use super::atoms::{
     canon_tag_name, html_start_ns, is_font_breakout_attr, is_html_integration_encoding,
     is_mathml_text_integration_point, is_special_foreign, is_svg_html_integration, meta,
 };
-use super::tokenizer::{is_html_ws, is_script_delim_tag, is_tag_delimiter};
+use super::tokenizer::{is_html_ws, is_tag_delimiter};
 use super::write::{is_valid_html_attr_name, is_valid_html_tag_name};
 use super::{HtmlParseOptions, parse_html};
 use crate::model::html_entities::decode_attr_entities;
@@ -96,7 +96,7 @@ pub enum AttrQuote {
 
 /// Source byte spans for a single parsed HTML start-tag attribute.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct HtmlAttrSpan {
+pub(crate) struct HtmlAttrSpan {
     /// Start byte offset of leading separator whitespace preceding the attribute name.
     pub ws_start: usize,
     /// Raw attribute name bytes in source.
@@ -115,7 +115,7 @@ pub struct HtmlAttrSpan {
 
 /// Source byte-span summary for a parsed HTML element.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct HtmlElementSpan {
+pub(crate) struct HtmlElementSpan {
     /// Element handle.
     pub id: HtmlNodeId,
     /// Parent node handle (`Some(HtmlNodeId::DOCUMENT)` for top-level elements).
@@ -324,25 +324,15 @@ fn find_rawtext_end(
             break;
         };
         pos += off;
-        if bytes[pos] == b'-' {
-            if bytes[pos..].starts_with(b"-->") {
-                (esc, dbl) = (false, false);
-                pos += 3;
-            } else {
-                pos += 1;
-            }
-            continue;
-        }
         let rem = &bytes[pos..];
-        if is_script && !esc && rem.starts_with(b"<!--") {
-            let j = 4 + rem[4..].iter().take_while(|&&b| b == b'-').count();
-            esc = rem.get(j) != Some(&b'>');
-            pos += j + usize::from(!esc);
+        if is_script
+            && let Some(adv) = super::tokenizer::step_script_escape(rem, &mut esc, &mut dbl)
+        {
+            pos += adv;
             continue;
         }
-        if is_script && esc && is_script_delim_tag(rem, dbl) {
-            pos += 7 + usize::from(dbl);
-            dbl = !dbl;
+        if bytes[pos] == b'-' {
+            pos += 1;
             continue;
         }
         if !dbl
@@ -749,11 +739,21 @@ impl<'a> SpanParser<'a> {
     fn scan_start_tag(&mut self, lt: usize) -> Result<(), HtmlEditError> {
         let name_lo = lt + 1;
         let name_hi = self.scan_tag_name_end(name_lo);
-        let lower_name: Vec<u8> = self.src[name_lo..name_hi]
-            .iter()
-            .map(u8::to_ascii_lowercase)
-            .collect();
-        let atom = TagAtom::from_lower(&lower_name);
+        let raw_name = &self.src[name_lo..name_hi];
+        let mut stack_low = [0u8; 32];
+        let heap_low;
+        let lower_name: &[u8] = if !raw_name.iter().any(u8::is_ascii_uppercase) {
+            raw_name
+        } else if raw_name.len() <= stack_low.len() {
+            for (d, &b) in stack_low[..raw_name.len()].iter_mut().zip(raw_name) {
+                *d = b.to_ascii_lowercase();
+            }
+            &stack_low[..raw_name.len()]
+        } else {
+            heap_low = raw_name.to_ascii_lowercase();
+            &heap_low
+        };
+        let atom = TagAtom::from_lower(lower_name);
 
         let mut attrs = Vec::new();
         self.pos = name_hi;
@@ -852,7 +852,7 @@ impl<'a> SpanParser<'a> {
             kind: EditNodeKind::Source(SourceElem {
                 ns,
                 atom,
-                canon_name: canon_tag_name(ns, &lower_name),
+                canon_name: canon_tag_name(ns, lower_name),
                 start_tag: ByteSpan::new(lt, start_tag_hi),
                 tag_name: ByteSpan::new(name_lo, name_hi),
                 close_delim_len,
@@ -876,7 +876,7 @@ impl<'a> SpanParser<'a> {
             return Ok(());
         }
         if is_rawtext_tag(ns, atom) || is_rcdata_tag(ns, atom) {
-            self.scan_rawtext_body(id, &lower_name, atom == TagAtom::Script);
+            self.scan_rawtext_body(id, lower_name, atom == TagAtom::Script);
             return Ok(());
         }
         self.stack.push(OpenFrame {
@@ -1170,13 +1170,8 @@ pub struct HtmlEditor {
 }
 
 impl HtmlEditor {
-    /// Parses UTF-8 HTML5 bytes into a lossless [`HtmlEditor`] using default [`HtmlParseOptions`].
-    pub fn parse(src: &[u8]) -> Result<Self, HtmlEditError> {
-        Self::parse_with_options(src, &HtmlParseOptions::default())
-    }
-
-    /// Parses UTF-8 HTML5 bytes with explicit [`HtmlParseOptions`].
-    pub fn parse_with_options(src: &[u8], opts: &HtmlParseOptions) -> Result<Self, HtmlEditError> {
+    /// Parses UTF-8 HTML5 bytes into a lossless [`HtmlEditor`] with [`HtmlParseOptions`].
+    pub fn parse(src: &[u8], opts: &HtmlParseOptions) -> Result<Self, HtmlEditError> {
         Self::from_utf8_vec_with_options(src.to_vec(), opts)
     }
 
@@ -2059,11 +2054,6 @@ impl HtmlEditor {
         Ok(HtmlCommitResult { bytes, splices })
     }
 
-    /// Commits pending edits and returns only the final UTF-8 bytes.
-    pub fn commit_bytes(&self) -> Result<Vec<u8>, HtmlEditError> {
-        self.commit().map(|r| r.bytes)
-    }
-
     /// Commits pending edits and verifies splice integrity plus valid HTML5 re-parse.
     pub fn commit_verified(&self) -> Result<HtmlCommitResult, HtmlEditError> {
         let res = self.commit()?;
@@ -2077,7 +2067,8 @@ impl HtmlEditor {
         if apply_splices(&self.src, &res.splices) != res.bytes {
             return Err(HtmlEditError::VerificationFailed);
         }
-        let _ = parse_html(&res.bytes).map_err(|_| HtmlEditError::VerificationFailed)?;
+        let _ = parse_html(&res.bytes, &HtmlParseOptions::default())
+            .map_err(|_| HtmlEditError::VerificationFailed)?;
         Ok(res)
     }
 
@@ -2362,8 +2353,28 @@ fn attr_name_matches(ns: Namespace, existing: &[u8], query: &[u8]) -> bool {
     if ns == Namespace::Html {
         return false;
     }
-    let e_low: Vec<u8> = existing.iter().map(u8::to_ascii_lowercase).collect();
-    let q_low: Vec<u8> = query.iter().map(u8::to_ascii_lowercase).collect();
+    let mut e_stack = [0u8; 32];
+    let e_heap;
+    let e_low: &[u8] = if existing.len() <= e_stack.len() {
+        for (d, &b) in e_stack[..existing.len()].iter_mut().zip(existing) {
+            *d = b.to_ascii_lowercase();
+        }
+        &e_stack[..existing.len()]
+    } else {
+        e_heap = existing.to_ascii_lowercase();
+        &e_heap
+    };
+    let mut q_stack = [0u8; 32];
+    let q_heap;
+    let q_low: &[u8] = if query.len() <= q_stack.len() {
+        for (d, &b) in q_stack[..query.len()].iter_mut().zip(query) {
+            *d = b.to_ascii_lowercase();
+        }
+        &q_stack[..query.len()]
+    } else {
+        q_heap = query.to_ascii_lowercase();
+        &q_heap
+    };
     let adj = |low: &[u8]| match ns {
         Namespace::Svg => {
             adjust_svg_attr_name(low).or_else(|| adjust_foreign_attr(low).map(|(n, _)| n))
@@ -2373,8 +2384,8 @@ fn attr_name_matches(ns: Namespace, existing: &[u8], query: &[u8]) -> bool {
         }
         Namespace::Html => None,
     };
-    adj(&e_low).is_some_and(|a| a.as_bytes() == query)
-        || adj(&q_low).is_some_and(|a| a.as_bytes() == existing)
+    adj(e_low).is_some_and(|a| a.as_bytes() == query)
+        || adj(q_low).is_some_and(|a| a.as_bytes() == existing)
 }
 
 fn normalize_and_apply_splices(
@@ -2463,7 +2474,11 @@ mod tests {
     use super::*;
 
     fn parse_ed(html: &str) -> HtmlEditor {
-        HtmlEditor::parse(html.as_bytes()).expect("parse")
+        HtmlEditor::parse(
+            html.as_bytes(),
+            &crate::formats::html::HtmlParseOptions::default(),
+        )
+        .expect("parse")
     }
 
     fn first_tag(ed: &HtmlEditor, tag: &str) -> HtmlNodeId {
@@ -2535,7 +2550,7 @@ mod tests {
         let mut ed = parse_ed(r#"<a class="x"href="/old">go</a>"#);
         ed.remove_attribute(first_tag(&ed, "a"), "class").unwrap();
         assert_eq!(
-            String::from_utf8(ed.commit_bytes().unwrap()).unwrap(),
+            String::from_utf8(ed.commit().unwrap().bytes).unwrap(),
             r#"<a href="/old">go</a>"#
         );
     }

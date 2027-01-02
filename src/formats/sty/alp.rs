@@ -327,20 +327,22 @@ fn find_alprd_params(sample_bits: &[u64]) -> (u8, u8, u8, [u16; RD_MAX_DICT]) {
     if sample_bits.is_empty() {
         return (best_r, best_l, best_d, best_dict);
     }
-    let mut counts: Vec<(u16, usize)> = Vec::with_capacity(VEC_SAMPLE_SIZE);
+    let mut counts: [(u16, usize); VEC_SAMPLE_SIZE] = [(0, 0); VEC_SAMPLE_SIZE];
     for r in 48u8..64u8 {
-        counts.clear();
+        let mut n_counts = 0usize;
         for &b in sample_bits {
             let left = (b >> r) as u16;
-            if let Some(e) = counts.iter_mut().find(|(k, _)| *k == left) {
+            if let Some(e) = counts[..n_counts].iter_mut().find(|(k, _)| *k == left) {
                 e.1 += 1;
             } else {
-                counts.push((left, 1));
+                counts[n_counts] = (left, 1);
+                n_counts += 1;
             }
         }
-        counts.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let active = &mut counts[..n_counts];
+        active.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         let mut covered = 0usize;
-        for (idx, &(_, cnt)) in counts.iter().take(RD_MAX_DICT).enumerate() {
+        for (idx, &(_, cnt)) in active.iter().take(RD_MAX_DICT).enumerate() {
             covered += cnt;
             let (ds, lbw) = ((idx + 1) as u8, bit_width_u32(idx as u32));
             let cost = sample_bits.len() * (usize::from(lbw) + usize::from(r))
@@ -348,7 +350,7 @@ fn find_alprd_params(sample_bits: &[u64]) -> (u8, u8, u8, [u16; RD_MAX_DICT]) {
             if cost < best_cost {
                 (best_cost, best_r, best_l, best_d, best_dict) =
                     (cost, r, lbw, ds, [0u16; RD_MAX_DICT]);
-                for (j, &(k, _)) in counts.iter().take(ds as usize).enumerate() {
+                for (j, &(k, _)) in active.iter().take(ds as usize).enumerate() {
                     best_dict[j] = k;
                 }
             }
@@ -371,12 +373,11 @@ pub(crate) fn encode_alprd_f64(values: &[f64], out: &mut Vec<u8>) -> Result<(), 
 
     let (active_dict, right_mask) = (&left_dict[..usize::from(dict_size)], (1u64 << r) - 1);
     let (mut left_idx, mut right_parts) = ([0u32; ALP_VECTOR_SIZE], [0u64; ALP_VECTOR_SIZE]);
-    let (mut exc_left, mut exc_pos) = (Vec::<u16>::new(), Vec::<u16>::new());
+    let (mut exc_left, mut exc_pos) = ([0u16; ALP_VECTOR_SIZE], [0u16; ALP_VECTOR_SIZE]);
 
     for chunk in values.chunks(ALP_VECTOR_SIZE) {
         let n = chunk.len();
-        exc_left.clear();
-        exc_pos.clear();
+        let mut n_exc = 0usize;
         for (i, &v) in chunk.iter().enumerate() {
             let bits = v.to_bits();
             let left = (bits >> r) as u16;
@@ -385,29 +386,30 @@ pub(crate) fn encode_alprd_f64(values: &[f64], out: &mut Vec<u8>) -> Result<(), 
                 left_idx[i] = pos as u32;
             } else {
                 left_idx[i] = 0;
-                exc_left.push(left);
-                exc_pos.push(i as u16);
+                exc_left[n_exc] = left;
+                exc_pos[n_exc] = i as u16;
+                n_exc += 1;
             }
         }
         let g = n.div_ceil(32);
         let comp = align_up_usize(g * 4 * usize::from(l), 8)?
             + align_up_usize(g * 4 * usize::from(r), 8)?
-            + align_up_usize(exc_left.len() * 4, 8)?;
+            + align_up_usize(n_exc * 4, 8)?;
         if comp >= align_up_usize(n * 8, 8)? {
             push_le!(out, ALPRD_RAW_FALLBACK_EXC, n as u16, 0u32);
             chunk.iter().for_each(|&v| push_le!(out, v.to_bits()));
             pad_to_align(out, 8)?;
             continue;
         }
-        push_le!(out, exc_left.len() as u16, n as u16, 0u32);
+        push_le!(out, n_exc as u16, n as u16, 0u32);
         if l > 0 {
             pack_u32_groups(&left_idx[..n], l, out)?;
             pad_to_align(out, 8)?;
         }
         pack_u64_groups(&right_parts[..n], r, out)?;
         pad_to_align(out, 8)?;
-        exc_left.iter().for_each(|&lv| push_le!(out, lv));
-        exc_pos.iter().for_each(|&p| push_le!(out, p));
+        exc_left[..n_exc].iter().for_each(|&lv| push_le!(out, lv));
+        exc_pos[..n_exc].iter().for_each(|&p| push_le!(out, p));
         pad_to_align(out, 8)?;
     }
     Ok(())

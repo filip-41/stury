@@ -1,4 +1,4 @@
-//! Aligned terminal table renderer (`--table` / `--to table`) with Unicode/ASCII borders,
+//! Aligned terminal table renderer (`--to table`) with Unicode/ASCII borders,
 //! zero-dep CJK/emoji display width, right-aligned numbers, dimmed `null`, `COLUMNS` width
 //! clamping, and bounded 256-row width sampling with streaming tail.
 
@@ -144,7 +144,7 @@ fn format_cell(v: &ScalarValue) -> Cell {
         ScalarValue::Float64(_) => cell("null".into(), CellKind::Null),
         ScalarValue::Decimal128 { value, scale, .. } => {
             let mut s = String::new();
-            stury::model::write::format_decimal128(*value, *scale, &mut s);
+            stury::model::write::write_decimal128_bytes(*value, *scale, &mut s);
             cell(s, CellKind::Number)
         }
         ScalarValue::Utf8(s) => cell(s.replace('\n', "\\n").replace('\r', "\\r"), CellKind::Text),

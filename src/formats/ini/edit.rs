@@ -11,8 +11,7 @@ use super::write::{fmt_ini_f64_body, fmt_ini_str_body, is_valid_ini_name};
 use super::{IniCstAdapter, root_value_node};
 use crate::model::TreeTape;
 use crate::model::cst::driver::{
-    CstEditDriver, DeleteOutcome, EditStep, FactEdit, FactSelector, InsertSpec, Position,
-    ValueSpec, impl_kv_cst_adapter,
+    CstEditDriver, DeleteOutcome, EditStep, FactEdit, FactSelector, InsertSpec, Position, ValueSpec,
 };
 use crate::model::cst::editor::{BatchEditor, TapeProvenance};
 use crate::model::cst::helpers::{
@@ -23,7 +22,7 @@ use crate::model::cst::helpers::{
     resolve_entry_by_kind, resolve_member_scalar_val, slot_idx_where, splice_reordered_slots,
     synth_tok, transfer_file_prefix, unwrap_kv_comment_entry,
 };
-use crate::model::cst::layout::{EditError as EE, EditError};
+use crate::model::cst::layout::EditError as EE;
 use crate::model::cst::source::SourceBuf;
 use crate::model::cst::tree::{ChildId, CstTree, NodeId, TokenId, token_flags as TF};
 use crate::model::cst::trivia::{CommentPolicy, CommentStyle};
@@ -101,7 +100,7 @@ fn format_ini_scalar(value: &ValueSpec, old_flags: u8) -> Result<(TK, u8, Vec<u8
             }
             let (tree, _, vt, tk, fl) = probe_kv_raw(
                 (b"k = ", raw, b"\nz = 1\n"),
-                super::parse_ini_cst,
+                |s| super::parse_ini_cst(s, super::IniOptions::default()),
                 root_value_node,
                 2,
                 member_val_node,
@@ -195,14 +194,12 @@ fn mutate_comment(
     })
 }
 
-impl_kv_cst_adapter!(IniCstAdapter, move_node);
-
 impl CstEditDriver for IniCstAdapter {
     ini_fns! {
-        fn parse(&self, src: SourceBuf) -> Result<CstTree, EE> { super::parse_ini_cst_with_options(src, self.options()) }
+        fn parse(&self, src: SourceBuf) -> Result<CstTree, EE> { super::parse_ini_cst(src, self.options()) }
         fn validate_bytes(&self, bytes: &[u8]) -> Result<(), EE> { super::validate_with_options(bytes, self.options()) }
-        fn project_tape<'t>(&self, tree: &'t CstTree) -> Result<(TreeTape<'t>, Option<TreeFacts>, Vec<TapeProvenance>), EE> { super::project_ini_tape_with_options(tree, self.options()) }
-        fn project_tape_all_keys<'t>(&self, tree: &'t CstTree) -> Result<(TreeTape<'t>, Option<TreeFacts>, Vec<TapeProvenance>), EE> { let mut opts = self.options(); opts.duplicates = crate::model::format::Duplicates::All; super::project_ini_tape_with_options(tree, opts) }
+        fn project_tape<'t>(&self, tree: &'t CstTree) -> Result<(TreeTape<'t>, Option<TreeFacts>, Vec<TapeProvenance>), EE> { super::project_ini_tape(tree, self.options()) }
+        fn project_tape_all_keys<'t>(&self, tree: &'t CstTree) -> Result<(TreeTape<'t>, Option<TreeFacts>, Vec<TapeProvenance>), EE> { let mut opts = self.options(); opts.duplicates = crate::model::format::Duplicates::All; super::project_ini_tape(tree, opts) }
         fn root_value_node(&self, tree: &CstTree) -> Option<NodeId> { root_value_node(tree) }
         fn delete_fact(&self, tree: &mut CstTree, target: ChildId, selector: FactSelector) -> Result<(), EE> { mutate_comment(tree, target, selector, None) }
         fn set_fact(&self, tree: &mut CstTree, target: ChildId, fact: FactEdit) -> Result<(), EE> { kv_set_fact(tree, target, fact, true, mutate_comment) }

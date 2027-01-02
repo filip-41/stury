@@ -2,9 +2,9 @@
 //! stacks, zero-copy `Cow` scalar decoding, small-mapping linear dedup, alias/merge-key
 //! resolution, cycle detection, and byte-weighted expansion budgets.
 //!
-//! Both the lossless CST projector (`project_yaml_document_tape_with_limits`) and the zero-CST
+//! Both the lossless CST projector (`project_yaml_document_tape`) and the zero-CST
 //! fast path ([`parse_yaml_to_tape`], [`for_each_yaml_doc_tape`],
-//! [`super::validate_yaml_with_opts`]) share one monomorphized [`Projector`] state machine
+//! [`super::validate`]) share one monomorphized [`Projector`] state machine
 //! parameterized by [`YamlBackend`].
 
 #![forbid(unsafe_code)]
@@ -20,8 +20,6 @@ use alloc::vec::Vec;
 
 #[cfg(test)]
 use super::parse::DEFAULT_YAML_MAX_DEPTH;
-#[cfg(feature = "cst")]
-use super::parse::parse_tag_directive;
 use super::parse::{
     FastProps, MAX_TAG_HANDLES_PER_DOC, MAX_TAG_PREFIX_BYTES, YamlModePolicy,
     check_yaml_input_bytes, parse_yaml_with_policy_offset, record_fast_tag_directive,
@@ -199,6 +197,7 @@ impl YamlReadOptions {
         }
     }
 
+    /// Default options sized for `src_len` bytes with explicit `max_depth`.
     #[inline]
     #[must_use]
     pub fn with_depth(src_len: usize, max_depth: usize) -> Self {
@@ -208,90 +207,17 @@ impl YamlReadOptions {
     }
 }
 
-#[cfg(feature = "cst")]
-pub fn project_yaml_tape(
-    tree: &CstTree,
-) -> Result<(TreeTape<'_>, Option<TreeFacts>, Vec<TapeProvenance>), EE> {
-    project_yaml_document_tape_with_opts(
-        tree,
-        0,
-        YamlReadOptions::for_source_len(tree.source().len()),
-    )
+impl Default for YamlReadOptions {
+    #[inline]
+    fn default() -> Self {
+        Self::for_source_len(0)
+    }
 }
 
-#[cfg(feature = "cst")]
-pub fn project_yaml_tape_with_policy(
-    tree: &CstTree,
-    dup_policy: DuplicateKeyPolicy,
-) -> Result<(TreeTape<'_>, Option<TreeFacts>, Vec<TapeProvenance>), EE> {
-    project_yaml_document_tape(tree, 0, dup_policy)
-}
-
+/// Projects document `doc_index` of a YAML [`CstTree`] into a zero-copy [`TreeTape`], optional
+/// [`TreeFacts`], and [`TapeProvenance`] map under [`YamlReadOptions`].
 #[cfg(feature = "cst")]
 pub fn project_yaml_document_tape(
-    tree: &CstTree,
-    doc_index: usize,
-    dup_policy: DuplicateKeyPolicy,
-) -> Result<(TreeTape<'_>, Option<TreeFacts>, Vec<TapeProvenance>), EE> {
-    let mut o = YamlReadOptions::for_source_len(tree.source().len());
-    o.dup_policy = dup_policy;
-    project_yaml_document_tape_with_opts(tree, doc_index, o)
-}
-
-#[cfg(feature = "cst")]
-pub fn project_yaml_document_tape_with_limits(
-    tree: &CstTree,
-    doc_index: usize,
-    dup_policy: DuplicateKeyPolicy,
-    limits: YamlProjectionLimits,
-) -> Result<(TreeTape<'_>, Option<TreeFacts>, Vec<TapeProvenance>), EE> {
-    project_yaml_document_tape_with_limits_and_schema(
-        tree,
-        doc_index,
-        dup_policy,
-        limits,
-        YamlSchema::Core,
-    )
-}
-
-#[cfg(feature = "cst")]
-pub fn project_yaml_document_tape_with_schema(
-    tree: &CstTree,
-    doc_index: usize,
-    dup_policy: DuplicateKeyPolicy,
-    schema: YamlSchema,
-) -> Result<(TreeTape<'_>, Option<TreeFacts>, Vec<TapeProvenance>), EE> {
-    project_yaml_document_tape_with_limits_and_schema(
-        tree,
-        doc_index,
-        dup_policy,
-        YamlProjectionLimits::for_source_len(tree.source().len()),
-        schema,
-    )
-}
-
-#[cfg(feature = "cst")]
-pub fn project_yaml_document_tape_with_limits_and_schema(
-    tree: &CstTree,
-    doc_index: usize,
-    dup_policy: DuplicateKeyPolicy,
-    limits: YamlProjectionLimits,
-    schema: YamlSchema,
-) -> Result<(TreeTape<'_>, Option<TreeFacts>, Vec<TapeProvenance>), EE> {
-    project_yaml_document_tape_with_opts(
-        tree,
-        doc_index,
-        YamlReadOptions {
-            dup_policy,
-            limits,
-            schema,
-            seed: DEFAULT_YAML_SEED,
-        },
-    )
-}
-
-#[cfg(feature = "cst")]
-pub fn project_yaml_document_tape_with_opts(
     tree: &CstTree,
     doc_index: usize,
     opts: YamlReadOptions,
@@ -300,8 +226,13 @@ pub fn project_yaml_document_tape_with_opts(
         dup_policy,
         limits,
         schema,
-        ..
+        seed,
     } = opts;
+    let seed = if seed != DEFAULT_YAML_SEED {
+        seed
+    } else {
+        tree.index_seed()
+    };
     let docs = document_nodes(tree);
     let doc_nid = *docs.get(doc_index).ok_or(EE::NotFound)?;
     let root_val = document_value_node(tree, doc_nid).ok_or(EE::InvalidTarget)?;
@@ -324,24 +255,26 @@ pub fn project_yaml_document_tape_with_opts(
             .as_node()
             .filter(|&n| tree.is_kind(n, SK::YAML_DIRECTIVE))
             .and_then(|n| tree.first_token(n))
-            && let Ok(text) = core::str::from_utf8(tree.token_bytes(tid))
-            && let Some((handle, pfx)) = parse_tag_directive(text, limits.max_tag_prefix_bytes)?
         {
-            if tag_handles.len() >= limits.max_tag_handles {
-                return Err(EE::Limit(CstLimitError::NodeLimitExceeded));
-            }
-            if tag_handles.insert(handle, pfx).is_some() {
-                return Err(EE::SyntaxError);
-            }
+            let tb = tree.token_bytes(tid);
+            record_fast_tag_directive(
+                tb,
+                0,
+                tb.len(),
+                &mut tag_handles,
+                limits.max_tag_handles,
+                limits.max_tag_prefix_bytes,
+            )?;
         }
     }
     let mut backend = CstBackend {
         tree,
         root_val,
-        facts: TreeFacts::with_seed(tree.index_seed()),
+        facts: TreeFacts::with_seed(seed),
         prov: Vec::with_capacity(tree.nodes().len()),
         anchor_timeline: None,
         tag_handles,
+        seed,
     };
     backend.record_child_token_comments(doc_nid, 0);
     if doc_index + 1 == docs.len()
@@ -1169,7 +1102,7 @@ impl<'a, B: YamlBackend<'a>, S: DemandSink> Projector<'a, B, S> {
     ///
     /// Duplicate mapping keys inside unemitted subtrees (shadowed direct/inline-merge values
     /// and complex keys) are intentionally not checked here, keeping behavior consistent
-    /// across `parse_yaml_to_tape`, `validate_yaml`, and CST projection.
+    /// across `parse_yaml_to_tape`, `validate`, and CST projection.
     fn validate_subtree_tags_and_aliases(
         &mut self,
         root: u32,
@@ -1203,7 +1136,7 @@ impl<'a, B: YamlBackend<'a>, S: DemandSink> Projector<'a, B, S> {
                     ProjKind::Seq => {
                         let next_depth = depth.saturating_add(1);
                         if next_depth > self.limits.max_depth {
-                            return Err(EE::Limit(CstLimitError::NodeLimitExceeded));
+                            return Err(EE::Limit(B::DEPTH_ERR));
                         }
                         self.resolve_tag(nid)?;
                         if charge_expanded {
@@ -1222,7 +1155,7 @@ impl<'a, B: YamlBackend<'a>, S: DemandSink> Projector<'a, B, S> {
                     ProjKind::Map => {
                         let next_depth = depth.saturating_add(1);
                         if next_depth > self.limits.max_depth {
-                            return Err(EE::Limit(CstLimitError::NodeLimitExceeded));
+                            return Err(EE::Limit(B::DEPTH_ERR));
                         }
                         self.resolve_tag(nid)?;
                         let rem = if charge_expanded {
@@ -1779,6 +1712,7 @@ struct CstBackend<'a> {
     prov: Vec<TapeProvenance>,
     anchor_timeline: Option<AnchorTimeline<'a>>,
     tag_handles: BTreeMap<&'a str, &'a str>,
+    seed: u64,
 }
 
 #[cfg(feature = "cst")]
@@ -1880,7 +1814,7 @@ impl<'a> YamlBackend<'a> for CstBackend<'a> {
     }
     #[inline]
     fn hash_seed(&self) -> u64 {
-        mix64(self.tree.index_seed() ^ (self.tree.source().len() as u64))
+        mix64(self.seed ^ (self.tree.source().len() as u64))
     }
     #[inline]
     fn root_node(&self) -> Result<u32, EE> {
@@ -3613,43 +3547,8 @@ impl<'a: 'f, 'f> YamlModePolicy for DirectTapePolicy<'a, 'f> {
 
 /// Parses the first document of a YAML input directly into a zero-copy [`TreeTape`] using
 /// [`YamlReadOptions`], validating any trailing documents in the stream.
-pub fn parse_yaml_to_tape_with_opts<'a>(
-    src: &'a [u8],
-    opts: YamlReadOptions,
-) -> Result<TreeTape<'a>, EE> {
+pub fn parse_yaml_to_tape<'a>(src: &'a [u8], opts: YamlReadOptions) -> Result<TreeTape<'a>, EE> {
     parse_yaml_to_tape_offset(src, opts).map_err(|e| e.err)
-}
-
-pub fn parse_yaml_to_tape(src: &[u8]) -> Result<TreeTape<'_>, EE> {
-    parse_yaml_to_tape_with_opts(src, YamlReadOptions::for_source_len(src.len()))
-}
-
-pub fn parse_yaml_to_tape_with_schema<'a>(
-    src: &'a [u8],
-    max_depth: usize,
-    dup_policy: DuplicateKeyPolicy,
-    schema: YamlSchema,
-) -> Result<TreeTape<'a>, EE> {
-    parse_yaml_to_tape_with_schema_and_seed_offset(
-        src,
-        max_depth,
-        dup_policy,
-        schema,
-        DEFAULT_YAML_SEED,
-    )
-    .map_err(|e| e.err)
-}
-
-pub(crate) fn parse_yaml_to_tape_with_schema_and_seed_offset<'a>(
-    src: &'a [u8],
-    max_depth: usize,
-    dup_policy: DuplicateKeyPolicy,
-    schema: YamlSchema,
-    seed: u64,
-) -> Result<TreeTape<'a>, YamlErrorInfo> {
-    let mut opts = YamlReadOptions::with_depth(src.len(), max_depth);
-    (opts.dup_policy, opts.schema, opts.seed) = (dup_policy, schema, seed);
-    parse_yaml_to_tape_offset(src, opts)
 }
 
 fn run_direct_yaml_pass<'a, 'f>(
@@ -3667,7 +3566,7 @@ fn run_direct_yaml_pass<'a, 'f>(
     }
 }
 
-fn parse_yaml_to_tape_offset<'a>(
+pub(crate) fn parse_yaml_to_tape_offset<'a>(
     src: &'a [u8],
     opts: YamlReadOptions,
 ) -> Result<TreeTape<'a>, YamlErrorInfo> {
@@ -3703,19 +3602,8 @@ fn parse_yaml_to_tape_offset<'a>(
 }
 
 /// Streams every document in a YAML 1.2 input directly into a reused zero-copy [`TreeTape`]
-/// buffer without cloning `src` or building a `CstTree`.
+/// buffer without cloning `src` or building a `CstTree`, configured by [`YamlReadOptions`].
 pub fn for_each_yaml_doc_tape<'a, E: From<EE>>(
-    src: &'a [u8],
-    max_depth: usize,
-    dup_policy: DuplicateKeyPolicy,
-    on_doc: impl FnMut(&TreeTape<'a>) -> Result<(), E>,
-) -> Result<(), E> {
-    let mut opts = YamlReadOptions::with_depth(src.len(), max_depth);
-    opts.dup_policy = dup_policy;
-    for_each_yaml_doc_tape_with_opts(src, opts, on_doc)
-}
-
-pub fn for_each_yaml_doc_tape_with_opts<'a, E: From<EE>>(
     src: &'a [u8],
     opts: YamlReadOptions,
     mut on_doc: impl FnMut(&TreeTape<'a>) -> Result<(), E>,
@@ -3736,20 +3624,7 @@ pub fn for_each_yaml_doc_tape_with_opts<'a, E: From<EE>>(
     }
 }
 
-pub(crate) fn for_each_yaml_doc_tape_with_schema_and_seed_offset<'a, E: From<YamlErrorInfo>>(
-    src: &'a [u8],
-    max_depth: usize,
-    dup_policy: DuplicateKeyPolicy,
-    schema: YamlSchema,
-    seed: u64,
-    on_doc: impl FnMut(&TreeTape<'a>) -> Result<(), E>,
-) -> Result<(), E> {
-    let mut opts = YamlReadOptions::with_depth(src.len(), max_depth);
-    (opts.dup_policy, opts.schema, opts.seed) = (dup_policy, schema, seed);
-    for_each_yaml_doc_tape_offset(src, opts, on_doc)
-}
-
-fn for_each_yaml_doc_tape_offset<'a, E: From<YamlErrorInfo>>(
+pub(crate) fn for_each_yaml_doc_tape_offset<'a, E: From<YamlErrorInfo>>(
     src: &'a [u8],
     opts: YamlReadOptions,
     mut on_doc: impl FnMut(&TreeTape<'a>) -> Result<(), E>,

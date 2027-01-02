@@ -227,36 +227,20 @@ fn cfg_expr_requires_test(expr: &[u8]) -> bool {
     false
 }
 
-/// If `bytes[start..]` begins with `#[cfg(test)]` or nested `#[cfg(all(..., test, ...))]`
-/// (tolerating ASCII whitespace around delimiters), returns the byte index right after `]`.
-fn match_cfg_test_attr(bytes: &[u8], start: usize) -> Option<usize> {
-    if bytes.get(start) != Some(&b'#') {
+fn skip_ws(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    i
+}
+
+/// Scans forward from an opening `(` at `open`, returning the index immediately after its matching `)`.
+fn skip_balanced_parens(bytes: &[u8], open: usize) -> Option<usize> {
+    if bytes.get(open) != Some(&b'(') {
         return None;
     }
-    let mut j = start + 1;
-    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-        j += 1;
-    }
-    if bytes.get(j) != Some(&b'[') {
-        return None;
-    }
-    j += 1;
-    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-        j += 1;
-    }
-    if !bytes[j..].starts_with(b"cfg") {
-        return None;
-    }
-    j += 3;
-    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-        j += 1;
-    }
-    if bytes.get(j) != Some(&b'(') {
-        return None;
-    }
-    let inner_start = j + 1;
     let mut paren = 1usize;
-    j = inner_start;
+    let mut j = open + 1;
     while j < bytes.len() && paren > 0 {
         match bytes[j] {
             b'(' => paren += 1,
@@ -265,13 +249,28 @@ fn match_cfg_test_attr(bytes: &[u8], start: usize) -> Option<usize> {
         }
         j += 1;
     }
-    if paren != 0 {
+    (paren == 0).then_some(j)
+}
+
+/// If `bytes[start..]` begins with `#[cfg(test)]` or nested `#[cfg(all(..., test, ...))]`
+/// (tolerating ASCII whitespace around delimiters), returns the byte index right after `]`.
+fn match_cfg_test_attr(bytes: &[u8], start: usize) -> Option<usize> {
+    if bytes.get(start) != Some(&b'#') {
         return None;
     }
-    let inner_end = j - 1;
-    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-        j += 1;
+    let j = skip_ws(bytes, start + 1);
+    if bytes.get(j) != Some(&b'[') {
+        return None;
     }
+    let j = skip_ws(bytes, j + 1);
+    if !bytes[j..].starts_with(b"cfg") {
+        return None;
+    }
+    let open = skip_ws(bytes, j + 3);
+    let after_paren = skip_balanced_parens(bytes, open)?;
+    let inner_start = open + 1;
+    let inner_end = after_paren - 1;
+    let j = skip_ws(bytes, after_paren);
     if bytes.get(j) != Some(&b']') {
         return None;
     }
@@ -279,10 +278,8 @@ fn match_cfg_test_attr(bytes: &[u8], start: usize) -> Option<usize> {
     cfg_expr_requires_test(&bytes[inner_start..inner_end]).then_some(end)
 }
 
-fn next_ident(bytes: &[u8], mut i: usize) -> Option<(&[u8], usize)> {
-    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-        i += 1;
-    }
+fn next_ident(bytes: &[u8], i: usize) -> Option<(&[u8], usize)> {
+    let mut i = skip_ws(bytes, i);
     if i >= bytes.len() || !(bytes[i].is_ascii_alphabetic() || bytes[i] == b'_') {
         return None;
     }
@@ -298,23 +295,9 @@ fn next_ident(bytes: &[u8], mut i: usize) -> Option<(&[u8], usize)> {
 /// semicolon-terminated statement item (`const` value, `static`, `type`, `use`, `let`), vs a
 /// block/generic item (`fn`, `struct`, `enum`, `impl`, `trait`, `mod`, `union`, etc.).
 fn is_semicolon_item(bytes: &[u8], mut pos: usize) -> bool {
-    if let Some((b"pub", mut after_pub)) = next_ident(bytes, pos) {
-        while after_pub < bytes.len() && bytes[after_pub].is_ascii_whitespace() {
-            after_pub += 1;
-        }
-        if bytes.get(after_pub) == Some(&b'(') {
-            let mut paren = 1usize;
-            after_pub += 1;
-            while after_pub < bytes.len() && paren > 0 {
-                match bytes[after_pub] {
-                    b'(' => paren += 1,
-                    b')' => paren -= 1,
-                    _ => {}
-                }
-                after_pub += 1;
-            }
-        }
-        pos = after_pub;
+    if let Some((b"pub", after_pub)) = next_ident(bytes, pos) {
+        let after_pub = skip_ws(bytes, after_pub);
+        pos = skip_balanced_parens(bytes, after_pub).unwrap_or(after_pub);
     }
     loop {
         let Some((kw, after_kw)) = next_ident(bytes, pos) else {
@@ -347,9 +330,7 @@ pub(crate) fn compute_test_mask(clean: &str) -> Vec<bool> {
         if let Some(attr_end) = match_cfg_test_attr(bytes, i) {
             let mut j = attr_end;
             loop {
-                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                    j += 1;
-                }
+                j = skip_ws(bytes, j);
                 if j < bytes.len() && bytes[j] == b'#' {
                     let mut bracket = 0usize;
                     while j < bytes.len() {

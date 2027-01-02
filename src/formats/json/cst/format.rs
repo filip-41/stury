@@ -179,6 +179,15 @@ fn emit_strict_trivia(
     }
 }
 
+#[inline]
+fn charge_synth(synth_bytes: &mut usize, add: usize, synth_cap: usize) -> Result<(), EE> {
+    *synth_bytes = synth_bytes.saturating_add(add);
+    if *synth_bytes > synth_cap {
+        return Err(EE::Limit(CstLimitError::TriviaLimitExceeded));
+    }
+    Ok(())
+}
+
 fn set_indented_lead(
     ed: &mut BatchEditor<'_>,
     owner: NodeId,
@@ -187,10 +196,7 @@ fn set_indented_lead(
     synth_bytes: &mut usize,
     synth_cap: usize,
 ) -> Result<(), EE> {
-    *synth_bytes = synth_bytes.saturating_add(ind.len());
-    if *synth_bytes > synth_cap {
-        return Err(EE::Limit(CstLimitError::TriviaLimitExceeded));
-    }
+    charge_synth(synth_bytes, ind.len(), synth_cap)?;
     let raw = ed.tree().leading_trivia(tok);
     let mut lead = raw[..strip_trailing_hws_len(raw)].to_vec();
     push_indent_trivia(ed, ind, &mut lead)?;
@@ -199,7 +205,7 @@ fn set_indented_lead(
 }
 
 /// Converts a single-line flow container subtree into pretty-printed multiline layout.
-pub(crate) fn format_flow_to_block(
+pub(super) fn format_flow_to_block(
     ed: &mut BatchEditor<'_>,
     container: NodeId,
     indent_step: &[u8],
@@ -240,10 +246,7 @@ pub(crate) fn format_flow_to_block(
         if let Some(ot) = ed.tree().child_tok(nid, 0)
             && ensure_trailing_nl(ed, nid, ot, nl, true)?
         {
-            synth_bytes = synth_bytes.saturating_add(nl.len());
-            if synth_bytes > synth_cap {
-                return Err(EE::Limit(CstLimitError::TriviaLimitExceeded));
-            }
+            charge_synth(&mut synth_bytes, nl.len(), synth_cap)?;
         }
         for idx in items {
             let Some(item) = ed.tree().child_node(nid, idx) else {
@@ -263,20 +266,14 @@ pub(crate) fn format_flow_to_block(
                 && ed.tree().token_bytes(col) == b":"
                 && ed.tree().trailing_trivia(col).is_empty()
             {
-                synth_bytes = synth_bytes.saturating_add(1);
-                if synth_bytes > synth_cap {
-                    return Err(EE::Limit(CstLimitError::TriviaLimitExceeded));
-                }
+                charge_synth(&mut synth_bytes, 1, synth_cap)?;
                 let sp = ed.sp()?;
                 ed.set_trail(item, col, vec![sp]);
             }
             if let Some((lo, lt)) = ed.tree().last_token_with_owner(item)
                 && ensure_trailing_nl(ed, lo, lt, nl, true)?
             {
-                synth_bytes = synth_bytes.saturating_add(nl.len());
-                if synth_bytes > synth_cap {
-                    return Err(EE::Limit(CstLimitError::TriviaLimitExceeded));
-                }
+                charge_synth(&mut synth_bytes, nl.len(), synth_cap)?;
             }
             if let Some(vn) = entry_value_node(ed.tree(), item) {
                 stack.push((vn, depth + 1));
@@ -297,7 +294,7 @@ pub(crate) fn format_flow_to_block(
 }
 
 /// Collapses a multiline container subtree into single-line flow layout, preserving comments safely.
-pub(crate) fn format_block_to_flow(ed: &mut BatchEditor<'_>, container: NodeId) -> Result<(), EE> {
+pub(super) fn format_block_to_flow(ed: &mut BatchEditor<'_>, container: NodeId) -> Result<(), EE> {
     let mut stack = vec![container];
     while let Some(nid) = stack.pop() {
         if !matches!(ed.tree().kind_of(nid), Some(SK::OBJECT | SK::ARRAY)) {

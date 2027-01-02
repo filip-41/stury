@@ -64,7 +64,10 @@ pub const fn affinity_default_type(aff: SqliteAffinity) -> LogicalType {
 ///   any row or batch, so they are exposed as [`LogicalType::Variant`] to prevent silent cross-batch
 ///   coercion.
 #[must_use]
-pub fn sqlite_column_stream_type(col: &SqliteColumnInfo, table_is_strict: bool) -> LogicalType {
+pub(crate) fn sqlite_column_stream_type(
+    col: &SqliteColumnInfo,
+    table_is_strict: bool,
+) -> LogicalType {
     if col.is_rowid_alias {
         return LogicalType::Int64;
     }
@@ -399,6 +402,18 @@ impl DirectCol {
         Ok(())
     }
 
+    fn take_fresh(&mut self, cap: usize) -> Self {
+        let fresh = match self {
+            Self::Adaptive { .. } => Self::new_adaptive(cap),
+            Self::Int64 { .. } => Self::new(&LogicalType::Int64, cap),
+            Self::Float64 { .. } => Self::new(&LogicalType::Float64, cap),
+            Self::Utf8 { .. } => Self::new(&LogicalType::Utf8, cap),
+            Self::Binary { .. } => Self::new(&LogicalType::Binary, cap),
+            Self::Variant { .. } => Self::new(&LogicalType::Variant, cap),
+        };
+        core::mem::replace(self, fresh)
+    }
+
     fn finish(
         self,
         rows: usize,
@@ -431,7 +446,7 @@ impl DirectCol {
 
 /// Direct streaming SQLite-record-to-[`OwnedBatch`] builder eliminating intermediate
 /// `Vec<SqliteValue>` and `Vec<Vec<ScalarValue>>` row allocations.
-pub struct SqliteBatchBuilder {
+pub(crate) struct SqliteBatchBuilder {
     cols: Vec<DirectCol>,
     rows: usize,
     capacity: usize,
@@ -443,7 +458,7 @@ pub struct SqliteBatchBuilder {
 impl SqliteBatchBuilder {
     /// Creates a new builder for a batch with the given fixed streaming `schema`.
     #[must_use]
-    pub fn new(
+    pub(crate) fn new(
         schema: &[LogicalType],
         capacity: usize,
         budget: Option<Arc<dyn BudgetAccount>>,
@@ -466,7 +481,7 @@ impl SqliteBatchBuilder {
     /// runtime storage classes (`Int64`, `Float64`, `Utf8`, `Binary`), widening to `Variant` only
     /// on incompatible mixes or `Float` meeting `|i64| > 2^53`.
     #[must_use]
-    pub fn new_adaptive(
+    pub(crate) fn new_adaptive(
         num_cols: usize,
         capacity: usize,
         budget: Option<Arc<dyn BudgetAccount>>,
@@ -487,14 +502,14 @@ impl SqliteBatchBuilder {
     /// Returns the number of rows currently buffered.
     #[inline]
     #[must_use]
-    pub const fn len(&self) -> usize {
+    pub(crate) const fn len(&self) -> usize {
         self.rows
     }
 
     /// Returns `true` when zero rows have been pushed.
     #[inline]
     #[must_use]
-    pub const fn is_empty(&self) -> bool {
+    pub(crate) const fn is_empty(&self) -> bool {
         self.rows == 0
     }
 
@@ -637,8 +652,21 @@ impl SqliteBatchBuilder {
         Ok(())
     }
 
+    /// Finalizes the buffered rows into an [`OwnedBatch`] and resets columns for reuse while
+    /// preserving `utf16_scratch` and the column vector allocation.
+    pub(crate) fn take_batch(&mut self, batch_seq: u64) -> Result<OwnedBatch, SqliteError> {
+        let budget = self.budget.as_ref();
+        let rows = core::mem::take(&mut self.rows);
+        let cap = self.capacity;
+        let mut columns = Vec::with_capacity(self.cols.len());
+        for col in &mut self.cols {
+            columns.push(col.take_fresh(cap).finish(rows, budget)?);
+        }
+        Ok(VectorBatch::dense(columns, rows, batch_seq))
+    }
+
     /// Consumes the builder and returns the completed [`OwnedBatch`].
-    pub fn finish(self, batch_seq: u64) -> Result<OwnedBatch, SqliteError> {
+    pub(crate) fn finish(self, batch_seq: u64) -> Result<OwnedBatch, SqliteError> {
         let budget = self.budget.as_ref();
         let rows = self.rows;
         let mut columns = Vec::with_capacity(self.cols.len());
@@ -663,7 +691,6 @@ fn drain_btree_cursor_batches<R: ReadAt>(
     cur: &mut BtreeCursor<R>,
     builder: &mut SqliteBatchBuilder,
     batches: &mut Vec<OwnedBatch>,
-    num_out: usize,
     table: &SqliteTableInfo,
     encoding: SqliteEncoding,
     proj: &RowProjection,
@@ -675,11 +702,7 @@ fn drain_btree_cursor_batches<R: ReadAt>(
         }
         builder.push_cell(cell, table, encoding, proj)?;
         if builder.len() >= BATCH_SIZE {
-            let finished = core::mem::replace(
-                builder,
-                SqliteBatchBuilder::new_adaptive(num_out, BATCH_SIZE, None),
-            );
-            batches.push(finished.finish(batches.len() as u64)?);
+            batches.push(builder.take_batch(batches.len() as u64)?);
         }
     }
     Ok(())
@@ -781,7 +804,6 @@ pub(crate) fn read_table_batches_projected_impl<R: ReadAt>(
                         &mut cur,
                         &mut builder,
                         &mut local_batches,
-                        num_out,
                         table,
                         encoding,
                         &proj,
@@ -801,11 +823,7 @@ pub(crate) fn read_table_batches_projected_impl<R: ReadAt>(
                             &proj,
                         )?;
                         if builder.len() >= BATCH_SIZE {
-                            let finished = core::mem::replace(
-                                &mut builder,
-                                SqliteBatchBuilder::new_adaptive(num_out, BATCH_SIZE, None),
-                            );
-                            local_batches.push(finished.finish(local_batches.len() as u64)?);
+                            local_batches.push(builder.take_batch(local_batches.len() as u64)?);
                         }
                     }
                 }
@@ -841,7 +859,6 @@ pub(crate) fn read_table_batches_projected_impl<R: ReadAt>(
             &mut cur,
             &mut builder,
             &mut all_batches,
-            num_out,
             table,
             encoding,
             &proj,
@@ -954,7 +971,7 @@ pub(crate) fn merge_sqlite_logical_type(a: &LogicalType, b: &LogicalType) -> Log
 /// columns keep their guaranteed primitive type, while non-`STRICT` and `STRICT ANY` columns use
 /// [`LogicalType::Variant`] so drifted values across batches are never silently coerced.
 #[must_use]
-pub fn table_stream_schema(table: &SqliteTableInfo) -> (Vec<String>, Vec<LogicalType>) {
+pub(crate) fn table_stream_schema(table: &SqliteTableInfo) -> (Vec<String>, Vec<LogicalType>) {
     let names = table.columns.iter().map(|c| c.name.clone()).collect();
     let types = table
         .columns

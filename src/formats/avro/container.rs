@@ -9,8 +9,8 @@ use alloc::vec::Vec;
 use crate::host::{ByteRead, ByteWrite, CancelToken, IoError, ReadAt};
 use crate::io::checksum::crc32_ieee;
 use crate::io::compress::{
-    Codec, OutputCodec, compress_block, compress_deflate_raw, decompress_bz2,
-    decompress_deflate_raw, decompress_snappy, decompress_stream, decompress_xz,
+    Codec, Compression, compress_block, compress_deflate_raw, decompress_bz2,
+    decompress_deflate_raw, decompress_snappy, decompress_with, decompress_xz,
 };
 use crate::model::MAX_SCALAR_LEN;
 pub(crate) use crate::model::columnar::BudgetLease;
@@ -857,7 +857,7 @@ fn decompress_avro_block(
             if comp.is_empty() {
                 return Err(AvroError::Corrupt("empty Avro zstandard block payload"));
             }
-            decompress_stream(OutputCodec::Zstd, comp, out, limit)?;
+            decompress_with(Compression::Zstd, comp, out, limit)?;
             Ok(())
         }
         AvroCodec::Bzip2 => {
@@ -871,7 +871,7 @@ fn decompress_avro_block(
             if comp.is_empty() {
                 return Err(AvroError::Corrupt("empty Avro xz block payload"));
             }
-            decompress_xz(comp, out, limit)?;
+            decompress_xz(comp, out, limit, None)?;
             Ok(())
         }
     }

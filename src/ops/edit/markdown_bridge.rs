@@ -21,14 +21,15 @@ use crate::model::format::FormatId;
 use super::{EditOptions, EditSession, EditTarget, InnerFmState};
 
 #[inline]
-fn fm_subpath<'a>(steps: &'a [EditStep<'a>]) -> Option<&'a [EditStep<'a>]> {
+fn fm_subpath<'a>(steps: &'a [EditStep<'a>], allow_empty: bool) -> Option<&'a [EditStep<'a>]> {
     if steps.first() == Some(&EditStep::Key("frontmatter")) {
         let rest = &steps[1..];
-        if !rest.is_empty()
-            && !matches!(
-                rest[0],
-                EditStep::Key("#text" | "@lang") | EditStep::Attr("lang")
-            )
+        if (allow_empty && rest.is_empty())
+            || (!rest.is_empty()
+                && !matches!(
+                    rest[0],
+                    EditStep::Key("#text" | "@lang") | EditStep::Attr("lang")
+                ))
         {
             return Some(rest);
         }
@@ -164,7 +165,7 @@ fn dispatch_md_path<T>(
     fm_op: impl FnOnce(&mut EditSession, &[EditStep<'_>], T) -> Result<(), EditError>,
     cst_op: impl FnOnce(&mut CstTree, MdTarget, T) -> Result<(), EditError>,
 ) -> Result<(), EditError> {
-    if let Some(rest) = fm_subpath(steps) {
+    if let Some(rest) = fm_subpath(steps, false) {
         let info = frontmatter_info(&session.tree).ok_or(EditError::NotFound)?;
         if frontmatter_format(info.lang).is_some() {
             let _ = run_inner_fm(session, false, true, |s| fm_op(s, rest, arg))?;
@@ -192,7 +193,7 @@ pub(super) fn md_resolve_path(
     session: &mut EditSession,
     steps: &[EditStep<'_>],
 ) -> Result<ChildId, EditError> {
-    if let Some(rest) = fm_subpath(steps) {
+    if let Some(rest) = fm_subpath(steps, false) {
         if let Some((info, _)) =
             run_inner_fm(session, false, false, |s| s.resolve(EditTarget::Path(rest)))?
         {
@@ -307,42 +308,33 @@ pub(super) fn md_insert_path(
         return Ok(fm_nid);
     }
 
-    if steps.first() == Some(&EditStep::Key("frontmatter")) {
-        let rest = &steps[1..];
-        if rest.is_empty()
-            || !matches!(
-                rest[0],
-                EditStep::Key("#text" | "@lang") | EditStep::Attr("lang")
-            )
-        {
-            let info = frontmatter_info(&session.tree).ok_or(EditError::NotFound)?;
-            if frontmatter_format(info.lang).is_some() {
-                let _ = run_inner_fm(session, rest.is_empty(), true, |s| {
-                    let is_seq = s
-                        .resolve(EditTarget::Path(rest))
-                        .ok()
-                        .and_then(|c| c.as_node())
-                        .and_then(|n| s.tree().kind_of(n))
-                        .is_some_and(|k| matches!(k, SK::ARRAY | SK::SEQUENCE));
-                    if is_seq && let InsertSpec::Member { key, value } = spec {
-                        let seq_pos = if key == "-" {
-                            Position::Last
-                        } else if let Some(idx) = crate::model::pointer::parse_array_index(&key) {
-                            Position::At(idx)
-                        } else {
-                            return Err(EditError::InvalidTarget);
-                        };
-                        let _ =
-                            s.insert(EditTarget::Path(rest), seq_pos, InsertSpec::Item(value))?;
-                        return Ok(());
-                    }
-                    let _ = s.insert(EditTarget::Path(rest), pos, spec)?;
-                    Ok(())
-                })?;
-                return Ok(info.fm_node);
-            }
-            return Err(EditError::InvalidTarget);
+    if let Some(rest) = fm_subpath(steps, true) {
+        let info = frontmatter_info(&session.tree).ok_or(EditError::NotFound)?;
+        if frontmatter_format(info.lang).is_some() {
+            let _ = run_inner_fm(session, rest.is_empty(), true, |s| {
+                let is_seq = s
+                    .resolve(EditTarget::Path(rest))
+                    .ok()
+                    .and_then(|c| c.as_node())
+                    .and_then(|n| s.tree().kind_of(n))
+                    .is_some_and(|k| matches!(k, SK::ARRAY | SK::SEQUENCE));
+                if is_seq && let InsertSpec::Member { key, value } = spec {
+                    let seq_pos = if key == "-" {
+                        Position::Last
+                    } else if let Some(idx) = crate::model::pointer::parse_array_index(&key) {
+                        Position::At(idx)
+                    } else {
+                        return Err(EditError::InvalidTarget);
+                    };
+                    let _ = s.insert(EditTarget::Path(rest), seq_pos, InsertSpec::Item(value))?;
+                    return Ok(());
+                }
+                let _ = s.insert(EditTarget::Path(rest), pos, spec)?;
+                Ok(())
+            })?;
+            return Ok(info.fm_node);
         }
+        return Err(EditError::InvalidTarget);
     }
     let target = resolve_md_path(&session.tree, steps)?;
     apply_md_insert(&mut session.tree, target, pos, spec)

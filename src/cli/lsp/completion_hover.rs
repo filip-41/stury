@@ -14,7 +14,10 @@ use stury::ops::edit::EditSession;
 use stury::ops::schema::{SchemaDoc, SchemaPathInfo};
 
 use super::DocEntry;
-use super::position::{CursorContext, format_path, node_kind_str, resolve_cursor_context};
+use super::position::{
+    CursorContext, for_each_object_member, format_path, is_json_format, json_escape_inner,
+    node_kind_str, resolve_cursor_context,
+};
 use super::schema_ctx::{
     format_lit_display, format_scalar_display, format_value_for_format, resolve_schema_path,
     type_summary,
@@ -87,10 +90,8 @@ pub(super) fn build_completions(
                     Ok(())
                 });
         }
-        let is_json_dialect = matches!(
-            doc.format,
-            F::Json | F::Jsonc | F::Json5 | F::Ndjson | F::Rfc7464
-        );
+        let is_json_dialect = is_json_format(doc.format);
+        let prefix_lc = ctx.prefix.to_ascii_lowercase();
         for key in seen {
             if items.len() >= MAX_COMPLETION_ITEMS {
                 break;
@@ -98,11 +99,7 @@ pub(super) fn build_completions(
             if emitted_labels.contains(&key) {
                 continue;
             }
-            if !ctx.prefix.is_empty()
-                && !key
-                    .to_ascii_lowercase()
-                    .starts_with(&ctx.prefix.to_ascii_lowercase())
-            {
+            if !prefix_lc.is_empty() && !key.to_ascii_lowercase().starts_with(&prefix_lc) {
                 continue;
             }
             let insert_text = if is_json_dialect {
@@ -226,15 +223,14 @@ fn emit_value_completions(
 }
 
 fn format_key_insert_text(key: &str, fmt: F, in_quotes: bool) -> String {
+    if is_json_format(fmt) {
+        return if in_quotes {
+            json_escape_inner(key)
+        } else {
+            format!("{}: ", json_quote(key))
+        };
+    }
     match fmt {
-        F::Json | F::Jsonc | F::Json5 | F::Ndjson | F::Rfc7464 => {
-            if in_quotes {
-                let q = json_quote(key);
-                q[1..q.len().saturating_sub(1)].to_owned()
-            } else {
-                format!("{}: ", json_quote(key))
-            }
-        }
         F::Yaml | F::Textproto => format!("{key}: "),
         F::Toml | F::Hcl | F::Ini | F::Lua => format!("{key} = "),
         F::Dotenv | F::Properties => format!("{key}="),
@@ -463,27 +459,20 @@ pub(super) fn find_node_at_offset(
     Some((idx, path, kind, len))
 }
 
-pub(super) fn collect_sibling_keys(tape: &TreeTape<'_>, out: &mut BTreeSet<String>) {
+fn collect_sibling_keys(tape: &TreeTape<'_>, out: &mut BTreeSet<String>) {
     let nodes = tape.nodes();
     let mut buf = Vec::new();
     for (idx, n) in nodes.iter().enumerate() {
         if n.kind() == Some(NodeKind::Object) {
-            let mut cur = idx + 1;
-            let end = tape.next_sibling(idx).min(nodes.len());
-            while cur < end {
-                let kn = nodes[cur];
-                if !kn.is_container() {
-                    let key_bytes = tape.decode_key_bytes(kn, &mut buf);
-                    if let Ok(ks) = core::str::from_utf8(key_bytes) {
-                        out.insert(ks.to_owned());
-                    }
+            for_each_object_member(tape, idx, |k_idx, _| {
+                let kn = nodes[k_idx];
+                if !kn.is_container()
+                    && let Ok(ks) = core::str::from_utf8(tape.decode_key_bytes(kn, &mut buf))
+                {
+                    out.insert(ks.to_owned());
                 }
-                let val_idx = tape.next_sibling(cur);
-                if val_idx >= end {
-                    break;
-                }
-                cur = tape.next_sibling(val_idx);
-            }
+                true
+            });
         }
     }
 }

@@ -236,6 +236,19 @@ def test_bool_before_int_and_datetime_before_date() -> None:
     assert ("day",) in locs
 
 
+def test_iso_temporal_lowercase_z() -> None:
+    class Event(Model):
+        ts: datetime.datetime
+        at: datetime.time
+
+    ev = Event.model_validate_json(b'{"ts": "2026-12-28T12:30:45z", "at": "12:30:45z"}')
+    assert ev.ts == datetime.datetime(2026, 12, 28, 12, 30, 45, tzinfo=datetime.timezone.utc)
+    assert ev.at == datetime.time(12, 30, 45, tzinfo=datetime.timezone.utc)
+    ev_py = Event.model_validate({"ts": "2026-12-28T12:30:45z", "at": "12:30:45z"})
+    assert ev_py.ts == ev.ts
+    assert ev_py.at == ev.at
+
+
 def test_validation_error_structured_and_pickle() -> None:
     with pytest.raises(SturyValidationError) as exc_info:
         User.model_validate_json(b'{"id": -5, "name": "", "email": "not-an-email"}')
@@ -760,16 +773,16 @@ def test_dict_keys_unions_strict_float_aliases_and_arrow_types() -> None:
             k: str
 
         assert [r.k for r in DictArrowModel.model_validate_many(tbl)] == ["foo", "bar", "foo"]
-        assert stury.sql(tbl, "select k from _").read_all().to_pylist() == [{"k": "foo"}, {"k": "bar"}, {"k": "foo"}]
+        assert stury.query_arrow(tbl, "select k from _").read_all().to_pylist() == [{"k": "foo"}, {"k": "bar"}, {"k": "foo"}]
 
         unnamed_struct = pa.struct([pa.field("", pa.int64())])
         batch = pa.record_batch([pa.array([1, 2], type=pa.int64())], schema=pa.schema(unnamed_struct))
         reader = pa.RecordBatchReader.from_batches(batch.schema, [batch])
         for src in (reader, batch):
-            assert stury.sql(src, "select col_0 from _").read_all().to_pylist() == [{"col_0": 1}, {"col_0": 2}]
+            assert stury.query_arrow(src, "select col_0 from _").read_all().to_pylist() == [{"col_0": 1}, {"col_0": 2}]
 
         empty_reader = pa.RecordBatchReader.from_batches(pa.schema([pa.field("col_0", pa.int64())]), [])
-        assert stury.sql(empty_reader, "select col_0 from _").read_all().to_pylist() == []
+        assert stury.query_arrow(empty_reader, "select col_0 from _").read_all().to_pylist() == []
 
     # Nested Variant Array/Object decoding through stury.query_arrow -> model_validate_many.
     vtbl = stury.query_arrow(
@@ -886,7 +899,7 @@ def test_lexical_scoping_dict_duplicates_and_variant_schema() -> None:
             s_arr = pa.StructArray.from_arrays([meta_col, bin_zero], names=["metadata", "value"])
             tbl = pa.table({"v": s_arr}, schema=pa.schema([pa.field("v", s_arr.type, metadata=ext_meta)]))
             with pytest.raises(stury.SturyError, match=err_match):
-                stury.sql(tbl, "select v from _")
+                stury.query_arrow(tbl, "select v from _")
 
         valid_var = pa.StructArray.from_arrays([pa.array([b"\x01\x00"], type=pa.binary()), bin_zero], names=["metadata", "value"])
         top_batch = pa.RecordBatch.from_arrays(
@@ -894,7 +907,7 @@ def test_lexical_scoping_dict_duplicates_and_variant_schema() -> None:
             schema=pa.schema(valid_var.type, metadata=ext_meta),
         )
         with pytest.raises(stury.SturyError, match="top-level arrow.parquet.variant"):
-            stury.sql(top_batch, "select * from _")
+            stury.query_arrow(top_batch, "select * from _")
 
 
 def test_qualname_guard_wrap_handler_gc_and_dict_last_hooks() -> None:
@@ -2190,7 +2203,7 @@ def test_nested_any_hooks_empty_stream_and_container_enum_duplicates() -> None:
     class StreamRow(Model):
         x: int
 
-    empty_q = lambda: stury.query_arrow(b"x\n1\n", "SELECT x FROM input WHERE x < 0", format="csv")
+    empty_q = lambda: stury.query_arrow(b"x\n1\n", "SELECT x FROM _ WHERE x < 0", format="csv")
     empty_stream = empty_q()
     assert isinstance(empty_stream, stury.RecordBatchStream)
     with pytest.raises(stury.SturyUnsupportedError, match="duplicates='all'"):
@@ -3091,46 +3104,6 @@ def test_pretty_json_exclude_none_model_serializer_and_enum_cyclic_ser() -> None
             with pytest.raises(stury.SturyError, match="circular reference"):
                 EnumCycleHost(item=member).model_dump_json(exclude_none=exclude_none)
             assert len(log) == 1
-
-
-def test_py39_py310_co_qualname_absent_local_scope_suffix_matching() -> None:
-    from stury.models import _caller_localns, _caller_scope_prefix, _same_local_scope
-
-    def _fake_cls(module: str, qualname: str) -> type:
-        cls = type(qualname.rsplit(".", 1)[-1], (), {})
-        cls.__module__ = module
-        cls.__qualname__ = qualname
-        return cls
-
-    mod = "_stury_fake_py39_mod"
-    py39_code = types.SimpleNamespace(co_name="inner")
-    py39_frame = types.SimpleNamespace(f_code=py39_code, f_globals={"__name__": mod}, f_locals={"Payload": int})
-    suffix_prefix = _caller_scope_prefix(py39_code)
-    assert suffix_prefix == ".inner.<locals>."
-
-    cases = [
-        (_fake_cls(mod, "inner.<locals>.Local"), "inner.<locals>.", True, True),
-        (_fake_cls(mod, "Holder.inner.<locals>.Local"), "Holder.inner.<locals>.", True, False),
-        (_fake_cls(mod, "outer.<locals>.inner.<locals>.Local"), "outer.<locals>.inner.<locals>.", True, False),
-        (_fake_cls(mod, "my_inner.<locals>.Local"), "my_inner.<locals>.", False, False),
-        (_fake_cls(mod, "Holder.my_inner.<locals>.Local"), "Holder.my_inner.<locals>.", False, False),
-        (_fake_cls(mod, "outer.<locals>.inner.<locals>.deeper.<locals>.Local"), "outer.<locals>.inner.<locals>.deeper.<locals>.", False, False),
-        (_fake_cls(mod, "Local"), None, False, False),
-        (_fake_cls("_stury_other_mod", "Holder.inner.<locals>.Local"), "Holder.inner.<locals>.", False, False),
-    ]
-    py311_code = types.SimpleNamespace(co_name="inner", co_qualname="inner")
-    py311_frame = types.SimpleNamespace(f_code=py311_code, f_globals={"__name__": mod}, f_locals={"Payload": int})
-    exact_prefix = _caller_scope_prefix(py311_code)
-    assert exact_prefix == "inner.<locals>."
-
-    for cls, origin, match_39, match_311 in cases:
-        assert _same_local_scope(cls, mod, suffix_prefix) is match_39
-        assert _same_local_scope(cls, mod, exact_prefix) is match_311
-        if origin is not None:
-            want_39 = ({"Payload": int}, (mod, origin)) if match_39 else (None, None)
-            want_311 = ({"Payload": int}, (mod, origin)) if match_311 else (None, None)
-            assert _caller_localns(cls, py39_frame, origin) == want_39
-            assert _caller_localns(cls, py311_frame, origin) == want_311
 
 
 def test_hint_resolution_empty_locals_builtin_shadow_and_explicit_rebuild() -> None:

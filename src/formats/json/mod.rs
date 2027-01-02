@@ -5,11 +5,11 @@
 //! Validate or build a zero-copy [`TreeTape`](crate::model::TreeTape):
 //!
 //! ```
-//! use stury::formats::json;
+//! use stury::formats::json::{self, ParseOptions};
 //!
 //! let src = br#"{"ok": true, "n": 42}"#;
-//! json::validate(src).unwrap();
-//! let tape = json::build(src).unwrap();
+//! json::validate(src, ParseOptions::default()).unwrap();
+//! let tape = json::build(src, ParseOptions::default()).unwrap();
 //! assert_eq!(tape.container_len(0), Some(2));
 //! ```
 //!
@@ -74,14 +74,13 @@ pub use common::ParseOptions;
 #[doc(hidden)]
 pub use cursor::FlatObject;
 pub use cursor::{
-    JsonCursor, JsonEncoder, JsonKind, SturyDecode, SturyEncode, from_json_slice,
-    from_json_slice_with_options, to_json_vec,
+    JsonCursor, JsonEncoder, JsonKind, SturyDecode, SturyEncode, from_json_slice, to_json_vec,
 };
 #[allow(unused_imports)]
 pub(crate) use gaps::MemberGaps;
 pub use ndjson::{Framing, PrefilterMode, StreamOptions, StreamStats, validate_stream};
 #[doc(hidden)]
-pub use ndjson::{read_at_delimited_chunk, validate_stream_read_at, validate_stream_with_tier};
+pub use ndjson::{read_at_delimited_chunk, validate_stream_read_at};
 pub use parallel::{build_parallel, validate_parallel};
 #[doc(hidden)]
 pub use parallel::{
@@ -104,11 +103,7 @@ pub(crate) fn parse_with_gaps_detected<S: crate::model::DemandSink>(
 }
 #[cfg(feature = "schema-validate")]
 pub(crate) use parser::build_with_options_capped;
-pub use parser::{
-    build, build_with_options, parse, parse_with_options, validate, validate_with_options,
-};
-#[doc(hidden)]
-pub use parser::{build_with_tier, parse_with_tier, validate_with_tier};
+pub use parser::{build, parse, validate};
 #[cfg(feature = "__columnar")]
 #[doc(hidden)]
 pub use source::{NdjsonMorsel, NdjsonReadAtMorsel, NdjsonWorkerState};
@@ -201,7 +196,7 @@ pub(super) fn cursor_unescape_string(
     start: usize,
 ) -> Result<alloc::string::String, crate::model::ParseError> {
     let mut out = alloc::vec::Vec::with_capacity(raw.len());
-    crate::model::unescape_json_string(raw, &mut out)
+    crate::model::unescape_json_string_append(raw, &mut out)
         .map_err(|k| crate::model::ParseError::new(start, k))?;
     // SAFETY: `raw` was already strictly UTF-8 & escape validated by `cursor_scan_string`, and
     // `unescape_json_string` only copies valid UTF-8 runs and emits valid UTF-8 escape sequences.
@@ -330,7 +325,7 @@ mod tests {
     use crate::kern::IsaTier;
     use crate::model::{
         DemandSink, INLINE_DEPTH, NodeKind, NodeRole, ParseError, ParseErrorKind, SinkAction,
-        node_flags, unescape_json_string, unescape_json_string_append,
+        node_flags, unescape_json_string_append,
     };
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -372,7 +367,8 @@ mod tests {
                     self.matched_key = if (flags & node_flags::NEEDS_DECODE) == 0 {
                         raw == self.key
                     } else {
-                        unescape_json_string(raw, &mut self.buf).is_ok()
+                        self.buf.clear();
+                        unescape_json_string_append(raw, &mut self.buf).is_ok()
                             && self.buf.as_slice() == self.key
                     };
                     if !self.matched_key {
@@ -434,7 +430,7 @@ mod tests {
             found: None,
             buf: alloc::vec::Vec::new(),
         };
-        let _ = parse_with_tier(src, &mut sink, tier, ParseOptions::default())?;
+        let _ = parse(src, &mut sink, (ParseOptions::default()).with_tier(tier))?;
         Ok(sink.found)
     }
 
@@ -455,10 +451,10 @@ mod tests {
         ];
         let def = ParseOptions::default();
         for &src in cases {
-            let t_port = build_with_tier(src, IsaTier::Portable, def).expect("portable build");
+            let t_port = build(src, (def).with_tier(IsaTier::Portable)).expect("portable build");
             for tier in supported_tiers() {
-                assert!(validate_with_tier(src, tier, def).is_ok(), "{tier:?}");
-                let t1 = build_with_tier(src, tier, def).expect("tier build");
+                assert!(validate(src, (def).with_tier(tier)).is_ok(), "{tier:?}");
+                let t1 = build(src, (def).with_tier(tier)).expect("tier build");
                 assert_eq!(
                     (t1.nodes(), t1.root_close()),
                     (t_port.nodes(), t_port.root_close()),
@@ -520,14 +516,20 @@ mod tests {
             (b"\\uDC00", ParseErrorKind::InvalidUnicodeEscape),
             (b"\\q", ParseErrorKind::InvalidEscape),
         ] {
-            assert_eq!(unescape_json_string(bad, &mut out), Err(want), "{bad:?}");
+            out.clear();
+            assert_eq!(
+                unescape_json_string_append(bad, &mut out),
+                Err(want),
+                "{bad:?}"
+            );
         }
-        unescape_json_string(br#"hi \" \u0041 \uD83D\uDE00"#, &mut out).unwrap();
+        out.clear();
+        unescape_json_string_append(br#"hi \" \u0041 \uD83D\uDE00"#, &mut out).unwrap();
         assert_eq!(out, "hi \" A 😀".as_bytes());
         unescape_json_string_append(br#"!"#, &mut out).unwrap();
         assert_eq!(out, "hi \" A 😀!".as_bytes());
 
-        let tape = build(br#"["plain","hi \" \u0041"]"#).unwrap();
+        let tape = build(br#"["plain","hi \" \u0041"]"#, ParseOptions::default()).unwrap();
         tape.decode_string(tape.nodes()[1], &mut out)
             .unwrap()
             .unwrap();
@@ -543,7 +545,7 @@ mod tests {
         let def = ParseOptions::default();
         let assert_all_tiers = |src: &[u8], kind: ParseErrorKind, off: u64| {
             for tier in supported_tiers() {
-                let err = validate_with_tier(src, tier, def).unwrap_err();
+                let err = validate(src, (def).with_tier(tier)).unwrap_err();
                 assert_eq!((err.kind, err.offset), (kind, off), "{tier:?} on {src:?}");
             }
         };
@@ -648,11 +650,11 @@ mod tests {
                     src.extend_from_slice(pref);
                     src.extend_from_slice(suff);
                     src.extend_from_slice(b"tail\"");
-                    let want = validate_with_tier(&src, IsaTier::Portable, def).unwrap_err();
+                    let want = validate(&src, (def).with_tier(IsaTier::Portable)).unwrap_err();
                     assert_eq!(want.kind, ParseErrorKind::InvalidUnicodeEscape);
                     for tier in supported_tiers() {
-                        assert_eq!(validate_with_tier(&src, tier, def).unwrap_err(), want);
-                        assert_eq!(build_with_tier(&src, tier, def).unwrap_err(), want);
+                        assert_eq!(validate(&src, (def).with_tier(tier)).unwrap_err(), want);
+                        assert_eq!(build(&src, (def).with_tier(tier)).unwrap_err(), want);
                     }
                 }
             }
@@ -666,8 +668,8 @@ mod tests {
         arr.resize(depth, b'[');
         arr.push(b'1');
         arr.resize(depth * 2 + 1, b']');
-        validate(&arr).expect("deep array validate");
-        let tape = build(&arr).expect("deep array build");
+        validate(&arr, ParseOptions::default()).expect("deep array validate");
+        let tape = build(&arr, ParseOptions::default()).expect("deep array build");
         assert_eq!(tape.nodes().len(), depth + 1);
 
         // Mixed object + array nesting past `INLINE_DEPTH` exercises both `stack_ovf` and `m_stack_ovf`.
@@ -683,8 +685,8 @@ mod tests {
         for i in (0..depth).rev() {
             mixed.push(if i % 2 == 0 { b'}' } else { b']' });
         }
-        validate(&mixed).expect("deep mixed validate");
-        let tape_m = build(&mixed).expect("deep mixed build");
+        validate(&mixed, ParseOptions::default()).expect("deep mixed validate");
+        let tape_m = build(&mixed, ParseOptions::default()).expect("deep mixed build");
         assert_eq!(tape_m.root_close() as usize, mixed.len());
 
         // `SkipSubtree` across `INLINE_DEPTH` spill via `test_find_first_key`.
@@ -702,10 +704,10 @@ mod tests {
     fn miri_covers_number_blocks_skip_and_stop() {
         let def = ParseOptions::default();
         let coords = br#"{"coords":[[1.25,-2.5],[3.75,-4.5],[5.125,-6.25],[7.5,-8.75],[9.0,-10.0],[11.5,-12.5],[13.25,-14.75]]}"#;
-        let t_port = build_with_tier(coords, IsaTier::Portable, def).unwrap();
+        let t_port = build(coords, (def).with_tier(IsaTier::Portable)).unwrap();
         for tier in supported_tiers() {
             assert_eq!(
-                build_with_tier(coords, tier, def).unwrap().nodes(),
+                build(coords, (def).with_tier(tier)).unwrap().nodes(),
                 t_port.nodes(),
                 "{tier:?}"
             );
@@ -770,13 +772,13 @@ mod tests {
                     mode,
                     ..Default::default()
                 };
-                parse_with_tier(coords, &mut s, tier, def).unwrap();
+                parse(coords, &mut s, (def).with_tier(tier)).unwrap();
             }
             let mut sm0 = ProbeSink {
                 mode: 0,
                 ..Default::default()
             };
-            parse_with_tier(br#"[[1, 2, {"a": 3}], 4]"#, &mut sm0, tier, def).unwrap();
+            parse(br#"[[1, 2, {"a": 3}], 4]"#, &mut sm0, (def).with_tier(tier)).unwrap();
             assert_eq!(
                 (sm0.opens, sm0.closes, sm0.scalars, sm0.finished),
                 (2, 1, 1, true),
@@ -787,7 +789,12 @@ mod tests {
                 mode: 1,
                 ..Default::default()
             };
-            parse_with_tier(br#"{"a": 1, "b": [2, 3], "c": 4}"#, &mut sm1, tier, def).unwrap();
+            parse(
+                br#"{"a": 1, "b": [2, 3], "c": 4}"#,
+                &mut sm1,
+                (def).with_tier(tier),
+            )
+            .unwrap();
             assert_eq!(
                 (sm1.opens, sm1.closes, sm1.scalars, sm1.finished),
                 (1, 1, 2, true),
@@ -798,7 +805,7 @@ mod tests {
                 mode: 2,
                 ..Default::default()
             };
-            let err = parse_with_tier(br#"{"a": 123BAD}"#, &mut sm2, tier, def).unwrap_err();
+            let err = parse(br#"{"a": 123BAD}"#, &mut sm2, (def).with_tier(tier)).unwrap_err();
             assert_eq!(
                 (err.kind, sm2.finished),
                 (ParseErrorKind::SinkAborted, true),
@@ -813,7 +820,16 @@ mod tests {
 
         let exec = InlineExecutor;
         let run = |src: &[u8], framing: Framing, opts: StreamOptions<'_>| {
-            validate_stream_with_tier(src, framing, opts, IsaTier::Portable, &exec, &NeverCancel)
+            validate_stream(
+                src,
+                framing,
+                crate::formats::json::StreamOptions {
+                    parse: (opts).parse.with_tier(IsaTier::Portable),
+                    ..(opts)
+                },
+                &exec,
+                &NeverCancel,
+            )
         };
 
         let mut nd = alloc::vec![0xEF, 0xBB, 0xBF];
@@ -916,11 +932,15 @@ mod tests {
 
         let cancel = AtomicCancelToken::new();
         cancel.cancel();
-        let err = validate_stream_with_tier(
+        let err = validate_stream(
             &nd,
             Framing::Ndjson,
-            StreamOptions::default(),
-            IsaTier::Portable,
+            crate::formats::json::StreamOptions {
+                parse: (StreamOptions::default())
+                    .parse
+                    .with_tier(IsaTier::Portable),
+                ..(StreamOptions::default())
+            },
             &exec,
             &cancel,
         )
@@ -945,14 +965,21 @@ mod tests {
             );
         }
         let exec = ThreadPoolExecutor::new(2);
-        let st = validate_stream_with_tier(
+        let st = validate_stream(
             &nd,
             Framing::Ndjson,
-            StreamOptions {
-                chunk_size: 160,
-                ..StreamOptions::default()
+            crate::formats::json::StreamOptions {
+                parse: (StreamOptions {
+                    chunk_size: 160,
+                    ..StreamOptions::default()
+                })
+                .parse
+                .with_tier(IsaTier::Portable),
+                ..(StreamOptions {
+                    chunk_size: 160,
+                    ..StreamOptions::default()
+                })
             },
-            IsaTier::Portable,
             &exec,
             &NeverCancel,
         )
@@ -960,15 +987,23 @@ mod tests {
         assert_eq!(st.emitted, 30);
 
         // Multi-chunk prefix limit (spans chunk 0 + chunk 1 + wave cutoff).
-        let st_lim = validate_stream_with_tier(
+        let st_lim = validate_stream(
             &nd,
             Framing::Ndjson,
-            StreamOptions {
-                chunk_size: 160,
-                limit: Some(11),
-                ..StreamOptions::default()
+            crate::formats::json::StreamOptions {
+                parse: (StreamOptions {
+                    chunk_size: 160,
+                    limit: Some(11),
+                    ..StreamOptions::default()
+                })
+                .parse
+                .with_tier(IsaTier::Portable),
+                ..(StreamOptions {
+                    chunk_size: 160,
+                    limit: Some(11),
+                    ..StreamOptions::default()
+                })
             },
-            IsaTier::Portable,
             &exec,
             &NeverCancel,
         )
@@ -994,7 +1029,7 @@ mod tests {
         doc.extend(core::iter::repeat_n(b'9', 80));
         doc.push(b'}');
 
-        let ref_tape = build(&doc).unwrap();
+        let ref_tape = build(&doc, ParseOptions::default()).unwrap();
         for cs in [64usize, 128] {
             for tier in [IsaTier::Portable, crate::kern::detect_tier()] {
                 validate_parallel_with_tier_and_chunk(&doc, opts, &exec, &NeverCancel, tier, cs)
@@ -1019,7 +1054,7 @@ mod tests {
 
         // First-error precedence invariants + depth limit + cancellation.
         let bad = br#"[1 "bad\x"]"#;
-        let ref_err = validate(bad).unwrap_err();
+        let ref_err = validate(bad, ParseOptions::default()).unwrap_err();
         let par_err = validate_parallel_with_tier_and_chunk(
             bad,
             opts,
@@ -1055,7 +1090,7 @@ mod tests {
             );
         }
         doc.push(b']');
-        let ref_tape = build(&doc).unwrap();
+        let ref_tape = build(&doc, ParseOptions::default()).unwrap();
         let pool = ThreadPoolExecutor::new(2);
         let par_tape = build_parallel_with_tier_and_chunk(
             &doc,
@@ -1091,7 +1126,7 @@ mod tests {
             if !expect_ok {
                 doc.resize(64 + 64, b'5');
             }
-            let serial_ok = validate(&doc).is_ok();
+            let serial_ok = validate(&doc, ParseOptions::default()).is_ok();
             assert_eq!(serial_ok, expect_ok, "serial check for tail={tail:?}");
             for tier in supported_tiers() {
                 let par_res = validate_parallel_with_tier_and_chunk(

@@ -363,7 +363,7 @@ impl GroupByMode {
     }
 
     #[inline]
-    pub(crate) fn into_keys(self) -> Vec<GroupKey> {
+    fn into_keys(self) -> Vec<GroupKey> {
         match self {
             Self::Plain(ks)
             | Self::Rollup(ks)

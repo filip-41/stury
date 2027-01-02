@@ -6,15 +6,18 @@ use std::io::{self, IsTerminal};
 use std::sync::Arc;
 
 use stury::host::{CancelToken, ReadAt};
-use stury::model::columnar::ScalarValue;
+use stury::model::columnar::{LogicalType, ScalarValue};
 use stury::model::format::FormatId;
-pub(crate) use stury::ops::inspect::format_logical_type_inspect as logical_type_str;
 use stury::ops::inspect::{
     InspectError, InspectOptions, InspectScalarStyle, format_has_detail, inspect_header,
     inspect_read_at,
 };
 #[cfg(not(target_family = "wasm"))]
 use stury::ops::inspect::{inspect_bytes, inspect_scalar_shape};
+
+pub(crate) fn logical_type_str(ty: &LogicalType) -> String {
+    stury::ops::format_logical_type(ty, false, true)
+}
 
 use super::args::CliOptions;
 use super::cancel;
@@ -151,8 +154,8 @@ pub(crate) fn inspect_bytes_shape(
     tok: &dyn CancelToken,
 ) -> Result<ScalarValue, InspectShapeError> {
     if format_has_detail(fmt) {
-        let mut sv =
-            inspect_bytes(raw, fmt, iopts, InspectScalarStyle::Full, tok).map_err(map_shape_err)?;
+        let mut sv = inspect_bytes(raw, fmt, iopts, InspectScalarStyle::Full, tok, None)
+            .map_err(map_shape_err)?;
         let small = (matches!(fmt, FormatId::Csv | FormatId::Tsv)
             && (raw.len() as u64) <= CSV_EXACT_LEN_MAX_BYTES)
             .then_some(raw);

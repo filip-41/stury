@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use libfuzzer_sys::fuzz_target;
 use stury::formats::csv::write::CsvBatchWriter;
-use stury::formats::json::write::{JsonBatchWriter, JsonWriter, write_json_escaped_str};
+use stury::formats::json::write::{JsonBatchWriter, JsonWriter};
 use stury::formats::json::{self, ParseOptions};
 use stury::model::columnar::{
     ColumnData, ColumnVector, LogicalType, ScalarValue, StringView, TimeUnit,
@@ -12,7 +12,7 @@ use stury::model::columnar::{
     VectorBatch, variant_enc,
 };
 use stury::model::cst::FormatId;
-use stury::model::write::WriteOptions;
+use stury::model::write::{WriteOptions, write_quoted_escaped_str_sink};
 use stury_fuzz::{
     backing_from_vec, dict_string_col, frame_variant, string_view_column, write_and_finish_batches,
     write_and_finish_scalar, write_and_finish_tree,
@@ -232,7 +232,10 @@ fn build_bounded_variant(bytes: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
 
 fn check_valid_json_out(out: &[u8], fmt: FormatId, opts: &WriteOptions, msg: &str) {
     if fmt == FormatId::Json && !opts.color && !opts.raw_output && !opts.allow_non_finite {
-        assert!(json::validate(out).is_ok(), "{msg}");
+        assert!(
+            json::validate(out, stury::formats::json::ParseOptions::default()).is_ok(),
+            "{msg}"
+        );
     }
 }
 
@@ -245,16 +248,16 @@ fuzz_target!(|data: &[u8]| {
     let b1 = data[1];
     let payload = &data[2..];
 
-    // 1. SIMD vs scalar parity for `write_json_escaped_str` (covers both
+    // 1. SIMD vs scalar parity for `write_quoted_escaped_str_sink` (covers both
     //    `kern::write::find_json_escape_ascii` and `kern::write::find_json_escape_utf8`).
     for ascii in [false, true] {
         let mut simd_out = Vec::new();
-        write_json_escaped_str(payload, ascii, &mut simd_out);
+        write_quoted_escaped_str_sink(payload, b'"', ascii, &mut simd_out);
         let ref_out = scalar_json_escape_ref(payload, ascii);
         assert_eq!(
             simd_out,
             ref_out,
-            "write_json_escaped_str SIMD vs scalar drift (ascii={ascii}, len={})",
+            "write_quoted_escaped_str_sink SIMD vs scalar drift (ascii={ascii}, len={})",
             payload.len()
         );
     }
@@ -305,7 +308,7 @@ fuzz_target!(|data: &[u8]| {
     opts.color = (b1 & 16) != 0;
     opts.allow_non_finite = (b1 & 32) != 0;
 
-    if let Ok(tape) = json::build_with_options(
+    if let Ok(tape) = json::build(
         payload,
         ParseOptions {
             max_depth: 128,
@@ -327,7 +330,7 @@ fuzz_target!(|data: &[u8]| {
         let mut dup_json = Vec::with_capacity(payload.len().min(64) * 3 + 64);
         dup_json.extend_from_slice(b"{\"k\":1,\"k\":2,\"");
         let mut esc = Vec::new();
-        write_json_escaped_str(&payload[..payload.len().min(32)], false, &mut esc);
+        write_quoted_escaped_str_sink(&payload[..payload.len().min(32)], b'"', false, &mut esc);
         // Strip outer quotes from `esc` and insert twice as duplicate keys.
         let inner = &esc[1..esc.len() - 1];
         dup_json.extend_from_slice(inner);
@@ -335,7 +338,7 @@ fuzz_target!(|data: &[u8]| {
         dup_json.extend_from_slice(inner);
         dup_json.extend_from_slice(b"\":false,\"z\":3}");
 
-        if let Ok(tape) = json::build(&dup_json)
+        if let Ok(tape) = json::build(&dup_json, stury::formats::json::ParseOptions::default())
             && let Ok(mut w) = JsonWriter::new(FormatId::Json, opts.clone())
             && let Some(out) = write_and_finish_tree(&mut w, &tape, None)
         {
@@ -479,7 +482,7 @@ fuzz_target!(|data: &[u8]| {
     {
         for line in out.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
             assert!(
-                json::validate(line).is_ok(),
+                json::validate(line, stury::formats::json::ParseOptions::default()).is_ok(),
                 "JsonBatchWriter emitted invalid NDJSON line"
             );
         }

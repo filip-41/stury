@@ -113,7 +113,7 @@ fn string_view_outline_13_to_16_staging_single_tail_and_multi_buf() {
             ColumnData::StringView {
                 views: views0,
                 buffers: BufferBackingList::One(BufferBacking::from_tracked(Arc::new(
-                    TrackedBuf::new(raw0),
+                    TrackedBuf::new(raw0, None),
                 ))),
             },
         )],
@@ -134,8 +134,8 @@ fn string_view_outline_13_to_16_staging_single_tail_and_multi_buf() {
             ColumnData::StringView {
                 views: views1,
                 buffers: BufferBackingList::Many(vec![
-                    BufferBacking::from_tracked(Arc::new(TrackedBuf::new(raw_a.clone()))),
-                    BufferBacking::from_tracked(Arc::new(TrackedBuf::new(raw_b.clone()))),
+                    BufferBacking::from_tracked(Arc::new(TrackedBuf::new(raw_a.clone(), None))),
+                    BufferBacking::from_tracked(Arc::new(TrackedBuf::new(raw_b.clone(), None))),
                 ]),
             },
         )],

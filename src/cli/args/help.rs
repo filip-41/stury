@@ -30,15 +30,15 @@ TEXT & DOCUMENT FORMATS:
   json          Strict RFC 8259 JSON
   jsonc         JSON with comments and trailing commas
   json5         JSON5 (unquoted keys, single quotes, trailing commas)
-  ndjson        Newline-delimited JSON (alias: jsonl)
-  logfmt        Structured logfmt & CLF/Combined access logs (aliases: clf, combined-log, access-log)
+  ndjson        Newline-delimited JSON
+  logfmt        Structured logfmt & CLF/Combined access logs (--from logfmt:clf)
   json-seq      RFC 7464 RS-delimited JSON text sequences (--seq)
   yaml          YAML 1.2 (multi-doc, anchors/aliases, comments, --yaml-schema)
-  toml          TOML 1.1 (use --from toml:1.0 for strict TOML 1.0)
+  toml          TOML 1.1 (lossless CST edits, comments, tables, arrays of tables)
   hcl           HCL2 / Terraform (.hcl, .tf, .tfvars)
   xml           XML 1.0 (--xinclude, --xml-arrays, --xml-mixed, --with-attrs, --dtd)
   html          HTML5 (also streaming 'stury rewrite --html')
-  markdown      CommonMark / GitHub-Flavored Markdown (alias: md)
+  markdown      CommonMark / GitHub-Flavored Markdown
   ini           INI sections & key-values
   dotenv        .env key-values (--expand-env)
   properties    Java .properties
@@ -59,9 +59,9 @@ TABULAR, COLUMNAR & BINARY FORMATS:
   textproto     Protocol Buffers TextFormat (.textproto, .txtpb, .pbtxt)
 
 OUTPUT-ONLY RENDERERS (--to):
-  table         Aligned terminal table (--table)
+  table         Aligned terminal table (--to table)
   raw           Unquoted raw scalar strings (-r)
-  (Note: --to markdown / md renders GFM tables for tabular data or full Markdown for markup.)
+  (Note: --to markdown renders GFM tables for tabular data or full Markdown for markup.)
 
 COMPRESSION & ENCODING:
   Input:  auto-decompresses .gz/.zst/.lz4/.bz2/.xz (or --decompress) and UTF-16/32,
@@ -78,7 +78,7 @@ stury help languages - query languages (mutually exclusive; default: --jq)
               Note: NDJSON/CSV/Parquet emit one object per row; pass -s/--slurp for an array.
   --sq        Stury Query: readable pipelines, joins (--with -> sources.<name>), update {}, check {}
               Example: stury --sq 'for x in input.items where x.n > 0 { yield x.name }' data.json
-  --sql       Stateless SQL over any format (table name: _ or input; --with NAME=[FORMAT:]PATH)
+  --sql       Stateless SQL over any format (table name: _; --with NAME=[FORMAT:]PATH)
               Example: stury --sql 'SELECT team, COUNT(*) FROM _ GROUP BY team' data.csv
   --jsonpath  RFC 9535 JSONPath navigation
               Example: stury --jsonpath '$.items[?@.n > 0].name' data.json
@@ -91,7 +91,7 @@ stury help languages - query languages (mutually exclusive; default: --jq)
 Run 'stury help <jq|sq|sql|jsonpath|xpath|css|peg>' for syntax & examples of a specific language.
 ";
 
-pub(crate) const HELP_EXIT_CODES: &str = "\
+const HELP_EXIT_CODES: &str = "\
 stury help exit-codes - CLI exit status codes
 
   0    Success (or valid / documents equal / clean under --check)
@@ -124,16 +124,16 @@ QUERY & CONVERT:
   (default)            Query with --jq, --sq, --sql, --jsonpath, --xpath, --css, or --peg
   inspect|outline|fmt  O(1) metadata inspect, budget-bounded outline, format/convert
 EDIT & MERGE:
-  edit | patch      Lossless byte-preserving CST edit and RFC 6902/7396 patch
+  edit              Lossless byte-preserving CST edit and RFC 6902/7396 patch
   rewrite           Streaming constant-RAM HTML5 rewriter (--html)
   diff | merge      Semantic/keyed diff and guarded 3-way CST merge
 VALIDATE & SCHEMA:
-  validate | check  Validate syntax, --schema, or declarative --sq assertions
+  validate          Validate syntax, --schema, or declarative --sq assertions
   schema            Infer, impact, migrate, codegen, or convert schemas
 LOCAL DB & SERVERS:
   db                Manage .dbsty/ DBs (init, import, export, search, get, delete, drop, ...)
-  repl              Interactive cancellable query REPL (also: stury --repl)
-  serve|mcp|lsp     JSON-RPC daemon (--stdio/--socket), MCP (--mcp), and stdio LSP
+  repl              Interactive cancellable query REPL
+  serve|mcp|lsp     JSON-RPC 2.0 daemon (--stdio/--socket), MCP, and stdio LSP
 TOOLING:
   anonymize|synth|pipeline  Keyed pseudonymization, synthetic data, and declarative pipelines
   config            Inspect, validate, or emit JSON Schema for stury.toml
@@ -141,7 +141,7 @@ TOOLING:
 
 COMMON OPTIONS:
   --jq | --sq | --sql | --jsonpath | --xpath | --css | --peg  Select query language (default: jq)
-  --from FMT / --to FMT / --table  Force input/output format or render aligned table
+  --from FMT / --to FMT            Force input/output format (--to table for aligned table)
   --with NAME=[FMT:]PATH           Join auxiliary file or .dbsty/ table (SQL / sq)
   --schema PATH                    Validate against JSON Schema, SQL DDL, XSD, or DTD
   --quarantine FILE / --skip-bad   Route malformed NDJSON/CSV rows to NDJSON & keep going
@@ -157,7 +157,7 @@ COMMON OPTIONS:
   -h/--help, -V/--version          Show help or print version and ISA tier
 
 MORE HELP: Run 'stury <subcommand> --help' (or 'stury help <db|schema> <subcmd>').
-  Subcommands: validate|check fmt edit patch rewrite diff merge inspect outline anonymize synth
+  Subcommands: validate fmt edit rewrite diff merge inspect outline anonymize synth
                pipeline schema config db repl serve mcp lsp completions
   Languages:   languages jq sq sql jsonpath xpath css peg
   Topics:      formats follow ci streaming joins exit-codes all
@@ -168,13 +168,12 @@ stury - multi-format structured data query, validation, and lossless edit CLI
 
 USAGE:
   stury [OPTIONS] [FILTER] [FILE...]
-  stury validate|check [OPTIONS] [FILE...]
-  stury check --schema SCHEMA [OPTIONS] [FILE...]
-  stury check --sq [OPTIONS] FILTER [FILE...]
+  stury validate [OPTIONS] [FILE...]
+  stury validate --schema SCHEMA [OPTIONS] [FILE...]
+  stury validate --sq [OPTIONS] FILTER [FILE...]
   stury schema <infer|impact|migrate|codegen|convert> [OPTIONS] ...
   stury fmt [OPTIONS] [FILE...]
-  stury edit [OPTIONS] [FILTER] [FILE...]
-  stury patch [OPTIONS] PATCH [FILE...]
+  stury edit [OPTIONS] [FILTER|PATCH] [FILE...]
   stury rewrite --html [RULE...] [FILE...]
   stury diff [OPTIONS] OLD NEW
   stury merge [OPTIONS] BASE OURS THEIRS
@@ -182,27 +181,26 @@ USAGE:
   stury outline [OPTIONS] [FILE...]
   stury anonymize [OPTIONS] [FILE]
   stury synth [OPTIONS]
-  stury pipeline <run|check> [OPTIONS] SPEC
+  stury pipeline <SPEC> [OPTIONS]
   stury config [show|validate|schema] [OPTIONS]
   stury db <init|import|export|search|get|delete|drop|compact|verify|status|index> [OPTIONS] ...
   stury repl [OPTIONS] [FILE]
   stury serve <--stdio|--socket PATH> [OPTIONS]
   stury mcp [OPTIONS]
   stury lsp [--stdio] [--schema PATH] [OPTIONS]
-  stury completions <bash|zsh|fish|powershell|elvish>
+  stury completions <bash|zsh|fish|pwsh|elvish>
   stury help [SUBCOMMAND|TOPIC|all]
   stury help <db|schema> <SUBCMD>
 
 QUERY, JOINS & LANGUAGES:
   --jq                         jq 1.8.2 compatible filter language (default)
   --sq                         Stury Query language (pipelines, update {}, check {})
-  --sq-shadowing-keywords MODE warn, disabled, enforce, strict-enforce
   --sql / --jsonpath / --xpath / --css / --peg
                                Select SQL, RFC 9535 JSONPath, XPath 1.0, CSS, or PEG
   --xpath-ns PREFIX=URI        Bind XML namespace prefix (repeatable)
   CSS display suffixes:        text{}, attr{name}, html{}, json{}, table{}
   --with NAME=[FORMAT:]PATH    Register auxiliary table/variable or .dbsty/ DB (repeatable)
-  --with-filename              Include _filename provenance column on SQL/relational queries
+  --with-filename              Promote hidden _file column into SELECT * (_file is always selectable by name)
   --null-missing-columns       Treat missing SQL/union columns as NULL
   --partition-by COL[,COL...]  Write Hive-partitioned Parquet/Arrow output to -o <dir>
   --each / --no-filename       Evaluate per file (with FILE: prefix) / omit filename prefixes
@@ -217,11 +215,10 @@ QUERY, JOINS & LANGUAGES:
   --args / --jsonargs          Pass remaining positional args as strings or JSON
   --seq                        Read and write RFC 7464 JSON text sequences
   --stream / --stream-errors   Emit jq [path, leaf] stream events (--jq only)
-  --repl                       Interactive cancellable REPL (same as 'stury repl')
 
 INPUT, I/O, COMPRESSION & ENCODING:
   --from FORMAT                Force input format (json, jsonc, json5, ndjson, json-seq, logfmt,
-                               clf, csv, tsv, yaml, toml, toml:1.0, hcl, xml, html, markdown,
+                               logfmt:clf, csv, tsv, yaml, toml, hcl, xml, html, markdown,
                                ini, dotenv, properties, lua, cbor, msgpack, protobuf, textproto,
                                sqlite, parquet, orc, arrow, avro, sty, xlsx, ods)
   --to FORMAT                  Any writable format above, arrow:stream, raw, or table
@@ -231,7 +228,7 @@ INPUT, I/O, COMPRESSION & ENCODING:
   --decompress                 Decompress gzip, zstd, lz4, bzip2, or xz input streams
   --compress CODEC             Compress output stream (none, gzip, zstd, lz4)
   --compress-level N           Output compression level (requires --compress)
-  -o/--output/--out FILE       Write output to FILE instead of stdout (atomic on overwrite)
+  -o/--output FILE             Write output to FILE instead of stdout (atomic on overwrite)
   --force                      Allow writing binary formats to an interactive terminal
   -F/--follow                  Incrementally tail NDJSON/JSON-seq/line files
   --follow-poll-ms N           Poll interval in ms for --follow (default: 25)
@@ -241,14 +238,13 @@ INPUT, I/O, COMPRESSION & ENCODING:
   --window DUR                 Sliding window span (integer multiple of --every, max 360 panes)
   --emit-empty                 Emit empty windows on idle ticks (catch-up capped at 10)
   --no-window-meta             Suppress _window_start, _window_end, _window_count fields
-  -g/--glob PAT, --include PAT, --exclude PAT
-                               Filter directory walk with gitignore-style globs
+  -g/--glob PAT                Filter directory walk with gitignore-style globs (prefix '!' to exclude)
   --no-ignore, --hidden, -r/--recursive, --files-from FILE
                                Directory walk & ignore controls
 
 FORMAT OPTIONS:
   JSON / NDJSON / YAML:
-    --canonical-jcs            Validate or emit RFC 8785 Canonical JSON (also --to json:jcs)
+    --canonical-jcs            Validate or emit RFC 8785 Canonical JSON (with --to json)
     --dups POLICY              Duplicate key handling: default, last, first, all, refuse
     --yaml-schema / --out-yaml-schema MODE
                                YAML schema dialect: core, json, failsafe, 1.1
@@ -294,7 +290,6 @@ FORMAT OPTIONS:
     --proto-message NAME       Root message name inside --proto schema
 
 OUTPUT & FORMATTING:
-  --table                      Aligned terminal table (--to table; SQL table name in 'schema')
   --max-width N                Cap line width for --to table / --to markdown (N >= 1)
   -c/--compact-output          Compact single-line output
   -r/--raw-output              Emit raw unquoted strings (-r is --recursive on fmt/edit)
@@ -310,29 +305,28 @@ OUTPUT & FORMATTING:
   --unbuffered                 Flush stdout after each emitted value
   --redact /PTR                Redact RFC 6901 JSON Pointer fields as \"[REDACTED]\" (repeatable)
 
-EDIT, PATCH, DIFF, MERGE & REWRITE:
+EDIT, DIFF, MERGE & REWRITE:
   -i/--in-place                Atomically update file(s) in place (refuses compressed files)
-  --check                      Exit 1 if any file would change (fmt/edit/patch; validate for config)
-  --diff                       Preview unified diff without writing changes (fmt/edit/patch)
-  --create / --upsert          Create missing keys/paths during edit
-  --verify                     Run post-commit CST verifier (edit/patch)
+  --check                      Exit 1 if any file would change (fmt/edit)
+  --diff                       Preview unified diff without writing changes (fmt/edit)
+  --create                     Create missing keys/paths during edit
+  --verify                     Run post-commit CST verifier (edit)
   --atomic                     Stage & verify all files before atomic commit (implies -i)
   --verify-schema FILE         Validate every staged output against JSON Schema, DDL, or XSD
-  --verify-query EXPR          Verify every staged output via query (edit/patch)
+  --verify-query EXPR          Verify every staged output via query (edit)
   --verify-lang LANG           Language for --verify-query (default: jq)
-  --edit-anchors               Allow unsharing YAML anchors/aliases during edit/patch
-  --merge-patch FILE           Apply RFC 7396 JSON Merge Patch losslessly (edit/patch)
+  --edit-anchors               Allow unsharing YAML anchors/aliases during edit
+  --merge-patch FILE           Apply RFC 7396 JSON Merge Patch losslessly (edit)
   --emit-patch                 Emit RFC 6902 JSON Patch (diff)
   --emit-merge-patch           Emit RFC 7396 JSON Merge Patch (diff)
   --stat / --no-moves          Show summary counts / disable move detection (diff)
   --key COLS                   Primary key column(s) for diff/merge/db import
   --ignore-path PTR            Ignore path during diff (repeatable)
-  --strategy MODE              ours, theirs, strict, conflict-markers (merge)
+  --strategy MODE              fail, ours, theirs, markers (merge)
   --diff3                      Emit git diff3 base section in merge conflicts
   --base-label/--ours-label/--theirs-label LABEL
                                Custom conflict marker headers (merge)
   --marker-size N              Conflict marker repeat width 1..=64 (default: 7)
-  --ours / --theirs            Auto-resolve merge conflicts favoring ours or theirs
   --git                        Git merge driver mode (write OURS in place; exit 0/1)
   --install-git / --uninstall-git
                                Register or remove stury as a git merge driver
@@ -352,21 +346,21 @@ EDIT, PATCH, DIFF, MERGE & REWRITE:
 
 VALIDATION, SCHEMA & CI:
   --schema PATH                Validate against JSON Schema, SQL DDL, XSD 1.0, or XML DTD
-  --schema-draft VER           JSON Schema draft (4, 6, 7, 2019-09, 2020-12)
-  --allow-files / --no-file-refs
-                               Enable or forbid external local $ref file resolution
+  --schema-draft VER           JSON Schema draft (json-draft-04, json-draft-06, json-draft-07,
+                               json-draft-2019-09, json-schema)
+  --no-file-refs               Forbid external local $ref file resolution
   --format-assert / --no-format
                                Force JSON Schema format assertions on or off
   --dialect NAME               Schema dialect for 'infer' (json-schema, sql-ddl)
   --two-pass                   Re-validate and widen constraints ('schema infer')
   --mode MODE                  Compatibility direction ('schema impact': backward/forward/full)
-  --format text|json           Output format for 'check --schema', 'impact', 'migrate'
-  --target TARGET              Codegen target (rust, ts, python, sql, json-schema)
-  --name NAME                  Root type/schema name ('schema infer|codegen')
-  --serde / --no-serde         Enable/disable Rust serde derives ('schema codegen')
+  --table NAME                 SQL table name ('schema', 'validate --schema')
+  --target TARGET              Codegen target (rust, typescript, python, sql, json-schema, proto, avro)
+  --name NAME                  Root type/schema name ('schema infer|codegen|convert')
+  --serde                      Enable Rust serde derives ('schema codegen')
   --python-style MODE          dataclass or typeddict ('schema codegen --target python')
-  --report/--ci-format FORMAT  CI report: lines, json, sarif, github, gitlab, junit
-  --baseline FILE, --update-baseline/--write-baseline FILE, --baseline-root DIR, --no-baseline
+  --report FORMAT              CI report: lines, json, sarif, github, gitlab, junit
+  --baseline FILE, --update-baseline FILE, --baseline-root DIR, --no-baseline
                                Baseline drift tracking (--baseline-root also jails serve/mcp paths)
   --max-errors N               Cap emitted findings per file
   --quarantine FILE, --skip-bad, --max-bad-rows N, --max-bad-ratio R
@@ -375,10 +369,9 @@ VALIDATION, SCHEMA & CI:
                                Project stury.toml discovery & policy tracing
 
 OUTLINE, ANONYMIZE & SYNTH:
-  --budget N / --budget-tokens N
+  --budget-bytes N / --budget-tokens N
                                Output byte or approximate token budget (outline)
   --path-style STYLE           Copyable path notation: jq, sq, json-pointer (outline)
-  --json                       Emit structured JSON outline (outline)
   --key-env VAR / --key-file PATH / --secret-key VAL / --seed N
                                Key sources (anonymize) or deterministic PRNG seed (synth)
   --rule PATH=CLASS / --rules FILE / --detect / --detect-only
@@ -412,7 +405,6 @@ LOCAL DB, SERVERS & MCP:
   --max-request-bytes N        Max request payload bytes in serve/mcp (default: 4194304)
   --conn-timeout S, --idle-timeout S, --request-timeout S, --max-conns N
                                Connection and concurrency limits for 'stury serve'
-  --mcp                        Run Model Context Protocol server (default stdio; same as 'stury mcp')
   --no-formatting/--max-doc-bytes/--max-docs
                                Options for 'stury lsp' (stdio JSON-RPC LSP server)
 
@@ -438,9 +430,7 @@ EXIT CODES:
 
 pub(crate) const HELP_TOPICS: &[&str] = &[
     "validate",
-    "check",
     "edit",
-    "patch",
     "rewrite",
     "fmt",
     "diff",
@@ -479,7 +469,6 @@ pub(crate) const HELP_TOPICS: &[&str] = &[
 pub(crate) enum HelpTopic {
     Validate,
     Edit,
-    Patch,
     Rewrite,
     Fmt,
     Diff,
@@ -532,9 +521,8 @@ pub(crate) enum HelpTopic {
 
 pub(crate) fn parse_help_topic(s: &str) -> Option<HelpTopic> {
     match s {
-        "validate" | "check" => Some(HelpTopic::Validate),
+        "validate" => Some(HelpTopic::Validate),
         "edit" => Some(HelpTopic::Edit),
-        "patch" => Some(HelpTopic::Patch),
         "rewrite" => Some(HelpTopic::Rewrite),
         "fmt" => Some(HelpTopic::Fmt),
         "diff" => Some(HelpTopic::Diff),
@@ -552,20 +540,20 @@ pub(crate) fn parse_help_topic(s: &str) -> Option<HelpTopic> {
         "serve" => Some(HelpTopic::Serve),
         "mcp" => Some(HelpTopic::Mcp),
         "lsp" => Some(HelpTopic::Lsp),
-        "completions" | "completion" => Some(HelpTopic::Completions),
-        "formats" | "format" => Some(HelpTopic::Formats),
-        "languages" | "language" | "lang" => Some(HelpTopic::Languages),
+        "completions" => Some(HelpTopic::Completions),
+        "formats" => Some(HelpTopic::Formats),
+        "languages" => Some(HelpTopic::Languages),
         "jq" => Some(HelpTopic::Jq),
         "sq" => Some(HelpTopic::Sq),
         "sql" => Some(HelpTopic::Sql),
-        "jsonpath" | "jp" => Some(HelpTopic::JsonPath),
-        "xpath" | "xp" => Some(HelpTopic::XPath),
+        "jsonpath" => Some(HelpTopic::JsonPath),
+        "xpath" => Some(HelpTopic::XPath),
         "css" => Some(HelpTopic::Css),
         "peg" => Some(HelpTopic::Peg),
         "ci" => Some(HelpTopic::Ci),
-        "streaming" | "stream" => Some(HelpTopic::Streaming),
-        "joins" | "join" => Some(HelpTopic::Joins),
-        "exit-codes" | "exit_codes" | "exits" => Some(HelpTopic::ExitCodes),
+        "streaming" => Some(HelpTopic::Streaming),
+        "joins" => Some(HelpTopic::Joins),
+        "exit-codes" => Some(HelpTopic::ExitCodes),
         "all" => Some(HelpTopic::All),
         _ => None,
     }
@@ -604,28 +592,25 @@ pub(crate) fn subcommand_help(topic: Option<HelpTopic>) -> &'static str {
         None => HELP_TEXT,
         Some(HelpTopic::Validate) => {
             "\
-stury validate|check - validate syntax, schemas, or declarative sq checks
+stury validate - validate syntax, schemas, or declarative sq checks
 
 USAGE:
   stury validate [OPTIONS] [FILE...]
-  stury check [OPTIONS] [FILE...]
-  stury check --schema SCHEMA [OPTIONS] [FILE...]
-  stury check --sq [OPTIONS] FILTER [FILE...]
+  stury validate --schema SCHEMA [OPTIONS] [FILE...]
+  stury validate --sq [OPTIONS] FILTER [FILE...]
 
 OPTIONS:
   --schema PATH       Validate input(s) against JSON Schema, SQL DDL, XSD 1.0, XML DTD, Protobuf (.proto), or Avro (.avsc)
-  --schema-draft VER  JSON Schema draft override: 4, 6, 7, 2019-09, 2020-12
+  --schema-draft VER  JSON Schema draft override: json-draft-04, json-draft-06, json-draft-07, json-draft-2019-09, json-schema
   --dtd               Validate XML against internal <!DOCTYPE [...]> or --schema DTD
   --canonical-jcs     Validate RFC 8785 Canonical JSON byte form
-  --allow-files / --no-file-refs
-                      Enable or forbid external local $ref file resolution in schemas
+  --no-file-refs      Forbid external local $ref file resolution in schemas
   --format-assert / --no-format
                       Force JSON Schema format assertions on or off
   --dups POLICY       Duplicate key handling: default, last, first, all, refuse
-  --report/--ci-format FORMAT
-                      CI report: lines, json, sarif, github, gitlab, junit
+  --report FORMAT     CI report: lines, json, sarif, github, gitlab, junit
   --baseline FILE     Suppress findings already recorded in baseline FILE
-  --update-baseline/--write-baseline FILE
+  --update-baseline FILE
                       Atomically record current findings into baseline FILE (exit 0)
   --baseline-root DIR Root dir for normalizing baseline paths
   --no-baseline       Ignore configured baseline from stury.toml
@@ -636,10 +621,9 @@ OPTIONS:
   --max-bad-ratio R   Abort with exit 5 when bad_rows/total_rows exceeds R (0.0..=1.0)
   --redact /PTR       Redact offending values at/beneath /PTR in reports/quarantine
   --no-filename       Omit filename prefixes in text diagnostics
-  --format text|json  Output format for schema validation diagnostics (default: text)
-  --from FORMAT       Force input format (including toml:1.0, csv, ndjson, json-seq, ...)
-  --to json           Emit structured JSON findings (with check --sq / --schema)
-  -o/--output/--out   Write report to FILE instead of stdout (with --schema or --report)
+  --from FORMAT       Force input format (including toml, csv, ndjson, json-seq, ...)
+  --to json           Emit structured JSON findings (with validate --sq / --schema)
+  -o/--output FILE    Write report to FILE instead of stdout (with --schema or --report)
   --encoding ENC, --encoding-lossy, --decompress
                       Input encoding transcoding and stream decompression
   --xinclude, --xinclude-base DIR
@@ -654,23 +638,23 @@ OPTIONS:
                       CSV/TSV read options
   --config FILE, --no-config, --explain-config
                       Project stury.toml discovery and policy tracing
-  -g/--glob PAT, --include PAT, --exclude PAT, --no-ignore, --hidden, --files-from FILE
+  -g/--glob PAT, --no-ignore, --hidden, --files-from FILE
                       Directory walk and ignore controls
   --max-depth N, --max-nodes N, --max-memory BYTES, --threads N
-  --max-steps N       Step budget for 'check --sq' / 'check --schema'
+  --max-steps N       Step budget for 'validate --sq' / 'validate --schema'
   -f/--from-file FILE Load sq check script from FILE
   -C/--color-output, -M/--monochrome-output, --color auto|always|never
 
 EXAMPLES:
-  stury validate --from toml:1.0 Cargo.toml
-  stury check --schema schemas/deploy.schema.json --report sarif deploy/ > results.sarif
-  stury check --sq 'assert on input.port: input.port >= 1024 else \"privileged\"' config.yaml
+  stury validate --from toml Cargo.toml
+  stury validate --schema schemas/deploy.schema.json --report sarif deploy/ > results.sarif
+  stury validate --sq 'assert on input.port: input.port >= 1024 else \"privileged\"' config.yaml
   stury validate --skip-bad --quarantine bad.ndjson --max-bad-rows 10 events.ndjson
 
 EXIT CODES:
   0  Valid (or baseline updated)
-  1  Validation failure ('check --schema' / 'check --sq'), or syntax error on
-     'check --schema' without --report
+  1  Validation failure ('validate --schema' / 'validate --sq'), or syntax error on
+     'validate --schema' without --report
   2  CLI usage, invalid option, config error, schema parse, or I/O open error
   3  sq check script compile error
   5  Runtime, parse ('validate' or '--report'), quarantine circuit-breaker, or limit error
@@ -681,11 +665,13 @@ SEE ALSO:
         }
         Some(HelpTopic::Edit) => {
             "\
-stury edit - lossless byte-preserving CST editing
+stury edit - lossless byte-preserving CST editing and RFC 6902/7396 patching
 
 USAGE:
-  stury edit [OPTIONS] FILTER [FILE...]
+  stury edit [OPTIONS] FILTER|PATCH [FILE...]
   stury edit --sq [OPTIONS] FILTER [FILE...]
+  stury edit -f SCRIPT_OR_PATCH_FILE [OPTIONS] [FILE...]
+  stury edit --merge-patch FILE [OPTIONS] [FILE...]
 
 EDIT GRAMMAR (default / --jq):
   .a.b = <json>              Set existing key/element
@@ -693,7 +679,7 @@ EDIT GRAMMAR (default / --jq):
   add(.a.b; <json>)          Add/insert member or element
   del(.a.b)                  Delete member or element
   rename(.a.b; \"new\")        Rename object/mapping key (2nd arg is new key name)
-  [{\"op\":...}]               Apply RFC 6902 JSON Patch array
+  [{\"op\":...}]               Apply RFC 6902 JSON Patch array (inline or via patch file / -f)
   Pipe multiple operations with '|' (e.g. '.a = 1 | del(.b)')
 
 SQ UPDATE SYNTAX (--sq, -f file.sq, or auto-detected for non-'.'/'['/del/add/rename):
@@ -711,7 +697,7 @@ SQ UPDATE SYNTAX (--sq, -f file.sq, or auto-detected for non-'.'/'['/del/add/ren
 
 OPTIONS:
   --from FORMAT        Force input format
-  -f/--from-file FILE  Load the edit script from FILE
+  -f/--from-file FILE  Load the edit script or JSON Patch from FILE
   --merge-patch FILE   Apply an RFC 7396 JSON Merge Patch file losslessly
   --dups POLICY        Duplicate keys: enforces 'refuse' only (CST preserves duplicates in place)
   --redact /PTR        Omit raw source snippets from diagnostics (repeatable)
@@ -719,7 +705,7 @@ OPTIONS:
   -o/--output FILE     Write edited output to FILE (atomic on overwrite)
   --check              Exit 1 if any file would change (lists dirty files on stderr)
   --diff               Print unified diff preview without writing (exits 1 if changed)
-  --create / --upsert  Create missing parent/leaf keys when setting paths
+  --create             Create missing parent/leaf keys when setting paths
   --atomic             Stage & verify all files before atomic rename commit (implies -i)
   --verify             Run post-commit CST verification
   --verify-schema FILE Validate every staged output against JSON Schema, DDL, or XSD
@@ -729,67 +715,25 @@ OPTIONS:
   --facts-policy MODE  preserve, drop, strict, warn
   --encoding ENC, --encoding-lossy, --decompress, --compress CODEC, --compress-level N
   --config FILE, --no-config, --explain-config
-  -g/--glob PAT, --include PAT, --exclude PAT, --no-ignore, --hidden
+  -g/--glob PAT, --no-ignore, --hidden
   -r/--recursive, --files-from FILE
 
 EXAMPLES:
   stury edit -i '.server.port = 9090 | del(.server.legacy)' config.jsonc
   stury edit --diff --create '.service.tls = true' app.yaml
   stury edit --sq 'set input.replicas = 3; rename input.env -> environment' deploy.yaml
+  stury edit '[{\"op\":\"replace\",\"path\":\"/port\",\"value\":9090}]' config.toml
   stury edit --merge-patch overlay.json -o out.json base.json
 
 EXIT CODES:
   0  Success (or clean under --check / no diff under --diff)
   1  Files would change under --check or --diff
   2  CLI usage, invalid option, or I/O open error
-  3  Edit script compile error
+  3  Edit script or JSON Patch compile error
   5  Runtime, parse, anchor, or CST verification error
 
 SEE ALSO:
-  stury help patch, stury help merge, stury help sq, stury help exit-codes
-"
-        }
-        Some(HelpTopic::Patch) => {
-            "\
-stury patch - apply RFC 6902 JSON Patch losslessly via CST
-
-USAGE:
-  stury patch [OPTIONS] PATCH [FILE...]
-  stury patch -f PATCH_FILE [OPTIONS] [FILE...]
-
-  PATCH may be an inline JSON Patch array '[{\"op\":...}]' or a path to a JSON Patch file.
-
-OPTIONS:
-  --from FORMAT        Force input format
-  -f/--from-file FILE  Load the JSON Patch from FILE
-  --merge-patch FILE   Apply an RFC 7396 JSON Merge Patch file losslessly
-  -i/--in-place        Atomically update file(s) in place (refuses compressed files)
-  -o/--output FILE     Write patched output to FILE
-  --check              Exit 1 if any file would change
-  --diff               Print unified diff preview without writing
-  --atomic             Stage & verify all files before atomic rename commit (implies -i)
-  --verify             Run post-commit CST verification
-  --verify-schema FILE Validate every staged output against JSON Schema, DDL, or XSD
-  --verify-query EXPR  Validate every staged output via query (fails on error, empty, false, null)
-  --verify-lang LANG   Language for --verify-query (default: jq; supports sq, sql, jsonpath, xpath, css)
-  --edit-anchors       Allow unsharing YAML anchors/aliases
-  --facts-policy MODE  preserve, drop, strict, warn
-  --encoding ENC, --encoding-lossy, --decompress, --compress CODEC, --compress-level N
-
-EXAMPLES:
-  stury patch '[{\"op\":\"replace\",\"path\":\"/port\",\"value\":9090}]' config.toml
-  stury patch --diff -f changes.patch.json deploy.yaml
-  stury diff --emit-patch old.yaml new.yaml | stury patch -i - target.yaml
-
-EXIT CODES:
-  0  Success (or clean under --check / no diff under --diff)
-  1  Files would change under --check or --diff
-  2  CLI usage, invalid option, or I/O open error
-  3  Invalid JSON Patch document or compile error
-  5  Runtime, test-op failure, parse, or CST verification error
-
-SEE ALSO:
-  stury help edit, stury help diff, stury help exit-codes
+  stury help merge, stury help diff, stury help sq, stury help exit-codes
 "
         }
         Some(HelpTopic::Rewrite) => {
@@ -838,10 +782,10 @@ USAGE:
   stury fmt [OPTIONS] [FILE...]
 
 OPTIONS:
-  --from FORMAT        Force input format (e.g. jsonc, toml:1.0, csv, parquet, ...)
-  --to FORMAT          Output format (arrow:stream, parquet, sty, yaml, toml, json:jcs,
+  --from FORMAT        Force input format (e.g. jsonc, toml, csv, parquet, ...)
+  --to FORMAT          Output format (arrow:stream, parquet, sty, yaml, toml,
                        table, markdown, ...)
-  --canonical-jcs      Emit RFC 8785 Canonical JSON (also --to json:jcs)
+  --canonical-jcs      Emit RFC 8785 Canonical JSON (with --to json)
   --encoding ENC       Input text encoding (auto, utf-8, utf-16le/be, utf-32le/be,
                        latin1, windows-1252)
   --encoding-lossy     Replace invalid input bytes with U+FFFD during transcoding
@@ -865,7 +809,7 @@ OPTIONS:
   -o/--output FILE     Write output to FILE (atomic on overwrite)
   --check              Exit 1 if any file would be reformatted
   --diff               Print unified diff preview without writing
-  --report/--ci-format FORMAT  CI report for --check (lines, json, sarif, github, gitlab, junit)
+  --report FORMAT      CI report for --check (lines, json, sarif, github, gitlab, junit)
   --baseline FILE, --update-baseline FILE, --baseline-root DIR, --no-baseline, --max-errors N
   --quarantine FILE, --skip-bad, --max-bad-rows N, --max-bad-ratio R
   -c/--compact-output, --indent -1..7, --tab, -S/--sort-keys, -a/--ascii-output
@@ -879,13 +823,13 @@ OPTIONS:
   --expand-env, --proto, --proto-message, --delimiter, --header/--no-header, --quote
   --all-strings, --comment CHAR, --ragged
   --config FILE, --no-config, --explain-config
-  -g/--glob PAT, --include PAT, --exclude PAT, --no-ignore, --hidden
+  -g/--glob PAT, --no-ignore, --hidden
   -r/--recursive, --files-from FILE
   --threads N, --max-depth N, --max-nodes N, --max-memory BYTES
 
 EXAMPLES:
   stury fmt --check --report sarif config/
-  stury fmt --to json:jcs -o canonical.json payload.json
+  stury fmt --to json --canonical-jcs -o canonical.json payload.json
   stury fmt --to parquet --skip-bad --quarantine bad.ndjson -o events.parquet events.ndjson
   stury fmt --to xlsx --xlsx-auto-width --xlsx-freeze-header --xlsx-autofilter \\
     -o report.xlsx data.csv
@@ -909,9 +853,8 @@ USAGE:
 
 OPTIONS:
   --from FORMAT        Force input format for both files
-  --to json            Emit structured JSON diff output
-  --table              Render columnar diff as an aligned terminal table
-  --emit-patch         Emit RFC 6902 JSON Patch array (pipe into 'stury patch')
+  --to FORMAT          Emit structured JSON (--to json) or aligned table (--to table)
+  --emit-patch         Emit RFC 6902 JSON Patch array (pipe into 'stury edit')
   --emit-merge-patch   Emit RFC 7396 JSON Merge Patch object (pipe into 'stury edit --merge-patch')
   --dups POLICY        Duplicate key handling: default, last, first, all, refuse
   --redact /PTR        Redact targeted fields / omit raw source snippets
@@ -929,7 +872,7 @@ OPTIONS:
 
 EXAMPLES:
   stury diff old.yaml new.yaml
-  stury diff --key id --table before.csv after.csv
+  stury diff --key id --to table before.csv after.csv
   stury diff --ignore-path /updated_at --emit-patch a.json b.json > patch.json
   stury diff --stat --to json old.toml new.toml
 
@@ -940,7 +883,7 @@ EXIT CODES:
   5  Runtime, parse, or resource-limit error
 
 SEE ALSO:
-  stury help merge, stury help patch, stury help exit-codes
+  stury help merge, stury help edit, stury help exit-codes
 "
         }
         Some(HelpTopic::Merge) => {
@@ -952,8 +895,7 @@ USAGE:
 
 OPTIONS:
   --from FORMAT        Force input format
-  --strategy MODE      strict (default), ours, theirs, conflict-markers (CST formats only)
-  --ours / --theirs    Auto-resolve conflicts favoring ours or theirs
+  --strategy MODE      fail (default), ours, theirs, markers (CST formats only)
   --diff3              Emit git diff3 base section in conflict markers
   --base-label/--ours-label/--theirs-label LABEL
   --marker-size N      Conflict marker repeat width (1..=64, default: 7)
@@ -975,8 +917,8 @@ OPTIONS:
 
 EXAMPLES:
   stury merge base.yaml ours.yaml theirs.yaml -o merged.yaml
-  stury merge --strategy conflict-markers --diff3 base.toml ours.toml theirs.toml
-  stury merge --key name --ours base.json ours.json theirs.json
+  stury merge --strategy markers --diff3 base.toml ours.toml theirs.toml
+  stury merge --key name --strategy ours base.json ours.json theirs.json
   stury merge --git %O %A %B
 
 EXIT CODES:
@@ -1002,13 +944,12 @@ USAGE:
 OPTIONS:
   --from FORMAT        Force input format
   --to FORMAT          Output format: json (default), yaml, toml, csv, table
-  --table              Shorthand for --to table
   --encoding ENC, --encoding-lossy, --decompress
   --header/--no-header, --delimiter, --quote, --all-strings, --comment (CSV/TSV)
   --max-memory BYTES   Memory budget for footer/header reads
   -c/--compact-output, -C/--color-output, -M/--monochrome-output
 EXAMPLES:
-  stury inspect --table events.parquet
+  stury inspect --to table events.parquet
   stury inspect app.dbsty
   stury inspect --to yaml metrics.csv
 
@@ -1032,19 +973,19 @@ USAGE:
   (CSV/TSV/Parquet/Arrow/STY/XLSX/ODS/.dbsty/) within a strict byte or token budget.
 
 OPTIONS:
-  --budget N           Maximum output size in bytes (alias: --budget-bytes; default: 4096)
+  --budget-bytes N     Maximum output size in bytes (default: 4096)
   --budget-tokens N    Approximate token budget (~4 bytes/token)
   --max-depth N        Maximum container nesting depth to expand
   --path-style STYLE   Copyable path notation: jq (default), sq, json-pointer
-  --to json | --json   Emit structured JSON outline
+  --to json            Emit structured JSON outline
   --from FORMAT        Force input format
   --header/--no-header, --delimiter, --quote, --all-strings, --comment (CSV/TSV)
   --sheet NAME|IDX     Select worksheet (XLSX/ODS)
   --max-memory BYTES   Memory budget for input reads
 
 EXAMPLES:
-  stury outline --budget 512 config.yaml
-  stury outline --budget-tokens 200 --json events.ndjson
+  stury outline --budget-bytes 512 config.yaml
+  stury outline --budget-tokens 200 --to json events.ndjson
   stury outline --path-style sq data.json
   stury outline metrics.parquet
 
@@ -1069,7 +1010,6 @@ USAGE:
 OPTIONS:
   --config FILE        Load an explicit stury.toml file
   --no-config          Ignore discovered stury.toml files
-  --check              Alias for 'stury config validate'
   --to json            Emit effective config as JSON
   -o/--output FILE     Write output to FILE instead of stdout
 
@@ -1136,12 +1076,11 @@ OPTIONS:
   --budget-bytes N     Incremental maintenance byte budget for 'db compact' (default: full compaction)
   --limit N            Maximum ranked hits for 'db search' (default: 20)
   --require-all        Require every query term to match in 'db search'
-  --table              Shorthand for --to table
 
 EXAMPLES:
   stury db init app.dbsty
   stury db import app.dbsty users users.csv --key id
-  stury --sql 'SELECT name FROM users WHERE score > 80' --table app.dbsty
+  stury --sql 'SELECT name FROM users WHERE score > 80' --to table app.dbsty
   stury db export app.dbsty users --to parquet -o users.parquet
 
 EXIT CODES:
@@ -1212,14 +1151,13 @@ USAGE:
 OPTIONS:
   --to FORMAT          Output format (json, ndjson, csv, parquet, arrow, sty, xlsx, yaml,
                        toml, table)
-  --table              Shorthand for --to table
   -o/--output FILE     Write output to FILE instead of stdout
   --threads N          Worker threads for export
   -e/--exit-status     Exit 4 if no rows are emitted
 
 EXAMPLES:
   stury db export app.dbsty users --to parquet -o users.parquet
-  stury db export app.dbsty users --table
+  stury db export app.dbsty users --to table
   stury db export app.dbsty users --to ndjson -e -o users.ndjson
 
 EXIT CODES:
@@ -1243,11 +1181,10 @@ OPTIONS:
   --limit N            Maximum ranked hits (default: 20)
   --require-all        Require every query term to match
   --to FORMAT          Output format (json, ndjson, csv, table, ...)
-  --table              Shorthand for --to table
   -e/--exit-status     Exit 4 if no hits are returned
 
 EXAMPLES:
-  stury db search app.dbsty docs idx_fts 'fast parser' --limit 10 --table
+  stury db search app.dbsty docs idx_fts 'fast parser' --limit 10 --to table
 
 EXIT CODES:
   0  Success
@@ -1268,7 +1205,6 @@ USAGE:
 
 OPTIONS:
   --to FORMAT          Output format (json, ndjson, yaml, toml, table, ...)
-  --table              Shorthand for --to table
   -e/--exit-status     Exit 4 when the row is not found
 
 EXAMPLES:
@@ -1356,7 +1292,6 @@ USAGE:
 
 OPTIONS:
   --to FORMAT          Output format (json, yaml, toml, csv, table)
-  --table              Shorthand for --to table
   -o/--output FILE     Write report to FILE instead of stdout
 
 EXAMPLES:
@@ -1381,12 +1316,11 @@ USAGE:
 
 OPTIONS:
   --to FORMAT          Output format (json, yaml, toml, csv, table)
-  --table              Shorthand for --to table
   -o/--output FILE     Write status output to FILE instead of stdout
 
 EXAMPLES:
   stury db status app.dbsty
-  stury db status app.dbsty --table
+  stury db status app.dbsty --to table
 
 EXIT CODES:
   0  Success
@@ -1435,41 +1369,41 @@ stury schema - schema inference, impact analysis, migration planning, codegen, a
 
 USAGE:
   stury schema infer [INPUT...] [--dialect json-schema|sql-ddl|proto|avro] [--two-pass]
-         [--table NAME] [--name NAME] [--out PATH]
-  stury schema impact <OLD> <NEW> [--mode backward|forward|full] [--format text|json] [--out PATH]
-  stury schema migrate <OLD> <NEW> [--table NAME] [--format text|json] [--out PATH]
-  stury schema codegen <SCHEMA> --target rust|ts|typescript|python|sql|json-schema|proto|avro
-         [--name NAME] [--table NAME] [--serde|--no-serde]
-         [--python-style dataclass|typeddict] [--out PATH]
+         [--table NAME] [--name NAME] [-o PATH]
+  stury schema impact <OLD> <NEW> [--mode backward|forward|full] [--to json] [-o PATH]
+  stury schema migrate <OLD> <NEW> [--table NAME] [--to json] [-o PATH]
+  stury schema codegen <SCHEMA> --target rust|typescript|python|sql|json-schema|proto|avro
+         [--name NAME] [--table NAME] [--serde]
+         [--python-style dataclass|typeddict] [-o PATH]
   stury schema convert <SCHEMA> --to json-schema|sql-ddl|proto|avro
-         [--name NAME] [--table NAME] [--proto-message NAME] [--out PATH]
+         [--name NAME] [--table NAME] [--proto-message NAME] [-o PATH]
 
 OPTIONS:
   --dialect NAME      Output schema dialect for 'infer': json-schema (default), sql-ddl, proto, avro
   --two-pass          Re-validate inputs and widen constraints in 'infer'
   --mode MODE         Compatibility direction for 'impact': backward (default), forward, full
-  --format text|json  Output format for 'impact' and 'migrate' (default: text; overrides --to json)
-  --target TARGET     Codegen target: rust, ts|typescript, python, sql, json-schema, proto, avro
+  --to json           Emit JSON output for 'impact' and 'migrate' (default: text)
+  --target TARGET     Codegen target: rust, typescript, python, sql, json-schema, proto, avro
   --to TARGET         Target schema dialect for 'convert': json-schema, sql-ddl, proto, avro
   --proto-message N   Target root message name when loading a .proto schema
-  --schema-draft VER  JSON Schema draft override: 4, 6, 7, 2019-09, 2020-12
-  --allow-files / --no-file-refs
-                      Enable or forbid external local $ref file resolution
+  --schema-draft VER  JSON Schema draft override: json-draft-04, json-draft-06, json-draft-07,
+                      json-draft-2019-09, json-schema
+  --no-file-refs      Forbid external local $ref file resolution
   --format-assert / --no-format
                       Force JSON Schema format assertions on or off
   --name NAME         Root type/schema name ('infer', 'codegen', 'convert')
   --table NAME        SQL table name ('infer', 'migrate', 'codegen', 'convert')
-  --serde/--no-serde  Enable/disable Rust serde derives in 'codegen' (default: off)
+  --serde             Enable Rust serde derives in 'codegen' (default: off)
   --python-style MODE dataclass (default) or typeddict ('codegen --target python')
-  -o/--output/--out   Write output to PATH instead of stdout
+  -o/--output FILE    Write output to PATH instead of stdout
   --max-depth N, --max-nodes N, --max-steps N, --max-memory BYTES, --threads N
 
 EXAMPLES:
-  stury schema infer --two-pass events.ndjson --out events.schema.json
+  stury schema infer --two-pass events.ndjson -o events.schema.json
   stury schema impact --mode backward v1.proto v2.proto
-  stury schema migrate v1.sql v2.sql --table users --format json
-  stury schema codegen user.schema.json --target rust --name User --serde --out user.rs
-  stury schema convert user.proto --to avro --out user.avsc
+  stury schema migrate v1.sql v2.sql --table users --to json
+  stury schema codegen user.schema.json --target rust --name User --serde -o user.rs
+  stury schema convert user.proto --to avro -o user.avsc
 
 EXIT CODES:
   0  Success / compatible ('migrate' always exits 0 on valid schemas)
@@ -1487,14 +1421,14 @@ stury schema infer - infer JSON Schema or SQL DDL from sample data
 
 USAGE:
   stury schema infer [INPUT...] [--dialect json-schema|sql-ddl] [--two-pass]
-         [--table NAME] [--name NAME] [--out PATH]
+         [--table NAME] [--name NAME] [-o PATH]
 
 OPTIONS:
   --dialect NAME      Output schema dialect: json-schema (default), sql-ddl
   --two-pass          Re-validate inputs and widen constraints
   --name NAME         Root schema title / name
   --table NAME        SQL table name (with --dialect sql-ddl)
-  -o/--output/--out   Write inferred schema to PATH instead of stdout
+  -o/--output PATH    Write inferred schema to PATH instead of stdout
   --max-depth N, --max-nodes N, --max-steps N, --max-memory BYTES, --threads N
 
 EXAMPLES:
@@ -1515,19 +1449,19 @@ SEE ALSO:
 stury schema impact - analyze compatibility between two schema versions
 
 USAGE:
-  stury schema impact <OLD> <NEW> [--mode backward|forward|full] [--format text|json] [--out PATH]
+  stury schema impact <OLD> <NEW> [--mode backward|forward|full] [--to json] [-o PATH]
 
 OPTIONS:
   --mode MODE         Compatibility direction: backward (default), forward, full
-  --format text|json  Output format (default: text)
-  --schema-draft VER  JSON Schema draft override: 4, 6, 7, 2019-09, 2020-12
-  --allow-files / --no-file-refs
-  -o/--output/--out   Write report to PATH instead of stdout
+  --to json           Emit JSON report instead of text
+  --schema-draft VER  JSON Schema draft override: json-draft-04, json-draft-06, json-draft-07, json-draft-2019-09, json-schema
+  --no-file-refs      Forbid external local $ref / import resolution
+  -o/--output PATH    Write report to PATH instead of stdout
   --max-depth N, --max-nodes N, --max-memory BYTES
 
 EXAMPLES:
   stury schema impact v1.schema.json v2.schema.json
-  stury schema impact --mode full --format json old.sql new.sql
+  stury schema impact --mode full --to json old.sql new.sql
 
 EXIT CODES:
   0  Compatible evolution
@@ -1544,19 +1478,19 @@ SEE ALSO:
 stury schema migrate - generate a migration plan between two schemas
 
 USAGE:
-  stury schema migrate <OLD> <NEW> [--table NAME] [--format text|json] [--out PATH]
+  stury schema migrate <OLD> <NEW> [--table NAME] [--to json] [-o PATH]
 
 OPTIONS:
   --table NAME        SQL table name override
-  --format text|json  Output format (default: text)
-  --schema-draft VER  JSON Schema draft override: 4, 6, 7, 2019-09, 2020-12
-  --allow-files / --no-file-refs
-  -o/--output/--out   Write migration plan to PATH instead of stdout
+  --to json           Emit JSON plan instead of text
+  --schema-draft VER  JSON Schema draft override: json-draft-04, json-draft-06, json-draft-07, json-draft-2019-09, json-schema
+  --no-file-refs      Forbid external local $ref / import resolution
+  -o/--output PATH    Write migration plan to PATH instead of stdout
   --max-depth N, --max-nodes N, --max-memory BYTES
 
 EXAMPLES:
   stury schema migrate v1.sql v2.sql --table users
-  stury schema migrate v1.schema.json v2.schema.json --format json -o plan.json
+  stury schema migrate v1.schema.json v2.schema.json --to json -o plan.json
 
 EXIT CODES:
   0  Migration plan emitted
@@ -1572,22 +1506,22 @@ SEE ALSO:
 stury schema codegen - generate typed source code or schemas from a schema
 
 USAGE:
-  stury schema codegen <SCHEMA> --target rust|ts|typescript|python|sql|json-schema|proto|avro [OPTIONS]
+  stury schema codegen <SCHEMA> --target rust|typescript|python|sql|json-schema|proto|avro [OPTIONS]
 
 OPTIONS:
-  --target TARGET     rust, ts|typescript, python, sql, json-schema, proto, avro (required)
+  --target TARGET     rust, typescript, python, sql, json-schema, proto, avro (required)
   --name NAME         Root generated type or schema name
   --table NAME        SQL table name (with --target sql)
   --proto-message N   Target root message name when loading a .proto schema
-  --serde/--no-serde  Enable/disable Rust serde derives (default: off)
+  --serde             Enable Rust serde derives (default: off)
   --python-style MODE dataclass (default) or typeddict (with --target python)
-  --schema-draft VER  JSON Schema draft override: 4, 6, 7, 2019-09, 2020-12
-  --allow-files / --no-file-refs
-  -o/--output/--out   Write generated code to PATH instead of stdout
+  --schema-draft VER  JSON Schema draft override: json-draft-04, json-draft-06, json-draft-07, json-draft-2019-09, json-schema
+  --no-file-refs      Forbid external local $ref / import resolution
+  -o/--output PATH    Write generated code to PATH instead of stdout
 
 EXAMPLES:
   stury schema codegen user.schema.json --target rust --name User --serde -o user.rs
-  stury schema codegen user.proto --target ts --name User -o user.ts
+  stury schema codegen user.proto --target typescript --name User -o user.ts
   stury schema codegen event.avsc --target python --python-style typeddict
 
 EXIT CODES:
@@ -1611,17 +1545,16 @@ OPTIONS:
   --name NAME         Root message, record, or schema name override
   --table NAME        SQL table name override (with --to sql-ddl)
   --proto-message N   Target root message name when reading a .proto schema
-  --schema-draft VER  JSON Schema draft override: 4, 6, 7, 2019-09, 2020-12
-  --allow-files / --no-file-refs
-                      Enable or forbid external local $ref / import resolution
-  -o/--output/--out   Write converted schema to PATH instead of stdout
+  --schema-draft VER  JSON Schema draft override: json-draft-04, json-draft-06, json-draft-07, json-draft-2019-09, json-schema
+  --no-file-refs      Forbid external local $ref / import resolution
+  -o/--output PATH    Write converted schema to PATH instead of stdout
   --max-depth N, --max-nodes N, --max-memory BYTES
 
 EXAMPLES:
-  stury schema convert user.schema.json --to proto --name User --out user.proto
-  stury schema convert user.proto --to avro --out user.avsc
-  stury schema convert event.avsc --to sql-ddl --table events --out events.sql
-  stury schema convert users.sql --to json-schema --out users.schema.json
+  stury schema convert user.schema.json --to proto --name User -o user.proto
+  stury schema convert user.proto --to avro -o user.avsc
+  stury schema convert event.avsc --to sql-ddl --table events -o events.sql
+  stury schema convert users.sql --to json-schema -o users.schema.json
 
 EXIT CODES:
   0  Schema converted
@@ -1702,7 +1635,7 @@ stury help sq - Stury Query language (pipelines, joins, check, lossless update)
 USAGE:
   stury --sq [OPTIONS] FILTER [FILE...]
   stury edit --sq [OPTIONS] UPDATE_SCRIPT [FILE...]
-  stury check --sq [OPTIONS] CHECK_SCRIPT [FILE...]
+  stury validate --sq [OPTIONS] CHECK_SCRIPT [FILE...]
 
 PIPELINES & JOINS:
   Root document is 'input'. Auxiliary --with NAME=[FORMAT:]PATH files live under 'sources.<name>'.
@@ -1725,7 +1658,7 @@ LOSSLESS UPDATES ('stury edit --sq' or auto-detected by 'stury edit'):
   append input.pools = { name: \"backup\" }         # also: prepend, merge
   for p in input.pools where p.weight == 0 { drop p }
 
-DECLARATIVE CHECKS ('stury check --sq'):
+DECLARATIVE CHECKS ('stury validate --sq'):
   assert on input.port: input.port >= 1024 else \"privileged port\"
   warn on input.host: not ends_with(input.host, \".example\") else \"placeholder\"
 "
@@ -1738,21 +1671,31 @@ USAGE:
   stury --sql [OPTIONS] 'SELECT ... FROM _' [FILE...]
 
 KEY RULES:
-  - Primary input file (or stdin) is bound as table '_' (or 'input').
+  - Primary input file (or stdin) is bound as table '_'.
   - Register extra files as named tables with repeatable --with NAME=[FORMAT:]PATH.
+  - Query local files directly via FROM '<glob>' (supporting bounded {a,b,c} brace
+    alternation and Hive key=value/ partitions) or 33 parameterized table functions
+    (read_file, read_docs, read_csv, read_parquet, read_yaml, read_toml, read_sheet,
+    read_markdown, read_sqlite, read_protobuf, ...).
+  - Every file-backed table attaches _file and _format provenance columns (hidden by
+    default so SELECT * stays clean, always selectable by name; read_docs makes both
+    visible; --with-filename / filename = true promotes _file; format_col = true
+    promotes _format).
   - Expand nested JSON/YAML arrays using FROM/JOIN table-function UNNEST:
     'SELECT u.x FROM _ CROSS JOIN UNNEST(_.items) AS u(x)' (not 'SELECT UNNEST(...)'),
     or use '--sq' ('for x in input.items { ... }').
-  - Output renders as JSON objects (use --table / --to markdown for tables, -c or -o out.ndjson
+  - Output renders as JSON objects (use --to table / --to markdown for tables, -c or -o out.ndjson
     for NDJSON, or pipe '-c' into 'stury -s --from ndjson \".\"' for a single JSON array).
 
 EXAMPLES:
   stury --sql \\
     'SELECT team, COUNT(*) AS n, SUM(cost) AS total FROM _ GROUP BY team ORDER BY total DESC' \\
-    --table usage.parquet
+    --to table usage.parquet
   stury --sql --with teams=teams.csv \\
     'SELECT u.service, t.owner FROM _ u JOIN teams t ON u.team = t.team' usage.parquet
-  stury --sql 'SUMMARIZE _' --table cities.csv
+  stury --sql \\
+    \"SELECT _file, _format, doc->>'service' AS svc FROM read_docs('configs/**/*.{yaml,toml}')\"
+  stury --sql 'SUMMARIZE _' --to table cities.csv
   stury --sql 'SELECT id, ~jq(payload){.user.name} AS user FROM _' events.ndjson
   stury --skip-bad --quarantine bad.ndjson \\
     --sql 'SELECT service, COUNT(*) AS n FROM _ WHERE status >= 500 GROUP BY service' events.ndjson
@@ -1838,7 +1781,7 @@ CONFIG DISCOVERY:
   Use 'stury config validate' to check stury.toml and 'stury --explain-config' to trace rules.
 
 CI REPORTS & BASELINES:
-  --report/--ci-format FORMAT  lines (default), json, sarif, github, gitlab, junit
+  --report FORMAT              lines (default), json, sarif, github, gitlab, junit
   --baseline FILE              Suppress findings in FILE (line/col-independent SHA-256)
   --update-baseline FILE       Atomically save current findings as a version-1 baseline (exit 0)
   --baseline-root DIR          Root directory for normalizing relative finding paths
@@ -1853,9 +1796,9 @@ QUARANTINE & CIRCUIT BREAKERS (NDJSON / CSV / TSV):
   --max-bad-ratio R            Abort with exit 5 when bad_rows/total_rows exceeds R (0.0..=1.0)
 
 EXAMPLES:
-  stury check --schema schemas/api.schema.json --report sarif -o results.sarif configs/
-  stury check --update-baseline .stury-baseline.json config/
-  stury check --baseline .stury-baseline.json --report github config/
+  stury validate --schema schemas/api.schema.json --report sarif -o results.sarif configs/
+  stury validate --update-baseline .stury-baseline.json config/
+  stury validate --baseline .stury-baseline.json --report github config/
   stury fmt --check --report junit -o junit.xml manifests/
 
 EXIT CODES:
@@ -1918,10 +1861,13 @@ SEE ALSO:
         }
         Some(HelpTopic::Joins) => {
             "\
-stury help joins - cross-format SQL and sq joins with --with and .dbsty/
+stury help joins - cross-format SQL and sq joins with --with, FROM '<glob>', read_*, and .dbsty/
 
 ATTACHING TABLES:
-  Primary input is bound as table '_' (or 'input') in --sql, and 'input' in --sq.
+  Primary input is bound as table '_' in --sql, and 'input' in --sq.
+  In --sql, you can also query files directly via FROM '<glob>' (with bounded {a,b}
+  braces) or parameterized read_* / read_docs(...) table functions with key = val
+  or key => val options (and $param bindings).
   Register extra files with repeatable --with NAME=[FORMAT:]PATH:
     --sql   Query registered tables directly by NAME (e.g. 'JOIN teams t ON ...')
     --sq    Access registered sources under sources.<name> (e.g. 'sources.teams')
@@ -1929,8 +1875,12 @@ ATTACHING TABLES:
   For multi-table .dbsty/ dirs, NAME must match the table name (case-insensitive);
   arbitrary aliases work only for single-table DBs.
 
-MULTI-FILE & SCHEMA-DRIFT FLAGS:
-  --with-filename              Add _filename provenance column to SQL/relational queries
+MULTI-FILE, PROVENANCE & SCHEMA-DRIFT FLAGS:
+  _file / _format              Hidden provenance columns on every file-backed SQL table
+                               (always selectable by name; visible by default in read_docs;
+                               use --with-filename / filename = true to promote _file, and
+                               format_col = true to promote _format)
+  --with-filename              Promote hidden _file column into SELECT *
   --null-missing-columns       Fill missing columns with NULL when unioning heterogeneous files
   --partition-by COL[,COL...]  Write Hive-partitioned Parquet/Arrow directories to -o <dir>
   --explain / --explain-analyze
@@ -1939,6 +1889,8 @@ MULTI-FILE & SCHEMA-DRIFT FLAGS:
 EXAMPLES:
   stury --sql --with teams=teams.csv \\
     'SELECT u.service, t.owner FROM _ u JOIN teams t ON u.team = t.team' usage.parquet
+  stury --sql \\
+    \"SELECT y.service, s.budget FROM read_yaml('services/*.{yaml,yml}') y JOIN read_sheet('budgets.xlsx', sheet = 'Q2') s ON y.service = s.service\"
   stury --sql --with meta=yaml:meta.yaml \\
     'SELECT e.id, m.env FROM _ e LEFT JOIN meta m ON e.app = m.app' events.ndjson
   stury --sq --with owners=owners.csv '
@@ -1976,7 +1928,7 @@ RULES & OPTIONS:
   --rule PATH=CLASS      Inline rule (repeatable; email|ipv4|ipv6|uuid|phone|phone-full|
                          string-shape|token|numeric-bucket:W|numeric-jitter:R|
                          date-shift:DAYS|redact|drop|keep)
-  --rules FILE           Load [[rule]] definitions from TOML file
+  --rules FILE           Load [[rules]] definitions from TOML file
   --schema FILE          Derive rules from JSON Schema format annotations
   --detect / --detect-only  Opt-in heuristic detection (zero raw values emitted)
   --per-field            Scope HMAC tags to each field path
@@ -1997,7 +1949,7 @@ EXAMPLES:
 
 EXIT CODES:
   0    Success
-  2    CLI usage error, invalid/missing key, invalid rule, or --emit-map refusal
+  2    CLI usage error, invalid/missing key, or invalid rule
   5    Parse, duplicate-key (--dups refuse), CST edit, or memory-budget error
   130  Interrupted by SIGINT / Ctrl-C
 "
@@ -2013,7 +1965,7 @@ SOURCES:
   --schema FILE          Generate rows matching JSON Schema
   --sketch FILE          Generate rows from a privacy-aware STSP sketch profile
   --sample FILE          Infer distribution profile and generate rows
-  --emit-sketch FILE     Infer from --sample/FILE and write STSP sketch profile
+  --emit-sketch FILE     Infer from --sample FILE and write STSP sketch profile
 
 PRIVACY DEFAULTS (--emit-sketch):
   Omits raw numeric quantile samples and string category values by default.
@@ -2061,7 +2013,6 @@ ARGUMENTS:
 
 OPTIONS:
   --config PATH          Explicit stury.toml configuration file
-  --dry-run              Print the parsed pipeline plan without executing or writing
   --explain              Print the pipeline plan to stderr and exit
   --explain-analyze      Execute and print per-stage row/memory metrics to stderr
   --max-memory SIZE      Override shared pipeline BudgetPool memory ceiling
@@ -2075,17 +2026,17 @@ STAGES (in-process over shared VectorBatch streams):
 
 EXAMPLES:
   stury pipeline etl.toml
-  stury pipeline daily_orders --config stury.toml --dry-run
+  stury pipeline daily_orders --config stury.toml --explain
   stury pipeline etl.yaml --explain
 
 EXIT CODES:
-  0    Pipeline completed cleanly (or --dry-run / --explain succeeded)
+  0    Pipeline completed cleanly (or --explain succeeded)
   1    A check stage reported schema validation findings
   2    CLI usage error, invalid pipeline spec, or missing source/config file
   5    Runtime, query, I/O, or memory-budget error
 
 SEE ALSO:
-  stury help config, stury help sql, stury help check, stury help anonymize
+  stury help config, stury help sql, stury help validate, stury help anonymize
 "
         }
         Some(HelpTopic::ExitCodes) => HELP_EXIT_CODES,

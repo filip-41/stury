@@ -1397,7 +1397,8 @@ mod tests {
     }
 
     fn eval_nodes_len(tape: &TreeTape<'_>, plan: &NavPlan, opts: &NavOptions) -> usize {
-        crate::engine::nav::eval_plan(tape, plan, opts)
+        let idx = crate::engine::nav::TapeIndex::new(tape);
+        crate::engine::nav::eval_plan(&idx, plan, opts)
             .unwrap()
             .value
             .as_nodes()
@@ -1432,8 +1433,9 @@ mod tests {
             max_steps: 20,
             ..NavOptions::default()
         };
+        let idx = crate::engine::nav::TapeIndex::new(&tape);
         assert_eq!(
-            crate::engine::nav::eval_plan(&tape, &plan, &tiny),
+            crate::engine::nav::eval_plan(&idx, &plan, &tiny),
             Err(NavError::StepLimitExceeded)
         );
         let id_plan = NavPlan::with_ops(
@@ -1444,7 +1446,7 @@ mod tests {
             ))],
         );
         assert_eq!(
-            crate::engine::nav::eval_plan(&tape, &id_plan, &tiny),
+            crate::engine::nav::eval_plan(&idx, &id_plan, &tiny),
             Err(NavError::StepLimitExceeded)
         );
     }
@@ -1551,12 +1553,13 @@ mod tests {
             max_steps: 2_000,
             ..NavOptions::default()
         };
+        let idx = crate::engine::nav::TapeIndex::new(&tape);
         assert_eq!(
-            crate::engine::nav::eval_plan(&tape, &cmp_plan, &opts),
+            crate::engine::nav::eval_plan(&idx, &cmp_plan, &opts),
             Err(NavError::StepLimitExceeded)
         );
         assert_eq!(
-            crate::engine::nav::eval_plan(&tape, &sib_plan, &opts),
+            crate::engine::nav::eval_plan(&idx, &sib_plan, &opts),
             Err(NavError::StepLimitExceeded)
         );
     }

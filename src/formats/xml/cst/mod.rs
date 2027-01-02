@@ -44,7 +44,7 @@ pub use format::convert_xml_to_json;
 #[cfg(feature = "cst")]
 use layout::XmlElement;
 #[cfg(feature = "cst")]
-pub use parse::{parse_xml_cst, parse_xml_cst_with_depth};
+pub use parse::parse_xml_cst;
 #[cfg(feature = "cst")]
 pub use project::project_xml_tape;
 #[cfg(feature = "cst")]
@@ -52,7 +52,6 @@ pub use project::project_xml_tape;
 pub use project::xml_tape_to_json_bytes;
 
 /// Maximum XML element nesting depth enforced across parser, projector, builder, and editor.
-#[doc(hidden)]
 pub const MAX_XML_DEPTH: usize = 256;
 
 /// XML 1.0 + Namespaces format adapter for lossless CST parsing, projection, and editing.
@@ -446,7 +445,11 @@ mod tests {
     #[test]
     fn xml_lib_roundtrip_ns_and_ordered_markup_tape() {
         let raw = b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!-- prolog -->\n<root xmlns=\"http://d\" xmlns:a=\"http://u\" x=\"1\" a:x=\"2\">\n  <item id='1'>a &amp; b</item>\n  <item id='2'><![CDATA[x < y]]></item>\n</root>\n";
-        let tree = parse_xml_cst(SourceBuf::from_utf8(raw.to_vec()).unwrap()).unwrap();
+        let tree = parse_xml_cst(
+            SourceBuf::from_utf8(raw.to_vec()).unwrap(),
+            crate::formats::xml::MAX_XML_DEPTH,
+        )
+        .unwrap();
         assert_eq!(tree.render(), raw);
         let (tape, facts, prov) = project_xml_tape(&tree).unwrap();
         assert_eq!(tape.nodes().len(), prov.len());
@@ -530,7 +533,11 @@ mod tests {
         .unwrap();
         let out = alloc::string::String::from_utf8(tree.render()).unwrap();
         assert!(out.contains("xmlns:b=\"http://b\""), "{out}");
-        let reparsed = parse_xml_cst(SourceBuf::from_utf8(out.into_bytes()).unwrap()).unwrap();
+        let reparsed = parse_xml_cst(
+            SourceBuf::from_utf8(out.into_bytes()).unwrap(),
+            crate::formats::xml::MAX_XML_DEPTH,
+        )
+        .unwrap();
         assert_eq!(reparsed.render(), tree.render());
     }
 }

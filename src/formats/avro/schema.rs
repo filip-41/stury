@@ -12,6 +12,7 @@ use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::fmt::Write as _;
 
 use crate::model::MAX_SCALAR_LEN;
 use crate::model::columnar::{LogicalType, TimeUnit, TimezoneTable};
@@ -147,7 +148,7 @@ impl<'a> JsonParser<'a> {
             return Ok(s.to_string());
         }
         let mut buf = Vec::new();
-        crate::model::unescape_json_string(raw, &mut buf).map_err(|e| match e {
+        crate::model::unescape_json_string_append(raw, &mut buf).map_err(|e| match e {
             crate::model::ParseErrorKind::OutOfMemory => AvroError::OutOfMemory,
             _ => self.schema_err("invalid escape sequence in JSON string"),
         })?;
@@ -1280,10 +1281,7 @@ impl SchemaResolver {
 
 /// Escapes and appends a JSON string literal into `out`, reusing the shared writer helper.
 pub(crate) fn push_json_string(out: &mut String, s: &str) {
-    let mut bytes = Vec::with_capacity(s.len() + 2);
-    crate::model::write::write_quoted_escaped_str_sink(s.as_bytes(), b'"', false, &mut bytes);
-    // `s` is valid UTF-8 and JSON escapes are pure ASCII.
-    out.push_str(core::str::from_utf8(&bytes).unwrap_or("\"\""));
+    crate::model::write::write_quoted_escaped_str_sink(s.as_bytes(), b'"', false, out);
 }
 
 /// Serializes an [`AvroType`] to canonical Avro JSON schema syntax.
@@ -1309,9 +1307,10 @@ pub(crate) fn write_avro_type_json(ty: &AvroType, out: &mut String) {
         AvroType::Float => out.push_str("\"float\""),
         AvroType::Double => out.push_str("\"double\""),
         AvroType::Bytes(Some(AvroLogicalType::Decimal { precision, scale })) => {
-            out.push_str(&format!(
+            let _ = write!(
+                out,
                 "{{\"type\":\"bytes\",\"logicalType\":\"decimal\",\"precision\":{precision},\"scale\":{scale}}}"
-            ));
+            );
         }
         AvroType::Bytes(_) => out.push_str("\"bytes\""),
         AvroType::String(lt) => write_prim(out, "string", *lt),
@@ -1338,11 +1337,12 @@ pub(crate) fn write_avro_type_json(ty: &AvroType, out: &mut String) {
         AvroType::Fixed(f) => {
             out.push_str("{\"type\":\"fixed\",\"name\":");
             push_json_string(out, &f.fullname);
-            out.push_str(&format!(",\"size\":{}", f.size));
+            let _ = write!(out, ",\"size\":{}", f.size);
             if let Some(AvroLogicalType::Decimal { precision, scale }) = f.logical {
-                out.push_str(&format!(
+                let _ = write!(
+                    out,
                     ",\"logicalType\":\"decimal\",\"precision\":{precision},\"scale\":{scale}"
-                ));
+                );
             }
             out.push('}');
         }

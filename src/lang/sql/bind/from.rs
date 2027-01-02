@@ -5,8 +5,9 @@ use alloc::{format, vec, vec::Vec};
 
 use crate::ir::{
     AsofCmp, AsofSpec, AsofTolerance, BinaryOp, BuiltinId, ColId, ExprArena, ExprId, ExprNode,
-    FrameInterval, GenerateSeriesSpec, JoinKind, JoinSpec, OrderKeyCategory, PlanId, PlanOp,
-    RangeJoinSpec, ScanSourceId, unify_logical_types as unify_types, validate_order_key_types,
+    FrameInterval, GenerateSeriesSpec, JoinKind, JoinSpec, KNOWN_TABLE_FUNCS, OrderKeyCategory,
+    PlanId, PlanOp, RangeJoinSpec, ScanSourceId, unify_logical_types as unify_types,
+    validate_order_key_types,
 };
 use crate::lang::CompileErrorKind;
 use crate::model::columnar::{LogicalType, ScalarValue, TimeUnit};
@@ -16,13 +17,34 @@ use super::super::{SqlError, is_primary_placeholder};
 use super::expr::{ConstVal, eval_const_expr};
 use super::{Binder, BoundCol, Scope, sem};
 
-fn apply_table_aliases(scope: &mut Scope, alias: &Option<String>, col_aliases: &[String]) {
-    for (i, c) in scope.cols.iter_mut().enumerate() {
+fn apply_table_aliases(
+    scope: &mut Scope,
+    alias: &Option<String>,
+    col_aliases: &[String],
+    offset: usize,
+) -> Result<(), SqlError> {
+    let visible_count = scope.cols.iter().filter(|c| !c.hidden).count();
+    if col_aliases.len() > visible_count {
+        return Err(sem(
+            offset,
+            format!(
+                "table alias specifies {} column name(s), but relation has only {} visible column(s)",
+                col_aliases.len(),
+                visible_count
+            ),
+        ));
+    }
+    let mut vis_idx = 0usize;
+    for c in &mut scope.cols {
         c.set_table(alias.clone());
-        if let Some(ca) = col_aliases.get(i) {
-            c.name = ca.clone();
+        if !c.hidden {
+            if let Some(ca) = col_aliases.get(vis_idx) {
+                c.name = ca.clone();
+            }
+            vis_idx += 1;
         }
     }
+    Ok(())
 }
 
 fn unnest_elem_type(ty: &LogicalType, offset: usize) -> Result<LogicalType, SqlError> {
@@ -93,12 +115,13 @@ impl<'a> Binder<'a> {
     fn bind_table_ref_inner(&mut self, tbl: &TableRef) -> Result<(PlanId, Scope), SqlError> {
         match tbl {
             TableRef::Factor {
-                kind: TableFactor::Table(name, path, _),
+                kind: TableFactor::Table(name, path, is_str_lit),
                 alias,
+                col_aliases,
                 offset,
-                ..
             } => {
-                if path.is_empty()
+                if !*is_str_lit
+                    && path.is_empty()
                     && let Some(cte_idx) = self
                         .ctes
                         .iter()
@@ -114,10 +137,8 @@ impl<'a> Binder<'a> {
                             cte.is_recursive_ref,
                         )
                     };
-                    let eff = alias.as_deref().unwrap_or(&cte_name);
-                    for c in &mut scope.cols {
-                        c.set_table(Some(String::from(eff)));
-                    }
+                    let eff = Some(String::from(alias.as_deref().unwrap_or(&cte_name)));
+                    apply_table_aliases(&mut scope, &eff, col_aliases, *offset)?;
                     let id = if is_rec {
                         self.add(PlanOp::CteRef { name: cte_name }, &scope)
                     } else {
@@ -135,8 +156,16 @@ impl<'a> Binder<'a> {
                 } else {
                     format!("{name}.{}", path.join("."))
                 };
-                let tschema = self.catalog.resolve_table(&eff_name).ok_or_else(|| {
-                    if !path.is_empty() && is_primary_placeholder(name) && self.catalog.has_primary()
+                let tschema = if *is_str_lit {
+                    self.catalog.resolve_named_table(&eff_name)
+                } else {
+                    self.catalog.resolve_table(&eff_name)
+                }
+                .ok_or_else(|| {
+                    if !*is_str_lit
+                        && !path.is_empty()
+                        && is_primary_placeholder(name)
+                        && self.catalog.has_primary()
                     {
                         return sem(
                             *offset,
@@ -152,14 +181,14 @@ impl<'a> Binder<'a> {
                         .chain(self.catalog.table_names())
                         .collect();
                     if self.catalog.has_primary() {
-                        cands.extend(["input", "_"]);
+                        cands.push("_");
                     }
                     let msg = match crate::lang::did_you_mean(&eff_name, cands) {
                         Some(s) => format!(
                             "table or source '{eff_name}' not found; did you mean '{s}'?"
                         ),
                         None if self.catalog.has_primary() => format!(
-                            "table or source '{eff_name}' not found (use '_' or 'input' for the primary input)"
+                            "table or source '{eff_name}' not found (use '_' for the primary input)"
                         ),
                         None => format!("table or source '{eff_name}' not found"),
                     };
@@ -168,36 +197,36 @@ impl<'a> Binder<'a> {
                 let eff_alias = alias
                     .clone()
                     .unwrap_or_else(|| path.last().cloned().unwrap_or_else(|| name.clone()));
-                let scope = Scope {
+                let mut scope = Scope {
                     cols: tschema
                         .columns
                         .iter()
                         .map(|c| {
-                            BoundCol::new(
+                            BoundCol::new_with_hidden(
                                 Some(eff_alias.clone()),
                                 c.name.clone(),
                                 c.logical_type.clone(),
+                                c.hidden,
                             )
                         })
                         .collect(),
                 };
-                let source = if is_primary_placeholder(name) && path.is_empty() {
+                apply_table_aliases(&mut scope, &Some(eff_alias), col_aliases, *offset)?;
+                let source = if !*is_str_lit && is_primary_placeholder(name) && path.is_empty() {
                     ScanSourceId::Input(0)
                 } else {
                     ScanSourceId::Named(eff_name)
                 };
-                Ok((
-                    self.add(
-                        PlanOp::Scan {
-                            source,
-                            projection: None,
-                            pushed_predicates: Vec::new(),
-                            limit: None,
-                        },
-                        &scope,
-                    ),
-                    scope,
-                ))
+                let id = self.add(
+                    PlanOp::Scan {
+                        source,
+                        projection: None,
+                        pushed_predicates: Vec::new(),
+                        limit: None,
+                    },
+                    &scope,
+                );
+                Ok((id, scope))
             }
             TableRef::Factor {
                 kind,
@@ -207,6 +236,70 @@ impl<'a> Binder<'a> {
             } => {
                 let (id, mut scope) = match kind {
                     TableFactor::Table(..) => unreachable!(),
+                    TableFactor::TableFunc {
+                        name,
+                        args,
+                        offset: tf_off,
+                    } => {
+                        let mut param_names = Vec::new();
+                        let (positional, named) = super::super::glob_extract::eval_table_func_args(
+                            name,
+                            args,
+                            self.params,
+                            Some(&mut param_names),
+                        )
+                        .map_err(|err| match err {
+                            super::super::glob_extract::TableExtractError::Syntax(e)
+                            | super::super::glob_extract::TableExtractError::Semantic(e) => e,
+                            super::super::glob_extract::TableExtractError::MissingParam {
+                                name: pname,
+                                offset: poff,
+                            } => SqlError::missing_param(poff, pname),
+                        })?;
+                        for p in &param_names {
+                            self.register_param(p);
+                        }
+                        let key = crate::ir::canonical_tvf_key(name, &positional, &named);
+                        let tschema = self.catalog.resolve_table(&key).ok_or_else(|| {
+                            let lname = name.to_ascii_lowercase();
+                            let hint = if KNOWN_TABLE_FUNCS.contains(&lname.as_str()) {
+                                String::new()
+                            } else {
+                                crate::lang::did_you_mean(&lname, KNOWN_TABLE_FUNCS.iter().copied())
+                                    .map_or_else(String::new, |s| format!("; did you mean '{s}'?"))
+                            };
+                            sem(
+                                *tf_off,
+                                format!(
+                                    "table function '{name}(...)' is not registered in this catalog{hint}"
+                                ),
+                            )
+                        })?;
+                        let s = Scope {
+                            cols: tschema
+                                .columns
+                                .iter()
+                                .map(|c| {
+                                    BoundCol::new_with_hidden(
+                                        None,
+                                        c.name.clone(),
+                                        c.logical_type.clone(),
+                                        c.hidden,
+                                    )
+                                })
+                                .collect(),
+                        };
+                        let scan_id = self.add(
+                            PlanOp::Scan {
+                                source: ScanSourceId::Named(key),
+                                projection: None,
+                                pushed_predicates: Vec::new(),
+                                limit: None,
+                            },
+                            &s,
+                        );
+                        (scan_id, s)
+                    }
                     TableFactor::Subquery(query, _) => self.bind_stmt(query)?,
                     TableFactor::Values(rows) => self.bind_values(rows)?,
                     TableFactor::GenerateSeries(args) => {
@@ -255,7 +348,7 @@ impl<'a> Binder<'a> {
                     TableFactor::Pivot(stmt) => self.bind_pivot(stmt)?,
                     TableFactor::Unpivot(stmt) => self.bind_unpivot(stmt)?,
                 };
-                apply_table_aliases(&mut scope, alias, col_aliases);
+                apply_table_aliases(&mut scope, alias, col_aliases, *offset)?;
                 if let Some(node) = self.plan.node_mut(id) {
                     node.output_names = scope.names();
                 }
@@ -378,7 +471,12 @@ impl<'a> Binder<'a> {
 
                 if *natural {
                     for (li, lc) in l_scope.cols.iter().enumerate() {
-                        if let Some(ri) = r_scope.find_col(None, &lc.name, false, *offset)? {
+                        if lc.hidden {
+                            continue;
+                        }
+                        if let Some(ri) =
+                            r_scope.find_visible_col(None, &lc.name, false, *offset)?
+                        {
                             lkeys.push(li);
                             rkeys.push(ri);
                         }
@@ -682,6 +780,7 @@ impl<'a> Binder<'a> {
             proj_exprs.push(self.plan.exprs_mut().call(BuiltinId::Coalesce, &[lc, rc]));
             let mut bc = l_scope.cols[li].clone();
             bc.ty = ty;
+            bc.hidden = false;
             bc.merge_tables_from(&r_scope.cols[ri]);
             out_cols.push(bc);
         }

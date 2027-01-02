@@ -887,19 +887,23 @@ fn can_cut_after_first(alt: &AstNode) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lang::peg::compile;
+    use crate::lang::peg::{PegCompileOptions, compile};
 
     #[test]
     fn regex_may_be_empty_handles_negated_leading_bracket() {
         assert!(regex_may_be_empty("[^]]*", 0));
         assert!(regex_may_be_empty("([^]]*)", 0));
         assert!(!regex_may_be_empty("[^]]+", 0));
-        assert!(compile("entry <- /[^]]*/+").is_err());
+        assert!(compile("entry <- /[^]]*/+", &PegCompileOptions::default()).is_err());
     }
 
     #[test]
     fn ll1_choice_does_not_elide_choice_frame_around_explicit_cut() {
-        let prog = compile("entry <- (('a' ^) / 'b') 'x' / 'a' 'y'").unwrap();
+        let prog = compile(
+            "entry <- (('a' ^) / 'b') 'x' / 'a' 'y'",
+            &PegCompileOptions::default(),
+        )
+        .unwrap();
         // The inner choice over `'a' ^` must retain a Choice frame rather than TestChar.
         assert!(
             prog.insts
@@ -919,7 +923,7 @@ mod tests {
             entry <- @[ ({ a: 'x' sep b: 'y' } / { c: 'z' sep d: 'w' })+ ]
             sep <- ','
         "#;
-        let prog = compile(grammar).unwrap();
+        let prog = compile(grammar, &PegCompileOptions::default()).unwrap();
         let open_pos = prog
             .insts
             .iter()

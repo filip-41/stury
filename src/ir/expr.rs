@@ -130,13 +130,8 @@ macro_rules! define_builtins {
             #[must_use]
             pub fn from_name(name: &str) -> Option<Self> {
                 let mut buf = [0u8; 32];
-                if name.len() > buf.len() {
-                    return None;
-                }
-                for (i, b) in name.bytes().enumerate() {
-                    buf[i] = b.to_ascii_lowercase();
-                }
-                let lower = core::str::from_utf8(&buf[..name.len()]).ok()?;
+                let lower_bytes = crate::model::lower_ascii_into(name.as_bytes(), &mut buf)?;
+                let lower = core::str::from_utf8(lower_bytes).ok()?;
                 match lower {
                     $($( $alias => Some(Self::$var), )*)*
                     _ => None,
@@ -223,7 +218,7 @@ macro_rules! define_builtins {
                             }
                         }
                     }
-                    Self::Coalesce | Self::IfNull | Self::Greatest | Self::Least => {
+                    Self::Coalesce | Self::Greatest | Self::Least => {
                         arg_types.iter().fold(T::Null, |a, t| unify_logical_types(&a, t))
                     }
                     Self::ListValue => {
@@ -435,56 +430,54 @@ define_builtins! {
     Fnv1a64 = 89 => UInt64 : ["fnv1a64"],
     /// Return `NULL` when `a == b`, otherwise `a` (`nullif(a, b)`).
     NullIf = 90 => None : ["nullif"],
-    /// Return `b` when `a` is null/absent, otherwise `a` (`ifnull(a, b)`).
-    IfNull = 91 => None : ["ifnull", "nvl"],
     /// SQL/engine runtime type name string (`typeof(x)`) (`Utf8`).
-    TypeOf = 92 => Utf8 : ["typeof"],
+    TypeOf = 91 => Utf8 : ["typeof"],
     /// Greatest non-null value across arguments (`greatest(a, b, ...)`).
-    Greatest = 93 => None : ["greatest"],
+    Greatest = 92 => None : ["greatest"],
     /// Least non-null value across arguments (`least(a, b, ...)`).
-    Least = 94 => None : ["least"],
+    Least = 93 => None : ["least"],
     /// Strict null-propagating string concatenation (`a || b || ...`) (`Utf8`).
-    ConcatStrict = 95 => Utf8 : [],
+    ConcatStrict = 94 => Utf8 : [],
     /// Full-text tokenized case-folded AND-match (`search(text, query)`) (`Bool`).
-    Search = 96 => Bool : ["search"],
+    Search = 95 => Bool : ["search"],
     /// Regex match predicate (`regexp_matches(str, pattern[, flags])`) (`Bool`).
-    RegexpMatches = 97 => Bool : ["regexp_matches"],
+    RegexpMatches = 96 => Bool : ["regexp_matches"],
     /// Regex replacement (`regexp_replace(str, pattern, replacement[, flags])`) (`Utf8`).
-    RegexpReplace = 98 => Utf8 : ["regexp_replace"],
+    RegexpReplace = 97 => Utf8 : ["regexp_replace"],
     /// Regex capture group extraction (`regexp_extract(str, pattern[, group[, flags]])`) (`Utf8`).
-    RegexpExtract = 99 => Utf8 : ["regexp_extract"],
+    RegexpExtract = 98 => Utf8 : ["regexp_extract"],
     /// Regex split into list of strings (`regexp_split_to_array(str, pattern[, flags])`) (`List(Utf8)`).
-    RegexpSplitToArray = 100 => ListUtf8 : ["regexp_split_to_array"],
+    RegexpSplitToArray = 99 => ListUtf8 : ["regexp_split_to_array"],
     /// Bucket a `Date32` or `Timestamp64` into fixed/calendar interval windows (`time_bucket(interval, ts[, origin])`).
-    TimeBucket = 101 => None : ["time_bucket"],
+    TimeBucket = 100 => None : ["time_bucket"],
     /// Nested-set strict containment check (`under(pre, post, anc_pre, anc_post)`) (`Bool`).
-    Under = 102 => Bool : ["under"],
+    Under = 101 => Bool : ["under"],
     /// Extended Unicode grapheme cluster count (`grapheme_length(s)`) (`Int64`).
-    GraphemeLen = 103 => Int64 : ["grapheme_length"],
+    GraphemeLen = 102 => Int64 : ["grapheme_length"],
     /// Construct a list from variadic arguments (`list_value(a, b, ...)`).
-    ListValue = 104 => None : ["list_value"],
+    ListValue = 103 => None : ["list_value"],
     /// Check list membership (`list_contains(list, elem)`) (`Bool`).
-    ListContains = 105 => Bool : ["list_contains", "array_contains"],
+    ListContains = 104 => Bool : ["list_contains", "array_contains"],
     /// Extract 1-based (or negative from end) list element (`list_extract(list, idx)`).
-    ListExtract = 106 => None : ["list_extract", "list_element", "array_extract"],
+    ListExtract = 105 => None : ["list_extract", "list_element", "array_extract"],
     /// Sort list elements in ascending order (`list_sort(list)`).
-    ListSort = 107 => None : ["list_sort", "array_sort"],
+    ListSort = 106 => None : ["list_sort", "array_sort"],
     /// Generate an integer sequence list (`range(stop)` or `range(start, stop[, step])`) (`List(Int64)`).
-    RangeList = 108 => None : ["range"],
+    RangeList = 107 => None : ["range"],
     /// Extract a nested JSON/Variant value by path (`json_extract(doc, path)` / `->`) (`Variant`).
-    JsonExtract = 109 => Variant : ["json_extract"],
+    JsonExtract = 108 => Variant : ["json_extract"],
     /// Extract a nested JSON/Variant value as string (`json_extract_string(doc, path)` / `->>`) (`Utf8`).
-    JsonExtractStr = 110 => Utf8 : ["json_extract_string"],
+    JsonExtractStr = 109 => Utf8 : ["json_extract_string"],
     /// Encode a UTF-8 string into raw bytes (`encode(s)`) (`Binary`).
-    Encode = 111 => Binary : ["encode"],
+    Encode = 110 => Binary : ["encode"],
     /// Decode raw UTF-8 bytes into a string (`decode(b)`) (`Utf8`).
-    Decode = 112 => Utf8 : ["decode"],
+    Decode = 111 => Utf8 : ["decode"],
     /// Statement-stable UTC current date (`CURRENT_DATE`) (`Date32`).
-    CurrentDate = 113 => Date32 : ["current_date"],
+    CurrentDate = 112 => Date32 : ["current_date"],
     /// Statement-stable UTC current timestamp (`CURRENT_TIMESTAMP` / `NOW()`) (`Timestamp64(us)`).
-    CurrentTimestamp = 114 => TsUs : ["current_timestamp", "now"],
+    CurrentTimestamp = 113 => TsUs : ["current_timestamp", "now"],
     /// Statement-stable UTC current time-of-day (`CURRENT_TIME`, `HH:MM:SS`) (`Utf8`).
-    CurrentTime = 115 => Utf8 : ["current_time"],
+    CurrentTime = 114 => Utf8 : ["current_time"],
 }
 
 /// Binary operator for arithmetic, comparison, and boolean logic.
@@ -1451,7 +1444,7 @@ impl ExprArena {
                 }
                 let ty = (hooks.on_call)(bi, &tys, args)?;
                 let (nl, ab) = match bi {
-                    BuiltinId::Coalesce | BuiltinId::IfNull => (
+                    BuiltinId::Coalesce => (
                         args.is_empty() || (all_na && any_n),
                         !args.is_empty() && all_na && any_a,
                     ),

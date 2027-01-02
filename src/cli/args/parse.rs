@@ -8,12 +8,11 @@ use std::path::Path;
 use lexopt::prelude::*;
 use stury::formats::xml::XmlMixedMode;
 use stury::formats::yaml::YamlSchema;
-use stury::io::{OutputCodec, StreamEncoding};
+use stury::io::{Compression, TextEncoding};
 use stury::lang::did_you_mean;
-use stury::lang::sq::ShadowingPolicy as SP;
 use stury::model::format::{CapFlags, FormatId};
 use stury::model::write::BinaryFormat as BF;
-use stury::ops::diff::{ConflictStrategy, MergeFavor};
+use stury::ops::diff::ConflictStrategy;
 use stury::ops::schema::{PythonStyle as PS, SchemaDialect};
 
 use super::help::{
@@ -22,9 +21,9 @@ use super::help::{
 use super::{
     ArgBinding, CONFIG_SUBCMDS, CliDupsPolicy as DP, CliFactsPolicy as FP, CliOptions,
     ColorMode as CM, ConfigSubcmd, DB_INDEX_SUBCMDS, DB_SUBCMDS, DbIndexKindArg, DbIndexSubcmd,
-    DbSubcmd, KNOWN_FLAGS, KNOWN_FORMATS, OutputFormat, QueryLang, ReportFormat, RewriteAction,
-    RewriteContentKind, RewriteRule, SCHEMA_SUBCMDS, SchemaSubcmd, Subcommand, WithSpec, uerr,
-    validate_shell_or_err,
+    DbSubcmd, KNOWN_FLAG_NAMES, KNOWN_FORMATS, OutputFormat, QueryLang, ReportFormat,
+    RewriteAction, RewriteContentKind, RewriteRule, SCHEMA_SUBCMDS, SchemaSubcmd, Subcommand,
+    WithSpec, uerr, validate_shell_or_err,
 };
 use crate::cli::diag::CliError;
 
@@ -129,10 +128,10 @@ fn parse_content_arg(raw: String) -> (String, RewriteContentKind) {
 
 fn parse_yaml_schema(raw: &str) -> Result<YamlSchema, CliError> {
     match raw.to_ascii_lowercase().as_str() {
-        "core" | "1.2" | "yaml12" => Ok(YamlSchema::Core),
+        "core" => Ok(YamlSchema::Core),
         "json" => Ok(YamlSchema::Json),
         "failsafe" => Ok(YamlSchema::Failsafe),
-        "1.1" | "yaml11" | "yaml-1.1" => Ok(YamlSchema::Yaml11),
+        "1.1" => Ok(YamlSchema::Yaml11),
         _ => Err(uerr(format!(
             "invalid YAML schema '{raw}' (expected core, json, failsafe, or 1.1)"
         ))),
@@ -141,13 +140,13 @@ fn parse_yaml_schema(raw: &str) -> Result<YamlSchema, CliError> {
 
 fn parse_schema_draft(raw: &str) -> Result<SchemaDialect, CliError> {
     match raw.to_ascii_lowercase().as_str() {
-        "4" | "04" | "draft-04" | "draft4" => Ok(SchemaDialect::JsonDraft04),
-        "6" | "06" | "draft-06" | "draft6" => Ok(SchemaDialect::JsonDraft06),
-        "7" | "07" | "draft-07" | "draft7" => Ok(SchemaDialect::JsonDraft07),
-        "2019-09" | "201909" | "draft-2019-09" => Ok(SchemaDialect::JsonDraft201909),
-        "2020-12" | "202012" | "draft-2020-12" => Ok(SchemaDialect::JsonDraft202012),
+        "json-draft-04" => Ok(SchemaDialect::JsonDraft04),
+        "json-draft-06" => Ok(SchemaDialect::JsonDraft06),
+        "json-draft-07" => Ok(SchemaDialect::JsonDraft07),
+        "json-draft-2019-09" => Ok(SchemaDialect::JsonDraft201909),
+        "json-schema" => Ok(SchemaDialect::JsonDraft202012),
         _ => Err(uerr(format!(
-            "--schema-draft: expected 4, 6, 7, 2019-09, or 2020-12, got '{raw}'"
+            "--schema-draft: expected json-draft-04, json-draft-06, json-draft-07, json-draft-2019-09, or json-schema, got '{raw}'"
         ))),
     }
 }
@@ -327,9 +326,8 @@ fn handle_positional(
             return Ok(PosFlow::Return);
         }
         let sub = match s.as_str() {
-            "validate" | "check" => Some(Subcommand::Validate),
+            "validate" => Some(Subcommand::Validate),
             "edit" => Some(Subcommand::Edit),
-            "patch" => Some(Subcommand::Patch),
             "rewrite" => Some(Subcommand::Rewrite),
             "fmt" => Some(Subcommand::Fmt),
             "diff" => Some(Subcommand::Diff),
@@ -427,7 +425,7 @@ fn handle_positional(
             }
             let next = match s.as_str() {
                 "show" => ConfigSubcmd::Show,
-                "validate" | "check" => ConfigSubcmd::Validate,
+                "validate" => ConfigSubcmd::Validate,
                 "schema" => ConfigSubcmd::Schema,
                 _ => {
                     return Err(unknown_err(
@@ -454,10 +452,8 @@ fn handle_positional(
         | Subcommand::Anonymize
         | Subcommand::Synth
         | Subcommand::Pipeline => o.files.push(s),
-        Subcommand::Query | Subcommand::Edit | Subcommand::Patch => {
-            if o.subcommand == Subcommand::Query && o.repl {
-                o.files.push(s);
-            } else if o.filter.is_none() && o.filter_file.is_none() && o.merge_patch.is_none() {
+        Subcommand::Query | Subcommand::Edit => {
+            if o.filter.is_none() && o.filter_file.is_none() && o.merge_patch.is_none() {
                 o.filter = Some(s);
                 if amode != ArgsMode::None {
                     drain_pos(p, amode, o)?;
@@ -539,15 +535,10 @@ fn parse_args_from_raw(mut p: lexopt::Parser) -> Result<CliOptions, CliError> {
     while let Some(arg) = p.next().map_err(uerr)? {
         match arg {
             Short('h') | Long("help") => {
-                let topic = o.subcommand.help_topic().or(if o.repl {
-                    Some(HelpTopic::Repl)
-                } else if o.mcp {
-                    Some(HelpTopic::Mcp)
-                } else if o.follow {
-                    Some(HelpTopic::Follow)
-                } else {
-                    None
-                });
+                let topic = o
+                    .subcommand
+                    .help_topic()
+                    .or(o.follow.then_some(HelpTopic::Follow));
                 o.subcommand = Subcommand::Help(topic);
                 return Ok(o);
             }
@@ -563,16 +554,6 @@ fn parse_args_from_raw(mut p: lexopt::Parser) -> Result<CliOptions, CliError> {
             }
             Long(l @ ("sq" | "jq" | "sql" | "jsonpath" | "xpath" | "css" | "peg")) => {
                 set_lang(&mut o, QueryLang::from_name(l).unwrap())?;
-            }
-            Long("sq-shadowing-keywords") => {
-                set_lang(&mut o, QueryLang::Sq)?;
-                o.sq_shadowing = choice!("--sq-shadowing-keywords", None::<&str>, {
-                    "warn" => SP::Warn,
-                    "disabled" => SP::Disabled,
-                    "enforce" => SP::Enforce,
-                    "strict-enforce" | "strict_enforce" => SP::StrictEnforce,
-                });
-                o.cli_set.sq_shadowing = true;
             }
             Long("xpath-ns") => {
                 let raw = next_val(&mut p, "--xpath-ns")?;
@@ -601,8 +582,8 @@ fn parse_args_from_raw(mut p: lexopt::Parser) -> Result<CliOptions, CliError> {
             Long("color") => {
                 o.color = choice!("--color", Some("auto, always, or never"), {
                     "auto" => CM::Auto,
-                    "always" | "true" | "1" => CM::Always,
-                    "never" | "false" | "0" => CM::Never,
+                    "always" => CM::Always,
+                    "never" => CM::Never,
                 });
                 o.cli_set.color = true;
             }
@@ -656,25 +637,24 @@ fn parse_args_from_raw(mut p: lexopt::Parser) -> Result<CliOptions, CliError> {
             Long("stream-errors") => (o.stream, o.stream_errors) = (true, true),
             Long("from") => {
                 let raw = next_val(&mut p, "--from")?;
-                match raw.to_ascii_lowercase().as_str() {
-                    "toml:1.0" | "toml1.0" => o.toml_spec = Some(0),
-                    "toml:1.1" | "toml1.1" => o.toml_spec = Some(1),
-                    "clf" | "combined-log" | "access-log" | "logfmt:clf" => {
+                o.from = Some(match raw.to_ascii_lowercase().as_str() {
+                    "logfmt:clf" => {
                         o.logfmt_mode = Some(stury::formats::logfmt::LogfmtMode::Clf);
+                        FormatId::Logfmt
                     }
                     "logfmt:logfmt" => {
                         o.logfmt_mode = Some(stury::formats::logfmt::LogfmtMode::Logfmt);
+                        FormatId::Logfmt
                     }
                     "logfmt:auto" => {
                         o.logfmt_mode = Some(stury::formats::logfmt::LogfmtMode::Auto);
+                        FormatId::Logfmt
                     }
-                    _ => o.logfmt_mode = None,
-                }
-                o.from = Some(parse_fmt(
-                    &raw,
-                    "--from",
-                    CapFlags::READ_TREE | CapFlags::READ_TABLE,
-                )?);
+                    _ => {
+                        o.logfmt_mode = None;
+                        parse_fmt(&raw, "--from", CapFlags::READ_TREE | CapFlags::READ_TABLE)?
+                    }
+                });
                 o.cli_set.from = true;
             }
             Long("to") => {
@@ -683,39 +663,38 @@ fn parse_args_from_raw(mut p: lexopt::Parser) -> Result<CliOptions, CliError> {
                     Subcommand::Schema(Some(SchemaSubcmd::Convert))
                 ) {
                     set_str!(schema_convert_to, "--to");
+                    o.to = None;
                     continue;
                 }
                 let raw = next_val(&mut p, "--to")?;
-                let next_to = match raw.to_ascii_lowercase().as_str() {
+                let low = raw.to_ascii_lowercase();
+                if matches!(o.subcommand, Subcommand::Query | Subcommand::Schema(None))
+                    && matches!(low.as_str(), "json-schema" | "sql-ddl" | "proto")
+                {
+                    o.schema_convert_to = Some(raw);
+                    o.to = None;
+                    continue;
+                }
+                let next_to = match low.as_str() {
                     "raw" => OutputFormat::Raw,
                     "table" => OutputFormat::Table,
-                    "markdown" | "md" => OutputFormat::Markdown,
-                    "json:jcs" | "jcs" => {
-                        o.canonical_jcs = true;
-                        OutputFormat::Format(FormatId::Json)
+                    "markdown" => OutputFormat::Markdown,
+                    "arrow:stream" => {
+                        o.arrow_stream = true;
+                        OutputFormat::Format(FormatId::ArrowIpc)
                     }
-                    "clf" | "combined-log" | "access-log" | "logfmt:clf" => {
-                        return Err(uerr(
-                            "--to clf is not supported (CLF/Combined access log is read-only; use --to logfmt for key=value output)",
-                        ));
+                    "arrow" => {
+                        o.arrow_stream = false;
+                        OutputFormat::Format(FormatId::ArrowIpc)
                     }
-                    low => {
-                        if matches!(low, "arrow:stream" | "arrows") {
-                            o.arrow_stream = true;
-                        } else if matches!(low, "arrow:file" | "arrow") {
-                            o.arrow_stream = false;
-                        }
-                        OutputFormat::Format(parse_fmt(
-                            &raw,
-                            "--to",
-                            CapFlags::WRITE_TREE | CapFlags::WRITE_BATCH,
-                        )?)
-                    }
+                    _ => OutputFormat::Format(parse_fmt(
+                        &raw,
+                        "--to",
+                        CapFlags::WRITE_TREE | CapFlags::WRITE_BATCH,
+                    )?),
                 };
-                if o.to == Some(OutputFormat::Table) && next_to != OutputFormat::Table {
-                    return Err(uerr("--table cannot be combined with --to"));
-                }
                 o.to = Some(next_to);
+                o.schema_convert_to = None;
             }
             Long("max-width") => set_pos!(max_width, "--max-width"),
             Long("dups") => {
@@ -746,42 +725,24 @@ fn parse_args_from_raw(mut p: lexopt::Parser) -> Result<CliOptions, CliError> {
             }
             Long("out-no-header") => o.out_no_header = true,
             Long("crlf") => o.crlf = true,
-            Long("allow-files") => o.schema_file_refs = Some(true),
-            Long("no-file-refs") => o.schema_file_refs = Some(false),
+            Long("no-file-refs") => o.no_file_refs = true,
             Long("format-assert") => o.schema_format_assert = Some(true),
             Long("no-format") => o.schema_format_assert = Some(false),
             Long("emit-merge-patch") => o.emit_merge_patch = true,
             Long("merge-patch") => set_str!(merge_patch, "--merge-patch"),
-            Long("table") => {
-                if matches!(o.subcommand, Subcommand::Schema(_) | Subcommand::Validate) {
-                    set_str!(schema_table, "--table");
-                } else {
-                    if o.to.is_some_and(|t| t != OutputFormat::Table) {
-                        return Err(uerr("--table cannot be combined with --to"));
-                    }
-                    o.to = Some(OutputFormat::Table);
-                }
-            }
-            Long("schema-table") => set_str!(schema_table, "--schema-table"),
-            Short('o') | Long("output") | Long("out") => set_str!(output_file, "-o/--output"),
+            Long("table") => set_str!(schema_table, "--table"),
+            Short('o') | Long("output") => set_str!(output_file, "-o/--output"),
             Long("schema") => set_str!(schema_path, schema, "--schema"),
             Long("dialect") => set_str!(schema_dialect, "--dialect"),
             Long("two-pass") => o.schema_two_pass = true,
             Long("mode") => set_str!(schema_mode, "--mode"),
-            Long("format") => {
-                o.schema_json = Some(choice!("--format", Some("text or json"), {
-                    "text" => false,
-                    "json" => true,
-                }));
-            }
             Long("target") => set_str!(schema_target, "--target"),
             Long("name") => set_str!(schema_name, "--name"),
-            Long("serde") => o.schema_serde = Some(true),
-            Long("no-serde") => o.schema_serde = Some(false),
+            Long("serde") => o.schema_serde = true,
             Long("python-style") => {
                 o.schema_python_style = Some(choice!("--python-style", None::<&str>, {
                     "dataclass" => PS::Dataclass,
-                    "typeddict" | "typed-dict" | "typed_dict" => PS::TypedDict,
+                    "typeddict" => PS::TypedDict,
                 }));
             }
             Long("force") => o.force = true,
@@ -814,7 +775,7 @@ fn parse_args_from_raw(mut p: lexopt::Parser) -> Result<CliOptions, CliError> {
                     .ok_or_else(|| uerr(format!("--strategy: invalid '{v}'")))?;
             }
             Long("diff") => o.diff_preview = true,
-            Long("create") | Long("upsert") => o.create = true,
+            Long("create") => o.create = true,
             Long("verify") => o.verify = true,
             Long("verify-schema") => set_str!(verify_schema, "--verify-schema"),
             Long("verify-query") => set_str!(verify_query, "--verify-query"),
@@ -846,10 +807,8 @@ fn parse_args_from_raw(mut p: lexopt::Parser) -> Result<CliOptions, CliError> {
             Short('i') | Long("in-place") => o.in_place = true,
             Long("check") => o.check = true,
             Long("delimiter") => set_ascii!(delimiter, delimiter, "--delimiter"),
-            Long("header") => (o.header, o.no_header, o.cli_set.header) = (Some(true), false, true),
-            Long("no-header") => {
-                (o.header, o.no_header, o.cli_set.header) = (Some(false), true, true)
-            }
+            Long("header") => (o.header, o.cli_set.header) = (Some(true), true),
+            Long("no-header") => (o.header, o.cli_set.header) = (Some(false), true),
             Long("quote") => set_ascii!(quote, quote, "--quote"),
             Long("all-strings") => set_bool!(all_strings, all_strings),
             Long("comment") => set_ascii!(comment, comment, "--comment"),
@@ -860,15 +819,6 @@ fn parse_args_from_raw(mut p: lexopt::Parser) -> Result<CliOptions, CliError> {
             Long("max-steps") => set_pos!(max_steps, max_steps, "--max-steps"),
             Long("max-nodes") => set_pos!(max_nodes, max_nodes, "--max-nodes"),
             Short('g') | Long("glob") => o.globs.push(parse_pattern(&mut p, "--glob")?),
-            Long("include") => o.globs.push(parse_pattern(&mut p, "--include")?),
-            Long("exclude") => {
-                let pat = parse_pattern(&mut p, "--exclude")?;
-                o.globs.push(if pat.starts_with('!') {
-                    pat
-                } else {
-                    format!("!{pat}")
-                });
-            }
             Long("no-ignore") => set_bool!(no_ignore, no_ignore),
             Long("hidden") => set_bool!(hidden, hidden),
             Long("recursive") => o.recursive = true,
@@ -876,21 +826,17 @@ fn parse_args_from_raw(mut p: lexopt::Parser) -> Result<CliOptions, CliError> {
             Long("config") => set_str!(config_file, "--config"),
             Long("no-config") => o.no_config = true,
             Long("explain-config") => o.explain_config = true,
-            Long(f @ ("report" | "ci-format")) => {
-                let flag = format!("--{f}");
-                let raw = next_val(&mut p, &flag)?;
+            Long("report") => {
+                let raw = next_val(&mut p, "--report")?;
                 o.report = Some(ReportFormat::parse(&raw).ok_or_else(|| {
                     uerr(format!(
-                        "invalid {flag} '{raw}' (expected lines, json, sarif, github, gitlab, or junit)"
+                        "invalid --report '{raw}' (expected lines, json, sarif, github, gitlab, or junit)"
                     ))
                 })?);
                 o.cli_set.report = true;
             }
             Long("baseline") => set_str!(baseline, baseline, "--baseline"),
-            Long(f @ ("update-baseline" | "write-baseline")) => {
-                let flag = format!("--{f}");
-                set_str!(update_baseline, &flag);
-            }
+            Long("update-baseline") => set_str!(update_baseline, "--update-baseline"),
             Long("baseline-root") => set_str!(baseline_root, "--baseline-root"),
             Long("no-baseline") => o.no_baseline = true,
             Long("max-errors") => set_pos!(max_errors, max_errors, "--max-errors"),
@@ -920,7 +866,6 @@ fn parse_args_from_raw(mut p: lexopt::Parser) -> Result<CliOptions, CliError> {
             }
             Long("xinclude") => o.xinclude = true,
             Long("xinclude-base") => set_str!(xinclude_base, "--xinclude-base"),
-            Long("repl") => o.repl = true,
             Short('F') | Long("follow") => o.follow = true,
             Long("follow-poll-ms") => set_pos!(follow_poll_ms, "--follow-poll-ms"),
             Long("from-start") => o.from_start = true,
@@ -941,11 +886,10 @@ fn parse_args_from_raw(mut p: lexopt::Parser) -> Result<CliOptions, CliError> {
             }
             Long("request-timeout") => set_pos!(serve_request_timeout, "--request-timeout"),
             Long("max-conns") => set_pos!(serve_max_conns, "--max-conns"),
-            Long("mcp") => o.mcp = true,
             Long("canonical-jcs") => o.canonical_jcs = true,
             Long("encoding") => {
                 let raw = next_val(&mut p, "--encoding")?;
-                o.encoding = Some(StreamEncoding::parse(&raw).ok_or_else(|| {
+                o.encoding = Some(TextEncoding::parse(&raw).ok_or_else(|| {
                     uerr(format!(
                         "--encoding: invalid '{raw}' (expected auto, utf-8, utf-16le, utf-16be, utf-32le, utf-32be, latin1, or windows-1252)"
                     ))
@@ -955,11 +899,23 @@ fn parse_args_from_raw(mut p: lexopt::Parser) -> Result<CliOptions, CliError> {
             Long("decompress") => o.decompress = true,
             Long("compress") => {
                 let raw = next_val(&mut p, "--compress")?;
-                o.compress = Some(OutputCodec::parse(&raw).ok_or_else(|| {
-                    uerr(format!(
-                        "--compress: invalid '{raw}' (expected none, gzip, zstd, or lz4)"
-                    ))
-                })?);
+                o.compress = Some(
+                    Compression::parse(&raw)
+                        .filter(|c| {
+                            matches!(
+                                c,
+                                Compression::None
+                                    | Compression::Gzip
+                                    | Compression::Zstd
+                                    | Compression::Lz4
+                            )
+                        })
+                        .ok_or_else(|| {
+                            uerr(format!(
+                                "--compress: invalid '{raw}' (expected none, gzip, zstd, or lz4)"
+                            ))
+                        })?,
+                );
             }
             Long("compress-level") => {
                 let raw = next_val(&mut p, "--compress-level")?;
@@ -1097,17 +1053,6 @@ fn parse_args_from_raw(mut p: lexopt::Parser) -> Result<CliOptions, CliError> {
                 }
                 o.merge_marker_size = Some(n);
             }
-            Long(f @ ("ours" | "theirs")) => {
-                let next = if f == "ours" {
-                    MergeFavor::Ours
-                } else {
-                    MergeFavor::Theirs
-                };
-                if o.merge_favor.is_some_and(|prev| prev != next) {
-                    return Err(uerr("--ours and --theirs cannot be combined"));
-                }
-                o.merge_favor = Some(next);
-            }
             Long("git") => o.merge_git = true,
             Long("install-git") => o.merge_install_git = true,
             Long("uninstall-git") => o.merge_uninstall_git = true,
@@ -1147,7 +1092,6 @@ fn parse_args_from_raw(mut p: lexopt::Parser) -> Result<CliOptions, CliError> {
             Long("per-entity-shift") => set_str!(anon_per_entity_shift, "--per-entity-shift"),
             Long("detect") => o.anon_detect = true,
             Long("detect-only") => o.anon_detect_only = true,
-            Long("emit-map") => o.anon_emit_map = true,
             Long("report-file") => set_str!(anon_report_file, "--report-file"),
             Long("sample") => set_str!(synth_sample, "--sample"),
             Long("sketch") => set_str!(synth_sketch, "--sketch"),
@@ -1175,18 +1119,10 @@ fn parse_args_from_raw(mut p: lexopt::Parser) -> Result<CliOptions, CliError> {
                 o.synth_max_ref_expansions = Some(parse_pos(&mut p, "--max-ref-expansions")?);
             }
             Long("fallback-pattern") => set_str!(synth_fallback_pattern, "--fallback-pattern"),
-            Long(f @ ("budget-bytes" | "budget")) => {
-                let flag = if f == "budget" {
-                    "--budget"
-                } else {
-                    "--budget-bytes"
-                };
-                o.budget_bytes = Some(parse_pos(&mut p, flag)?);
-            }
+            Long("budget-bytes") => set_pos!(budget_bytes, "--budget-bytes"),
             Long("limit") => set_pos!(search_limit, "--limit"),
             Long("require-all") => o.search_require_all = true,
             Long("budget-tokens") => set_pos!(budget_tokens, "--budget-tokens"),
-            Long("json") => o.outline_json = true,
             Long("path-style") => {
                 let raw = next_val(&mut p, "--path-style")?;
                 o.outline_path_style = Some(
@@ -1228,27 +1164,8 @@ fn parse_args_from_raw(mut p: lexopt::Parser) -> Result<CliOptions, CliError> {
                     o.index_weights.push(w);
                 }
             }
-            Long(l @ ("argfile" | "run-tests" | "debug-dump-disasm" | "debug-trace")) => {
-                return Err(uerr(format!("unsupported legacy flag '--{l}'")));
-            }
             Long(unknown) => {
-                let hint = if matches!(
-                    unknown,
-                    "json"
-                        | "jsn"
-                        | "yaml"
-                        | "yml"
-                        | "toml"
-                        | "xml"
-                        | "csv"
-                        | "tsv"
-                        | "parquet"
-                        | "orc"
-                ) {
-                    " (use --from/--to to specify a format)".to_owned()
-                } else {
-                    hint_suffix(unknown, KNOWN_FLAGS, "--")
-                };
+                let hint = hint_suffix(unknown, KNOWN_FLAG_NAMES, "--");
                 return Err(uerr(format!("invalid option '--{unknown}'{hint}")));
             }
             Value(val) => {

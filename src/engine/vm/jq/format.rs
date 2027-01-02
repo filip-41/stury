@@ -5,13 +5,13 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD as B64_STD;
 use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
 
 use crate::engine::stdlib::{
     base32_decode_str, base32_encode_bytes, html_escape_str, url_decode_bytes, url_encode_bytes,
 };
 use crate::ir::JqFormatKind as F;
+use crate::model::write::encode_base64_std_sink;
 
 use super::super::exec::unbox_primitive;
 use super::super::store::VmStore;
@@ -111,8 +111,18 @@ pub(crate) fn eval_jq_format(
                 val_as_text_bytes(val, store, limits)?
             };
             let enc = if matches!(fmt, F::Base64) {
-                B64_STD.encode(&raw)
+                let out_len = raw.len().div_ceil(3).saturating_mul(4);
+                if out_len > str_lim {
+                    return Err(String::from("format output exceeds memory limit"));
+                }
+                let mut enc = String::with_capacity(out_len);
+                encode_base64_std_sink(&raw, &mut enc);
+                enc
             } else {
+                let out_len = raw.len().div_ceil(5).saturating_mul(8);
+                if out_len > str_lim {
+                    return Err(String::from("format output exceeds memory limit"));
+                }
                 base32_encode_bytes(&raw)
             };
             if enc.len() > str_lim {
@@ -144,7 +154,12 @@ pub(crate) fn eval_jq_format(
             let dec = valid_pad
                 .then(|| base32_decode_str(s).ok())
                 .flatten()
-                .ok_or_else(|| alloc::format!("string (\"{s}\") is not valid base32 data"))?;
+                .ok_or_else(|| {
+                    alloc::format!(
+                        "string ({}) is not valid base32 data",
+                        format_json_short(val, store)
+                    )
+                })?;
             core::str::from_utf8(&dec)
                 .map_err(|_| String::from("decoded base32 is not valid UTF-8"))?;
             Ok(store.alloc_owned_str(&dec))

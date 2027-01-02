@@ -3,7 +3,7 @@
 use libfuzzer_sys::fuzz_target;
 use stury::host::{ByteRead, IoError};
 use stury::io::compress::{
-    Codec, Lz4FrameReader, append_lz4_frame, compress_block, compress_lz4_frame, compress_lz4_raw,
+    Codec, Lz4FrameReader, append_lz4_frame, compress_block, compress_lz4_raw,
     decompress_lz4_block, decompress_lz4_frame, decompress_lz4_raw, decompress_snappy,
 };
 use stury_fuzz::ChunkedReader;
@@ -165,7 +165,8 @@ fuzz_target!(|data: &[u8]| {
         }
     }
 
-    if compress_lz4_frame(payload, &mut comp).is_ok() {
+    comp.clear();
+    if append_lz4_frame(payload, &mut comp).is_ok() {
         decompress_lz4_frame(&comp, Some(payload.len()), &mut decomp, MAX_DECOMP_BYTES)
             .expect("LZ4 frame round-trip failed");
         assert_eq!(decomp.as_slice(), payload, "LZ4 frame round-trip mismatch");

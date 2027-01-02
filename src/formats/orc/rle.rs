@@ -64,36 +64,27 @@ pub(crate) const fn closest_bits_unsigned(v: u64) -> u8 {
     fb_to_bits(bits_to_fb(raw))
 }
 
-#[inline]
-pub(crate) const fn zigzag_decode_u64(v: u64) -> i64 {
-    zigzag_decode_64(v)
+#[inline(always)]
+const fn dec_val(raw: u64, signed: bool) -> i64 {
+    if signed {
+        zigzag_decode_64(raw)
+    } else {
+        raw as i64
+    }
+}
+
+#[inline(always)]
+const fn enc_val(v: i64, signed: bool) -> u64 {
+    if signed {
+        zigzag_encode_64(v)
+    } else {
+        v as u64
+    }
 }
 
 #[inline]
-pub(crate) const fn zigzag_encode_i64(v: i64) -> u64 {
-    zigzag_encode_64(v)
-}
-
-#[inline]
-pub(crate) const fn zigzag_decode_u128(v: u128) -> i128 {
-    zigzag_decode_128(v)
-}
-
-#[inline]
-pub(crate) const fn zigzag_encode_i128(v: i128) -> u128 {
-    zigzag_encode_128(v)
-}
-
-/// Reads an unsigned LEB128 `u64` varint from `src[pos..]`.
-#[inline]
-pub(crate) fn read_varint_u64(src: &[u8], pos: &mut usize) -> Result<u64, OrcError> {
+fn read_varint_err(src: &[u8], pos: &mut usize) -> Result<u64, OrcError> {
     read_uleb128(src, pos).ok_or(OrcError::Corrupt("invalid or truncated ORC varint"))
-}
-
-/// Writes an unsigned LEB128 `u64` varint to `out`.
-#[inline]
-pub(crate) fn write_varint_u64(v: u64, out: &mut Vec<u8>) {
-    write_uleb128(out, v);
 }
 
 /// Reads a signed zigzag-encoded unbounded varint into `i128` (for ORC `DECIMAL`).
@@ -110,7 +101,7 @@ pub(crate) fn read_varint_i128(src: &[u8], pos: &mut usize) -> Result<i128, OrcE
         }
         out |= u128::from(b & 0x7F) << shift;
         if (b & 0x80) == 0 {
-            return Ok(zigzag_decode_u128(out));
+            return Ok(zigzag_decode_128(out));
         }
         shift += 7;
     }
@@ -119,7 +110,7 @@ pub(crate) fn read_varint_i128(src: &[u8], pos: &mut usize) -> Result<i128, OrcE
 
 /// Writes a signed zigzag-encoded `i128` varint (for ORC `DECIMAL`).
 pub(crate) fn write_varint_i128(v: i128, out: &mut Vec<u8>) {
-    let mut u = zigzag_encode_i128(v);
+    let mut u = zigzag_encode_128(v);
     while u >= 0x80 {
         out.push((u as u8 & 0x7F) | 0x80);
         u >>= 7;
@@ -300,12 +291,8 @@ pub(crate) fn decode_rle_v1(src: &[u8], count: usize, signed: bool) -> Result<Ve
                 .ok_or(OrcError::Corrupt("truncated ORC RLEv1 delta"))?;
             pos += 1;
             let delta = i64::from(delta_b as i8);
-            let raw_base = read_varint_u64(src, &mut pos)?;
-            let mut val = if signed {
-                zigzag_decode_u64(raw_base)
-            } else {
-                raw_base as i64
-            };
+            let raw_base = read_varint_err(src, &mut pos)?;
+            let mut val = dec_val(raw_base, signed);
             let take = run.min(rem);
             out.try_reserve(take).map_err(|_| OrcError::OutOfMemory)?;
             for _ in 0..take {
@@ -317,14 +304,9 @@ pub(crate) fn decode_rle_v1(src: &[u8], count: usize, signed: bool) -> Result<Ve
             let take = lit.min(rem);
             out.try_reserve(take).map_err(|_| OrcError::OutOfMemory)?;
             for i in 0..lit {
-                let raw = read_varint_u64(src, &mut pos)?;
+                let raw = read_varint_err(src, &mut pos)?;
                 if i < take {
-                    let v = if signed {
-                        zigzag_decode_u64(raw)
-                    } else {
-                        raw as i64
-                    };
-                    out.push(v);
+                    out.push(dec_val(raw, signed));
                 }
             }
         }
@@ -431,7 +413,7 @@ impl<'a> BitReader<'a> {
     }
 
     fn read_varint_u64(&mut self) -> Result<u64, OrcError> {
-        read_varint_u64(self.data, &mut self.pos)
+        read_varint_err(self.data, &mut self.pos)
     }
 }
 
@@ -455,11 +437,7 @@ pub(crate) fn decode_rle_v2(src: &[u8], count: usize, signed: bool) -> Result<Ve
                 let width_bytes = usize::from((first >> 3) & 0x07) + 1;
                 let run_len = usize::from(first & 0x07) + 3;
                 let raw = br.read_be_bytes(width_bytes)?;
-                let val = if signed {
-                    zigzag_decode_u64(raw)
-                } else {
-                    raw as i64
-                };
+                let val = dec_val(raw, signed);
                 let take = run_len.min(rem);
                 out.try_reserve(take).map_err(|_| OrcError::OutOfMemory)?;
                 out.resize(out.len() + take, val);
@@ -474,12 +452,7 @@ pub(crate) fn decode_rle_v2(src: &[u8], count: usize, signed: bool) -> Result<Ve
                 let take = run_len.min(rem);
                 out.try_reserve(take).map_err(|_| OrcError::OutOfMemory)?;
                 for &raw in &scratch[..take] {
-                    let v = if signed {
-                        zigzag_decode_u64(raw)
-                    } else {
-                        raw as i64
-                    };
-                    out.push(v);
+                    out.push(dec_val(raw, signed));
                 }
             }
             // PATCHED_BASE (10)
@@ -508,9 +481,6 @@ pub(crate) fn decode_rle_v2(src: &[u8], count: usize, signed: bool) -> Result<Ve
                     .filter(|&w| w <= 64)
                     .ok_or(OrcError::Corrupt("ORC PATCHED_BASE patch width overflow"))?;
                 let gap_patch_bits = fb_to_bits(bits_to_fb(raw_gp));
-                if pl > MAX_RLE_CHUNK {
-                    return Err(OrcError::Corrupt("ORC PATCHED_BASE patch list too large"));
-                }
                 br.read_unpacked(pl, gap_patch_bits, &mut patches)?;
 
                 let patch_mask = if pw >= 64 { u64::MAX } else { (1u64 << pw) - 1 };
@@ -547,12 +517,8 @@ pub(crate) fn decode_rle_v2(src: &[u8], count: usize, signed: bool) -> Result<Ve
                 let run_len = ((usize::from(first & 1) << 8) | usize::from(second)) + 1;
 
                 let raw_base = br.read_varint_u64()?;
-                let base = if signed {
-                    zigzag_decode_u64(raw_base)
-                } else {
-                    raw_base as i64
-                };
-                let delta_base = zigzag_decode_u64(br.read_varint_u64()?);
+                let base = dec_val(raw_base, signed);
+                let delta_base = zigzag_decode_64(br.read_varint_u64()?);
 
                 let take = run_len.min(rem);
                 out.try_reserve(take).map_err(|_| OrcError::OutOfMemory)?;
@@ -665,11 +631,7 @@ pub(crate) fn encode_rle_v2(values: &[i64], signed: bool, out: &mut Vec<u8>) {
             rep += 1;
         }
         if (3..=10).contains(&rep) {
-            let enc = if signed {
-                zigzag_encode_i64(first)
-            } else {
-                first as u64
-            };
+            let enc = enc_val(first, signed);
             let w_bytes = if enc == 0 {
                 1usize
             } else {
@@ -689,13 +651,8 @@ pub(crate) fn encode_rle_v2(values: &[i64], signed: bool, out: &mut Vec<u8>) {
             let len_m1 = rep - 1;
             out.push(0xC0 | (((len_m1 >> 8) & 1) as u8));
             out.push((len_m1 & 0xFF) as u8);
-            let enc_base = if signed {
-                zigzag_encode_i64(first)
-            } else {
-                first as u64
-            };
-            write_varint_u64(enc_base, out);
-            write_varint_u64(0, out);
+            write_uleb128(out, enc_val(first, signed));
+            write_uleb128(out, 0);
             i += rep;
             continue;
         }
@@ -712,13 +669,8 @@ pub(crate) fn encode_rle_v2(values: &[i64], signed: bool, out: &mut Vec<u8>) {
                 let len_m1 = lin - 1;
                 out.push(0xC0 | (((len_m1 >> 8) & 1) as u8));
                 out.push((len_m1 & 0xFF) as u8);
-                let enc_base = if signed {
-                    zigzag_encode_i64(first)
-                } else {
-                    first as u64
-                };
-                write_varint_u64(enc_base, out);
-                write_varint_u64(zigzag_encode_i64(step), out);
+                write_uleb128(out, enc_val(first, signed));
+                write_uleb128(out, zigzag_encode_64(step));
                 i += lin;
                 continue;
             }
@@ -735,12 +687,7 @@ pub(crate) fn encode_rle_v2(values: &[i64], signed: bool, out: &mut Vec<u8>) {
         let chunk = &values[i..end];
         let mut max_u = 0u64;
         for &v in chunk {
-            let u = if signed {
-                zigzag_encode_i64(v)
-            } else {
-                v as u64
-            };
-            max_u |= u;
+            max_u |= enc_val(v, signed);
         }
         let width = closest_bits_unsigned(max_u);
         let fb = bits_to_fb(width);
@@ -749,12 +696,7 @@ pub(crate) fn encode_rle_v2(values: &[i64], signed: bool, out: &mut Vec<u8>) {
         out.push((len_m1 & 0xFF) as u8);
         let mut bw = BitWriter::new(out);
         for &v in chunk {
-            let u = if signed {
-                zigzag_encode_i64(v)
-            } else {
-                v as u64
-            };
-            bw.write_bits(u, width);
+            bw.write_bits(enc_val(v, signed), width);
         }
         bw.flush();
         i = end;

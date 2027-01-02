@@ -385,28 +385,6 @@ impl<'a> RangeOutputEmitter<'a> {
         Ok(())
     }
 
-    #[inline]
-    fn push_run_fixed_right(
-        &mut self,
-        left_refs: &[PackedRowRef],
-        r_ref: PackedRowRef,
-        cancel: &dyn CancelToken,
-        sink: &mut dyn BatchSink,
-    ) -> Result<(), EngineError> {
-        self.push_run_fixed::<false>(r_ref, left_refs, cancel, sink)
-    }
-
-    #[inline]
-    fn push_run_fixed_left(
-        &mut self,
-        l_ref: PackedRowRef,
-        right_refs: &[PackedRowRef],
-        cancel: &dyn CancelToken,
-        sink: &mut dyn BatchSink,
-    ) -> Result<(), EngineError> {
-        self.push_run_fixed::<true>(l_ref, right_refs, cancel, sink)
-    }
-
     fn flush(
         &mut self,
         cancel: &dyn CancelToken,
@@ -431,7 +409,7 @@ impl<'a> RangeOutputEmitter<'a> {
 
         if self.spec.has_residual() {
             let flags = eval_residual_3vl(&batch, self.spec)?;
-            let mut keep = Vec::new();
+            let mut keep = Vec::with_capacity(if self.emit_pairs() { flags.len() } else { 0 });
             for (idx, flag) in flags.into_iter().enumerate() {
                 if flag == Some(true) {
                     self.mark_l(self.l_refs[idx]);
@@ -600,8 +578,7 @@ fn splat_packed_row(
             ));
         }
         let bytes = sv.as_bytes(buffers.as_slice());
-        let bk = BufferBacking::from_vec_with_budget(bytes.to_vec(), budget)
-            .ok_or(EngineError::OutOfMemory)?;
+        let bk = BufferBacking::from_vec(bytes.to_vec(), budget).ok_or(EngineError::OutOfMemory)?;
         let mut out_bufs = BufferBackingList::new();
         let _ = out_bufs.push(bk);
         let new_sv = StringView::new_outline(bytes, 0, 0);
@@ -624,8 +601,8 @@ fn splat_packed_row(
         let sv = if let Some(inline) = StringView::try_new_inline(raw) {
             inline
         } else {
-            let bk = BufferBacking::from_vec_with_budget(raw.to_vec(), budget)
-                .ok_or(EngineError::OutOfMemory)?;
+            let bk =
+                BufferBacking::from_vec(raw.to_vec(), budget).ok_or(EngineError::OutOfMemory)?;
             let _ = out_vc.buffers.push(bk);
             StringView::new_outline(raw, 0, 0)
         };
@@ -851,7 +828,7 @@ fn sweep_range_group<L, R>(
                 &r_refs_buf[r_pos..]
             };
             if !run.is_empty() {
-                emit.push_run_fixed_left(l_ref(l), run, cancel, sink)?;
+                emit.push_run_fixed::<true>(l_ref(l), run, cancel, sink)?;
             }
         }
     } else {
@@ -868,7 +845,7 @@ fn sweep_range_group<L, R>(
             }
             let l_hi = gallop_advance_ge(l_grp, l_lo, |l| ord_within_hi(cmp_l_rhi(l, r), hi_inc));
             if l_hi > l_lo {
-                emit.push_run_fixed_right(&l_refs_buf[l_lo..l_hi], r_ref(r), cancel, sink)?;
+                emit.push_run_fixed::<false>(r_ref(r), &l_refs_buf[l_lo..l_hi], cancel, sink)?;
             }
         }
     }

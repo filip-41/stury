@@ -51,22 +51,19 @@ mod validate;
 #[cfg(feature = "schema-tools")]
 pub use codegen::{CodegenOptions, CodegenTarget, PythonStyle, emit as codegen_emit};
 #[cfg(feature = "fmt-xml")]
-pub use dtd::validate_xml_internal_dtd_with_options_and_cancel;
-#[cfg(feature = "fmt-xml")]
 #[doc(hidden)]
-pub use dtd::{extract_internal_dtd_subset, parse_dtd};
+pub use dtd::extract_internal_dtd_subset;
+#[cfg(feature = "fmt-xml")]
+pub use dtd::validate_xml_internal_dtd_with_options_and_cancel;
 #[cfg(all(feature = "schema-tools", feature = "cst"))]
 pub use impact::{
     CompatMode, CompatVerdict, ImpactFinding, ImpactReport, MigrationPhase, MigrationPlan,
-    analyze_impact, analyze_json_schema_impact, plan_migration,
+    analyze_impact, plan_migration,
 };
-#[cfg(all(feature = "schema-tools", feature = "__columnar"))]
-pub use infer::infer_batches;
 #[cfg(feature = "schema-tools")]
 pub use infer::{
     DEFAULT_INFER_SEED, DEFAULT_MAX_ACTIVE_PATHS, DEFAULT_MAX_BYTES, InferOptions, PathStats,
-    PathStatsSnapshot, SchemaInferrer, infer_json, infer_json_two_pass, infer_ndjson_two_pass,
-    infer_tape,
+    PathStatsSnapshot, SchemaInferrer,
 };
 #[cfg(any(
     test,
@@ -80,17 +77,11 @@ pub(crate) use ir::{BinaryEncoding, SchemaType, format_literal_json};
 pub use ir::{Decimal128, SchemaDoc, SchemaPathInfo, SchemaPathStep, StringFormat};
 #[doc(hidden)]
 pub use ir::{ExecTier, NodeMeta, SchemaLiteral, SchemaNode, SchemaNodeId, SymbolId, SymbolPool};
-#[cfg(feature = "fmt-avro")]
-#[doc(hidden)]
-pub use parse_avro::parse_avro_schema;
-pub use parse_ddl::parse_ddl_schema_with_options;
+pub use parse_ddl::parse_ddl_schema;
 #[doc(hidden)]
 pub use parse_ddl::parse_ddl_tables;
 #[doc(hidden)]
 pub use parse_json::parse_json_schema;
-#[cfg(feature = "fmt-protobuf")]
-#[doc(hidden)]
-pub use parse_proto::parse_proto_schema;
 #[cfg(feature = "fmt-xml")]
 #[doc(hidden)]
 pub use parse_xsd::parse_xsd_schema;
@@ -98,16 +89,16 @@ pub use parse_xsd::parse_xsd_schema;
 pub use subsumption::{
     Counterexample, SubsumptionOptions, SubsumptionVerdict, UnknownReason, is_subschema,
 };
+#[cfg(feature = "__columnar")]
+pub use validate::validate_batch_named;
 #[cfg(feature = "schema-tools")]
 pub(crate) use validate::validate_tape_node_bool;
+#[cfg(feature = "fmt-xml")]
+pub use validate::validate_xml_bytes;
 pub use validate::{
     ValidateOptions, ValidateScratch, ValidationDetail, ValidationReport, ValidationStats,
-    validate_json_bytes, validate_json_bytes_with_cancel, validate_tape, validate_tape_with_cancel,
+    validate_json_bytes, validate_tape,
 };
-#[cfg(feature = "__columnar")]
-pub use validate::{validate_batch_named, validate_batch_named_with_cancel};
-#[cfg(feature = "fmt-xml")]
-pub use validate::{validate_xml_bytes, validate_xml_bytes_with_cancel};
 /// Source schema language / specification dialect.
 #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Debug)]
 #[non_exhaustive]
@@ -168,17 +159,17 @@ impl SchemaDialect {
             Self::JsonDraft07 => "json-draft-07",
             Self::JsonDraft201909 => "json-draft-2019-09",
             Self::JsonDraft202012 => "json-draft-2020-12",
-            Self::Xsd10 => "xsd-1.0",
+            Self::Xsd10 => "xsd",
             Self::SqlDdl => "sql-ddl",
             Self::StyMeta => "sty",
-            Self::XmlDtd => "xml-dtd",
+            Self::XmlDtd => "dtd",
             Self::Proto => "proto",
             Self::Avro => "avro",
         }
     }
-    /// Parses a case-insensitive schema dialect name or common alias
-    /// (`json`/`json-schema`, `ddl`/`sql`/`sql-ddl`, `xsd`, `dtd`/`xml-dtd`,
-    /// `proto`/`protobuf`, `avro`/`avsc`, and canonical `as_str()` JSON draft names).
+    /// Parses a canonical case-insensitive schema dialect name (`json-draft-04`, `json-draft-06`,
+    /// `json-draft-07`, `json-draft-2019-09`, `json-draft-2020-12`, `json-schema`, `sql-ddl`,
+    /// `xsd`, `dtd`, `proto`, `avro`).
     #[must_use]
     pub fn from_name(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
@@ -186,16 +177,12 @@ impl SchemaDialect {
             "json-draft-06" => Some(Self::JsonDraft06),
             "json-draft-07" => Some(Self::JsonDraft07),
             "json-draft-2019-09" => Some(Self::JsonDraft201909),
-            "json-draft-2020-12"
-            | "json-schema"
-            | "json"
-            | "jsonschema"
-            | "json-schema-2020-12" => Some(Self::JsonDraft202012),
-            "sql-ddl" | "sql" | "ddl" => Some(Self::SqlDdl),
-            "xsd" | "xsd-1.0" => Some(Self::Xsd10),
-            "dtd" | "xml-dtd" => Some(Self::XmlDtd),
-            "proto" | "protobuf" => Some(Self::Proto),
-            "avro" | "avsc" => Some(Self::Avro),
+            "json-draft-2020-12" | "json-schema" => Some(Self::JsonDraft202012),
+            "sql-ddl" => Some(Self::SqlDdl),
+            "xsd" => Some(Self::Xsd10),
+            "dtd" => Some(Self::XmlDtd),
+            "proto" => Some(Self::Proto),
+            "avro" => Some(Self::Avro),
             _ => None,
         }
     }
@@ -412,46 +399,6 @@ impl Default for SchemaLoadOptions {
         }
     }
 }
-/// Parses and compiles a JSON Schema document (Draft-04, Draft-06, Draft-07, Draft 2019-09, or Draft 2020-12).
-pub fn load_json_schema(
-    src: &[u8],
-    opts: &SchemaLoadOptions,
-    resolver: &dyn SchemaResolver,
-) -> Result<SchemaDoc, SchemaError> {
-    parse_json::parse_json_schema(src, opts, resolver)
-}
-/// Parses and compiles a SQL DDL schema (`CREATE TABLE` with folded `ALTER TABLE` statements).
-pub fn load_ddl_schema(sql: &str) -> Result<SchemaDoc, SchemaError> {
-    parse_ddl::parse_ddl_schema_with_options(sql, &SchemaLoadOptions::default())
-}
-/// Parses and compiles a W3C XSD 1.0 schema document.
-#[cfg(feature = "fmt-xml")]
-pub fn load_xsd_schema(
-    src: &[u8],
-    opts: &SchemaLoadOptions,
-    resolver: &dyn SchemaResolver,
-) -> Result<SchemaDoc, SchemaError> {
-    parse_xsd::parse_xsd_schema(src, opts, resolver)
-}
-/// Parses and compiles a W3C XML 1.0 DTD document (standalone or `<!DOCTYPE ... [...]>`).
-#[cfg(feature = "fmt-xml")]
-pub fn load_dtd_schema(src: &[u8], opts: &SchemaLoadOptions) -> Result<SchemaDoc, SchemaError> {
-    dtd::parse_dtd(src, opts)
-}
-/// Parses and compiles a Protocol Buffers (`.proto`, proto2 or proto3) schema document.
-#[cfg(feature = "fmt-protobuf")]
-pub fn load_proto_schema(
-    src: &[u8],
-    opts: &SchemaLoadOptions,
-    resolver: &dyn SchemaResolver,
-) -> Result<SchemaDoc, SchemaError> {
-    parse_proto::parse_proto_schema(src, opts, resolver)
-}
-/// Parses and compiles an Apache Avro (`.avsc`, 1.11.1) schema document.
-#[cfg(feature = "fmt-avro")]
-pub fn load_avro_schema(src: &[u8], opts: &SchemaLoadOptions) -> Result<SchemaDoc, SchemaError> {
-    parse_avro::parse_avro_schema(src, opts)
-}
 /// Parses and compiles a schema document using an explicit [`SchemaDialect`].
 pub fn load_schema(
     src: &[u8],
@@ -460,18 +407,14 @@ pub fn load_schema(
     resolver: &dyn SchemaResolver,
 ) -> Result<SchemaDoc, SchemaError> {
     match dialect {
-        d if d.is_json() => {
-            let mut merged = opts.clone();
-            merged.dialect.get_or_insert(d);
-            parse_json::parse_json_schema(src, &merged, resolver)
-        }
+        d if d.is_json() => parse_json::parse_json_schema_with_default(src, d, opts, resolver),
         SchemaDialect::SqlDdl => {
             let text = core::str::from_utf8(src).map_err(|_| SchemaError::Syntax {
                 dialect: SchemaDialect::SqlDdl,
                 offset: 0,
                 message: String::from("SQL DDL input is not valid UTF-8"),
             })?;
-            parse_ddl::parse_ddl_schema_with_options(text, opts)
+            parse_ddl::parse_ddl_schema(text, opts)
         }
         #[cfg(feature = "fmt-xml")]
         SchemaDialect::Xsd10 => parse_xsd::parse_xsd_schema(src, opts, resolver),
@@ -677,6 +620,7 @@ pub(super) mod test_util {
     impl CancelToken for CancelAfter {
         fn is_cancelled(&self) -> bool {
             self.calls.fetch_add(1, Ordering::Relaxed);
+            // MSRV 1.89: AtomicUsize::try_update was added after 1.89.
             #[allow(deprecated)]
             self.left
                 .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
@@ -685,33 +629,70 @@ pub(super) mod test_util {
     }
 
     pub(crate) fn json_doc(src: &[u8]) -> SchemaDoc {
-        load_json_schema(src, &SchemaLoadOptions::default(), &EmptyResolver).unwrap()
+        load_schema(
+            src,
+            SchemaDialect::JsonDraft202012,
+            &SchemaLoadOptions::default(),
+            &EmptyResolver,
+        )
+        .unwrap()
     }
     pub(crate) fn json_doc_opts(src: &[u8], opts: &SchemaLoadOptions) -> SchemaDoc {
-        load_json_schema(src, opts, &EmptyResolver).unwrap()
+        load_schema(src, SchemaDialect::JsonDraft202012, opts, &EmptyResolver).unwrap()
     }
     pub(crate) fn json_doc_res(src: &[u8], res: &dyn SchemaResolver) -> SchemaDoc {
-        load_json_schema(src, &SchemaLoadOptions::default(), res).unwrap()
+        load_schema(
+            src,
+            SchemaDialect::JsonDraft202012,
+            &SchemaLoadOptions::default(),
+            res,
+        )
+        .unwrap()
     }
     pub(crate) fn ddl_doc(sql: &str) -> SchemaDoc {
-        load_ddl_schema(sql).unwrap()
+        load_schema(
+            sql.as_bytes(),
+            SchemaDialect::SqlDdl,
+            &SchemaLoadOptions::default(),
+            &EmptyResolver,
+        )
+        .unwrap()
     }
     #[cfg(feature = "fmt-xml")]
     pub(crate) fn xsd_doc(src: &[u8]) -> SchemaDoc {
-        load_xsd_schema(src, &SchemaLoadOptions::default(), &EmptyResolver).unwrap()
+        load_schema(
+            src,
+            SchemaDialect::Xsd10,
+            &SchemaLoadOptions::default(),
+            &EmptyResolver,
+        )
+        .unwrap()
     }
     #[cfg(feature = "fmt-xml")]
     pub(crate) fn xsd_doc_res(src: &[u8], res: &dyn SchemaResolver) -> SchemaDoc {
-        load_xsd_schema(src, &SchemaLoadOptions::default(), res).unwrap()
+        load_schema(
+            src,
+            SchemaDialect::Xsd10,
+            &SchemaLoadOptions::default(),
+            res,
+        )
+        .unwrap()
     }
     #[cfg(feature = "fmt-xml")]
     pub(crate) fn dtd_doc(src: &[u8]) -> SchemaDoc {
-        load_dtd_schema(src, &SchemaLoadOptions::default()).unwrap()
+        load_schema(
+            src,
+            SchemaDialect::XmlDtd,
+            &SchemaLoadOptions::default(),
+            &EmptyResolver,
+        )
+        .unwrap()
     }
     #[cfg(feature = "fmt-protobuf")]
     pub(crate) fn proto_doc(src: &str) -> SchemaDoc {
-        load_proto_schema(
+        load_schema(
             src.as_bytes(),
+            SchemaDialect::Proto,
             &SchemaLoadOptions::default(),
             &EmptyResolver,
         )
@@ -719,7 +700,13 @@ pub(super) mod test_util {
     }
     #[cfg(feature = "fmt-avro")]
     pub(crate) fn avro_doc(src: &[u8]) -> SchemaDoc {
-        load_avro_schema(src, &SchemaLoadOptions::default()).unwrap()
+        load_schema(
+            src,
+            SchemaDialect::Avro,
+            &SchemaLoadOptions::default(),
+            &EmptyResolver,
+        )
+        .unwrap()
     }
 
     pub(crate) fn check_json(doc: &SchemaDoc, src: &[u8]) -> ValidationReport {
@@ -728,14 +715,23 @@ pub(super) mod test_util {
             src,
             &ValidateOptions::default(),
             &mut ValidateScratch::new(),
+            None,
         )
+    }
+    pub(crate) fn valid(doc: &SchemaDoc, json: &[u8]) -> bool {
+        check_json(doc, json).valid
+    }
+    pub(crate) fn prop_id(doc: &SchemaDoc, obj: &super::ir::ObjectSpec, k: &str) -> SchemaNodeId {
+        obj.find_prop(doc.symbols.lookup(k).unwrap())
+            .unwrap()
+            .schema
     }
     pub(crate) fn check_json_opts(
         doc: &SchemaDoc,
         src: &[u8],
         opts: &ValidateOptions,
     ) -> ValidationReport {
-        validate_json_bytes(doc, src, opts, &mut ValidateScratch::new())
+        validate_json_bytes(doc, src, opts, &mut ValidateScratch::new(), None)
     }
     pub(crate) fn check_json_cancel(
         doc: &SchemaDoc,
@@ -743,7 +739,7 @@ pub(super) mod test_util {
         opts: &ValidateOptions,
         cancel: &dyn CancelToken,
     ) -> ValidationReport {
-        validate_json_bytes_with_cancel(doc, src, opts, &mut ValidateScratch::new(), Some(cancel))
+        validate_json_bytes(doc, src, opts, &mut ValidateScratch::new(), Some(cancel))
     }
     #[cfg(feature = "fmt-xml")]
     pub(crate) fn check_xml(doc: &SchemaDoc, src: &[u8]) -> ValidationReport {
@@ -752,6 +748,7 @@ pub(super) mod test_util {
             src,
             &ValidateOptions::default(),
             &mut ValidateScratch::new(),
+            None,
         )
     }
     #[cfg(feature = "fmt-xml")]
@@ -760,7 +757,7 @@ pub(super) mod test_util {
         src: &[u8],
         opts: &ValidateOptions,
     ) -> ValidationReport {
-        validate_xml_bytes(doc, src, opts, &mut ValidateScratch::new())
+        validate_xml_bytes(doc, src, opts, &mut ValidateScratch::new(), None)
     }
     #[cfg(feature = "fmt-xml")]
     pub(crate) fn check_xml_cancel(
@@ -769,7 +766,7 @@ pub(super) mod test_util {
         opts: &ValidateOptions,
         cancel: &dyn CancelToken,
     ) -> ValidationReport {
-        validate_xml_bytes_with_cancel(doc, src, opts, &mut ValidateScratch::new(), Some(cancel))
+        validate_xml_bytes(doc, src, opts, &mut ValidateScratch::new(), Some(cancel))
     }
     pub(crate) fn check_tape(doc: &SchemaDoc, tape: &TreeTape<'_>) -> ValidationReport {
         validate_tape(
@@ -777,6 +774,7 @@ pub(super) mod test_util {
             tape,
             &ValidateOptions::default(),
             &mut ValidateScratch::new(),
+            None,
         )
     }
     #[cfg(feature = "__columnar")]
@@ -786,7 +784,7 @@ pub(super) mod test_util {
         names: &[&str],
         opts: &ValidateOptions,
     ) -> ValidationReport {
-        validate_batch_named(doc, batch, names, opts, &mut ValidateScratch::new())
+        validate_batch_named(doc, batch, names, opts, &mut ValidateScratch::new(), None)
     }
     #[cfg(feature = "__columnar")]
     pub(crate) fn check_batch_def(

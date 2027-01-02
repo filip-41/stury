@@ -33,9 +33,9 @@ pub unsafe extern "C" fn stury_partial_new(
     ffi_guard!({
         check_out_ptr(out_partial, "out_partial")?;
         let parser = if max_bytes == 0 {
-            PartialJsonParser::new()
+            PartialJsonParser::default()
         } else {
-            PartialJsonParser::with_max_bytes(max_bytes)
+            PartialJsonParser::new(max_bytes, stury::model::DEFAULT_MAX_DEPTH)
         };
         let h = Box::new(SturyPartial {
             parser,

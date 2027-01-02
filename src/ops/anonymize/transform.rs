@@ -52,7 +52,7 @@ pub fn key_fingerprint(key: &[u8]) -> String {
 /// Canonicalizes a decimal/numeric text representation so `100`, `100.0`, `1e2`, and `-0.0`
 /// all hash identically under HMAC-SHA256.
 #[must_use]
-pub fn canonicalize_number(raw: &str) -> String {
+pub(crate) fn canonicalize_number(raw: &str) -> String {
     let s = raw.trim();
     if s.is_empty() {
         return String::new();
@@ -77,7 +77,7 @@ pub fn canonicalize_number(raw: &str) -> String {
             }
         }
         out.push('e');
-        out.push_str(&format!("{}", dec_pos.saturating_sub(1)));
+        let _ = core::fmt::write(&mut out, format_args!("{}", dec_pos.saturating_sub(1)));
     } else if dec_pos <= 0 {
         out.push_str("0.");
         for _ in 0..(-dec_pos) {
@@ -129,7 +129,7 @@ fn tag_u64(tag: &[u8; 32], off: usize) -> u64 {
 
 /// Pseudonymizes an email address into an RFC 2606 `.invalid` address.
 #[must_use]
-pub fn anon_email(key: &[u8], scope: &str, value: &str) -> String {
+pub(crate) fn anon_email(key: &[u8], scope: &str, value: &str) -> String {
     let canonical = value.trim().to_ascii_lowercase();
     let tag = derive_tag(key, "email", scope, canonical.as_bytes());
     const ALNUM: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
@@ -144,12 +144,17 @@ pub fn anon_email(key: &[u8], scope: &str, value: &str) -> String {
     format!("{local}@{domain}.invalid")
 }
 
+#[inline]
+fn fmt_ipv4(b: [u8; 4]) -> String {
+    format!("{}.{}.{}.{}", b[0], b[1], b[2], b[3])
+}
+
 /// Pseudonymizes an IPv4 address.
 ///
 /// Defaults to RFC 5737 documentation blocks (`192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24`)
 /// unless `preserve_prefix` or `full_ip_space` is specified.
 #[must_use]
-pub fn anon_ipv4(
+pub(crate) fn anon_ipv4(
     key: &[u8],
     scope: &str,
     value: &str,
@@ -167,23 +172,20 @@ pub fn anon_ipv4(
         } else {
             u32::MAX << (32 - bits)
         };
-        let out = (orig_u & mask) | (hash_u & !mask);
-        let b = out.to_be_bytes();
-        return format!("{}.{}.{}.{}", b[0], b[1], b[2], b[3]);
+        return fmt_ipv4(((orig_u & mask) | (hash_u & !mask)).to_be_bytes());
     }
     if full_ip_space {
-        let b = tag_u32(&tag, 0).to_be_bytes();
-        return format!("{}.{}.{}.{}", b[0], b[1], b[2], b[3]);
+        return fmt_ipv4(tag_u32(&tag, 0).to_be_bytes());
     }
     // RFC 5737 documentation TEST-NET blocks.
     const NETS: [[u8; 3]; 3] = [[192, 0, 2], [198, 51, 100], [203, 0, 113]];
     let net = NETS[(tag[0] as usize) % NETS.len()];
-    format!("{}.{}.{}.{}", net[0], net[1], net[2], tag[1])
+    fmt_ipv4([net[0], net[1], net[2], tag[1]])
 }
 
 /// Pseudonymizes an IPv6 address into the RFC 3849 documentation prefix `2001:db8::/32`.
 #[must_use]
-pub fn anon_ipv6(key: &[u8], scope: &str, value: &str) -> String {
+pub(crate) fn anon_ipv6(key: &[u8], scope: &str, value: &str) -> String {
     let canonical = value.trim().to_ascii_lowercase();
     let tag = derive_tag(key, "ipv6", scope, canonical.as_bytes());
     let g = |i: usize| u16::from_be_bytes([tag[i], tag[i + 1]]);
@@ -200,21 +202,16 @@ pub fn anon_ipv6(key: &[u8], scope: &str, value: &str) -> String {
 
 /// Pseudonymizes a UUID into a valid lowercase RFC 4122/9562 v4-formatted UUID.
 #[must_use]
-pub fn anon_uuid(key: &[u8], scope: &str, value: &str) -> String {
+pub(crate) fn anon_uuid(key: &[u8], scope: &str, value: &str) -> String {
     let canonical = value.trim().to_ascii_lowercase();
     let tag = derive_tag(key, "uuid", scope, canonical.as_bytes());
     let mut b = [0u8; 16];
     b.copy_from_slice(&tag[..16]);
     b[6] = 0x40 | (b[6] & 0x0f); // version 4
     b[8] = 0x80 | (b[8] & 0x3f); // RFC 4122 variant
-    let mut out = String::with_capacity(36);
-    for (i, chunk) in [0..4, 4..6, 6..8, 8..10, 10..16].into_iter().enumerate() {
-        if i > 0 {
-            out.push('-');
-        }
-        encode_hex_lower_sink(&b[chunk], &mut out);
-    }
-    out
+    let mut buf = [0u8; 36];
+    crate::model::wire::format_uuid_rfc4122(&b, &mut buf);
+    String::from(core::str::from_utf8(&buf).unwrap_or(""))
 }
 
 /// Pseudonymizes a phone number while preserving `+`, punctuation, and exact digit count across
@@ -223,7 +220,7 @@ pub fn anon_uuid(key: &[u8], scope: &str, value: &str) -> String {
 /// Returns `(pseudonymized, used_na_555_01xx)` so callers can warn that NA `555-01xx` mode has
 /// only 100 unique subscriber values (birthday collision at ~12 inputs).
 #[must_use]
-pub fn anon_phone(key: &[u8], scope: &str, value: &str, full_hash: bool) -> (String, bool) {
+pub(crate) fn anon_phone(key: &[u8], scope: &str, value: &str, full_hash: bool) -> (String, bool) {
     let mut canonical = String::with_capacity(value.len());
     let mut digit_count = 0usize;
     let mut first_digit = None;
@@ -284,7 +281,7 @@ pub fn anon_phone(key: &[u8], scope: &str, value: &str, full_hash: bool) -> (Str
 
 /// Preserves Unicode character length and ASCII character classes (`A-Z`, `a-z`, `0-9`).
 #[must_use]
-pub fn anon_string_shape(key: &[u8], scope: &str, value: &str) -> String {
+pub(crate) fn anon_string_shape(key: &[u8], scope: &str, value: &str) -> String {
     let tag = derive_tag(key, "string-shape", scope, value.as_bytes());
     let mut out = String::with_capacity(value.len());
     for (idx, ch) in value.chars().enumerate() {
@@ -312,7 +309,7 @@ pub fn anon_string_shape(key: &[u8], scope: &str, value: &str) -> String {
 
 /// Emits a fixed-shape keyed token `anon_<16-hex>`.
 #[must_use]
-pub fn anon_token(key: &[u8], scope: &str, value: &str) -> String {
+pub(crate) fn anon_token(key: &[u8], scope: &str, value: &str) -> String {
     let tag = derive_tag(key, "token", scope, value.as_bytes());
     let mut out = String::with_capacity(21);
     out.push_str("anon_");
@@ -333,7 +330,7 @@ pub(crate) fn floor_f64(x: f64) -> f64 {
 
 /// Deterministic numeric bucketing: `floor(x / width) * width`.
 #[must_use]
-pub fn anon_numeric_bucket(value: f64, width: f64) -> Option<f64> {
+pub(crate) fn anon_numeric_bucket(value: f64, width: f64) -> Option<f64> {
     if !value.is_finite() || !width.is_finite() || width <= 0.0 {
         return None;
     }
@@ -347,7 +344,7 @@ pub fn anon_numeric_bucket(value: f64, width: f64) -> Option<f64> {
 
 /// Deterministic canonicalized relative numeric jitter (heuristic, NOT formal ε-DP).
 #[must_use]
-pub fn anon_numeric_jitter(key: &[u8], scope: &str, raw_num: &str, rel: f64) -> Option<f64> {
+pub(crate) fn anon_numeric_jitter(key: &[u8], scope: &str, raw_num: &str, rel: f64) -> Option<f64> {
     if !rel.is_finite() || rel < 0.0 {
         return None;
     }
@@ -384,7 +381,7 @@ pub(crate) const MAX_DATE_SHIFT_DAYS: i32 = 3_652_059;
 ///
 /// Clamps `max_days` magnitude to `MAX_DATE_SHIFT_DAYS` (`3_652_059`, full Gregorian span).
 #[must_use]
-pub fn derive_date_shift_days(key: &[u8], entity_scope: &str, max_days: i32) -> i32 {
+pub(crate) fn derive_date_shift_days(key: &[u8], entity_scope: &str, max_days: i32) -> i32 {
     let m = max_days.unsigned_abs().min(MAX_DATE_SHIFT_DAYS as u32);
     if m == 0 {
         return 0;
@@ -400,12 +397,10 @@ pub fn derive_date_shift_days(key: &[u8], entity_scope: &str, max_days: i32) -> 
     (idx as i64 - i64::from(m)) as i32
 }
 
-/// Shifts an ISO-8601 date (`YYYY-MM-DD`) or date-time (`YYYY-MM-DD[T ]HH:MM:SS...`) by
-/// `shift_days`, clamping to `[0001-01-01, 9999-12-31]` and preserving time/fractional/TZ suffix.
-///
-/// Returns `(shifted, clamped)` or `None` if `value` does not begin with a valid ISO date.
+/// Parses and calendar-validates an ISO-8601 date prefix (`YYYY-MM-DD`, optionally followed by
+/// `T`, `t`, or space).
 #[must_use]
-pub fn anon_date_shift(value: &str, shift_days: i32) -> Option<(String, bool)> {
+pub(crate) fn parse_iso_date_prefix(value: &str) -> Option<(i32, u32, u32)> {
     let bytes = value.as_bytes();
     if bytes.len() < 10 || bytes[4] != b'-' || bytes[7] != b'-' {
         return None;
@@ -422,12 +417,23 @@ pub fn anon_date_shift(value: &str, shift_days: i32) -> Option<(String, bool)> {
     let year: i32 = value[0..4].parse().ok()?;
     let month: u32 = value[5..7].parse().ok()?;
     let day: u32 = value[8..10].parse().ok()?;
-    if !(1..=9999).contains(&year) || !(1..=12).contains(&month) {
+    if !(1..=9999).contains(&year)
+        || !(1..=12).contains(&month)
+        || day == 0
+        || day > days_in_month(i64::from(year), month)
+    {
         return None;
     }
-    if day == 0 || day > days_in_month(i64::from(year), month) {
-        return None;
-    }
+    Some((year, month, day))
+}
+
+/// Shifts an ISO-8601 date (`YYYY-MM-DD`) or date-time (`YYYY-MM-DD[T ]HH:MM:SS...`) by
+/// `shift_days`, clamping to `[0001-01-01, 9999-12-31]` and preserving time/fractional/TZ suffix.
+///
+/// Returns `(shifted, clamped)` or `None` if `value` does not begin with a valid ISO date.
+#[must_use]
+pub(crate) fn anon_date_shift(value: &str, shift_days: i32) -> Option<(String, bool)> {
+    let (year, month, day) = parse_iso_date_prefix(value)?;
     let base_days = days_from_civil_i64(i64::from(year), month, day);
     let raw_target = base_days.saturating_add(i64::from(shift_days));
     let clamped = !(MIN_CIVIL_DAYS..=MAX_CIVIL_DAYS).contains(&raw_target);

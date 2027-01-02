@@ -25,7 +25,7 @@ use super::tape::{
 };
 use super::{
     SK_ARRAY_TABLE_SECTION, SK_HEADER, SK_KEY_PATH, SK_KEY_SEG, SK_TABLE_SECTION, TF_MULTILINE,
-    TF_TEMPORAL, TK_DATETIME, TomlLimits, TomlSpec,
+    TF_TEMPORAL, TK_DATETIME, TomlLimits,
 };
 
 #[derive(Clone, Copy)]
@@ -41,7 +41,6 @@ enum BuildFrame {
 
 struct CstDomBuilder<'a> {
     tree: &'a CstTree,
-    spec: TomlSpec,
     arena: DomArena,
     meta: Vec<CstMeta>,
     key_buf: Vec<KeyRef>,
@@ -52,7 +51,7 @@ impl<'a> CstDomBuilder<'a> {
     fn decode_keys(&mut self, kp: NodeId) -> Result<(), EditError> {
         self.key_buf.clear();
         for_each_key_tok(self.tree, kp, |t| {
-            let d = decode_toml_key(self.tree.token_bytes(t), self.spec)?;
+            let d = decode_toml_key(self.tree.token_bytes(t))?;
             self.key_buf.push(self.arena.push_owned_key(d.as_bytes())?);
             Ok(())
         })?;
@@ -255,14 +254,10 @@ fn for_each_key_tok(
     Ok(())
 }
 
-pub(crate) fn decode_key_path(
-    tree: &CstTree,
-    kp: NodeId,
-    spec: TomlSpec,
-) -> Result<Vec<String>, EditError> {
+pub(crate) fn decode_key_path(tree: &CstTree, kp: NodeId) -> Result<Vec<String>, EditError> {
     let mut out = Vec::new();
     for_each_key_tok(tree, kp, |t| {
-        out.push(decode_toml_key(tree.token_bytes(t), spec)?.into_owned());
+        out.push(decode_toml_key(tree.token_bytes(t))?.into_owned());
         Ok(())
     })?;
     (!out.is_empty())
@@ -272,7 +267,6 @@ pub(crate) fn decode_key_path(
 
 struct Projector<'t, 'a> {
     p: CstTapeProjector<'t>,
-    spec: TomlSpec,
     arena: &'a DomArena,
     meta: &'a [CstMeta],
 }
@@ -401,11 +395,11 @@ impl<'t, 'a> Projector<'t, 'a> {
                     (false, false) => FS::Double,
                 };
                 self.p.facts.push(idx, FK::Style(st));
-                let dec = decode_toml_string(raw, self.spec)?;
+                let dec = decode_toml_string(raw)?;
                 self.p.str_val(None, dec.as_bytes(), NR::Value, 0, cid)?;
             }
             TK_DATETIME if tok.has_flag(TF_TEMPORAL) => {
-                let dt = parse_toml_datetime(raw, self.spec)?;
+                let dt = parse_toml_datetime(raw)?;
                 self.p.facts.push(idx, FK::Style(FS::Temporal));
                 match dt.kind {
                     TomlDateTimeKind::LocalDate => {
@@ -446,14 +440,8 @@ impl<'t, 'a> Projector<'t, 'a> {
 pub fn project_toml_tape(
     tree: &CstTree,
 ) -> Result<(TreeTape<'_>, Option<TreeFacts>, Vec<TapeProvenance>), EditError> {
-    let spec = if tree.node(tree.root()).is_some_and(|n| n.meta != 0) {
-        TomlSpec::V1_1
-    } else {
-        TomlSpec::V1_0
-    };
     let (arena, meta) = CstDomBuilder {
         tree,
-        spec,
         arena: DomArena::new_with_seed(0, TomlLimits::default(), tree.index_seed()),
         meta: vec![CstMeta {
             cst: tree.root(),
@@ -465,7 +453,6 @@ pub fn project_toml_tape(
     .build()?;
     let mut proj = Projector {
         p: CstTapeProjector::new(tree, tree.nodes().len()),
-        spec,
         arena: &arena,
         meta: &meta,
     };

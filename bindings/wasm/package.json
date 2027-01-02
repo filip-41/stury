@@ -28,20 +28,17 @@
     "sql",
     "schema"
   ],
-  "main": "./js/index.cjs",
   "module": "./js/index.mjs",
   "types": "./index.d.ts",
   "exports": {
     ".": {
       "types": "./index.d.ts",
       "import": "./js/index.mjs",
-      "require": "./js/index.cjs",
       "default": "./js/index.mjs"
     },
     "./all": {
       "types": "./index.d.ts",
       "import": "./js/index-all.mjs",
-      "require": "./js/index-all.cjs",
       "default": "./js/index-all.mjs"
     },
     "./pkg/*": "./pkg/*",

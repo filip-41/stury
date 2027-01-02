@@ -209,7 +209,7 @@ The query language flags are mutually exclusive (`--jq` is the default; override
 | --- | --- | --- | --- |
 | `--jq` | jq 1.8.2 *(default)* | `.` | Full jq 1.8.2 filter semantics, `-L`/`--library-path` modules, `--stream`/`--stream-errors`, `--arg`/`--argjson`/`--rawfile`/`--slurpfile`/`--args`/`--jsonargs`, `env`. |
 | `--sq` | Stury Query | `input` | Readable pipelines, joins, grouping/windows, `shape`/`check`, and lossless `update { ... }` blocks. Controlled by `--sq-shadowing-keywords warn\|disabled\|enforce\|strict-enforce`. See [sq Reference](sq/README.md). |
-| `--sql` | Stateless SQL | `SELECT * FROM _` | Vectorized SQL over any format (primary input bound as `_` or `input`; register extra tables with `--with NAME=[FORMAT:]PATH`, add source column with `--with-filename`, handle schema drift with `--null-missing-columns`, query `.dbsty/` tables directly). |
+| `--sql` | Stateless SQL | `SELECT * FROM _` | Vectorized SQL over any format (primary input bound as `_` or `input`; supports `FROM '<glob>'` with bounded `{a,b}` braces, parameterized `read_*` / `read_docs(...)` table functions, hidden `_file` and `_format` columns selectable by name, `--with NAME=[FORMAT:]PATH`, `--with-filename`, `--null-missing-columns`, and `.dbsty/` tables). |
 | `--jsonpath` | RFC 9535 JSONPath | `$` | Normalized JSONPath queries over tree formats (streams NDJSON and RFC 7464 sequences). |
 | `--xpath` | W3C XPath 1.0 | `/*` | XPath 1.0 over XML/HTML and tree formats. Bind XML namespaces with repeatable `--xpath-ns PREFIX=URI`. Emits a hint when a default `xmlns="..."` causes 0 matches. |
 | `--css` | CSS Selectors | `*` | CSS selector engine over HTML/XML with display suffixes: `text{}`, `attr{name}`, `html{}`, `json{}`, `table{}`. Also accepts `--xpath-ns PREFIX=URI`. |
@@ -253,7 +253,7 @@ When `--from` is omitted, `stury` detects the format from the file extension (af
 | YAML | `yaml`, `yml` | `.yaml`, `.yml` | Tree (multi-doc) | Tree/Batch | Yes | YAML 1.2 (multi-doc, anchors/aliases, tags, comments; `--yaml-schema`/`--out-yaml-schema`). |
 | TOML | `toml`, `toml:1.1`, `toml1.1`, `toml:1.0`, `toml1.0` | `.toml` | Tree | Tree | Yes | TOML 1.1 default; pass `--from toml:1.0` for strict TOML 1.0. |
 | HCL | `hcl`, `hcl2`, `tf`, `tfvars` | `.hcl`, `.tf`, `.tfvars` | Tree | Tree | Yes | HCL2 / Terraform configuration files. |
-| XML | `xml` | `.xml` | Markup | Tree/Batch | Yes | XML 1.0 (accepts 1.1 declaration) with namespaces, comments, `--dtd`, `--xml-arrays`, `--xml-mixed`, `--with-attrs`, and sandboxed `--xinclude`. |
+| XML | `xml` | `.xml`, `.xhtml`, `.svg` | Markup | Tree/Batch | Yes | XML 1.0 (accepts 1.1 declaration) with namespaces, comments, `--dtd`, `--xml-arrays`, `--xml-mixed`, `--with-attrs`, and sandboxed `--xinclude`. |
 | HTML | `html`, `htm`, `html5` | `.html`, `.htm` | Markup | Tree | Yes | HTML5 parser, lossless CST editor (`HtmlEditor`), and streaming `stury rewrite --html`. |
 | INI | `ini`, `cfg` | `.ini`, `.cfg` | Tree | Tree | Yes | INI sections & key-value pairs. |
 | Dotenv | `dotenv`, `env` | `.env`, `.env.*` | Tree | Tree | Yes | `.env` key-value files (`--expand-env` expands `$VAR` / `${VAR}`). |
@@ -305,7 +305,7 @@ Writing a binary format (`cbor`, `msgpack`, `protobuf`, `parquet`, `orc`, `arrow
 | `--out-no-header` | CSV / TSV (`--to csv\|tsv`) | Omit the header row when writing CSV/TSV output. |
 | `--crlf` | CSV / TSV (`--to csv\|tsv`) | Emit `\r\n` (CRLF) line endings instead of `\n` when writing CSV/TSV output. |
 | `--root NAME` | XML (`--to xml`) | Set the wrapper root element name when writing XML output. |
-| `--xinclude` | XML (not `edit`/`patch`/`inspect`/`config`) | Expand sandboxed W3C XInclude 1.0 `<xi:include>` directives (`parse="xml"`/`"text"`, direct-child `<xi:fallback>`). Rejects URI schemes (`://`, `file:`, `http:`, UNC paths) and NUL bytes, checks symlinks (including dangling symlinks) against the sandbox root, detects cycles, and enforces caps (depth `32`, `256` includes, `min(max_memory, 16 MiB)` live + output bytes). |
+| `--xinclude` | XML (not `edit`/`patch`/`diff`/`merge`/`inspect`/`config`/`serve`/`mcp`) | Expand sandboxed W3C XInclude 1.0 `<xi:include>` directives (`parse="xml"`/`"text"`, direct-child `<xi:fallback>`). Rejects URI schemes (`://`, `file:`, `http:`, UNC paths) and NUL bytes, checks symlinks (including dangling symlinks) against the sandbox root, detects cycles, and enforces caps (depth `32`, `256` includes, `min(max_memory, 16 MiB)` live + output bytes). |
 | `--xinclude-base DIR` | XML with `--xinclude` | Override the sandbox root directory for XInclude `href` resolution (defaults to the input file's directory, or CWD for stdin). Requires `--xinclude`. |
 | `--xml-arrays TAG[,TAG...]` | XML | Force listed XML element tag names to always project as arrays even when appearing once. |
 | `--xml-mixed MODE` | XML | XML mixed-content handling mode: `preserve`, `text`, or `structured`. |
@@ -374,7 +374,7 @@ Writing a binary format (`cbor`, `msgpack`, `protobuf`, `parquet`, `orc`, `arrow
 | `--stream` | Emit jq streaming `[path, leaf]` events (`--jq` only). |
 | `--stream-errors` | Implies `--stream`; emit parse errors as `[error_msg, path]` values (`--jq` only). |
 | `--with NAME=[FORMAT:]PATH` | Register an auxiliary table or variable (repeatable; names must be unique case-insensitively). |
-| `--with-filename` | Include a `_filename` provenance column in SQL/relational queries. |
+| `--with-filename` | Promote the hidden `_file` provenance column into `SELECT *` in SQL/relational queries (`_file` and `_format` are always selectable explicitly by name). |
 | `--no-filename` | Suppress filename prefixes on multi-file output and diagnostics. |
 | `--each` | Evaluate multi-file inputs independently per file rather than merging into one combined stream/table. |
 | `--null-missing-columns` | Fill missing columns with `NULL` when unioning heterogeneous files in SQL/relational queries. |
@@ -654,7 +654,7 @@ Runs a persistent request/response server with a bounded LRU cache of compiled q
 | --- | --- |
 | `ping`, `version` | Returns `{version, isa}`. |
 | `stats` | Returns `{requests, cache: {entries, max, bytes, hits, misses, evictions}}`. |
-| `query` | `filter`, `data`/`raw`/`input` (or workspace-jailed `path`), optional `lang` (`jq` default, or `defaults.query_lang` in `stury.toml`), `format`, `to`. Returns `{results, cached}` or `{output, cached}`. |
+| `query` | `filter`, `data`/`raw`/`input` (or workspace-jailed `path`), optional `lang` (`jq` default, or `defaults.query_lang` in `stury.toml`), `format`, `params` (JSON object binding `$name` in SQL and `args.<name>` in `sq`), `xpath_ns`, `md_view`, `sheet`, `all_sheets`, `to`. In `sql`, workspace-jailed `FROM '<glob>'` and `read_*` / `read_docs(...)` table functions are supported directly. Returns `{results, cached}` or `{output, cached}`. |
 | `validate`, `check` | `data`/`raw`/`input` or `path`, optional `format` (delegates to `schema.check` if `schema` or `schema_path` is provided). Returns `{valid, format[, error]}`. |
 | `convert`, `fmt` | `data`/`raw`/`input` or `path`, `from`, `to`, optional `compact`, `sort_keys`. Returns `{output, from, to}`. |
 | `diff` | `old` (`a`) or `old_path`, `new` (`b`) or `new_path`, optional `format`/`from`, `key`, `emit_patch`. Returns `{equal, ops[, patch]}`. |
@@ -685,13 +685,12 @@ See [Using stury as an MCP server](guides/mcp.md) for client configs (Claude Cod
 - **Resources:** `stury://formats`, `stury://languages`, `stury://help/<topic>`, and workspace-jailed `file://<path>` files under `--baseline-root`.
 - **Prompts:** `inspect_and_query`, `safe_edit`, `schema_validate_and_check`, `diff_and_merge`.
 - **Exposed tools:**
-  - `stury_query`: evaluate `jq` (default, or `defaults.query_lang`), `sq`, `sql`, `jsonpath`, `xpath`, or `css` queries (inline or workspace-jailed `path`).
+  - `stury_query`: evaluate `jq` (default, or `defaults.query_lang`), `sq`, `sql`, `jsonpath`, `xpath`, or `css` queries (inline, workspace-jailed `path`, or workspace-jailed SQL `FROM '<glob>'` / `read_*` / `read_docs(...)` with optional `params`).
   - `stury_validate`: validate syntax across supported formats.
   - `stury_convert`: convert between formats (`compact`, `sort_keys`).
   - `stury_diff`: semantic structural diff and optional RFC 6902 JSON Patch.
   - `stury_edit`: lossless CST or spreadsheet edit (`filter`, `patch`, `merge_patch`, `in_place`, `dry_run`).
   - `stury_edit_batch`: atomically edit multiple workspace files with optional shared/per-file schema or query verification before committing.
-  - `stury_patch`: lossless RFC 6902 JSON Patch or RFC 7396 JSON Merge Patch application (`in_place`, `dry_run`).
   - `stury_merge`: guarded 3-way lossless CST merge (`strategy`, `diff3`, `key`, `in_place`, `dry_run`).
   - `stury_inspect`: inspect format, size, root kind, and keys.
   - `stury_outline`: produce a budget-bounded structural outline with exact copyable paths (`jq`, `sq`, or `json-pointer`).

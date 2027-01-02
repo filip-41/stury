@@ -12,6 +12,16 @@ use alloc::vec::Vec;
 
 use crate::host::SplitMix64;
 
+const DOT_CHARS: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+const DIGIT_CHARS: &[u8] = b"0123456789";
+const WORD_CHARS: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_";
+
+#[derive(Debug, Clone)]
+enum CharSet {
+    Static(&'static [u8]),
+    Owned(Vec<char>),
+}
+
 #[derive(Debug, Clone)]
 enum PatNode {
     Alt(Vec<Vec<PatNode>>),
@@ -21,7 +31,7 @@ enum PatNode {
         max: usize,
     },
     Literal(char),
-    CharClass(Vec<char>),
+    CharClass(CharSet),
 }
 
 /// Generates a deterministic string matching a bounded subset of regex syntax.
@@ -35,14 +45,14 @@ pub fn generate_pattern(
     max_len: usize,
 ) -> Result<String, String> {
     let mut parser = Parser {
-        chars: pattern.chars().collect(),
+        src: pattern,
         pos: 0,
         steps: 0,
         max_steps,
         group_depth: 0,
     };
     let nodes = parser.parse_alt(false)?;
-    if parser.pos != parser.chars.len() {
+    if parser.pos != parser.src.len() {
         return Err(String::from("unexpected trailing pattern character"));
     }
     let mut out = String::new();
@@ -53,15 +63,15 @@ pub fn generate_pattern(
 
 const MAX_GROUP_DEPTH: usize = 64;
 
-struct Parser {
-    chars: Vec<char>,
+struct Parser<'a> {
+    src: &'a str,
     pos: usize,
     steps: usize,
     max_steps: usize,
     group_depth: usize,
 }
 
-impl Parser {
+impl Parser<'_> {
     fn bump_step(&mut self) -> Result<(), String> {
         self.steps = self.steps.saturating_add(1);
         if self.steps > self.max_steps {
@@ -71,12 +81,16 @@ impl Parser {
     }
 
     fn peek(&self) -> Option<char> {
-        self.chars.get(self.pos).copied()
+        self.src[self.pos..].chars().next()
+    }
+
+    fn peek_after(&self, ch: char) -> Option<char> {
+        self.src[self.pos + ch.len_utf8()..].chars().next()
     }
 
     fn next_ch(&mut self) -> Option<char> {
         let c = self.peek()?;
-        self.pos += 1;
+        self.pos += c.len_utf8();
         Some(c)
     }
 
@@ -139,11 +153,7 @@ impl Parser {
             }
             '[' => self.parse_class(),
             '\\' => self.parse_escape(),
-            '.' => Ok(PatNode::CharClass(
-                "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
-                    .chars()
-                    .collect(),
-            )),
+            '.' => Ok(PatNode::CharClass(CharSet::Static(DOT_CHARS))),
             ')' => Err(String::from("unexpected ')' in pattern")),
             '*' | '+' | '?' | '{' => Err(String::from("dangling quantifier in pattern")),
             lit => Ok(PatNode::Literal(lit)),
@@ -151,26 +161,11 @@ impl Parser {
     }
 
     fn parse_escape(&mut self) -> Result<PatNode, String> {
-        let Some(c) = self.next_ch() else {
-            return Err(String::from("trailing backslash in pattern"));
-        };
-        match c {
-            'd' => Ok(PatNode::CharClass(('0'..='9').collect())),
-            'w' => {
-                let mut v: Vec<char> = ('a'..='z').collect();
-                v.extend('A'..='Z');
-                v.extend('0'..='9');
-                v.push('_');
-                Ok(PatNode::CharClass(v))
-            }
-            's' => Ok(PatNode::Literal(' ')),
-            'n' => Ok(PatNode::Literal('\n')),
-            'r' => Ok(PatNode::Literal('\r')),
-            't' => Ok(PatNode::Literal('\t')),
-            c if c.is_ascii_alphabetic() || c.is_ascii_digit() => {
-                Err(String::from("unsupported regex escape sequence"))
-            }
-            other => Ok(PatNode::Literal(other)),
+        match self.parse_class_escape("trailing backslash in pattern")? {
+            Ok(ch) => Ok(PatNode::Literal(ch)),
+            Err('d') => Ok(PatNode::CharClass(CharSet::Static(DIGIT_CHARS))),
+            Err('w') => Ok(PatNode::CharClass(CharSet::Static(WORD_CHARS))),
+            Err(_) => Ok(PatNode::Literal(' ')),
         }
     }
 
@@ -187,23 +182,18 @@ impl Parser {
                 if chars.is_empty() {
                     return Err(String::from("empty character class '[]'"));
                 }
-                return Ok(PatNode::CharClass(chars));
+                return Ok(PatNode::CharClass(CharSet::Owned(chars)));
             }
             let start = if c == '\\' {
                 match self.parse_class_escape("trailing backslash in character class")? {
                     Ok(ch) => ch,
                     Err(sh) => {
                         match sh {
-                            'd' => chars.extend('0'..='9'),
-                            'w' => {
-                                chars.extend('a'..='z');
-                                chars.extend('A'..='Z');
-                                chars.extend('0'..='9');
-                                chars.push('_');
-                            }
+                            'd' => chars.extend(DIGIT_CHARS.iter().map(|&b| b as char)),
+                            'w' => chars.extend(WORD_CHARS.iter().map(|&b| b as char)),
                             _ => chars.push(' '),
                         }
-                        if self.peek() == Some('-') && self.chars.get(self.pos + 1) != Some(&']') {
+                        if self.peek() == Some('-') && self.peek_after('-') != Some(']') {
                             return Err(String::from(
                                 "shorthand class cannot start a character range",
                             ));
@@ -214,7 +204,7 @@ impl Parser {
             } else {
                 c
             };
-            if self.peek() == Some('-') && self.chars.get(self.pos + 1) != Some(&']') {
+            if self.peek() == Some('-') && self.peek_after('-') != Some(']') {
                 self.pos += 1;
                 let Some(end_raw) = self.next_ch() else {
                     return Err(String::from("unclosed character range"));
@@ -370,7 +360,15 @@ fn emit_alt(
                 out.push(*ch);
             }
         }
-        PatNode::CharClass(chars) => {
+        PatNode::CharClass(CharSet::Static(bytes)) => {
+            if !bytes.is_empty() {
+                let ch = bytes[(rng.next_word() as usize) % bytes.len()] as char;
+                if out.len() < max_len {
+                    out.push(ch);
+                }
+            }
+        }
+        PatNode::CharClass(CharSet::Owned(chars)) => {
             if !chars.is_empty() {
                 let ch = chars[(rng.next_word() as usize) % chars.len()];
                 if out.len() + ch.len_utf8() <= max_len {

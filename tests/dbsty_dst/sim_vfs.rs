@@ -7,7 +7,7 @@
 //! - Models power loss with sector reordering, sub-sector torn writes, un-synced directory
 //!   reversion, handle detachment (`IoError::Detached`), and clean advisory lock release.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 use stury::host::{IoError, ReadAt, SplitMix64, StoreFile, StoreLock, StoreVfs, WriteAt};
@@ -449,11 +449,10 @@ impl SimVfsInner {
     }
 
     fn total_volatile_bytes(&self) -> u64 {
+        let dir_ids: BTreeSet<u64> = self.volatile_dir.values().copied().collect();
         self.inodes
             .iter()
-            .filter(|&(id, inode)| {
-                inode.open_handles > 0 || self.volatile_dir.values().any(|v| v == id)
-            })
+            .filter(|(id, inode)| inode.open_handles > 0 || dir_ids.contains(id))
             .fold(0u64, |acc, (_, i)| {
                 acc.saturating_add(i.volatile.len() as u64)
             })
@@ -476,17 +475,10 @@ impl SimVfsInner {
     }
 
     fn gc_unreachable_inodes(&mut self) {
-        let keep: Vec<u64> = self
-            .inodes
-            .iter()
-            .filter_map(|(&id, inode)| {
-                (inode.open_handles > 0
-                    || self.volatile_dir.values().any(|&v| v == id)
-                    || self.durable_dir.values().any(|&d| d == id))
-                .then_some(id)
-            })
-            .collect();
-        self.inodes.retain(|id, _| keep.binary_search(id).is_ok());
+        let mut live: BTreeSet<u64> = self.volatile_dir.values().copied().collect();
+        live.extend(self.durable_dir.values().copied());
+        self.inodes
+            .retain(|id, inode| inode.open_handles > 0 || live.contains(id));
     }
 
     fn simulate_power_loss_locked(&mut self, crash_seed: u64, policy: CrashPolicy) {
@@ -503,7 +495,20 @@ impl SimVfsInner {
         self.gc_unreachable_inodes();
     }
 
+    fn alloc_inode(&mut self, name: &str, open_handles: usize) -> u64 {
+        let id = self.next_inode_id;
+        self.next_inode_id += 1;
+        let mut inode = Inode::new(name);
+        inode.open_handles = open_handles;
+        self.inodes.insert(id, inode);
+        self.volatile_dir.insert(String::from(name), id);
+        id
+    }
+
     fn file_name_for_inode(&self, inode_id: u64) -> String {
+        if !self.config.trace_enabled && self.config.rules.is_empty() {
+            return String::new();
+        }
         for (name, &id) in &self.volatile_dir {
             if id == inode_id {
                 return name.clone();
@@ -745,13 +750,7 @@ impl SimVfs {
         g.record_op(OpKind::TryLock, name);
         let inode_id = match g.volatile_dir.get(name) {
             Some(&id) => id,
-            None => {
-                let id = g.next_inode_id;
-                g.next_inode_id += 1;
-                g.inodes.insert(id, Inode::new(name));
-                g.volatile_dir.insert(String::from(name), id);
-                id
-            }
+            None => g.alloc_inode(name, 0),
         };
         if g.locked_inodes.contains_key(&inode_id)
             || (exclusive && g.shared_locks.get(&inode_id).copied().unwrap_or(0) > 0)
@@ -793,12 +792,7 @@ impl StoreVfs for SimVfs {
         if g.volatile_dir.contains_key(name) {
             return Err(IoError::AlreadyExists);
         }
-        let inode_id = g.next_inode_id;
-        g.next_inode_id += 1;
-        let mut inode = Inode::new(name);
-        inode.open_handles = 1;
-        g.inodes.insert(inode_id, inode);
-        g.volatile_dir.insert(String::from(name), inode_id);
+        let inode_id = g.alloc_inode(name, 1);
         Ok(Box::new(SimFile {
             inner: Arc::clone(&self.inner),
             inode_id,
@@ -865,7 +859,7 @@ enum LockKind {
 
 /// Positional file (and advisory lock) handle backed by [`SimVfs`]; detaches on power loss.
 #[derive(Debug)]
-pub struct SimFile {
+struct SimFile {
     inner: Arc<Mutex<SimVfsInner>>,
     inode_id: u64,
     epoch: u64,

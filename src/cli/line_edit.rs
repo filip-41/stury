@@ -181,14 +181,12 @@ const REPL_COMMANDS: &[(&str, bool)] = &[
 const REPL_LANGS: &[&str] = &["css", "jq", "jsonpath", "sq", "sql", "xpath"];
 
 fn repl_to_candidates() -> Vec<&'static str> {
-    let mut out = vec!["markdown", "raw", "table"];
+    let mut out = vec!["raw", "table"];
     for &n in super::args::KNOWN_FORMATS {
-        if !matches!(n, "jsonl" | "yml" | "toml:1.0" | "toml:1.1" | "md")
-            && let Some(f) = F::from_name(n)
+        if let Some(f) = F::from_name(n)
             && !super::out::is_batch_only(f)
             && !super::io::is_binary_format(f)
             && f.caps().flags.contains(C::WRITE_TREE)
-            && !out.contains(&n)
         {
             out.push(n);
         }
@@ -199,14 +197,7 @@ fn repl_to_candidates() -> Vec<&'static str> {
 
 fn repl_from_candidates() -> Vec<&'static str> {
     let mut out = vec!["auto"];
-    for &n in super::args::KNOWN_FORMATS {
-        if !matches!(n, "yml" | "arrow:stream" | "arrow:file" | "raw" | "table")
-            && F::from_name(n).is_some()
-            && !out.contains(&n)
-        {
-            out.push(n);
-        }
-    }
+    out.extend_from_slice(super::args::KNOWN_FORMATS);
     out.sort_unstable();
     out
 }

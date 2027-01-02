@@ -1711,7 +1711,12 @@ pub(crate) fn project_markdown_tape_owned(
     tree: &CstTree,
 ) -> Result<(TreeTape<'static>, Option<TreeFacts>), EditError> {
     let rendered = tree.render();
-    let (tape, facts) = parse_markdown(&rendered).map_err(map_md_err)?;
+    let (tape, facts) = parse_markdown(
+        &rendered,
+        &super::super::MarkdownOptions::default(),
+        &crate::host::NeverCancel,
+    )
+    .map_err(map_md_err)?;
     Ok((tape.into_owned(), facts))
 }
 
@@ -1719,7 +1724,12 @@ pub(crate) fn project_markdown_tape<'t>(
     tree: &'t CstTree,
 ) -> Result<(TreeTape<'t>, Option<TreeFacts>, Vec<TapeProvenance>), EditError> {
     if tree.is_clean() {
-        let (tape, facts) = parse_markdown(tree.source().as_bytes()).map_err(map_md_err)?;
+        let (tape, facts) = parse_markdown(
+            tree.source().as_bytes(),
+            &super::super::MarkdownOptions::default(),
+            &crate::host::NeverCancel,
+        )
+        .map_err(map_md_err)?;
         let prov = build_markdown_tape_provenance(&tape, tree);
         return Ok((tape, facts, prov));
     }

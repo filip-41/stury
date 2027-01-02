@@ -27,9 +27,7 @@ use stury::formats::arrow::{
     ArrowType, ArrowUnionMode, ArrowWriteOptions, read_arrow_file,
 };
 use stury::formats::csv::{CsvOptions, read_csv_batches};
-use stury::formats::parquet::{
-    CompressionCodec, ParquetBatchWriter, ParquetWriteOptions, read_parquet_batches,
-};
+use stury::formats::parquet::{CompressionCodec, ParquetBatchWriter, ParquetWriteOptions};
 use stury::host::{
     Executor, InlineExecutor, NeverCancel, NoopClock, OwnedReadAt, ThreadPoolExecutor,
 };
@@ -103,6 +101,7 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
         let mut entries = measure_1t_mt(stury_ver, len, cfg, &pool, |exec| {
             let (_, batches) = read_csv_batches(
                 &bytes,
+                None,
                 opts.clone(),
                 Some(&[3]),
                 Vec::new(),
@@ -141,13 +140,17 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
         let pq_shared = Bytes::from(pq_bytes.clone());
         let pq_read_at = shared_read_at(&pq_bytes);
         let mut entries = measure_1t_mt(stury_ver, pq_len, cfg, &pool, |exec| {
-            let batches = read_parquet_batches(
+            let batches = stury::formats::parquet::ParquetSource::new(
                 Arc::clone(&pq_read_at),
                 None,
-                Vec::new(),
-                exec,
-                &NeverCancel,
+                stury::formats::parquet::ParquetReadOptions {
+                    projection: None,
+                    predicates: Vec::new(),
+                    target_parallelism: stury::host::Executor::parallelism(exec),
+                    ..Default::default()
+                },
             )
+            .and_then(|__s| stury::formats::parquet::read_parquet_batches(&__s, exec, &NeverCancel))
             .expect("stury parquet");
             let (rows, sum) = sum_i64_col(&batches, 3);
             ProbeOutcome::checksum(rows ^ (sum as u64))
@@ -243,17 +246,17 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
             (
                 "sql_groupby_parquet",
                 "SQL GROUP BY aggregation on 50k Parquet rows (1t vs parallel)",
-                "SELECT dept, region, COUNT(*), SUM(score) FROM input GROUP BY dept, region ORDER BY dept, region",
+                "SELECT dept, region, COUNT(*), SUM(score) FROM _ GROUP BY dept, region ORDER BY dept, region",
             ),
             (
                 "sql_join_parquet",
                 "SQL Hash Join + GROUP BY (50k Parquet x dim_dept CSV, 1t vs parallel)",
-                "SELECT i.dept, SUM(i.score), MAX(d.budget) FROM input i JOIN dim d ON i.dept = d.dept GROUP BY i.dept ORDER BY i.dept",
+                "SELECT i.dept, SUM(i.score), MAX(d.budget) FROM _ i JOIN dim d ON i.dept = d.dept GROUP BY i.dept ORDER BY i.dept",
             ),
             (
                 "sql_window_parquet",
                 "SQL Window ROW_NUMBER() PARTITION BY dept ORDER BY score DESC",
-                "SELECT id, dept, ROW_NUMBER() OVER (PARTITION BY dept ORDER BY score DESC, id ASC) AS rn FROM input WHERE score > 900",
+                "SELECT id, dept, ROW_NUMBER() OVER (PARTITION BY dept ORDER BY score DESC, id ASC) AS rn FROM _ WHERE score > 900",
             ),
         ];
 
@@ -279,9 +282,18 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
 
         // 6a. Read
         let mut entries = measure_1t_mt(stury_ver, nested_len, cfg, &pool, |exec| {
-            let batches =
-                read_parquet_batches(Arc::clone(&nested_ra), None, Vec::new(), exec, &NeverCancel)
-                    .expect("stury nested pq");
+            let batches = stury::formats::parquet::ParquetSource::new(
+                Arc::clone(&nested_ra),
+                None,
+                stury::formats::parquet::ParquetReadOptions {
+                    projection: None,
+                    predicates: Vec::new(),
+                    target_parallelism: stury::host::Executor::parallelism(exec),
+                    ..Default::default()
+                },
+            )
+            .and_then(|__s| stury::formats::parquet::read_parquet_batches(&__s, exec, &NeverCancel))
+            .expect("stury nested pq");
             ProbeOutcome::checksum(checksum_stury_nested(&batches))
         });
         entries.push(measure_lib(
@@ -357,7 +369,7 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
             cfg,
             || {
                 let mut out = Vec::with_capacity(nested_pq.len());
-                let mut w = ParquetBatchWriter::with_options(ParquetWriteOptions {
+                let mut w = ParquetBatchWriter::new(ParquetWriteOptions {
                     compression: CompressionCodec::Snappy,
                     map_columns: vec![3],
                     row_group_rows: 10_000,
@@ -543,13 +555,16 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
         let orc_shared = Bytes::from(orc_bytes.clone());
         let orc_reader: Arc<dyn stury::host::ReadAt> = Arc::new(OwnedReadAt::from_vec(orc_bytes));
         let mut entries = measure_1t_mt(stury_ver, orc_len, cfg, &pool, |exec| {
-            let batches = stury::formats::orc::read_orc_batches(
+            let batches = stury::formats::orc::OrcSource::new(
                 Arc::clone(&orc_reader),
-                Some(vec![3]),
-                Vec::new(),
-                exec,
-                &NeverCancel,
+                None,
+                stury::formats::orc::OrcReadOptions {
+                    projection: Some(vec![3]),
+                    predicates: Vec::new(),
+                    ..Default::default()
+                },
             )
+            .and_then(|__s| stury::formats::orc::read_orc_batches(&__s, exec, &NeverCancel))
             .expect("stury orc");
             let (rows, sum) = sum_i64_col(&batches, 0);
             ProbeOutcome::checksum(rows ^ (sum as u64))
@@ -712,6 +727,8 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
             let res = stury::formats::logfmt::read_logfmt_table_batches(
                 &lf_bytes,
                 stury::formats::logfmt::LogfmtOptions::default(),
+                None,
+                &stury::host::InlineExecutor,
                 &NeverCancel,
             )
             .expect("stury logfmt batches");
@@ -1053,7 +1070,7 @@ fn build_arrow_complex_10k() -> (ArrowSchema, VectorBatch<'static>) {
     let map_entries_field = field(
         "entries",
         ArrowType::Struct(vec![
-            field("key", ArrowType::Utf8),
+            field("key", ArrowType::Utf8View),
             field("value", ArrowType::Int64),
         ]),
     );
@@ -1077,7 +1094,7 @@ fn build_arrow_complex_10k() -> (ArrowSchema, VectorBatch<'static>) {
                     type_ids: vec![1, 5, 9],
                     fields: vec![
                         field("i", ArrowType::Int32),
-                        field("s", ArrowType::Utf8),
+                        field("s", ArrowType::Utf8View),
                         field("f", ArrowType::Float64),
                     ],
                 },
@@ -1086,7 +1103,7 @@ fn build_arrow_complex_10k() -> (ArrowSchema, VectorBatch<'static>) {
                 "ree_tag",
                 ArrowType::RunEndEncoded {
                     run_ends: Box::new(field("run_ends", ArrowType::Int32)),
-                    values: Box::new(field("values", ArrowType::Utf8)),
+                    values: Box::new(field("values", ArrowType::Utf8View)),
                 },
             ),
             field(

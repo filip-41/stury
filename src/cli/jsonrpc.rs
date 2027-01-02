@@ -22,17 +22,11 @@ pub(crate) const RPC_REQUEST_TIMEOUT: i64 = -32001;
 pub(crate) const RPC_RESOURCE_NOT_FOUND: i64 = -32002;
 pub(crate) const RPC_REQUEST_CANCELLED: i64 = -32800;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum RpcFraming {
-    Newline,
-    ContentLength,
-}
-
 #[derive(Debug)]
 pub(crate) enum RpcRead {
     Eof,
-    Msg(Vec<u8>, RpcFraming),
-    Err(String, RpcFraming),
+    Msg(Vec<u8>),
+    Err(String),
 }
 
 pub(crate) fn s_get<'a>(v: &'a SV, key: &str) -> Option<&'a SV> {
@@ -141,60 +135,22 @@ pub(crate) fn parse_cl_header(line: &[u8]) -> Option<Result<usize, ()>> {
     })
 }
 
-/// Reads one JSON-RPC message using either MCP dual framing (`allow_newline = true`)
-/// or strict LSP `Content-Length` framing (`allow_newline = false`).
-pub(crate) fn read_rpc_message<R: BufRead>(
-    r: &mut R,
-    max_bytes: usize,
-    allow_newline: bool,
-) -> io::Result<RpcRead> {
-    let err = |m: String, fr| Ok(RpcRead::Err(m, fr));
-    let too_big = |fr| {
-        err(
-            format!("Request exceeds max request bytes ({max_bytes})"),
-            fr,
-        )
-    };
-    let bad_hdr = || {
-        err(
-            "Invalid Content-Length header".into(),
-            RpcFraming::ContentLength,
-        )
-    };
-    let line1_cap = if allow_newline {
-        max_bytes
-    } else {
-        MAX_HEADER_LINE_BYTES
-    };
+/// Reads one JSON-RPC message using strict LSP `Content-Length` framing.
+pub(crate) fn read_rpc_message<R: BufRead>(r: &mut R, max_bytes: usize) -> io::Result<RpcRead> {
+    let err = |m: String| Ok(RpcRead::Err(m));
+    let bad_hdr = || err("Invalid Content-Length header".into());
     loop {
-        let line = match read_bounded_line(r, line1_cap, allow_newline)? {
+        let line = match read_bounded_line(r, MAX_HEADER_LINE_BYTES, false)? {
             ReadLineOutcome::Eof => return Ok(RpcRead::Eof),
-            ReadLineOutcome::TooLarge => {
-                return if allow_newline {
-                    too_big(RpcFraming::Newline)
-                } else {
-                    bad_hdr()
-                };
-            }
+            ReadLineOutcome::TooLarge => return bad_hdr(),
             ReadLineOutcome::Line(l) => l,
         };
-        let t = if allow_newline {
-            line.trim_ascii()
-        } else {
-            trim_ascii_ows(&line)
-        };
+        let t = trim_ascii_ows(&line);
         if t.is_empty() {
             continue;
         }
         if !is_valid_header_line(t) {
-            return if allow_newline {
-                Ok(RpcRead::Msg(line, RpcFraming::Newline))
-            } else {
-                err(
-                    "Invalid LSP framing: expected header line".into(),
-                    RpcFraming::ContentLength,
-                )
-            };
+            return err("Invalid LSP framing: expected header line".into());
         }
         let (mut cl, mut bad, mut hdrs) = (None, false, 1usize);
         let apply = |h: &[u8], cl: &mut Option<usize>, bad: &mut bool| {
@@ -207,28 +163,16 @@ pub(crate) fn read_rpc_message<R: BufRead>(
         };
         apply(t, &mut cl, &mut bad);
         loop {
-            match read_bounded_line(r, MAX_HEADER_LINE_BYTES, allow_newline)? {
+            match read_bounded_line(r, MAX_HEADER_LINE_BYTES, false)? {
                 ReadLineOutcome::Eof => return Ok(RpcRead::Eof),
-                ReadLineOutcome::TooLarge => {
-                    if !allow_newline {
-                        return bad_hdr();
-                    }
-                    bad = true;
-                }
+                ReadLineOutcome::TooLarge => return bad_hdr(),
                 ReadLineOutcome::Line(h) => {
-                    let ht = if allow_newline {
-                        h.trim_ascii()
-                    } else {
-                        trim_ascii_ows(&h)
-                    };
+                    let ht = trim_ascii_ows(&h);
                     if ht.is_empty() {
                         break;
                     }
                     hdrs += 1;
-                    if hdrs > MAX_RPC_HEADERS {
-                        return bad_hdr();
-                    }
-                    if !allow_newline && !is_valid_header_line(ht) {
+                    if hdrs > MAX_RPC_HEADERS || !is_valid_header_line(ht) {
                         return bad_hdr();
                     }
                     apply(ht, &mut cl, &mut bad);
@@ -239,17 +183,14 @@ pub(crate) fn read_rpc_message<R: BufRead>(
             return bad_hdr();
         };
         if clen > max_bytes {
-            if allow_newline && io::copy(&mut r.take(clen as u64), &mut io::sink())? < clen as u64 {
-                return Ok(RpcRead::Eof);
-            }
-            return too_big(RpcFraming::ContentLength);
+            return err(format!("Request exceeds max request bytes ({max_bytes})"));
         }
         let mut body = Vec::with_capacity(clen.min(4096));
         r.take(clen as u64).read_to_end(&mut body)?;
         return Ok(if body.len() < clen {
             RpcRead::Eof
         } else {
-            RpcRead::Msg(body, RpcFraming::ContentLength)
+            RpcRead::Msg(body)
         });
     }
 }
@@ -276,8 +217,8 @@ mod tests {
         // Reject raw newline JSON under strict LSP mode.
         let mut c = Cursor::new(b"{\"jsonrpc\":\"2.0\"}\n");
         assert!(matches!(
-            read_rpc_message(&mut c, 1024, false).unwrap(),
-            RpcRead::Err(_, RpcFraming::ContentLength)
+            read_rpc_message(&mut c, 1024).unwrap(),
+            RpcRead::Err(_)
         ));
 
         // Reject header line 1 exceeding 8192 B immediately.
@@ -285,23 +226,23 @@ mod tests {
         huge_hdr.extend_from_slice(b": 1\r\n\r\n");
         let mut c = Cursor::new(huge_hdr);
         assert!(matches!(
-            read_rpc_message(&mut c, 1024 * 1024, false).unwrap(),
-            RpcRead::Err(_, RpcFraming::ContentLength)
+            read_rpc_message(&mut c, 1024 * 1024).unwrap(),
+            RpcRead::Err(_)
         ));
 
         // Reject malformed subsequent header line.
         let mut c = Cursor::new(b"Content-Length: 2\r\nnot-a-header\r\n\r\n{}");
         assert!(matches!(
-            read_rpc_message(&mut c, 1024, false).unwrap(),
-            RpcRead::Err(_, RpcFraming::ContentLength)
+            read_rpc_message(&mut c, 1024).unwrap(),
+            RpcRead::Err(_)
         ));
 
         // Reject oversized Content-Length immediately without draining body.
         let payload = b"Content-Length: 999999\r\n\r\nhello";
         let mut c = Cursor::new(&payload[..]);
         assert!(matches!(
-            read_rpc_message(&mut c, 64, false).unwrap(),
-            RpcRead::Err(_, RpcFraming::ContentLength)
+            read_rpc_message(&mut c, 64).unwrap(),
+            RpcRead::Err(_)
         ));
         assert_eq!(
             c.position() as usize,
@@ -309,32 +250,32 @@ mod tests {
             "must NOT drain oversized body under LSP strict mode"
         );
 
-        // MCP newline fallback still works when allow_newline = true.
-        let mut c = Cursor::new(b"{\"jsonrpc\":\"2.0\"}\n");
+        // Valid Content-Length message succeeds.
+        let mut c = Cursor::new(b"Content-Length: 17\r\n\r\n{\"jsonrpc\":\"2.0\"}");
         assert!(matches!(
-            read_rpc_message(&mut c, 1024, true).unwrap(),
-            RpcRead::Msg(_, RpcFraming::Newline)
+            read_rpc_message(&mut c, 1024).unwrap(),
+            RpcRead::Msg(_)
         ));
 
         // Duplicate conflicting Content-Length headers must fail.
         let mut c = Cursor::new(b"Content-Length: 2\r\nContent-Length: 5\r\n\r\n{}");
         assert!(matches!(
-            read_rpc_message(&mut c, 1024, false).unwrap(),
-            RpcRead::Err(_, RpcFraming::ContentLength)
+            read_rpc_message(&mut c, 1024).unwrap(),
+            RpcRead::Err(_)
         ));
 
         // Integer overflow in Content-Length must fail cleanly.
         let mut c = Cursor::new(b"Content-Length: 99999999999999999999999999999\r\n\r\n{}");
         assert!(matches!(
-            read_rpc_message(&mut c, 1024, false).unwrap(),
-            RpcRead::Err(_, RpcFraming::ContentLength)
+            read_rpc_message(&mut c, 1024).unwrap(),
+            RpcRead::Err(_)
         ));
 
         // Truncated body under Content-Length must not panic or return partial message.
         let mut c = Cursor::new(b"Content-Length: 10\r\n\r\n{}");
         assert!(matches!(
-            read_rpc_message(&mut c, 1024, false).unwrap(),
-            RpcRead::Eof | RpcRead::Err(_, RpcFraming::ContentLength)
+            read_rpc_message(&mut c, 1024).unwrap(),
+            RpcRead::Eof | RpcRead::Err(_)
         ));
 
         // Too many headers (> MAX_RPC_HEADERS) must fail.
@@ -345,15 +286,15 @@ mod tests {
         many_hdrs.extend_from_slice(b"Content-Length: 2\r\n\r\n{}");
         let mut c = Cursor::new(many_hdrs);
         assert!(matches!(
-            read_rpc_message(&mut c, 1024, false).unwrap(),
-            RpcRead::Err(_, RpcFraming::ContentLength)
+            read_rpc_message(&mut c, 1024).unwrap(),
+            RpcRead::Err(_)
         ));
 
         // Non-UTF-8 Content-Length header value must fail.
         let mut c = Cursor::new(&b"Content-Length: \xff\xfe\r\n\r\n{}"[..]);
         assert!(matches!(
-            read_rpc_message(&mut c, 1024, false).unwrap(),
-            RpcRead::Err(_, RpcFraming::ContentLength)
+            read_rpc_message(&mut c, 1024).unwrap(),
+            RpcRead::Err(_)
         ));
     }
 }

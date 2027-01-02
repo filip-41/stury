@@ -22,34 +22,23 @@ use crate::model::columnar::{
 use crate::model::facts::FactMask;
 use crate::model::format::FormatId;
 use crate::model::write::{
-    FormatBatchWriter, JsonSink, WriteError, WriteOptions, WriteReport, format_decimal128,
+    FormatBatchWriter, JsonSink, WriteError, WriteOptions, WriteReport, write_decimal128_bytes,
     write_scalar_json,
 };
 
-use super::dates::{
-    date32_to_excel_serial, format_date32_iso, format_timestamp_us_iso,
-    timestamp_us_to_excel_serial,
-};
+use super::dates::{date32_to_excel_serial, timestamp_us_to_excel_serial};
 use super::formula::{excel_to_openformula, normalize_formula, recalculate_workbook};
 use super::ods::parse_ods_content_xml;
 use super::xlsx::{
-    XlsxDateKind, XlsxStyles, decode_ooxml_escapes, parse_shared_strings_bytes, parse_styles_xml,
-    parse_workbook_meta_bytes, parse_worksheet_xml,
+    XlsxDateKind, XlsxStyles, decode_ooxml_escapes, parse_ooxml_hex4, parse_shared_strings_bytes,
+    parse_styles_xml, parse_workbook_meta_bytes, parse_worksheet_xml,
 };
 use super::{
     CellCoord, CellData, CellValue, SheetData, SheetError, SheetFormat, SheetLimits,
     SheetParseFlags, SheetSchema, WorkbookData, detect_format, format_a1, format_cell_value,
     parse_a1, scan_xml,
 };
-
-#[inline]
-fn is_ooxml_hex4_at(b: &[u8], i: usize) -> bool {
-    i + 7 <= b.len()
-        && b[i] == b'_'
-        && b[i + 1] == b'x'
-        && b[i + 6] == b'_'
-        && b[i + 2..i + 6].iter().all(u8::is_ascii_hexdigit)
-}
+use crate::model::datetime::{format_date32_iso, format_timestamp_us_iso};
 
 fn push_xml_escaped(dst: &mut Vec<u8>, s: &str, is_attr: bool) {
     push_xml_escaped_inner(dst, s, is_attr, false);
@@ -71,7 +60,7 @@ fn push_xml_escaped_inner(dst: &mut Vec<u8>, s: &str, is_attr: bool, escape_ooxm
             b'\r' => dst.extend_from_slice(b"&#xD;"),
             b'\n' if is_attr => dst.extend_from_slice(b"&#xA;"),
             b'\t' if is_attr => dst.extend_from_slice(b"&#x9;"),
-            b'_' if escape_ooxml_hex && is_ooxml_hex4_at(bytes, i) => {
+            b'_' if escape_ooxml_hex && parse_ooxml_hex4(bytes, i).is_some() => {
                 dst.extend_from_slice(b"_x005F_");
             }
             0x00..=0x08 | 0x0B | 0x0C | 0x0E..=0x1F => {
@@ -115,17 +104,16 @@ pub struct SheetWriteOptions {
 }
 
 impl SheetWriteOptions {
+    /// Creates default [`SheetWriteOptions`] targeting a single worksheet named `name`.
     #[inline]
-    fn named(name: &str) -> Self {
+    #[must_use]
+    pub fn named(name: &str) -> Self {
         Self {
             sheet_name: Some(name.to_string()),
             ..Self::default()
         }
     }
 }
-
-/// Alias for [`SheetWriteOptions`] targeting `.xlsx` output.
-pub type XlsxWriteOptions = SheetWriteOptions;
 
 const FREEZE_HEADER_XML: &[u8] = br#"<sheetViews><sheetView tabSelected="1" workbookViewId="0"><pane ySplit="1" topLeftCell="A2" state="frozen"/></sheetView></sheetViews>"#;
 const FRESH_CELL_CTX: XlsxCellCtx<'static> = XlsxCellCtx {
@@ -363,6 +351,9 @@ pub struct PatchOptions {
     pub recalculate: bool,
     /// Safety limits enforced while reading the original archive and evaluating formulas.
     pub limits: SheetLimits,
+    /// Strip `_xmlsignatures/*` entries and their `.rels` / `[Content_Types].xml` references when
+    /// patching a digitally signed OOXML workbook (default `false`, which refuses signed archives).
+    pub strip_signatures: bool,
 }
 
 impl Default for PatchOptions {
@@ -370,6 +361,7 @@ impl Default for PatchOptions {
         Self {
             recalculate: true,
             limits: SheetLimits::default(),
+            strip_signatures: false,
         }
     }
 }
@@ -485,27 +477,15 @@ fn is_xmlsignature_entry(name: &str) -> bool {
 /// Surgically patches an `.xlsx` or `.xlsm` archive in memory, decompressing each entry at most
 /// once, preserving untouched ZIP entries byte-for-byte, and cleaning stale `xl/calcChain.xml`.
 ///
-/// Refuses digitally signed workbooks containing `_xmlsignatures/` entries; use
-/// [`patch_xlsx_with_strip_signatures`] to explicitly opt into stripping signatures.
+/// When `opts.strip_signatures` is `false` (default), any archive containing `_xmlsignatures/`
+/// entries is rejected with [`SheetError::Unsupported`]. When `true`, `_xmlsignatures/*` entries
+/// and their `.rels` / `[Content_Types].xml` references are removed cleanly.
 pub fn patch_xlsx(
     src_bytes: &[u8],
     edits: &[CellEdit],
     opts: &PatchOptions,
 ) -> Result<Vec<u8>, SheetError> {
-    patch_xlsx_with_strip_signatures(src_bytes, edits, opts, false)
-}
-
-/// Surgically patches an `.xlsx` or `.xlsm` archive with an explicit digital-signature policy.
-///
-/// When `strip_signatures` is `false`, any archive containing `_xmlsignatures/` entries is
-/// rejected with [`SheetError::Unsupported`]. When `true`, `_xmlsignatures/*` entries and their
-/// `.rels` / `[Content_Types].xml` references are removed cleanly.
-pub fn patch_xlsx_with_strip_signatures(
-    src_bytes: &[u8],
-    edits: &[CellEdit],
-    opts: &PatchOptions,
-    strip_signatures: bool,
-) -> Result<Vec<u8>, SheetError> {
+    let strip_signatures = opts.strip_signatures;
     let archive = ZipArchive::open(src_bytes, opts.limits.zip_limits())?;
     let has_signatures = archive
         .entries()
@@ -518,18 +498,18 @@ pub fn patch_xlsx_with_strip_signatures(
     }
     let budget = opts.limits.max_uncompressed_bytes;
     let wb_bytes = archive
-        .read_entry_by_name_bounded("xl/workbook.xml", budget)?
+        .read_entry_by_name("xl/workbook.xml", Some(budget))?
         .ok_or(SheetError::InvalidFormat("missing xl/workbook.xml"))?;
-    let rels_bytes = archive.read_entry_by_name_bounded("xl/_rels/workbook.xml.rels", budget)?;
+    let rels_bytes = archive.read_entry_by_name("xl/_rels/workbook.xml.rels", Some(budget))?;
     let (date_1904, sheet_infos) =
         parse_workbook_meta_bytes(&wb_bytes, rels_bytes.as_deref(), &opts.limits)?;
     let styles = archive
-        .read_entry_by_name_bounded("xl/styles.xml", budget)?
+        .read_entry_by_name("xl/styles.xml", Some(budget))?
         .map_or_else(
             || Ok(XlsxStyles::default()),
             |sb| parse_styles_xml(&sb, opts.limits.max_xml_depth),
         )?;
-    let orig_sst_bytes = archive.read_entry_by_name_bounded("xl/sharedStrings.xml", budget)?;
+    let orig_sst_bytes = archive.read_entry_by_name("xl/sharedStrings.xml", Some(budget))?;
     let sst_vec = orig_sst_bytes.as_deref().map_or_else(
         || Ok(Vec::new()),
         |b| parse_shared_strings_bytes(b, &opts.limits),
@@ -542,7 +522,7 @@ pub fn patch_xlsx_with_strip_signatures(
     );
     for info in &sheet_infos {
         let ws_bytes = archive
-            .read_entry_by_name_bounded(&info.path, budget)?
+            .read_entry_by_name(&info.path, Some(budget))?
             .ok_or(SheetError::InvalidFormat("missing worksheet entry"))?;
         sheets.push(parse_worksheet_xml(
             &ws_bytes,
@@ -605,7 +585,7 @@ pub fn patch_xlsx_with_strip_signatures(
             .is_some_and(|v| f(&v))
     };
     if drop_cc || strip_sigs {
-        if let Some(ct_bytes) = archive.read_entry_by_name_bounded("[Content_Types].xml", budget)? {
+        if let Some(ct_bytes) = archive.read_entry_by_name("[Content_Types].xml", Some(budget))? {
             let cleaned =
                 strip_matching_elements(&ct_bytes, opts.limits.max_xml_depth, |loc, a| {
                     loc == "Override"
@@ -621,10 +601,10 @@ pub fn patch_xlsx_with_strip_signatures(
                 })?;
             patched_entries.insert(String::from("[Content_Types].xml"), cleaned);
         }
-        if let Some(ref rels) = rels_bytes {
-            let cleaned = strip_matching_elements(rels, opts.limits.max_xml_depth, |loc, a| {
+        let strip_rels = |rels: &[u8], drop_calc: bool| {
+            strip_matching_elements(rels, opts.limits.max_xml_depth, |loc, a| {
                 loc == "Relationship"
-                    && ((drop_cc
+                    && ((drop_calc
                         && (has_attr(a, "Type", |t| t.ends_with("/calcChain"))
                             || has_attr(a, "Target", |t| {
                                 let t = t.trim_start_matches('/');
@@ -636,20 +616,16 @@ pub fn patch_xlsx_with_strip_signatures(
                                 || has_attr(a, "Type", |t| {
                                     t.to_ascii_lowercase().contains("digital-signature")
                                 }))))
-            })?;
+            })
+        };
+        if let Some(ref rels) = rels_bytes {
+            let cleaned = strip_rels(rels, drop_cc)?;
             patched_entries.insert(String::from("xl/_rels/workbook.xml.rels"), cleaned);
         }
         if strip_sigs
-            && let Some(root_rels) = archive.read_entry_by_name_bounded("_rels/.rels", budget)?
+            && let Some(root_rels) = archive.read_entry_by_name("_rels/.rels", Some(budget))?
         {
-            let cleaned =
-                strip_matching_elements(&root_rels, opts.limits.max_xml_depth, |loc, a| {
-                    loc == "Relationship"
-                        && (has_attr(a, "Target", is_xmlsignature_entry)
-                            || has_attr(a, "Type", |t| {
-                                t.to_ascii_lowercase().contains("digital-signature")
-                            }))
-                })?;
+            let cleaned = strip_rels(&root_rels, false)?;
             patched_entries.insert(String::from("_rels/.rels"), cleaned);
         }
     }
@@ -871,6 +847,10 @@ fn write_patched_zip(
             writer.add_stored("mimetype", ODS_MIMETYPE)?;
         }
     }
+    let patched_lower: BTreeMap<String, &[u8]> = patched
+        .iter()
+        .map(|(k, v)| (k.to_ascii_lowercase(), v.as_slice()))
+        .collect();
     for entry in archive.entries() {
         if (ods_mimetype_first && entry.name.eq_ignore_ascii_case("mimetype"))
             || drop_entry.is_some_and(|d| entry.name.eq_ignore_ascii_case(d))
@@ -878,10 +858,7 @@ fn write_patched_zip(
         {
             continue;
         }
-        if let Some((_, bytes)) = patched
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(&entry.name))
-        {
+        if let Some(bytes) = patched_lower.get(&entry.name.to_ascii_lowercase()) {
             writer.add_deflated(&entry.name, bytes)?;
         } else {
             writer.copy_raw_entry(archive, entry)?;
@@ -1085,12 +1062,21 @@ fn patch_worksheet_xml(
     for &c in &eff {
         by_row.entry(c.row).or_default().push(c.col);
     }
-    let ex_rows: BTreeSet<u32> = rows.iter().map(|r| r.row).collect();
-    let new_rows: Vec<u32> = by_row
-        .keys()
-        .copied()
-        .filter(|r| !ex_rows.contains(r))
-        .collect();
+    let rows_sorted = rows.is_sorted_by_key(|r| r.row);
+    let new_rows: Vec<u32> = if rows_sorted {
+        by_row
+            .keys()
+            .copied()
+            .filter(|r| rows.binary_search_by_key(r, |er| er.row).is_err())
+            .collect()
+    } else {
+        let ex_rows: BTreeSet<u32> = rows.iter().map(|r| r.row).collect();
+        by_row
+            .keys()
+            .copied()
+            .filter(|r| !ex_rows.contains(r))
+            .collect()
+    };
     let (mut inner, mut nri, mut order_chg) = (Vec::with_capacity(orig_ws.len()), 0, false);
     let cctx = XlsxCellCtx {
         p: &sd_prefix,
@@ -1371,7 +1357,7 @@ pub fn patch_ods(
 ) -> Result<Vec<u8>, SheetError> {
     let archive = ZipArchive::open(src_bytes, opts.limits.zip_limits())?;
     let orig_content = archive
-        .read_entry_by_name_bounded("content.xml", opts.limits.max_uncompressed_bytes)?
+        .read_entry_by_name("content.xml", Some(opts.limits.max_uncompressed_bytes))?
         .ok_or(SheetError::InvalidFormat("ODS archive missing content.xml"))?;
 
     let mut wb = WorkbookData {
@@ -1576,20 +1562,9 @@ fn patch_ods_table_xml(
     Ok(out)
 }
 
-/// Writes a fresh valid minimal `.xlsx` workbook from `wb` using deduplicated shared strings.
-pub fn write_xlsx_workbook(wb: &WorkbookData) -> Result<Vec<u8>, SheetError> {
-    write_xlsx_workbook_with_options(
-        wb,
-        &SheetWriteOptions {
-            shared_strings: true,
-            ..SheetWriteOptions::default()
-        },
-    )
-}
-
 /// Writes a fresh valid `.xlsx` workbook from `wb` honoring [`SheetWriteOptions`] (`sheet_name`,
 /// `auto_width`, `autofilter`, `freeze_header`, and `shared_strings`).
-pub fn write_xlsx_workbook_with_options(
+pub fn write_xlsx_workbook(
     wb: &WorkbookData,
     opts: &SheetWriteOptions,
 ) -> Result<Vec<u8>, SheetError> {
@@ -1808,15 +1783,6 @@ fn push_ods_text_line(dst: &mut Vec<u8>, line: &str) {
     }
 }
 
-fn ticks_to_micros(ticks: i64, unit: TimeUnit) -> i64 {
-    match unit {
-        TimeUnit::Second => ticks.saturating_mul(1_000_000),
-        TimeUnit::Millisecond => ticks.saturating_mul(1_000),
-        TimeUnit::Microsecond => ticks,
-        TimeUnit::Nanosecond => ticks.div_euclid(1_000),
-    }
-}
-
 fn decimal_cell(value: i128, scale: i8) -> CellValue {
     if scale == 0 {
         return i64::try_from(value)
@@ -1824,7 +1790,7 @@ fn decimal_cell(value: i128, scale: i8) -> CellValue {
             .unwrap_or(CellValue::Float(value as f64));
     }
     let mut s = String::new();
-    format_decimal128(value, scale, &mut s);
+    write_decimal128_bytes(value, scale, &mut s);
     if scale < 0
         && let Ok(i) = s.parse::<i64>()
     {
@@ -1851,9 +1817,10 @@ fn scalar_to_cell(value: &ScalarValue) -> CellValue {
         ScalarValue::Decimal128 { value, scale, .. } => decimal_cell(*value, *scale),
         ScalarValue::Float64(f) => CellValue::Float(*f),
         ScalarValue::Date32(d) => CellValue::Date(*d),
-        ScalarValue::Timestamp64 { ticks, unit, .. } => {
-            CellValue::Timestamp(ticks_to_micros(*ticks, *unit))
-        }
+        ScalarValue::Timestamp64 { ticks, unit, .. } => CellValue::Timestamp(
+            unit.convert_ticks(*ticks, TimeUnit::Microsecond)
+                .unwrap_or(if *ticks < 0 { i64::MIN } else { i64::MAX }),
+        ),
         ScalarValue::Utf8(s) => CellValue::Str(s.clone()),
         other => {
             let mut buf = Vec::new();
@@ -1879,7 +1846,9 @@ fn column_cell_at(col: &ColumnVector<'_>, row: usize) -> CellValue {
     scalar_to_cell(&col.slice_row_typed_scalar(row))
 }
 
-fn write_sheet_batches(
+/// Writes tabular Arrow [`OwnedBatch`]es into a fresh `.xlsx` or `.ods` workbook via streaming
+/// ZIP DEFLATE honoring [`SheetWriteOptions`].
+pub fn write_sheet_batches(
     format: FormatId,
     sheet_opts: &SheetWriteOptions,
     schema: &SheetSchema,
@@ -1909,42 +1878,6 @@ fn write_sheet_batches(
     }
     writer.finish(&mut out).map_err(map_err)?;
     Ok(out)
-}
-
-/// Writes tabular Arrow [`OwnedBatch`]es into a fresh `.xlsx` workbook via streaming ZIP DEFLATE.
-pub fn write_xlsx_batches(
-    sheet_name: &str,
-    schema: &SheetSchema,
-    batches: &[OwnedBatch],
-) -> Result<Vec<u8>, SheetError> {
-    write_xlsx_batches_with_options(schema, batches, &SheetWriteOptions::named(sheet_name))
-}
-
-/// Writes tabular Arrow [`OwnedBatch`]es into a fresh `.xlsx` workbook honoring [`SheetWriteOptions`].
-pub fn write_xlsx_batches_with_options(
-    schema: &SheetSchema,
-    batches: &[OwnedBatch],
-    opts: &SheetWriteOptions,
-) -> Result<Vec<u8>, SheetError> {
-    write_sheet_batches(FormatId::Xlsx, opts, schema, batches)
-}
-
-/// Writes tabular Arrow [`OwnedBatch`]es into a fresh `.ods` workbook via streaming ZIP DEFLATE.
-pub fn write_ods_batches(
-    sheet_name: &str,
-    schema: &SheetSchema,
-    batches: &[OwnedBatch],
-) -> Result<Vec<u8>, SheetError> {
-    write_ods_batches_with_options(schema, batches, &SheetWriteOptions::named(sheet_name))
-}
-
-/// Writes tabular Arrow [`OwnedBatch`]es into a fresh `.ods` workbook honoring [`SheetWriteOptions`].
-pub fn write_ods_batches_with_options(
-    schema: &SheetSchema,
-    batches: &[OwnedBatch],
-    opts: &SheetWriteOptions,
-) -> Result<Vec<u8>, SheetError> {
-    write_sheet_batches(FormatId::Ods, opts, schema, batches)
 }
 
 const STREAM_ROW_FLUSH_BYTES: usize = 32 * 1024;
@@ -2394,7 +2327,7 @@ mod tests {
     }
 
     fn zip_entry_str(arc: &ZipArchive<'_>, name: &str) -> String {
-        String::from_utf8(arc.read_entry_by_name(name).unwrap().unwrap()).unwrap()
+        String::from_utf8(arc.read_entry_by_name(name, None).unwrap().unwrap()).unwrap()
     }
 
     fn cell_val(wb: &WorkbookData, row: u32, col: u32) -> &CellValue {
@@ -2471,7 +2404,14 @@ mod tests {
         let mut wb = WorkbookData::new(SheetFormat::Xlsx);
         wb.sheets.push(SheetData::new("Sales"));
         wb.sheets.push(SheetData::new("Summary"));
-        let bytes = write_xlsx_workbook(&wb).unwrap();
+        let bytes = write_xlsx_workbook(
+            &wb,
+            &crate::formats::sheet::SheetWriteOptions {
+                shared_strings: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
         let reader = SheetReader::open(&bytes).unwrap();
         let err = reader
             .read_batches(&SheetReadOptions {
@@ -2525,20 +2465,26 @@ mod tests {
         sh.set(2, 2, CellData::value(CellValue::Str("dup".into())));
         wb.sheets.push(sh);
 
-        let full_opts = XlsxWriteOptions {
+        let full_opts = SheetWriteOptions {
             sheet_name: Some(String::from("Report")),
             auto_width: true,
             autofilter: true,
             freeze_header: true,
             shared_strings: true,
         };
-        let bytes_wb = write_xlsx_workbook_with_options(&wb, &full_opts).unwrap();
+        let bytes_wb = write_xlsx_workbook(&wb, &full_opts).unwrap();
 
         let (schema, batches) = SheetReader::open(&bytes_wb)
             .unwrap()
             .read_batches(&SheetReadOptions::default())
             .unwrap();
-        let bytes_batch = write_xlsx_batches_with_options(&schema, &batches, &full_opts).unwrap();
+        let bytes_batch = crate::formats::sheet::write_sheet_batches(
+            crate::model::format::FormatId::Xlsx,
+            &full_opts,
+            &schema,
+            &batches,
+        )
+        .unwrap();
 
         for (label, bytes) in [("workbook", &bytes_wb), ("batch", &bytes_batch)] {
             let arc = open_zip(bytes);
@@ -2586,16 +2532,21 @@ mod tests {
 
         // Inline strings mode (`shared_strings: false`) omits `xl/sharedStrings.xml` and still
         // emits `freeze_header` + `autofilter` on the streaming non-buffered batch path.
-        let inline_opts = XlsxWriteOptions {
+        let inline_opts = SheetWriteOptions {
             sheet_name: Some(String::from("Streamed")),
             auto_width: false,
             autofilter: true,
             freeze_header: true,
             shared_strings: false,
         };
-        let bytes_inline_wb = write_xlsx_workbook_with_options(&wb, &inline_opts).unwrap();
-        let bytes_inline_batch =
-            write_xlsx_batches_with_options(&schema, &batches, &inline_opts).unwrap();
+        let bytes_inline_wb = write_xlsx_workbook(&wb, &inline_opts).unwrap();
+        let bytes_inline_batch = crate::formats::sheet::write_sheet_batches(
+            crate::model::format::FormatId::Xlsx,
+            &inline_opts,
+            &schema,
+            &batches,
+        )
+        .unwrap();
         for (label, bytes) in [
             ("inline_wb", &bytes_inline_wb),
             ("inline_batch", &bytes_inline_batch),
@@ -2618,14 +2569,15 @@ mod tests {
             );
         }
 
-        // ODS `sheet_name` override via `write_ods_batches_with_options`.
-        let ods_bytes = write_ods_batches_with_options(
-            &schema,
-            &batches,
+        // ODS `sheet_name` override via `write_sheet_batches`.
+        let ods_bytes = crate::formats::sheet::write_sheet_batches(
+            crate::model::format::FormatId::Ods,
             &SheetWriteOptions {
                 sheet_name: Some(String::from("OdsReport")),
                 ..Default::default()
             },
+            &schema,
+            &batches,
         )
         .unwrap();
         assert_eq!(
@@ -2666,9 +2618,9 @@ mod tests {
             CellData::value(CellValue::Str("keep_x000A_lit".into())),
         );
         wb.sheets.push(sh);
-        let base_xlsx = write_xlsx_workbook_with_options(
+        let base_xlsx = write_xlsx_workbook(
             &wb,
-            &XlsxWriteOptions {
+            &SheetWriteOptions {
                 shared_strings: true,
                 ..Default::default()
             },
@@ -2711,9 +2663,15 @@ mod tests {
             patch_xlsx(&signed_xlsx, &edits, &PatchOptions::default()),
             Err(SheetError::Unsupported(_))
         ));
-        let stripped =
-            patch_xlsx_with_strip_signatures(&signed_xlsx, &edits, &PatchOptions::default(), true)
-                .unwrap();
+        let stripped = patch_xlsx(
+            &signed_xlsx,
+            &edits,
+            &crate::formats::sheet::PatchOptions {
+                strip_signatures: true,
+                ..PatchOptions::default().clone()
+            },
+        )
+        .unwrap();
         let stripped_arc = open_zip(&stripped);
         assert!(
             stripped_arc

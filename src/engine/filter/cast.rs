@@ -300,7 +300,7 @@ impl<'src> CastCtx<'_, '_, 'src> {
         flush_arena_chunk(&mut owned, &mut extra, None)?;
         Ok(self.finish(ColumnData::StringView {
             views,
-            buffers: extra.into_owned(),
+            buffers: extra.into_owned(None).unwrap(),
         }))
     }
 
@@ -332,7 +332,7 @@ impl<'src> CastCtx<'_, '_, 'src> {
                 }
             }
             flush_arena_chunk(&mut owned, &mut buffers, None)?;
-            out_vc.buffers = buffers.into_owned();
+            out_vc.buffers = buffers.into_owned(None).unwrap();
             return Ok(self.finish(ColumnData::Variant(Box::new(out_vc))));
         }
         let (val_bm, abs_bm) = (self.val_bm.take(), self.abs_bm.take());

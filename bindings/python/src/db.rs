@@ -187,7 +187,7 @@ fn indexes_to_pylist(
             continue;
         }
         let tbl = tables.iter().copied().find(|t| t.table_id == idx.table_id);
-        list.append(scalar_to_py(py, &idx.to_scalar_with_table(tbl))?)?;
+        list.append(scalar_to_py(py, &idx.to_scalar(tbl))?)?;
     }
     Ok(list.into_any().unbind())
 }
@@ -305,17 +305,6 @@ fn exec_query_arrow_py(
     })
 }
 
-fn exec_query_py(
-    py: Python<'_>,
-    sql: &str,
-    params: Option<&Bound<'_, PyDict>>,
-    attach: impl FnOnce(QueryEngine) -> PyResult<QueryEngine> + Send,
-) -> PyResult<Py<PyAny>> {
-    exec_query_arrow_py(py, sql, params, attach)?
-        .read_all(py)?
-        .to_pylist(py)
-}
-
 /// Embedded `.dbsty/` ACID/MVCC database handle (`Send + Sync`, thread-safe).
 #[pyclass(frozen, module = "stury")]
 pub struct Database {
@@ -341,7 +330,7 @@ pub fn open_db(
         if read_only {
             let mut opts = DbOptions::read_only();
             opts.busy_timeout_ms = busy_timeout_ms;
-            DbEngine::open_read_only(vfs, opts).map_err(db_err)
+            DbEngine::open(vfs, opts).map_err(db_err)
         } else {
             let mut opts = DbOptions::read_write();
             opts.create_if_missing = create;
@@ -376,11 +365,9 @@ pymethods_with_ctx!(exit(self, py, _exc) Database => { self.close(py)?; } {
             ))),
         })
     }
-    fn write(&self, py: Python<'_>) -> PyResult<WriteTx> {
-        self.write_tx(py, false)
-    }
-    fn try_write(&self, py: Python<'_>) -> PyResult<WriteTx> {
-        self.write_tx(py, true)
+    #[pyo3(signature = (blocking=true))]
+    fn write(&self, py: Python<'_>, blocking: bool) -> PyResult<WriteTx> {
+        self.write_tx(py, !blocking)
     }
     fn optimistic(&self, py: Python<'_>) -> PyResult<OptimisticTx> {
         let eng = Arc::clone(&self.engine);
@@ -483,12 +470,6 @@ pymethods_with_ctx!(exit(self, py, _exc) Database => { self.close(py)?; } {
     fn query_arrow(&self, py: Python<'_>, sql: &str, params: Option<&Bound<'_, PyDict>>) -> PyResult<RecordBatchStream> {
         let eng = Arc::clone(&self.engine);
         exec_query_arrow_py(py, sql, params, move |q| attach_db_tables(q, eng).map_err(db_err))
-    }
-
-    #[pyo3(signature = (sql, *, params=None))]
-    fn query(&self, py: Python<'_>, sql: &str, params: Option<&Bound<'_, PyDict>>) -> PyResult<Py<PyAny>> {
-        let eng = Arc::clone(&self.engine);
-        exec_query_py(py, sql, params, move |q| attach_db_tables(q, eng).map_err(db_err))
     }
 
     fn close(&self, py: Python<'_>) -> PyResult<()> {
@@ -621,12 +602,6 @@ pymethods_with_ctx!(closeable ReadTx {
     fn query_arrow(&self, py: Python<'_>, sql: &str, params: Option<&Bound<'_, PyDict>>) -> PyResult<RecordBatchStream> {
         let tx = self.clone_arc()?;
         exec_query_arrow_py(py, sql, params, move |q| attach_read_tx_tables(q, tx).map_err(db_err))
-    }
-
-    #[pyo3(signature = (sql, *, params=None))]
-    fn query(&self, py: Python<'_>, sql: &str, params: Option<&Bound<'_, PyDict>>) -> PyResult<Py<PyAny>> {
-        let tx = self.clone_arc()?;
-        exec_query_py(py, sql, params, move |q| attach_read_tx_tables(q, tx).map_err(db_err))
     }
 });
 
@@ -785,7 +760,7 @@ macro_rules! impl_rw_tx {
     };
 }
 
-/// Exclusive read-write transaction (`with db.write() as w:` / `with db.try_write() as w:`).
+/// Exclusive read-write transaction (`with db.write() as w:` / `with db.write(blocking=False) as w:`).
 #[pyclass(frozen, module = "stury")]
 pub struct WriteTx {
     inner: Mutex<Option<stury::ops::store::WriteTx>>,

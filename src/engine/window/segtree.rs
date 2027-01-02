@@ -8,7 +8,7 @@ use core::cmp::Ordering;
 use crate::ir::CmpMode;
 use crate::model::columnar::ColumnVector;
 
-use super::super::sort::cmp_col_non_null_with_mode;
+use super::super::sort::cmp_col_non_null;
 
 /// Associative monoid for read-only [`SegmentTree`] window range queries.
 pub(super) trait WindowMonoid {
@@ -207,8 +207,7 @@ impl WindowMonoid for MinMaxRowMonoid<'_, '_> {
         match (*a, *b) {
             (None, x) | (x, None) => x,
             (Some(ra), Some(rb)) => {
-                let ord =
-                    cmp_col_non_null_with_mode(self.col, ra as usize, rb as usize, self.cmp_mode);
+                let ord = cmp_col_non_null(self.col, ra as usize, rb as usize, self.cmp_mode);
                 if (self.is_max && ord == Ordering::Less)
                     || (!self.is_max && ord == Ordering::Greater)
                 {
@@ -304,24 +303,20 @@ mod tests {
                 let mut exp_min = lo;
                 let mut exp_max = lo;
                 for i in (lo + 1)..=hi {
-                    if cmp_col_non_null_with_mode(&col, i, exp_min, CmpMode::Sql3vl)
-                        == Ordering::Less
-                    {
+                    if cmp_col_non_null(&col, i, exp_min, CmpMode::Sql3vl) == Ordering::Less {
                         exp_min = i;
                     }
-                    if cmp_col_non_null_with_mode(&col, i, exp_max, CmpMode::Sql3vl)
-                        == Ordering::Greater
-                    {
+                    if cmp_col_non_null(&col, i, exp_max, CmpMode::Sql3vl) == Ordering::Greater {
                         exp_max = i;
                     }
                 }
                 assert_eq!(
-                    cmp_col_non_null_with_mode(&col, min_r, exp_min, CmpMode::Sql3vl),
+                    cmp_col_non_null(&col, min_r, exp_min, CmpMode::Sql3vl),
                     Ordering::Equal,
                     "min mismatch on [{lo}, {hi}]"
                 );
                 assert_eq!(
-                    cmp_col_non_null_with_mode(&col, max_r, exp_max, CmpMode::Sql3vl),
+                    cmp_col_non_null(&col, max_r, exp_max, CmpMode::Sql3vl),
                     Ordering::Equal,
                     "max mismatch on [{lo}, {hi}]"
                 );

@@ -253,7 +253,6 @@ fn push_utf8(s: &str, i: &mut usize, out: &mut String) {
 /// Normalizes an ODS OpenFormula (`of:=...` / `oooc:=...`) or Excel formula string into canonical
 /// Excel formula syntax (without leading `=`).
 #[doc(hidden)]
-#[doc(hidden)]
 #[must_use]
 pub fn normalize_formula(raw: &str) -> String {
     let mut s = raw.trim();
@@ -1638,11 +1637,11 @@ fn eval_match(args: &[Expr], ctx: &mut EvalCtx<'_, '_>) -> Result<CellValue, Eva
 
 #[inline]
 fn wildcard_match_ci(pattern: &str, text: &str, fuel: &mut usize) -> Result<bool, EvalErr> {
-    crate::model::glob::match_glob_with_fuel(
+    crate::model::glob::match_glob(
         pattern,
         text,
         crate::model::glob::GlobOptions::EXCEL_CI,
-        fuel,
+        Some(fuel),
     )
     .ok_or_else(|| {
         *fuel = 0;

@@ -5,9 +5,8 @@ use alloc::vec::Vec;
 
 use crate::formats::markdown::{
     MarkdownError, MarkdownOptions, MarkdownWriteOptions, MarkdownWriter, inspect_markdown,
-    parse_markdown, parse_markdown_with_options, parse_markdown_with_sink, scan_markdown_bytes,
-    scan_markdown_read_at, validate_markdown, validate_markdown_read_at, write_markdown,
-    write_markdown_at,
+    parse_markdown, parse_markdown_with_sink, scan_markdown_bytes, scan_markdown_read_at,
+    validate_markdown, validate_markdown_read_at, write_markdown, write_markdown_at,
 };
 use crate::host::{IoError, NeverCancel, ReadAt, SliceReadAt};
 use crate::model::facts::{FactKind, FactMask, FactStyle, TreeFacts};
@@ -53,7 +52,7 @@ impl ReadAt for NonSliceReadAt {
 }
 
 fn parse_flat(md: &[u8]) -> (TreeTape<'_>, Option<TreeFacts>) {
-    parse_markdown_with_options(md, &MarkdownOptions::flat(), &NeverCancel).unwrap()
+    parse_markdown(md, &MarkdownOptions::flat(), &NeverCancel).unwrap()
 }
 
 fn write_md_str(tape: &TreeTape<'_>, facts: Option<&TreeFacts>) -> String {
@@ -61,7 +60,12 @@ fn write_md_str(tape: &TreeTape<'_>, facts: Option<&TreeFacts>) -> String {
 }
 
 fn roundtrip_md(md: &[u8]) -> String {
-    let (tape, facts) = parse_markdown(md).unwrap();
+    let (tape, facts) = parse_markdown(
+        md,
+        &crate::formats::markdown::MarkdownOptions::default(),
+        &crate::host::NeverCancel,
+    )
+    .unwrap();
     write_md_str(&tape, facts.as_ref())
 }
 
@@ -249,7 +253,7 @@ fn render_html_inner(md: &[u8], opts: &MarkdownOptions, with_attrs: bool) -> Str
             _ => {}
         }
     }
-    let (tape, _) = parse_markdown_with_options(md, opts, &NeverCancel).unwrap();
+    let (tape, _) = parse_markdown(md, opts, &NeverCancel).unwrap();
     let mut out = String::new();
     walk(&tape, 0, with_attrs, &mut out);
     out
@@ -372,6 +376,7 @@ fn assert_followed_by_p(md: &[u8], container_tag: &[u8]) {
 fn read_view_ra(ra: Arc<dyn ReadAt>, opts: MarkdownTableOptions) -> MarkdownTableResult {
     read_markdown_table_batches(
         ra,
+        None,
         &MarkdownOptions::default(),
         &opts,
         &InlineExecutor,
@@ -840,7 +845,12 @@ print(1)
 
 <!-- html comment -->
 ";
-    let (tape, facts) = parse_markdown(md.as_bytes()).expect("parse md");
+    let (tape, facts) = parse_markdown(
+        md.as_bytes(),
+        &crate::formats::markdown::MarkdownOptions::default(),
+        &crate::host::NeverCancel,
+    )
+    .expect("parse md");
     let facts = facts.expect("facts present");
     assert_eq!(tape.nodes()[0].kind(), Some(NodeKind::Document));
 
@@ -986,7 +996,11 @@ Between lists.
 fn adversarial_inputs_are_linear_and_enforce_limits() {
     for ch in ['*', '_', '[', '`', '|', '>', '#'] {
         let s: String = core::iter::repeat_n(ch, 100_000).collect();
-        let res = parse_markdown(s.as_bytes());
+        let res = parse_markdown(
+            s.as_bytes(),
+            &crate::formats::markdown::MarkdownOptions::default(),
+            &crate::host::NeverCancel,
+        );
         if ch != '>' {
             assert!(res.is_ok(), "failed on 100KB of {ch:?}: {res:?}");
         }
@@ -997,7 +1011,14 @@ fn adversarial_inputs_are_linear_and_enforce_limits() {
         "```\nline\n".repeat(1_000),
         "<!-- ".repeat(5_000),
     ] {
-        assert!(parse_markdown(sample.as_bytes()).is_ok());
+        assert!(
+            parse_markdown(
+                sample.as_bytes(),
+                &crate::formats::markdown::MarkdownOptions::default(),
+                &crate::host::NeverCancel
+            )
+            .is_ok()
+        );
     }
     assert_eq!(
         validate_markdown(
@@ -1008,7 +1029,7 @@ fn adversarial_inputs_are_linear_and_enforce_limits() {
         Err(MarkdownError::DepthLimitExceeded)
     );
     assert_eq!(
-        parse_markdown_with_options(
+        parse_markdown(
             "para\n\n".repeat(100).as_bytes(),
             &MarkdownOptions {
                 max_nodes: 10,
@@ -1047,7 +1068,14 @@ fn adversarial_quadratic_and_deep_nesting_stay_linear_and_stack_safe() {
         format!("{}x{}", "![".repeat(20_000), "](u)".repeat(20_000)),
         format!("[a]({})", " ".repeat(50_000)),
     ] {
-        assert!(parse_markdown(sample.as_bytes()).is_ok());
+        assert!(
+            parse_markdown(
+                sample.as_bytes(),
+                &crate::formats::markdown::MarkdownOptions::default(),
+                &crate::host::NeverCancel
+            )
+            .is_ok()
+        );
     }
 }
 
@@ -1057,7 +1085,12 @@ fn edge_cases_frontmatter_comments_tables_lists_and_styles() {
     assert_eq!(sum.frontmatter_lang, None);
     assert_eq!(sum.headings[0], 1);
 
-    let (ct, _) = parse_markdown(b"<!-- note --> hello world\n").unwrap();
+    let (ct, _) = parse_markdown(
+        b"<!-- note --> hello world\n",
+        &crate::formats::markdown::MarkdownOptions::default(),
+        &crate::host::NeverCancel,
+    )
+    .unwrap();
     assert!(
         ct.nodes()
             .iter()
@@ -1065,7 +1098,12 @@ fn edge_cases_frontmatter_comments_tables_lists_and_styles() {
     );
     assert!(collect_texts(&ct).contains(&"hello world"));
 
-    let (ab, _) = parse_markdown(b"<!---> after\nnext\n").unwrap();
+    let (ab, _) = parse_markdown(
+        b"<!---> after\nnext\n",
+        &crate::formats::markdown::MarkdownOptions::default(),
+        &crate::host::NeverCancel,
+    )
+    .unwrap();
     assert!(collect_raw_html(&ab).contains(&"<!---> after"));
     assert!(ab.nodes().iter().any(|n| {
         n.kind() == Some(NodeKind::Text)
@@ -1074,14 +1112,24 @@ fn edge_cases_frontmatter_comments_tables_lists_and_styles() {
     }));
 
     let tbl = "| A | B |\n| --- | --- |\n| foo\\\\|bar | ok1 |\n| foo\\\\ | bar |\n| \\`a|b\\` |\n| `a\\` | `b` |\n| `x\\|y` | `x\\\\|y` |\n";
-    let (tt, tf) = parse_markdown(tbl.as_bytes()).unwrap();
+    let (tt, tf) = parse_markdown(
+        tbl.as_bytes(),
+        &crate::formats::markdown::MarkdownOptions::default(),
+        &crate::host::NeverCancel,
+    )
+    .unwrap();
     let td_texts = collect_texts(&tt);
     for exp in ["foo|bar", "bar", "b`", "a\\", "b", "x\\|y"] {
         assert!(td_texts.contains(&exp), "missing {exp:?} in {td_texts:?}");
     }
     let rt = write_md_str(&tt, tf.as_ref());
     assert!(rt.contains("`x\\|y`"), "{rt}");
-    let (tt2, _) = parse_markdown(rt.as_bytes()).unwrap();
+    let (tt2, _) = parse_markdown(
+        rt.as_bytes(),
+        &crate::formats::markdown::MarkdownOptions::default(),
+        &crate::host::NeverCancel,
+    )
+    .unwrap();
     assert!(tt2.nodes().iter().enumerate().any(|(i, n)| {
         n.kind() == Some(NodeKind::Element)
             && tt2.nodes().get(i + 1).and_then(|t| tt2.raw_bytes(*t)) == Some(b"code")
@@ -1096,21 +1144,39 @@ fn edge_cases_frontmatter_comments_tables_lists_and_styles() {
         (b"-     code()\n".as_slice(), &["pre"][..]),
         (b"-\t  code\n".as_slice(), &["pre", "code"][..]),
     ] {
-        let tags = find_elem_tags(&parse_markdown(md).unwrap().0);
+        let tags = find_elem_tags(
+            &parse_markdown(
+                md,
+                &crate::formats::markdown::MarkdownOptions::default(),
+                &crate::host::NeverCancel,
+            )
+            .unwrap()
+            .0,
+        );
         for &t in expected_tags {
             assert!(tags.iter().any(|x| x == t), "missing <{t}> in {tags:?}");
         }
     }
 
-    let (lt_url, _) = parse_markdown(b"[x](<https://example.com/a\\>b>)\n").unwrap();
+    let (lt_url, _) = parse_markdown(
+        b"[x](<https://example.com/a\\>b>)\n",
+        &crate::formats::markdown::MarkdownOptions::default(),
+        &crate::host::NeverCancel,
+    )
+    .unwrap();
     assert!(find_elem_tags(&lt_url).iter().any(|t| t == "a"));
     assert_eq!(
         first_attr_for_key(&lt_url, b"href"),
         Some("https://example.com/a>b")
     );
 
-    let (st, sf) = parse_markdown(b"Setext\n======\n\n~~~rust\nx()\n~~~\n\n_under_\n").unwrap();
-    let mut w = MarkdownWriter::with_options(MarkdownWriteOptions {
+    let (st, sf) = parse_markdown(
+        b"Setext\n======\n\n~~~rust\nx()\n~~~\n\n_under_\n",
+        &crate::formats::markdown::MarkdownOptions::default(),
+        &crate::host::NeverCancel,
+    )
+    .unwrap();
+    let mut w = MarkdownWriter::new(MarkdownWriteOptions {
         base: WriteOptions::default(),
         preserve_styles: false,
         max_width: None,
@@ -1126,7 +1192,12 @@ fn edge_cases_frontmatter_comments_tables_lists_and_styles() {
     );
 
     assert!(roundtrip_md(b"~~~lang`tick\nbody\n~~~\n").starts_with("~~~lang`tick"));
-    let (dlt, dlf) = parse_markdown(b"[a](https://example.com/a****b)\n").unwrap();
+    let (dlt, dlf) = parse_markdown(
+        b"[a](https://example.com/a****b)\n",
+        &crate::formats::markdown::MarkdownOptions::default(),
+        &crate::host::NeverCancel,
+    )
+    .unwrap();
     assert!(find_elem_tags(&dlt).iter().any(|t| t == "a"));
     assert!(write_md_str(&dlt, dlf.as_ref()).contains("https://example.com/a****b"));
 }
@@ -1302,13 +1373,22 @@ fn generic_demand_sink_skip_stop_abort_and_real_offsets() {
 
 #[test]
 fn parser_inline_gfm_and_writer_edge_cases() {
-    let (t1, _) = parse_markdown(b"[a](url \"unclosed) and [b](https://ok.example)\n").unwrap();
+    let (t1, _) = parse_markdown(
+        b"[a](url \"unclosed) and [b](https://ok.example)\n",
+        &crate::formats::markdown::MarkdownOptions::default(),
+        &crate::host::NeverCancel,
+    )
+    .unwrap();
     assert_eq!(first_attr_for_key(&t1, b"href"), Some("https://ok.example"));
 
     let tags2 = find_elem_tags(
-        &parse_markdown(b"[a](https://ex.com/`x) *em* `code`\n")
-            .unwrap()
-            .0,
+        &parse_markdown(
+            b"[a](https://ex.com/`x) *em* `code`\n",
+            &crate::formats::markdown::MarkdownOptions::default(),
+            &crate::host::NeverCancel,
+        )
+        .unwrap()
+        .0,
     );
     assert!(
         tags2.iter().any(|t| t == "a")
@@ -1317,7 +1397,12 @@ fn parser_inline_gfm_and_writer_edge_cases() {
     );
 
     let md3 = "    [ind]: /not-a-ref\n\nPara line\n[para]: /not-a-ref2\n\nSee [ok][multi] and note[^1] and literal[^missing].\n\n[multi]:\n  https://multi.example\n  \"Multi Title\"\n\n[^1]: Footnote body.\n\n    Second para.\n";
-    let (t3, f3) = parse_markdown(md3.as_bytes()).unwrap();
+    let (t3, f3) = parse_markdown(
+        md3.as_bytes(),
+        &crate::formats::markdown::MarkdownOptions::default(),
+        &crate::host::NeverCancel,
+    )
+    .unwrap();
     let tags3 = find_elem_tags(&t3);
     assert!(
         tags3.iter().any(|t| t == "pre")
@@ -1335,7 +1420,12 @@ fn parser_inline_gfm_and_writer_edge_cases() {
     );
 
     let md4 = b"<details>\n<summary>Hi\0</summary>\n</details>\n\nPress <kbd>Ctrl\0</kbd> now.\n";
-    let (t4, f4) = parse_markdown(md4).unwrap();
+    let (t4, f4) = parse_markdown(
+        md4,
+        &crate::formats::markdown::MarkdownOptions::default(),
+        &crate::host::NeverCancel,
+    )
+    .unwrap();
     let raw4 = collect_raw_html(&t4);
     assert!(
         raw4.iter()
@@ -1347,7 +1437,12 @@ fn parser_inline_gfm_and_writer_edge_cases() {
     assert!(rt4.contains("<details>") && rt4.contains("<kbd>"));
 
     let md5 = "+++\n\ntags = [\n\"a\",\n\"b\"\n]\n+++\n\n> [!WARNING]\n> Watch out.\n\nVisit https://example.org/a(b). and www.example.net/x! or hi@example.io today.\n\n- Heading\n  ---\n\n- | K |\n  | --- |\n  | V |\n\n> ```\nnot lazy inside fence\n";
-    let (t5, f5) = parse_markdown(md5.as_bytes()).unwrap();
+    let (t5, f5) = parse_markdown(
+        md5.as_bytes(),
+        &crate::formats::markdown::MarkdownOptions::default(),
+        &crate::host::NeverCancel,
+    )
+    .unwrap();
     let tags5 = find_elem_tags(&t5);
     for t in ["frontmatter", "h2", "table"] {
         assert!(tags5.iter().any(|x| x == t), "missing <{t}> in {tags5:?}");
@@ -1364,14 +1459,19 @@ fn parser_inline_gfm_and_writer_edge_cases() {
     assert!(write_md_str(&t5, f5.as_ref()).contains("> [!WARNING]\n> Watch out."));
 
     let prose = b"Use snake_case_id and 2 * 3 and arr[0] and x < y with `code` and [link](https://example.com/long/path).\n";
-    let (tp, fp) = parse_markdown(prose).unwrap();
+    let (tp, fp) = parse_markdown(
+        prose,
+        &crate::formats::markdown::MarkdownOptions::default(),
+        &crate::host::NeverCancel,
+    )
+    .unwrap();
     let rtp = write_md_str(&tp, fp.as_ref());
     for ok in ["snake_case_id", "2 * 3", "arr[0]", "x < y"] {
         assert!(rtp.contains(ok), "over-escaped {ok:?} in {rtp}");
     }
 
     let mut wrapped = Vec::new();
-    let mut mw = MarkdownWriter::with_options(MarkdownWriteOptions {
+    let mut mw = MarkdownWriter::new(MarkdownWriteOptions {
         base: WriteOptions::default(),
         preserve_styles: true,
         max_width: Some(30),
@@ -1382,8 +1482,12 @@ fn parser_inline_gfm_and_writer_edge_cases() {
     let ws = String::from_utf8(wrapped).unwrap();
     assert!(ws.contains("[link](https://example.com/long/path)") && ws.lines().count() >= 3);
 
-    let (te, fe) =
-        parse_markdown(b"Line 1\nLine 2\n======\n\n```rust,no_run\nfn f() {}\n\n```\n").unwrap();
+    let (te, fe) = parse_markdown(
+        b"Line 1\nLine 2\n======\n\n```rust,no_run\nfn f() {}\n\n```\n",
+        &crate::formats::markdown::MarkdownOptions::default(),
+        &crate::host::NeverCancel,
+    )
+    .unwrap();
     assert_eq!(
         find_elem_style(&te, fe.as_ref().unwrap(), "h1"),
         Some(FactStyle::Setext)
@@ -1421,7 +1525,12 @@ fn parser_inline_gfm_and_writer_edge_cases() {
     let nested = "- outer\n  - mid\n    - inner\n- second\n";
     assert_eq!(roundtrip_md(nested.as_bytes()), nested);
 
-    let (ts, fs) = parse_markdown(b"# First\n\nAlpha.\n\n# Second\n\nBeta.\n").unwrap();
+    let (ts, fs) = parse_markdown(
+        b"# First\n\nAlpha.\n\n# Second\n\nBeta.\n",
+        &crate::formats::markdown::MarkdownOptions::default(),
+        &crate::host::NeverCancel,
+    )
+    .unwrap();
     let second_sec = ts
         .nodes()
         .iter()
@@ -1445,7 +1554,7 @@ fn parser_inline_gfm_and_writer_edge_cases() {
     let sub_s = String::from_utf8(sub_out).unwrap();
     assert!(sub_s.contains("# Second") && sub_s.contains("Beta.") && !sub_s.contains("Alpha."));
 
-    let (_, no_facts) = parse_markdown_with_options(
+    let (_, no_facts) = parse_markdown(
         b"Setext\n======\n\n~~~rust\nx\n~~~\n\n_em_\n",
         &MarkdownOptions {
             preserve_styles: false,
@@ -1659,7 +1768,12 @@ fn nul_bytes_sanitized_in_code_attrs_and_index() {
         !idx.code_blocks[0].info.contains('\0') && idx.code_blocks[0].info.contains('\u{FFFD}')
     );
 
-    let (tape, _) = parse_markdown(md.as_bytes()).unwrap();
+    let (tape, _) = parse_markdown(
+        md.as_bytes(),
+        &crate::formats::markdown::MarkdownOptions::default(),
+        &crate::host::NeverCancel,
+    )
+    .unwrap();
     for n in tape.nodes() {
         if n.kind() == Some(NodeKind::Attr)
             && let Some(val) = tape.raw_bytes(*n)
@@ -1700,7 +1814,12 @@ fn indented_nested_list_depth_and_utf8_fence_prefix_in_scanner_and_validator() {
 #[test]
 fn blockquote_unclosed_fence_tab_multiline_ref_cr_and_list_table_edges() {
     let md = "> ```rust\n> unclosed fence inside blockquote\n\n[after]: https://after.example.com\n\n>\t[tabref]: https://tab.example.com\n\n> [multi]:\n> https://multi.example.com\n\nLinks: [a][after] [b][tabref] [c][multi]\n";
-    let (tape, _) = parse_markdown(md.as_bytes()).unwrap();
+    let (tape, _) = parse_markdown(
+        md.as_bytes(),
+        &crate::formats::markdown::MarkdownOptions::default(),
+        &crate::host::NeverCancel,
+    )
+    .unwrap();
     assert_eq!(
         collect_attr_for_key(&tape, b"href"),
         vec![
@@ -1714,9 +1833,13 @@ fn blockquote_unclosed_fence_tab_multiline_ref_cr_and_list_table_edges() {
     assert_eq!((idx.stats.lines, idx.headings.len()), (5, 2));
 
     let tags = find_elem_tags(
-        &parse_markdown(b"- Label\n  | A | B |\n  | --- | --- |\n  | 1 | 2 |\n")
-            .unwrap()
-            .0,
+        &parse_markdown(
+            b"- Label\n  | A | B |\n  | --- | --- |\n  | 1 | 2 |\n",
+            &crate::formats::markdown::MarkdownOptions::default(),
+            &crate::host::NeverCancel,
+        )
+        .unwrap()
+        .0,
     );
     assert!(tags.iter().any(|t| t == "table"), "{tags:?}");
 }
@@ -2442,7 +2565,7 @@ fn writer_wrap_escaping_cross_node_brackets_and_max_nodes_clamp() {
         );
     }
 
-    let (tmax, _) = parse_markdown_with_options(
+    let (tmax, _) = parse_markdown(
         b"# Ok\n",
         &MarkdownOptions {
             max_nodes: usize::MAX,
@@ -2460,9 +2583,24 @@ fn cr_lines_tight_list_defs_bq_code_setext_dash_and_stop_offset() {
         "# Title\n\nHello world\n\n```rust\nfn f() {}\n```\n\n| a | b |\n| - | - |\n| 1 | 2 |\n";
     let crlf = lf.replace('\n', "\r\n");
     let cr = lf.replace('\n', "\r");
-    let (t_lf, _) = parse_markdown(lf.as_bytes()).unwrap();
-    let (t_crlf, _) = parse_markdown(crlf.as_bytes()).unwrap();
-    let (t_cr, _) = parse_markdown(cr.as_bytes()).unwrap();
+    let (t_lf, _) = parse_markdown(
+        lf.as_bytes(),
+        &crate::formats::markdown::MarkdownOptions::default(),
+        &crate::host::NeverCancel,
+    )
+    .unwrap();
+    let (t_crlf, _) = parse_markdown(
+        crlf.as_bytes(),
+        &crate::formats::markdown::MarkdownOptions::default(),
+        &crate::host::NeverCancel,
+    )
+    .unwrap();
+    let (t_cr, _) = parse_markdown(
+        cr.as_bytes(),
+        &crate::formats::markdown::MarkdownOptions::default(),
+        &crate::host::NeverCancel,
+    )
+    .unwrap();
     assert_eq!(find_elem_tags(&t_lf), find_elem_tags(&t_crlf));
     assert_eq!(find_elem_tags(&t_lf), find_elem_tags(&t_cr));
     for tape in [&t_lf, &t_crlf, &t_cr] {
@@ -2683,7 +2821,14 @@ fn list_cont_stairs_type7_bq_html_cross_link_type1_bq_fence() {
     let stairs: String = (0..140)
         .map(|i| format!("{}- item\n", " ".repeat(i)))
         .collect();
-    assert!(parse_markdown(stairs.as_bytes()).is_ok());
+    assert!(
+        parse_markdown(
+            stairs.as_bytes(),
+            &crate::formats::markdown::MarkdownOptions::default(),
+            &crate::host::NeverCancel
+        )
+        .is_ok()
+    );
     let _ = scan_def(stairs.as_bytes());
     assert_eq!(val_stream_depth(stairs.as_bytes(), opts.max_depth), Ok(()));
 
@@ -2691,7 +2836,12 @@ fn list_cont_stairs_type7_bq_html_cross_link_type1_bq_fence() {
         .map(|i| format!("{}- item\n", "  ".repeat(i)))
         .collect();
     assert_eq!(
-        parse_markdown(deep_nested.as_bytes()).unwrap_err(),
+        parse_markdown(
+            deep_nested.as_bytes(),
+            &crate::formats::markdown::MarkdownOptions::default(),
+            &crate::host::NeverCancel
+        )
+        .unwrap_err(),
         MarkdownError::DepthLimitExceeded
     );
     assert_eq!(
@@ -3064,7 +3214,7 @@ fn block_and_inline_state_machine_edges() {
 
     let huge_stars = "*".repeat(400);
     let huge_src = format!("{huge_stars}x{huge_stars}");
-    let (deep_tape, _) = parse_markdown_with_options(
+    let (deep_tape, _) = parse_markdown(
         huge_src.as_bytes(),
         &MarkdownOptions {
             max_depth: 50,
@@ -3160,7 +3310,7 @@ fn commonmark_and_gfm_edge_cases() {
     }
 
     // Top-level Setext heading closes previous `<section>`.
-    let (sec_tape, _) = parse_markdown_with_options(
+    let (sec_tape, _) = parse_markdown(
         b"# First\n\nSecond\n======\n",
         &MarkdownOptions {
             group_sections: true,
@@ -3195,8 +3345,7 @@ fn commonmark_and_gfm_edge_cases() {
         ("-     a\n\n      b\n- c\n", vec![false]),
     ] {
         let (t, f) =
-            parse_markdown_with_options(src.as_bytes(), &MarkdownOptions::default(), &NeverCancel)
-                .unwrap();
+            parse_markdown(src.as_bytes(), &MarkdownOptions::default(), &NeverCancel).unwrap();
         assert_eq!(list_is_loose(&t, f.as_ref()), exp, "src={src:?}");
     }
 
@@ -3423,7 +3572,12 @@ fn commonmark_and_gfm_edge_cases() {
     }
 
     let h_code = b"`foo\nbar`\n===\n";
-    let (th_code, _) = parse_markdown(h_code).unwrap();
+    let (th_code, _) = parse_markdown(
+        h_code,
+        &crate::formats::markdown::MarkdownOptions::default(),
+        &crate::host::NeverCancel,
+    )
+    .unwrap();
     assert!(
         th_code
             .nodes()
@@ -3445,7 +3599,12 @@ fn commonmark_and_gfm_edge_cases() {
         ("foo bar", "foo-bar")
     );
 
-    let (th_nul, _) = parse_markdown(b"`foo\0bar`\n===\n").unwrap();
+    let (th_nul, _) = parse_markdown(
+        b"`foo\0bar`\n===\n",
+        &crate::formats::markdown::MarkdownOptions::default(),
+        &crate::host::NeverCancel,
+    )
+    .unwrap();
     assert!(
         th_nul
             .nodes()
@@ -3502,6 +3661,7 @@ fn links_view_enforces_cumulative_ref_expand_budget() {
     for bomb in [single_bomb, multi_bomb] {
         let err = read_markdown_table_batches(
             Arc::new(OwnedReadAt::from_vec(bomb.into_bytes())),
+            None,
             &MarkdownOptions::default(),
             &MarkdownTableOptions {
                 view: MarkdownView::Links,
@@ -3829,9 +3989,17 @@ fn task_refdef_writer_entities_nbsp_short_comments_and_fm_cap() {
     let pad_len = super::block::MAX_FRONTMATTER_BYTES - "k: ".len() - "\n---\n".len();
     let fm_doc = format!("---\nk: {}\n---\n# Body\n", "a".repeat(pad_len));
     assert!(
-        find_elem_tags(&parse_markdown(fm_doc.as_bytes()).unwrap().0)
-            .iter()
-            .any(|t| t == "frontmatter")
+        find_elem_tags(
+            &parse_markdown(
+                fm_doc.as_bytes(),
+                &crate::formats::markdown::MarkdownOptions::default(),
+                &crate::host::NeverCancel
+            )
+            .unwrap()
+            .0
+        )
+        .iter()
+        .any(|t| t == "frontmatter")
     );
     let (idx_s, idx_c) = scan_both(fm_doc.as_bytes());
     assert!(idx_s.frontmatter.is_some() && idx_s.frontmatter == idx_c.frontmatter);
@@ -3892,9 +4060,17 @@ fn virtual_tabs_writer_table_delim_nbsp_fm_ref_budget_and_task_table() {
     let (idx_lo_s, idx_lo_c) = scan_both(long_open_fm.as_bytes());
     assert!(idx_lo_s.frontmatter.is_none() && idx_lo_c.frontmatter.is_none());
     assert!(
-        !find_elem_tags(&parse_markdown(long_open_fm.as_bytes()).unwrap().0)
-            .iter()
-            .any(|t| t == "frontmatter")
+        !find_elem_tags(
+            &parse_markdown(
+                long_open_fm.as_bytes(),
+                &crate::formats::markdown::MarkdownOptions::default(),
+                &crate::host::NeverCancel
+            )
+            .unwrap()
+            .0
+        )
+        .iter()
+        .any(|t| t == "frontmatter")
     );
 
     let ref_bomb = format!(
@@ -3903,7 +4079,12 @@ fn virtual_tabs_writer_table_delim_nbsp_fm_ref_budget_and_task_table() {
         "[a]".repeat(128)
     );
     assert_eq!(
-        parse_markdown(ref_bomb.as_bytes()).unwrap_err(),
+        parse_markdown(
+            ref_bomb.as_bytes(),
+            &crate::formats::markdown::MarkdownOptions::default(),
+            &crate::host::NeverCancel
+        )
+        .unwrap_err(),
         MarkdownError::ByteLimitExceeded
     );
 
@@ -4040,9 +4221,17 @@ fn markdown_block_frontmatter_writer_and_casefold() {
         assert_eq!(idx_s.frontmatter.is_some(), has_fm);
         assert_eq!(idx_s.frontmatter, idx_c.frontmatter);
         assert_eq!(
-            find_elem_tags(&parse_markdown(fm.as_bytes()).unwrap().0)
-                .iter()
-                .any(|t| t == "frontmatter"),
+            find_elem_tags(
+                &parse_markdown(
+                    fm.as_bytes(),
+                    &crate::formats::markdown::MarkdownOptions::default(),
+                    &crate::host::NeverCancel
+                )
+                .unwrap()
+                .0
+            )
+            .iter()
+            .any(|t| t == "frontmatter"),
             has_fm
         );
         if let Some(lines) = exp_lines {
@@ -4209,9 +4398,17 @@ fn frontmatter_utf8_multibyte_straddling_64k_boundary() {
         (&doc3, None, true),
     ] {
         assert!(
-            !find_elem_tags(&parse_markdown(doc.as_bytes()).unwrap().0)
-                .iter()
-                .any(|t| t == "frontmatter")
+            !find_elem_tags(
+                &parse_markdown(
+                    doc.as_bytes(),
+                    &crate::formats::markdown::MarkdownOptions::default(),
+                    &crate::host::NeverCancel
+                )
+                .unwrap()
+                .0
+            )
+            .iter()
+            .any(|t| t == "frontmatter")
         );
         let (idx_s, idx_c) = scan_both(doc.as_bytes());
         assert!(idx_s.frontmatter.is_none() && idx_c.frontmatter.is_none());

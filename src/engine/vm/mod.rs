@@ -240,9 +240,9 @@ impl<'src> VectorVmOperator<'src> {
         self.session.clear_row_state();
     }
 
-    /// Emits the next output [`VectorBatch`] capped at [`BATCH_SIZE`] rows using `reservation` and
-    /// cooperative `cancel` polling inside the unified VM loop.
-    pub fn get_output_with_cancel(
+    /// Emits the next output [`VectorBatch`] capped at [`BATCH_SIZE`] rows using optional `budget`
+    /// reservation and cooperative `cancel` polling inside the unified VM loop.
+    pub fn get_output(
         &mut self,
         mut budget: Option<&mut MemoryReservation>,
         cancel: Option<&dyn CancelToken>,
@@ -395,19 +395,6 @@ impl<'src> VectorVmOperator<'src> {
         }))
     }
 
-    /// Emits the next output [`VectorBatch`] capped at [`BATCH_SIZE`] rows using `reservation`.
-    pub fn get_output_with_reservation(
-        &mut self,
-        budget: Option<&mut MemoryReservation>,
-    ) -> Result<Option<VectorBatch<'src>>, EngineError> {
-        self.get_output_with_cancel(budget, None)
-    }
-
-    /// Emits the next output [`VectorBatch`] without a [`MemoryReservation`].
-    pub fn get_output(&mut self) -> Result<Option<VectorBatch<'src>>, EngineError> {
-        self.get_output_with_cancel(None, None)
-    }
-
     /// Compacts the internal [`VmStore`] between completed input batches, retaining only constants.
     pub fn compact_idle_store(&mut self) {
         if self.cur_row < self.cur_inputs.len() {
@@ -451,16 +438,22 @@ impl<'src> VectorVmOperator<'src> {
                     .cur
                     .col_arcs
                     .into_iter()
-                    .map(|c| Arc::new(Arc::unwrap_or_clone(c).into_owned()))
+                    .map(|c| {
+                        Arc::new(
+                            Arc::unwrap_or_clone(c)
+                                .into_owned(None)
+                                .expect("untracked detach"),
+                        )
+                    })
                     .collect(),
                 sel: self.cur.sel,
                 source_seq: self.cur.source_seq,
                 next_sub_seq: self.cur.next_sub_seq,
                 outlier_mask: self.cur.outlier_mask,
-                outlier_rows: self.cur.outlier_rows.map(|r| {
-                    r.into_owned_with_budget(None)
-                        .expect("untracked outlier detach")
-                }),
+                outlier_rows: self
+                    .cur
+                    .outlier_rows
+                    .map(|r| r.into_owned(None).expect("untracked outlier detach")),
             }
         } else {
             (self.cur_row, self.suspended_mid_row) = (0, false);
@@ -652,7 +645,7 @@ fn materialize_zero_copy_views<'src>(
     budget: Option<&Arc<dyn BudgetAccount>>,
     bin: bool,
 ) -> Result<(Vec<StringView>, BufferBackingList<'src>), EngineError> {
-    store.flush_active_scratch_with_budget(budget)?;
+    store.flush_active_scratch(budget)?;
     let (wi, ws) = if bin {
         (ValueTag::BytesInline, ValueTag::BytesSpan)
     } else {
@@ -923,10 +916,9 @@ fn materialize_vm_output<'src>(
                 );
             }
             if !pack.is_empty() {
-                let _ = vc.buffers.push(
-                    BufferBacking::from_vec_with_budget(pack, budget)
-                        .ok_or(EngineError::OutOfMemory)?,
-                );
+                let _ = vc
+                    .buffers
+                    .push(BufferBacking::from_vec(pack, budget).ok_or(EngineError::OutOfMemory)?);
             }
             (LogicalType::Variant, ColumnData::Variant(Box::new(vc)))
         }
@@ -945,7 +937,7 @@ fn materialize_vm_output<'src>(
 mod tests {
     use super::*;
     use crate::engine::test_util::i64_batch;
-    use crate::ir::{EvalDialect, Instr, Op};
+    use crate::ir::{EvalDialect, Instr, JqBinOp, Op, STEP_OPT};
     use crate::model::columnar::VariantRef;
 
     fn frame_variant(meta: &[u8], val: &[u8]) -> ScalarValue {
@@ -961,7 +953,7 @@ mod tests {
         let prog = JqProgram::new(
             vec![
                 Instr::new(Op::LoadInput, 0),
-                Instr::new(Op::Iter, 0),
+                Instr::with_flags(Op::JqIter, STEP_OPT, 0, 0),
                 Instr::new(Op::Ret, 0),
             ],
             vec![],
@@ -973,7 +965,7 @@ mod tests {
         let mut vm = VectorVmOperator::from_program(&prog, store);
         vm.push_input(i64_batch(vec![99]), vec![arr]);
         let mut total = 0;
-        while let Some(out) = vm.get_output().unwrap() {
+        while let Some(out) = vm.get_output(None, None).unwrap() {
             assert!(
                 out.raw_len <= BATCH_SIZE
                     && matches!(out.columns[0].data, ColumnData::Dictionary { .. })
@@ -1003,7 +995,7 @@ mod tests {
             vec![
                 Instr::new(Op::LoadInput, 0),
                 Instr::new(Op::PushConst, 0),
-                Instr::new(Op::Add, 0),
+                Instr::with_flags(Op::BinOp, JqBinOp::Add as u8, 0, 0),
                 Instr::new(Op::Ret, 0),
             ],
             vec![ScalarValue::Int64(1)],
@@ -1015,7 +1007,7 @@ mod tests {
             i64_batch(vec![i64::MAX]),
             vec![ValueHandle::from_i64(i64::MAX)],
         );
-        let out_add = vm_add.get_output().unwrap().unwrap();
+        let out_add = vm_add.get_output(None, None).unwrap().unwrap();
         let ColumnData::Variant(vc) = &out_add.columns[1].data else {
             panic!("expected Variant Decimal16")
         };
@@ -1052,10 +1044,12 @@ mod tests {
         b_set.mark_outlier(1);
         b_set.outlier_rows = Some(OutlierRows {
             entries: vec![(1, StringView::new_outline(b"raw_outlier_row", 0, 0))],
-            buffers: BufferBackingList::One(BufferBacking::from_vec(b"raw_outlier_row".to_vec())),
+            buffers: BufferBackingList::One(
+                BufferBacking::from_vec(b"raw_outlier_row".to_vec(), None).unwrap(),
+            ),
         });
         vm_set.push_input(b_set, vec![ValueHandle::NULL, h_obj]);
-        let out_set = vm_set.get_output().unwrap().unwrap();
+        let out_set = vm_set.get_output(None, None).unwrap().unwrap();
         assert!(out_set.is_outlier(1) && out_set.outlier_rows.as_ref().unwrap().len() == 1);
         let ColumnData::Variant(vc_set) = &out_set.columns[1].data else {
             panic!("expected Variant objects")
@@ -1104,7 +1098,7 @@ mod tests {
         let mut vm_tree = VectorVmOperator::from_program(&id_jq, VmStore::new(b""));
         vm_tree.push_input(i64_batch(vec![1]), vec![ValueHandle::from_tree_node(0, 0)]);
         assert!(matches!(
-            vm_tree.get_output(),
+            vm_tree.get_output(None, None),
             Err(EngineError::InvalidPlan(_))
         ));
 
@@ -1129,7 +1123,7 @@ mod tests {
         let mut vm_dec = VectorVmOperator::from_program(&id_sql, VmStore::new(b""));
         let h_in = vm_dec.store.from_column_row(&b_dec.columns[0], 0);
         vm_dec.push_input(b_dec, vec![h_in]);
-        let out_dec = vm_dec.get_output().unwrap().unwrap();
+        let out_dec = vm_dec.get_output(None, None).unwrap().unwrap();
         assert_eq!(
             (
                 &out_dec.columns[1].logical_type,

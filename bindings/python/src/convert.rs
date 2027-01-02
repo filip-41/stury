@@ -232,8 +232,7 @@ pub fn extract_bytes(obj: &Bound<'_, PyAny>) -> PyResult<Vec<u8>> {
         return Ok(ba.to_vec());
     }
     if obj.is_instance_of::<PyMemoryView>() {
-        // Strict `PyMemoryView` check avoids duck-typing `.tobytes()` on arbitrary objects while
-        // remaining compatible with `abi3-py39` (where `pyo3::buffer` is gated to `Py_3_11+`).
+        // Strict `PyMemoryView` check avoids duck-typing `.tobytes()` on arbitrary objects.
         let mv = obj.call_method0("tobytes")?;
         let b = mv.cast::<PyBytes>()?;
         return Ok(b.as_bytes().to_vec());
@@ -293,12 +292,7 @@ pub fn parse_read_options(options: Option<&Bound<'_, PyDict>>) -> PyResult<ReadO
             .extract()
             .map_err(|_| SturyInvalidOptionError::new_err("read option keys must be strings"))?;
         match key.as_str() {
-            "encoding" | "encoding_lossy" => {
-                return Err(SturyUnsupportedError::new_err(format!(
-                    "read option `{key}` is not supported yet"
-                )));
-            }
-            "proto_schema" | "proto_message" | "table" | "sheet" | "delimiter" | "has_header"
+            "proto_schema" | "proto_message" | "sheet" | "delimiter" | "has_header"
             | "duplicates"
                 if v.is_none() => {}
             "proto_schema" => {
@@ -311,19 +305,19 @@ pub fn parse_read_options(options: Option<&Bound<'_, PyDict>>) -> PyResult<ReadO
                     SturyInvalidOptionError::new_err("'proto_message' must be a str")
                 })?);
             }
-            "table" | "sheet" => {
+            "sheet" => {
                 let s = if let Ok(st) = v.extract::<String>() {
                     st
                 } else if v.is_instance_of::<PyBool>() {
-                    return Err(SturyInvalidOptionError::new_err(format!(
-                        "'{key}' must be a str or non-negative int (not bool)"
-                    )));
+                    return Err(SturyInvalidOptionError::new_err(
+                        "'sheet' must be a str or non-negative int (not bool)",
+                    ));
                 } else if let Ok(idx) = v.extract::<usize>() {
                     idx.to_string()
                 } else {
-                    return Err(SturyInvalidOptionError::new_err(format!(
-                        "'{key}' must be a str or non-negative int"
-                    )));
+                    return Err(SturyInvalidOptionError::new_err(
+                        "'sheet' must be a str or non-negative int",
+                    ));
                 };
                 ro.sheet = Some(s);
             }
@@ -427,10 +421,10 @@ pub(crate) fn cached_import<'py>(
     Ok(obj.bind(py).clone())
 }
 
-/// Formats an unscaled `Decimal128` as a decimal string via core's `format_decimal128`.
+/// Formats an unscaled `Decimal128` as a decimal string via core's `write_decimal128_bytes`.
 pub(crate) fn format_decimal(value: i128, scale: i8) -> String {
     let mut out = String::new();
-    stury::model::write::format_decimal128(value, scale, &mut out);
+    stury::model::write::write_decimal128_bytes(value, scale, &mut out);
     out
 }
 
@@ -878,15 +872,19 @@ fn py_to_scalar_inner(
 pub fn py_to_value_spec(obj: &Bound<'_, PyAny>, raw_json: bool) -> PyResult<ValueSpec> {
     if raw_json {
         let bytes = extract_bytes(obj)?;
-        let tape = stury::formats::json::build(&bytes)
-            .map_err(|e| SturySyntaxError::new_err(format!("invalid JSON value: {e}")))?;
+        let tape =
+            stury::formats::json::build(&bytes, stury::formats::json::ParseOptions::default())
+                .map_err(|e| SturySyntaxError::new_err(format!("invalid JSON value: {e}")))?;
         return Ok(ValueSpec::from_scalar(&tape.to_scalar(0)));
     }
     let scalar = py_to_scalar(obj)?;
     if let ScalarValue::Decimal128 { value, scale, .. } = scalar {
         let s = format_decimal(value, scale);
-        let tape = stury::formats::json::build(s.as_bytes())
-            .map_err(|e| SturySyntaxError::new_err(format!("invalid Decimal value: {e}")))?;
+        let tape = stury::formats::json::build(
+            s.as_bytes(),
+            stury::formats::json::ParseOptions::default(),
+        )
+        .map_err(|e| SturySyntaxError::new_err(format!("invalid Decimal value: {e}")))?;
         return Ok(ValueSpec::from_scalar(&tape.to_scalar(0)));
     }
     Ok(ValueSpec::from_scalar(&scalar))

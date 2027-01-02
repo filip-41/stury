@@ -213,10 +213,10 @@ impl ShardedBinaryFuse {
         let seg_count = ceil_usize((max_n as f64) * factor).div_ceil(seg_len).max(3);
         let (shard_array_len, seg_count_len) = (seg_count * seg_len, (seg_count - 2) * seg_len);
 
-        let peel_one = |s_idx: usize, keys: &[u64]| -> Option<(u64, Vec<u16>)> {
+        let peel_one = |s_idx: usize, keys: &[u64]| -> Option<(u64, Option<Vec<u16>>)> {
             let m = keys.len();
             if m == 0 {
-                return Some((0, vec![0u16; shard_array_len]));
+                return Some((0, None));
             }
             let (mut t2c, mut t2h) = (vec![0u8; shard_array_len], vec![0u64; shard_array_len]);
             let (mut alone, mut rev_h, mut rev_i) = (
@@ -287,7 +287,7 @@ impl ShardedBinaryFuse {
                                 _ => fps[h2] = fp ^ fps[h0] ^ fps[h1],
                             }
                         }
-                        return Some((seed, fps));
+                        return Some((seed, Some(fps)));
                     }
                 }
                 seed = mix64(seed.wrapping_add(0x9e37_79b9_7f4a_7c15));
@@ -301,7 +301,9 @@ impl ShardedBinaryFuse {
         for (s, res) in results.into_iter().enumerate() {
             let (seed, fps) = res?;
             shard_seeds[s] = seed;
-            fingerprints[s * shard_array_len..(s + 1) * shard_array_len].copy_from_slice(&fps);
+            if let Some(fps) = fps {
+                fingerprints[s * shard_array_len..(s + 1) * shard_array_len].copy_from_slice(&fps);
+            }
         }
         Some(Self {
             shard_shift,

@@ -736,7 +736,7 @@ impl AdaptiveCol {
             } if target == LogicalType::Utf8 => {
                 let pack_bytes = pack.len();
                 if !pack.is_empty() {
-                    let backing = BufferBacking::from_vec_with_budget(pack, budget)?;
+                    let backing = BufferBacking::from_vec(pack, budget)?;
                     buffers.push(backing);
                 }
                 Some((

@@ -667,7 +667,7 @@ fn build_utf8_list_col(
                 LogicalType::Utf8,
                 ColumnData::StringView {
                     views,
-                    buffers: buffers.into_owned(),
+                    buffers: buffers.into_owned(None).unwrap(),
                 },
             )),
         },
@@ -787,94 +787,14 @@ pub(super) fn eval_concat_inner(
         LogicalType::Utf8,
         ColumnData::StringView {
             views,
-            buffers: buffers.into_owned(),
+            buffers: buffers.into_owned(None).unwrap(),
         },
         val_bm,
         abs_bm,
     ))
 }
 
-#[inline]
-fn match_like_slice<T: Copy + Eq>(
-    text: &[T],
-    pat: &[T],
-    pct: T,
-    under: T,
-    esc: Option<T>,
-    eq: impl Fn(T, T) -> bool,
-) -> bool {
-    let is_esc_pct = |pi: usize| esc.is_some_and(|e| eq(pct, e)) && pi + 1 < pat.len();
-    let (mut ti, mut pi, mut star_pi, mut star_ti) = (0usize, 0usize, None, 0usize);
-    while ti < text.len() {
-        if pi < pat.len() {
-            let p = pat[pi];
-            if esc.is_some_and(|e| eq(p, e)) && pi + 1 < pat.len() {
-                if eq(text[ti], pat[pi + 1]) {
-                    ti += 1;
-                    pi += 2;
-                    continue;
-                }
-            } else if p == pct {
-                while pi < pat.len() && pat[pi] == pct && !is_esc_pct(pi) {
-                    pi += 1;
-                }
-                (star_pi, star_ti) = (Some(pi), ti);
-                continue;
-            } else if p == under || eq(text[ti], p) {
-                ti += 1;
-                pi += 1;
-                continue;
-            }
-        }
-        if let Some(sp) = star_pi {
-            star_ti += 1;
-            (ti, pi) = (star_ti, sp);
-        } else {
-            return false;
-        }
-    }
-    while pi < pat.len() && pat[pi] == pct && !is_esc_pct(pi) {
-        pi += 1;
-    }
-    pi == pat.len()
-}
-
-/// Linear O(n + m) SQL `LIKE` / `ILIKE` matcher supporting `%`, `_`, and optional `ESCAPE` char.
-#[must_use]
-fn match_like(text: &str, pattern: &str, escape: Option<char>, case_insensitive: bool) -> bool {
-    if text.is_ascii() && pattern.is_ascii() && escape.is_none_or(|c| c.is_ascii()) {
-        return match_like_slice(
-            text.as_bytes(),
-            pattern.as_bytes(),
-            b'%',
-            b'_',
-            escape.map(|c| c as u8),
-            |a, b| {
-                if case_insensitive {
-                    a.eq_ignore_ascii_case(&b)
-                } else {
-                    a == b
-                }
-            },
-        );
-    }
-    let norm = |s: &str| -> Vec<char> {
-        if case_insensitive {
-            s.chars().flat_map(char::to_lowercase).collect()
-        } else {
-            s.chars().collect()
-        }
-    };
-    let (t, p) = (norm(text), norm(pattern));
-    let esc = escape.map(|c| {
-        if case_insensitive {
-            c.to_lowercase().next().unwrap_or(c)
-        } else {
-            c
-        }
-    });
-    match_like_slice(&t, &p, '%', '_', esc, |a, b| a == b)
-}
+pub(crate) use crate::model::glob::match_like;
 
 fn push_escaped(out: &mut String, c: char, specials: &str) {
     if specials.contains(c) {

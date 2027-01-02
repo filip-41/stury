@@ -12,9 +12,8 @@ use alloc::{vec, vec::Vec};
 use crate::lang::{did_you_mean, load_module_from_dirs, validate_module_rel_path};
 
 use super::ast::*;
-use super::lex::is_contextual_keyword;
 use super::parse::parse_program;
-use super::{ShadowingPolicy, SqCompileOptions, SqError, SqErrorKind, SqWarning, SqWrapMode};
+use super::{SqCompileOptions, SqError, SqErrorKind, SqWarning, SqWrapMode};
 
 const MAX_IMPORT_DEPTH: usize = 64;
 const MAX_REGEX_EXPANDED_BYTES: usize = 64 * 1024;
@@ -68,13 +67,13 @@ pub(crate) struct BuiltinSig {
 
 // Per-line format: `min,max,mask,flags:name1 name2 ...` (mask 255 = ALL_SEQ; flags: 1=ret_seq, 2=facts).
 const BUILTIN_TABLE: &str = "\
-1,1,1,0:count sum avg mean min max first last collect any all count_distinct approx_count_distinct approx_median distinct dedup reverse from_members median variance stddev sample_variance sample_stddev iqr mad zscore minmax_scale fractions summary cumsum cummin cummax deltas pct_change fill_forward fill_backward
+1,1,1,0:count sum avg min max first last collect any all count_distinct approx_count_distinct approx_median distinct reverse from_members median variance stddev sample_variance sample_stddev iqr mad zscore minmax_scale fractions summary cumsum cummin cummax deltas pct_change fill_forward fill_backward
 2,2,1,0:percentile approx_quantile chunk histogram ewma moving_avg windows unnest
 3,3,1,0:approx_quantile_rel
 1,2,1,0:sort flatten str_join unsparsify
 2,2,3,0:union intersect except corr cov linreg
 1,64,255,1:zip
-1,1,0,0:lower upper clean_whitespace to_snake to_camel to_kebab to_pascal grapheme_length byte_length codepoint_length text raw to_string try_string to_int try_int to_float try_float to_number try_number to_bool try_bool to_date try_date to_datetime try_datetime abs floor ceil trunc sqrt log log10 log2 exp sin cos tan md5 sha1 sha256 sha512 crc32 fnv1a64 hex_encode hex_decode base32_encode base32_decode base58_encode base58_decode base64_encode base64_decode base64url_encode base64url_decode uri_encode uri_decode url_encode url_decode html_escape parse_url parse_query_string parse_query parse_qs parse_logfmt ip_valid ip_class ip_canonical keys values members type present is_empty prune_nulls prune
+1,1,0,0:lower upper clean_whitespace to_snake to_camel to_kebab to_pascal grapheme_length byte_length codepoint_length text raw to_string try_string to_int try_int to_float try_float to_number try_number to_bool try_bool to_date try_date to_datetime try_datetime abs floor ceil trunc sqrt log log10 log2 exp sin cos tan md5 sha1 sha256 sha512 crc32 fnv1a64 hex_encode hex_decode base32_encode base32_decode base58_encode base58_decode base64_encode base64_decode base64url_encode base64url_decode uri_encode uri_decode html_escape parse_url parse_query parse_logfmt ip_valid ip_class ip_canonical keys values members type present is_empty prune_nulls prune
 1,2,0,0:trim ltrim rtrim round
 2,3,0,0:split substr pad_left pad_right parse try_parse regex_match regex_capture
 2,2,0,0:starts_with ends_with contains matches pow date_part hmac_sha256 hmac_sha512 ip_in_cidr has nullif deep_merge merge_patch
@@ -121,10 +120,10 @@ pub(crate) fn lookup_builtin_sig(name: &str) -> Option<BuiltinSig> {
 }
 
 const STD_TABLE: &str = "\
-std/encode:hex_encode hex_decode base32_encode base32_decode base58_encode base58_decode base64_encode base64_decode base64url_encode base64url_decode uri_encode uri_decode url_encode url_decode html_escape
+std/encode:hex_encode hex_decode base32_encode base32_decode base58_encode base58_decode base64_encode base64_decode base64url_encode base64url_decode uri_encode uri_decode html_escape
 std/crypto:sha1 sha256 sha512 md5 hmac_sha256 hmac_sha512 crc32 fnv1a64 uuid_v7
-std/stats:approx_count_distinct approx_quantile approx_median approx_quantile_rel mean median percentile variance stddev sample_variance sample_stddev iqr mad corr cov linreg zscore minmax_scale fractions histogram ewma summary
-std/net:parse_url parse_query_string parse_query parse_qs parse_logfmt ip_valid ip_class ip_canonical ip_in_cidr";
+std/stats:approx_count_distinct approx_quantile approx_median approx_quantile_rel avg median percentile variance stddev sample_variance sample_stddev iqr mad corr cov linreg zscore minmax_scale fractions histogram ewma summary
+std/net:parse_url parse_query parse_logfmt ip_valid ip_class ip_canonical ip_in_cidr";
 
 fn std_mod_fns(m: &str) -> Option<&'static str> {
     STD_TABLE
@@ -169,7 +168,7 @@ pub(crate) fn check_and_link(
     lctx.link_decls(&prog.decls, (src, opts.file_name), 0, None)?;
     prog.decls = lctx.out;
 
-    let mut ck = mk!(Checker, src; file: opts.file_name; policy: opts.shadowing_policy; shapes: BTreeMap::new(); defs: BTreeMap::new(); std_aliases: lctx.std_aliases.clone(); scopes: vec![BTreeMap::new()]; warnings: Vec::new(); uses_facts: false; in_row_scope: false);
+    let mut ck = mk!(Checker, src; file: opts.file_name; shapes: BTreeMap::new(); defs: BTreeMap::new(); std_aliases: lctx.std_aliases.clone(); scopes: vec![BTreeMap::new()]; warnings: Vec::new(); uses_facts: false; in_row_scope: false);
     for n in ["input", "args", "sources"] {
         ck.scopes[0].insert(String::from(n), VarInfo::val(None));
     }
@@ -387,7 +386,6 @@ impl<'a> LinkCtx<'a> {
 struct Checker<'a> {
     src: &'a str,
     file: &'a str,
-    policy: ShadowingPolicy,
     shapes: BTreeMap<String, ShapeDecl>,
     defs: BTreeMap<String, DefSig>,
     std_aliases: BTreeMap<String, String>,
@@ -528,16 +526,7 @@ impl<'a> Checker<'a> {
         let m = format!("cannot shadow reserved host identifier '{name}'");
         self.fail_if(resv, off, &m)?;
         if lookup_builtin_sig(name).is_some() {
-            let msg = format!("binding '{name}' shadows builtin function");
-            match self.policy {
-                ShadowingPolicy::Disabled => {}
-                ShadowingPolicy::Warn => self.warn(off, msg),
-                ShadowingPolicy::Enforce | ShadowingPolicy::StrictEnforce => {
-                    return Err(self.err(off, msg));
-                }
-            }
-        } else if is_contextual_keyword(name) && self.policy == ShadowingPolicy::StrictEnforce {
-            return Err(self.err(off, format!("binding '{name}' shadows contextual keyword")));
+            self.warn(off, format!("binding '{name}' shadows builtin function"));
         }
         self.scopes
             .last_mut()
@@ -1067,7 +1056,6 @@ impl<'a> Checker<'a> {
         for arm in &mut m.arms {
             self.expand_pat(&mut arm.pat)?;
             if let PatternKind::Bind(ref n) = arm.pat.kind
-                && self.policy != ShadowingPolicy::Disabled
                 && self.lookup_var(n).is_some_and(|v| v.is_pattern)
             {
                 let msg = format!(
@@ -1109,7 +1097,7 @@ impl<'a> Checker<'a> {
             }
             PatternLit::Struct(inner) => self.expand_pat(inner),
             PatternLit::Peg { source, .. } => {
-                crate::lang::peg::compile(source)
+                crate::lang::peg::compile(source, &crate::lang::peg::PegCompileOptions::default())
                     .map_err(|e| self.err(off, format!("invalid ~peg grammar: {e}")))?;
                 Ok(())
             }

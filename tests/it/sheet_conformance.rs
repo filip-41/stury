@@ -5,21 +5,23 @@
 use std::collections::BTreeMap;
 use std::error::Error as StdError;
 
-use stury::formats::sheet::dates::{civil_from_days, days_from_civil, excel_serial_to_date32};
+use stury::formats::sheet::dates::excel_serial_to_date32;
 use stury::formats::sheet::formula::{
     CellRef, Expr, eval_expr, parse_formula, recalculate_workbook,
 };
-use stury::formats::sheet::zip::{ZipArchive, ZipWriter};
 use stury::formats::sheet::{
     CellCoord, CellData, CellEdit, CellValue, PatchOptions, SheetData, SheetError, SheetFormat,
     SheetLimits, SheetReadOptions, SheetReader, SheetSelector, SheetTarget, WorkbookData,
-    format_a1, parse_a1, patch_ods, patch_workbook, patch_xlsx, write_ods_batches,
-    write_ods_workbook, write_xlsx_batches, write_xlsx_workbook,
+    format_a1, parse_a1, patch_ods, patch_workbook, patch_xlsx, write_ods_workbook,
+    write_xlsx_workbook,
 };
 use stury::host::{IoError, NeverCancel};
-use stury::io::zip::{METHOD_STORE, crc32_ieee};
+use stury::io::zip::{METHOD_STORE, ZipArchive, ZipError, ZipLimits, ZipWriter, crc32_ieee};
 use stury::model::columnar::{
     ColumnData, DynMorselSource, LogicalType, MorselSource, ScalarValue, TimeUnit, VectorBatch,
+};
+use stury::model::datetime::{
+    civil_from_days_i64 as civil_from_days, days_from_civil_i64 as days_from_civil,
 };
 use stury::model::{NodeKind, ParseError, ParseErrorKind};
 
@@ -148,8 +150,8 @@ fn read_wb_max_bytes(
 }
 
 fn read_zip_str(bytes: &[u8], entry: &str) -> String {
-    let arc = ZipArchive::open(bytes, &SheetLimits::default()).unwrap();
-    String::from_utf8(arc.read_entry_by_name(entry).unwrap().unwrap()).unwrap()
+    let arc = ZipArchive::open(bytes, ZipLimits::default()).unwrap();
+    String::from_utf8(arc.read_entry_by_name(entry, None).unwrap().unwrap()).unwrap()
 }
 
 fn edit_val(sheet: SheetTarget, coord: CellCoord, value: CellValue) -> CellEdit {
@@ -238,7 +240,14 @@ fn sample_workbook(format: SheetFormat, date_1904: bool) -> WorkbookData {
 #[test]
 fn xlsx_roundtrip_batches_morsel_source_and_tree_tape() {
     let wb = sample_workbook(SheetFormat::Xlsx, false);
-    let bytes = write_xlsx_workbook(&wb).expect("write xlsx");
+    let bytes = write_xlsx_workbook(
+        &wb,
+        &stury::formats::sheet::SheetWriteOptions {
+            shared_strings: true,
+            ..Default::default()
+        },
+    )
+    .expect("write xlsx");
 
     let reader = SheetReader::open(&bytes).expect("open xlsx");
     assert_eq!(reader.format(), SheetFormat::Xlsx);
@@ -287,8 +296,13 @@ fn xlsx_roundtrip_batches_morsel_source_and_tree_tape() {
     assert!(!cursor.next_batch(&mut out, &NeverCancel).expect("eof"));
 
     // Round-trip batches -> write_xlsx_batches -> read_batches!
-    let re_bytes =
-        write_xlsx_batches("SalesCopy", sch, table_src.batches()).expect("write_xlsx_batches");
+    let re_bytes = stury::formats::sheet::write_sheet_batches(
+        stury::model::format::FormatId::Xlsx,
+        &stury::formats::sheet::SheetWriteOptions::named("SalesCopy"),
+        sch,
+        table_src.batches(),
+    )
+    .expect("write_xlsx_batches");
     let re_reader = SheetReader::open(&re_bytes).expect("reopen xlsx");
     let (re_sch, re_batches) = re_reader.read_batches(&opts).expect("re-read batches");
     assert_eq!(re_sch.sheet_name, "SalesCopy");
@@ -334,11 +348,11 @@ fn ods_roundtrip_all_value_types_and_mimetype_first() {
     let bytes = write_ods_workbook(&wb).expect("write ods");
 
     // Verify ODF 1.2 §3.3: `mimetype` is entry 0 and STORED uncompressed.
-    let zip = ZipArchive::open(&bytes, &SheetLimits::default()).expect("open ods zip");
+    let zip = ZipArchive::open(&bytes, ZipLimits::default()).expect("open ods zip");
     assert_eq!(zip.entries()[0].name, "mimetype");
     assert_eq!(zip.entries()[0].method, METHOD_STORE);
     assert_eq!(
-        zip.read_entry(&zip.entries()[0]).unwrap(),
+        zip.read_entry(&zip.entries()[0], None).unwrap(),
         b"application/vnd.oasis.opendocument.spreadsheet"
     );
 
@@ -355,7 +369,13 @@ fn ods_roundtrip_all_value_types_and_mimetype_first() {
     assert_eq!(batches[0].len(), 2);
 
     // Round-trip batches -> write_ods_batches -> read_batches!
-    let re_bytes = write_ods_batches("OdsCopy", &sch, &batches).expect("write_ods_batches");
+    let re_bytes = stury::formats::sheet::write_sheet_batches(
+        stury::model::format::FormatId::Ods,
+        &stury::formats::sheet::SheetWriteOptions::named("OdsCopy"),
+        &sch,
+        &batches,
+    )
+    .expect("write_ods_batches");
     let re_reader = SheetReader::open(&re_bytes).expect("reopen ods");
     let (re_sch, re_batches) = re_reader
         .read_batches(&SheetReadOptions::default())
@@ -426,7 +446,14 @@ fn xlsx_1900_and_1904_epoch_dates_and_custom_styles() {
 
     // Round-trip a 1904-epoch workbook!
     let wb1904 = sample_workbook(SheetFormat::Xlsx, true);
-    let bytes1904 = write_xlsx_workbook(&wb1904).expect("write 1904 xlsx");
+    let bytes1904 = write_xlsx_workbook(
+        &wb1904,
+        &stury::formats::sheet::SheetWriteOptions {
+            shared_strings: true,
+            ..Default::default()
+        },
+    )
+    .expect("write 1904 xlsx");
     let r1904 = SheetReader::open(&bytes1904).expect("open 1904 xlsx");
     assert!(r1904.date_1904());
     let read_back = r1904
@@ -587,43 +614,46 @@ fn zip_bomb_zip_slip_crc_and_security_rejections() {
     let payload = vec![b'A'; 40 * 1024];
     let zbytes = build_zip(&[], &[("a.txt", &payload), ("b.txt", &payload)]);
 
-    let tight_limits = SheetLimits {
+    let tight_limits = ZipLimits {
         max_uncompressed_bytes: 64 * 1024,
         ..Default::default()
     };
-    let archive = ZipArchive::open(&zbytes, &tight_limits).unwrap();
+    let archive = ZipArchive::open(&zbytes, tight_limits).unwrap();
     assert_eq!(
-        archive.read_entry(&archive.entries()[0]).unwrap().len(),
+        archive
+            .read_entry(&archive.entries()[0], None)
+            .unwrap()
+            .len(),
         40 * 1024
     );
-    let err = archive.read_entry(&archive.entries()[1]).unwrap_err();
-    assert!(matches!(err, SheetError::LimitExceeded(_)), "got {err:?}");
+    let err = archive.read_entry(&archive.entries()[1], None).unwrap_err();
+    assert!(matches!(err, ZipError::LimitExceeded(_)), "got {err:?}");
 
     // 2. max_entries cap.
     let err_entries = ZipArchive::open(
         &zbytes,
-        &SheetLimits {
+        ZipLimits {
             max_entries: 1,
             ..Default::default()
         },
     )
     .err()
     .unwrap();
-    assert!(matches!(err_entries, SheetError::LimitExceeded(_)));
+    assert!(matches!(err_entries, ZipError::LimitExceeded(_)));
 
     // 3. Zip-slip path rejection on both writer and raw forged archive!
     let mut bad_zw = ZipWriter::new();
     assert!(matches!(
         bad_zw.add_stored("../escape.xml", b"x"),
-        Err(SheetError::InvalidZip(_))
+        Err(ZipError::Invalid(_))
     ));
     assert!(matches!(
         bad_zw.add_stored("/etc/passwd", b"x"),
-        Err(SheetError::InvalidZip(_))
+        Err(ZipError::Invalid(_))
     ));
     assert!(matches!(
         bad_zw.add_stored("C:\\evil.xml", b"x"),
-        Err(SheetError::InvalidZip(_))
+        Err(ZipError::Invalid(_))
     ));
 
     // Forge a valid ZIP containing `a/../b.xml` by mutating a clean 10-byte entry name in place.
@@ -633,13 +663,10 @@ fn zip_bomb_zip_slip_crc_and_security_rejections() {
             forged[idx..idx + 10].copy_from_slice(b"aa/../c.xm");
         }
     }
-    let err_slip = ZipArchive::open(&forged, &SheetLimits::default())
+    let err_slip = ZipArchive::open(&forged, ZipLimits::default())
         .err()
         .unwrap();
-    assert!(
-        matches!(err_slip, SheetError::InvalidZip(_)),
-        "got {err_slip:?}"
-    );
+    assert!(matches!(err_slip, ZipError::Invalid(_)), "got {err_slip:?}");
 
     // 4. CRC-32 mismatch rejection.
     let mut bad_crc = build_zip(&[("ok.txt", b"hello world")], &[]);
@@ -648,12 +675,9 @@ fn zip_bomb_zip_slip_crc_and_security_rejections() {
         .position(|w| w == b"hello world")
         .unwrap();
     bad_crc[pos] ^= 0xFF;
-    let bad_arc = ZipArchive::open(&bad_crc, &SheetLimits::default()).unwrap();
-    let err_crc = bad_arc.read_entry(&bad_arc.entries()[0]).unwrap_err();
-    assert!(
-        matches!(err_crc, SheetError::InvalidZip(_)),
-        "got {err_crc:?}"
-    );
+    let bad_arc = ZipArchive::open(&bad_crc, ZipLimits::default()).unwrap();
+    let err_crc = bad_arc.read_entry(&bad_arc.entries()[0], None).unwrap_err();
+    assert!(matches!(err_crc, ZipError::Invalid(_)), "got {err_crc:?}");
 
     // 5. Legacy OLE2 `.xls` / encrypted OOXML header rejection.
     let ole2 = [0xD0u8, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1, 0, 0, 0, 0];
@@ -811,10 +835,10 @@ fn zip64_eocd64_locator_and_cd_extra_parsing() {
     buf.u32(1);
     buf.push_eocd(0xFFFF, 0xFFFF, 0xFFFF_FFFF, 0xFFFF_FFFF);
 
-    let arc = ZipArchive::open(&buf.0, &SheetLimits::default()).expect("open zip64");
+    let arc = ZipArchive::open(&buf.0, ZipLimits::default()).expect("open zip64");
     assert_eq!(arc.entries().len(), 1);
     assert_eq!(arc.entries()[0].name, "hello.txt");
-    assert_eq!(arc.read_entry(&arc.entries()[0]).unwrap(), payload);
+    assert_eq!(arc.read_entry(&arc.entries()[0], None).unwrap(), payload);
 }
 
 #[test]
@@ -1019,7 +1043,7 @@ fn surgical_ooxml_writeback_preserves_untouched_entries_and_sanitizes_calc_chain
         ],
     );
 
-    let orig_arc = ZipArchive::open(&orig_bytes, &SheetLimits::default()).unwrap();
+    let orig_arc = ZipArchive::open(&orig_bytes, ZipLimits::default()).unwrap();
     let orig_styles_raw = orig_arc
         .raw_entry_bytes(orig_arc.find_entry("xl/styles.xml").unwrap())
         .to_vec();
@@ -1061,7 +1085,7 @@ fn surgical_ooxml_writeback_preserves_untouched_entries_and_sanitizes_calc_chain
     ];
 
     let patched_bytes = patch_xlsx(&orig_bytes, &edits, &PatchOptions::default()).unwrap();
-    let patched_arc = ZipArchive::open(&patched_bytes, &SheetLimits::default()).unwrap();
+    let patched_arc = ZipArchive::open(&patched_bytes, ZipLimits::default()).unwrap();
 
     // 1. Untouched ZIP entries survive 100% byte-for-byte (raw compressed bytes + CRC-32)!
     assert_eq!(
@@ -1089,7 +1113,7 @@ fn surgical_ooxml_writeback_preserves_untouched_entries_and_sanitizes_calc_chain
     assert!(patched_arc.find_entry("xl/calcChain.xml").is_none());
     let patched_ct = String::from_utf8(
         patched_arc
-            .read_entry_by_name("[Content_Types].xml")
+            .read_entry_by_name("[Content_Types].xml", None)
             .unwrap()
             .unwrap(),
     )
@@ -1097,7 +1121,7 @@ fn surgical_ooxml_writeback_preserves_untouched_entries_and_sanitizes_calc_chain
     assert!(!patched_ct.contains("calcChain"));
     let patched_rels = String::from_utf8(
         patched_arc
-            .read_entry_by_name("xl/_rels/workbook.xml.rels")
+            .read_entry_by_name("xl/_rels/workbook.xml.rels", None)
             .unwrap()
             .unwrap(),
     )
@@ -1105,7 +1129,7 @@ fn surgical_ooxml_writeback_preserves_untouched_entries_and_sanitizes_calc_chain
     assert!(!patched_rels.contains("calcChain"));
     let patched_wb_xml = String::from_utf8(
         patched_arc
-            .read_entry_by_name("xl/workbook.xml")
+            .read_entry_by_name("xl/workbook.xml", None)
             .unwrap()
             .unwrap(),
     )
@@ -1115,7 +1139,7 @@ fn surgical_ooxml_writeback_preserves_untouched_entries_and_sanitizes_calc_chain
     // 3. Worksheet preserved `<mergeCells>` and `<drawing>` verbatim!
     let patched_s1_xml = String::from_utf8(
         patched_arc
-            .read_entry_by_name("xl/worksheets/sheet1.xml")
+            .read_entry_by_name("xl/worksheets/sheet1.xml", None)
             .unwrap()
             .unwrap(),
     )
@@ -1155,7 +1179,7 @@ fn surgical_ods_writeback_preserves_untouched_entries_and_recalculates() {
     let base_ods = write_ods_workbook(&wb).unwrap();
 
     // Inject an extra untouched binary entry `Pictures/logo.png` into the ODS archive.
-    let base_arc = ZipArchive::open(&base_ods, &SheetLimits::default()).unwrap();
+    let base_arc = ZipArchive::open(&base_ods, ZipLimits::default()).unwrap();
     let mut zw = ZipWriter::new();
     for e in base_arc.entries() {
         zw.copy_raw_entry(&base_arc, e).unwrap();
@@ -1163,7 +1187,7 @@ fn surgical_ods_writeback_preserves_untouched_entries_and_recalculates() {
     zw.add_deflated("Pictures/logo.png", &custom_pic).unwrap();
     let with_pic = zw.finish().unwrap();
 
-    let orig_arc = ZipArchive::open(&with_pic, &SheetLimits::default()).unwrap();
+    let orig_arc = ZipArchive::open(&with_pic, ZipLimits::default()).unwrap();
     let orig_pic_raw = orig_arc
         .raw_entry_bytes(orig_arc.find_entry("Pictures/logo.png").unwrap())
         .to_vec();
@@ -1180,7 +1204,7 @@ fn surgical_ods_writeback_preserves_untouched_entries_and_recalculates() {
     )
     .unwrap();
 
-    let p_arc = ZipArchive::open(&patched, &SheetLimits::default()).unwrap();
+    let p_arc = ZipArchive::open(&patched, ZipLimits::default()).unwrap();
     assert_eq!(p_arc.entries()[0].name, "mimetype");
     assert_eq!(p_arc.entries()[0].method, METHOD_STORE);
     assert_eq!(
@@ -1236,7 +1260,14 @@ fn a1_coordinates_and_error_source_delegation() {
 
     // SheetTableSource projection + BTreeMap ordering check.
     let wb = sample_workbook(SheetFormat::Xlsx, false);
-    let bytes = write_xlsx_workbook(&wb).unwrap();
+    let bytes = write_xlsx_workbook(
+        &wb,
+        &stury::formats::sheet::SheetWriteOptions {
+            shared_strings: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
     let reader = open_sheet(&bytes);
     let ts = reader
         .to_table_source(&SheetReadOptions {
@@ -1297,7 +1328,14 @@ fn sheet_table_source_integrates_with_sql_query_engine() {
     }
 
     let wb = sample_workbook(SheetFormat::Xlsx, false);
-    let bytes = write_xlsx_workbook(&wb).unwrap();
+    let bytes = write_xlsx_workbook(
+        &wb,
+        &stury::formats::sheet::SheetWriteOptions {
+            shared_strings: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
     let reader = open_sheet(&bytes);
     let ts = reader
         .to_table_source(&SheetReadOptions::default())
@@ -1305,7 +1343,7 @@ fn sheet_table_source_integrates_with_sql_query_engine() {
 
     let res = QueryEngine::new()
         .with_primary(Arc::new(SheetSqlAdapter(ts)))
-        .query_sql_serial("SELECT item, qty FROM input WHERE qty > 15")
+        .query_sql_serial("SELECT item, qty FROM _ WHERE qty > 15")
         .expect("SQL query over XLSX sheet");
     assert_eq!(
         res.rows(),
@@ -1333,10 +1371,10 @@ fn zip64_overflowing_local_header_offset_rejected_safely() {
         let cd_size = buf.pos() as u32;
         buf.push_eocd(0, 1, cd_size, 0);
 
-        let err = ZipArchive::open(&buf.0, &SheetLimits::default())
+        let err = ZipArchive::open(&buf.0, ZipLimits::default())
             .err()
             .expect("overflowing local_offset must be rejected");
-        assert!(matches!(err, SheetError::InvalidZip(_)), "got {err:?}");
+        assert!(matches!(err, ZipError::Invalid(_)), "got {err:?}");
     }
 }
 
@@ -1383,7 +1421,14 @@ fn sparse_far_corner_cells_enforce_max_dense_cells_budget() {
     let mut sh = SheetData::new("Sparse");
     sh.set(1_048_575, 16_383, ci(7));
     wb.sheets.push(sh);
-    let xlsx = write_xlsx_workbook(&wb).unwrap();
+    let xlsx = write_xlsx_workbook(
+        &wb,
+        &stury::formats::sheet::SheetWriteOptions {
+            shared_strings: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
 
     let r = open_sheet(&xlsx);
     assert_eq!(
@@ -1462,9 +1507,9 @@ fn zip_forged_large_deflate_header_fails_fast_without_prealloc_and_charges_budge
     let cd_size = (buf.pos() as u32) - cd_off;
     buf.push_eocd(0, 1, cd_size, cd_off);
 
-    let arc = ZipArchive::open(&buf.0, &SheetLimits::default()).unwrap();
-    let err = arc.read_entry(&arc.entries()[0]).unwrap_err();
-    assert!(matches!(err, SheetError::InvalidZip(_)), "got {err:?}");
+    let arc = ZipArchive::open(&buf.0, ZipLimits::default()).unwrap();
+    let err = arc.read_entry(&arc.entries()[0], None).unwrap_err();
+    assert!(matches!(err, ZipError::Invalid(_)), "got {err:?}");
 
     // 2. Repeated reads of an entry whose actual DEFLATE output mismatches CRC still charge budget.
     let payload = vec![b'Z'; 40 * 1024];
@@ -1478,20 +1523,20 @@ fn zip_forged_large_deflate_header_fails_fast_without_prealloc_and_charges_budge
     zbytes[cd_pos + 16] ^= 0xFF;
     let arc2 = ZipArchive::open(
         &zbytes,
-        &SheetLimits {
+        ZipLimits {
             max_uncompressed_bytes: 60 * 1024,
             ..Default::default()
         },
     )
     .unwrap();
     assert!(matches!(
-        arc2.read_entry(&arc2.entries()[0]),
-        Err(SheetError::InvalidZip(_))
+        arc2.read_entry(&arc2.entries()[0], None),
+        Err(ZipError::Invalid(_))
     ));
     // Now only 20 KiB remains in budget -> reading 40 KiB `b.bin` must fail with LimitExceeded!
     assert!(matches!(
-        arc2.read_entry(&arc2.entries()[1]),
-        Err(SheetError::LimitExceeded(_))
+        arc2.read_entry(&arc2.entries()[1], None),
+        Err(ZipError::LimitExceeded(_))
     ));
 }
 
@@ -1879,9 +1924,14 @@ fn ods_patch_handles_case_insensitive_entries_and_preserves_columns_and_rows() {
     )
     .unwrap();
 
-    let arc = ZipArchive::open(&patched, &SheetLimits::default()).unwrap();
+    let arc = ZipArchive::open(&patched, ZipLimits::default()).unwrap();
     assert_eq!(arc.entries().len(), 2); // no duplicate mimetype!
-    let xml = String::from_utf8(arc.read_entry_by_name("content.xml").unwrap().unwrap()).unwrap();
+    let xml = String::from_utf8(
+        arc.read_entry_by_name("content.xml", None)
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
     assert!(xml.contains(r#"table:style-name="ta1""#));
     assert!(xml.contains(r#"<table:table-column table:style-name="co1""#));
     assert!(xml.contains(r#"table:style-name="ro_keep""#));
@@ -1900,14 +1950,14 @@ fn zip_rejects_duplicate_case_colliding_overlapping_and_backslash_entries() {
     let mut bw = ZipWriter::new();
     assert!(matches!(
         bw.add_stored(r"xl\workbook.xml", b"x"),
-        Err(SheetError::InvalidZip(_))
+        Err(ZipError::Invalid(_))
     ));
 
     // 2. Duplicate / case-colliding entries rejected.
     let dup_zip = build_zip(&[("xl/a.xml", b"1"), ("XL/A.XML", b"2")], &[]);
     assert!(matches!(
-        ZipArchive::open(&dup_zip, &SheetLimits::default()),
-        Err(SheetError::InvalidZip(_))
+        ZipArchive::open(&dup_zip, ZipLimits::default()),
+        Err(ZipError::Invalid(_))
     ));
 
     // 3. Overlapping entry spans rejected (both CD entries point to local_offset 0).
@@ -1922,8 +1972,8 @@ fn zip_rejects_duplicate_case_colliding_overlapping_and_backslash_entries() {
     // Point second CD entry's local_offset (offset + 42) to 0 (overlapping first entry).
     ov_zip[cd_positions[1] + 42..cd_positions[1] + 46].copy_from_slice(&0u32.to_le_bytes());
     assert!(matches!(
-        ZipArchive::open(&ov_zip, &SheetLimits::default()),
-        Err(SheetError::InvalidZip(_))
+        ZipArchive::open(&ov_zip, ZipLimits::default()),
+        Err(ZipError::Invalid(_))
     ));
 }
 
@@ -1937,9 +1987,16 @@ fn archive_read_limits_single_pass_patch_xml_wellformedness_and_edge_cases() {
         sh.set(r, 0, cs(format!("row_{r:04}_payload")));
     }
     wb.sheets.push(sh);
-    let xlsx = write_xlsx_workbook(&wb).unwrap();
+    let xlsx = write_xlsx_workbook(
+        &wb,
+        &stury::formats::sheet::SheetWriteOptions {
+            shared_strings: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
 
-    let arc = ZipArchive::open(&xlsx, &SheetLimits::default()).unwrap();
+    let arc = ZipArchive::open(&xlsx, ZipLimits::default()).unwrap();
     let total_uncomp: usize = arc.entries().iter().map(|e| e.uncomp_size as usize).sum();
     // Budget smaller than uncompressed size fails read_workbook.
     assert!(matches!(
@@ -2034,7 +2091,14 @@ fn archive_read_limits_single_pass_patch_xml_wellformedness_and_edge_cases() {
     let mut csh = SheetData::new("Ctrl");
     push_row(&mut csh, 0, [cs("a\x00\x07b"), cf(f64::NAN)]);
     ctrl_wb.sheets.push(csh);
-    let ctrl_bytes = write_xlsx_workbook(&ctrl_wb).unwrap();
+    let ctrl_bytes = write_xlsx_workbook(
+        &ctrl_wb,
+        &stury::formats::sheet::SheetWriteOptions {
+            shared_strings: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
     let ctrl_re = read_wb(&ctrl_bytes);
     assert_eq!(
         ctrl_re.sheets[0].value_at(0, 0),
@@ -2578,7 +2642,7 @@ fn xlsx_streaming_security_limits_and_crc_enforced() {
         br#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1"><v>1</v></c></row><row r="2"><c r="A2"><v>2</v></c></row></sheetData></worksheet>"#,
         None,
     );
-    let arc = ZipArchive::open(&good_xlsx, &SheetLimits::default()).unwrap();
+    let arc = ZipArchive::open(&good_xlsx, ZipLimits::default()).unwrap();
     let ws_entry = arc.find_entry("xl/worksheets/sheet1.xml").unwrap();
     let crc_bytes = ws_entry.crc32.to_le_bytes();
     // Flip a byte inside both the LFH and CDFH CRC-32 fields for xl/worksheets/sheet1.xml.
@@ -2836,19 +2900,19 @@ fn xlsx_streaming_early_stop_budget_monotonicity_carry_cap_and_store_size_check(
 
     let arc = ZipArchive::open(
         &zbytes,
-        &SheetLimits {
+        ZipLimits {
             max_uncompressed_bytes: 16 * 1024,
             ..Default::default()
         },
     )
     .unwrap();
-    let err_store = arc.read_entry(&arc.entries()[0]).unwrap_err();
+    let err_store = arc.read_entry(&arc.entries()[0], None).unwrap_err();
     assert!(
-        matches!(err_store, SheetError::InvalidZip(_)),
-        "expected InvalidZip for forged STORED size, got {err_store:?}"
+        matches!(err_store, ZipError::Invalid(_)),
+        "expected ZipError::Invalid for forged STORED size, got {err_store:?}"
     );
     // Budget must NOT have been charged by the rejected forged STORED entry, so 8 KiB `ok.bin` succeeds!
-    assert_eq!(arc.read_entry(&arc.entries()[1]).unwrap(), ok_payload);
+    assert_eq!(arc.read_entry(&arc.entries()[1], None).unwrap(), ok_payload);
 }
 
 #[test]
@@ -3000,7 +3064,7 @@ fn sheet_batch_writer_scales_decimals_and_preserves_complex_and_constant_types()
     let mut vbufs = BufferBackingList::new();
     // Variant BASIC_ARRAY `[7]`: hdr=0x03 (off_size=1), len=1, offsets=[0, 2], elem=[PRIM_INT8(3<<2), 7].
     let vraw = vec![0x03u8, 1, 0, 2, 0x03 << 2, 7];
-    let _ = vbufs.push(BufferBacking::from_vec(vraw.clone()));
+    let _ = vbufs.push(BufferBacking::from_vec(vraw.clone(), None).unwrap());
     let vc = VariantColumn::from_parts(
         VARIANT_EMPTY_METADATA.to_vec(),
         vec![StringView::try_from_slice(&vraw, 0, 0).unwrap()],

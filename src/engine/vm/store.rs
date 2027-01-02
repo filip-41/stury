@@ -245,22 +245,35 @@ impl<'a> TapeView<'a> {
 
     /// Deduplicated `(key_idx, val_idx)` pairs for an object (first-key order, last-key wins).
     pub(crate) fn object_pairs(&self, obj_idx: usize) -> Vec<(u32, u32)> {
-        self.scan_object_keys(obj_idx, true)
+        self.scan_object_keys(obj_idx, true, |k, v| (k, v), |p, v| p.1 = v)
+            .map_or_else(Vec::new, |(p, _, _)| p)
+    }
+
+    /// Deduplicated object pairs mapped directly into `Vec<T>` (first-key order, last-key wins).
+    pub(crate) fn object_pairs_mapped<T>(
+        &self,
+        obj_idx: usize,
+        mk: impl FnMut(u32, u32) -> T,
+        set_v: impl FnMut(&mut T, u32),
+    ) -> Vec<T> {
+        self.scan_object_keys(obj_idx, true, mk, set_v)
             .map_or_else(Vec::new, |(p, _, _)| p)
     }
 
     /// Returns `(unique_len, has_dups)` for an object (zero-alloc for `<= 16` unique keys).
     pub(crate) fn object_len_and_dups(&self, obj_idx: usize) -> Option<(usize, bool)> {
-        self.scan_object_keys(obj_idx, false)
+        self.scan_object_keys(obj_idx, false, |k, v| (k, v), |_, _| {})
             .map(|(_, len, dups)| (len, dups))
     }
 
     #[allow(clippy::type_complexity)]
-    fn scan_object_keys(
+    fn scan_object_keys<T>(
         &self,
         obj_idx: usize,
         keep_pairs: bool,
-    ) -> Option<(Vec<(u32, u32)>, usize, bool)> {
+        mut mk: impl FnMut(u32, u32) -> T,
+        mut set_v: impl FnMut(&mut T, u32),
+    ) -> Option<(Vec<T>, usize, bool)> {
         const SMALL: usize = 16;
         const EMPTY: u32 = u32::MAX;
         const MAX_PROBE: usize = 64;
@@ -282,7 +295,7 @@ impl<'a> TapeView<'a> {
             .saturating_add(node.n() as usize)
             .min(self.nodes.len());
         let (mut cur, mut count, mut has_dups) = (obj_idx + 1, 0usize, false);
-        let (mut small, mut out) = ([0u32; SMALL], Vec::<(u32, u32)>::new());
+        let (mut small, mut out) = ([0u32; SMALL], Vec::<T>::new());
         let (mut ta, mut tb) = (Vec::new(), Vec::new());
         let (mut slots, mut keys): (Vec<u32>, Vec<Cow<'a, [u8]>>) = (Vec::new(), Vec::new());
         let mut fallback: Option<BTreeMap<Cow<'a, [u8]>, usize>> = None;
@@ -306,12 +319,12 @@ impl<'a> TapeView<'a> {
                 if let Some(&pos) = map.get(&k) {
                     has_dups = true;
                     if keep_pairs {
-                        out[pos].1 = vi;
+                        set_v(&mut out[pos], vi);
                     }
                 } else {
                     map.insert(k, count);
                     if keep_pairs {
-                        out.push((ki, vi));
+                        out.push(mk(ki, vi));
                     }
                     count += 1;
                 }
@@ -330,7 +343,7 @@ impl<'a> TapeView<'a> {
                                 keys.drain(..).enumerate().map(|(i, x)| (x, i)).collect();
                             map.insert(k, count);
                             if keep_pairs {
-                                out.push((ki, vi));
+                                out.push(mk(ki, vi));
                             }
                             count += 1;
                             slots.clear();
@@ -340,7 +353,7 @@ impl<'a> TapeView<'a> {
                         slots[p] = count as u32;
                         keys.push(k);
                         if keep_pairs {
-                            out.push((ki, vi));
+                            out.push(mk(ki, vi));
                         }
                         count += 1;
                         break;
@@ -348,7 +361,7 @@ impl<'a> TapeView<'a> {
                     if keys[s as usize].as_ref() == k.as_ref() {
                         has_dups = true;
                         if keep_pairs {
-                            out[s as usize].1 = vi;
+                            set_v(&mut out[s as usize], vi);
                         }
                         break;
                     }
@@ -360,12 +373,12 @@ impl<'a> TapeView<'a> {
             }) {
                 has_dups = true;
                 if keep_pairs {
-                    out[pos].1 = vi;
+                    set_v(&mut out[pos], vi);
                 }
             } else if count < SMALL {
                 small[count] = ki;
                 if keep_pairs {
-                    out.push((ki, vi));
+                    out.push(mk(ki, vi));
                 }
                 count += 1;
             } else {
@@ -656,7 +669,7 @@ impl<'src> VmStore<'src> {
         if !self.active_scratch.is_empty() {
             self.active_scratch.shrink_to_fit();
         }
-        self.flush_active_scratch();
+        let _ = self.flush_active_scratch(None);
         VmConstWatermark {
             arena_len: self.arena.len(),
             buffers_len: self.buffers.len(),
@@ -749,15 +762,10 @@ impl<'src> VmStore<'src> {
         id
     }
 
-    /// Attaches a zero-copy [`TreeTape`] to this store and returns its `tape_id`.
+    /// Attaches a zero-copy [`TreeTape`] paired with optional semantic [`crate::model::facts::TreeFacts`]
+    /// and returns its `tape_id`.
     #[inline]
-    pub fn attach_tape(&mut self, tape: &'src TreeTape<'src>) -> u32 {
-        self.attach_entry(AttachedTape::Borrowed(tape), None)
-    }
-
-    /// Attaches a zero-copy [`TreeTape`] paired with optional semantic [`crate::model::facts::TreeFacts`].
-    #[inline]
-    pub fn attach_tape_with_facts(
+    pub fn attach_tape(
         &mut self,
         tape: &'src TreeTape<'src>,
         facts: Option<&'src crate::model::facts::TreeFacts>,
@@ -1237,8 +1245,9 @@ impl<'src> VmStore<'src> {
         })
     }
 
-    /// Flushes `active_scratch` into `self.buffers[id]` as a shared `BufferBacking::Owned`.
-    pub fn flush_active_scratch_with_budget(
+    /// Flushes `active_scratch` into `self.buffers[id]` as a shared `BufferBacking::Owned`
+    /// (reserving against `budget` when provided).
+    pub fn flush_active_scratch(
         &mut self,
         budget: Option<&Arc<dyn BudgetAccount>>,
     ) -> Result<(), EngineError> {
@@ -1256,21 +1265,17 @@ impl<'src> VmStore<'src> {
             }
             self.tracked_flushed_scratch_bytes =
                 self.tracked_flushed_scratch_bytes.saturating_add(len);
-            self.buffers[id as usize] = BufferBacking::from_tracked(Arc::new(
-                TrackedBuf::with_budget(flushed, len, Arc::clone(acct)),
-            ));
+            self.buffers[id as usize] = BufferBacking::from_tracked(Arc::new(TrackedBuf::new(
+                flushed,
+                Some((len, Arc::clone(acct))),
+            )));
         } else {
             self.untracked_flushed_scratch_bytes =
                 self.untracked_flushed_scratch_bytes.saturating_add(len);
-            self.buffers[id as usize] = BufferBacking::from_vec(flushed);
+            self.buffers[id as usize] =
+                BufferBacking::from_vec(flushed, None).expect("unbounded from_vec");
         }
         Ok(())
-    }
-
-    /// Flushes any open `active_scratch` into an untracked `BufferBacking::Owned`.
-    #[inline]
-    pub fn flush_active_scratch(&mut self) {
-        let _ = self.flush_active_scratch_with_budget(None);
     }
 
     fn ensure_scratch_slab(&mut self, needed: usize, forbid_realloc_id: Option<u32>) -> u32 {
@@ -1282,7 +1287,7 @@ impl<'src> VmStore<'src> {
                     || (cap < MAX_SCRATCH_GROW_CAP && Some(id) != forbid_realloc_id))
         });
         if !fit {
-            self.flush_active_scratch();
+            let _ = self.flush_active_scratch(None);
             let cap = self
                 .next_scratch_cap
                 .max(needed)
@@ -1789,6 +1794,45 @@ impl<'src> VmStore<'src> {
         Some(val)
     }
 
+    /// Zero-copy lookup of a string [`ValueHandle`] key in object slot `obj_slot`.
+    pub fn get_object_field_handle(
+        &mut self,
+        obj_slot: u32,
+        key: ValueHandle,
+    ) -> Option<ValueHandle> {
+        let (bufs, sc, sid, seed) = (
+            &self.buffers,
+            &self.active_scratch,
+            self.active_scratch_id,
+            self.arena.hash_seed(),
+        );
+        let (shared, before, after, val) = {
+            let slot = self.arena.slot_mut(obj_slot)?;
+            let ASK::Object(obj) = &mut slot.kind else {
+                return None;
+            };
+            let key_bytes = resolve_handle_bytes(bufs, sc, sid, &key);
+            let before = obj.estimated_bytes();
+            let pos = obj.lookup_or_index(key_bytes, seed, |b, o, l| {
+                resolve_span(bufs, sc, sid, b, o, l).unwrap_or(&[])
+            });
+            (
+                (slot.flags & ARENA_FLAG_SHARED) != 0,
+                before,
+                obj.estimated_bytes(),
+                pos.map(|p| obj.entries[p].1),
+            )
+        };
+        if after != before {
+            self.arena.note_bytes_delta(before, after);
+        }
+        let val = val?;
+        if shared {
+            self.arena.mark_shared(val);
+        }
+        Some(val)
+    }
+
     #[inline]
     pub(crate) fn get_array_elem(&mut self, arr_slot: u32, idx: usize) -> Option<VH> {
         let (shared, val) = {
@@ -1893,6 +1937,18 @@ impl<'src> VmStore<'src> {
 
     pub(crate) fn remove_object_field_bytes(&mut self, obj_slot: u32, kb: &[u8]) -> VH {
         self.mutate_object(obj_slot, |obj, bufs, sc, sid, _| {
+            let old = obj.entries.len();
+            obj.entries
+                .retain(|(k, _)| resolve_handle_bytes(bufs, sc, sid, k) != kb);
+            if obj.entries.len() != old {
+                obj.invalidate_index();
+            }
+        })
+    }
+
+    pub(crate) fn remove_object_field_handle(&mut self, obj_slot: u32, key: VH) -> VH {
+        self.mutate_object(obj_slot, |obj, bufs, sc, sid, _| {
+            let kb = resolve_handle_bytes(bufs, sc, sid, &key);
             let old = obj.entries.len();
             obj.entries
                 .retain(|(k, _)| resolve_handle_bytes(bufs, sc, sid, k) != kb);
@@ -2056,7 +2112,9 @@ impl<'src> VmStore<'src> {
                     BufferBacking::Owned { buf, offset, len }
                 }
                 BufferBacking::Borrowed([]) => BufferBacking::Borrowed(&[]),
-                BufferBacking::Borrowed(s) => BufferBacking::from_vec(s.to_vec()),
+                BufferBacking::Borrowed(s) => {
+                    BufferBacking::from_vec(s.to_vec(), None).expect("unbounded from_vec")
+                }
             })
             .collect();
         let mut new_chunks = Vec::new();
@@ -2138,7 +2196,8 @@ impl<'src> VmStore<'src> {
                     {
                         let flushed = core::mem::take(&mut new_sc);
                         new_flushed = new_flushed.saturating_add(flushed.len());
-                        new_bufs[sid as usize] = BufferBacking::from_vec(flushed);
+                        new_bufs[sid as usize] =
+                            BufferBacking::from_vec(flushed, None).expect("unbounded from_vec");
                         new_sid = None;
                     }
                     let sid = *new_sid.get_or_insert_with(|| {

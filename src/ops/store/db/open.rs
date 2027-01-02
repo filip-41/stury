@@ -130,7 +130,7 @@ fn replay_wal_segments(
     let (mut pub_seq, mut max_tx, mut last_len) = (ckpt_seq, 0u64, 0u64);
     for (idx, &wid) in wal_ids.iter().enumerate() {
         let (is_last, wname) = (idx + 1 == wal_ids.len(), SegmentKind::Wal.file_name(wid));
-        let scan = scan_block_log_with_mode(
+        let scan = scan_block_log(
             vfs.open_read_only(&wname)?.as_ref(),
             wid,
             allow_torn && is_last,
@@ -576,24 +576,12 @@ impl DbEngine {
         // and reading CURRENT so writers never unlink segments or reuse PendingFree pages visible
         // to this handle.
         let gc_read_lock = if opts.read_only {
-            match acquire_lock_with_timeout(opts.busy_timeout_ms, || {
+            let g = acquire_lock_with_timeout(opts.busy_timeout_ms, || {
                 vfs.try_lock_shared(GC_LOCK_FILE_NAME)
-            }) {
-                Ok(g) => {
-                    dir_names = vfs.read_dir_names()?;
-                    dir_names.sort();
-                    Some(g)
-                }
-                Err(DbError::Io(
-                    IoError::PermissionDenied | IoError::ReadOnlyFilesystem | IoError::NotFound,
-                )) if !dir_names.iter().any(|n| n == GC_LOCK_FILE_NAME) => {
-                    // Read-only mount/directory of a database created before GC.lock existed.
-                    // Without GC.lock, an external concurrent writer cannot be prevented from
-                    // unlinking segments or reclaiming PendingFree pages.
-                    None
-                }
-                Err(e) => return Err(e),
-            }
+            })?;
+            dir_names = vfs.read_dir_names()?;
+            dir_names.sort();
+            Some(g)
         } else {
             None
         };
@@ -724,15 +712,6 @@ impl DbEngine {
             })?;
         }
         Ok(eng)
-    }
-
-    /// Opens an existing `.dbsty/` database strictly read-only, holding a shared `GC.lock`.
-    pub fn open_read_only(
-        vfs: Arc<dyn StoreVfs>,
-        mut opts: DbOptions,
-    ) -> Result<Arc<Self>, DbError> {
-        (opts.read_only, opts.create_if_missing) = (true, false);
-        Self::open(vfs, opts)
     }
 
     /// Re-reads `CURRENT` and replays new manifest/WAL/segment state on a read-only handle under
@@ -962,12 +941,12 @@ impl DbEngine {
         )?;
         let verify_budget = StripeCacheBudget::new(0);
         let (sty_readers, _) = open_live_segments(vfs, &cat, true, &verify_budget)?;
-        if roots.pages[1] != 0 {
+        if roots.pages[PageDomain::Pk.root_index()] != 0 {
             for (mk, val) in scan_prefix_in(
                 idx_ro.as_ref(),
                 slot.page_size_exp,
                 PageDomain::Pk,
-                roots.root(1),
+                roots.root(PageDomain::Pk.root_index()),
                 &[],
             )? {
                 let (uk, _) = split_mvcc_key(&mk)?;
@@ -996,12 +975,12 @@ impl DbEngine {
                 }
             }
         }
-        if roots.pages[2] != 0 {
+        if roots.pages[PageDomain::SecIdx.root_index()] != 0 {
             for (mk, val) in scan_prefix_in(
                 idx_ro.as_ref(),
                 slot.page_size_exp,
                 PageDomain::SecIdx,
-                roots.root(2),
+                roots.root(PageDomain::SecIdx.root_index()),
                 &[],
             )? {
                 ensure!(

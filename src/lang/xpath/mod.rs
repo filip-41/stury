@@ -53,13 +53,8 @@ impl Default for XPathOptions {
     }
 }
 
-/// Compiles a W3C XPath 1.0 expression with default options into a [`NavPlan`].
-pub fn compile(src: &str) -> Result<NavPlan, CompileError> {
-    compile_with_options(src, &XPathOptions::default())
-}
-
 /// Compiles a W3C XPath 1.0 expression with explicit namespace bindings and depth options.
-pub fn compile_with_options(src: &str, opts: &XPathOptions) -> Result<NavPlan, CompileError> {
+pub fn compile(src: &str, opts: &XPathOptions) -> Result<NavPlan, CompileError> {
     let (tokens, embed_count) = tokenize_with_depth(src, opts.max_depth)?;
     if tokens.is_empty() {
         return Err(syn(0, "empty XPath"));
@@ -849,7 +844,8 @@ mod tests {
 
     #[test]
     fn xpath_folds_position_independent_descendant_and_lowers_attr_eq() {
-        let plan = compile(r#"//section[@tier="gold"]//item[@status="error"]/title"#).unwrap();
+        let c = |s: &str| compile(s, &XPathOptions::default());
+        let plan = c(r#"//section[@tier="gold"]//item[@status="error"]/title"#).unwrap();
         assert!(!plan.ops.iter().any(|op| matches!(
             op,
             NavOp::Step {
@@ -878,7 +874,7 @@ mod tests {
             "//item[~sq(position()){.} = 1]",
             "//item[~sq(last()){.} = 1]",
         ] {
-            let p = compile(q).unwrap();
+            let p = c(q).unwrap();
             assert!(
                 matches!(
                     p.ops.get(1),
@@ -894,35 +890,36 @@ mod tests {
 
     #[test]
     fn xpath_embed_operators_namespace_and_depth_limit() {
+        let c = |s: &str| compile(s, &XPathOptions::default());
         for q in ["~sq{.x} and ~sq{.y}", "~sq{.x} * 2", "~sq{.x} div 2"] {
-            assert!(compile(q).is_ok(), "expected valid XPath for {q}");
+            assert!(c(q).is_ok(), "expected valid XPath for {q}");
         }
 
-        assert!(compile("namespace::a:b").is_err());
-        assert!(compile("namespace::a:*").is_err());
-        assert!(compile("namespace::xml:foo").is_ok());
-        assert!(compile("namespace::foo").is_ok());
-        assert!(compile("namespace::*").is_ok());
+        assert!(c("namespace::a:b").is_err());
+        assert!(c("namespace::a:*").is_err());
+        assert!(c("namespace::xml:foo").is_ok());
+        assert!(c("namespace::foo").is_ok());
+        assert!(c("namespace::*").is_ok());
 
         let mut chain = String::from("//a[1");
         for _ in 0..50_000 {
             chain.push_str("+1");
         }
         chain.push(']');
-        let err = compile(&chain).expect_err("50k chain must hit depth limit");
+        let err = c(&chain).expect_err("50k chain must hit depth limit");
         assert_eq!(err.kind, CompileErrorKind::Depth);
 
         let nested_neg = format!("{}({}(1))", "-".repeat(127), "-".repeat(126));
-        let err = compile(&nested_neg).expect_err("nested unary negations must hit depth limit");
+        let err = c(&nested_neg).expect_err("nested unary negations must hit depth limit");
         assert_eq!(err.kind, CompileErrorKind::Depth);
 
         // Unbound prefix error offset points at `a:b`, not the next token.
         for (src, want_off) in [("namespace::a:b", "namespace::".len()), ("//a:b/c", 2)] {
-            assert_eq!(compile(src).expect_err(src).offset, want_off, "{src}");
+            assert_eq!(c(src).expect_err(src).offset, want_off, "{src}");
         }
 
         // `parse_unary` restores depth across sibling operands.
-        assert!(compile(&format!("{}1 + {}1", "-".repeat(100), "-".repeat(100))).is_ok());
+        assert!(c(&format!("{}1 + {}1", "-".repeat(100), "-".repeat(100))).is_ok());
 
         // `self.depth + neg_count` carries into later `|` union branches (both parenthesized and
         // direct inside `parse_unary`'s `|` loop).
@@ -932,7 +929,7 @@ mod tests {
             format!("{negs}a | {lp}b{rp}"),
         ] {
             assert_eq!(
-                compile(&src).expect_err(&src).kind,
+                c(&src).expect_err(&src).kind,
                 CompileErrorKind::Depth,
                 "{src}"
             );

@@ -1,4 +1,4 @@
-//! TOML 1.0/1.1 lexical validation, scalar decoding (strings, numbers, RFC 3339 datetimes),
+//! TOML 1.1 lexical validation, scalar decoding (strings, numbers, RFC 3339 datetimes),
 //! and style-preserving formatting helpers (`no_std + alloc`, `#![forbid(unsafe_code)]`).
 
 #![forbid(unsafe_code)]
@@ -19,7 +19,7 @@ use crate::model::datetime::{days_from_civil_i64, days_in_month, parse_ascii_u32
 use crate::model::facts::FactStyle;
 use crate::model::write::write_f64_display_bytes;
 
-use super::{TF_MULTILINE, TomlSpec};
+use super::TF_MULTILINE;
 
 /// Decoded TOML numeric literal.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -96,10 +96,10 @@ pub(crate) fn validate_comment_bytes(b: &[u8]) -> Result<(), EE> {
 }
 
 /// Decodes a TOML key token (bare key, single-quoted key, or double-quoted key).
-pub(super) fn decode_toml_key(raw: &[u8], spec: TomlSpec) -> Result<Cow<'_, str>, EE> {
+pub(super) fn decode_toml_key(raw: &[u8]) -> Result<Cow<'_, str>, EE> {
     match raw.first() {
         None => Err(EE::SyntaxError),
-        Some(b'"' | b'\'') => decode_toml_string(raw, spec),
+        Some(b'"' | b'\'') => decode_toml_string(raw),
         Some(_) => {
             let s = core::str::from_utf8(raw).map_err(|_| EE::SyntaxError)?;
             is_valid_bare_key(s)
@@ -110,8 +110,8 @@ pub(super) fn decode_toml_key(raw: &[u8], spec: TomlSpec) -> Result<Cow<'_, str>
 }
 
 /// Parses an entire slice as a TOML RFC 3339 date, time, or datetime.
-pub fn parse_toml_datetime(raw: &[u8], spec: TomlSpec) -> Result<TomlDateTime, EE> {
-    let (end, dt) = scan_toml_datetime(raw, 0, spec)?;
+pub fn parse_toml_datetime(raw: &[u8]) -> Result<TomlDateTime, EE> {
+    let (end, dt) = scan_toml_datetime(raw, 0)?;
     (end == raw.len()).then_some(dt).ok_or(EE::SyntaxError)
 }
 
@@ -187,7 +187,6 @@ pub(crate) fn scan_toml_string(
     start: usize,
     lit: bool,
     multi: bool,
-    spec: TomlSpec,
 ) -> Result<usize, EE> {
     let q = if lit { b'\'' } else { b'"' };
     let mut i = start + if multi { 3 } else { 1 };
@@ -209,7 +208,7 @@ pub(crate) fn scan_toml_string(
             i = if multi && let Some(n) = skip_le_bs(src, i, true)? {
                 n
             } else {
-                decode_esc(src, i, spec)?.1
+                decode_esc(src, i)?.1
             };
         } else if multi && b == b'\n' {
             i += 1;
@@ -249,7 +248,7 @@ fn skip_le_bs(src: &[u8], i: usize, strict_cr: bool) -> Result<Option<usize>, EE
     Ok(Some(j))
 }
 
-fn decode_esc(body: &[u8], i: usize, spec: TomlSpec) -> Result<(char, usize), EE> {
+fn decode_esc(body: &[u8], i: usize) -> Result<(char, usize), EE> {
     match *body.get(i + 1).ok_or(EE::SyntaxError)? {
         b'b' => Ok(('\u{0008}', i + 2)),
         b't' => Ok(('\t', i + 2)),
@@ -258,8 +257,8 @@ fn decode_esc(body: &[u8], i: usize, spec: TomlSpec) -> Result<(char, usize), EE
         b'r' => Ok(('\r', i + 2)),
         b'"' => Ok(('"', i + 2)),
         b'\\' => Ok(('\\', i + 2)),
-        b'e' if spec.is_v11() => Ok(('\u{001B}', i + 2)),
-        b'x' if spec.is_v11() => Ok((parse_hex_scalar(body, i + 2, 2)?, i + 4)),
+        b'e' => Ok(('\u{001B}', i + 2)),
+        b'x' => Ok((parse_hex_scalar(body, i + 2, 2)?, i + 4)),
         b'u' => Ok((parse_hex_scalar(body, i + 2, 4)?, i + 6)),
         b'U' => Ok((parse_hex_scalar(body, i + 2, 8)?, i + 10)),
         _ => Err(EE::SyntaxError),
@@ -267,7 +266,7 @@ fn decode_esc(body: &[u8], i: usize, spec: TomlSpec) -> Result<(char, usize), EE
 }
 
 /// Decodes a validated TOML string literal token into UTF-8.
-pub(super) fn decode_toml_string(raw: &[u8], spec: TomlSpec) -> Result<Cow<'_, str>, EE> {
+pub(super) fn decode_toml_string(raw: &[u8]) -> Result<Cow<'_, str>, EE> {
     fn strip_eol(b: &[u8]) -> &[u8] {
         b.strip_prefix(b"\r\n")
             .or_else(|| b.strip_prefix(b"\n"))
@@ -296,7 +295,7 @@ pub(super) fn decode_toml_string(raw: &[u8], spec: TomlSpec) -> Result<Cow<'_, s
                 i = n;
                 continue;
             }
-            let (ch, n) = decode_esc(body, i, spec)?;
+            let (ch, n) = decode_esc(body, i)?;
             out.push(ch);
             i = n;
         } else {
@@ -464,11 +463,7 @@ fn parse_radix(digits: &[u8], base: u64) -> Result<u64, EE> {
 }
 
 /// Scans a TOML RFC 3339 date, time, or datetime starting at `src[start]`.
-pub(crate) fn scan_toml_datetime(
-    src: &[u8],
-    start: usize,
-    spec: TomlSpec,
-) -> Result<(usize, TomlDateTime), EE> {
+pub(crate) fn scan_toml_datetime(src: &[u8], start: usize) -> Result<(usize, TomlDateTime), EE> {
     let rem = &src[start..];
     let term = |e: usize| {
         (e >= src.len() || is_value_terminator(src[e]))
@@ -476,7 +471,7 @@ pub(crate) fn scan_toml_datetime(
             .ok_or(EE::SyntaxError)
     };
     if rem.len() >= 5 && rem[2] == b':' {
-        let e = start + parse_time(rem, spec)?.0;
+        let e = start + parse_time(rem)?.0;
         term(e)?;
         return Ok((
             e,
@@ -518,7 +513,7 @@ pub(crate) fn scan_toml_datetime(
         ));
     }
     pos += 1;
-    let (tl, h, mi, s, ns, digs) = parse_time(&rem[pos..], spec)?;
+    let (tl, h, mi, s, ns, digs) = parse_time(&rem[pos..])?;
     pos += tl;
     let off = match rem.get(pos) {
         Some(b'Z' | b'z') => {
@@ -587,7 +582,7 @@ pub(crate) fn scan_toml_datetime(
     ))
 }
 
-fn parse_time(rem: &[u8], spec: TomlSpec) -> Result<(usize, u32, u32, u32, u32, usize), EE> {
+fn parse_time(rem: &[u8]) -> Result<(usize, u32, u32, u32, u32, usize), EE> {
     if rem.len() < 5 || rem[2] != b':' {
         return Err(EE::SyntaxError);
     }
@@ -622,10 +617,8 @@ fn parse_time(rem: &[u8], spec: TomlSpec) -> Result<(usize, u32, u32, u32, u32, 
             }
         }
         sv
-    } else if spec.is_v11() {
-        0
     } else {
-        return Err(EE::SyntaxError);
+        0
     };
     Ok((pos, h, mi, s, ns, digs))
 }

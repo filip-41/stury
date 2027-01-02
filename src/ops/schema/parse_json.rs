@@ -79,11 +79,12 @@ fn follow_lit_path<'a>(mut cur: &'a SchemaLiteral, path: &[usize]) -> &'a Schema
     cur
 }
 fn parse_json_ast(src: &[u8], max_depth: usize) -> Result<Arc<SchemaLiteral>, SchemaError> {
-    let tape = json::build(src).map_err(|e| SchemaError::Syntax {
-        dialect: SchemaDialect::JsonDraft202012,
-        offset: usize::try_from(e.offset).unwrap_or(usize::MAX),
-        message: format!("{e}"),
-    })?;
+    let tape =
+        json::build(src, json::ParseOptions::default()).map_err(|e| SchemaError::Syntax {
+            dialect: SchemaDialect::JsonDraft202012,
+            offset: usize::try_from(e.offset).unwrap_or(usize::MAX),
+            message: format!("{e}"),
+        })?;
     if tape.nodes().is_empty() {
         return Err(SchemaError::Syntax {
             dialect: SchemaDialect::JsonDraft202012,
@@ -199,13 +200,24 @@ pub fn parse_json_schema(
     opts: &SchemaLoadOptions,
     resolver: &dyn SchemaResolver,
 ) -> Result<SchemaDoc, SchemaError> {
+    parse_json_schema_with_default(src, SchemaDialect::JsonDraft202012, opts, resolver)
+}
+
+pub(super) fn parse_json_schema_with_default(
+    src: &[u8],
+    default_dialect: SchemaDialect,
+    opts: &SchemaLoadOptions,
+    resolver: &dyn SchemaResolver,
+) -> Result<SchemaDoc, SchemaError> {
     let root_val = parse_json_ast(src, opts.max_depth)?;
     let base_uri = opts
         .base_uri
         .clone()
         .unwrap_or_else(|| String::from(DEFAULT_BASE_URI));
+    let pinned = opts.dialect.filter(|d| d.is_json());
+    let default_dialect = pinned.unwrap_or(default_dialect);
     let mut loader = JsonSchemaLoader {
-        doc: SchemaDoc::new(opts.dialect.unwrap_or(SchemaDialect::JsonDraft202012)),
+        doc: SchemaDoc::new(default_dialect),
         opts,
         resolver,
         loaded_docs: Vec::new(),
@@ -216,14 +228,13 @@ pub fn parse_json_schema(
         indexed_count: 0,
         cur_path: Vec::new(),
     };
-    let default_dialect = opts.dialect.unwrap_or(SchemaDialect::JsonDraft202012);
     let (detected_dialect, vocab, _) = loader.resolve_schema_header(
         &root_val,
         &base_uri,
         default_dialect,
         VocabSet::ALL_STANDARD,
     )?;
-    let dialect = opts.dialect.unwrap_or(detected_dialect);
+    let dialect = pinned.unwrap_or(detected_dialect);
     let assert_format = compute_assert_format(dialect, vocab, &root_val, opts);
     loader.doc.dialect = dialect;
     let (root_doc_idx, root_local_idx) =
@@ -523,9 +534,11 @@ impl JsonSchemaLoader<'_> {
             pointer: String::from(pointer),
             path: self.cur_path.clone(),
         });
-        self.loaded_docs[ctx.doc_idx]
-            .by_pointer
-            .insert(String::from(pointer), local_idx);
+        if is_schema_pos {
+            self.loaded_docs[ctx.doc_idx]
+                .by_pointer
+                .insert(String::from(pointer), local_idx);
+        }
         for a in static_ancs {
             self.resource_meta[ctx.res_id as usize]
                 .static_anchors
@@ -1536,12 +1549,6 @@ mod tests {
     use super::*;
     use crate::ops::schema::{Constraint, EmptyResolver, ExecTier, MapResolver};
 
-    fn prop_id(doc: &SchemaDoc, obj: &ObjectSpec, k: &str) -> SchemaNodeId {
-        obj.find_prop(doc.symbols.lookup(k).unwrap())
-            .unwrap()
-            .schema
-    }
-
     #[test]
     fn draft04_lexical_int_boolean_exclusive_and_ref_ignores_siblings() {
         let doc = tu::json_doc(br##"{"$schema":"http://json-schema.org/draft-04/schema#","definitions":{"posInt":{"type":"integer","minimum":0,"exclusiveMinimum":true}},"$ref":"#/definitions/posInt","maximum":5}"##);
@@ -1568,10 +1575,10 @@ mod tests {
         };
         assert_eq!((obj.dep_required.len(), obj.dep_schemas.len()), (1, 1));
         assert_eq!(
-            doc.node(prop_id(&doc, obj, "count")).unwrap().types,
+            doc.node(tu::prop_id(&doc, obj, "count")).unwrap().types,
             SchemaType::SEMANTIC_INT
         );
-        let Constraint::Array(arr) = doc.constraint(prop_id(&doc, obj, "pair")) else {
+        let Constraint::Array(arr) = doc.constraint(tu::prop_id(&doc, obj, "pair")) else {
             panic!("expected Array");
         };
         assert_eq!(doc.prefix_items(arr).len(), 2);
@@ -1662,8 +1669,8 @@ mod tests {
             panic!("expected Object");
         };
         let (Constraint::StaticRef { target: t1, .. }, Constraint::StaticRef { target: t2, .. }) = (
-            doc.constraint(prop_id(&doc, obj, "via_retrieval")),
-            doc.constraint(prop_id(&doc, obj, "via_canonical")),
+            doc.constraint(tu::prop_id(&doc, obj, "via_retrieval")),
+            doc.constraint(tu::prop_id(&doc, obj, "via_canonical")),
         ) else {
             panic!("expected StaticRef");
         };
@@ -1679,8 +1686,8 @@ mod tests {
         let Constraint::Object(obj) = doc.constraint(doc.root) else {
             panic!("expected Object");
         };
-        assert_eq!(doc.deref_static(prop_id(&doc, obj, "a")), d_dyn);
-        assert_eq!(doc.deref_static(prop_id(&doc, obj, "b")), d_dyn);
+        assert_eq!(doc.deref_static(tu::prop_id(&doc, obj, "a")), d_dyn);
+        assert_eq!(doc.deref_static(tu::prop_id(&doc, obj, "b")), d_dyn);
         assert_eq!(doc.node_tier(doc.root), ExecTier::Tier3Dynamic);
     }
 
@@ -1692,7 +1699,7 @@ mod tests {
             panic!("expected Object");
         };
         assert!(obj.property_names.is_some() && obj.dep_required.len() == 1);
-        let Constraint::String(ss) = doc.constraint(prop_id(&doc, obj, "email")) else {
+        let Constraint::String(ss) = doc.constraint(tu::prop_id(&doc, obj, "email")) else {
             panic!("expected String");
         };
         assert!(
@@ -1717,7 +1724,7 @@ mod tests {
             panic!("expected Object");
         };
         assert!(matches!(
-            doc.constraint(prop_id(&doc, obj, "num")),
+            doc.constraint(tu::prop_id(&doc, obj, "num")),
             Constraint::True
         ));
     }

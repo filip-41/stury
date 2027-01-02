@@ -15,7 +15,7 @@ use std::process;
 use stury::formats::json::parse;
 use stury::model::{
     DemandSink, NodeKind, NodeRole, ParseError, ParseErrorKind, SinkAction, node_flags,
-    unescape_json_string,
+    unescape_json_string_append,
 };
 
 /// Byte range of a matched top-level JSON value.
@@ -80,7 +80,8 @@ impl DemandSink for FindFirstKeySink<'_> {
                 self.matched_key = if (flags & node_flags::NEEDS_DECODE) == 0 {
                     raw == self.key
                 } else {
-                    if unescape_json_string(raw, &mut self.decode_buf).is_err() {
+                    self.decode_buf.clear();
+                    if unescape_json_string_append(raw, &mut self.decode_buf).is_err() {
                         self.oom = true;
                         return ((), SinkAction::Abort);
                     }
@@ -133,7 +134,11 @@ impl DemandSink for FindFirstKeySink<'_> {
 
 fn find_first_key(src: &[u8], key: &[u8]) -> Result<Option<FoundSpan>, ParseError> {
     let mut sink = FindFirstKeySink::new(src, key);
-    match parse(src, &mut sink) {
+    match parse(
+        src,
+        &mut sink,
+        stury::formats::json::ParseOptions::default(),
+    ) {
         Ok(_) => Ok(sink.found),
         Err(e) if e.kind == ParseErrorKind::SinkAborted && sink.oom => {
             Err(ParseError::from_u64(e.offset, ParseErrorKind::OutOfMemory))
@@ -167,7 +172,7 @@ fn main() {
             let raw = &data[span.lo as usize..span.end as usize];
             if span.kind == NodeKind::String && (span.flags & node_flags::NEEDS_DECODE) != 0 {
                 let mut decoded = Vec::new();
-                unescape_json_string(raw, &mut decoded).expect("valid JSON string");
+                unescape_json_string_append(raw, &mut decoded).expect("valid JSON string");
                 println!(
                     "found {:?} at {}..{}: {}",
                     span.kind,

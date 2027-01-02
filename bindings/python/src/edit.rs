@@ -108,14 +108,8 @@ pymethods_with_ctx!(closeable EditSession {
         );
         py.detach(move || {
             self.with_session(|sess| {
-                fn ins_member(
-                    sess: &mut stury::EditSession,
-                    path: &[OwnedStep],
-                    pos: Position,
-                    k: String,
-                    spec_val: &stury::ValueSpec,
-                ) -> Result<(), stury::EditError> {
-                    with_owned_pointer_retry(path, |steps| {
+                if let Some(k) = key_owned {
+                    return with_owned_pointer_retry(&owned, |steps| {
                         sess.insert(
                             EditTarget::Path(steps),
                             pos,
@@ -126,29 +120,17 @@ pymethods_with_ctx!(closeable EditSession {
                         )
                     })
                     .map(|_| ())
+                    .map_err(edit_err);
                 }
-                if let Some(k) = key_owned {
-                    return ins_member(sess, &owned, pos, k, &spec_val).map_err(edit_err);
-                }
-                match with_owned_pointer_retry(&owned, |steps| {
+                with_owned_pointer_retry(&owned, |steps| {
                     sess.insert(
                         EditTarget::Path(steps),
                         pos,
                         InsertSpec::Item(spec_val.clone()),
                     )
-                }) {
-                    Ok(_) => Ok(()),
-                    Err(err) if index.is_none() && !owned.is_empty() => {
-                        let (parent, last) = owned.split_at(owned.len() - 1);
-                        let k = match &last[0] {
-                            OwnedStep::Key(k) => k.clone(),
-                            OwnedStep::Index(i) => i.to_string(),
-                        };
-                        ins_member(sess, parent, Position::Last, k, &spec_val)
-                            .map_err(|_| edit_err(err))
-                    }
-                    Err(err) => Err(edit_err(err)),
-                }
+                })
+                .map(|_| ())
+                .map_err(edit_err)
             })
         })
     }

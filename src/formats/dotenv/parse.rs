@@ -204,13 +204,8 @@ pub fn expand_dotenv_vars(
     String::from_utf8(out).unwrap_or_default()
 }
 
-/// Parses `src` into a lossless Dotenv [`CstTree`] with default options.
-pub fn parse_dotenv_cst(src: SourceBuf) -> Result<CstTree, EE> {
-    parse_dotenv_cst_with_options(src, DotenvOptions::default())
-}
-
 /// Parses `src` into a lossless Dotenv [`CstTree`] under `opts`.
-pub fn parse_dotenv_cst_with_options(src: SourceBuf, opts: DotenvOptions) -> Result<CstTree, EE> {
+pub fn parse_dotenv_cst(src: SourceBuf, opts: DotenvOptions) -> Result<CstTree, EE> {
     parse_dotenv_cst_with_options_offset(src, opts).map_err(|(e, _)| e)
 }
 
@@ -465,15 +460,8 @@ fn parse_dotenv_direct<'a, const VALIDATE_ONLY: bool>(
     .map(Some)
 }
 
-/// Projects a [`TreeTape`], optional [`TreeFacts`], and provenance map from a Dotenv [`CstTree`].
-pub fn project_dotenv_tape(
-    tree: &CstTree,
-) -> Result<(TreeTape<'_>, Option<TreeFacts>, Vec<TapeProvenance>), EE> {
-    project_dotenv_tape_with_options(tree, DotenvOptions::default())
-}
-
 /// Projects a [`TreeTape`], optional [`TreeFacts`], and provenance map from a Dotenv [`CstTree`] under `opts`.
-pub fn project_dotenv_tape_with_options(
+pub fn project_dotenv_tape(
     tree: &CstTree,
     opts: DotenvOptions,
 ) -> Result<(TreeTape<'_>, Option<TreeFacts>, Vec<TapeProvenance>), EE> {

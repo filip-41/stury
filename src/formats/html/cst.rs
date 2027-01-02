@@ -259,16 +259,22 @@ impl CstEditDriver for HtmlCstAdapter {
     }
 
     fn validate_bytes(&self, bytes: &[u8]) -> Result<(), EditError> {
-        parse_html(bytes).map(|_| ()).map_err(map_html_err)
+        parse_html(bytes, &super::HtmlParseOptions::default())
+            .map(|_| ())
+            .map_err(map_html_err)
     }
 
     fn project_tape<'t>(
         &self,
         tree: &'t CstTree,
     ) -> Result<(TreeTape<'t>, Option<TreeFacts>, Vec<TapeProvenance>), EditError> {
-        let (tape, facts) = parse_html(tree.source().as_bytes()).map_err(map_html_err)?;
-        let prov = build_html_tape_provenance(&tape, tree);
-        Ok((tape, facts, prov))
+        let doc = parse_html(
+            tree.source().as_bytes(),
+            &super::HtmlParseOptions::default(),
+        )
+        .map_err(map_html_err)?;
+        let prov = build_html_tape_provenance(&doc.tape, tree);
+        Ok((doc.tape, doc.facts, prov))
     }
 
     fn root_value_node(&self, tree: &CstTree) -> Option<NodeId> {

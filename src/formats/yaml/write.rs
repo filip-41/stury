@@ -19,9 +19,9 @@ use crate::model::write::{
 use crate::model::{DocElemRoots, MarkupField, Node, NodeKind, NodeRole, TreeTape, node_flags};
 
 use super::cst::{
-    QuotingPolicy, ScalarFmtCtx, YamlScalarStyle, format_double_quoted, format_yaml_string_ctx,
-    is_valid_yaml_anchor_str, is_valid_yaml_comment_str, is_valid_yaml_tag,
-    needs_quoting_for_schema, write_yaml_f64_bytes,
+    QuotingPolicy, ScalarFmtCtx, YamlScalarStyle, format_double_quoted_into,
+    format_yaml_string_ctx_into, is_valid_yaml_anchor_str, is_valid_yaml_comment_str,
+    is_valid_yaml_tag, needs_quoting_for_schema, write_yaml_f64_bytes,
 };
 
 #[cfg(feature = "__columnar")]
@@ -63,8 +63,6 @@ pub struct YamlWriteOptions {
     /// Emit an explicit `---` document start marker before the first document as well as
     /// subsequent documents (multi-doc streams always separate documents with `---`).
     pub explicit_doc_start: bool,
-    /// Policy for semantic facts outside YAML's native [`FactMask`].
-    pub facts_policy: FactsPolicy,
 }
 
 impl Default for YamlWriteOptions {
@@ -75,17 +73,15 @@ impl Default for YamlWriteOptions {
             quoting: QuotingPolicy::Yaml11Safe,
             schema: YamlSchema::Core,
             explicit_doc_start: false,
-            facts_policy: FactsPolicy::Drop,
         }
     }
 }
 
-impl YamlWriteOptions {
-    fn from_base(base: WriteOptions) -> Self {
-        let facts_policy = base.facts_policy;
+impl From<WriteOptions> for YamlWriteOptions {
+    #[inline]
+    fn from(base: WriteOptions) -> Self {
         Self {
             base,
-            facts_policy,
             ..Default::default()
         }
     }
@@ -244,8 +240,8 @@ impl<'a, 'b> YamlSink<'a, 'b> {
             return Err(WriteError::UnsupportedValue("invalid UTF-8 string in YAML"));
         };
         if self.cfg.ascii && !s.is_ascii() {
-            let dq = format_double_quoted(s, true);
-            return self.push_bytes(&dq);
+            format_double_quoted_into(s, true, &mut self.inner.buf);
+            return self.inner.flush_if_full();
         }
         let eff = (!flow && !is_key && preferred.is_none() && s.contains('\n'))
             .then_some(YamlScalarStyle::Literal)
@@ -255,7 +251,8 @@ impl<'a, 'b> YamlSink<'a, 'b> {
         {
             return self.push_bytes(bytes);
         }
-        let fmt = format_yaml_string_ctx(
+        let start = self.inner.buf.len();
+        format_yaml_string_ctx_into(
             s,
             eff,
             is_key,
@@ -266,12 +263,12 @@ impl<'a, 'b> YamlSink<'a, 'b> {
                 indent_step: self.cfg.indent_step,
                 nl: b"\n",
             },
-        )
-        .2;
-        if fmt.starts_with(b"|") {
-            return self.push_bytes(fmt.strip_suffix(b"\n").unwrap_or(&fmt));
+            &mut self.inner.buf,
+        );
+        if self.inner.buf[start..].starts_with(b"|") && self.inner.buf.ends_with(b"\n") {
+            self.inner.buf.pop();
         }
-        self.push_bytes(&fmt)
+        self.inner.flush_if_full()
     }
 
     fn emit_key_str(&mut self, bytes: &[u8], flow: bool, indent: usize) -> Result<(), WriteError> {
@@ -960,13 +957,8 @@ pub struct YamlWriter {
 }
 
 impl YamlWriter {
-    /// Creates a new [`YamlWriter`] from shared [`WriteOptions`].
-    pub fn new(opts: WriteOptions) -> Result<Self, WriteError> {
-        Self::with_options(YamlWriteOptions::from_base(opts))
-    }
-
-    /// Creates a new [`YamlWriter`] with full [`YamlWriteOptions`].
-    pub fn with_options(opts: YamlWriteOptions) -> Result<Self, WriteError> {
+    /// Creates a new [`YamlWriter`] with [`YamlWriteOptions`].
+    pub fn new(opts: YamlWriteOptions) -> Result<Self, WriteError> {
         validate_yaml_opts(&opts.base)?;
         Ok(Self {
             opts,
@@ -1020,7 +1012,7 @@ impl FormatWriter for YamlWriter {
         if self.opts.base.compact && present.contains(FactMask::COMMENT) {
             dropped.insert(FactMask::COMMENT);
         }
-        let policy = self.opts.facts_policy;
+        let policy = self.opts.base.facts_policy;
         check_facts_policy(
             policy,
             dropped,
@@ -1085,13 +1077,8 @@ pub struct YamlBatchWriter {
 
 #[cfg(feature = "__columnar")]
 impl YamlBatchWriter {
-    /// Creates a new [`YamlBatchWriter`] from shared [`WriteOptions`].
-    pub fn new(opts: WriteOptions) -> Result<Self, WriteError> {
-        Self::with_options(YamlWriteOptions::from_base(opts))
-    }
-
-    /// Creates a new [`YamlBatchWriter`] with full [`YamlWriteOptions`].
-    pub fn with_options(opts: YamlWriteOptions) -> Result<Self, WriteError> {
+    /// Creates a new [`YamlBatchWriter`] with [`YamlWriteOptions`].
+    pub fn new(opts: YamlWriteOptions) -> Result<Self, WriteError> {
         validate_yaml_opts(&opts.base)?;
         Ok(Self {
             opts,
@@ -1241,7 +1228,7 @@ mod tests {
         }
         facts.finalize();
         let mut out = Vec::new();
-        let mut w = YamlWriter::new(WriteOptions::default()).unwrap();
+        let mut w = YamlWriter::new(WriteOptions::default().into()).unwrap();
         let rep = w.write_tree(tape, Some(&facts), &mut out)?;
         w.finish(&mut out)?;
         Ok((out, rep))

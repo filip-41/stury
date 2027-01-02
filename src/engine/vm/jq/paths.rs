@@ -6,7 +6,7 @@ use alloc::{vec, vec::Vec};
 
 use crate::model::NodeKind as NK;
 
-use super::super::exec::unbox_primitive;
+use super::super::exec::{lookup_field_handle, unbox_primitive};
 use super::super::jq_math::handle_as_f64;
 use super::super::store::{MAX_JSON_DEPTH, TapeView, VmStore, tape_next_sibling};
 use super::super::value::{ArenaSlotKind as ASK, ValueHandle as VH, ValueTag as VT};
@@ -18,6 +18,22 @@ use super::{
 };
 
 const SLICE_INT_ERR: &str = "Array/string slice indices must be integers";
+
+#[inline]
+pub(crate) fn resolve_set_array_idx(raw_idx: i64, len: usize) -> Result<usize, &'static str> {
+    let adj = if raw_idx < 0 {
+        raw_idx.saturating_add(len as i64)
+    } else {
+        raw_idx
+    };
+    if adj < 0 {
+        return Err("Out of bounds negative array index");
+    }
+    if adj > 1_000_000 {
+        return Err("Array index too large");
+    }
+    Ok(adj as usize)
+}
 
 #[inline]
 fn resolve_array_idx(f: f64, len: usize) -> Option<usize> {
@@ -136,16 +152,7 @@ pub(crate) fn eval_jq_index(
     }
     match ty {
         "object" if matches!(key.tag(), VT::StrInline | VT::StrSpan) => {
-            let kb = store.str_bytes(&key).to_vec();
-            if let Some((tid, nidx)) = target.as_tree_node() {
-                let hit = store.tape_view(tid).and_then(|tv| tv.field_node(nidx, &kb));
-                return Ok(hit.map_or(missing, |vi| store.tree_node_to_handle(tid, vi)));
-            }
-            let tp = promote_container(target, store)?;
-            Ok(tp
-                .arena_slot()
-                .and_then(|s| store.get_object_field(s, &kb))
-                .unwrap_or(missing))
+            Ok(lookup_field_handle(target, key, store).unwrap_or(missing))
         }
         "array" => {
             if let Some(f) = handle_as_f64(key, store) {
@@ -276,12 +283,15 @@ fn require_path_steps(path_h: VH, store: &mut VmStore<'_>) -> Result<Vec<VH>, St
 
 pub(crate) fn eval_getpath(
     target: VH,
-    path_h: VH,
+    steps: &[VH],
     store: &mut VmStore<'_>,
     limits: EvalLimits<'_>,
 ) -> Result<VH, String> {
+    if steps.len() > MAX_JSON_DEPTH {
+        return Err(String::from("Path too deep"));
+    }
     let mut cur = target;
-    for step in require_path_steps(path_h, store)? {
+    for &step in steps {
         cur = eval_jq_index(cur, step, VH::NULL, store, limits)?;
     }
     Ok(cur)
@@ -351,10 +361,7 @@ pub(crate) fn eval_setpath(
                 VT::ArenaObj => cur,
                 _ => return Err(cant_idx("string", store)),
             };
-            let kb = store.str_bytes(&step).to_vec();
-            cur = store
-                .get_object_field(obj.arena_slot().unwrap(), &kb)
-                .unwrap_or(VH::NULL);
+            cur = lookup_field_handle(obj, step, store).unwrap_or(VH::NULL);
             frames.push(StepFrame::Obj(obj, step));
         } else if let Some(f) = handle_as_f64(step, store) {
             if f.is_nan() {
@@ -372,17 +379,11 @@ pub(crate) fn eval_setpath(
                 Some(ASK::Array(v)) => v.len(),
                 _ => 0,
             };
-            let mut idx = libm::floor(f);
-            if idx < 0.0 {
-                idx += len as f64;
-                if idx < 0.0 {
-                    return Err(String::from("Out of bounds negative array index"));
-                }
-            }
-            if idx > 1_000_000.0 {
+            let idx = libm::floor(f);
+            if idx < i64::MIN as f64 || idx > i64::MAX as f64 {
                 return Err(String::from("Array index too large"));
             }
-            let u = idx as usize;
+            let u = resolve_set_array_idx(idx as i64, len).map_err(String::from)?;
             cur = store
                 .get_array_elem(arr.arena_slot().unwrap(), u)
                 .unwrap_or(VH::NULL);
@@ -468,41 +469,51 @@ pub(crate) fn eval_delpaths(
                 VT::Null | VT::Absent => Some(cur_node),
                 VT::ArenaObj => {
                     let shared = store.arena.is_shared(cur_node.arena_slot().unwrap());
-                    let (mut del_keys, mut subs): (Vec<Vec<u8>>, BTreeMap<Vec<u8>, SubRefs>) =
-                        (Vec::new(), BTreeMap::new());
+                    let mut subs: BTreeMap<Vec<u8>, Option<SubRefs>> = BTreeMap::new();
                     for &(p, off) in &cur_refs {
                         let step = unbox_primitive(all_paths[p][off], store);
                         if !matches!(step.tag(), VT::StrInline | VT::StrSpan) {
                             return Err(del_step_err(step, "object", store));
                         }
-                        let kb = store.str_bytes(&step).to_vec();
+                        let kb = store.str_bytes(&step);
                         if off + 1 == all_paths[p].len() {
-                            del_keys.push(kb);
+                            if let Some(slot) = subs.get_mut(kb) {
+                                *slot = None;
+                            } else {
+                                subs.insert(kb.to_vec(), None);
+                            }
+                        } else if let Some(slot) = subs.get_mut(kb) {
+                            if let Some(s) = slot {
+                                s.push((p, off + 1));
+                            }
                         } else {
-                            subs.entry(kb).or_default().push((p, off + 1));
+                            subs.insert(kb.to_vec(), Some(vec![(p, off + 1)]));
                         }
                     }
-                    for k in &del_keys {
-                        subs.remove(k);
-                    }
-                    let raw = match arena_kind(cur_node, store) {
-                        Some(ASK::Object(o)) => o.entries.clone(),
-                        _ => Vec::new(),
+                    let (entries, mut pending) = match arena_kind(cur_node, store) {
+                        Some(ASK::Object(o)) => {
+                            let (mut es, mut pend) =
+                                (Vec::with_capacity(o.entries.len()), Vec::new());
+                            for &(k, v) in &o.entries {
+                                let kb = store.str_bytes(&k);
+                                let sub = match subs.remove(kb) {
+                                    Some(None) => continue,
+                                    Some(Some(s)) => Some(s),
+                                    None => None,
+                                };
+                                if let Some(s) = sub {
+                                    pend.push((es.len(), v, s));
+                                }
+                                es.push((k, v));
+                            }
+                            (es, pend)
+                        }
+                        _ => (Vec::new(), Vec::new()),
                     };
-                    let (mut entries, mut pending) = (Vec::with_capacity(raw.len()), Vec::new());
-                    for (k, v) in raw {
-                        let kb = store.str_bytes(&k);
-                        if del_keys.iter().any(|d| d.as_slice() == kb) {
-                            continue;
-                        }
-                        let sub = subs.remove(kb);
-                        if shared {
+                    if shared {
+                        for &(_, v) in &entries {
                             store.mark_shared(v);
                         }
-                        if let Some(s) = sub {
-                            pending.push((entries.len(), v, s));
-                        }
-                        entries.push((k, v));
                     }
                     if pending.is_empty() {
                         Some(store.alloc_object(entries))

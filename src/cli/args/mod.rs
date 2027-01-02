@@ -8,7 +8,7 @@ mod help;
 mod parse;
 mod validate;
 
-pub(crate) use flags_def::KNOWN_FLAG_NAMES as KNOWN_FLAGS;
+pub(crate) use flags_def::KNOWN_FLAG_NAMES;
 #[cfg(not(target_family = "wasm"))]
 pub(crate) use flags_def::for_each_cli_flag;
 
@@ -16,10 +16,10 @@ use std::fmt::Display;
 
 use stury::formats::xml::XmlMixedMode;
 use stury::formats::yaml::YamlSchema;
-use stury::io::{OutputCodec, StreamEncoding};
+use stury::io::{Compression, TextEncoding};
 use stury::model::format::FormatId;
 use stury::model::write::BinaryFormat;
-use stury::ops::diff::{ConflictStrategy, MergeFavor};
+use stury::ops::diff::ConflictStrategy;
 use stury::ops::schema::SchemaDialect;
 
 use super::diag::CliError;
@@ -41,7 +41,7 @@ pub(crate) enum Shell {
     Elvish,
 }
 
-pub(crate) const SHELL_NAMES: &[&str] = &["bash", "zsh", "fish", "powershell", "elvish"];
+pub(crate) const SHELL_NAMES: &[&str] = &["bash", "zsh", "fish", "pwsh", "elvish"];
 
 impl Shell {
     pub(crate) fn parse(s: &str) -> Option<Self> {
@@ -49,7 +49,7 @@ impl Shell {
             "bash" => Some(Self::Bash),
             "zsh" => Some(Self::Zsh),
             "fish" => Some(Self::Fish),
-            "powershell" | "pwsh" | "ps" => Some(Self::Pwsh),
+            "pwsh" => Some(Self::Pwsh),
             "elvish" => Some(Self::Elvish),
             _ => None,
         }
@@ -128,12 +128,12 @@ pub(crate) enum ReportFormat {
 impl ReportFormat {
     pub(crate) fn parse(s: &str) -> Option<Self> {
         match s.to_ascii_lowercase().as_str() {
-            "lines" | "text" => Some(Self::Lines),
+            "lines" => Some(Self::Lines),
             "json" => Some(Self::Json),
             "sarif" => Some(Self::Sarif),
-            "github" | "github-actions" => Some(Self::Github),
+            "github" => Some(Self::Github),
             "gitlab" => Some(Self::Gitlab),
-            "junit" | "junit-xml" => Some(Self::Junit),
+            "junit" => Some(Self::Junit),
             _ => None,
         }
     }
@@ -160,7 +160,6 @@ pub(crate) struct CliFlagsSet {
     pub(crate) sort_keys: bool,
     pub(crate) ascii: bool,
     pub(crate) facts_policy: bool,
-    pub(crate) sq_shadowing: bool,
     pub(crate) threads: bool,
     pub(crate) max_depth: bool,
     pub(crate) max_memory: bool,
@@ -219,7 +218,6 @@ pub(crate) enum Subcommand {
     Query,
     Validate,
     Edit,
-    Patch,
     Rewrite,
     Fmt,
     Diff,
@@ -245,7 +243,6 @@ impl Subcommand {
         match self {
             Self::Validate => Some(HelpTopic::Validate),
             Self::Edit => Some(HelpTopic::Edit),
-            Self::Patch => Some(HelpTopic::Patch),
             Self::Rewrite => Some(HelpTopic::Rewrite),
             Self::Fmt => Some(HelpTopic::Fmt),
             Self::Diff => Some(HelpTopic::Diff),
@@ -323,8 +320,8 @@ impl QueryLang {
             "sq" => Some(Self::Sq),
             "jq" => Some(Self::Jq),
             "sql" => Some(Self::Sql),
-            "jsonpath" | "jp" => Some(Self::JsonPath),
-            "xpath" | "xp" => Some(Self::XPath),
+            "jsonpath" => Some(Self::JsonPath),
+            "xpath" => Some(Self::XPath),
             "css" => Some(Self::Css),
             "peg" => Some(Self::Peg),
             _ => None,
@@ -395,12 +392,10 @@ pub(crate) struct CliOptions {
     pub(crate) show_version: bool,
     pub(crate) lang: QueryLang,
     pub(crate) explicit_lang: bool,
-    pub(crate) sq_shadowing: stury::lang::sq::ShadowingPolicy,
     pub(crate) filter: Option<String>,
     pub(crate) filter_file: Option<String>,
     pub(crate) files: Vec<String>,
     pub(crate) from: Option<FormatId>,
-    pub(crate) toml_spec: Option<u8>,
     pub(crate) logfmt_mode: Option<stury::formats::logfmt::LogfmtMode>,
     pub(crate) to: Option<OutputFormat>,
     pub(crate) max_width: Option<usize>,
@@ -414,7 +409,7 @@ pub(crate) struct CliOptions {
     pub(crate) out_delimiter: Option<u8>,
     pub(crate) out_no_header: bool,
     pub(crate) crlf: bool,
-    pub(crate) schema_file_refs: Option<bool>,
+    pub(crate) no_file_refs: bool,
     pub(crate) schema_format_assert: Option<bool>,
     pub(crate) emit_merge_patch: bool,
     pub(crate) merge_patch: Option<String>,
@@ -469,7 +464,6 @@ pub(crate) struct CliOptions {
     pub(crate) check: bool,
     pub(crate) delimiter: Option<u8>,
     pub(crate) header: Option<bool>,
-    pub(crate) no_header: bool,
     pub(crate) quote: Option<u8>,
     pub(crate) all_strings: bool,
     pub(crate) comment: Option<u8>,
@@ -483,7 +477,6 @@ pub(crate) struct CliOptions {
     pub(crate) search_limit: Option<usize>,
     pub(crate) search_require_all: bool,
     pub(crate) budget_tokens: Option<usize>,
-    pub(crate) outline_json: bool,
     pub(crate) outline_path_style: Option<stury::ops::outline::PathStyle>,
     pub(crate) atomic: bool,
     pub(crate) verify_schema: Option<String>,
@@ -496,12 +489,11 @@ pub(crate) struct CliOptions {
     pub(crate) schema_dialect: Option<String>,
     pub(crate) schema_two_pass: bool,
     pub(crate) schema_mode: Option<String>,
-    pub(crate) schema_json: Option<bool>,
     pub(crate) schema_table: Option<String>,
     pub(crate) schema_target: Option<String>,
     pub(crate) schema_convert_to: Option<String>,
     pub(crate) schema_name: Option<String>,
-    pub(crate) schema_serde: Option<bool>,
+    pub(crate) schema_serde: bool,
     pub(crate) schema_python_style: Option<stury::ops::schema::PythonStyle>,
     pub(crate) globs: Vec<String>,
     pub(crate) no_ignore: bool,
@@ -524,7 +516,6 @@ pub(crate) struct CliOptions {
     pub(crate) max_bad_ratio: Option<f64>,
     pub(crate) xinclude: bool,
     pub(crate) xinclude_base: Option<String>,
-    pub(crate) repl: bool,
     pub(crate) follow: bool,
     pub(crate) follow_poll_ms: Option<u64>,
     pub(crate) from_start: bool,
@@ -543,12 +534,11 @@ pub(crate) struct CliOptions {
     pub(crate) serve_idle_timeout: Option<u64>,
     pub(crate) serve_request_timeout: Option<u64>,
     pub(crate) serve_max_conns: Option<usize>,
-    pub(crate) mcp: bool,
     pub(crate) canonical_jcs: bool,
-    pub(crate) encoding: Option<StreamEncoding>,
+    pub(crate) encoding: Option<TextEncoding>,
     pub(crate) encoding_lossy: bool,
     pub(crate) decompress: bool,
-    pub(crate) compress: Option<OutputCodec>,
+    pub(crate) compress: Option<Compression>,
     pub(crate) compress_level: Option<i32>,
     pub(crate) rewrite_html: bool,
     pub(crate) rewrite_rules: Vec<RewriteRule>,
@@ -580,7 +570,6 @@ pub(crate) struct CliOptions {
     pub(crate) merge_ours_label: Option<String>,
     pub(crate) merge_theirs_label: Option<String>,
     pub(crate) merge_marker_size: Option<usize>,
-    pub(crate) merge_favor: Option<MergeFavor>,
     pub(crate) merge_git: bool,
     pub(crate) merge_install_git: bool,
     pub(crate) merge_uninstall_git: bool,
@@ -609,7 +598,6 @@ pub(crate) struct CliOptions {
     pub(crate) anon_per_entity_shift: Option<String>,
     pub(crate) anon_detect: bool,
     pub(crate) anon_detect_only: bool,
-    pub(crate) anon_emit_map: bool,
     pub(crate) anon_report_file: Option<String>,
     pub(crate) synth_sample: Option<String>,
     pub(crate) synth_sketch: Option<String>,
@@ -635,28 +623,30 @@ impl CliOptions {
     pub(crate) const fn writes_in_place(&self) -> bool {
         self.in_place || (self.atomic && !self.diff_preview)
     }
+
+    /// Returns `true` when CSV/TSV/spreadsheet header reading is explicitly disabled (`--no-header`).
+    #[inline]
+    pub(crate) const fn no_header(&self) -> bool {
+        matches!(self.header, Some(false))
+    }
 }
 
-// `KNOWN_FLAGS` is generated from `flags_def::for_each_cli_flag!` and re-exported above.
+// `KNOWN_FLAG_NAMES` is generated from `flags_def::for_each_cli_flag!` and re-exported above.
 
 pub(crate) const KNOWN_FORMATS: &[&str] = &[
     "json",
-    "json:jcs",
     "jsonc",
     "json5",
     "ndjson",
-    "jsonl",
     "json-seq",
     "csv",
     "tsv",
     "yaml",
-    "yml",
     "toml",
-    "toml:1.0",
-    "toml:1.1",
     "hcl",
     "xml",
     "html",
+    "markdown",
     "ini",
     "dotenv",
     "properties",
@@ -664,37 +654,16 @@ pub(crate) const KNOWN_FORMATS: &[&str] = &[
     "cbor",
     "msgpack",
     "protobuf",
-    "pb",
-    "proto-wire",
-    "binpb",
     "textproto",
-    "txtpb",
-    "pbtxt",
-    "ascii-proto",
     "parquet",
     "orc",
     "arrow",
-    "arrow:stream",
-    "arrow:file",
     "avro",
     "sty",
     "logfmt",
-    "clf",
-    "combined-log",
-    "access-log",
-    "logfmt:clf",
-    "logfmt:logfmt",
-    "logfmt:auto",
     "sqlite",
-    "sqlite3",
-    "sqlite-db",
-    "db",
     "xlsx",
     "ods",
-    "raw",
-    "table",
-    "markdown",
-    "md",
 ];
 
 pub(crate) const CONFIG_SUBCMDS: &[&str] = &["show", "validate", "schema"];
@@ -736,7 +705,7 @@ mod tests {
     fn help_topics() {
         for (args, expected) in [
             (&["help"][..], None),
-            (&["help", "check"], Some(HelpTopic::Validate)),
+            (&["help", "validate"], Some(HelpTopic::Validate)),
             (&["help", "db"], Some(HelpTopic::Db)),
             (&["help", "db", "index"], Some(HelpTopic::DbIndex)),
             (&["db", "index", "--help"], Some(HelpTopic::DbIndex)),
@@ -833,7 +802,19 @@ mod tests {
         assert_usage_errs(&[
             (
                 &["merge", "--diff", "a", "b", "c"],
-                "--diff is not supported with 'merge'",
+                "--diff is only supported with 'edit' or 'fmt'",
+            ),
+            (
+                &["schema", "infer", "--to", "yaml", "a.json"],
+                "--to is not supported with 'schema infer'",
+            ),
+            (
+                &["schema", "impact", "--to", "yaml", "a.json", "b.json"],
+                "'schema impact' only supports '--to json'",
+            ),
+            (
+                &["lsp", "--schema", "a.json", "--table", "users"],
+                "schema option requires 'stury schema <subcmd>'",
             ),
             (
                 &["inspect", "--sheet", "1", "a.xlsx"],
@@ -845,7 +826,7 @@ mod tests {
             ),
             (
                 &["validate", "--max-steps", "5", "a.json"],
-                "--max-steps is only supported with 'check --sq'",
+                "--max-steps is only supported with 'validate --sq'",
             ),
         ]);
     }
@@ -887,8 +868,8 @@ mod tests {
     #[test]
     fn accepts_supported_flag_combinations() {
         for args in [
-            &["check", "--sq", "--max-steps", "5", "true", "a.json"][..],
-            &["check", "-f", "rules.sq", "--max-steps", "5", "a.json"],
+            &["validate", "--sq", "--max-steps", "5", "true", "a.json"][..],
+            &["validate", "-f", "rules.sq", "--max-steps", "5", "a.json"],
             &["validate", "--sheet", "1", "a.xlsx"],
             &["fmt", "--diff", "a.json"],
             &["inspect", "--max-memory", "1024", "a.csv"],
@@ -902,17 +883,18 @@ mod tests {
                 "events",
                 "--name",
                 "Event",
-                "--out",
+                "-o",
                 "out.sql",
                 "a.ndjson",
             ],
             &[
-                "schema", "impact", "old.json", "new.json", "--mode", "full", "--format", "json",
-                "--out", "out.json",
+                "schema", "impact", "old.json", "new.json", "--mode", "full", "--to", "json", "-o",
+                "out.json",
             ],
+            &["schema", "--to", "sql-ddl", "convert", "s.json"],
             &[
-                "schema", "migrate", "old.json", "new.json", "--table", "users", "--format",
-                "json", "--out", "m.json",
+                "schema", "migrate", "old.json", "new.json", "--table", "users", "--to", "json",
+                "-o", "m.json",
             ],
             &[
                 "schema",
@@ -924,10 +906,10 @@ mod tests {
                 "User",
                 "--table",
                 "users",
-                "--no-serde",
+                "--serde",
                 "--python-style",
                 "typeddict",
-                "--out",
+                "-o",
                 "u.rs",
             ],
         ] {
@@ -945,7 +927,7 @@ mod tests {
             "users",
             "--proto-message",
             "User",
-            "--out",
+            "-o",
             "user.avsc",
         ]);
         assert_eq!(
@@ -960,8 +942,8 @@ mod tests {
     fn rejects_invalid_schema_flag_combinations() {
         assert_usage_errs(&[
             (
-                &["check", "--schema", "s.json", "-n"],
-                "-n/--null-input is not supported with 'check --schema'",
+                &["validate", "--schema", "s.json", "-n"],
+                "-n/--null-input is not supported with 'validate --schema'",
             ),
             (
                 &["schema", "migrate", "a.json", "b.json", "--mode", "forward"],
@@ -977,7 +959,7 @@ mod tests {
             ),
             (
                 &["schema", "infer", "a.json", "--serde"],
-                "--serde/--no-serde is not supported with 'schema infer'",
+                "--serde is not supported with 'schema infer'",
             ),
             (
                 &["schema", "convert", "a.json", "--target", "proto"],
@@ -988,10 +970,6 @@ mod tests {
                     "schema", "convert", "a.json", "--to", "avro", "--mode", "full",
                 ],
                 "--mode is not supported with 'schema convert'",
-            ),
-            (
-                &["schema", "infer", "a.json", "--format", "json"],
-                "--format is not supported with 'schema infer'",
             ),
             (
                 &["schema", "impact", "a.json", "b.json", "--two-pass"],
@@ -1018,13 +996,7 @@ mod tests {
             ),
             (
                 &["schema", "impact", "a.json", "b.json", "--serde"],
-                "--serde/--no-serde is not supported with 'schema impact'",
-            ),
-            (
-                &[
-                    "schema", "codegen", "a.json", "--target", "rust", "--format", "json",
-                ],
-                "--format is not supported with 'schema codegen'",
+                "--serde is not supported with 'schema impact'",
             ),
             (
                 &[
@@ -1053,7 +1025,7 @@ mod tests {
             "--dups",
             "refuse",
             "--to",
-            "md",
+            "markdown",
             "--max-width",
             "60",
             "--each",
@@ -1087,19 +1059,18 @@ mod tests {
         assert!(o2.out_no_header && o2.crlf);
 
         let o3 = parse_ok(&[
-            "check",
+            "validate",
             "--schema",
             "s.json",
-            "--allow-files",
             "--format-assert",
             "a.json",
         ]);
         assert_eq!(
-            (o3.schema_file_refs, o3.schema_format_assert),
-            (Some(true), Some(true))
+            (o3.no_file_refs, o3.schema_format_assert),
+            (false, Some(true))
         );
         let o4 = parse_ok(&[
-            "check",
+            "validate",
             "--schema",
             "s.json",
             "--no-file-refs",
@@ -1107,8 +1078,8 @@ mod tests {
             "a.json",
         ]);
         assert_eq!(
-            (o4.schema_file_refs, o4.schema_format_assert),
-            (Some(false), Some(false))
+            (o4.no_file_refs, o4.schema_format_assert),
+            (true, Some(false))
         );
 
         assert!(parse_ok(&["diff", "--emit-merge-patch", "old.json", "new.json"]).emit_merge_patch);
@@ -1159,7 +1130,10 @@ mod tests {
                 &["outline", "--to", "yaml", "a.json"],
                 "only supports '--to json'",
             ),
-            (&["outline", "--budget", "0", "a.json"], "--budget"),
+            (
+                &["outline", "--budget-bytes", "0", "a.json"],
+                "--budget-bytes",
+            ),
             (
                 &["merge", "--uninstall-git", "--enable-xml"],
                 "require --install-git",
@@ -1256,5 +1230,17 @@ mod tests {
                 "--compress",
             ),
         ]);
+    }
+
+    #[test]
+    fn known_formats_matches_format_id_all() {
+        let all_names: Vec<&str> = FormatId::ALL.iter().map(|f| f.name()).collect();
+        assert_eq!(KNOWN_FORMATS.len(), all_names.len());
+        for name in &all_names {
+            assert!(
+                KNOWN_FORMATS.contains(name),
+                "KNOWN_FORMATS missing FormatId name `{name}`"
+            );
+        }
     }
 }

@@ -193,11 +193,23 @@ fn push_nfa_succs(states: &[thompson::State], u: usize, out: &mut Vec<usize>) {
             out.extend(sp.transitions.iter().map(|t| t.next.as_usize()));
         }
         thompson::State::Dense(dn) => {
+            let start = out.len();
             for &nx in &dn.transitions {
                 let v = nx.as_usize();
-                if !matches!(states[v], thompson::State::Fail) && !out.contains(&v) {
+                if !matches!(states[v], thompson::State::Fail) {
                     out.push(v);
                 }
+            }
+            if out.len() > start + 1 {
+                out[start..].sort_unstable();
+                let mut w = start + 1;
+                for r in start + 1..out.len() {
+                    if out[r] != out[w - 1] {
+                        out[w] = out[r];
+                        w += 1;
+                    }
+                }
+                out.truncate(w);
             }
         }
         thompson::State::Look { next, .. } | thompson::State::Capture { next, .. } => {
@@ -239,47 +251,25 @@ fn nfa_prefix_is_ascii(nfa: &thompson::NFA, max_len: usize) -> bool {
                 continue;
             }
             visited[sid] = true;
-            match &states[sid] {
-                thompson::State::ByteRange { trans } => {
-                    if trans.end >= 0x80 {
-                        return false;
-                    }
-                    next.push(trans.next.as_usize());
+            let non_ascii = match &states[sid] {
+                thompson::State::ByteRange { trans } => trans.end >= 0x80,
+                thompson::State::Sparse(sp) => sp.transitions.iter().any(|t| t.end >= 0x80),
+                thompson::State::Dense(dn) => dn.transitions[0x80..]
+                    .iter()
+                    .any(|&nx| !matches!(states[nx.as_usize()], thompson::State::Fail)),
+                thompson::State::Look { .. }
+                | thompson::State::Capture { .. }
+                | thompson::State::BinaryUnion { .. }
+                | thompson::State::Union { .. } => {
+                    push_nfa_succs(states, sid, &mut eps_stack);
+                    continue;
                 }
-                thompson::State::Sparse(sp) => {
-                    for t in &sp.transitions {
-                        if t.end >= 0x80 {
-                            return false;
-                        }
-                        next.push(t.next.as_usize());
-                    }
-                }
-                thompson::State::Dense(dn) => {
-                    for (b, &nx) in dn.transitions.iter().enumerate() {
-                        let v = nx.as_usize();
-                        if !matches!(states[v], thompson::State::Fail) {
-                            if b >= 0x80 {
-                                return false;
-                            }
-                            next.push(v);
-                        }
-                    }
-                }
-                thompson::State::Look { next: nx, .. }
-                | thompson::State::Capture { next: nx, .. } => {
-                    eps_stack.push(nx.as_usize());
-                }
-                thompson::State::BinaryUnion { alt1, alt2 } => {
-                    eps_stack.push(alt2.as_usize());
-                    eps_stack.push(alt1.as_usize());
-                }
-                thompson::State::Union { alternates } => {
-                    for s in alternates.iter().rev() {
-                        eps_stack.push(s.as_usize());
-                    }
-                }
-                thompson::State::Fail | thompson::State::Match { .. } => {}
+                thompson::State::Fail | thompson::State::Match { .. } => continue,
+            };
+            if non_ascii {
+                return false;
             }
+            push_nfa_succs(states, sid, &mut next);
         }
         if next.is_empty() {
             break;

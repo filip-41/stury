@@ -1172,7 +1172,7 @@ mod tests {
                 reg(Op::AccInit, 0, 0),
                 ins(Op::LoadInput, 0),
                 ins(Op::PushConst, 1),
-                reg(Op::CallBuiltin, 1, 0),
+                Instr::call_builtin_id(1, Op::JQ_BI_RANGE),
                 ins(Op::Pop, 0),
                 reg(Op::AccLoad, 0, 0),
                 reg(Op::AccLoad, 0, 0),
@@ -1185,7 +1185,7 @@ mod tests {
                 ScalarValue::List(vec![ScalarValue::Int64(1)]),
                 ScalarValue::Int64(oom_iters),
             ],
-            vec!["range"],
+            vec![],
         );
         prog_oom.entry_accs = 1;
         let (_, r_oom) = run_prog(
@@ -1210,11 +1210,11 @@ mod tests {
             vec![
                 ins(Op::LoadInput, 0),
                 ins(Op::PushConst, 0),
-                reg(Op::CallBuiltin, 1, 0),
+                Instr::call_builtin_id(1, Op::JQ_BI_FLATTEN_IMPL),
                 ins(Op::Ret, 0),
             ],
             vec![ScalarValue::Int64(-1)],
-            vec!["_flatten"],
+            vec![],
         );
         let flat_cfg = if cfg!(miri) {
             JqRunConfig {
@@ -1267,20 +1267,20 @@ mod tests {
     fn path_taint_time_regex_and_session_reuse() {
         let mut store = VmStore::new(b"");
         let ins = Instr::new;
-        for (bname, input) in [
-            ("ascii_downcase", store.alloc_owned_str(b"a")),
-            ("floor", ValueHandle::from_i64(1)),
+        for (bid, input) in [
+            (Op::JQ_BI_ASCII_DOWNCASE, store.alloc_owned_str(b"a")),
+            (Op::JQ_BI_FLOOR, ValueHandle::from_i64(1)),
         ] {
             let prog = mk_jq(
                 vec![
                     ins(Op::LoadInput, 0),
                     ins(Op::PathBegin, 0),
-                    Instr::with_reg(Op::CallBuiltin, 0, 0),
+                    Instr::call_builtin_id(0, bid),
                     ins(Op::PathEnd, 0),
                     ins(Op::Ret, 0),
                 ],
                 vec![],
-                vec![bname],
+                vec![],
             );
             assert!(run_def(&prog, input, &mut store).1.error.is_some());
         }
@@ -1309,7 +1309,7 @@ mod tests {
                     ins(Op::PushConst, 0),
                     ins(Op::PushConst, 1),
                     ins(Op::PushConst, 2),
-                    Instr::with_reg(Op::CallBuiltin, 3, 0),
+                    Instr::call_builtin_id(3, Op::JQ_BI_MATCH_IMPL),
                     ins(Op::Ret, 0),
                 ],
                 vec![
@@ -1317,7 +1317,7 @@ mod tests {
                     ScalarValue::Utf8(flags.into()),
                     ScalarValue::Utf8(pat.into()),
                 ],
-                vec!["_match_impl"],
+                vec![],
             )
         };
         let anb = store.alloc_owned_str(b"a\nb");
@@ -1432,18 +1432,18 @@ mod tests {
                 reg(Op::AccInit, 0, 0),
                 ins(Op::Comma, 11),
                 ins(Op::LoadInput, 0),
-                reg(Op::CallBuiltin, 0, 0),
+                Instr::call_builtin_id(0, Op::JQ_BI_INPUTS),
                 reg(Op::StoreLocal, 0, 0),
                 reg(Op::AccLoad, 0, 0),
                 reg(Op::LoadLocal, 0, 0),
-                ins(Op::Field, 1),
-                ins(Op::Add, 0),
+                ins(Op::Field, 0),
+                Instr::with_flags(Op::BinOp, JqBinOp::Add as u8, 0, 0),
                 Instr::with_flags(Op::AccStep, ACC_STEP_BACKTRACK, 0, 0),
                 reg(Op::AccLoad, 0, 0),
                 ins(Op::Ret, 0),
             ],
             vec![ScalarValue::Int64(0)],
-            vec!["inputs", "n"],
+            vec!["n"],
         );
         (prog.entry_accs, prog.entry_locals) = (1, 1);
 

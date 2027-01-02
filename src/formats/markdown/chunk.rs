@@ -31,7 +31,7 @@ const MAX_TAG_EXPAND_DEPTH: usize = 16;
 pub const BM25F_K1: f64 = 1.25;
 
 /// Number of structured BM25F fields emitted per [`MarkdownSectionChunk`].
-pub const BM25F_FIELD_COUNT: usize = 9;
+pub(crate) const BM25F_FIELD_COUNT: usize = 9;
 
 /// Canonical BM25F field names in schema order.
 pub const BM25F_FIELD_NAMES: [&str; BM25F_FIELD_COUNT] = [
@@ -111,33 +111,25 @@ pub struct MarkdownSectionChunk {
     pub content: String,
 }
 
-/// Chunks a Markdown document into minimal-scope 9-field BM25F section chunks using
-/// [`DEFAULT_MAX_CHUNK_BYTES`].
-pub fn chunk_markdown_bytes(bytes: &[u8]) -> Result<Vec<MarkdownSectionChunk>, MarkdownError> {
-    chunk_markdown_bytes_with_limit(bytes, DEFAULT_MAX_CHUNK_BYTES)
-}
-
 /// Chunks a Markdown document into minimal-scope 9-field BM25F section chunks with an explicit
-/// `max_chunk_bytes` soft limit for oversized leaf sections.
-pub fn chunk_markdown_bytes_with_limit(
+/// `max_chunk_bytes` soft limit, optionally reusing a pre-scanned [`MarkdownIndex`].
+pub fn chunk_markdown_bytes(
     bytes: &[u8],
+    index: Option<&MarkdownIndex>,
     max_chunk_bytes: usize,
 ) -> Result<Vec<MarkdownSectionChunk>, MarkdownError> {
-    let md_opts = MarkdownOptions::default();
-    let index = scan_markdown_bytes(bytes, &md_opts, &NeverCancel)?;
-    Ok(chunk_markdown_with_index(bytes, &index, max_chunk_bytes))
-}
-
-/// Chunks a Markdown document reusing a pre-scanned [`MarkdownIndex`].
-#[must_use]
-pub fn chunk_markdown_with_index(
-    bytes: &[u8],
-    index: &MarkdownIndex,
-    max_chunk_bytes: usize,
-) -> Vec<MarkdownSectionChunk> {
+    let owned_index;
+    let index = match index {
+        Some(idx) => idx,
+        None => {
+            let md_opts = MarkdownOptions::default();
+            owned_index = scan_markdown_bytes(bytes, &md_opts, &NeverCancel)?;
+            &owned_index
+        }
+    };
     let text = match core::str::from_utf8(bytes) {
         Ok(s) => s,
-        Err(_) => return Vec::new(),
+        Err(_) => return Ok(Vec::new()),
     };
     let cap = max_chunk_bytes.max(1);
     let fm = parse_chunk_frontmatter(text, index);
@@ -262,7 +254,7 @@ pub fn chunk_markdown_with_index(
         );
     }
 
-    out
+    Ok(out)
 }
 
 fn push_capped_token(dst: &mut String, tok: &str, capped: &mut bool) -> bool {

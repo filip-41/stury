@@ -1,6 +1,6 @@
-//! Lossless CST `edit` and `patch` subcommands (`EditSession`, `ops::diff::apply_patch_to_session`),
-//! supporting `."quoted"`, negative array indices, `add()`, `--create`/`--upsert`, `--diff`,
-//! `--verify`, `--edit-anchors`, and path-aware `did_you_mean` diagnostics.
+//! Lossless CST `edit` subcommand (`EditSession`, `ops::diff::apply_patch_to_session`),
+//! supporting `."quoted"`, negative array indices, `add()`, `--create`, `--diff`,
+//! `--verify`, `--edit-anchors`, RFC 6902 JSON Patch, `--merge-patch`, and path-aware `did_you_mean`.
 
 #![forbid(unsafe_code)]
 
@@ -26,11 +26,10 @@ use stury::ops::edit::{
     BatchEditOp, CommitResult, EditError, EditOptions, EditSession, EditStep, EditTarget,
     InsertSpec, Position, ValueSpec,
 };
-use stury::ops::query::QueryEngine;
 use stury::ops::schema::{SchemaDoc, ValidateOptions, ValidateScratch, validate_tape};
 
 use super::RunExit;
-use super::args::{CliDupsPolicy, CliFactsPolicy, CliOptions, OutputFormat, QueryLang, Subcommand};
+use super::args::{CliDupsPolicy, CliFactsPolicy, CliOptions, OutputFormat, QueryLang};
 use super::baseline::CiSession;
 use super::cancel;
 use super::config::{ProjectConfig, resolve_opt_for_file};
@@ -359,7 +358,7 @@ fn find_delims(s: &str, delim: u8, once: bool) -> Vec<usize> {
 }
 
 fn dec_jstr(raw: &str, ctx: &str, src: &str, off: usize) -> Result<String, E> {
-    match fjson::build(raw.as_bytes()).map(|t| t.to_scalar(0)) {
+    match fjson::build(raw.as_bytes(), fjson::ParseOptions::default()).map(|t| t.to_scalar(0)) {
         Ok(ScalarValue::Utf8(k)) => Ok(k),
         _ => Err(E::compile(
             format!("stury: invalid string key {raw} in {ctx}"),
@@ -462,7 +461,7 @@ fn parse_edit_path(raw: &str) -> Result<Vec<Step>, E> {
 }
 
 fn parse_edit_script(script: &str) -> Result<Vec<EditOp>, E> {
-    let tr = script.trim();
+    let tr = script.trim_start_matches('\u{feff}').trim();
     if tr.is_empty() || tr == "." {
         return Ok(Vec::new());
     }
@@ -519,7 +518,7 @@ fn parse_edit_script(script: &str) -> Result<Vec<EditOp>, E> {
                 ));
             }
             let p = parse_edit_path(path_part)?;
-            let t = fjson::build(val_part.as_bytes()).map_err(|e| {
+            let t = fjson::build(val_part.as_bytes(), fjson::ParseOptions::default()).map_err(|e| {
                 let mut err = E::compile(
                     format!("stury: add() value is not valid JSON: {e}"),
                     Some(script),
@@ -555,7 +554,11 @@ fn parse_edit_script(script: &str) -> Result<Vec<EditOp>, E> {
             ops.push(EditOp::Rename(parse_edit_path(&inn[..semi])?, nk));
         } else if let Some(&eq) = find_delims(st, b'=', true).first() {
             let p = parse_edit_path(st[..eq].trim().trim_end_matches('|').trim())?;
-            let t = fjson::build(st[eq + 1..].trim().as_bytes()).map_err(|e| {
+            let t = fjson::build(
+                st[eq + 1..].trim().as_bytes(),
+                fjson::ParseOptions::default(),
+            )
+            .map_err(|e| {
                 E::compile(
                     format!("stury: edit value is not valid JSON: {e}"),
                     Some(script),
@@ -611,7 +614,7 @@ pub(crate) struct AtomicFileResult {
 }
 
 /// Loads and compiles a JSON Schema, SQL DDL, XSD, or DTD schema once for batch verification.
-pub(crate) fn compile_verify_schema_bytes(
+fn compile_verify_schema_bytes(
     bytes: &[u8],
     label: &str,
     dialect: Option<&str>,
@@ -693,10 +696,7 @@ fn rollback_one_file(target_path: &str, orig_bytes: &[u8]) -> Result<(), String>
 }
 
 /// Validates a single staged byte buffer against all configured verification checks.
-pub(crate) fn verify_staged_edit(
-    edit: &StagedEdit,
-    cfg: &EditVerifyConfig<'_>,
-) -> Result<(), String> {
+fn verify_staged_edit(edit: &StagedEdit, cfg: &EditVerifyConfig<'_>) -> Result<(), String> {
     if let Some((doc, schema_label)) = cfg.schema {
         let mut vo = ValidateOptions::default();
         vo.max_depth = cfg.max_depth.unwrap_or(vo.max_depth);
@@ -746,7 +746,7 @@ pub(crate) fn verify_staged_edit(
             let mut doc_idx = 0usize;
             let mut schema_fail: Option<String> = None;
             for_each_doc_tape::<StrErr>(&edit.new_bytes, edit.format, &ro, |t, _| {
-                let rep = validate_tape(doc, t, &vo, &mut sc);
+                let rep = validate_tape(doc, t, &vo, &mut sc, None);
                 if !rep.valid {
                     schema_fail = Some(format_err(is_multi.then_some(doc_idx), &rep));
                     return Err(StrErr(String::new()));
@@ -769,7 +769,7 @@ pub(crate) fn verify_staged_edit(
     }
 
     if let Some((compiled, expr, opts)) = cfg.query {
-        let (eng, clk) = (QueryEngine::new(), SystemClock::new());
+        let (eng, clk) = (super::input::make_engine(opts), SystemClock::new());
         let inp = QueryInput::raw(&edit.new_bytes, edit.format, false);
         let vals = eval_compiled(compiled, inp, opts, &eng, &clk).map_err(|e| {
             let msg = match e {
@@ -1016,7 +1016,7 @@ pub(crate) fn run_cst_edit_loop(
         Some(OutputFormat::Markdown) => Some(F::Markdown),
         Some(OutputFormat::Raw | OutputFormat::Table) => {
             return Err(E::usage(
-                "stury: edit/patch does not support '--to raw' or '--to table'",
+                "stury: edit does not support '--to raw' or '--to table'",
             ));
         }
         None => None,
@@ -1055,11 +1055,7 @@ pub(crate) fn run_cst_edit_loop(
     } else {
         Some(OutWriter::for_options(o)?)
     };
-    let ci_code = if o.subcommand == Subcommand::Patch {
-        "patch.modified"
-    } else {
-        "edit.modified"
-    };
+    let ci_code = "edit.modified";
     let mut staged: Vec<StagedEdit> = Vec::new();
     for fp in input_files(o) {
         cancel::check_cancelled()?;
@@ -1293,7 +1289,7 @@ pub(crate) fn is_sq_edit_script(o: &CliOptions, script: &str) -> bool {
     }) {
         return true;
     }
-    let t = script.trim_start();
+    let t = script.trim_start_matches('\u{feff}').trim_start();
     !(t.is_empty()
         || t.starts_with('.')
         || t.starts_with('[')
@@ -1303,11 +1299,11 @@ pub(crate) fn is_sq_edit_script(o: &CliOptions, script: &str) -> bool {
 }
 
 pub(crate) fn is_dot_edit_script(script: &str) -> bool {
-    let t = script.trim_start();
+    let t = script.trim_start_matches('\u{feff}').trim_start();
     t.starts_with('.') || t.starts_with("del(") || t.starts_with("add(") || t.starts_with("rename(")
 }
 
-pub(crate) fn format_sheet_summary(bytes: &[u8]) -> Option<String> {
+fn format_sheet_summary(bytes: &[u8]) -> Option<String> {
     use std::fmt::Write as _;
     let reader = SheetReader::open(bytes).ok()?;
     let wb = reader.read_workbook(&SheetReadOptions::default()).ok()?;
@@ -1481,6 +1477,7 @@ fn patch_sheet_commit(
     let opts = PatchOptions {
         recalculate: true,
         limits,
+        strip_signatures: false,
     };
     let bytes = patch_workbook(raw, edits, &opts).map_err(|e| E::rt_at(nm, e))?;
     Ok(CommitResult {
@@ -1532,7 +1529,8 @@ fn apply_edit_ops_to_session(
     for op in ops {
         match op {
             EditOp::JsonPatch(patch_ops) => {
-                apply_patch_to_session(s, patch_ops).map_err(|e| E::rt_at(nm, e))?;
+                apply_patch_to_session(s, patch_ops, &stury::ops::diff::PatchOptions::default())
+                    .map_err(|e| E::rt_at(nm, e))?;
             }
             EditOp::Set(p, v) => {
                 let st = resolve_steps(s, p)?;
@@ -1604,6 +1602,9 @@ fn commit_edit_ops(
     max_memory: Option<usize>,
     eo: EditOptions,
 ) -> Result<CommitResult, E> {
+    if let [EditOp::JsonPatch(patch_ops)] = ops {
+        return commit_json_patch(raw, fmt, nm, patch_ops, sheet_opt, max_memory, eo);
+    }
     if matches!(fmt, F::Xlsx | F::Ods) {
         let edits = edit_ops_to_cell_edits(raw, nm, ops, sheet_opt)?;
         return patch_sheet_commit(raw, nm, &edits, max_memory);
@@ -1748,7 +1749,10 @@ fn commit_json_patch(
         fmt,
         eo,
         |e| E::rt_at(nm, e),
-        |s| apply_patch_to_session(s, ops).map_err(|e| E::rt_at(nm, e)),
+        |s| {
+            apply_patch_to_session(s, ops, &stury::ops::diff::PatchOptions::default())
+                .map_err(|e| E::rt_at(nm, e))
+        },
     )
 }
 
@@ -1770,7 +1774,8 @@ fn commit_merge_patch(
                 DiffValue::from_tape(&t, 0)
             };
             let ops = merge_patch_to_diff_ops(&cur, patch);
-            apply_patch_to_session(s, &ops).map_err(|e| E::rt_at(nm, e))
+            apply_patch_to_session(s, &ops, &stury::ops::diff::PatchOptions::default())
+                .map_err(|e| E::rt_at(nm, e))
         },
     )
 }
@@ -1839,57 +1844,16 @@ pub(crate) fn run_merge_patch(o: &CliOptions, cfg: Option<&ProjectConfig>) -> Re
         .as_deref()
         .ok_or_else(|| E::usage("stury: --merge-patch requires a JSON Merge Patch file path"))?;
     let raw_patch = read_text_file(path, o.max_memory)?;
-    let tape = fjson::build_with_options(raw_patch.as_bytes(), jopts(o.max_depth, false)).map_err(
-        |e| {
-            E::compile(
-                format!("stury: {path}: invalid JSON Merge Patch: {}", e.kind),
-                o.redact.is_empty().then_some(raw_patch.as_str()),
-                Some(e.offset as usize),
-            )
-        },
-    )?;
+    let tape = fjson::build(raw_patch.as_bytes(), jopts(o.max_depth, false)).map_err(|e| {
+        E::compile(
+            format!("stury: {path}: invalid JSON Merge Patch: {}", e.kind),
+            o.redact.is_empty().then_some(raw_patch.as_str()),
+            Some(e.offset as usize),
+        )
+    })?;
     let patch = DiffValue::from_tape(&tape, 0);
     let (ex, _, _) = run_cst_edit_loop(o, cfg, |nm, raw, fmt, eo| {
         commit_merge_patch(raw, fmt, nm, &patch, eo).map(Ok)
-    })?;
-    Ok(ex)
-}
-
-pub(crate) fn run_patch(o: &CliOptions, cfg: Option<&ProjectConfig>) -> Res {
-    if o.merge_patch.is_some() {
-        return run_merge_patch(o, cfg);
-    }
-    let raw_patch = if let Some(ref fp) = o.filter_file {
-        read_text_file(fp, o.max_memory)?
-    } else if let Some(ref arg) = o.filter {
-        if arg.trim_start().starts_with('[') {
-            arg.clone()
-        } else {
-            read_text_file(arg, o.max_memory)?
-        }
-    } else {
-        return Err(E::usage(
-            "stury: patch requires a JSON Patch argument or -f PATCH_FILE (stury patch PATCH [FILE...])",
-        ));
-    };
-    let patch_ops = parse_json_patch(raw_patch.as_bytes()).map_err(|e| {
-        E::compile(
-            format!("stury: invalid JSON patch: {e}"),
-            Some(&raw_patch),
-            Some(0),
-        )
-    })?;
-    let (ex, _, _) = run_cst_edit_loop(o, cfg, |nm, raw, fmt, eo| {
-        commit_json_patch(
-            raw,
-            fmt,
-            nm,
-            &patch_ops,
-            o.sheet.as_deref(),
-            o.max_memory,
-            eo,
-        )
-        .map(Ok)
     })?;
     Ok(ex)
 }
@@ -1905,8 +1869,31 @@ pub(crate) fn validate_edit_lang(o: &CliOptions) -> Result<(String, String), E> 
         return Err(E::usage(if o.explicit_lang && o.lang == QueryLang::Sq {
             "stury: edit --sq requires an update expression or -f FILE"
         } else {
-            "stury: edit requires an edit expression, -f FILE, or --merge-patch"
+            "stury: edit requires an edit expression, JSON Patch, -f FILE, or --merge-patch"
         }));
+    }
+    if !o.explicit_lang
+        && o.filter_file.is_none()
+        && let Some(ref arg) = o.filter
+    {
+        let tr = arg.trim_start();
+        if tr == "-" && !o.files.is_empty() {
+            return Ok((read_text_file("-", o.max_memory)?, String::from("<stdin>")));
+        }
+        if !tr.is_empty()
+            && (!tr.starts_with('.')
+                || tr.starts_with("./")
+                || tr.starts_with("../")
+                || (cfg!(windows) && (tr.starts_with(".\\") || tr.starts_with("..\\"))))
+            && !tr.starts_with('[')
+            && Path::new(arg).is_file()
+        {
+            let content = read_text_file(arg, o.max_memory)?;
+            let trimmed = content.trim_start_matches('\u{feff}').trim_start();
+            if trimmed.starts_with('[') {
+                return Ok((trimmed.to_owned(), arg.clone()));
+            }
+        }
     }
     resolve_filter(o)
 }
@@ -1914,7 +1901,7 @@ pub(crate) fn validate_edit_lang(o: &CliOptions) -> Result<(String, String), E> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cli::args::ReportFormat;
+    use crate::cli::args::{ReportFormat, Subcommand};
     use crate::cli::test_util::TempDir;
     use std::fs;
 
@@ -2012,11 +1999,10 @@ mod tests {
             }
         }
 
-        // 4. patch --check --report github emits ::error with patch.modified.
+        // 4. edit with RFC 6902 JSON Patch --check --report github emits ::error with edit.modified.
         let o_patch = CliOptions {
-            subcommand: Subcommand::Patch,
+            subcommand: Subcommand::Edit,
             check: true,
-            filter: Some(r#"[{"op":"replace","path":"/v","value":2}]"#.into()),
             report: Some(ReportFormat::Github),
             baseline_root: Some(root_s.clone()),
             output_file: Some(dir.path_str("patch.github")),
@@ -2024,12 +2010,17 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            run_patch(&o_patch, None).unwrap(),
+            run_edit_cst_ops(
+                &o_patch,
+                r#"[{"op":"replace","path":"/v","value":2}]"#,
+                None
+            )
+            .unwrap(),
             RunExit::Code(EXIT_FALSE_OR_DIRTY)
         );
         let gh = fs::read_to_string(dir.join("patch.github")).unwrap();
         assert!(
-            gh.starts_with("::error file=dirty.json,title=patch.modified::would modify:"),
+            gh.starts_with("::error file=dirty.json,title=edit.modified::would modify:"),
             "{gh}"
         );
 

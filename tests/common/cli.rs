@@ -13,7 +13,7 @@ pub fn stury_bin() -> &'static str {
     env!("CARGO_BIN_EXE_stury")
 }
 
-pub fn run_cli_full(
+fn run_cli_full(
     cwd: Option<&Path>,
     args: &[&str],
     stdin: Option<&[u8]>,
@@ -59,10 +59,6 @@ pub fn stdout_str(out: &Output) -> String {
     String::from_utf8(out.stdout.clone()).expect("utf8 stdout")
 }
 
-pub fn stdout_lossy(out: &Output) -> String {
-    String::from_utf8_lossy(&out.stdout).into_owned()
-}
-
 pub fn stderr_str(out: &Output) -> String {
     String::from_utf8_lossy(&out.stderr).into_owned()
 }
@@ -79,11 +75,6 @@ pub fn cli_ok(args: &[&str], stdin: Option<&[u8]>) -> String {
 /// Runs `stury` in `cwd` and asserts exit code 0, returning UTF-8 stdout.
 pub fn cli_ok_in(cwd: &Path, args: &[&str], stdin: Option<&[u8]>) -> String {
     stdout_str(&cli_ok_raw_in(cwd, args, stdin))
-}
-
-/// Runs `stury` with no stdin and asserts exit code 0, returning UTF-8 stdout.
-pub fn cli_stdout(args: &[&str]) -> String {
-    cli_ok(args, None)
 }
 
 /// Binary-safe variant of [`cli_ok`]: asserts exit code 0 and returns raw [`Output`].
@@ -167,7 +158,7 @@ pub fn cli_err_code(args: &[&str], stdin: Option<&[u8]>, expected: i32) -> Strin
 }
 
 /// Asserts exit code `expected` in `cwd` and returns stderr (binary-safe on stdout).
-pub fn cli_err_code_in(cwd: &Path, args: &[&str], stdin: Option<&[u8]>, expected: i32) -> String {
+fn cli_err_code_in(cwd: &Path, args: &[&str], stdin: Option<&[u8]>, expected: i32) -> String {
     stderr_str(&cli_expect_raw_in(cwd, args, stdin, expected))
 }
 
@@ -199,7 +190,7 @@ pub fn cli_err_in(cwd: &Path, args: &[&str], stdin: Option<&[u8]>) -> (i32, Stri
 }
 
 pub fn parse_json_scalar(s: &str) -> ScalarValue {
-    let tape = fjson::build_with_options(s.as_bytes(), fjson::ParseOptions::default())
+    let tape = fjson::build(s.as_bytes(), fjson::ParseOptions::default())
         .unwrap_or_else(|e| panic!("invalid JSON ({e:?}):\n{s}"));
     tape.to_scalar(0)
 }
@@ -302,13 +293,34 @@ pub fn cli_json_expect(args: &[&str], stdin: Option<&[u8]>, code: i32) -> Scalar
     parse_json_scalar(&stdout)
 }
 
+pub fn spawn_follow(args: &[&str]) -> Child {
+    Command::new(stury_bin())
+        .args(args)
+        .env_remove("STURY_CONFIG")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|e| panic!("spawn stury {args:?}: {e}"))
+}
+
+#[cfg(unix)]
+pub fn send_signal(pid: u32, sig: &str) -> bool {
+    let flag = format!("-{sig}");
+    let pid_s = pid.to_string();
+    Command::new("kill")
+        .args([flag.as_str(), pid_s.as_str()])
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
 /// Runs `stury` with extra environment variables set (still removing `STURY_CONFIG`).
 pub fn run_cli_env(args: &[&str], stdin: Option<&[u8]>, envs: &[(&str, &str)]) -> Output {
     run_cli_full(None, args, stdin, envs)
 }
 
-pub type CliOkCase<'a> = (&'a [&'a str], Option<&'a [u8]>, &'a str);
-pub type CliExitCase<'a> = (&'a [&'a str], Option<&'a [u8]>, i32);
+type CliOkCase<'a> = (&'a [&'a str], Option<&'a [u8]>, &'a str);
+type CliExitCase<'a> = (&'a [&'a str], Option<&'a [u8]>, i32);
 
 #[track_caller]
 pub fn cli_ok_cases(cases: &[CliOkCase<'_>]) {

@@ -156,7 +156,9 @@ fn eval_binary_const_cmp_and_const_utf8_cast() {
                     StringView::new_outline(payload, 0, 0),
                     StringView::new_inline(b"short"),
                 ],
-                buffers: BufferBackingList::One(BufferBacking::from_vec(payload.to_vec())),
+                buffers: BufferBackingList::One(
+                    BufferBacking::from_vec(payload.to_vec(), None).unwrap(),
+                ),
             },
         )],
         2,
@@ -292,7 +294,7 @@ fn path_get_handles_constant_dict_struct_variant_chain_and_sq_absent() {
         ColumnData::Variant(Box::new(VariantColumn::from_parts(
             meta,
             vec![sv, sv],
-            BufferBackingList::One(BufferBacking::from_vec(o1)),
+            BufferBackingList::One(BufferBacking::from_vec(o1, None).unwrap()),
         ))),
     );
     let mut s_valid = ValidityBitmap::all_valid(2);

@@ -1,4 +1,4 @@
-//! Single-pass lossless TOML 1.0/1.1 Concrete Syntax Tree (CST) parser (`CstPolicy`) and
+//! Single-pass lossless TOML 1.1 Concrete Syntax Tree (CST) parser (`CstPolicy`) and
 //! validation entrypoints built on [`super::tape::TomlParser`] (`no_std + alloc`,
 //! `#![forbid(unsafe_code)]`).
 
@@ -18,7 +18,6 @@ use crate::model::cst::{FormatId, SyntaxKind as SK, TokenKind as TK};
 use crate::model::diag::CstLimitError;
 use crate::model::diag::EditError;
 
-use super::tape::validate_with_options;
 #[cfg(feature = "cst")]
 use super::tape::{
     KeyStyle, NodeEv, ScalarStyle, TomlModePolicy, TomlParser, default_seed, scan_comment_end,
@@ -27,67 +26,32 @@ use super::tape::{
 #[cfg(feature = "cst")]
 use super::{
     SK_ARRAY_TABLE_SECTION, SK_HEADER, SK_KEY_PATH, SK_KEY_SEG, SK_TABLE_SECTION, TF_MULTILINE,
-    TF_TEMPORAL, TK_DATETIME,
+    TF_TEMPORAL, TK_DATETIME, TomlParseOptions,
 };
-use super::{TomlLimits, TomlParseOptions, TomlSpec};
 
-/// Validates raw UTF-8 bytes as strict TOML 1.1 without building a CST.
-pub fn validate(src: &[u8]) -> Result<(), EditError> {
-    validate_with_spec(src, TomlSpec::V1_1)
-}
-
-/// Validates raw UTF-8 bytes as strict TOML under `spec` without building a CST.
-pub fn validate_with_spec(src: &[u8], spec: TomlSpec) -> Result<(), EditError> {
-    validate_with_options(
-        src,
-        &TomlParseOptions {
-            spec,
-            limits: TomlLimits::default(),
-        },
-    )
-}
-
-/// Parses a TOML 1.1 document into a lossless [`CstTree`] with default [`TomlLimits`].
+/// Parses and strictly validates a TOML 1.1 document in a single pass into a lossless [`CstTree`],
+/// enforcing `opts`.
 #[cfg(feature = "cst")]
-pub fn parse_toml_cst(src: SourceBuf) -> Result<CstTree, EditError> {
-    parse_toml_cst_with_limits(src, TomlSpec::V1_1, TomlLimits::default())
+pub fn parse_toml_cst(src: SourceBuf, opts: &TomlParseOptions) -> Result<CstTree, EditError> {
+    parse_toml_cst_offset(src, opts).map_err(|(e, _)| e)
 }
 
-/// Parses a TOML document under `spec` (`V1_0` or `V1_1`) into a lossless [`CstTree`].
 #[cfg(feature = "cst")]
-pub fn parse_toml_cst_with_spec(src: SourceBuf, spec: TomlSpec) -> Result<CstTree, EditError> {
-    parse_toml_cst_with_limits(src, spec, TomlLimits::default())
-}
-
-/// Parses and strictly validates a TOML document in a single pass into a lossless [`CstTree`],
-/// enforcing `spec` and `limits`.
-#[cfg(feature = "cst")]
-pub fn parse_toml_cst_with_limits(
+pub(crate) fn parse_toml_cst_offset(
     src: SourceBuf,
-    spec: TomlSpec,
-    limits: TomlLimits,
-) -> Result<CstTree, EditError> {
-    let seed = default_seed(src.as_bytes().len());
-    parse_toml_cst_with_limits_and_seed_offset(src, spec, limits, seed).map_err(|(e, _)| e)
-}
-
-#[cfg(feature = "cst")]
-pub(crate) fn parse_toml_cst_with_limits_and_seed_offset(
-    src: SourceBuf,
-    spec: TomlSpec,
-    limits: TomlLimits,
-    seed: u64,
+    opts: &TomlParseOptions,
 ) -> Result<CstTree, (EditError, usize)> {
     let src_len = src.as_bytes().len();
     if src_len > u32::MAX as usize {
         return Err((EditError::Limit(CstLimitError::SourceTooLarge), 0));
     }
+    let seed = opts.seed.unwrap_or_else(|| default_seed(src_len));
     let sink = CstSink {
         b: CstBuilder::new(FormatId::Toml, src),
         section_open: false,
     };
     let (done, _) =
-        TomlParser::<CstPolicy>::new_with_seed(sink, spec, limits, seed).parse_with_offset()?;
+        TomlParser::<CstPolicy>::new_with_seed(sink, opts.limits, seed).parse_with_offset()?;
     done.b.finish().map_err(|e| (EditError::from(e), 0))
 }
 
@@ -154,25 +118,19 @@ impl CstSink {
         Ok(true)
     }
 
-    fn collect_trail(&mut self, pos: &mut usize, nl: bool, req_eol: bool) -> Result<(), EditError> {
+    fn collect_trail(&mut self, pos: &mut usize, req_eol: bool) -> Result<(), EditError> {
         self.hws(pos)?;
-        if nl {
-            self.scan_comment(pos)?;
-            if !self.scan_eol(pos)? && req_eol && *pos < self.src().len() {
-                return Err(EditError::SyntaxError);
-            }
+        self.scan_comment(pos)?;
+        if !self.scan_eol(pos)? && req_eol && *pos < self.src().len() {
+            return Err(EditError::SyntaxError);
         }
         Ok(())
     }
 
-    fn collect_inline_val_trail(
-        &mut self,
-        pos: &mut usize,
-        allow_nl: bool,
-    ) -> Result<(), EditError> {
+    fn collect_inline_val_trail(&mut self, pos: &mut usize) -> Result<(), EditError> {
         self.hws(pos)?;
         if !matches!(self.src().get(*pos), Some(b',' | b']' | b'}')) {
-            self.collect_trail(pos, allow_nl, false)?;
+            self.collect_trail(pos, false)?;
         }
         Ok(())
     }
@@ -199,8 +157,8 @@ impl TomlModePolicy for CstPolicy {
     #[inline]
     fn node(s: &mut Self::Sink, ev: NodeEv) -> Result<(), EditError> {
         match ev {
-            NodeEv::StartDoc(spec) => {
-                s.b.start_node(SK::ROOT, 0, u32::from(spec.is_v11()))?;
+            NodeEv::StartDoc => {
+                s.b.start_node(SK::ROOT, 0, 0)?;
             }
             NodeEv::StartEntry(flow) => {
                 s.b.start_node(SK::ENTRY, if flow { NF::FLOW } else { 0 }, 0)?;
@@ -228,19 +186,13 @@ impl TomlModePolicy for CstPolicy {
         Ok(())
     }
 
-    fn collect_lead(
-        s: &mut Self::Sink,
-        pos: &mut usize,
-        allow_nl: bool,
-    ) -> Result<Self::Lead, EditError> {
+    fn collect_lead(s: &mut Self::Sink, pos: &mut usize) -> Result<Self::Lead, EditError> {
         let l0 = s.b.mark_trivia();
         loop {
             let before = *pos;
             s.hws(pos)?;
-            if allow_nl {
-                s.scan_comment(pos)?;
-                let _ = s.scan_eol(pos)?;
-            }
+            s.scan_comment(pos)?;
+            let _ = s.scan_eol(pos)?;
             if *pos == before {
                 return Ok((l0, s.b.mark_trivia()));
             }
@@ -254,7 +206,7 @@ impl TomlModePolicy for CstPolicy {
 
     #[inline]
     fn expect_eol(s: &mut Self::Sink, pos: &mut usize) -> Result<(), EditError> {
-        s.collect_trail(pos, true, true)
+        s.collect_trail(pos, true)
     }
 
     fn open_header(
@@ -286,7 +238,7 @@ impl TomlModePolicy for CstPolicy {
         let olen = 1 + usize::from(is_arr);
         let m = s.b.mark_trivia();
         *pos += olen;
-        s.collect_trail(pos, true, true)?;
+        s.collect_trail(pos, true)?;
         s.punct(close, olen, m, m)?;
         s.b.finish_node()?;
         s.section_open = true;
@@ -344,11 +296,12 @@ impl TomlModePolicy for CstPolicy {
         start: usize,
         end: usize,
         lead: Self::Lead,
-        inline_allow_nl: Option<bool>,
+        is_inline: bool,
     ) -> Result<(), EditError> {
-        match inline_allow_nl {
-            None => s.collect_trail(pos, true, true)?,
-            Some(allow_nl) => s.collect_inline_val_trail(pos, allow_nl)?,
+        if is_inline {
+            s.collect_inline_val_trail(pos)?;
+        } else {
+            s.collect_trail(pos, true)?;
         }
         let (tk, tf) = match style {
             ScalarStyle::String { lit, multi } => {
@@ -373,27 +326,21 @@ impl TomlModePolicy for CstPolicy {
         s: &mut Self::Sink,
         pos: &mut usize,
         is_array: bool,
-        allow_nl: bool,
         lead: Self::Lead,
     ) -> Result<(), EditError> {
         let sk = if is_array { SK::ARRAY } else { SK::OBJECT };
         s.b.start_node(sk, NF::FLOW, 0)?;
         let op = *pos;
         *pos += 1;
-        s.collect_trail(pos, allow_nl, false)?;
+        s.collect_trail(pos, false)?;
         s.punct(op, 1, lead.0, lead.1)?;
         Ok(())
     }
 
-    fn on_comma(
-        s: &mut Self::Sink,
-        pos: &mut usize,
-        allow_nl: bool,
-        lead: Self::Lead,
-    ) -> Result<(), EditError> {
+    fn on_comma(s: &mut Self::Sink, pos: &mut usize, lead: Self::Lead) -> Result<(), EditError> {
         let cp = *pos;
         *pos += 1;
-        s.collect_trail(pos, allow_nl, false)?;
+        s.collect_trail(pos, false)?;
         s.punct(cp, 1, lead.0, lead.1)?;
         s.b.finish_node()?;
         Ok(())
@@ -404,16 +351,17 @@ impl TomlModePolicy for CstPolicy {
         pos: &mut usize,
         close_child: bool,
         lead: Self::Lead,
-        parent_allow_nl: Option<bool>,
+        in_parent: bool,
     ) -> Result<(), EditError> {
         if close_child {
             s.b.finish_node()?;
         }
         let cp = *pos;
         *pos += 1;
-        match parent_allow_nl {
-            None => s.collect_trail(pos, true, true)?,
-            Some(allow_nl) => s.collect_inline_val_trail(pos, allow_nl)?,
+        if in_parent {
+            s.collect_inline_val_trail(pos)?;
+        } else {
+            s.collect_trail(pos, true)?;
         }
         s.punct(cp, 1, lead.0, lead.1)?;
         s.b.finish_node()?;

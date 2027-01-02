@@ -819,7 +819,7 @@ fn ddlless_sqlite_table_source_caps_wider_later_rows() {
     let src = Arc::new(SqliteTableSource::from_bytes(db).unwrap());
     assert_eq!(src.table_schema().columns.len(), 1);
     let eng = QueryEngine::new().with_primary(src);
-    let res = eng.query_sql_serial("SELECT * FROM input").unwrap().batches;
+    let res = eng.query_sql_serial("SELECT * FROM _").unwrap().batches;
     assert_eq!(res.len(), 1);
     assert_eq!(res[0].columns.len(), 1);
     assert_eq!(res[0].len(), 2);
@@ -1039,7 +1039,7 @@ fn cli_fmt_and_sql_to_sqlite_passes_integrity_check() {
     cli_ok(
         &[
             "--sql",
-            "SELECT region, SUM(amount) AS total FROM input GROUP BY region ORDER BY region",
+            "SELECT region, SUM(amount) AS total FROM _ GROUP BY region ORDER BY region",
             "--to",
             "sqlite",
             "--out-sheet",
@@ -1062,7 +1062,7 @@ assert rows == [("eu", 25.0), ("us", 25.0)], rows
 #[cfg(feature = "cli")]
 #[test]
 fn cli_pipeline_end_to_end_sql_anonymize_check_sqlite_and_partitioned() {
-    use crate::common::cli::{cli_expect_raw, cli_ok, cli_ok_contains};
+    use crate::common::cli::{cli_err_contains, cli_expect_raw, cli_ok};
     let tmp = TempDirGuard::new("cli_pipeline_e2e");
     let dir = tmp.root();
 
@@ -1089,7 +1089,7 @@ fn cli_pipeline_end_to_end_sql_anonymize_check_sqlite_and_partitioned() {
         "etl.toml",
         r#"
 name = "orders-etl"
-max_memory = "64M"
+max_memory = 67108864
 
 [source]
 path = "orders.csv"
@@ -1097,9 +1097,9 @@ path = "orders.csv"
 [[stages]]
 kind = "query"
 lang = "sql"
-expr = "SELECT o.id, o.email, o.amount, r.name AS region_name, o.day FROM input o JOIN regions r ON o.region = r.code ORDER BY o.id"
-[stages.with]
-regions = "regions.csv"
+expr = "SELECT o.id, o.email, o.amount, r.name AS region_name, o.day FROM _ o JOIN regions r ON o.region = r.code ORDER BY o.id"
+[stages.with.regions]
+path = "regions.csv"
 
 [[stages]]
 kind = "anonymize"
@@ -1122,10 +1122,11 @@ table = "clean_orders"
 "#,
     );
 
-    // --dry-run must print plan and write NO files
-    cli_ok_contains(
-        &["pipeline", &spec_toml, "--dry-run"],
+    // --explain must print plan to stderr and write NO files
+    cli_err_contains(
+        &["pipeline", &spec_toml, "--explain"],
         None,
+        0,
         &["Pipeline Plan: orders-etl"],
     );
     assert!(!dir.join("clean_orders.sqlite").exists());
@@ -1158,7 +1159,7 @@ path = "orders.csv"
 [[pipeline.part_out.stages]]
 kind = "query"
 lang = "sql"
-expr = "SELECT id, region, amount FROM input WHERE amount > 0"
+expr = "SELECT id, region, amount FROM _ WHERE amount > 0"
 [pipeline.part_out.sink]
 path = "part_parquet"
 format = "parquet"

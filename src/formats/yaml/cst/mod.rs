@@ -90,28 +90,18 @@ pub(crate) enum TrK {
 pub(crate) type TriviaPiece = ();
 
 #[cfg(feature = "cst")]
-pub use format::convert_yaml_to_json;
+pub use parse::parse_yaml_cst;
 #[cfg(feature = "cst")]
 pub(crate) use parse::parse_yaml_cst_with_depth_offset;
-pub(crate) use parse::validate_yaml_with_depth_schema_dups_and_seed_offset;
+pub(crate) use parse::validate_offset;
+pub use parse::{DEFAULT_YAML_MAX_DEPTH, validate};
 #[cfg(feature = "cst")]
-pub use parse::{parse_yaml_cst, parse_yaml_cst_with_depth};
-pub use parse::{validate_yaml, validate_yaml_with_opts};
+pub use project::project_yaml_document_tape;
 pub use project::{
     DuplicateKeyPolicy, YamlProjectionLimits, YamlReadOptions, for_each_yaml_doc_tape,
-    for_each_yaml_doc_tape_with_opts, parse_yaml_to_tape, parse_yaml_to_tape_with_opts,
-    parse_yaml_to_tape_with_schema,
+    parse_yaml_to_tape,
 };
-pub(crate) use project::{
-    YamlErrorInfo, for_each_yaml_doc_tape_with_schema_and_seed_offset,
-    parse_yaml_to_tape_with_schema_and_seed_offset,
-};
-#[cfg(feature = "cst")]
-pub use project::{
-    project_yaml_document_tape, project_yaml_document_tape_with_limits,
-    project_yaml_document_tape_with_limits_and_schema, project_yaml_document_tape_with_opts,
-    project_yaml_document_tape_with_schema, project_yaml_tape, project_yaml_tape_with_policy,
-};
+pub(crate) use project::{YamlErrorInfo, for_each_yaml_doc_tape_offset, parse_yaml_to_tape_offset};
 pub use scalar::QuotingPolicy;
 #[cfg(feature = "cst")]
 #[doc(hidden)]
@@ -122,7 +112,7 @@ pub use scalar::{
     decode_single_quoted, needs_quoting,
 };
 pub(crate) use scalar::{
-    ScalarFmtCtx, format_double_quoted, format_yaml_string_ctx, is_valid_yaml_anchor_str,
+    ScalarFmtCtx, format_double_quoted_into, format_yaml_string_ctx_into, is_valid_yaml_anchor_str,
     is_valid_yaml_comment_str, is_valid_yaml_tag, needs_quoting_for_schema, write_yaml_f64_bytes,
 };
 
@@ -180,7 +170,10 @@ impl YamlCstAdapter {
     }
 
     pub(crate) fn validate_raw_value(self, raw: &str) -> Result<CstTree, EE> {
-        let tree = parse_yaml_cst(SourceBuf::from_utf8(raw.as_bytes().to_vec())?)?;
+        let tree = parse_yaml_cst(
+            SourceBuf::from_utf8(raw.as_bytes().to_vec())?,
+            DEFAULT_YAML_MAX_DEPTH,
+        )?;
         (document_nodes(&tree).len() == 1)
             .then_some(tree)
             .ok_or(EE::SyntaxError)
@@ -768,9 +761,18 @@ mod tests {
     #[test]
     fn yaml_lib_roundtrip_scalars_and_aliases() {
         let raw = b"%YAML 1.2\n---\n# banner\nbase: &b\n  k: 0x10\n  s: 'it''s'\nderived:\n  <<: *b\n  k: 99\n  lit: |-\n    line1\n    line2\n";
-        let tree = parse_yaml_cst(SourceBuf::from_utf8(raw.to_vec()).unwrap()).unwrap();
+        let tree = parse_yaml_cst(
+            SourceBuf::from_utf8(raw.to_vec()).unwrap(),
+            crate::formats::yaml::DEFAULT_YAML_MAX_DEPTH,
+        )
+        .unwrap();
         assert_eq!(tree.render(), raw);
-        let (tape, facts, prov) = project_yaml_tape(&tree).unwrap();
+        let (tape, facts, prov) = project_yaml_document_tape(
+            &tree,
+            0,
+            crate::formats::yaml::YamlReadOptions::for_source_len(tree.source().len()),
+        )
+        .unwrap();
         assert_eq!(tape.nodes().len(), prov.len());
         let facts = facts.expect("facts present");
         assert!(

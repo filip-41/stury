@@ -31,7 +31,7 @@ use super::PipelineError;
 
 /// Aggregate counters collected during an in-process anonymize stage (zero raw values).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct AnonBatchStats {
+pub(crate) struct AnonBatchStats {
     /// Total cells transformed across all matched columns.
     pub cells_transformed: u64,
     /// Number of columns dropped by `AnonClass::Drop` rules.
@@ -95,7 +95,11 @@ fn variant_ref_to_scalar_view(vref: VariantRef<'_>) -> Option<ValueView<'_>> {
     })
 }
 
-fn value_view_to_string<'a>(view: ValueView<'_>, buf: &'a mut String) -> Option<&'a str> {
+fn value_view_to_string<'a>(
+    view: ValueView<'_>,
+    buf: &'a mut String,
+    scratch_bytes: &mut Vec<u8>,
+) -> Option<&'a str> {
     buf.clear();
     match view {
         ValueView::Null | ValueView::Absent => return None,
@@ -118,23 +122,27 @@ fn value_view_to_string<'a>(view: ValueView<'_>, buf: &'a mut String) -> Option<
         ValueView::Binary(b) => crate::model::write::encode_hex_lower_sink(b, buf),
         ValueView::Variant(raw) => {
             let (meta, val) = decode_variant_framed(raw)?;
-            return variant_ref_to_string(VariantRef::decode(meta, val)?, buf);
+            return variant_ref_to_string(VariantRef::decode(meta, val)?, buf, scratch_bytes);
         }
         _ => return None,
     }
     Some(buf.as_str())
 }
 
-fn variant_ref_to_string<'a>(vref: VariantRef<'_>, buf: &'a mut String) -> Option<&'a str> {
+fn variant_ref_to_string<'a>(
+    vref: VariantRef<'_>,
+    buf: &'a mut String,
+    scratch_bytes: &mut Vec<u8>,
+) -> Option<&'a str> {
     if let Some(view) = variant_ref_to_scalar_view(vref) {
-        return value_view_to_string(view, buf);
+        return value_view_to_string(view, buf, scratch_bytes);
     }
     buf.clear();
-    let mut tmp = Vec::new();
-    let mut sink = JsonSink::compact_direct(&mut tmp);
+    scratch_bytes.clear();
+    let mut sink = JsonSink::compact_direct(scratch_bytes);
     write_variant_ref_json(vref, 0, &mut sink).ok()?;
     sink.flush_buf().ok()?;
-    buf.push_str(core::str::from_utf8(&tmp).ok()?);
+    buf.push_str(core::str::from_utf8(scratch_bytes).ok()?);
     Some(buf.as_str())
 }
 
@@ -142,11 +150,12 @@ fn row_raw_str<'a>(
     dec: &crate::model::columnar::DecodedSlice<'_>,
     r: usize,
     buf: &'a mut String,
+    scratch_bytes: &mut Vec<u8>,
 ) -> Option<&'a str> {
     if let Some(view) = dec.row_view(r) {
-        value_view_to_string(view, buf)
+        value_view_to_string(view, buf, scratch_bytes)
     } else if let Some(vref) = dec.row_variant_ref(r) {
-        variant_ref_to_string(vref, buf)
+        variant_ref_to_string(vref, buf, scratch_bytes)
     } else {
         None
     }
@@ -243,6 +252,7 @@ struct AnonColCtx<'a> {
     stage_per_field: bool,
     stats: &'a mut AnonBatchStats,
     scratch: String,
+    scratch_bytes: Vec<u8>,
     cancel: &'a dyn CancelToken,
 }
 
@@ -562,7 +572,7 @@ impl AnonColCtx<'_> {
                 let dec = col.decode();
                 let scope = build_scope(salt_tag, effective_per_field, path_slice);
                 let (vals, valid) = build_nullable_flat(n_rows, 0.0f64, |r| {
-                    let raw = row_raw_str(&dec, r, &mut self.scratch)?;
+                    let raw = row_raw_str(&dec, r, &mut self.scratch, &mut self.scratch_bytes)?;
                     let jittered = anon_numeric_jitter(key_bytes, &scope, raw, *rel)?;
                     self.stats.cells_transformed += 1;
                     Some(jittered)
@@ -584,7 +594,9 @@ impl AnonColCtx<'_> {
                     if (r & 127) == 0 && self.cancel.is_cancelled() {
                         return Err(PipelineError::Cancelled);
                     }
-                    let Some(raw_str) = row_raw_str(&dec, r, &mut self.scratch) else {
+                    let Some(raw_str) =
+                        row_raw_str(&dec, r, &mut self.scratch, &mut self.scratch_bytes)
+                    else {
                         push_utf8_opt(&mut packer, &mut valid, None)?;
                         continue;
                     };
@@ -639,11 +651,12 @@ pub(crate) fn anonymize_batch_in_process(
         let col = batch.columns.get(eidx)?;
         let dec = col.decode();
         let mut tmp = String::new();
+        let mut tmp_bytes = Vec::new();
         let mut vals = Vec::with_capacity(n_rows);
         for r in 0..n_rows {
             let opt = dec
                 .row_view(r)
-                .and_then(|v| value_view_to_string(v, &mut tmp).map(String::from));
+                .and_then(|v| value_view_to_string(v, &mut tmp, &mut tmp_bytes).map(String::from));
             vals.push(opt);
         }
         Some(vals)
@@ -660,6 +673,7 @@ pub(crate) fn anonymize_batch_in_process(
         stage_per_field,
         stats,
         scratch: String::new(),
+        scratch_bytes: Vec::new(),
         cancel,
     };
 

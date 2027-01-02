@@ -12,9 +12,44 @@ use super::SqlError;
 use super::ast::{ExprKind, SqlExpr, Stmt};
 use super::lex::{Tok, Token};
 
-const CLAUSE_KEYWORDS: &str = "\
-from where group having window qualify order limit offset union intersect except \
-join inner left right full cross semi anti asof natural on using into set when then else end as and or fetch for";
+const CLAUSE_KEYWORDS: &[&str] = &[
+    "select",
+    "from",
+    "where",
+    "group",
+    "having",
+    "window",
+    "qualify",
+    "order",
+    "limit",
+    "offset",
+    "union",
+    "intersect",
+    "except",
+    "join",
+    "inner",
+    "left",
+    "right",
+    "full",
+    "cross",
+    "semi",
+    "anti",
+    "asof",
+    "natural",
+    "on",
+    "using",
+    "into",
+    "set",
+    "when",
+    "then",
+    "else",
+    "end",
+    "as",
+    "and",
+    "or",
+    "fetch",
+    "for",
+];
 
 pub(super) fn parse_statement(tokens: &[Token], max_depth: usize) -> Result<Stmt, SqlError> {
     parse_statement_with_depths(tokens, 0, 0, max_depth.clamp(4, super::MAX_SQL_DEPTH))
@@ -322,7 +357,7 @@ impl<'a> Parser<'a> {
     pub(super) fn is_clause_keyword(&self) -> bool {
         matches!(
             &self.cur().kind,
-            Tok::Ident(s) if CLAUSE_KEYWORDS.split(' ').any(|k| s.eq_ignore_ascii_case(k))
+            Tok::Ident(s) if CLAUSE_KEYWORDS.iter().any(|k| s.eq_ignore_ascii_case(k))
         )
     }
 

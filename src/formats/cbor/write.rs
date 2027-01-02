@@ -20,9 +20,6 @@ pub struct CborWriteOptions {
     /// Enforce RFC 8949 §4.2.1 Core Deterministic Encoding (shortest headers, shortest lossless
     /// floats, bignum unification, bytewise lexicographically sorted map keys, duplicate rejection).
     pub deterministic: bool,
-    /// When `deterministic` is `true`, use RFC 7049 §3.9 length-first key order instead of RFC 8949
-    /// §4.2.1 bytewise lexicographic order.
-    pub legacy_length_first_keys: bool,
     /// Maximum nesting depth allowed during encoding (default `256`).
     pub max_depth: usize,
 }
@@ -32,7 +29,6 @@ impl Default for CborWriteOptions {
     fn default() -> Self {
         Self {
             deterministic: false,
-            legacy_length_first_keys: false,
             max_depth: DEFAULT_MAX_DEPTH,
         }
     }
@@ -41,22 +37,6 @@ impl Default for CborWriteOptions {
 pub(super) struct CborCodec;
 
 define_binary_writer!(CborWriter, CborCodec, CborWriteOptions, CborError, "CBOR");
-
-/// Serializes `tape` (and optional `facts`) into an owned CBOR byte buffer.
-pub fn to_bytes(
-    tape: &TreeTape<'_>,
-    facts: Option<&TreeFacts>,
-    det: bool,
-) -> Result<Vec<u8>, CborError> {
-    to_bytes_with_options(
-        tape,
-        facts,
-        CborWriteOptions {
-            deterministic: det,
-            ..Default::default()
-        },
-    )
-}
 
 #[inline(always)]
 fn write_head(mt: u8, arg: u64, out: &mut Vec<u8>) {
@@ -276,13 +256,7 @@ impl BinaryCodec for CborCodec {
     ) -> Result<(), Self::Err> {
         write_head(5, enc.len() as u64, out);
         if opts.deterministic {
-            if opts.legacy_length_first_keys {
-                crate::model::sort_by_cold(&mut enc, &mut |a, b| {
-                    a.0.len().cmp(&b.0.len()).then_with(|| a.0.cmp(&b.0))
-                });
-            } else {
-                crate::model::sort_by_cold(&mut enc, &mut |a, b| a.0.cmp(&b.0));
-            }
+            crate::model::sort_by_cold(&mut enc, &mut |a, b| a.0.cmp(&b.0));
             if enc.windows(2).any(|w| w[0].0 == w[1].0) {
                 return Err(CborError::DuplicateCanonicalKey);
             }

@@ -213,6 +213,23 @@ mod sql_cte_asof_range;
 mod sql_hive_globs;
 
 #[cfg(all(
+    feature = "cli",
+    feature = "fmt-parquet",
+    feature = "fmt-csv",
+    feature = "fmt-json",
+    feature = "fmt-yaml",
+    feature = "fmt-config",
+    feature = "fmt-markdown",
+    feature = "fmt-sheet",
+    feature = "fmt-sqlite",
+    feature = "fmt-protobuf",
+    feature = "fmt-logfmt",
+    feature = "io-gzip",
+    feature = "io-zstd"
+))]
+mod sql_table_funcs;
+
+#[cfg(all(
     feature = "std",
     feature = "fmt-sqlite",
     feature = "fmt-csv",

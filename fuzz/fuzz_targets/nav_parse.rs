@@ -1,7 +1,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use stury::engine::nav::{NavOptions, NavResult, NavValue, eval_plan, is_vns};
+use stury::engine::nav::{NavOptions, NavResult, NavValue, TapeIndex, eval_plan, is_vns};
 use stury::formats::json;
 use stury::formats::xml::cst::{parse_xml_cst, project_xml_tape};
 use stury::ir::nav::{NavOp, NavPlan};
@@ -57,7 +57,8 @@ fn bypass_fast_paths(plan: &NavPlan) -> Option<NavPlan> {
 }
 
 fn check_fast_vs_naive_parity(tape: &TreeTape<'_>, plan: &NavPlan, opts: &NavOptions, query: &str) {
-    let fast_res = eval_plan(tape, plan, opts);
+    let idx = TapeIndex::new(tape);
+    let fast_res = eval_plan(&idx, plan, opts);
     if let Ok(ref res) = fast_res {
         check_nav_result(tape, res, false);
         if let Some(naive_plan) = bypass_fast_paths(plan) {
@@ -65,7 +66,7 @@ fn check_fast_vs_naive_parity(tape: &TreeTape<'_>, plan: &NavPlan, opts: &NavOpt
                 max_steps: opts.max_steps.saturating_add(16),
                 ..*opts
             };
-            if let Ok(naive_res) = eval_plan(tape, &naive_plan, &naive_opts) {
+            if let Ok(naive_res) = eval_plan(&idx, &naive_plan, &naive_opts) {
                 check_nav_result(tape, &naive_res, false);
                 assert_eq!(
                     res.value, naive_res.value,
@@ -96,14 +97,20 @@ fuzz_target!(|data: &[u8]| {
 
     match flags % 3 {
         0 => {
-            if let Ok(plan) = jsonpath::compile_with_paths(query) {
+            let jp_paths = jsonpath::JsonPathOptions {
+                track_normalized_paths: true,
+                ..Default::default()
+            };
+            if let Ok(plan) = jsonpath::compile(query, &jp_paths) {
                 let sample = if doc_bytes.is_empty() {
                     DEEP_JSON_SAMPLE
                 } else {
                     doc_bytes
                 };
-                if let Ok(tape) = json::build(sample) {
-                    if let Ok(res) = eval_plan(&tape, &plan, &opts) {
+                if let Ok(tape) = json::build(sample, stury::formats::json::ParseOptions::default())
+                {
+                    let idx = TapeIndex::new(&tape);
+                    if let Ok(res) = eval_plan(&idx, &plan, &opts) {
                         let expect_paths = !tape.nodes().is_empty()
                             && (plan.track_normalized_paths || opts.track_normalized_paths);
                         check_nav_result(&tape, &res, expect_paths);
@@ -113,10 +120,10 @@ fuzz_target!(|data: &[u8]| {
                         track_normalized_paths: false,
                         ..opts
                     };
-                    if let Ok(plan_np) = jsonpath::compile(query)
+                    if let Ok(plan_np) = jsonpath::compile(query, &Default::default())
                         && let (Ok(r_p), Ok(r_np)) = (
-                            eval_plan(&tape, &plan, &opts),
-                            eval_plan(&tape, &plan_np, &opts_no_paths),
+                            eval_plan(&idx, &plan, &opts),
+                            eval_plan(&idx, &plan_np, &opts_no_paths),
                         )
                     {
                         assert_eq!(
@@ -129,9 +136,9 @@ fuzz_target!(|data: &[u8]| {
         }
         _ => {
             let plan_res = if flags % 3 == 1 {
-                xpath::compile(query)
+                xpath::compile(query, &Default::default())
             } else {
-                css::compile(query)
+                css::compile(query, &Default::default())
             };
             if let Ok(plan) = plan_res {
                 let sample = if doc_bytes.is_empty() {
@@ -140,7 +147,7 @@ fuzz_target!(|data: &[u8]| {
                     doc_bytes
                 };
                 if let Ok(buf) = SourceBuf::from_utf8(sample.to_vec())
-                    && let Ok(tree) = parse_xml_cst(buf)
+                    && let Ok(tree) = parse_xml_cst(buf, stury::formats::xml::MAX_XML_DEPTH)
                     && let Ok((tape, _, _)) = project_xml_tape(&tree)
                 {
                     check_fast_vs_naive_parity(&tape, &plan, &opts, query);

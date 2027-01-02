@@ -92,19 +92,6 @@ pub fn collect_rows_typed_sorted(batches: &[VectorBatch<'_>]) -> Vec<Vec<ScalarV
     rows
 }
 
-pub fn extract_string_views(col: &ColumnVector<'_>, len: usize) -> Vec<Option<String>> {
-    match &col.data {
-        ColumnData::StringView { views, buffers } => (0..len)
-            .map(|r| {
-                col.is_valid(r).then(|| {
-                    String::from_utf8(views[r].as_bytes(buffers.as_slice()).to_vec()).unwrap()
-                })
-            })
-            .collect(),
-        other => panic!("expected StringView column, got {other:?}"),
-    }
-}
-
 pub fn col_i32(vals: Vec<i32>) -> ColumnVector<'static> {
     ColumnVector::new(LogicalType::Int32, ColumnData::FlatI32(vals))
 }
@@ -191,7 +178,7 @@ pub fn col_bytes_view(lt: LogicalType, items: &[Option<&[u8]>]) -> ColumnVector<
     let buffers = if arena.is_empty() {
         BufferBackingList::Empty
     } else {
-        BufferBackingList::One(BufferBacking::from_vec(arena))
+        BufferBackingList::One(BufferBacking::from_vec(arena, None).unwrap())
     };
     ColumnVector::with_validity(
         lt,

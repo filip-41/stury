@@ -21,7 +21,7 @@ use pyo3::types::{
 };
 use stury::CapFlags;
 use stury::FormatId;
-use stury::formats::dispatch::{make_batch_writer, make_tree_writer};
+use stury::formats::dispatch::{make_tree_writer, serialize_batches};
 use stury::model::columnar::{ColumnVector, LogicalType, VectorBatch};
 use stury::model::write::WriteOptions;
 
@@ -557,7 +557,7 @@ fn dump_value_to_py_inner<'py>(
 /// Writes an escaped RFC 8259 JSON string directly into `out` via core's SIMD escaper.
 #[inline]
 fn write_json_str_bytes(s: &str, out: &mut Vec<u8>) {
-    stury::model::write::write_json_escaped_str(s.as_bytes(), false, out);
+    stury::model::write::write_quoted_escaped_str_sink(s.as_bytes(), b'"', false, out);
 }
 
 #[inline]
@@ -763,9 +763,9 @@ fn emit_json_depth<'py>(
         if let Ok(v) = i.extract::<i64>() {
             out.extend_from_slice(v.to_string().as_bytes());
         } else {
-            // Preserve arbitrary-precision `> 128`-bit Python integers verbatim (incl. Python 3.9/3.10 `IntEnum`).
+            // Preserve arbitrary-precision `> 128`-bit Python integers verbatim.
             let s = py.get_type::<PyInt>().call_method1("__str__", (i,))?;
-            out.extend_from_slice(s.str()?.to_cow()?.as_bytes());
+            out.extend_from_slice(s.cast::<PyString>()?.to_cow()?.as_bytes());
         }
         return Ok(());
     }
@@ -953,20 +953,18 @@ pub fn dump_to_bytes(
                     schema.push(ty);
                     cols.push(cv);
                 }
-                let name_refs: Vec<&str> = col_names.iter().map(String::as_str).collect();
                 let batch = VectorBatch::dense(cols, 1, 0);
-                let mut writer = make_batch_writer(other, write_opts)
-                    .map_err(|e| SturyError::new_err(e.to_string()))?;
                 let mut out = Vec::new();
-                writer
-                    .begin(&name_refs, &schema, &mut out)
-                    .map_err(|e| SturyError::new_err(e.to_string()))?;
-                writer
-                    .write_batch(&batch, &mut out)
-                    .map_err(|e| SturyError::new_err(e.to_string()))?;
-                writer
-                    .finish(&mut out)
-                    .map_err(|e| SturyError::new_err(e.to_string()))?;
+                serialize_batches(
+                    &col_names,
+                    &schema,
+                    &[batch],
+                    other,
+                    write_opts,
+                    None,
+                    &mut out,
+                )
+                .map_err(|e| SturyError::new_err(e.to_string()))?;
                 return Ok(out);
             }
             Err(SturyUnsupportedError::new_err(format!(

@@ -15,7 +15,7 @@ use super::atoms::{
 use super::tokenizer::{
     DoctypeToken, RawAttr, StartTag, TextMode, TokSpan, Token, Tokenizer, is_html_ws,
 };
-use super::{HtmlError, HtmlParseOptions, QuirksMode, SpecMode};
+use super::{HtmlError, HtmlParseOptions, QuirksMode};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -34,8 +34,6 @@ enum Mode {
     InTableBody,
     InRow,
     InCell,
-    InSelect,
-    InSelectInTable,
     InTemplate,
     AfterBody,
     InFrameset,
@@ -134,7 +132,6 @@ struct StackEntry {
     scope_button: u64,
     scope_list: u64,
     scope_table: u16,
-    in_select_scope: bool,
     html_integration: bool,
 }
 
@@ -249,7 +246,7 @@ impl<'a> TreeBuilder<'a> {
     ) -> Result<Self, HtmlError> {
         let mut tb = Self {
             src,
-            tok: Tokenizer::new(src, opts.spec_mode),
+            tok: Tokenizer::new(src),
             arena: StagingArena::new(src.len(), opts.max_nodes),
             stack: Vec::with_capacity(32),
             afe: VecDeque::with_capacity(16),
@@ -391,14 +388,8 @@ impl<'a> TreeBuilder<'a> {
         } else {
             0
         };
-        let (mut sd, mut sb, mut sl, mut st, mut in_sel) = prev.map_or((0, 0, 0, 0, false), |p| {
-            (
-                p.scope_default,
-                p.scope_button,
-                p.scope_list,
-                p.scope_table,
-                p.in_select_scope,
-            )
+        let (mut sd, mut sb, mut sl, mut st) = prev.map_or((0, 0, 0, 0), |p| {
+            (p.scope_default, p.scope_button, p.scope_list, p.scope_table)
         });
         if is_special_foreign(ns, atom) || (flags & meta::BARRIER_DEFAULT) != 0 {
             (sd, sb, sl) = (0, 0, 0);
@@ -412,14 +403,10 @@ impl<'a> TreeBuilder<'a> {
         if (flags & meta::BARRIER_TABLE) != 0 {
             st = 0;
         }
-        if ns != Namespace::Html || !matches!(atom, TagAtom::Optgroup | TagAtom::Option) {
-            in_sel = false;
-        }
         if ns == Namespace::Html {
             let b = scope_bit(atom);
             (sd, sb, sl) = (sd | b, sb | b, sl | b);
             st |= table_scope_bit(atom);
-            in_sel |= atom == TagAtom::Select;
         }
         StackEntry {
             node,
@@ -429,7 +416,6 @@ impl<'a> TreeBuilder<'a> {
             scope_button: sb,
             scope_list: sl,
             scope_table: st,
-            in_select_scope: in_sel,
             html_integration,
         }
     }
@@ -607,11 +593,6 @@ impl<'a> TreeBuilder<'a> {
         self.reset_insertion_mode();
     }
 
-    fn leave_select(&mut self) {
-        self.pop_until(TagAtom::Select);
-        self.reset_insertion_mode();
-    }
-
     fn elem_matches(&self, e: StackEntry, atom: TagAtom, name: &[u8], ci: bool) -> bool {
         if atom != TagAtom::Other {
             return e.atom == atom;
@@ -652,21 +633,6 @@ impl<'a> TreeBuilder<'a> {
                 continue;
             }
             self.mode = match atom {
-                TagAtom::Select if self.opts.spec_mode == SpecMode::Html5LibLegacy => {
-                    let in_tbl = !last
-                        && self.stack[..idx]
-                            .iter()
-                            .rev()
-                            .take_while(|e| {
-                                !(e.ns == Namespace::Html && e.atom == TagAtom::Template)
-                            })
-                            .any(|e| e.ns == Namespace::Html && e.atom == TagAtom::Table);
-                    if in_tbl {
-                        Mode::InSelectInTable
-                    } else {
-                        Mode::InSelect
-                    }
-                }
                 TagAtom::Body => Mode::InBody,
                 TagAtom::Td | TagAtom::Th if !last => Mode::InCell,
                 TagAtom::Tr => Mode::InRow,
@@ -1379,8 +1345,6 @@ impl<'a> TreeBuilder<'a> {
             Mode::InTableBody => self.mode_in_table_body(token),
             Mode::InRow => self.mode_in_row(token),
             Mode::InCell => self.mode_in_cell(token),
-            Mode::InSelect => self.mode_in_select(token),
-            Mode::InSelectInTable => self.mode_in_select_in_table(token),
             Mode::InTemplate => self.mode_in_template(token),
             Mode::AfterBody => self.mode_after_body(token),
             Mode::InFrameset => self.mode_frameset(token, false),
@@ -1788,12 +1752,10 @@ impl<'a> TreeBuilder<'a> {
                 Ok(())
             }
             Input => {
-                if self.opts.spec_mode == SpecMode::Living2026 {
-                    if self.in_scope(Select) {
-                        self.pop_until(Select);
-                    } else if self.in_select_fragment_scope() {
-                        return Ok(());
-                    }
+                if self.in_scope(Select) {
+                    self.pop_until(Select);
+                } else if self.in_select_fragment_scope() {
+                    return Ok(());
                 }
                 self.reconstruct_afe()?;
                 let hidden = is_hidden_input(t, &self.tok);
@@ -1815,9 +1777,7 @@ impl<'a> TreeBuilder<'a> {
             Param | Source | Track => self.insert_html(t, false).map(|_| ()),
             Hr => {
                 self.close_p_in_button_scope();
-                if self.opts.spec_mode == SpecMode::Living2026
-                    && (self.in_scope(Select) || self.in_select_fragment_scope())
-                {
+                if self.in_scope(Select) || self.in_select_fragment_scope() {
                     self.generate_implied_end_tags(None);
                 }
                 self.insert_html(t, false)?;
@@ -1844,34 +1804,16 @@ impl<'a> TreeBuilder<'a> {
             }
             Noscript if self.opts.scripting => self.insert_raw(t, TextMode::Rawtext),
             Select => {
-                if self.opts.spec_mode == SpecMode::Living2026
-                    && (self.close_in_scope(Select, None) || self.in_select_fragment_scope())
-                {
+                if self.close_in_scope(Select, None) || self.in_select_fragment_scope() {
                     return Ok(());
                 }
                 self.reconstruct_afe()?;
                 self.insert_html(t, true)?;
                 self.frameset_ok = false;
-                if self.opts.spec_mode == SpecMode::Html5LibLegacy && self.last_pushed {
-                    self.mode = if matches!(
-                        self.mode,
-                        Mode::InTable
-                            | Mode::InCaption
-                            | Mode::InTableBody
-                            | Mode::InRow
-                            | Mode::InCell
-                    ) {
-                        Mode::InSelectInTable
-                    } else {
-                        Mode::InSelect
-                    };
-                }
                 Ok(())
             }
             Optgroup | Option => {
-                if self.opts.spec_mode == SpecMode::Living2026
-                    && (self.in_scope(Select) || self.in_select_fragment_scope())
-                {
+                if self.in_scope(Select) || self.in_select_fragment_scope() {
                     let to_close: &[TagAtom] = if t.atom == Optgroup {
                         &[Option, Optgroup]
                     } else {
@@ -1883,9 +1825,6 @@ impl<'a> TreeBuilder<'a> {
                             self.pop_until(ca);
                         }
                     }
-                } else if self.opts.spec_mode == SpecMode::Html5LibLegacy && t.atom == Optgroup {
-                    self.pop_if(Option);
-                    self.pop_if(Optgroup);
                 } else {
                     self.pop_if(Option);
                 }
@@ -1953,7 +1892,7 @@ impl<'a> TreeBuilder<'a> {
                 self.close_in_scope(atom, matches!(atom, Dd | Dt).then_some(atom));
                 Ok(())
             }
-            Option | Optgroup if self.opts.spec_mode == SpecMode::Living2026 => {
+            Option | Optgroup => {
                 if self.in_scope_dyn(atom) {
                     self.generate_implied_end_tags(Some(atom));
                     self.pop_until(atom);
@@ -2359,85 +2298,8 @@ impl<'a> TreeBuilder<'a> {
     }
 
     // -------------------------------------------------------------------------
-    // Select, Template, Frameset, and Trailing Modes
+    // Template, Frameset, and Trailing Modes
     // -------------------------------------------------------------------------
-
-    fn mode_in_select(&mut self, token: Token) -> Result<(), HtmlError> {
-        use TagAtom::*;
-        let Some(token) = self.handle_trivia(token, None)? else {
-            return Ok(());
-        };
-        match token {
-            Token::Text(t) => self.insert_text_strip_nul(t),
-            Token::StartTag(t) => match t.atom {
-                Html => self.merge_into_html(),
-                Option => {
-                    self.pop_if(Option);
-                    self.insert_html(t, true).map(|_| ())
-                }
-                Optgroup | Hr => {
-                    self.pop_if(Option);
-                    self.pop_if(Optgroup);
-                    self.insert_html(t, t.atom == Optgroup).map(|_| ())
-                }
-                Select | Input | Keygen | Textarea => {
-                    let reprocess = t.atom != Select;
-                    if self.stack.last().is_some_and(|e| e.in_select_scope) {
-                        self.leave_select();
-                        if reprocess {
-                            return self.process_in_mode(self.mode, Token::StartTag(t));
-                        }
-                    }
-                    Ok(())
-                }
-                Script | Template => self.mode_in_head(Token::StartTag(t)),
-                _ => Ok(()),
-            },
-            Token::EndTag(Optgroup, _) => {
-                if self.cur_atom() == Some(Option)
-                    && self.stack.len() >= 2
-                    && self.stack[self.stack.len() - 2].atom == Optgroup
-                {
-                    self.pop_stack();
-                }
-                self.pop_if(Optgroup);
-                Ok(())
-            }
-            Token::EndTag(Option, _) => {
-                self.pop_if(Option);
-                Ok(())
-            }
-            Token::EndTag(Select, _) => {
-                if self.stack.last().is_some_and(|e| e.in_select_scope) {
-                    self.leave_select();
-                }
-                Ok(())
-            }
-            Token::EndTag(Template, _) => self.mode_in_head(token),
-            Token::Eof => self.mode_in_body(Token::Eof),
-            _ => Ok(()),
-        }
-    }
-
-    fn mode_in_select_in_table(&mut self, token: Token) -> Result<(), HtmlError> {
-        use TagAtom::*;
-        let tbl_tag =
-            |a: TagAtom| matches!(a, Caption | Table | Tr | Td | Th) || is_table_section(a);
-        match &token {
-            Token::StartTag(t) if tbl_tag(t.atom) => {
-                self.leave_select();
-                self.process_in_mode(self.mode, token)
-            }
-            Token::EndTag(atom, _) if tbl_tag(*atom) => {
-                if self.in_table_scope(*atom) {
-                    self.leave_select();
-                    return self.process_in_mode(self.mode, token);
-                }
-                Ok(())
-            }
-            _ => self.mode_in_select(token),
-        }
-    }
 
     fn mode_in_template(&mut self, token: Token) -> Result<(), HtmlError> {
         use TagAtom::*;
@@ -2474,8 +2336,6 @@ impl<'a> TreeBuilder<'a> {
                             | Mode::InCell
                             | Mode::InCaption
                             | Mode::InColumnGroup
-                            | Mode::InSelect
-                            | Mode::InSelectInTable
                     ) {
                         return self.process_in_mode(self.mode, Token::Eof);
                     }

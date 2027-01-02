@@ -11,8 +11,8 @@ use stury::model::columnar::{
 use stury::model::cst::{FormatId, SourceEncoding};
 use stury::ops::diff::{
     ColumnarDiffOptions, ConflictStrategy, DiffOp, DiffOptions, DiffValue, MergeOptions,
-    MergeResult, apply_patch_cst, apply_patch_value, diff_batches, diff_batches_with_options,
-    diff_tapes, diff_to_json_patch, diff_values, merge_cst, merge_values, parse_json_patch,
+    MergeResult, PatchOptions, apply_patch_cst, apply_patch_value, diff_batches, diff_tapes,
+    diff_to_json_patch, diff_values, merge_cst, merge_values, parse_json_patch,
 };
 use stury::ops::edit::{EditOptions, EditSession};
 use stury_fuzz::{assert_text_edits_reproduce, backing_from_vec, push_string_view, truncate_utf8};
@@ -245,7 +245,7 @@ fn run_cst_diff_patch_roundtrip(
 
     if diff_opts.max_ops.is_none() {
         let (val_a, val_b) = (tape_to_diff_value(&tape_a), tape_to_diff_value(&tape_b));
-        let patched = apply_patch_value(&val_a, &ops)
+        let patched = apply_patch_value(&val_a, &ops, &PatchOptions::default())
             .expect("apply_patch_value must succeed on diff_tapes output");
         assert_eq!(
             patched, val_b,
@@ -425,7 +425,8 @@ fn fuzz_diff_batches(u: &mut Unstructured<'_>, b0: u8, b1: u8) {
     let total_right: usize = right.iter().map(OwnedBatch::len).sum();
     let ncols = 5usize;
 
-    let res = diff_batches(&left, &right, key_cols).expect("diff_batches must succeed on valid");
+    let res = diff_batches(&left, &right, key_cols, &ColumnarDiffOptions::default())
+        .expect("diff_batches must succeed on valid");
     assert_eq!(
         res.unchanged + res.modified.len() + res.removed.len(),
         total_left,
@@ -459,22 +460,23 @@ fn fuzz_diff_batches(u: &mut Unstructured<'_>, b0: u8, b1: u8) {
         reject_duplicate_keys: false,
         seed: u64::from(b1).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 1,
     };
-    let res_seeded = diff_batches_with_options(&left, &right, key_cols, &seeded_opts)
-        .expect("diff_batches_with_options must succeed with custom seed");
+    let res_seeded = diff_batches(&left, &right, key_cols, &seeded_opts)
+        .expect("diff_batches must succeed with custom seed");
     assert_eq!(
         res, res_seeded,
         "diff_batches result must be invariant across hash seeds"
     );
 
     // Self-diff identity invariant.
-    let self_res = diff_batches(&left, &left, key_cols).expect("self diff_batches must succeed");
+    let self_res = diff_batches(&left, &left, key_cols, &ColumnarDiffOptions::default())
+        .expect("self diff_batches must succeed");
     assert!(self_res.added.is_empty());
     assert!(self_res.removed.is_empty());
     assert!(self_res.modified.is_empty());
     assert_eq!(self_res.unchanged, total_left);
 
     // Duplicate-key rejection path & invalid column error paths must never panic.
-    let _ = diff_batches_with_options(
+    let _ = diff_batches(
         &left,
         &right,
         key_cols,
@@ -483,8 +485,8 @@ fn fuzz_diff_batches(u: &mut Unstructured<'_>, b0: u8, b1: u8) {
             seed: u64::from(b0),
         },
     );
-    let _ = diff_batches(&left, &right, &[]);
-    let _ = diff_batches(&left, &right, &[ncols]);
+    let _ = diff_batches(&left, &right, &[], &ColumnarDiffOptions::default());
+    let _ = diff_batches(&left, &right, &[ncols], &ColumnarDiffOptions::default());
 }
 
 fuzz_target!(|data: &[u8]| {
@@ -509,7 +511,7 @@ fuzz_target!(|data: &[u8]| {
                 DiffValue::Array(vec![DiffValue::Int(10), DiffValue::Int(20)]),
             ),
         ]);
-        let _ = apply_patch_value(&sample, ops);
+        let _ = apply_patch_value(&sample, ops, &PatchOptions::default());
     }
 
     // 2. Fuzz `diff_values` + `apply_patch_value` strict round-trip invariant:
@@ -535,7 +537,7 @@ fuzz_target!(|data: &[u8]| {
     };
 
     if let Ok(ops) = diff_values(&a, &b, &diff_opts) {
-        let patched = apply_patch_value(&a, &ops)
+        let patched = apply_patch_value(&a, &ops, &PatchOptions::default())
             .expect("apply_patch_value must succeed on diff_values output");
         assert_eq!(
             patched, b,
@@ -546,7 +548,7 @@ fuzz_target!(|data: &[u8]| {
         if let Ok(patch_json) = diff_to_json_patch(&ops)
             && let Ok(reparsed_ops) = parse_json_patch(patch_json.as_bytes())
         {
-            let _ = apply_patch_value(&a, &reparsed_ops);
+            let _ = apply_patch_value(&a, &reparsed_ops, &PatchOptions::default());
         }
     }
 

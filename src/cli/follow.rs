@@ -13,7 +13,6 @@ use stury::host::{ByteWrite, SystemClock};
 use stury::model::columnar::ScalarValue;
 use stury::model::format::FormatId as F;
 use stury::model::write::WriteError;
-use stury::ops::query::QueryEngine;
 
 use super::RunExit;
 use super::args::{CliOptions, OutputFormat};
@@ -22,7 +21,7 @@ use super::diag::{CliError as E, EXIT_OK};
 use super::eval::{
     CompiledQuery, EvalError, QueryInput, compile_query, eval_compiled, write_scalars_to_format,
 };
-use super::input::{Res, map_write_err, resolve_filter};
+use super::input::{Res, make_engine, map_write_err, resolve_filter};
 use super::io::detect_format_from_path;
 use super::out::{OutWriter, build_write_options};
 
@@ -307,6 +306,20 @@ impl TrackedFile {
     }
 }
 
+pub(super) fn table_style_for(fmt: OutputFormat) -> super::table::TableStyle {
+    if matches!(fmt, OutputFormat::Markdown) {
+        super::table::TableStyle::Markdown
+    } else {
+        super::table::TableStyle::Box
+    }
+}
+
+pub(super) fn ensure_trailing_newline(buf: &mut Vec<u8>) {
+    if !buf.is_empty() && !buf.ends_with(b"\n") {
+        buf.push(b'\n');
+    }
+}
+
 pub(super) fn emit_streaming_scalars(
     vals: &[ScalarValue],
     o: &CliOptions,
@@ -320,11 +333,7 @@ pub(super) fn emit_streaming_scalars(
     }
     let mut buf = Vec::new();
     if matches!(o.to, Some(OutputFormat::Table | OutputFormat::Markdown)) {
-        let style = if matches!(o.to, Some(OutputFormat::Markdown)) {
-            super::table::TableStyle::Markdown
-        } else {
-            super::table::TableStyle::Box
-        };
+        let style = table_style_for(o.to.unwrap());
         if let Err(e) = super::table::write_scalars_as_display_table_styled(
             vals,
             o.sort_keys,
@@ -386,10 +395,8 @@ pub(super) fn emit_streaming_scalars(
                     if !wo.join_output
                         && !wo.nul_terminated
                         && !super::io::is_binary_format(out_fmt)
-                        && !b.is_empty()
-                        && !b.ends_with(b"\n")
                     {
-                        b.push(b'\n');
+                        ensure_trailing_newline(&mut b);
                     }
                     buf.extend_from_slice(&b);
                 }
@@ -423,7 +430,7 @@ pub(crate) fn run_follow(o: &CliOptions) -> Res {
     let (out_fmt, wo) = build_streaming_write_opts(o);
     let (mut out, eng, clock, mut events_emitted, mut csv_header) = (
         OutWriter::for_options(o)?,
-        QueryEngine::new(),
+        make_engine(o),
         SystemClock::new(),
         0u64,
         None,

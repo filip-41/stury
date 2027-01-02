@@ -1,4 +1,4 @@
-//! Comprehensive integration tests for the `stury-c` versioned C ABI and zero-copy Arrow C
+//! Comprehensive integration tests for the `stury-c` C ABI and zero-copy Arrow C
 //! Data / C Stream interface.
 
 use std::ffi::{CStr, c_char};
@@ -32,22 +32,22 @@ use stury_c::bytes::{SturyBytes, stury_bytes_free};
 use stury_c::db::{
     STURY_DB_CREATE, STURY_DB_INDEX_SEARCH, STURY_DB_INDEX_SECONDARY, STURY_DB_INDEX_UNIQUE,
     SturyDb, SturyDbRead, SturyDbWrite, stury_db_begin_read, stury_db_begin_write, stury_db_close,
-    stury_db_index_add, stury_db_open, stury_db_query_stream, stury_db_query_stream_params,
-    stury_db_read_free, stury_db_read_get, stury_db_read_get_by_index, stury_db_try_begin_write,
-    stury_db_verify_json, stury_db_write_abort, stury_db_write_commit, stury_db_write_create_table,
+    stury_db_index_add, stury_db_open, stury_db_query_stream, stury_db_read_free,
+    stury_db_read_get, stury_db_read_get_by_index, stury_db_try_begin_write, stury_db_verify_json,
+    stury_db_write_abort, stury_db_write_commit, stury_db_write_create_table,
     stury_db_write_delete, stury_db_write_put, stury_db_write_rollback_to,
     stury_db_write_savepoint,
 };
 use stury_c::doc::{
     STURY_KIND_ARRAY, STURY_KIND_BOOL, STURY_KIND_BYTES, STURY_KIND_FLOAT, STURY_KIND_INT,
-    STURY_KIND_INVALID, STURY_KIND_OBJECT, STURY_KIND_STRING, StuCursorV1, SturyDoc,
+    STURY_KIND_INVALID, STURY_KIND_OBJECT, STURY_KIND_STRING, SturyCursor, SturyDoc,
     stury_cursor_bool, stury_cursor_child_at, stury_cursor_f64, stury_cursor_field,
     stury_cursor_free, stury_cursor_i64, stury_cursor_kind, stury_cursor_len, stury_cursor_next,
     stury_cursor_root, stury_cursor_str, stury_doc_free, stury_doc_parse,
 };
 use stury_c::edit::{
-    SturyEdit, stury_edit_commit, stury_edit_delete, stury_edit_free, stury_edit_insert,
-    stury_edit_open, stury_edit_set,
+    SturyEdit, stury_edit_apply, stury_edit_commit, stury_edit_delete, stury_edit_free,
+    stury_edit_insert, stury_edit_open, stury_edit_set,
 };
 use stury_c::error::{
     STURY_ERR_BUSY, STURY_ERR_INVALID_ARG, STURY_ERR_NOT_FOUND, STURY_ERR_QUERY,
@@ -65,10 +65,9 @@ use stury_c::schema::{
     stury_schema_free, stury_schema_infer,
 };
 use stury_c::{
-    STURY_ABI_VERSION, STURY_FORMAT_CBOR, STURY_FORMAT_CSV, STURY_FORMAT_HTML, STURY_FORMAT_JSON,
-    STURY_FORMAT_JSONC, STURY_FORMAT_PARQUET, STURY_FORMAT_SQLITE, STURY_FORMAT_TOML,
-    STURY_FORMAT_UNKNOWN, STURY_FORMAT_XML, STURY_FORMAT_YAML, stury_abi_version,
-    stury_format_from_name, stury_sniff, stury_version,
+    STURY_FORMAT_CBOR, STURY_FORMAT_CSV, STURY_FORMAT_HTML, STURY_FORMAT_JSON, STURY_FORMAT_JSONC,
+    STURY_FORMAT_PARQUET, STURY_FORMAT_SQLITE, STURY_FORMAT_TOML, STURY_FORMAT_UNKNOWN,
+    STURY_FORMAT_XML, STURY_FORMAT_YAML, stury_format_from_name, stury_sniff, stury_version,
 };
 
 fn export_batch(
@@ -235,8 +234,8 @@ fn drain_stream(stream: &mut ArrowArrayStream) -> (Vec<String>, Vec<OwnedBatch>)
     (names, batches)
 }
 
-fn c_cursor_field(parent: *const StuCursorV1, name: &str) -> *mut StuCursorV1 {
-    let mut out: *mut StuCursorV1 = ptr::null_mut();
+fn c_cursor_field(parent: *const SturyCursor, name: &str) -> *mut SturyCursor {
+    let mut out: *mut SturyCursor = ptr::null_mut();
     assert_eq!(
         // SAFETY: `parent` is a live cursor, `name` is readable, and `out` is writable.
         unsafe { stury_cursor_field(parent, name.as_ptr().cast(), name.len(), &mut out) },
@@ -372,7 +371,7 @@ impl TestDb {
         let mut stream = ArrowArrayStream::empty();
         // SAFETY: `self.ptr` is live; `sql`, optional `params`, and `stream` are valid.
         let rc = unsafe {
-            stury_db_query_stream_params(
+            stury_db_query_stream(
                 self.ptr,
                 sql.as_ptr().cast(),
                 sql.len(),
@@ -449,7 +448,6 @@ fn db_r_get_by_index(
 
 #[test]
 fn discovery_version_sniff_and_null_safety() {
-    assert_eq!(stury_abi_version(), STURY_ABI_VERSION);
     // SAFETY: `stury_version` returns a static NUL-terminated C string.
     let ver = unsafe { CStr::from_ptr(stury_version()) }.to_str().unwrap();
     assert!(!ver.is_empty());
@@ -462,7 +460,6 @@ fn discovery_version_sniff_and_null_safety() {
         assert_eq!(stury_sniff(ptr::null(), 0), STURY_FORMAT_UNKNOWN);
         assert_eq!(c_fmt_name("parquet"), STURY_FORMAT_PARQUET);
         assert_eq!(c_fmt_name("logfmt"), stury_c::STURY_FORMAT_LOGFMT);
-        assert_eq!(c_fmt_name("clf"), stury_c::STURY_FORMAT_LOGFMT);
         assert_eq!(
             stury_sniff(lf.as_ptr(), lf.len()),
             stury_c::STURY_FORMAT_LOGFMT
@@ -506,7 +503,7 @@ fn discovery_version_sniff_and_null_safety() {
 }
 
 #[test]
-fn cursor_v1_traversal_and_doc_lifetime() {
+fn cursor_traversal_and_doc_lifetime() {
     let json =
         br#"{"ok":true,"n":42,"pi":3.5,"esc":"hi\n\u0041","arr":[10,20,30],"obj":{"x":"y"}}"#;
     let mut doc: *mut SturyDoc = ptr::null_mut();
@@ -518,10 +515,8 @@ fn cursor_v1_traversal_and_doc_lifetime() {
         );
         assert!(!doc.is_null());
 
-        let mut root: *mut StuCursorV1 = ptr::null_mut();
+        let mut root: *mut SturyCursor = ptr::null_mut();
         assert_eq!(stury_cursor_root(doc, &mut root), STURY_OK);
-        assert_eq!((*root).version, STURY_ABI_VERSION);
-        assert!((*root).size as usize >= std::mem::size_of::<u64>());
 
         // Free doc BEFORE using cursor — cursor holds Arc<OwnedTape>, so this stays 100% sound!
         stury_doc_free(doc);
@@ -563,7 +558,7 @@ fn cursor_v1_traversal_and_doc_lifetime() {
 
         let c_arr = c_cursor_field(root, "arr");
         assert_eq!(stury_cursor_kind(c_arr), STURY_KIND_ARRAY);
-        let mut elem: *mut StuCursorV1 = ptr::null_mut();
+        let mut elem: *mut SturyCursor = ptr::null_mut();
         assert_eq!(stury_cursor_child_at(c_arr, 0, &mut elem), STURY_OK);
         let mut collected = Vec::new();
         loop {
@@ -580,7 +575,7 @@ fn cursor_v1_traversal_and_doc_lifetime() {
         stury_cursor_free(elem);
         stury_cursor_free(c_arr);
 
-        let mut missing: *mut StuCursorV1 = ptr::null_mut();
+        let mut missing: *mut SturyCursor = ptr::null_mut();
         assert_eq!(
             stury_cursor_field(root, c"nope".as_ptr(), 4, &mut missing),
             STURY_ERR_NOT_FOUND
@@ -636,7 +631,7 @@ fn ops_validate_convert_diff_and_query_languages() {
 
     // All 7 query languages
     let csv = b"team,pts\na,10\nb,25\na,15\n";
-    let sql = "SELECT team, SUM(pts) AS total FROM input GROUP BY team ORDER BY team";
+    let sql = "SELECT team, SUM(pts) AS total FROM _ GROUP BY team ORDER BY team";
     let sql_s = c_query_str(csv, STURY_FORMAT_CSV, STURY_LANG_SQL, sql);
     assert!(
         sql_s.contains("\"team\":\"a\"") && sql_s.contains("25"),
@@ -718,6 +713,24 @@ fn lossless_cst_edit_preserves_comments() {
         unsafe { stury_edit_delete(edit, c"/arr/0".as_ptr(), 6) },
         STURY_OK
     );
+    // Unified `stury_edit_apply` dispatches on `stury_lang_t` (jq + sq) and rejects unsupported langs.
+    let jq_upd = ".a = 77";
+    let sq_upd = "update { set input.a = 99 }";
+    // SAFETY: `edit` is live and expression slices are readable.
+    unsafe {
+        assert_eq!(
+            stury_edit_apply(edit, STURY_LANG_JQ, jq_upd.as_ptr().cast(), jq_upd.len()),
+            STURY_OK
+        );
+        assert_eq!(
+            stury_edit_apply(edit, STURY_LANG_SQ, sq_upd.as_ptr().cast(), sq_upd.len()),
+            STURY_OK
+        );
+        assert_eq!(
+            stury_edit_apply(edit, STURY_LANG_SQL, jq_upd.as_ptr().cast(), jq_upd.len()),
+            STURY_ERR_INVALID_ARG
+        );
+    }
     let rendered = c_edit_commit_and_free(edit);
     for needle in [
         "// top comment",
@@ -889,7 +902,14 @@ fn dbsty_crud_busy_and_arrow_query_stream() {
         let sql = "SELECT id, name FROM users ORDER BY id";
         let mut stream = ArrowArrayStream::empty();
         assert_eq!(
-            stury_db_query_stream(db.ptr, sql.as_ptr().cast(), sql.len(), &mut stream),
+            stury_db_query_stream(
+                db.ptr,
+                sql.as_ptr().cast(),
+                sql.len(),
+                ptr::null(),
+                0,
+                &mut stream
+            ),
             STURY_OK,
             "{}",
             last_err_str()
@@ -932,7 +952,7 @@ fn arrow_c_data_roundtrip_all_types_nulls_sel_and_cross_thread_release() {
     let off_b = str_buf.len() as u32;
     str_buf.extend_from_slice(long_b);
     let mut str_buffers = BufferBackingList::Empty;
-    let _ = str_buffers.push(BufferBacking::from_vec(str_buf));
+    let _ = str_buffers.push(BufferBacking::from_vec(str_buf, None).unwrap());
     let str_col = ColumnVector::with_validity(
         LogicalType::Utf8,
         ColumnData::StringView {
@@ -1021,7 +1041,7 @@ fn arrow_c_data_roundtrip_all_types_nulls_sel_and_cross_thread_release() {
     let big_meta: Vec<u8> = (0u8..24).collect();
     let var_val_big = b"variant-payload-longer-than-12-bytes";
     let mut var_bufs = BufferBackingList::Empty;
-    let _ = var_bufs.push(BufferBacking::from_vec(var_val_big.to_vec()));
+    let _ = var_bufs.push(BufferBacking::from_vec(var_val_big.to_vec(), None).unwrap());
     let var_col = ColumnVector::with_validity(
         LogicalType::Variant,
         ColumnData::Variant(Box::new(VariantColumn::from_meta_parts(
@@ -1809,7 +1829,7 @@ fn arrow_signed_dict_timezones_zero_copy_outliers_and_adversarial_guards() {
             "cbor parse err: {}",
             last_err_str()
         );
-        let mut croot: *mut StuCursorV1 = ptr::null_mut();
+        let mut croot: *mut SturyCursor = ptr::null_mut();
         assert_eq!(stury_cursor_root(cdoc, &mut croot), STURY_OK);
         assert_eq!(stury_cursor_kind(croot), STURY_KIND_BYTES);
         let mut ptr_out: *const c_char = ptr::null();
@@ -2032,7 +2052,7 @@ fn dbsty_params_index_lookup_and_savepoint_edge_cases() {
         );
         stury_db_read_free(rtx);
 
-        // query_stream_params edge cases
+        // stury_db_query_stream edge cases
         let sql = "SELECT id FROM emp WHERE dept = $d ORDER BY id";
         let mut st = ArrowArrayStream::empty();
         for (db_p, param_len, out_p) in [
@@ -2045,7 +2065,7 @@ fn dbsty_params_index_lookup_and_savepoint_edge_cases() {
             ),
         ] {
             assert_eq!(
-                stury_db_query_stream_params(
+                stury_db_query_stream(
                     db_p,
                     sql.as_ptr().cast(),
                     sql.len(),
@@ -2080,45 +2100,87 @@ fn dbsty_params_index_lookup_and_savepoint_edge_cases() {
 #[test]
 fn format_parity_tsv_ndjson_schema_native_doc_and_sheet_patch() {
     use stury::FormatId;
-    use stury::host::NeverCancel;
     use stury_c::doc::OwnedTape;
     use stury_c::edit::stury_sheet_patch_json;
-    use stury_c::ops::table_source_from_bytes;
-    use stury_c::schema::check_schema_doc;
+    use stury_c::{STURY_FORMAT_NDJSON, STURY_FORMAT_RFC7464, STURY_FORMAT_TSV};
 
     // 1. TSV table source forces tab delimiter even when cells contain commas.
     let tsv = b"a\tb\nhello,world\t42\n";
-    let tsrc = table_source_from_bytes(tsv, FormatId::Tsv).unwrap();
-    let names: Vec<String> = tsrc
-        .table_schema()
-        .columns
-        .iter()
-        .map(|c| c.name.clone())
-        .collect();
+    let tsv_sql = "SELECT * FROM _";
+    let mut tsv_stream = ArrowArrayStream::empty();
+    assert_eq!(
+        // SAFETY: `tsv`, `tsv_sql`, and `tsv_stream` are valid pointers.
+        unsafe {
+            stury_query_stream(
+                tsv.as_ptr(),
+                tsv.len(),
+                STURY_FORMAT_TSV,
+                STURY_LANG_SQL,
+                tsv_sql.as_ptr().cast(),
+                tsv_sql.len(),
+                &mut tsv_stream,
+            )
+        },
+        STURY_OK,
+        "tsv stream err: {}",
+        last_err_str()
+    );
+    let (names, _) = drain_stream(&mut tsv_stream);
     assert_eq!(names, vec!["a", "b"]);
 
     // 2. NDJSON schema validation checks all records (catches invalid line 2).
     let schema_json =
         br#"{"type":"object","required":["id"],"properties":{"id":{"type":"integer"}}}"#;
-    let doc = stury::ops::schema::load_json_schema(
-        schema_json,
-        &stury::ops::schema::SchemaLoadOptions::default(),
-        &stury::ops::schema::EmptyResolver,
-    )
-    .unwrap();
-    let ndjson = b"{\"id\":1}\n{\"id\":\"oops\"}\n";
-    let (valid, findings) =
-        check_schema_doc(&doc, ndjson, FormatId::Ndjson, false, &NeverCancel).unwrap();
-    assert!(!valid && !findings.is_empty(), "must reject invalid line 2");
+    let mut compiled: *mut SturySchema = ptr::null_mut();
+    // SAFETY: `schema_json` and `compiled` are valid pointers.
+    unsafe {
+        assert_eq!(
+            stury_schema_compile(
+                schema_json.as_ptr(),
+                schema_json.len(),
+                STURY_SCHEMA_JSON,
+                &mut compiled
+            ),
+            STURY_OK
+        );
+        let ndjson = b"{\"id\":1}\n{\"id\":\"oops\"}\n";
+        let (mut valid, mut errs) = (true, SturyBytes::empty());
+        assert_eq!(
+            stury_schema_check(
+                compiled,
+                ndjson.as_ptr(),
+                ndjson.len(),
+                STURY_FORMAT_NDJSON,
+                &mut valid,
+                &mut errs
+            ),
+            STURY_ERR_SCHEMA_INVALID
+        );
+        assert!(
+            !valid && take_bytes(errs).len() > 2,
+            "must reject invalid line 2"
+        );
 
-    // 3. RFC 7464 schema validation also checks all records.
-    let rs = b"\x1e{\"id\":1}\n\x1e{\"id\":\"oops\"}\n";
-    let (rs_valid, rs_findings) =
-        check_schema_doc(&doc, rs, FormatId::Rfc7464, false, &NeverCancel).unwrap();
-    assert!(
-        !rs_valid && !rs_findings.is_empty(),
-        "must reject invalid rs record 2"
-    );
+        // 3. RFC 7464 schema validation also checks all records.
+        let rs = b"\x1e{\"id\":1}\n\x1e{\"id\":\"oops\"}\n";
+        let (mut rs_valid, mut rs_errs) = (true, SturyBytes::empty());
+        assert_eq!(
+            stury_schema_check(
+                compiled,
+                rs.as_ptr(),
+                rs.len(),
+                STURY_FORMAT_RFC7464,
+                &mut rs_valid,
+                &mut rs_errs
+            ),
+            STURY_ERR_SCHEMA_INVALID
+        );
+        assert!(
+            !rs_valid && take_bytes(rs_errs).len() > 2,
+            "must reject invalid rs record 2"
+        );
+        stury_schema_free(compiled);
+    }
 
     // 4. Native OwnedTape::parse for Ndjson, Rfc7464, and Xlsx.
     let nt = OwnedTape::parse(b"{\"x\":1}\n{\"x\":2}\n", FormatId::Ndjson).unwrap();
@@ -2149,7 +2211,14 @@ fn format_parity_tsv_ndjson_schema_native_doc_and_sheet_patch() {
         sheets: vec![sheet],
         date_1904: false,
     };
-    let xlsx = stury::formats::sheet::write_xlsx_workbook(&wb).unwrap();
+    let xlsx = stury::formats::sheet::write_xlsx_workbook(
+        &wb,
+        &stury::formats::sheet::SheetWriteOptions {
+            shared_strings: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
     let xt = OwnedTape::parse(&xlsx, FormatId::Xlsx).unwrap();
     assert!(!xt.tape().nodes().is_empty());
 
@@ -2182,29 +2251,43 @@ fn format_parity_tsv_ndjson_schema_native_doc_and_sheet_patch() {
     );
 
     // 6. NDJSON additionalProperties: false catches unexpected key at record 70 (>64-line sniff window).
-    let strict_schema = stury::ops::schema::load_json_schema(
-        br#"{"type":"object","properties":{"id":{"type":"integer"}},"additionalProperties":false}"#,
-        &stury::ops::schema::SchemaLoadOptions::default(),
-        &stury::ops::schema::EmptyResolver,
-    )
-    .unwrap();
+    let strict_src =
+        br#"{"type":"object","properties":{"id":{"type":"integer"}},"additionalProperties":false}"#;
     let mut big_ndjson = Vec::new();
     for i in 0..69 {
         big_ndjson.extend_from_slice(format!("{{\"id\":{i}}}\n").as_bytes());
     }
     big_ndjson.extend_from_slice(b"{\"id\":69,\"extra\":true}\n");
-    let (ok70, f70) = check_schema_doc(
-        &strict_schema,
-        &big_ndjson,
-        FormatId::Ndjson,
-        false,
-        &NeverCancel,
-    )
-    .unwrap();
-    assert!(
-        !ok70 && !f70.is_empty(),
-        "must reject extra field at record 70"
-    );
+    let mut strict_schema: *mut SturySchema = ptr::null_mut();
+    // SAFETY: Valid input buffers and output pointers.
+    unsafe {
+        assert_eq!(
+            stury_schema_compile(
+                strict_src.as_ptr(),
+                strict_src.len(),
+                STURY_SCHEMA_JSON,
+                &mut strict_schema
+            ),
+            STURY_OK
+        );
+        let (mut ok70, mut e70) = (true, SturyBytes::empty());
+        assert_eq!(
+            stury_schema_check(
+                strict_schema,
+                big_ndjson.as_ptr(),
+                big_ndjson.len(),
+                STURY_FORMAT_NDJSON,
+                &mut ok70,
+                &mut e70
+            ),
+            STURY_ERR_SCHEMA_INVALID
+        );
+        assert!(
+            !ok70 && take_bytes(e70).len() > 2,
+            "must reject extra field at record 70"
+        );
+        stury_schema_free(strict_schema);
+    }
 
     // 7. Native OwnedTape::parse decodes escaped strings in NDJSON and RFC 7464.
     for (src, fmt) in [
@@ -2267,7 +2350,6 @@ fn sqlite_c_abi_sniff_validate_convert_and_sql_query() {
         STURY_FORMAT_SQLITE
     );
     assert_eq!(c_fmt_name("sqlite"), STURY_FORMAT_SQLITE);
-    assert_eq!(c_fmt_name("sqlite3"), STURY_FORMAT_SQLITE);
     assert_eq!(c_validate(&db, STURY_FORMAT_SQLITE), STURY_OK);
 
     let json_str = String::from_utf8(c_convert(
@@ -2460,17 +2542,23 @@ fn arrow_release_in_place_is_idempotent() {
 #[test]
 fn format_parity_markdown_sql_logfmt_opts_sqlite_tape_and_html_edit() {
     use stury::FormatId;
+    use stury::engine::EngineError;
     use stury::formats::dispatch::ReadOptions;
-    use stury::host::{InlineExecutor, NeverCancel};
+    use stury::host::{InlineExecutor, NeverCancel, OwnedReadAt};
+    use stury::model::SourceErrorKind;
+    use stury::ops::query::table_source_from_read_at;
     use stury_c::doc::OwnedTape;
     use stury_c::edit::stury_fmt_range;
-    use stury_c::ops::table_source_from_bytes_with_options;
 
-    // 1. Markdown SQL via C ABI uses structured Markdown tabular views (Sections by default, Tables
+    let table_src = |bytes: &[u8], fmt: FormatId, ro: &ReadOptions| {
+        table_source_from_read_at(Arc::new(OwnedReadAt::from_vec(bytes.to_vec())), fmt, ro)
+    };
+
+    // 1. Markdown SQL via stury uses structured Markdown tabular views (Sections by default, Tables
     //    when sheet is set) AND parses YAML/TOML/JSON frontmatter into JSON with option parity.
     let md = b"---\nauthor: ada\nk: first\nk: second\n---\n\n# Intro\n\nHello world.\n\n| id | name |\n| --- | --- |\n| 1 | alice |\n| 2 | bob |\n";
     let mut ro_sec = ReadOptions::default();
-    let sec_src = table_source_from_bytes_with_options(md, FormatId::Markdown, &ro_sec).unwrap();
+    let sec_src = table_src(md, FormatId::Markdown, &ro_sec).unwrap();
     let sec_cols: Vec<String> = sec_src
         .table_schema()
         .columns
@@ -2498,8 +2586,7 @@ fn format_parity_markdown_sql_logfmt_opts_sqlite_tape_and_html_edit() {
     {
         ro_fm_first.duplicates = Some(1);
     }
-    let fm_first_src =
-        table_source_from_bytes_with_options(md, FormatId::Markdown, &ro_fm_first).unwrap();
+    let fm_first_src = table_src(md, FormatId::Markdown, &ro_fm_first).unwrap();
     let fm_first_bs = fm_first_src
         .scan(None, &[], &InlineExecutor, &NeverCancel)
         .unwrap();
@@ -2508,7 +2595,7 @@ fn format_parity_markdown_sql_logfmt_opts_sqlite_tape_and_html_edit() {
         stury::ScalarValue::Utf8(String::from(r#"{"author":"ada","k":"first"}"#))
     );
     ro_sec.sheet = Some(String::from("0"));
-    let tbl_src = table_source_from_bytes_with_options(md, FormatId::Markdown, &ro_sec).unwrap();
+    let tbl_src = table_src(md, FormatId::Markdown, &ro_sec).unwrap();
     let tbl_cols: Vec<String> = tbl_src
         .table_schema()
         .columns
@@ -2517,15 +2604,15 @@ fn format_parity_markdown_sql_logfmt_opts_sqlite_tape_and_html_edit() {
         .collect();
     assert_eq!(tbl_cols, vec!["id", "name"]);
 
-    // 2. Logfmt table_source_from_bytes_with_options forwards duplicate-key policy (`First` vs `Last`)
-    //    and preserves structured SourceError codes (e.g. max_nodes -> STURY_ERR_LIMIT).
+    // 2. Logfmt table source forwards duplicate-key policy (`First` vs `Last`)
+    //    and preserves structured SourceError kinds (e.g. max_nodes -> OutOfMemory).
     let logfmt = b"k=first k=second\n";
     let mut ro_first = ReadOptions::default();
     #[allow(clippy::field_reassign_with_default)]
     {
         ro_first.duplicates = Some(1); // First
     }
-    let lf_src = table_source_from_bytes_with_options(logfmt, FormatId::Logfmt, &ro_first).unwrap();
+    let lf_src = table_src(logfmt, FormatId::Logfmt, &ro_first).unwrap();
     let lf_bs = lf_src
         .scan(None, &[], &InlineExecutor, &NeverCancel)
         .unwrap();
@@ -2538,10 +2625,13 @@ fn format_parity_markdown_sql_logfmt_opts_sqlite_tape_and_html_edit() {
     {
         ro_lim.max_nodes = Some(1);
     }
-    let lf_lim_err = table_source_from_bytes_with_options(logfmt, FormatId::Logfmt, &ro_lim)
+    let lf_lim_err = table_src(logfmt, FormatId::Logfmt, &ro_lim)
         .err()
         .expect("expected Logfmt max_nodes error");
-    assert_eq!(lf_lim_err.code, stury_c::error::STURY_ERR_LIMIT);
+    assert!(
+        matches!(lf_lim_err, EngineError::Source(ref s) if s.kind == SourceErrorKind::OutOfMemory),
+        "got: {lf_lim_err:?}"
+    );
 
     // 3. OwnedTape::parse decodes SQLite natively without JSON conversion roundtrip, and preserves
     //    non-syntax SourceError codes (e.g. unsupported format version -> STURY_ERR_UNSUPPORTED).
@@ -2554,14 +2644,23 @@ fn format_parity_markdown_sql_logfmt_opts_sqlite_tape_and_html_edit() {
         .err()
         .expect("expected unsupported SQLite version error");
     assert_eq!(sqlite_unsup.code, stury_c::error::STURY_ERR_UNSUPPORTED);
-    let sqlite_tbl_unsup = table_source_from_bytes_with_options(
-        &unsupported_db,
-        FormatId::Sqlite,
-        &ReadOptions::default(),
-    )
-    .err()
-    .expect("expected unsupported SQLite table error");
-    assert_eq!(sqlite_tbl_unsup.code, stury_c::error::STURY_ERR_UNSUPPORTED);
+    let mut unsup_stream = ArrowArrayStream::empty();
+    let unsup_sql = "SELECT * FROM _";
+    assert_eq!(
+        // SAFETY: Valid slices and stack output pointer.
+        unsafe {
+            stury_query_stream(
+                unsupported_db.as_ptr(),
+                unsupported_db.len(),
+                STURY_FORMAT_SQLITE,
+                STURY_LANG_SQL,
+                unsup_sql.as_ptr().cast(),
+                unsup_sql.len(),
+                &mut unsup_stream,
+            )
+        },
+        stury_c::error::STURY_ERR_UNSUPPORTED
+    );
     let mut db = vec![0u8; 1024];
     db[..16].copy_from_slice(b"SQLite format 3\0");
     db[16..18].copy_from_slice(&512u16.to_be_bytes());

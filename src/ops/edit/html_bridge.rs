@@ -665,9 +665,14 @@ pub(super) fn html_commit_session(
 
     let target_fmt = opts.target_format.unwrap_or(FormatId::Html);
     if target_fmt != FormatId::Html {
-        let (tape, facts) = crate::formats::html::parse_html(&committed.bytes)
-            .map_err(|_| EditError::InvalidResult)?;
-        let (out, dropped) = super::write_tape_to_format(&tape, facts.as_ref(), target_fmt)?;
+        let doc = crate::formats::html::parse_html(
+            &committed.bytes,
+            &crate::formats::html::HtmlParseOptions::default(),
+        )
+        .map_err(|_| EditError::InvalidResult)?;
+        let (tape, facts) = (doc.tape, doc.facts);
+        let (out, dropped) =
+            super::write_tape_to_format(&tape, facts.as_ref(), FormatId::Html, target_fmt)?;
         let edits = if out == hs.editor.source() {
             Vec::new()
         } else {

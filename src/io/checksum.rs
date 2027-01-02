@@ -6,8 +6,8 @@
 //! without `io-gzip`. Castagnoli CRC-32C uses the aarch64 `crc` / x86-64 SSE4.2 instructions when
 //! the CPU has them and otherwise a pure-Rust slicing-by-8 lookup table (`0x82F63B78` reflected
 //! polynomial), and exposes RocksDB-style [`mask_crc32c`] / [`unmask_crc32c`] helpers.
-//! [`Xxh32`] / [`xxh32`] / [`xxh32_seed0`] implement streaming and one-shot xxHash32 for LZ4
-//! frame headers, block checksums, and content checksums; [`xxh64`] / [`xxh64_seed0`] implement
+//! [`Xxh32`] / [`xxh32`] implement streaming and one-shot xxHash32 for LZ4
+//! frame headers, block checksums, and content checksums; [`xxh64`] implements
 //! one-shot xxHash64 for Apache Parquet and `.sty` SBBF hashing and schema fingerprinting.
 
 #![forbid(unsafe_code)]
@@ -155,20 +155,7 @@ pub fn crc32c(bytes: &[u8]) -> u32 {
     h.finalize()
 }
 
-/// Masks a Castagnoli CRC-32C checksum using the RocksDB / LevelDB / Snappy framing formula so
-/// nested checksummed frames cannot accidentally cancel out.
-#[inline(always)]
-#[must_use]
-pub const fn mask_crc32c(crc: u32) -> u32 {
-    crate::model::wire::mask_crc32c(crc)
-}
-
-/// Reverses [`mask_crc32c`] to recover the raw Castagnoli CRC-32C checksum.
-#[inline(always)]
-#[must_use]
-pub const fn unmask_crc32c(masked: u32) -> u32 {
-    crate::model::wire::unmask_crc32c(masked)
-}
+pub use crate::model::wire::{mask_crc32c, unmask_crc32c};
 
 /// Computes the RocksDB-masked Castagnoli CRC-32C checksum of `data`.
 #[inline(always)]
@@ -177,7 +164,7 @@ pub fn compute_masked_crc(data: &[u8]) -> u32 {
     mask_crc32c(crc32c(data))
 }
 
-/// Returns `true` iff `data`'s Castagnoli CRC-32C matches the masked checksum `expected`.
+/// Verifies that `data` matches the RocksDB-masked Castagnoli CRC-32C checksum `expected`.
 #[inline(always)]
 #[must_use]
 pub fn verify_masked_crc(data: &[u8], expected: u32) -> bool {
@@ -315,13 +302,6 @@ pub fn xxh32(data: &[u8], seed: u32) -> u32 {
     h.finalize()
 }
 
-/// Computes the 32-bit xxHash32 digest of `data` with `seed = 0` (LZ4 frame standard).
-#[inline]
-#[must_use]
-pub fn xxh32_seed0(data: &[u8]) -> u32 {
-    xxh32(data, 0)
-}
-
 const XXH64_P1: u64 = 0x9E37_79B1_85EB_CA87;
 const XXH64_P2: u64 = 0xC2B2_AE3D_27D4_EB4F;
 const XXH64_P3: u64 = 0x1656_67B1_9E37_79F9;
@@ -429,13 +409,6 @@ pub fn xxh64(data: &[u8], seed: u64) -> u64 {
     )
 }
 
-/// Computes the 64-bit xxHash64 digest of `data` with `seed = 0` (Parquet / `.sty` standard).
-#[inline(always)]
-#[must_use]
-pub fn xxh64_seed0(data: &[u8]) -> u64 {
-    xxh64(data, 0)
-}
-
 /// Computes the 64-bit xxHash64 (`seed = 0`) of a little-endian 8-byte `u64`.
 #[inline(always)]
 #[must_use]
@@ -456,13 +429,6 @@ pub const fn xxh64_seed0_u32(v: u32) -> u64 {
     xxh64_avalanche(h)
 }
 
-/// Fast-path `xxh64(data, 0)` with unrolled `< 32 B` handling for hot columnar hashing loops.
-#[inline(always)]
-#[must_use]
-pub fn xxh64_seed0_fast(data: &[u8]) -> u64 {
-    xxh64_seed0(data)
-}
-
 /// Computes the Parquet / `.sty` wire-compatible little-endian `xxh64(seed = 0)` hash of a typed
 /// [`crate::model::columnar::ScalarValue`], returning `None` for unsupported or mismatched types.
 #[cfg(feature = "__columnar")]
@@ -474,10 +440,10 @@ pub(crate) fn hash_scalar_xxh64_parquet_le(
 ) -> Option<u64> {
     use crate::model::columnar::{LogicalType, ScalarValue};
 
-    let h32 = |v: i32| Some(xxh64_seed0(&v.to_le_bytes()));
-    let h64 = |v: u64| Some(xxh64_seed0(&v.to_le_bytes()));
+    let h32 = |v: i32| Some(xxh64_seed0_u32(v as u32));
+    let h64 = |v: u64| Some(xxh64_seed0_u64(v));
     match (ty.unwrap_dict(), val) {
-        (LogicalType::Bool, ScalarValue::Bool(b)) => Some(xxh64_seed0(&[u8::from(*b)])),
+        (LogicalType::Bool, ScalarValue::Bool(b)) => Some(xxh64(&[u8::from(*b)], 0)),
         (LogicalType::Int32, ScalarValue::Int32(x))
         | (LogicalType::Date32, ScalarValue::Date32(x)) => h32(*x),
         (LogicalType::Int32, ScalarValue::Int64(x)) => i32::try_from(*x).ok().and_then(h32),
@@ -503,10 +469,10 @@ pub(crate) fn hash_scalar_xxh64_parquet_le(
         ) if ss == scale => match *precision {
             0..=9 => i32::try_from(*value).ok().and_then(h32),
             10..=18 => i64::try_from(*value).ok().and_then(|v| h64(v as u64)),
-            _ => Some(xxh64_seed0(&value.to_le_bytes())),
+            _ => Some(xxh64(&value.to_le_bytes(), 0)),
         },
-        (LogicalType::Utf8, ScalarValue::Utf8(s)) => Some(xxh64_seed0(s.as_bytes())),
-        (LogicalType::Binary, ScalarValue::Binary(b)) => Some(xxh64_seed0(b.as_slice())),
+        (LogicalType::Utf8, ScalarValue::Utf8(s)) => Some(xxh64(s.as_bytes(), 0)),
+        (LogicalType::Binary, ScalarValue::Binary(b)) => Some(xxh64(b.as_slice(), 0)),
         _ => None,
     }
 }
@@ -789,14 +755,14 @@ mod tests {
     #[test]
     fn xxh32_standard_vectors_and_streaming_parity() {
         // Official xxHash32 reference vectors (seed = 0).
-        assert_eq!(xxh32_seed0(b""), 0x02CC_5D05);
-        assert_eq!(xxh32_seed0(b"a"), 0x550D_7456);
-        assert_eq!(xxh32_seed0(b"abc"), 0x32D1_53FF);
-        assert_eq!(xxh32_seed0(b"123456789"), 0x937B_AD67);
+        assert_eq!(xxh32(b"", 0), 0x02CC_5D05);
+        assert_eq!(xxh32(b"a", 0), 0x550D_7456);
+        assert_eq!(xxh32(b"abc", 0), 0x32D1_53FF);
+        assert_eq!(xxh32(b"123456789", 0), 0x937B_AD67);
         assert_eq!(xxh32(b"", 0x9E37_79B1), 0x36B7_8AE7);
 
         let data: [u8; 73] = core::array::from_fn(|i| (i as u8).wrapping_mul(41).wrapping_add(3));
-        let whole = xxh32_seed0(&data);
+        let whole = xxh32(&data, 0);
         for split in [0, 1, 3, 4, 15, 16, 17, 31, 32, 48, 72, 73] {
             let mut inc = Xxh32::new(0);
             inc.update(&data[..split]);
@@ -813,16 +779,12 @@ mod tests {
 
     #[test]
     fn xxh64_standard_vectors() {
-        assert_eq!(xxh64_seed0(b""), 0xEF46_DB37_51D8_E999);
-        assert_eq!(xxh64_seed0(b"a"), 0xD24E_C4F1_A98C_6E5B);
-        assert_eq!(xxh64_seed0(b"abc"), 0x44BC_2CF5_AD77_0999);
-        assert_eq!(xxh64_seed0(b"hello world"), 0x45AB_6734_B21E_6968);
+        assert_eq!(xxh64(b"", 0), 0xEF46_DB37_51D8_E999);
+        assert_eq!(xxh64(b"a", 0), 0xD24E_C4F1_A98C_6E5B);
+        assert_eq!(xxh64(b"abc", 0), 0x44BC_2CF5_AD77_0999);
+        assert_eq!(xxh64(b"hello world", 0), 0x45AB_6734_B21E_6968);
         let long = b"0123456789abcdef0123456789abcdef0123456789";
-        assert_eq!(xxh64_seed0(long), 0xA761_90C3_ACF0_8A1C);
-        let buf: [u8; 64] = core::array::from_fn(|i| (i as u8).wrapping_mul(37).wrapping_add(13));
-        for len in 0..=buf.len() {
-            assert_eq!(xxh64_seed0(&buf[..len]), xxh64(&buf[..len], 0));
-        }
+        assert_eq!(xxh64(long, 0), 0xA761_90C3_ACF0_8A1C);
     }
 
     #[test]

@@ -6,9 +6,8 @@ use std::path::Path;
 use stury::engine::auto::{PegEngine, PegLimits, PegScratch};
 use stury::lang::peg;
 use stury::ops::schema::{
-    EmptyResolver, SchemaLoadOptions, ValidateOptions, ValidateScratch,
-    extract_internal_dtd_subset, load_dtd_schema, parse_json_schema, validate_json_bytes,
-    validate_xml_bytes,
+    EmptyResolver, SchemaDialect, SchemaLoadOptions, ValidateOptions, ValidateScratch,
+    extract_internal_dtd_subset, load_schema, validate_json_bytes, validate_xml_bytes,
 };
 
 use super::{push_case, read_fixture};
@@ -30,7 +29,8 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
             line <- { [0-9T:\-Z]+ ' ' [0-9.]+ ' ' [A-Z]+ ' ' [^ ]+ ' status=' status: num ' latency_ms=' lat: num }
             num := [0-9]+ :int
         "#;
-        let prog = peg::compile(grammar).map_err(|e| format!("peg compile: {e}"))?;
+        let prog = peg::compile(grammar, &peg::PegCompileOptions::default())
+            .map_err(|e| format!("peg compile: {e}"))?;
         let engine = PegEngine::new(prog).map_err(|e| format!("peg engine: {e}"))?;
         let lim = PegLimits::default();
 
@@ -46,7 +46,7 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
             let mut lat_sum = 0u64;
             for line in data.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
                 let res = engine
-                    .parse_to_tape(line, true, &lim, &mut sc)
+                    .parse_to_tape(line, None, true, &lim, &mut sc)
                     .expect("peg parse");
                 let nodes = res.tape.nodes();
                 let mut status = 0u64;
@@ -134,9 +134,13 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
         ),
     ] {
         let schema_bytes = read_fixture(fixtures_dir, schema_file)?;
-        let stury_doc =
-            parse_json_schema(&schema_bytes, &SchemaLoadOptions::default(), &EmptyResolver)
-                .map_err(|e| format!("stury parse_json_schema: {e}"))?;
+        let stury_doc = load_schema(
+            &schema_bytes,
+            SchemaDialect::JsonDraft202012,
+            &SchemaLoadOptions::default(),
+            &EmptyResolver,
+        )
+        .map_err(|e| format!("stury load_schema: {e}"))?;
         let schema_val: serde_json::Value =
             serde_json::from_slice(&schema_bytes).map_err(|e| format!("serde_json schema: {e}"))?;
         let js_validator = jsonschema::validator_for(&schema_val)
@@ -147,7 +151,7 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
             let opts = ValidateOptions::fail_fast();
             let mut valid = 0u64;
             for line in &inst_lines {
-                if validate_json_bytes(&stury_doc, line, &opts, &mut sc).valid {
+                if validate_json_bytes(&stury_doc, line, &opts, &mut sc, None).valid {
                     valid += 1;
                 }
             }
@@ -201,13 +205,19 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
         let len = xml_bytes.len() as u64;
         let subset = extract_internal_dtd_subset(&xml_bytes)
             .ok_or_else(|| "catalog_dtd.xml missing internal DTD subset".to_owned())?;
-        let dtd_doc = load_dtd_schema(subset, &SchemaLoadOptions::default())
-            .map_err(|e| format!("stury load_dtd_schema: {e}"))?;
+        let dtd_doc = load_schema(
+            subset,
+            SchemaDialect::XmlDtd,
+            &SchemaLoadOptions::default(),
+            &EmptyResolver,
+        )
+        .map_err(|e| format!("stury load_schema (dtd): {e}"))?;
         let check = validate_xml_bytes(
             &dtd_doc,
             &xml_bytes,
             &ValidateOptions::fail_fast(),
             &mut ValidateScratch::new(),
+            None,
         );
         if !check.valid {
             return Err(format!(
@@ -218,8 +228,13 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
 
         let entries = vec![measure_lib("stury", Some(stury_ver), len, cfg, || {
             let mut sc = ValidateScratch::new();
-            let rep =
-                validate_xml_bytes(&dtd_doc, &xml_bytes, &ValidateOptions::fail_fast(), &mut sc);
+            let rep = validate_xml_bytes(
+                &dtd_doc,
+                &xml_bytes,
+                &ValidateOptions::fail_fast(),
+                &mut sc,
+                None,
+            );
             debug_assert!(rep.valid);
             ProbeOutcome::count(u64::from(rep.valid))
         })];

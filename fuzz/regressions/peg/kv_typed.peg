@@ -1,1 +1,1 @@
-main <- (?<k:str>[a-z]+) '=' (?<v:int>[0-9]+)
+main <- (?<k:string>[a-z]+) '=' (?<v:int>[0-9]+)

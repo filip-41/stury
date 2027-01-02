@@ -464,6 +464,14 @@ impl DynamicFilterWorkerCache {
         &mut self.gates
     }
 
+    /// Split-borrows cached [`DynamicFilter`]s alongside mutable per-filter [`SelectivityGate`]s.
+    #[inline]
+    pub(crate) fn filters_and_gates_mut(
+        &mut self,
+    ) -> (Option<&[Arc<DynamicFilter>]>, &mut Vec<SelectivityGate>) {
+        (self.filters.as_deref(), &mut self.gates)
+    }
+
     /// Applies cached dynamic filters and any non-redundant [`ColumnPredicate`] to `batch`,
     /// returning `true` if `batch` still contains surviving rows.
     #[inline]
@@ -1446,20 +1454,27 @@ fn dict_match_mask(values: &ColumnVector<'_>, op: &PredicateOp) -> Vec<bool> {
 
 /// Applies a slice of conjunctive [`ScanPredicate`]s to `batch` using `sel` as scratch space.
 #[allow(dead_code)]
-pub fn apply_scan_predicates(
+pub(crate) fn apply_scan_predicates(
     preds: &[ScanPredicate],
     batch: &mut VectorBatch<'_>,
     sel: &mut Vec<u32>,
 ) {
+    let mut cur = batch.sel.take();
     for sp in preds {
         if let Some(col) = batch.columns.get(sp.col) {
-            eval_column_predicate(col, &sp.op, batch.sel.as_deref(), batch.raw_len, sel);
-            batch.apply_selection(sel.clone());
-            if batch.is_empty() {
+            eval_column_predicate(col, &sp.op, cur.as_deref(), batch.raw_len, sel);
+            let next = core::mem::take(sel);
+            if let Some(prev) = cur {
+                *sel = prev;
+            }
+            let is_empty = next.is_empty();
+            cur = Some(next);
+            if is_empty {
                 break;
             }
         }
     }
+    batch.sel = cur;
 }
 
 /// Evaluates `op` against `col`, appending every matching physical row index into `sel_out`.
@@ -1480,7 +1495,15 @@ pub fn eval_column_predicate(
             [] => {}
             [only] => eval_column_predicate(col, only, sel_in, raw_len, sel_out),
             many => {
-                let mut bits = vec![0u64; raw_len.div_ceil(64)];
+                let nwords = raw_len.div_ceil(64);
+                let mut stack_bits = [0u64; 32];
+                let mut heap_bits = Vec::new();
+                let bits = if nwords <= stack_bits.len() {
+                    &mut stack_bits[..nwords]
+                } else {
+                    heap_bits.resize(nwords, 0u64);
+                    &mut heap_bits[..]
+                };
                 let mut tmp = Vec::new();
                 for sub in many {
                     eval_column_predicate(col, sub, sel_in, raw_len, &mut tmp);
@@ -1574,7 +1597,7 @@ pub fn eval_column_predicate(
         }
         ColumnData::Dictionary { keys, values } => {
             let dm = dict_match_mask(values, op);
-            if dm.iter().any(|&m| m) {
+            if dm.contains(&true) {
                 eval_rows(col, sel_in, raw_len, sel_out, |i| dm[keys.get(i)]);
             }
         }

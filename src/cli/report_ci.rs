@@ -17,10 +17,10 @@ use super::input::Obj;
 use super::io::{lexical_clean, strip_win_verbatim, strip_win_verbatim_path};
 use super::out::pretty_json_scalar;
 
-pub(crate) const SARIF_SCHEMA_URI: &str = "https://json.schemastore.org/sarif-2.1.0.json";
-pub(crate) const SARIF_VERSION: &str = "2.1.0";
-pub(crate) const STURY_INFO_URI: &str = "https://github.com/filip-41/stury";
-pub(crate) const JSON_REPORT_VERSION: u64 = 1;
+const SARIF_SCHEMA_URI: &str = "https://json.schemastore.org/sarif-2.1.0.json";
+const SARIF_VERSION: &str = "2.1.0";
+const STURY_INFO_URI: &str = "https://github.com/filip-41/stury";
+const JSON_REPORT_VERSION: u64 = 1;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum CiLevel {
@@ -112,7 +112,7 @@ fn parse_uint(s: &str) -> Option<(usize, &str)> {
         .flatten()
 }
 
-pub(crate) fn parse_location_prefix<'a>(target: &str, raw: &'a str) -> (usize, usize, &'a str) {
+fn parse_location_prefix<'a>(target: &str, raw: &'a str) -> (usize, usize, &'a str) {
     let s = raw.strip_prefix("stury: ").unwrap_or(raw);
     let rest = if !target.is_empty() && s.starts_with(target) {
         &s[target.len()..]
@@ -251,7 +251,7 @@ pub(crate) fn canonicalize_best_effort(path: &Path) -> PathBuf {
     strip_win_verbatim_path(&abs)
 }
 
-pub(crate) fn normalize_report_path(raw: &str, base_dir: Option<&Path>) -> String {
+fn normalize_report_path(raw: &str, base_dir: Option<&Path>) -> String {
     if raw.is_empty() || raw == "-" || raw == "<stdin>" {
         return String::new();
     }
@@ -265,19 +265,49 @@ pub(crate) fn normalize_report_path(raw: &str, base_dir: Option<&Path>) -> Strin
 }
 
 pub(crate) fn clean_slashes(raw: &str) -> String {
-    let mut s = strip_win_verbatim(raw.to_owned()).replace('\\', "/");
-    for (from, to) in [("//", "/"), ("/./", "/")] {
-        while s.contains(from) {
-            s = s.replace(from, to);
+    let stripped = strip_win_verbatim(raw.to_owned());
+    let mut s = stripped.replace('\\', "/");
+    if s.is_empty() {
+        return s;
+    }
+    let bytes = s.as_bytes();
+    let is_unc = bytes.starts_with(b"//") && bytes.get(2).is_some_and(|&b| b != b'/');
+    let is_abs = !is_unc && bytes.starts_with(b"/");
+    let rest = if is_unc {
+        &s[2..]
+    } else if is_abs {
+        &s[1..]
+    } else {
+        &s[..]
+    };
+    let mut out = String::with_capacity(s.len());
+    if is_unc {
+        out.push_str("//");
+    } else if is_abs {
+        out.push('/');
+    }
+    let prefix_len = out.len();
+    for seg in rest.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
         }
+        if out.len() > prefix_len {
+            out.push('/');
+        }
+        out.push_str(seg);
     }
-    while let Some(rest) = s.strip_prefix("./") {
-        s = rest.to_owned();
+    if out.len() == prefix_len && !is_abs && !is_unc && rest.ends_with('/') {
+        // Preserve empty relative result for inputs like "./".
+        return String::new();
     }
-    if s.len() > 2 && s.ends_with("/.") {
-        s.truncate(s.len() - 2);
+    if out.len() == prefix_len && !is_abs && !is_unc {
+        return ".".to_owned();
     }
-    s
+    if out.len() == 1 && is_abs && rest == "." {
+        return "/.".to_owned();
+    }
+    s.clear();
+    out
 }
 
 #[inline]
@@ -326,7 +356,7 @@ pub(crate) fn rel_path(base: &Path, target: &Path) -> String {
     }
 }
 
-pub(crate) fn compute_fingerprint(f: &CiFinding) -> String {
+fn compute_fingerprint(f: &CiFinding) -> String {
     let detail = if f.detail_key.is_empty() {
         &f.message
     } else {
@@ -774,5 +804,20 @@ mod tests {
     #[test]
     fn clean_slashes_strips_win_verbatim_prefix() {
         assert_eq!(clean_slashes(r"\\?\C:\repo\a.json"), "C:/repo/a.json");
+    }
+
+    #[test]
+    fn clean_slashes_preserves_unc_and_collapses_dots() {
+        assert_eq!(
+            clean_slashes(r"\\server\share\dir\.\a.json"),
+            "//server/share/dir/a.json"
+        );
+        assert_eq!(
+            clean_slashes("//server/share//sub/./b.json"),
+            "//server/share/sub/b.json"
+        );
+        assert_eq!(clean_slashes("///root//a/./b/."), "/root/a/b");
+        assert_eq!(clean_slashes("././a/./b/."), "a/b");
+        assert_eq!(clean_slashes("."), ".");
     }
 }

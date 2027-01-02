@@ -15,7 +15,7 @@ use crate::model::columnar::{
 };
 use crate::ops::diff::{DEFAULT_MAX_DEPTH, DiffError, GOLDEN_SEED, IndexTable, eq_f64_canonical};
 
-/// Options controlling primary-key columnar diffing via [`diff_batches_with_options`].
+/// Options controlling primary-key columnar diffing via [`diff_batches`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ColumnarDiffOptions {
     /// Reject duplicate primary keys in `left` or `right` with [`DiffError::DuplicateKey`].
@@ -48,17 +48,8 @@ pub struct ColumnarDiffResult {
     pub unchanged: usize,
 }
 
-/// Computes an `O(N)` primary-key diff between two [`OwnedBatch`] slices using default options.
-pub fn diff_batches(
-    left: &[OwnedBatch],
-    right: &[OwnedBatch],
-    key_cols: &[usize],
-) -> Result<ColumnarDiffResult, DiffError> {
-    diff_batches_with_options(left, right, key_cols, &ColumnarDiffOptions::default())
-}
-
 /// Computes an `O(N)` primary-key diff between two [`OwnedBatch`] slices with explicit options.
-pub fn diff_batches_with_options(
+pub fn diff_batches(
     left: &[OwnedBatch],
     right: &[OwnedBatch],
     key_cols: &[usize],

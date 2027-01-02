@@ -91,8 +91,8 @@ pub(crate) fn flush_arena_chunk(
     if arena.is_empty() {
         return Ok(());
     }
-    let bk = BufferBacking::from_vec_with_budget(core::mem::take(arena), budget)
-        .ok_or(EngineError::OutOfMemory)?;
+    let bk =
+        BufferBacking::from_vec(core::mem::take(arena), budget).ok_or(EngineError::OutOfMemory)?;
     let _ = out_bufs.push(bk);
     Ok(())
 }

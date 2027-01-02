@@ -4,9 +4,17 @@
 //! - CSS Selectors Level 4 (all combinators, 7 attr ops + 46 HTML CI attrs, :nth-child of S, all 4 :has() scopes, pup suffixes)
 
 use stury::engine::nav::{
-    ElementView, IRegexp, NavError, NavOptions, NavValue, TapeElementView, TapeIndex, eval_nodes,
-    eval_plan, eval_plan_indexed, is_valid_iregexp, is_vns,
+    ElementView, IRegexp, NavError, NavOptions, NavValue, TapeElementView, TapeIndex, eval_plan,
+    is_valid_iregexp, is_vns,
 };
+
+fn eval_nodes(tape: &TreeTape<'_>, plan: &NavPlan) -> Result<Vec<u32>, NavError> {
+    let idx = TapeIndex::new(tape);
+    match eval_plan(&idx, plan, &NavOptions::default())?.value {
+        NavValue::NodeSet(ns) => Ok(ns),
+        _ => Ok(Vec::new()),
+    }
+}
 use stury::formats::json;
 use stury::formats::xml::cst::{parse_xml_cst, project_xml_tape};
 use stury::ir::nav::{
@@ -17,7 +25,11 @@ use stury::model::cst::SourceBuf;
 use stury::model::{NodeKind, TreeTape};
 
 fn parse_xml(src: &str) -> stury::model::cst::CstTree {
-    parse_xml_cst(SourceBuf::from_utf8(src.as_bytes().to_vec()).expect("utf8")).expect("valid XML")
+    parse_xml_cst(
+        SourceBuf::from_utf8(src.as_bytes().to_vec()).expect("utf8"),
+        stury::formats::xml::MAX_XML_DEPTH,
+    )
+    .expect("valid XML")
 }
 
 fn json_vals_as_strings(tape: &TreeTape<'_>, handles: &[u32]) -> Vec<String> {
@@ -58,34 +70,38 @@ fn elem_ids(tape: &TreeTape<'_>, handles: &[u32]) -> Vec<String> {
 }
 
 fn jp_vals(tape: &TreeTape<'_>, q: &str) -> Vec<String> {
-    let p = jsonpath::compile(q).unwrap_or_else(|e| panic!("jsonpath compile `{q}`: {e}"));
+    let p = jsonpath::compile(q, &Default::default())
+        .unwrap_or_else(|e| panic!("jsonpath compile `{q}`: {e}"));
     json_vals_as_strings(tape, &eval_nodes(tape, &p).unwrap())
 }
 
 fn xp_ids(tape: &TreeTape<'_>, q: &str) -> Vec<String> {
-    let p = xpath::compile(q).unwrap_or_else(|e| panic!("xpath compile `{q}`: {e}"));
+    let p = xpath::compile(q, &Default::default())
+        .unwrap_or_else(|e| panic!("xpath compile `{q}`: {e}"));
     elem_ids(tape, &eval_nodes(tape, &p).unwrap())
 }
 
 fn xp_ids_opts(tape: &TreeTape<'_>, q: &str, opts: &xpath::XPathOptions) -> Vec<String> {
-    let p =
-        xpath::compile_with_options(q, opts).unwrap_or_else(|e| panic!("xpath compile `{q}`: {e}"));
+    let p = xpath::compile(q, opts).unwrap_or_else(|e| panic!("xpath compile `{q}`: {e}"));
     elem_ids(tape, &eval_nodes(tape, &p).unwrap())
 }
 
 fn css_ids(tape: &TreeTape<'_>, q: &str) -> Vec<String> {
-    let p = css::compile(q).unwrap_or_else(|e| panic!("css compile `{q}`: {e}"));
+    let p =
+        css::compile(q, &Default::default()).unwrap_or_else(|e| panic!("css compile `{q}`: {e}"));
     elem_ids(tape, &eval_nodes(tape, &p).unwrap())
 }
 
 fn css_ids_opts(tape: &TreeTape<'_>, q: &str, opts: &css::CssOptions) -> Vec<String> {
-    let p = css::compile_with_options(q, opts).unwrap_or_else(|e| panic!("css compile `{q}`: {e}"));
+    let p = css::compile(q, opts).unwrap_or_else(|e| panic!("css compile `{q}`: {e}"));
     elem_ids(tape, &eval_nodes(tape, &p).unwrap())
 }
 
 fn xp_eval(tape: &TreeTape<'_>, q: &str) -> NavValue {
-    let p = xpath::compile(q).unwrap_or_else(|e| panic!("xpath compile `{q}`: {e}"));
-    eval_plan(tape, &p, &NavOptions::default()).unwrap().value
+    let p = xpath::compile(q, &Default::default())
+        .unwrap_or_else(|e| panic!("xpath compile `{q}`: {e}"));
+    let idx = TapeIndex::new(tape);
+    eval_plan(&idx, &p, &NavOptions::default()).unwrap().value
 }
 
 #[cfg(feature = "query-core")]
@@ -94,7 +110,7 @@ fn eval_nav_ok(
     tape: &TreeTape<'_>,
     plan: &NavPlan,
 ) -> Vec<stury::model::columnar::ScalarValue> {
-    eng.eval_nav_on_tape(tape, plan, &NavOptions::default(), None, None)
+    eng.eval_nav_on_tape(tape, plan, &NavOptions::default(), None, None, None)
         .unwrap()
 }
 
@@ -105,7 +121,7 @@ fn eval_nav_ok(
 #[test]
 fn jsonpath_basic_slices_negative_and_preserve_list_duplicates() {
     let src = br#"{"a": [10, 20, 30, 40, 50], "b": {"x": 1, "y": 2}}"#;
-    let mut tape = json::build(src).unwrap();
+    let mut tape = json::build(src, stury::formats::json::ParseOptions::default()).unwrap();
 
     // PreserveList MUST NOT deduplicate and MUST preserve selector order; negative & zero steps.
     for (q, want) in [
@@ -152,7 +168,7 @@ fn jsonpath_singular_query_errata_8343_8352_and_strict_grammar() {
         "$[\"\\'\"]",                  // \' invalid inside double quotes
     ] {
         assert!(
-            jsonpath::compile(bad).is_err(),
+            jsonpath::compile(bad, &Default::default()).is_err(),
             "expected RFC 9535 compile error for: {bad}"
         );
     }
@@ -171,7 +187,7 @@ fn jsonpath_singular_query_errata_8343_8352_and_strict_grammar() {
         "$[?match(@.a, '[unclosed')]", // invalid I-Regexp compiles cleanly -> LogicalFalse!
     ] {
         assert!(
-            jsonpath::compile(good).is_ok(),
+            jsonpath::compile(good, &Default::default()).is_ok(),
             "expected valid RFC 9535 query: {good}"
         );
     }
@@ -187,7 +203,7 @@ fn jsonpath_nothing_vs_null_functions_iregexp_and_normalized_paths() {
         ],
         "nested": {"a'b": {"c\\d": [10, 20]}}
     }"#;
-    let tape = json::build(src).unwrap();
+    let tape = json::build(src, stury::formats::json::ParseOptions::default()).unwrap();
 
     // Nothing != null, Nothing == Nothing, all 5 §2.4 functions, and RFC 9485 I-Regexp.
     for (q, want) in [
@@ -210,12 +226,23 @@ fn jsonpath_nothing_vs_null_functions_iregexp_and_normalized_paths() {
     assert!(is_valid_iregexp(r"\p{Lu}[a-z]+"));
 
     // Linear-time Thompson NFA: pathological pattern must not hang or blow up!
-    let evil_tape = json::build(br#"{"s": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa!"}"#).unwrap();
+    let evil_tape = json::build(
+        br#"{"s": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa!"}"#,
+        stury::formats::json::ParseOptions::default(),
+    )
+    .unwrap();
     assert!(jp_vals(&evil_tape, r#"$[?match(@.s, "(a+)+b")]"#).is_empty());
 
     // RFC 9535 §2.7 normalized path escaping.
-    let p_norm = jsonpath::compile_with_paths("$.nested..[1]").unwrap();
-    let res = eval_plan(&tape, &p_norm, &NavOptions::default()).unwrap();
+    let p_norm = jsonpath::compile(
+        "$.nested..[1]",
+        &jsonpath::JsonPathOptions {
+            track_normalized_paths: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let res = eval_plan(&TapeIndex::new(&tape), &p_norm, &NavOptions::default()).unwrap();
     assert_eq!(
         res.normalized_paths,
         vec![r#"$['nested']['a\'b']['c\\d'][1]"#]
@@ -225,15 +252,16 @@ fn jsonpath_nothing_vs_null_functions_iregexp_and_normalized_paths() {
 #[test]
 fn jsonpath_multi_step_filter_duplicate_keys_parity() {
     let dup = br#"[{"a":{"x":1},"a":{"b":2}},{"a":{"b":2},"a":{"b":2}},{"a":{"b":3}}]"#;
-    let mut tape = json::build(dup).unwrap();
+    let mut tape = json::build(dup, stury::formats::json::ParseOptions::default()).unwrap();
 
     for hashed in [false, true] {
         if hashed {
             tape.ensure_key_hashes();
         }
         // Existence test must inspect later duplicate `"a"` members instead of breaking on the first.
-        let p_exist = jsonpath::compile("$[?@.a.b]").unwrap();
-        let p_exist_slow = jsonpath::compile(r#"$[?@["a","nonexistent"]["b"]]"#).unwrap();
+        let p_exist = jsonpath::compile("$[?@.a.b]", &Default::default()).unwrap();
+        let p_exist_slow =
+            jsonpath::compile(r#"$[?@["a","nonexistent"]["b"]]"#, &Default::default()).unwrap();
         assert_eq!(
             eval_nodes(&tape, &p_exist).unwrap(),
             eval_nodes(&tape, &p_exist_slow).unwrap()
@@ -244,8 +272,12 @@ fn jsonpath_multi_step_filter_duplicate_keys_parity() {
         // item 0 yields exactly 1 `.a.b` node (`2`) -> match;
         // item 1 yields 2 `.a.b` nodes (`[2, 2]`) -> Nothing -> no match;
         // item 2 yields 1 `.a.b` node (`3`) -> != 2 -> no match.
-        let p_cmp = jsonpath::compile("$[?@.a.b == 2]").unwrap();
-        let p_cnt = jsonpath::compile("$[?count(@.a.b) == 1 && value(@.a.b) == 2]").unwrap();
+        let p_cmp = jsonpath::compile("$[?@.a.b == 2]", &Default::default()).unwrap();
+        let p_cnt = jsonpath::compile(
+            "$[?count(@.a.b) == 1 && value(@.a.b) == 2]",
+            &Default::default(),
+        )
+        .unwrap();
         let got = eval_nodes(&tape, &p_cmp).unwrap();
         assert_eq!(got, eval_nodes(&tape, &p_cnt).unwrap());
         assert_eq!(got.len(), 1);
@@ -311,22 +343,19 @@ fn xpath_all_13_axes_attr_ns_traps_and_doc_order() {
     }
 
     // Rightmost-Spine Climbing `prev_sibling` unit verification directly on TapeIndex!
-    let p2 = xpath::compile_with_options("/d:root/p2:item", &opts).unwrap();
+    let p2 = xpath::compile("/d:root/p2:item", &opts).unwrap();
     let i2_handle = eval_nodes(&tape, &p2).unwrap()[0];
-    let i3_handle = eval_nodes(
-        &tape,
-        &xpath::compile_with_options("//p:item[@id='i3']", &opts).unwrap(),
-    )
-    .unwrap()[0];
+    let i3_handle =
+        eval_nodes(&tape, &xpath::compile("//p:item[@id='i3']", &opts).unwrap()).unwrap()[0];
     assert_eq!(idx.prev_sibling(i3_handle), Some(i2_handle));
 
     // Virtual namespace axis: implicit `xml` binding + shadowed `p` binding + single-u64 W3C doc order!
-    let p_order = xpath::compile_with_options(
+    let p_order = xpath::compile(
         "//p:item[@id='i1']/* | //p:item[@id='i1']/@id | //p:item[@id='i1']/namespace::xml | //p:item[@id='i1']",
         &opts,
     )
     .unwrap();
-    let res = eval_plan_indexed(&idx, &p_order, &NavOptions::default()).unwrap();
+    let res = eval_plan(&idx, &p_order, &NavOptions::default()).unwrap();
     let ordered = res.value.as_nodes().unwrap();
     assert_eq!(ordered.len(), 4);
     assert_eq!(
@@ -344,12 +373,12 @@ fn xpath_all_13_axes_attr_ns_traps_and_doc_order() {
     ); // child element fourth
 
     // Comments and processing instructions.
-    let p_pi = xpath::compile("/processing-instruction('pi-a')").unwrap();
+    let p_pi = xpath::compile("/processing-instruction('pi-a')", &Default::default()).unwrap();
     let pi_nodes = eval_nodes(&tape, &p_pi).unwrap();
     assert_eq!(pi_nodes.len(), 1);
     assert_eq!(idx.xpath_string_value(pi_nodes[0]), "hello");
 
-    let p_comm = xpath::compile("//comment()").unwrap();
+    let p_comm = xpath::compile("//comment()", &Default::default()).unwrap();
     assert_eq!(eval_nodes(&tape, &p_comm).unwrap().len(), 2);
 }
 
@@ -525,7 +554,11 @@ fn css4_combinators_attrs_46_html_ci_pseudo_and_pup_suffix() {
         ("div > p html{}", DisplaySuffix::Html),
         ("div > p attr{class}", DisplaySuffix::Attr("class".into())),
     ] {
-        assert_eq!(css::compile(q).unwrap().display_suffix, want, "{q}");
+        assert_eq!(
+            css::compile(q, &Default::default()).unwrap().display_suffix,
+            want,
+            "{q}"
+        );
     }
 }
 
@@ -574,15 +607,21 @@ fn css4_all_has_scopes_and_deep_linear_time() {
     let deep_cst = parse_xml(&deep);
     let (deep_tape, _, _) = project_xml_tape(&deep_cst).unwrap();
     assert_eq!(
-        eval_nodes(&deep_tape, &css::compile("div:has(span)").unwrap())
-            .unwrap()
-            .len(),
+        eval_nodes(
+            &deep_tape,
+            &css::compile("div:has(span)", &Default::default()).unwrap()
+        )
+        .unwrap()
+        .len(),
         depth
     );
     assert_eq!(
-        eval_nodes(&deep_tape, &css::compile("p:has(~ span)").unwrap())
-            .unwrap()
-            .len(),
+        eval_nodes(
+            &deep_tape,
+            &css::compile("p:has(~ span)", &Default::default()).unwrap()
+        )
+        .unwrap()
+        .len(),
         width
     );
 }
@@ -616,11 +655,7 @@ fn css4_namespaces_complex_is_not_and_element_view() {
     }
 
     // Verify ElementView trait methods directly on projected tape.
-    let r1 = eval_nodes(
-        &tape,
-        &css::compile_with_options("svg|rect", &opts).unwrap(),
-    )
-    .unwrap()[0];
+    let r1 = eval_nodes(&tape, &css::compile("svg|rect", &opts).unwrap()).unwrap()[0];
     let view = TapeElementView::new(&tape, r1);
     assert_eq!(view.tag_qname(), b"s:rect");
     assert_eq!(view.local_name(), b"rect");
@@ -644,9 +679,9 @@ fn css_multibyte_utf8_display_suffix_and_nth_child_extreme_bounds() {
         "a/* 日本語 */ > b",
         "p:contains(日本語)",
     ] {
-        let _ = css::compile(q);
+        let _ = css::compile(q, &Default::default());
     }
-    let ok = css::compile("café text{}").unwrap();
+    let ok = css::compile("café text{}", &Default::default()).unwrap();
     assert_eq!(ok.display_suffix, DisplaySuffix::Text);
 
     // Extreme An+B values (including `i32::MIN` and `-1n-2147483647`) must never overflow or panic.
@@ -661,7 +696,7 @@ fn css_multibyte_utf8_display_suffix_and_nth_child_extreme_bounds() {
         "a:nth-child(-2147483647n-2147483647)",
         "a:nth-child(0n-2147483647)",
     ] {
-        let plan = css::compile(sel).unwrap();
+        let plan = css::compile(sel, &Default::default()).unwrap();
         let _ = eval_nodes(&tape, &plan).unwrap();
     }
 
@@ -723,7 +758,7 @@ fn xpath_id_in_paths_unions_predicates_xml_id_and_unary_minus_depth() {
 
     // Unary `-` parses iteratively and enforces `max_depth` without stack overflow.
     let deep_neg = format!("{}1", "-".repeat(100_000));
-    let err = xpath::compile(&deep_neg).unwrap_err();
+    let err = xpath::compile(&deep_neg, &Default::default()).unwrap_err();
     assert_eq!(err.kind, CompileErrorKind::Depth);
     assert_eq!(xp_eval(&tape, "---5"), NavValue::Number(-5.0));
 }
@@ -732,11 +767,18 @@ fn xpath_id_in_paths_unions_predicates_xml_id_and_unary_minus_depth() {
 fn jsonpath_multi_selector_order_duplicate_key_deep_eq_and_iregexp_unicat() {
     // RFC 9535 §2.5.1.2: node-major selector ordering matches `compile_with_paths`.
     let arr = br#"[{"a":1,"b":2},{"a":3,"b":4}]"#;
-    let tape = json::build(arr).unwrap();
-    let p_plain = jsonpath::compile("$[*]['a', 'b']").unwrap();
-    let p_paths = jsonpath::compile_with_paths("$[*]['a', 'b']").unwrap();
+    let tape = json::build(arr, stury::formats::json::ParseOptions::default()).unwrap();
+    let p_plain = jsonpath::compile("$[*]['a', 'b']", &Default::default()).unwrap();
+    let p_paths = jsonpath::compile(
+        "$[*]['a', 'b']",
+        &jsonpath::JsonPathOptions {
+            track_normalized_paths: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
     let plain_vals = json_vals_as_strings(&tape, &eval_nodes(&tape, &p_plain).unwrap());
-    let path_res = eval_plan(&tape, &p_paths, &NavOptions::default()).unwrap();
+    let path_res = eval_plan(&TapeIndex::new(&tape), &p_paths, &NavOptions::default()).unwrap();
     let path_vals = json_vals_as_strings(&tape, path_res.value.as_nodes().unwrap());
     assert_eq!(plain_vals, vec!["1", "2", "3", "4"]);
     assert_eq!(path_vals, plain_vals);
@@ -751,13 +793,20 @@ fn jsonpath_multi_selector_order_duplicate_key_deep_eq_and_iregexp_unicat() {
         {"lhs": {"x": 1, "x": 2}, "rhs": {"x": 2}},
         {"lhs": {"x": 1, "x": 2}, "rhs": {"x": 2, "x": 1}}
     ]"#;
-    let dup_tape = json::build(dup_src).unwrap();
-    let eq_q = jsonpath::compile("$[?@.lhs == @.rhs]").unwrap();
+    let dup_tape = json::build(dup_src, stury::formats::json::ParseOptions::default()).unwrap();
+    let eq_q = jsonpath::compile("$[?@.lhs == @.rhs]", &Default::default()).unwrap();
     let eq_hits = eval_nodes(&dup_tape, &eq_q).unwrap();
     assert_eq!(eq_hits.len(), 1);
     let idx_hit = eval_plan(
-        &dup_tape,
-        &jsonpath::compile_with_paths("$[?@.lhs == @.rhs]").unwrap(),
+        &TapeIndex::new(&dup_tape),
+        &jsonpath::compile(
+            "$[?@.lhs == @.rhs]",
+            &jsonpath::JsonPathOptions {
+                track_normalized_paths: true,
+                ..Default::default()
+            },
+        )
+        .unwrap(),
         &NavOptions::default(),
     )
     .unwrap();
@@ -806,8 +855,12 @@ fn jsonpath_multi_selector_order_duplicate_key_deep_eq_and_iregexp_unicat() {
         }
     }
     big.push(']');
-    let big_tape = json::build(big.as_bytes()).unwrap();
-    let re_q = jsonpath::compile(r#"$[?match(@.x, "[a-z]+")]"#).unwrap();
+    let big_tape = json::build(
+        big.as_bytes(),
+        stury::formats::json::ParseOptions::default(),
+    )
+    .unwrap();
+    let re_q = jsonpath::compile(r#"$[?match(@.x, "[a-z]+")]"#, &Default::default()).unwrap();
     assert_eq!(eval_nodes(&big_tape, &re_q).unwrap().len(), 1_000);
 }
 
@@ -829,13 +882,13 @@ fn css_html_mode_class_id_optgroup_disabled_and_custom_plan_invariants() {
     let (tape, _, _) = project_xml_tape(&cst).unwrap();
 
     assert_eq!(
-        eval_nodes(&tape, &css::compile(".card").unwrap())
+        eval_nodes(&tape, &css::compile(".card", &Default::default()).unwrap())
             .unwrap()
             .len(),
         1
     );
     assert_eq!(
-        eval_nodes(&tape, &css::compile("#d1").unwrap())
+        eval_nodes(&tape, &css::compile("#d1", &Default::default()).unwrap())
             .unwrap()
             .len(),
         1
@@ -846,15 +899,12 @@ fn css_html_mode_class_id_optgroup_disabled_and_custom_plan_invariants() {
         ..Default::default()
     };
     assert!(
-        eval_nodes(
-            &tape,
-            &css::compile_with_options(".card", &xml_opts).unwrap()
-        )
-        .unwrap()
-        .is_empty()
+        eval_nodes(&tape, &css::compile(".card", &xml_opts).unwrap())
+            .unwrap()
+            .is_empty()
     );
     assert!(
-        eval_nodes(&tape, &css::compile_with_options("#d1", &xml_opts).unwrap())
+        eval_nodes(&tape, &css::compile("#d1", &xml_opts).unwrap())
             .unwrap()
             .is_empty()
     );
@@ -980,9 +1030,12 @@ fn doc_order_staircase_preceding_vns_and_linear_nested_has_scaling() {
     let (tape, _, _) = project_xml_tape(&cst).unwrap();
     let idx = TapeIndex::new(&tape);
 
-    let dos_q =
-        xpath::compile("(//a | //a/@k | //a/namespace::xml)/descendant-or-self::node()").unwrap();
-    let dos_res = eval_plan_indexed(&idx, &dos_q, &NavOptions::default()).unwrap();
+    let dos_q = xpath::compile(
+        "(//a | //a/@k | //a/namespace::xml)/descendant-or-self::node()",
+        &Default::default(),
+    )
+    .unwrap();
+    let dos_res = eval_plan(&idx, &dos_q, &NavOptions::default()).unwrap();
     let dos_nodes = dos_res.value.as_nodes().unwrap();
     assert_eq!(dos_nodes.len(), 4);
     for pair in dos_nodes.windows(2) {
@@ -1013,9 +1066,9 @@ fn doc_order_staircase_preceding_vns_and_linear_nested_has_scaling() {
         max_steps: 80_000,
         ..Default::default()
     };
-    let nested_has = css::compile("div:has(p:has(span))").unwrap();
+    let nested_has = css::compile("div:has(p:has(span))", &Default::default()).unwrap();
     assert_eq!(
-        eval_plan(&wide_tape, &nested_has, &tight)
+        eval_plan(&TapeIndex::new(&wide_tape), &nested_has, &tight)
             .unwrap()
             .value
             .as_nodes()
@@ -1023,9 +1076,9 @@ fn doc_order_staircase_preceding_vns_and_linear_nested_has_scaling() {
             .len(),
         n / 4
     );
-    let comma_has = css::compile("div:has(span, b)").unwrap();
+    let comma_has = css::compile("div:has(span, b)", &Default::default()).unwrap();
     assert_eq!(
-        eval_plan(&wide_tape, &comma_has, &tight)
+        eval_plan(&TapeIndex::new(&wide_tape), &comma_has, &tight)
             .unwrap()
             .value
             .as_nodes()
@@ -1033,9 +1086,9 @@ fn doc_order_staircase_preceding_vns_and_linear_nested_has_scaling() {
             .len(),
         n / 4
     );
-    let not_has = css::compile("div:not(:has(span))").unwrap();
+    let not_has = css::compile("div:not(:has(span))", &Default::default()).unwrap();
     assert_eq!(
-        eval_plan(&wide_tape, &not_has, &tight)
+        eval_plan(&TapeIndex::new(&wide_tape), &not_has, &tight)
             .unwrap()
             .value
             .as_nodes()
@@ -1045,9 +1098,9 @@ fn doc_order_staircase_preceding_vns_and_linear_nested_has_scaling() {
     );
 
     // Grust Staircase `preceding::*` across all `div`s runs in O(N) and enforces `max_steps`.
-    let prec_q = xpath::compile("//div/preceding::div").unwrap();
+    let prec_q = xpath::compile("//div/preceding::div", &Default::default()).unwrap();
     assert_eq!(
-        eval_plan(&wide_tape, &prec_q, &tight)
+        eval_plan(&TapeIndex::new(&wide_tape), &prec_q, &tight)
             .unwrap()
             .value
             .as_nodes()
@@ -1060,14 +1113,14 @@ fn doc_order_staircase_preceding_vns_and_linear_nested_has_scaling() {
         ..Default::default()
     };
     assert_eq!(
-        eval_plan(&wide_tape, &prec_q, &tiny),
+        eval_plan(&TapeIndex::new(&wide_tape), &prec_q, &tiny),
         Err(NavError::StepLimitExceeded)
     );
 
     // Single-step `preceding-sibling::*[1]` and CSS `:is(div + div)` run via `prev_sibling` in O(N).
-    let ps1 = xpath::compile("//div/preceding-sibling::*[1]").unwrap();
+    let ps1 = xpath::compile("//div/preceding-sibling::*[1]", &Default::default()).unwrap();
     assert_eq!(
-        eval_plan(&wide_tape, &ps1, &tight)
+        eval_plan(&TapeIndex::new(&wide_tape), &ps1, &tight)
             .unwrap()
             .value
             .as_nodes()
@@ -1075,9 +1128,9 @@ fn doc_order_staircase_preceding_vns_and_linear_nested_has_scaling() {
             .len(),
         n - 1
     );
-    let css_adj = css::compile(":is(div + div)").unwrap();
+    let css_adj = css::compile(":is(div + div)", &Default::default()).unwrap();
     assert_eq!(
-        eval_plan(&wide_tape, &css_adj, &tight)
+        eval_plan(&TapeIndex::new(&wide_tape), &css_adj, &tight)
             .unwrap()
             .value
             .as_nodes()
@@ -1086,21 +1139,21 @@ fn doc_order_staircase_preceding_vns_and_linear_nested_has_scaling() {
         n - 1
     );
     // Skipping comment + PI siblings backward lands on the last `div`.
-    let tail_prev = xpath::compile("//tail/preceding-sibling::*[1]").unwrap();
+    let tail_prev = xpath::compile("//tail/preceding-sibling::*[1]", &Default::default()).unwrap();
     assert_eq!(eval_nodes(&wide_tape, &tail_prev).unwrap().len(), 1);
 
     // Virtual namespace lookup across all elements is indexed by owner and stable across calls.
     let wide_idx = TapeIndex::new(&wide_tape);
-    let ns_q = xpath::compile("//div/namespace::*").unwrap();
-    let ns1 = eval_plan_indexed(&wide_idx, &ns_q, &tight).unwrap();
-    let ns2 = eval_plan_indexed(&wide_idx, &ns_q, &tight).unwrap();
+    let ns_q = xpath::compile("//div/namespace::*", &Default::default()).unwrap();
+    let ns1 = eval_plan(&wide_idx, &ns_q, &tight).unwrap();
+    let ns2 = eval_plan(&wide_idx, &ns_q, &tight).unwrap();
     assert_eq!(ns1.value.as_nodes().unwrap().len(), n * 3); // xml + a + b
     assert_eq!(ns1.value, ns2.value);
 }
 
 #[test]
 fn nav_ancestor_bloom_reverse_axis_last_and_unescape() {
-    use stury::model::{ParseErrorKind, unescape_json_string, unescape_json_string_append};
+    use stury::model::{ParseErrorKind, unescape_json_string_append};
 
     // 1. Ancestor bloom filter soundness: subject class inside `:is()`/`:not()` must not leak
     //    into ancestor bloom requirements, and deep CSS/XPath ancestor chains stay exact.
@@ -1157,13 +1210,15 @@ fn nav_ancestor_bloom_reverse_axis_last_and_unescape() {
         assert_eq!(xp_ids(&lt, q), want, "{q}");
     }
 
-    // 3. `unescape_json_string`: long clean spans, dense escapes, consecutive `\uXXXX`, surrogates,
+    // 3. `unescape_json_string_append`: long clean spans, dense escapes, consecutive `\uXXXX`, surrogates,
     //    and strict error parity.
     let mut out = Vec::new();
     let long_clean = b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
-    unescape_json_string(long_clean, &mut out).unwrap();
+    out.clear();
+    unescape_json_string_append(long_clean, &mut out).unwrap();
     assert_eq!(out, long_clean);
-    unescape_json_string(
+    out.clear();
+    unescape_json_string_append(
         br#"pre\u0041\u00e9\u65e5\u672c\uD83D\uDE00\uD83D\uDE01\n\t\"\\\/post"#,
         &mut out,
     )
@@ -1183,7 +1238,12 @@ fn nav_ancestor_bloom_reverse_axis_last_and_unescape() {
         (&b"\\uD83D\\u0041"[..], ParseErrorKind::InvalidUnicodeEscape),
         (&b"\\uD83Dabc"[..], ParseErrorKind::InvalidUnicodeEscape),
     ] {
-        assert_eq!(unescape_json_string(bad, &mut out), Err(want), "{bad:?}");
+        out.clear();
+        assert_eq!(
+            unescape_json_string_append(bad, &mut out),
+            Err(want),
+            "{bad:?}"
+        );
     }
 }
 
@@ -1204,7 +1264,7 @@ fn nav_languages_host_cross_language_embeds_and_guardrails() {
         "html": "<div><script>{\"port\":8080}</script><a href=\"/ok\">go</a></div>",
         "line": "k=42"
     }"#;
-    let jtape = fjson::build(json).unwrap();
+    let jtape = fjson::build(json, stury::formats::json::ParseOptions::default()).unwrap();
 
     // 1 & 2. JSONPath trailing ~jq/~sql/~css/~peg/~sq and inline filter predicates.
     for (q, want) in [
@@ -1237,7 +1297,11 @@ fn nav_languages_host_cross_language_embeds_and_guardrails() {
         ),
     ] {
         assert_eq!(
-            eval_nav_ok(&eng, &jtape, &jsonpath::compile(q).unwrap()),
+            eval_nav_ok(
+                &eng,
+                &jtape,
+                &jsonpath::compile(q, &Default::default()).unwrap()
+            ),
             want,
             "{q}"
         );
@@ -1247,7 +1311,8 @@ fn nav_languages_host_cross_language_embeds_and_guardrails() {
         &eng,
         &jtape,
         &jsonpath::compile(
-            "$.items[*] ~sql{ SELECT k, SUM(v) AS s FROM input GROUP BY k ORDER BY k }",
+            "$.items[*] ~sql{ SELECT k, SUM(v) AS s FROM _ GROUP BY k ORDER BY k }",
+            &Default::default(),
         )
         .unwrap(),
     );
@@ -1257,7 +1322,11 @@ fn nav_languages_host_cross_language_embeds_and_guardrails() {
     let peg_out = eval_nav_ok(
         &eng,
         &jtape,
-        &jsonpath::compile("$.line ~peg{ main <- { k: [a-z]+, '=', v: [0-9]+ :int } }").unwrap(),
+        &jsonpath::compile(
+            "$.line ~peg{ main <- { k: [a-z]+, '=', v: [0-9]+ :int } }",
+            &Default::default(),
+        )
+        .unwrap(),
     );
     assert!(matches!(&peg_out[0], ScalarValue::Struct(fs) if fs.len() == 2));
 
@@ -1280,7 +1349,11 @@ fn nav_languages_host_cross_language_embeds_and_guardrails() {
         ),
     ] {
         assert_eq!(
-            eval_nav_ok(&eng, &xtape, &xpath::compile(q).unwrap()),
+            eval_nav_ok(
+                &eng,
+                &xtape,
+                &xpath::compile(q, &Default::default()).unwrap()
+            ),
             want,
             "{q}"
         );
@@ -1305,7 +1378,7 @@ fn nav_languages_host_cross_language_embeds_and_guardrails() {
         ),
     ] {
         assert_eq!(
-            eval_nav_ok(&eng, &htape, &css::compile(q).unwrap()),
+            eval_nav_ok(&eng, &htape, &css::compile(q, &Default::default()).unwrap()),
             want,
             "{q}"
         );
@@ -1323,9 +1396,10 @@ fn nav_languages_host_cross_language_embeds_and_guardrails() {
         r"div\~a",
     ] {
         if sel.contains("/*") || sel.contains('\\') {
-            let _ = css::compile(sel);
+            let _ = css::compile(sel, &Default::default());
         } else {
-            let p = css::compile(sel).unwrap_or_else(|e| panic!("CSS selector failed: {sel}: {e}"));
+            let p = css::compile(sel, &Default::default())
+                .unwrap_or_else(|e| panic!("CSS selector failed: {sel}: {e}"));
             assert!(
                 p.post_embeds_slice().is_empty(),
                 "must not split embed on {sel}"
@@ -1334,19 +1408,23 @@ fn nav_languages_host_cross_language_embeds_and_guardrails() {
     }
 
     // CSS comment containing `~jq{...}` before a real trailing embed must not split inside comment.
-    let css_cmt_err = css::compile("a /* ~jq{.} */");
+    let css_cmt_err = css::compile("a /* ~jq{.} */", &Default::default());
     assert!(
         css_cmt_err.is_err() || css_cmt_err.unwrap().post_embeds_slice().is_empty(),
         "commented ~jq must not become a post_embed"
     );
 
     // JSONPath comparison against UInt64 returned from ~jq.
-    let big_tape = fjson::build(br#"[{"n":18446744073709551610},{"n":5}]"#).unwrap();
+    let big_tape = fjson::build(
+        br#"[{"n":18446744073709551610},{"n":5}]"#,
+        stury::formats::json::ParseOptions::default(),
+    )
+    .unwrap();
     assert_eq!(
         eval_nav_ok(
             &eng,
             &big_tape,
-            &jsonpath::compile("$[? ~jq(@){ .n } == @.n].n").unwrap()
+            &jsonpath::compile("$[? ~jq(@){ .n } == @.n].n", &Default::default()).unwrap()
         )
         .len(),
         2
@@ -1358,14 +1436,14 @@ fn nav_languages_host_cross_language_embeds_and_guardrails() {
         deep_jp = format!("~jq({deep_jp}){{.}}");
     }
     assert!(
-        jsonpath::compile(&format!("$[?{deep_jp}]")).is_err(),
+        jsonpath::compile(&format!("$[?{deep_jp}]"), &Default::default()).is_err(),
         "deeply nested JSONPath embed target must hit max_depth"
     );
 
     // 6. Format-tag guardrail rejected across jsonpath, xpath, css
-    assert!(jsonpath::compile("$.a ~json{.}").is_err());
-    assert!(xpath::compile("//a ~json{.}").is_err());
-    assert!(css::compile("a ~json{.}").is_err());
+    assert!(jsonpath::compile("$.a ~json{.}", &Default::default()).is_err());
+    assert!(xpath::compile("//a ~json{.}", &Default::default()).is_err());
+    assert!(css::compile("a ~json{.}", &Default::default()).is_err());
 
     // 7. Cross-language embed depth limit enforced
     let mut nested = String::from("~jq{ . }");
@@ -1385,7 +1463,7 @@ fn nav_languages_host_cross_language_embeds_and_guardrails() {
 
 #[test]
 fn xpath_namespace_qname_never_matches() {
-    let plan = xpath::compile("//root/namespace::xml:foo").unwrap();
+    let plan = xpath::compile("//root/namespace::xml:foo", &Default::default()).unwrap();
     assert!(matches!(
         plan.ops.last(),
         Some(NavOp::Step {
@@ -1397,21 +1475,27 @@ fn xpath_namespace_qname_never_matches() {
     let (tape, _, _) = project_xml_tape(&cst).unwrap();
     assert!(eval_nodes(&tape, &plan).unwrap().is_empty());
     assert_eq!(
-        eval_nodes(&tape, &xpath::compile("//root/namespace::xml").unwrap())
-            .unwrap()
-            .len(),
+        eval_nodes(
+            &tape,
+            &xpath::compile("//root/namespace::xml", &Default::default()).unwrap()
+        )
+        .unwrap()
+        .len(),
         1
     );
     assert_eq!(
-        eval_nodes(&tape, &xpath::compile("//root/namespace::foo").unwrap())
-            .unwrap()
-            .len(),
+        eval_nodes(
+            &tape,
+            &xpath::compile("//root/namespace::foo", &Default::default()).unwrap()
+        )
+        .unwrap()
+        .len(),
         1
     );
     assert!(
         eval_nodes(
             &tape,
-            &xpath::compile_with_options(
+            &xpath::compile(
                 "//root/namespace::p:*",
                 &xpath::XPathOptions {
                     namespaces: vec![(String::from("p"), String::from("urn:x"))],
@@ -1424,8 +1508,11 @@ fn xpath_namespace_qname_never_matches() {
         .is_empty()
     );
     assert!(
-        parse_xml_cst(SourceBuf::from_utf8(br#"<root xmlns:xml:foo="urn:x"/>"#.to_vec()).unwrap())
-            .is_err()
+        parse_xml_cst(
+            SourceBuf::from_utf8(br#"<root xmlns:xml:foo="urn:x"/>"#.to_vec()).unwrap(),
+            stury::formats::xml::MAX_XML_DEPTH
+        )
+        .is_err()
     );
 }
 
@@ -1435,7 +1522,12 @@ fn css_content_and_regex_functional_pseudos() {
     use stury::formats::markdown::parse_markdown;
 
     let md = b"# Parent\nDirect Alpha text.\n\n## Child\nNested Beta secret.\n";
-    let (tape, _) = parse_markdown(md).unwrap();
+    let (tape, _) = parse_markdown(
+        md,
+        &stury::formats::markdown::MarkdownOptions::default(),
+        &stury::host::NeverCancel,
+    )
+    .unwrap();
 
     // :icontains, :direct-contains, :direct-icontains, :matches(/pattern/flags).
     for (q, want) in [
@@ -1449,14 +1541,16 @@ fn css_content_and_regex_functional_pseudos() {
         ("section:matches(/Alpha.+secret/s)", 1),
     ] {
         assert_eq!(
-            eval_nodes(&tape, &css::compile(q).unwrap()).unwrap().len(),
+            eval_nodes(&tape, &css::compile(q, &Default::default()).unwrap())
+                .unwrap()
+                .len(),
             want,
             "{q}"
         );
     }
 
     // Invalid regex, unsupported flags, and oversized NFA fail at compile time (matching runtime limits).
-    assert!(css::compile("h1:matches(/[unclosed/)").is_err());
-    assert!(css::compile("h1:matches(/foo/z)").is_err());
-    assert!(css::compile("h1:matches(/a{1000}{1000}/)").is_err());
+    assert!(css::compile("h1:matches(/[unclosed/)", &Default::default()).is_err());
+    assert!(css::compile("h1:matches(/foo/z)", &Default::default()).is_err());
+    assert!(css::compile("h1:matches(/a{1000}{1000}/)", &Default::default()).is_err());
 }

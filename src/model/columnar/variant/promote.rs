@@ -9,7 +9,7 @@ use super::super::builders::{ChunkPacker, F64_EXACT_INT_LIMIT};
 use super::super::vector::for_flat_data;
 use super::super::{
     BudgetAccount, BufferBacking, BufferBackingList, ColumnData, ColumnVector, DictKeys,
-    LogicalType, MAX_BUFFER_CHUNK_BYTES, ScalarValue, StringView, ValidityBitmap,
+    LogicalType, MAX_BUFFER_CHUNK_BYTES, ScalarValue, StringView, TrackedBuf, ValidityBitmap,
 };
 use super::{
     MAX_VARIANT_DEPTH, NumericDriftMode, VARIANT_EMPTY_METADATA, VariantColumn, VariantMeta,
@@ -574,8 +574,10 @@ fn pack_repeated_view<'src>(
 ) -> (Vec<StringView>, BufferBackingList<'src>) {
     let mut buffers = BufferBackingList::Empty;
     let sv = StringView::try_new_inline(bytes).unwrap_or_else(|| {
-        let bk = BufferBacking::from_vec_with_budget(bytes.to_vec(), budget)
-            .unwrap_or_else(|| BufferBacking::from_vec(bytes.to_vec()));
+        let acct = budget
+            .filter(|b| b.try_reserve(bytes.len()))
+            .map(|a| (bytes.len(), Arc::clone(a)));
+        let bk = BufferBacking::from_tracked(Arc::new(TrackedBuf::new(bytes.to_vec(), acct)));
         let idx = buffers.push(bk);
         StringView::new_outline(bytes, idx, 0)
     });

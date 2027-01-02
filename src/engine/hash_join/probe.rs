@@ -2798,29 +2798,34 @@ fn probe_batch_after_amq(
 
     let preserve_left = matches!(kind, JoinKind::Left | JoinKind::Full | JoinKind::Single);
     let mark_build = matches!(kind, JoinKind::Right | JoinKind::Full);
-    let (mut out_l, mut out_r) = (
-        Vec::with_capacity(BATCH_SIZE),
-        Vec::with_capacity(BATCH_SIZE),
-    );
+    scratch.out_l.clear();
+    scratch.out_r_opt.clear();
     macro_rules! flush_pairs {
         () => {
-            if !out_l.is_empty() {
+            if !scratch.out_l.is_empty() {
                 let b = if table.has_inline_payload() {
                     attach_right_cols(
                         probe_batch,
-                        &out_l,
+                        &scratch.out_l,
                         false,
                         spec.left_output_live.as_deref(),
                         Some(&mut scratch.dict_col_cache),
-                        table.gather_inline_optional_cols(&out_r),
+                        table.gather_inline_optional_cols(&scratch.out_r_opt),
                         0,
                     )
                 } else {
-                    materialize_join_chunk(probe_batch, &out_l, store, &out_r, 0, budget)?
+                    materialize_join_chunk(
+                        probe_batch,
+                        &scratch.out_l,
+                        store,
+                        &scratch.out_r_opt,
+                        0,
+                        budget,
+                    )?
                 };
                 out_batches.push_back(b);
-                out_l.clear();
-                out_r.clear();
+                scratch.out_l.clear();
+                scratch.out_r_opt.clear();
             }
         };
     }
@@ -2830,9 +2835,9 @@ fn probe_batch_after_amq(
         table.probe_row_matches(store, probe_batch, phys, spec, &mut cand_rids);
         if cand_rids.is_empty() {
             if preserve_left {
-                out_l.push(phys as u32);
-                out_r.push(None);
-                if out_l.len() >= BATCH_SIZE {
+                scratch.out_l.push(phys as u32);
+                scratch.out_r_opt.push(None);
+                if scratch.out_l.len() >= BATCH_SIZE {
                     flush_pairs!();
                 }
             }
@@ -2847,9 +2852,9 @@ fn probe_batch_after_amq(
             if mark_build {
                 table.mark_matched(rid);
             }
-            out_l.push(phys as u32);
-            out_r.push(Some(rid));
-            if out_l.len() >= BATCH_SIZE {
+            scratch.out_l.push(phys as u32);
+            scratch.out_r_opt.push(Some(rid));
+            if scratch.out_l.len() >= BATCH_SIZE {
                 flush_pairs!();
             }
         }
@@ -2964,7 +2969,7 @@ impl WorkerSink for BuildWorker {
         }
         let owned = batch
             .clone()
-            .into_owned_with_budget(Some(ctx.budget_acct))
+            .into_owned(Some(ctx.budget_acct))
             .ok_or(EngineError::OutOfMemory)?;
         self.consume_owned(owned, ctx)
     }
@@ -3313,8 +3318,45 @@ mod tests {
     use crate::engine::BudgetPool;
     use crate::engine::test_util::{
         batch_of, bm_with_nulls, col_f64, col_i32, col_i64, col_i64s, col_scalars,
-        make_opt_bytes_col, make_outline_utf8_col, mk_dict_col, total_rows,
+        make_outline_utf8_col, mk_dict_col, total_rows,
     };
+
+    fn make_opt_bytes_col(ty: LogicalType, vals: &[Option<&[u8]>]) -> ColumnVector<'static> {
+        let mut arena = Vec::new();
+        let mut views = Vec::with_capacity(vals.len());
+        let mut bm = ValidityBitmap::all_valid(vals.len());
+        let mut any_null = false;
+        for (i, opt) in vals.iter().enumerate() {
+            match opt {
+                Some(b) => {
+                    if let Some(sv) = StringView::try_new_inline(b) {
+                        views.push(sv);
+                    } else {
+                        let off = arena.len() as u32;
+                        arena.extend_from_slice(b);
+                        views.push(StringView::new_outline(b, 0, off));
+                    }
+                }
+                None => {
+                    views.push(StringView::EMPTY);
+                    bm.set_null(i);
+                    any_null = true;
+                }
+            }
+        }
+        let buffers = if arena.is_empty() {
+            BufferBackingList::Empty
+        } else {
+            BufferBackingList::One(
+                crate::model::columnar::BufferBacking::from_vec(arena, None).unwrap(),
+            )
+        };
+        ColumnVector::with_validity(
+            ty,
+            ColumnData::StringView { views, buffers },
+            any_null.then_some(bm),
+        )
+    }
     use crate::host::{InlineExecutor, NeverCancel};
     use crate::model::columnar::{BufferBackingList, MorselSource, ScalarValue, StringView};
 

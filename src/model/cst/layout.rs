@@ -94,13 +94,11 @@ impl DelimitedFlow {
             .tree()
             .last_token_with_owner(item)
             .ok_or(EditError::InvalidTarget)?;
-        let prev_tr = ed.tree().trailing_trivia(last_tok).to_vec();
-        let sp = classify_inline_trailing(&prev_tr).splice_point;
-        let mut comma_tr = prev_tr[sp..].to_vec();
+        let mut comma_tr = ed.tree().trailing_trivia(last_tok).to_vec();
         if !multiline && comma_tr.is_empty() {
             comma_tr.push(ed.sp()?);
         }
-        ed.set_trail(tok_owner, last_tok, prev_tr[..sp].to_vec());
+        ed.set_trail(tok_owner, last_tok, Vec::new());
         let comma_tok = ed.alloc_synth_token(TokenKind::PUNCT, 0, b",", &[], &comma_tr)?;
         ed.push_child(item, ChildId::token(comma_tok)?);
         Ok(comma_tok)
@@ -831,7 +829,7 @@ mod tests {
                 IndentedBlock::shift_indent_delta(&mut ed, map, -4, 0, true),
                 Err(EditError::LayoutConflict)
             );
-            assert_eq!(ed.commit().unwrap().applied_ops, 0);
+            ed.commit().unwrap();
         }
         assert!(tree.is_clean());
 

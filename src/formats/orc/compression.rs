@@ -9,8 +9,8 @@
 use alloc::vec::Vec;
 
 use crate::io::compress::{
-    Codec, OutputCodec, compress_block, compress_deflate_raw, compress_lz4_raw,
-    decompress_deflate_raw, decompress_snappy, decompress_stream,
+    Codec, Compression, compress_block, compress_deflate_raw, compress_lz4_raw,
+    decompress_deflate_raw, decompress_snappy, decompress_with,
 };
 
 use super::OrcError;
@@ -117,7 +117,7 @@ pub(crate) fn decompress_orc_stream_into(
             }
             OrcCodec::Snappy => decompress_snappy(chunk, tmp, cap)?,
             OrcCodec::Zlib => decompress_deflate_raw(chunk, tmp, cap)?,
-            OrcCodec::Zstd => decompress_stream(OutputCodec::Zstd, chunk, tmp, cap)?,
+            OrcCodec::Zstd => decompress_with(Compression::Zstd, chunk, tmp, cap)?,
         }
         on_grow(tmp.len())?;
         out.try_reserve(tmp.len())

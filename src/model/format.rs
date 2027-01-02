@@ -478,52 +478,105 @@ impl FormatId {
         }
     }
 
-    /// Parses a case-insensitive format name or common alias (`jsonl`, `yml`, `rfc7464`, `pq`, ...).
-    #[must_use]
-    pub fn from_name(name: &str) -> Option<Self> {
-        let lower = name.trim().to_ascii_lowercase();
-        match lower.as_str() {
-            "json" => Some(Self::Json),
-            "jsonc" => Some(Self::Jsonc),
-            "json5" => Some(Self::Json5),
-            "ndjson" | "jsonl" | "ldjson" | "jsonlines" => Some(Self::Ndjson),
-            "json-seq" | "jsonseq" | "rfc7464" | "seq" => Some(Self::Rfc7464),
-            "yaml" | "yml" => Some(Self::Yaml),
-            "toml" | "toml1.0" | "toml1.1" | "toml:1.0" | "toml:1.1" => Some(Self::Toml),
-            "xml" => Some(Self::Xml),
-            "html" | "htm" | "html5" => Some(Self::Html),
-            "markdown" | "md" | "mkd" | "mdown" => Some(Self::Markdown),
-            "csv" => Some(Self::Csv),
-            "tsv" | "tab" => Some(Self::Tsv),
-            "parquet" | "pq" | "parq" => Some(Self::Parquet),
-            "orc" => Some(Self::Orc),
-            "cbor" => Some(Self::Cbor),
-            "msgpack" | "mp" | "mpk" | "msgpk" => Some(Self::MsgPack),
-            "ini" | "cfg" => Some(Self::Ini),
-            "dotenv" | "env" => Some(Self::Dotenv),
-            "hcl" | "hcl2" | "tf" | "tfvars" => Some(Self::Hcl),
-            "properties" | "props" | "java-properties" => Some(Self::Properties),
-            "lua" | "lua5.4" | "lua-config" => Some(Self::Lua),
-            "xlsx" | "xlsm" | "excel" => Some(Self::Xlsx),
-            "ods" | "odf" | "opendocument" => Some(Self::Ods),
-            "arrow" | "arrow-ipc" | "arrows" | "arrow:stream" | "arrow:file" | "ipc"
-            | "feather" => Some(Self::ArrowIpc),
-            "sty" | "styf" => Some(Self::Sty),
-            "logfmt" | "clf" | "combined-log" | "access-log" | "logfmt:clf" | "logfmt:logfmt"
-            | "logfmt:auto" => Some(Self::Logfmt),
-            "protobuf" | "pb" | "proto-wire" | "binpb" => Some(Self::Protobuf),
-            "textproto" | "txtpb" | "pbtxt" | "textpb" | "ascii-proto" => Some(Self::Textproto),
-            "sqlite" | "sqlite3" | "sqlite-db" | "db" => Some(Self::Sqlite),
-            "avro" | "avro-ocf" => Some(Self::Avro),
+    #[inline]
+    fn lower_bytes<'a>(s: &str, buf: &'a mut [u8; 16]) -> Option<&'a [u8]> {
+        if s.is_empty() {
+            return None;
+        }
+        crate::model::lower_ascii_into(s.as_bytes(), buf)
+    }
+
+    fn from_lower_bytes(lower: &[u8]) -> Option<Self> {
+        match lower {
+            b"json" => Some(Self::Json),
+            b"jsonc" => Some(Self::Jsonc),
+            b"json5" => Some(Self::Json5),
+            b"ndjson" => Some(Self::Ndjson),
+            b"json-seq" => Some(Self::Rfc7464),
+            b"yaml" => Some(Self::Yaml),
+            b"toml" => Some(Self::Toml),
+            b"xml" => Some(Self::Xml),
+            b"html" => Some(Self::Html),
+            b"markdown" => Some(Self::Markdown),
+            b"csv" => Some(Self::Csv),
+            b"tsv" => Some(Self::Tsv),
+            b"parquet" => Some(Self::Parquet),
+            b"orc" => Some(Self::Orc),
+            b"cbor" => Some(Self::Cbor),
+            b"msgpack" => Some(Self::MsgPack),
+            b"ini" => Some(Self::Ini),
+            b"dotenv" => Some(Self::Dotenv),
+            b"hcl" => Some(Self::Hcl),
+            b"properties" => Some(Self::Properties),
+            b"lua" => Some(Self::Lua),
+            b"xlsx" => Some(Self::Xlsx),
+            b"ods" => Some(Self::Ods),
+            b"arrow" => Some(Self::ArrowIpc),
+            b"sty" => Some(Self::Sty),
+            b"logfmt" => Some(Self::Logfmt),
+            b"protobuf" => Some(Self::Protobuf),
+            b"textproto" => Some(Self::Textproto),
+            b"sqlite" => Some(Self::Sqlite),
+            b"avro" => Some(Self::Avro),
             _ => None,
         }
+    }
+
+    /// Parses a canonical case-insensitive format name (matching [`Self::name`]).
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        let mut buf = [0u8; 16];
+        Self::from_lower_bytes(Self::lower_bytes(name.trim(), &mut buf)?)
+    }
+
+    /// Returns `true` for columnar or tabular formats read via `read_table_batches`.
+    #[inline]
+    #[must_use]
+    pub const fn is_columnar_table_format(self) -> bool {
+        matches!(
+            self,
+            Self::Csv
+                | Self::Tsv
+                | Self::Parquet
+                | Self::Orc
+                | Self::ArrowIpc
+                | Self::Avro
+                | Self::Sty
+                | Self::Sqlite
+                | Self::Xlsx
+                | Self::Ods
+        )
     }
 
     /// Infers a [`FormatId`] from a file extension (with or without leading `.`).
     #[must_use]
     pub fn from_extension(ext: &str) -> Option<Self> {
-        let ext = ext.strip_prefix('.').unwrap_or(ext);
-        Self::from_name(ext)
+        let mut buf = [0u8; 16];
+        let lower = Self::lower_bytes(ext.trim().trim_start_matches('.'), &mut buf)?;
+        if let Some(fmt) = Self::from_lower_bytes(lower) {
+            return Some(fmt);
+        }
+        match lower {
+            b"yml" => Some(Self::Yaml),
+            b"xhtml" | b"svg" => Some(Self::Xml),
+            b"htm" => Some(Self::Html),
+            b"md" | b"mkd" | b"mdown" => Some(Self::Markdown),
+            b"jsonl" => Some(Self::Ndjson),
+            b"rfc7464" => Some(Self::Rfc7464),
+            b"tab" => Some(Self::Tsv),
+            b"pq" | b"parq" => Some(Self::Parquet),
+            b"tf" | b"tfvars" => Some(Self::Hcl),
+            b"env" => Some(Self::Dotenv),
+            b"cfg" => Some(Self::Ini),
+            b"xlsm" => Some(Self::Xlsx),
+            b"ipc" | b"feather" | b"arrows" => Some(Self::ArrowIpc),
+            b"pb" | b"binpb" => Some(Self::Protobuf),
+            b"txtpb" | b"pbtxt" | b"textpb" => Some(Self::Textproto),
+            b"db" | b"sqlite3" => Some(Self::Sqlite),
+            b"clf" => Some(Self::Logfmt),
+            b"mpk" => Some(Self::MsgPack),
+            _ => None,
+        }
     }
 }
 
@@ -540,11 +593,26 @@ mod tests {
     #[test]
     fn format_names_extensions_and_caps() {
         assert_eq!(FormatId::from_name("JSON"), Some(FormatId::Json));
-        assert_eq!(FormatId::from_name("jsonl"), Some(FormatId::Ndjson));
-        assert_eq!(FormatId::from_name("rfc7464"), Some(FormatId::Rfc7464));
+        assert_eq!(FormatId::from_name("ndjson"), Some(FormatId::Ndjson));
+        assert_eq!(FormatId::from_name("jsonl"), None);
+        assert_eq!(FormatId::from_name("rfc7464"), None);
         assert_eq!(FormatId::from_name("json-seq"), Some(FormatId::Rfc7464));
+        assert_eq!(FormatId::from_extension(".jsonl"), Some(FormatId::Ndjson));
+        assert_eq!(FormatId::from_extension("rfc7464"), Some(FormatId::Rfc7464));
         assert_eq!(FormatId::from_extension(".yml"), Some(FormatId::Yaml));
         assert_eq!(FormatId::from_extension("pq"), Some(FormatId::Parquet));
+        assert_eq!(FormatId::from_extension(".tab"), Some(FormatId::Tsv));
+        assert_eq!(FormatId::from_extension(".binpb"), Some(FormatId::Protobuf));
+        assert_eq!(
+            FormatId::from_extension(".textpb"),
+            Some(FormatId::Textproto)
+        );
+        assert_eq!(FormatId::from_extension(".xhtml"), Some(FormatId::Xml));
+        assert_eq!(FormatId::from_extension("XHTML"), Some(FormatId::Xml));
+        assert_eq!(FormatId::from_extension(".svg"), Some(FormatId::Xml));
+        assert_eq!(FormatId::from_extension("SVG"), Some(FormatId::Xml));
+        assert_eq!(FormatId::from_extension(".proto"), None);
+        assert_eq!(FormatId::from_extension(".log"), None);
         assert_eq!(FormatId::from_name("unknown"), None);
 
         assert!(FormatId::Json.is_strict_subset_of(FormatId::Jsonc));

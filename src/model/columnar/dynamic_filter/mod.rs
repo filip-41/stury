@@ -24,7 +24,7 @@ use super::{ColumnData, ColumnVector, LogicalType, ScalarValue, VariantRef, time
 use fuse::ShardedBinaryFuse;
 #[allow(unused_imports)]
 pub(crate) use sbbf::{
-    BloomProbePlan, Sbbf256, build_bloom_probe_plan, parquet_sbbf_block_contains,
+    BloomProbePlan, Sbbf256, SbbfMode, build_bloom_probe_plan, parquet_sbbf_block_contains,
     parquet_sbbf_block_offset, prefetch_read,
 };
 
@@ -1475,7 +1475,7 @@ mod tests {
         check_eval_matrix(&df, &col_nn, &col_null, &probe, &bm, &sel_in);
 
         // Single-block SBBF (`mask == 0`, `shift == 64`) must not shift-overflow.
-        let one_blk = Sbbf256::with_ndv(1);
+        let one_blk = Sbbf256::with_ndv(1, SbbfMode::default());
         assert_eq!(one_blk.num_blocks(), 1);
         let mut got = Vec::new();
         DynamicFilter::from_sbbf256_i64(0, one_blk, 1, (0, 100), seed, false)

@@ -567,7 +567,6 @@ fn agg_s(op: &AggOp, ns: &[String]) -> String {
         A::StddevPop(c) => ("STDDEV_POP(", c),
         A::VarSamp(c) => ("VAR_SAMP(", c),
         A::VarPop(c) => ("VAR_POP(", c),
-        A::Median(c) => ("MEDIAN(", c),
         A::QuantileCont { col: c, q } => return format!("QUANTILE_CONT({}, {q})", col(ns, c)),
         A::QuantileDisc { col: c, q } => return format!("QUANTILE_DISC({}, {q})", col(ns, c)),
         A::Count(c) => ("COUNT(", c),
@@ -702,7 +701,10 @@ fn fmt_node(p: &PlanArena, id: PlanId, depth: usize, out: &mut String) {
             let ns = &n.output_names;
             let mut s = match source {
                 ScanSourceId::Input(k) => format!("Scan[input({k})]"),
-                ScanSourceId::Named(t) => format!("Scan[{t}]"),
+                ScanSourceId::Named(t) => match crate::ir::format_tvf_display_name(t) {
+                    Some(disp) => format!("Scan[{disp}]"),
+                    None => format!("Scan[{t}]"),
+                },
             };
             if let Some(v) = pr {
                 let _ = write!(s, " proj=[{}]", named_or(ns, v));
@@ -974,6 +976,34 @@ mod tests {
         assert_eq!(
             opt.plan.exprs().expr_type(predicate).map(|t| &t.ty),
             Some(&LogicalType::Bool)
+        );
+    }
+
+    #[test]
+    fn format_plan_tree_renders_tvf_scan_display_name() {
+        let mut p = PlanArena::new();
+        let key = crate::ir::canonical_tvf_key(
+            "read_csv",
+            &[ScalarValue::Utf8(String::from("a.csv"))],
+            &[(String::from("header"), ScalarValue::Bool(true))],
+        );
+        let sc = p.add_named_node(
+            EvalDialect::Sql3vl,
+            PlanOp::Scan {
+                source: ScanSourceId::Named(key),
+                projection: None,
+                pushed_predicates: Vec::new(),
+                limit: None,
+            },
+            vec![LogicalType::Int64],
+            vec![String::from("id")],
+        );
+        p.set_root(sc);
+        let rendered = format_plan_tree(&p);
+        assert!(!rendered.contains('\0'));
+        assert!(
+            rendered.contains("Scan[read_csv('a.csv', header=true)]"),
+            "unexpected EXPLAIN output: {rendered}"
         );
     }
 }

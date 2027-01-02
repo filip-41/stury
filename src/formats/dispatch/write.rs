@@ -122,6 +122,15 @@ pub fn make_tree_writer(fmt: F, opts: WriteOptions) -> Result<Box<dyn FormatWrit
     make_tree_writer_for_src(None, fmt, opts)
 }
 
+pub(crate) fn effective_native_facts(fmt: F, show_tags: bool) -> FactMask {
+    let mut native_facts = fmt.caps().native_facts;
+    if show_tags && matches!(fmt, F::Json | F::Jsonc | F::Json5 | F::Ndjson | F::Rfc7464) {
+        native_facts =
+            native_facts | FactMask::YAML_TAG | FactMask::CBOR_TAG | FactMask::MSGPACK_EXT;
+    }
+    native_facts
+}
+
 /// Constructs a streaming [`FormatWriter`] for `fmt` with optional source-format context
 /// (e.g., enabling multi-root XML `<document>` wrapping when converting from `Markdown`).
 pub(crate) fn make_tree_writer_for_src(
@@ -143,9 +152,9 @@ pub(crate) fn make_tree_writer_for_src(
         #[cfg(feature = "fmt-config")]
         F::Hcl => bx!(fmts::hcl::write::HclWriter::new(opts)),
         #[cfg(feature = "fmt-yaml")]
-        F::Yaml => bx!(fmts::yaml::write::YamlWriter::new(opts)),
+        F::Yaml => bx!(fmts::yaml::write::YamlWriter::new(opts.into())),
         #[cfg(feature = "fmt-xml")]
-        F::Xml if src_fmt == Some(F::Markdown) => bx!(fmts::xml::write::XmlWriter::with_options(
+        F::Xml if src_fmt == Some(F::Markdown) => bx!(fmts::xml::write::XmlWriter::new(
             fmts::xml::write::XmlWriteOptions {
                 base: opts,
                 root_tag: alloc::string::String::from("document"),
@@ -154,13 +163,13 @@ pub(crate) fn make_tree_writer_for_src(
             }
         )),
         #[cfg(feature = "fmt-xml")]
-        F::Xml => bx!(fmts::xml::write::XmlWriter::new(opts)),
+        F::Xml => bx!(fmts::xml::write::XmlWriter::new(opts.into())),
         #[cfg(feature = "fmt-html")]
         F::Html => bx!(fmts::html::write::HtmlWriter::new(opts)),
         #[cfg(feature = "fmt-logfmt")]
         F::Logfmt => bx!(fmts::logfmt::write::LogfmtWriter::new(opts)),
         #[cfg(feature = "fmt-markdown")]
-        F::Markdown => bx!(fmts::markdown::write::MarkdownWriter::new(opts)),
+        F::Markdown => bx!(fmts::markdown::write::MarkdownWriter::new(opts.into())),
         #[cfg(feature = "fmt-config")]
         F::Ini => bx!(fmts::ini::write::IniWriter::new(opts)),
         #[cfg(feature = "fmt-config")]
@@ -181,14 +190,9 @@ pub(crate) fn make_tree_writer_for_src(
     };
     let writer = writer?;
     Ok(if refuse {
-        let mut native_facts = fmt.caps().native_facts;
-        if show_tags && matches!(fmt, F::Json | F::Jsonc | F::Json5 | F::Ndjson | F::Rfc7464) {
-            native_facts =
-                native_facts | FactMask::YAML_TAG | FactMask::CBOR_TAG | FactMask::MSGPACK_EXT;
-        }
         Box::new(RefuseFactsWriter {
             inner: writer,
-            native_facts,
+            native_facts: effective_native_facts(fmt, show_tags),
         })
     } else {
         writer
@@ -201,8 +205,17 @@ pub fn make_batch_writer(
     fmt: F,
     opts: WriteOptions,
 ) -> Result<Box<dyn FormatBatchWriter>, WriteError> {
+    make_batch_writer_with_tz(fmt, opts, None)
+}
+
+#[cfg(feature = "__columnar")]
+pub(super) fn make_batch_writer_with_tz(
+    fmt: F,
+    opts: WriteOptions,
+    tz_table: Option<TimezoneTable>,
+) -> Result<Box<dyn FormatBatchWriter>, WriteError> {
     chk_w(fmt, C::WRITE_BATCH, &opts, "batch writer not implemented")?;
-    let _ = &opts;
+    let _ = (&opts, &tz_table);
     match fmt {
         #[cfg(feature = "fmt-json")]
         F::Json | F::Ndjson | F::Rfc7464 => bx!(fmts::json::write::JsonBatchWriter::new(fmt, opts)),
@@ -211,19 +224,29 @@ pub fn make_batch_writer(
         #[cfg(feature = "fmt-csv")]
         F::Csv | F::Tsv => bx!(fmts::csv::write::CsvBatchWriter::new(fmt, opts)),
         #[cfg(feature = "fmt-yaml")]
-        F::Yaml => bx!(fmts::yaml::write::YamlBatchWriter::new(opts)),
+        F::Yaml => bx!(fmts::yaml::write::YamlBatchWriter::new(opts.into())),
         #[cfg(feature = "fmt-xml")]
-        F::Xml => bx!(fmts::xml::write::XmlBatchWriter::new(opts)),
+        F::Xml => bx!(fmts::xml::write::XmlBatchWriter::new(
+            fmts::xml::write::XmlWriteOptions::for_batch(opts)
+        )),
         #[cfg(feature = "fmt-html")]
         F::Html => bx!(fmts::html::write::HtmlBatchWriter::new(opts)),
         #[cfg(feature = "fmt-markdown")]
         F::Markdown => bx!(fmts::markdown::write::MarkdownBatchWriter::new(opts)),
         #[cfg(feature = "fmt-parquet")]
-        F::Parquet => bx!(fmts::parquet::write::ParquetBatchWriter::new(opts)),
+        F::Parquet => bx!(fmts::parquet::write::ParquetBatchWriter::new(opts.into())),
         #[cfg(feature = "fmt-orc")]
-        F::Orc => bx!(fmts::orc::write::OrcBatchWriter::new(opts)),
+        F::Orc => bx!(fmts::orc::write::OrcBatchWriter::new(
+            fmts::orc::OrcWriteOptions::default()
+        )),
         #[cfg(feature = "fmt-arrow")]
-        F::ArrowIpc => bx!(fmts::arrow::ArrowBatchWriter::from_write_options(opts)),
+        F::ArrowIpc => {
+            let mut w = fmts::arrow::ArrowBatchWriter::from_write_options(opts)?;
+            if let Some(tz) = tz_table {
+                w = w.with_timezones(tz);
+            }
+            Ok(Box::new(w))
+        }
         #[cfg(feature = "fmt-avro")]
         F::Avro => bx!(fmts::avro::AvroBatchWriter::from_write_options(opts)),
         #[cfg(feature = "fmt-sty")]
@@ -282,27 +305,8 @@ pub(crate) fn wrap_json_docs_array(docs: Vec<Vec<u8>>, opts: &WriteOptions) -> V
     out
 }
 
-/// Writes materialized columnar batches directly into `out` via `make_batch_writer`.
-#[cfg(feature = "__columnar")]
-pub(crate) fn emit_batches_to(
-    to: F,
-    opts: &WriteOptions,
-    names: &[String],
-    schema: &[LogicalType],
-    batches: &[VectorBatch<'_>],
-    out: &mut dyn ByteWrite,
-) -> Result<(), WriteError> {
-    let mut w = make_batch_writer(to, opts.clone())?;
-    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
-    w.begin(&refs, schema, out)?;
-    for b in batches {
-        w.write_batch(b, out)?;
-    }
-    w.finish(out).map(|_| ())
-}
-
 /// Serializes columnar `(names, schema, batches)` into any supported output format (`to`),
-/// uniting `emit_batches_to`, `write_batches_to_tree`, and [`crate::model::format::FormatId::ArrowIpc`] timezone
+/// uniting batch writing, `write_batches_to_tree`, and [`crate::model::format::FormatId::ArrowIpc`] timezone
 /// propagation.
 #[cfg(feature = "__columnar")]
 pub fn serialize_batches(
@@ -316,32 +320,13 @@ pub fn serialize_batches(
 ) -> Result<(), WriteError> {
     let flags = to.caps().flags;
     if flags.contains(C::WRITE_BATCH) && to != F::Json {
-        #[cfg(feature = "fmt-arrow")]
-        if to == F::ArrowIpc
-            && let Some(tz) = tz_table
-        {
-            chk_w(to, C::WRITE_BATCH, &opts, "batch writer not implemented")?;
-            let format = match opts.framing {
-                Some(
-                    crate::model::format::RecordFraming::Newline
-                    | crate::model::format::RecordFraming::RecordSeparator,
-                ) => fmts::arrow::ArrowFormat::Stream,
-                None => fmts::arrow::ArrowFormat::File,
-            };
-            let mut w = fmts::arrow::ArrowBatchWriter::new(fmts::arrow::ArrowWriteOptions {
-                format,
-                timezones: tz,
-                ..fmts::arrow::ArrowWriteOptions::default()
-            });
-            let refs: Vec<&str> = names.iter().map(String::as_str).collect();
-            w.begin(&refs, schema, out)?;
-            for b in batches {
-                w.write_batch(b, out)?;
-            }
-            return w.finish(out).map(|_| ());
+        let mut w = make_batch_writer_with_tz(to, opts, tz_table)?;
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        w.begin(&refs, schema, out)?;
+        for b in batches {
+            w.write_batch(b, out)?;
         }
-        let _ = tz_table;
-        return emit_batches_to(to, &opts, names, schema, batches, out);
+        return w.finish(out).map(|_| ());
     }
     let _ = tz_table;
     let mut w = make_tree_writer(to, opts)?;
@@ -351,24 +336,25 @@ pub fn serialize_batches(
 }
 
 #[cfg(feature = "__columnar")]
+fn batch_row_to_scalar(names: &[String], b: &VectorBatch<'_>, i: usize) -> ScalarValue {
+    let p = b.sel.as_ref().map_or(i, |s| s[i] as usize);
+    ScalarValue::Struct(
+        names
+            .iter()
+            .enumerate()
+            .map(|(c, n)| (n.as_str().into(), b.columns[c].slice_row_typed_scalar(p)))
+            .collect(),
+    )
+}
+
+#[cfg(feature = "__columnar")]
 pub(crate) fn table_batches_to_scalar_list(
     names: &[String],
     batches: &[VectorBatch<'_>],
 ) -> ScalarValue {
     let rows = batches
         .iter()
-        .flat_map(|b| {
-            (0..b.len()).map(move |i| {
-                let p = b.sel.as_ref().map_or(i, |s| s[i] as usize);
-                ScalarValue::Struct(
-                    names
-                        .iter()
-                        .enumerate()
-                        .map(|(c, n)| (n.as_str().into(), b.columns[c].slice_row_typed_scalar(p)))
-                        .collect(),
-                )
-            })
-        })
+        .flat_map(|b| (0..b.len()).map(move |i| batch_row_to_scalar(names, b, i)))
         .collect();
     ScalarValue::List(rows)
 }
@@ -389,15 +375,7 @@ pub(crate) fn write_batches_to_tree(
     }
     for b in batches {
         for i in 0..b.len() {
-            let p = b.sel.as_ref().map_or(i, |s| s[i] as usize);
-            let row = ScalarValue::Struct(
-                names
-                    .iter()
-                    .enumerate()
-                    .map(|(c, n)| (n.as_str().into(), b.columns[c].slice_row_typed_scalar(p)))
-                    .collect(),
-            );
-            w.write_scalar(&row, out)?;
+            w.write_scalar(&batch_row_to_scalar(names, b, i), out)?;
         }
     }
     Ok(())

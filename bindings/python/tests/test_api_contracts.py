@@ -47,7 +47,7 @@ def test_read_options_rejects_unknown_key() -> None:
 
 def test_format_patch_merge_outline_inspect_compress_partial() -> None:
     raw = b'{"b": 2, "a": 1}'
-    pretty = stury.format(raw, format="json", sort_keys=True)
+    pretty = stury.convert(raw, to="json", from_format="json", sort_keys=True)
     assert json.loads(pretty) == {"a": 1, "b": 2}
 
     patched = stury.patch(raw, [{"op": "replace", "path": "/b", "value": 9}], format="json")
@@ -184,32 +184,41 @@ def test_table_arrow_c_array_gt_2048_rows() -> None:
 def test_arrow_stream_sql_pushdown_and_projection() -> None:
     pa = pytest.importorskip("pyarrow")
     pa_in = pa.table({"id": [1, 2, 3, 4, 5], "grp": ["a", "b", "a", "b", "a"], "val": [10, 20, 30, 40, 50]})
-    stream = stury.sql(pa_in.to_reader(), "SELECT id, val FROM input WHERE val >= 30 ORDER BY id")
+    stream = stury.query_arrow(pa_in.to_reader(), "SELECT id, val FROM _ WHERE val >= 30 ORDER BY id")
     out = pa.table(stream)
     assert out.to_pydict() == {"id": [3, 4, 5], "val": [30, 40, 50]}
 
     # COUNT(*) triggers empty projection Some(&[])!
-    cnt = pa.table(stury.sql(pa_in.to_reader(), "SELECT COUNT(*) AS c FROM input"))
+    cnt = pa.table(stury.query_arrow(pa_in.to_reader(), "SELECT COUNT(*) AS c FROM _"))
     assert cnt.to_pydict() == {"c": [5]}
 
-
     with pytest.raises(stury.SturyQueryError):
-        stury.sql(pa_in.to_reader(), "SELECT id FROM input WHERE id = $missing")
+        stury.query_arrow(pa_in.to_reader(), "SELECT id FROM _ WHERE id = $missing")
 
-    # __arrow_c_array__-only object (no __arrow_c_stream__) must work cleanly in sql() & outline()
+    # __arrow_c_array__-only object (no __arrow_c_stream__) must work cleanly in query_arrow() & outline()
     rb = pa_in.to_batches()[0]
 
     class _ArrayOnly:
         def __arrow_c_array__(self, requested_schema=None):
             return rb.__arrow_c_array__(requested_schema)
 
-    arr_out = pa.table(stury.sql(_ArrayOnly(), "SELECT id FROM input WHERE val = $v", params={"v": 40}))
+    arr_out = pa.table(stury.query_arrow(_ArrayOnly(), "SELECT id FROM _ WHERE val = $v", params={"v": 40}))
     assert arr_out.to_pydict() == {"id": [4]}
     assert "id" in stury.outline(_ArrayOnly())
 
+    # Multi-table dict[str, source] SQL query via query_arrow(..., lang="sql")
+    rhs = pa.table({"grp": ["a", "b"], "label": ["alpha", "beta"]})
+    joined = pa.table(
+        stury.query_arrow(
+            {"lhs": pa_in.to_reader(), "rhs": rhs},
+            "SELECT lhs.id, rhs.label FROM lhs JOIN rhs ON lhs.grp = rhs.grp WHERE lhs.id <= 2 ORDER BY lhs.id",
+        )
+    )
+    assert joined.to_pydict() == {"id": [1, 2], "label": ["alpha", "beta"]}
+
     # query_arrow() forwards params on BytesLike SQL queries too
     csv_out = pa.table(
-        stury.query_arrow(b"id,v\n1,10\n2,20\n", "SELECT v FROM input WHERE id = $id", format="csv", params={"id": 2})
+        stury.query_arrow(b"id,v\n1,10\n2,20\n", "SELECT v FROM _ WHERE id = $id", format="csv", params={"id": 2})
     )
     assert csv_out.to_pydict() == {"v": [20]}
 

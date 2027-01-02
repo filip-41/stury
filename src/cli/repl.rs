@@ -1,4 +1,4 @@
-//! Interactive cancellable multi-language REPL (`stury repl` / `stury --repl`).
+//! Interactive cancellable multi-language REPL (`stury repl`).
 
 #![forbid(unsafe_code)]
 
@@ -18,17 +18,18 @@ use super::completions::HELP_REPL;
 use super::diag::{CliError as E, EXIT_OK};
 use super::eval::{
     EvalError, QueryInput, compile_query, decode_doc_bytes, eval_compiled, infer_schema_str,
-    scalar_stats, write_scalars_to_format,
+    write_scalars_to_format,
 };
+use super::follow::{ensure_trailing_newline, table_style_for};
 use super::input::{
-    ReadLineOutcome, Res, batch_row_struct, read_bounded_line, table_source_from_input,
+    ReadLineOutcome, Res, read_bounded_line, scan_table_bounded, table_source_from_input,
 };
 use super::io::{LazyExecutor, open_input_bounded};
 use super::line_edit::{
     LineRead, load_history, read_interactive_line, resolve_history_path, save_history,
 };
 use super::out::{build_write_options_for, compact_json_scalar};
-use super::table::{TableStyle, write_scalars_as_display_table_styled};
+use super::table::write_scalars_as_display_table_styled;
 
 const MAX_REPL_LINE_BYTES: usize = 1024 * 1024;
 const MAX_HISTORY_ENTRIES: usize = 512;
@@ -51,6 +52,7 @@ struct LoadedDoc {
     label: String,
     format: F,
     raw: Vec<u8>,
+    source_bytes: usize,
     scalar: ScalarValue,
     ndjson_rows: Option<Vec<u8>>,
 }
@@ -61,6 +63,7 @@ impl LoadedDoc {
             label: "<null>".into(),
             format: F::Json,
             raw: b"null".to_vec(),
+            source_bytes: 4,
             scalar: ScalarValue::Null,
             ndjson_rows: None,
         }
@@ -76,70 +79,49 @@ impl LoadedDoc {
             let ex = LazyExecutor::new(o.threads);
             let len = src.byte_len();
             let tbl = table_source_from_input(src, fmt, o, None)?;
-            let bs = tbl
-                .scan(None, &[], ex.select(len), cancel::token())
-                .map_err(|e| {
-                    if cancel::is_engine_cancelled(&e) {
-                        cancel::cancelled_error()
-                    } else {
-                        E::rt_at(&label, e)
-                    }
-                })?;
-            let names: Vec<String> = tbl
-                .table_schema()
-                .columns
-                .into_iter()
-                .map(|c| c.name)
-                .collect();
-            let (mut rows, mut nd, mut est_mem, mut nodes) =
-                (Vec::new(), Vec::new(), 0usize, 0usize);
-            for b in &bs {
-                for r in 0..b.len() {
-                    cancel::check_cancelled()?;
-                    let row = batch_row_struct(b, r, &names);
-                    let row_json = compact_json_scalar(&row);
-                    let (rb, rn) = scalar_stats(&row);
-                    est_mem = est_mem
-                        .saturating_add(rb)
-                        .saturating_add(row_json.len() + 1);
-                    nodes = nodes.saturating_add(rn);
-                    if let Some(cap) = o.max_memory
-                        && est_mem > cap
-                    {
-                        return Err(E::rt_at(
-                            &label,
-                            format!("loaded table exceeds --max-memory ({cap} bytes)"),
-                        ));
-                    }
-                    if let Some(cap) = o.max_nodes
-                        && nodes > cap
-                    {
+            let mut rows = Vec::new();
+            let mut used = 0usize;
+            scan_table_bounded(
+                tbl.as_ref(),
+                ex.select(len),
+                &label,
+                &mut rows,
+                &mut used,
+                o.max_memory,
+            )?;
+            if let Some(cap) = o.max_nodes {
+                let mut nodes = 0usize;
+                let mut scratch = Vec::new();
+                for r in &rows {
+                    nodes =
+                        nodes.saturating_add(r.heap_size_and_nodes_with_scratch(&mut scratch).1);
+                    if nodes > cap {
                         return Err(E::rt_at(
                             &label,
                             format!("loaded table exceeds --max-nodes ({cap})"),
                         ));
                     }
-                    nd.extend_from_slice(row_json.as_bytes());
-                    nd.push(b'\n');
-                    rows.push(row);
                 }
             }
             return Ok(Self {
                 label,
                 format: F::Ndjson,
-                raw: nd,
+                raw: Vec::new(),
+                source_bytes: usize::try_from(len.unwrap_or(0)).unwrap_or(usize::MAX),
                 scalar: ScalarValue::List(rows),
                 ndjson_rows: None,
             });
         }
 
         let raw = src.read_all_bounded(o.max_memory)?;
+        let source_bytes = raw.len();
         let (scalar, ndjson_rows) =
             decode_doc_bytes(&raw, fmt, o).map_err(|e| E::rt_at(&label, e))?;
         Ok(Self {
             label,
             format: fmt,
             raw,
+            source_bytes,
             scalar,
             ndjson_rows,
         })
@@ -150,10 +132,9 @@ impl LoadedDoc {
             raw: &self.raw,
             format: self.format,
             scalar: Some(&self.scalar),
-            ndjson_rows: self
-                .ndjson_rows
-                .as_deref()
-                .or_else(|| (self.format == F::Ndjson).then_some(self.raw.as_slice())),
+            ndjson_rows: self.ndjson_rows.as_deref().or_else(|| {
+                (self.format == F::Ndjson && !self.raw.is_empty()).then_some(self.raw.as_slice())
+            }),
             raw_line: false,
         }
     }
@@ -163,7 +144,7 @@ fn has_odd_trailing_backslashes(s: &str) -> bool {
     s.bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 1
 }
 
-pub(crate) fn expr_needs_continuation(buf: &str, lang: QueryLang) -> bool {
+fn expr_needs_continuation(buf: &str, lang: QueryLang) -> bool {
     let bytes = buf.as_bytes();
     let (mut paren, mut bracket, mut brace, mut quote, mut i) = (0i32, 0i32, 0i32, 0u8, 0usize);
     let mut interp: Vec<i32> = Vec::new();
@@ -242,7 +223,7 @@ fn parse_output_format(s: &str) -> Result<OutputFormat, String> {
     match s.to_ascii_lowercase().as_str() {
         "raw" => Ok(OutputFormat::Raw),
         "table" => Ok(OutputFormat::Table),
-        "markdown" | "md" => Ok(OutputFormat::Markdown),
+        "markdown" => Ok(OutputFormat::Markdown),
         other => match F::from_name(other) {
             Some(f) if super::out::is_batch_only(f) || super::io::is_binary_format(f) => {
                 Err(format!(
@@ -277,11 +258,7 @@ fn render_scalars(
     match out_fmt {
         OutputFormat::Table | OutputFormat::Markdown => {
             let mut buf = Vec::new();
-            let style = if out_fmt == OutputFormat::Markdown {
-                TableStyle::Markdown
-            } else {
-                TableStyle::Box
-            };
+            let style = table_style_for(out_fmt);
             write_scalars_as_display_table_styled(
                 values,
                 false,
@@ -310,8 +287,8 @@ fn render_scalars(
             }
             let keep_term = wo.join_output || wo.nul_terminated;
             let mut buf = write_scalars_to_format(values, fmt, wo).map_err(|e| e.to_string())?;
-            if !keep_term && !buf.is_empty() && !buf.ends_with(b"\n") {
-                buf.push(b'\n');
+            if !keep_term {
+                ensure_trailing_newline(&mut buf);
             }
             stdout.write_all(&buf).map_err(|e| e.to_string())?;
         }
@@ -406,7 +383,7 @@ impl ReplState<'_> {
                             "loaded {} ({}, {} bytes)",
                             nd.label,
                             nd.format.name(),
-                            nd.raw.len()
+                            nd.source_bytes
                         );
                     }
                     self.doc = nd;
@@ -415,23 +392,37 @@ impl ReplState<'_> {
                     let _ = writeln!(err, "error: {}", e.message);
                 }
             },
-            "schema" => match infer_schema_str(
-                &self.doc.raw,
-                self.doc.format,
-                CodegenTarget::JsonSchema202012,
-                self.o,
-            ) {
-                Ok(s) => {
-                    let _ = write!(out, "{s}");
-                    if !s.ends_with('\n') {
-                        let _ = writeln!(out);
+            "schema" => {
+                let lazy_nd: Option<Vec<u8>> =
+                    (self.doc.raw.is_empty() && self.doc.format == F::Ndjson).then(|| {
+                        let mut buf = Vec::new();
+                        if let ScalarValue::List(rows) = &self.doc.scalar {
+                            for r in rows {
+                                buf.extend_from_slice(compact_json_scalar(r).as_bytes());
+                                buf.push(b'\n');
+                            }
+                        }
+                        buf
+                    });
+                let raw_bytes = lazy_nd.as_deref().unwrap_or(&self.doc.raw);
+                match infer_schema_str(
+                    raw_bytes,
+                    self.doc.format,
+                    CodegenTarget::JsonSchema202012,
+                    self.o,
+                ) {
+                    Ok(s) => {
+                        let _ = write!(out, "{s}");
+                        if !s.ends_with('\n') {
+                            let _ = writeln!(out);
+                        }
+                        let _ = out.flush();
                     }
-                    let _ = out.flush();
+                    Err(e) => {
+                        let _ = writeln!(err, "error: {e}");
+                    }
                 }
-                Err(e) => {
-                    let _ = writeln!(err, "error: {e}");
-                }
-            },
+            }
             _ => {
                 let _ = writeln!(
                     err,
@@ -460,8 +451,29 @@ impl ReplState<'_> {
             let _ = err.flush();
             return Ok(());
         }
+        let mut eng_owned = None;
+        if self.lang == QueryLang::Sql {
+            let mut sql_opts = self.o.clone();
+            sql_opts.from = self.from_override;
+            match super::glob::resolve_sql_sources(
+                expr,
+                self.eng.clone(),
+                &sql_opts,
+                None,
+                None,
+                cancel::token(),
+            ) {
+                Ok(res) => eng_owned = Some(res.eng),
+                Err(e) => {
+                    let _ = writeln!(err, "error: {}", e.message);
+                    let _ = err.flush();
+                    return Ok(());
+                }
+            }
+        }
+        let eng_ref = eng_owned.as_ref().unwrap_or(&self.eng);
         let res = compile_query(self.lang, expr, self.o)
-            .and_then(|c| eval_compiled(&c, self.doc.as_input(), self.o, &self.eng, &self.clock));
+            .and_then(|c| eval_compiled(&c, self.doc.as_input(), self.o, eng_ref, &self.clock));
         if cancel::is_terminated() {
             return Err(cancel::cancelled_error());
         }
@@ -520,7 +532,7 @@ pub(crate) fn run_repl(o: &CliOptions) -> Res {
         from_override: o.from,
         out_fmt: o.to.unwrap_or(OutputFormat::Format(F::Json)),
         doc,
-        eng: QueryEngine::new(),
+        eng: super::input::prepare_engine(o)?,
         clock: SystemClock::new(),
         history: initial_history,
     };

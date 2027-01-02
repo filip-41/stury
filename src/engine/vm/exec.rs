@@ -243,6 +243,20 @@ pub(super) fn tree_field_lookup(
 }
 
 #[inline]
+pub(super) fn lookup_field_handle(target: VH, key: VH, store: &mut VmStore<'_>) -> Option<VH> {
+    let mut kbuf = [0u8; 64];
+    let bytes = store.str_bytes(&key);
+    if bytes.len() <= kbuf.len() {
+        let len = bytes.len();
+        kbuf[..len].copy_from_slice(bytes);
+        lookup_field_bytes(target, &kbuf[..len], store)
+    } else {
+        let owned = bytes.to_vec();
+        lookup_field_bytes(target, &owned, store)
+    }
+}
+
+#[inline]
 pub(super) fn lookup_field_bytes(target: VH, kb: &[u8], store: &mut VmStore<'_>) -> Option<VH> {
     if let Some((tid, nidx)) = target.as_tree_node() {
         tree_field_lookup(store, tid, nidx, kb)
@@ -1030,9 +1044,8 @@ pub(super) fn cmp_values_jq_with_work(
                             if nan_neq && ea.len() != eb.len() {
                                 return Ok(Some(ea.len().cmp(&eb.len())));
                             }
-                            let cmp_k = |ka: &NodeKey<'_>, kb: &NodeKey<'_>| {
-                                ka.as_bytes(store, &mut Vec::new())
-                                    .cmp(kb.as_bytes(store, &mut Vec::new()))
+                            let mut cmp_k = |ka: &NodeKey<'_>, kb: &NodeKey<'_>| {
+                                ka.as_bytes(store, &mut ta).cmp(kb.as_bytes(store, &mut tb))
                             };
                             crate::model::sort_by_cold(&mut ea, &mut |(ka, _), (kb, _)| {
                                 cmp_k(ka, kb)
@@ -1254,8 +1267,8 @@ mod tests {
             );
             let mut zc_store = VmStore::new(b"");
             let (h1, h2) = (
-                ValueHandle::from_tree_node(zc_store.attach_tape(&t1), 0),
-                ValueHandle::from_tree_node(zc_store.attach_tape(&t2), 0),
+                ValueHandle::from_tree_node(zc_store.attach_tape(&t1, None), 0),
+                ValueHandle::from_tree_node(zc_store.attach_tape(&t2, None), 0),
             );
             assert_eq!(
                 super::super::jq::eval_binop_dialect(
@@ -1280,7 +1293,7 @@ mod tests {
             );
             let mut sql_st = VmStore::new(big);
             sql_st.num_mode = crate::ir::NumMode::SqlStrict;
-            let bid = sql_st.attach_tape(&tb);
+            let bid = sql_st.attach_tape(&tb, None);
             assert_eq!(sql_st.tree_node_to_handle(bid, 0).tag(), ValueTag::Float);
         }
 

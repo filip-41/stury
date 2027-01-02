@@ -12,7 +12,92 @@ use stury::model::pointer::{decode_seg, lookup_tape, push_seg};
 use stury::model::{NodeKind, NodeRole, TreeTape};
 use stury::ops::edit::EditStep;
 
+use crate::cli::io::json_quote;
 use crate::cli::xinclude::{XmlRawTok, scan_xml_tok};
+
+/// Returns `true` for JSON-syntax dialects (`json`, `jsonc`, `json5`, `ndjson`, `rfc7464`).
+#[inline]
+pub(super) const fn is_json_format(fmt: F) -> bool {
+    matches!(fmt, F::Json | F::Jsonc | F::Json5 | F::Ndjson | F::Rfc7464)
+}
+
+/// JSON-escapes `s` without the enclosing double quotes.
+pub(super) fn json_escape_inner(s: &str) -> String {
+    let q = json_quote(s);
+    q[1..q.len().saturating_sub(1)].to_owned()
+}
+
+/// Advances `*i` past a line or block comment matching the enabled comment styles.
+pub(super) fn skip_comment(
+    b: &[u8],
+    i: &mut usize,
+    allow_slash: bool,
+    allow_hash: bool,
+    allow_lua: bool,
+) -> bool {
+    if (allow_slash && b[*i] == b'/' && b.get(*i + 1) == Some(&b'/'))
+        || (allow_hash && b[*i] == b'#')
+        || (allow_lua && b[*i] == b'-' && b.get(*i + 1) == Some(&b'-'))
+    {
+        while *i < b.len() && b[*i] != b'\n' {
+            *i += 1;
+        }
+        return true;
+    }
+    if allow_slash && b[*i] == b'/' && b.get(*i + 1) == Some(&b'*') {
+        *i += 2;
+        while *i + 1 < b.len() && !(b[*i] == b'*' && b[*i + 1] == b'/') {
+            *i += 1;
+        }
+        *i = (*i + 2).min(b.len());
+        return true;
+    }
+    false
+}
+
+/// Scans a quoted string starting at `b[start]` with delimiter `q`, returning
+/// `(content_end, closed)`. When `closed`, `content_end` points at the closing quote;
+/// otherwise `content_end == b.len()`.
+pub(super) fn scan_quoted(b: &[u8], start: usize, q: u8) -> (usize, bool) {
+    let mut i = start + 1;
+    let mut esc = false;
+    while i < b.len() {
+        if esc {
+            esc = false;
+        } else if b[i] == b'\\' {
+            esc = true;
+        } else if b[i] == q {
+            return (i, true);
+        }
+        i += 1;
+    }
+    (b.len(), false)
+}
+
+/// Iterates direct `(key_idx, val_idx)` member pairs of an [`NodeKind::Object`] node.
+/// Stops early when `f` returns `false`.
+pub(super) fn for_each_object_member(
+    tape: &TreeTape<'_>,
+    obj_idx: usize,
+    mut f: impl FnMut(usize, usize) -> bool,
+) {
+    let nodes = tape.nodes();
+    if nodes.get(obj_idx).and_then(|n| n.kind()) != Some(NodeKind::Object) {
+        return;
+    }
+    let mut cur = obj_idx + 1;
+    let end = tape.next_sibling(obj_idx).min(nodes.len());
+    while cur < end {
+        let val_idx = tape.next_sibling(cur);
+        if val_idx >= end {
+            break;
+        }
+        if !f(cur, val_idx) {
+            break;
+        }
+        cur = tape.next_sibling(val_idx);
+    }
+}
 
 /// Single segment in a logical document path.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -28,8 +113,6 @@ pub(super) struct CursorContext {
     pub(super) container_path: Vec<PathSeg>,
     /// Full path to the node under cursor (used for hover & value completions).
     pub(super) exact_path: Vec<PathSeg>,
-    /// Property/attribute key on the current entry, if any.
-    pub(super) current_key: Option<String>,
     /// `true` when cursor is in value position (after `:` / `=` / attribute value).
     pub(super) in_value: bool,
     /// `true` when cursor is inside a quoted string token.
@@ -82,25 +165,64 @@ pub(super) fn format_path(path: &[PathSeg]) -> String {
 }
 
 /// Decodes an RFC 6901 JSON Pointer (`""` or `"/a/0/b"`) into [`PathSeg`]s, using `tape` when
-/// available to distinguish array indices from numeric object keys.
+/// available to distinguish array indices from numeric object keys in `O(depth)`.
 pub(super) fn pointer_to_path(ptr: &str, tape: Option<&TreeTape<'_>>) -> Vec<PathSeg> {
     let trimmed = ptr.strip_prefix('/').unwrap_or(ptr);
     if trimmed.is_empty() {
         return Vec::new();
     }
     let mut segs = Vec::new();
-    let mut prefix = String::new();
+    let mut cur_node: Option<usize> = tape.filter(|t| !t.nodes().is_empty()).map(|_| 0);
+    let mut key_buf = Vec::new();
     for raw in trimmed.split('/') {
         let key = decode_seg(raw).unwrap_or_else(|| raw.to_owned());
-        let is_arr = tape.and_then(|t| lookup_tape(t, &prefix).map(|nid| t.nodes()[nid].kind()))
-            == Some(Some(NodeKind::Array));
+        let (is_arr, next_node) = match (tape, cur_node) {
+            (Some(t), Some(nid)) => {
+                let nodes = t.nodes();
+                match nodes.get(nid).and_then(|n| n.kind()) {
+                    Some(NodeKind::Array) => {
+                        let idx_opt = key.parse::<usize>().ok();
+                        let next = idx_opt.and_then(|want| {
+                            let mut cur = nid + 1;
+                            let end = t.next_sibling(nid).min(nodes.len());
+                            let mut i = 0usize;
+                            while cur < end {
+                                if i == want {
+                                    return Some(cur);
+                                }
+                                cur = t.next_sibling(cur);
+                                i += 1;
+                            }
+                            None
+                        });
+                        (true, next)
+                    }
+                    Some(NodeKind::Object) => {
+                        let mut found = None;
+                        for_each_object_member(t, nid, |k_idx, v_idx| {
+                            let kn = nodes[k_idx];
+                            if !kn.is_container()
+                                && core::str::from_utf8(t.decode_key_bytes(kn, &mut key_buf)).ok()
+                                    == Some(key.as_str())
+                            {
+                                found = Some(v_idx);
+                                return false;
+                            }
+                            true
+                        });
+                        (false, found)
+                    }
+                    _ => (false, None),
+                }
+            }
+            _ => (false, None),
+        };
+        cur_node = next_node;
         if is_arr && let Ok(idx) = key.parse::<usize>() {
             segs.push(PathSeg::Index(idx));
         } else {
             segs.push(PathSeg::Key(key));
         }
-        prefix.push('/');
-        prefix.push_str(raw);
     }
     segs
 }
@@ -128,25 +250,16 @@ pub(super) fn resolve_tape_node(tape: &TreeTape<'_>, path: &[PathSeg]) -> Option
 pub(super) fn collect_object_keys_at(tape: &TreeTape<'_>, obj_idx: usize) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     let nodes = tape.nodes();
-    if nodes.get(obj_idx).and_then(|n| n.kind()) != Some(NodeKind::Object) {
-        return out;
-    }
-    let mut cur = obj_idx + 1;
-    let end = tape.next_sibling(obj_idx).min(nodes.len());
     let mut buf = Vec::new();
-    while cur < end {
-        let kn = nodes[cur];
-        let val_idx = tape.next_sibling(cur);
-        if val_idx >= end {
-            break;
-        }
+    for_each_object_member(tape, obj_idx, |k_idx, _| {
+        let kn = nodes[k_idx];
         if !kn.is_container()
             && let Ok(ks) = core::str::from_utf8(tape.decode_key_bytes(kn, &mut buf))
         {
             out.insert(ks.to_owned());
         }
-        cur = tape.next_sibling(val_idx);
-    }
+        true
+    });
     out
 }
 
@@ -170,17 +283,19 @@ pub(super) fn resolve_cursor_context(
             if line_ctx.container_path.len() > cst_ctx.container_path.len() {
                 return line_ctx;
             }
-            cst_ctx.in_quotes = line_ctx.in_quotes;
-            if cst_ctx.prefix.is_empty() {
-                cst_ctx.prefix = line_ctx.prefix;
-            }
-            if !cst_ctx.in_value
-                && line_ctx.in_value
-                && let Some(ref k) = line_ctx.current_key
-            {
-                cst_ctx.in_value = true;
-                cst_ctx.current_key = Some(k.clone());
-                cst_ctx.exact_path.push(PathSeg::Key(k.clone()));
+            if line_ctx.container_path == cst_ctx.container_path {
+                cst_ctx.in_quotes = line_ctx.in_quotes;
+                if cst_ctx.prefix.is_empty() {
+                    cst_ctx.prefix = line_ctx.prefix;
+                }
+                if !cst_ctx.in_value
+                    && line_ctx.in_value
+                    && line_ctx.exact_path.len() > line_ctx.container_path.len()
+                    && let Some(seg @ PathSeg::Key(_)) = line_ctx.exact_path.last()
+                {
+                    cst_ctx.in_value = true;
+                    cst_ctx.exact_path.push(seg.clone());
+                }
             }
         } else {
             // Exact node hit: cheap current-line quote/prefix hint only (O(line_len)).
@@ -247,69 +362,73 @@ fn resolve_via_cst_tape(
 
     let mut path: Vec<PathSeg> = Vec::new();
     let mut cur = 0usize;
-    let mut container_path: Vec<PathSeg> = Vec::new();
-    let mut existing_keys = BTreeSet::new();
-    let mut current_key: Option<String> = None;
+    let mut enclosing_obj: Option<usize> = None;
     let mut in_value = false;
     let mut buf = Vec::new();
+
+    let lazy_container = |path: &[PathSeg], enclosing_obj: Option<usize>| {
+        let cpath =
+            enclosing_obj.map_or_else(Vec::new, |_| path[..path.len().saturating_sub(1)].to_vec());
+        let existing = enclosing_obj
+            .map(|oid| collect_object_keys_at(tape, oid))
+            .unwrap_or_default();
+        (cpath, existing)
+    };
 
     for _ in 0..128 {
         let node = nodes[cur];
         match node.kind() {
             Some(NodeKind::Object) => {
-                container_path = path.clone();
-                existing_keys = collect_object_keys_at(tape, cur);
-                let mut child = cur + 1;
-                let end = tape.next_sibling(cur).min(nodes.len());
                 let mut descended = None;
                 let mut matched_key_only = None;
 
-                while child < end {
+                for_each_object_member(tape, cur, |child, val_idx| {
                     let kn = nodes[child];
-                    let val_idx = tape.next_sibling(child);
-                    if val_idx >= end {
-                        break;
-                    }
-                    let key_str = (!kn.is_container())
-                        .then(|| {
-                            core::str::from_utf8(tape.decode_key_bytes(kn, &mut buf))
-                                .ok()
-                                .map(str::to_owned)
-                        })
-                        .flatten();
-                    let k_span = prov_byte_span(tree, prov[child]);
                     let v_span = prov_byte_span(tree, prov[val_idx]);
-
-                    if let (Some(ks), Some((vs, ve))) = (key_str.as_ref(), v_span)
+                    if let Some((vs, ve)) = v_span
                         && off >= vs
                         && off <= ve
                     {
-                        descended = Some((ks.clone(), val_idx, true));
-                        break;
+                        if !kn.is_container()
+                            && let Ok(ks) =
+                                core::str::from_utf8(tape.decode_key_bytes(kn, &mut buf))
+                        {
+                            descended = Some((ks.to_owned(), val_idx, true));
+                        }
+                        return false;
                     }
-                    if let (Some(ks), Some((k_start, k_end))) = (key_str.as_ref(), k_span)
+                    let k_span = prov_byte_span(tree, prov[child]);
+                    if let Some((k_start, k_end)) = k_span
                         && off >= k_start
                         && off <= k_end
                     {
-                        matched_key_only = Some((ks.clone(), val_idx));
-                        break;
+                        if !kn.is_container()
+                            && let Ok(ks) =
+                                core::str::from_utf8(tape.decode_key_bytes(kn, &mut buf))
+                        {
+                            matched_key_only = Some((ks.to_owned(), val_idx));
+                        }
+                        return false;
                     }
-                    if let (Some(ks), Some((_, k_end)), Some((vs, _))) =
-                        (key_str.as_ref(), k_span, v_span)
+                    if let (Some((_, k_end)), Some((vs, _))) = (k_span, v_span)
                         && off > k_end
                         && off < vs
                     {
                         let between = &text[k_end.min(text.len())..off.min(text.len())];
-                        if between.contains(':') || between.contains('=') {
-                            descended = Some((ks.clone(), val_idx, true));
-                            break;
+                        if (between.contains(':') || between.contains('='))
+                            && !kn.is_container()
+                            && let Ok(ks) =
+                                core::str::from_utf8(tape.decode_key_bytes(kn, &mut buf))
+                        {
+                            descended = Some((ks.to_owned(), val_idx, true));
+                            return false;
                         }
                     }
-                    child = tape.next_sibling(val_idx);
-                }
+                    true
+                });
 
                 if let Some((ks, val_idx, is_val)) = descended {
-                    current_key = Some(ks.clone());
+                    enclosing_obj = Some(cur);
                     in_value = is_val;
                     path.push(PathSeg::Key(ks));
                     cur = val_idx;
@@ -317,15 +436,14 @@ fn resolve_via_cst_tape(
                 }
                 if let Some((ks, val_idx)) = matched_key_only {
                     let mut exact = path.clone();
-                    exact.push(PathSeg::Key(ks.clone()));
+                    exact.push(PathSeg::Key(ks));
                     let val_node = nodes[val_idx];
                     let val_len = prov_byte_span(tree, prov[val_idx]).map(|(s, e)| e - s);
                     return Some(CursorContext {
                         container_path: path,
                         exact_path: exact,
-                        current_key: Some(ks),
                         in_value: false,
-                        existing_keys,
+                        existing_keys: collect_object_keys_at(tape, cur),
                         node_kind: Some(node_kind_str(val_node.kind())),
                         node_len: val_len,
                         children_count: tape.container_len(val_idx as u32).map(|c| c as usize),
@@ -336,7 +454,7 @@ fn resolve_via_cst_tape(
                 return Some(CursorContext {
                     container_path: path.clone(),
                     exact_path: path,
-                    existing_keys,
+                    existing_keys: collect_object_keys_at(tape, cur),
                     node_kind: Some("object"),
                     node_len: c_len,
                     children_count: tape.container_len(cur as u32).map(|c| c as usize),
@@ -366,10 +484,12 @@ fn resolve_via_cst_tape(
                     continue;
                 }
                 let c_len = prov_byte_span(tree, prov[cur]).map(|(s, e)| e - s);
+                let existing_keys = enclosing_obj
+                    .map(|oid| collect_object_keys_at(tape, oid))
+                    .unwrap_or_default();
                 return Some(CursorContext {
                     container_path: path.clone(),
                     exact_path: path,
-                    current_key,
                     in_value: true,
                     existing_keys,
                     node_kind: Some("array"),
@@ -398,24 +518,30 @@ fn resolve_via_cst_tape(
                         && child + 1 < end
                         && nodes[child + 1].kind() == Some(NodeKind::Attr)
                     {
-                        let attr_name = tape
-                            .raw_bytes(nodes[child])
-                            .and_then(|b| core::str::from_utf8(b).ok())
-                            .map(str::to_owned);
-                        let k_span = prov_byte_span(tree, prov[child]);
                         let v_span = prov_byte_span(tree, prov[child + 1]);
-                        if let (Some(an), Some((vs, ve))) = (attr_name.as_ref(), v_span)
+                        if let Some((vs, ve)) = v_span
                             && off >= vs
                             && off <= ve
                         {
-                            attr_hit = Some((an.clone(), true, ve - vs));
+                            if let Some(an) = tape
+                                .raw_bytes(nodes[child])
+                                .and_then(|b| core::str::from_utf8(b).ok())
+                            {
+                                attr_hit = Some((an.to_owned(), true, ve - vs));
+                            }
                             break;
                         }
-                        if let (Some(an), Some((ks, ke))) = (attr_name.as_ref(), k_span)
+                        let k_span = prov_byte_span(tree, prov[child]);
+                        if let Some((ks, ke)) = k_span
                             && off >= ks
                             && off <= ke
                         {
-                            attr_hit = Some((an.clone(), false, ke - ks));
+                            if let Some(an) = tape
+                                .raw_bytes(nodes[child])
+                                .and_then(|b| core::str::from_utf8(b).ok())
+                            {
+                                attr_hit = Some((an.to_owned(), false, ke - ks));
+                            }
                             break;
                         }
                         child += 2;
@@ -432,11 +558,13 @@ fn resolve_via_cst_tape(
                 }
                 if let Some((an, is_val, len)) = attr_hit {
                     let mut exact = path.clone();
-                    exact.push(PathSeg::Key(an.clone()));
+                    exact.push(PathSeg::Key(an));
+                    let existing_keys = enclosing_obj
+                        .map(|oid| collect_object_keys_at(tape, oid))
+                        .unwrap_or_default();
                     return Some(CursorContext {
                         container_path: path,
                         exact_path: exact,
-                        current_key: Some(an),
                         in_value: is_val,
                         existing_keys,
                         node_kind: Some("attribute"),
@@ -449,10 +577,12 @@ fn resolve_via_cst_tape(
                     continue;
                 }
                 let c_len = prov_byte_span(tree, prov[cur]).map(|(s, e)| e - s);
+                let existing_keys = enclosing_obj
+                    .map(|oid| collect_object_keys_at(tape, oid))
+                    .unwrap_or_default();
                 return Some(CursorContext {
                     container_path: path.clone(),
                     exact_path: path,
-                    current_key,
                     in_value,
                     existing_keys,
                     node_kind: Some(node_kind_str(node.kind())),
@@ -474,10 +604,10 @@ fn resolve_via_cst_tape(
                 {
                     prefix = text[s + 1..off].to_owned();
                 }
+                let (container_path, existing_keys) = lazy_container(&path, enclosing_obj);
                 return Some(CursorContext {
                     container_path,
                     exact_path: path,
-                    current_key,
                     in_value,
                     prefix,
                     existing_keys,
@@ -519,7 +649,7 @@ fn resolve_yaml_lexical(text: &str, off: usize) -> CursorContext {
 
     let line_start = text[..off].rfind(['\n', '\r']).map_or(0, |p| p + 1);
     let mut stack: Vec<(usize, String)> = Vec::new();
-    let mut sibling_keys: Vec<(usize, String)> = Vec::new();
+    let mut scope_keys: Vec<(usize, BTreeSet<String>)> = Vec::new();
 
     for raw_line in text[..line_start].lines() {
         let stripped = raw_line.trim();
@@ -538,8 +668,7 @@ fn resolve_yaml_lexical(text: &str, off: usize) -> CursorContext {
         if let Some(colon) = find_unquoted_colon(line_body) {
             let key = line_body[..colon]
                 .trim()
-                .trim_matches('"')
-                .trim_matches('\'')
+                .trim_matches(['"', '\''])
                 .to_owned();
             let after_colon = line_body[colon + 1..]
                 .split('#')
@@ -549,8 +678,19 @@ fn resolve_yaml_lexical(text: &str, off: usize) -> CursorContext {
             while stack.last().is_some_and(|(ind, _)| *ind >= indent) {
                 stack.pop();
             }
+            while scope_keys.last().is_some_and(|(ind, _)| *ind > indent) {
+                scope_keys.pop();
+            }
             if !key.is_empty() {
-                sibling_keys.push((indent, key.clone()));
+                if let Some((ind, set)) = scope_keys.last_mut()
+                    && *ind == indent
+                {
+                    set.insert(key.clone());
+                } else {
+                    let mut set = BTreeSet::new();
+                    set.insert(key.clone());
+                    scope_keys.push((indent, set));
+                }
                 if after_colon.is_empty() || after_colon.starts_with('&') {
                     stack.push((indent, key));
                 }
@@ -558,6 +698,9 @@ fn resolve_yaml_lexical(text: &str, off: usize) -> CursorContext {
         } else if line_is_seq {
             while stack.last().is_some_and(|(ind, _)| *ind > indent) {
                 stack.pop();
+            }
+            while scope_keys.last().is_some_and(|(ind, _)| *ind > indent) {
+                scope_keys.pop();
             }
         }
     }
@@ -570,31 +713,32 @@ fn resolve_yaml_lexical(text: &str, off: usize) -> CursorContext {
     while stack.last().is_some_and(|(ind, _)| *ind >= pop_limit) {
         stack.pop();
     }
+    while scope_keys.last().is_some_and(|(ind, _)| *ind > cur_indent) {
+        scope_keys.pop();
+    }
 
     let container_path: Vec<PathSeg> = stack.into_iter().map(|(_, k)| PathSeg::Key(k)).collect();
-    let existing_keys: BTreeSet<String> = sibling_keys
+    let existing_keys: BTreeSet<String> = scope_keys
         .into_iter()
-        .filter(|(ind, _)| *ind == cur_indent)
-        .map(|(_, k)| k)
-        .collect();
+        .find(|(ind, _)| *ind == cur_indent)
+        .map(|(_, set)| set)
+        .unwrap_or_default();
 
     if let Some(colon) = find_unquoted_colon(effective_before) {
         let key = effective_before[..colon]
             .trim()
-            .trim_matches('"')
-            .trim_matches('\'')
+            .trim_matches(['"', '\''])
             .to_owned();
         let val_before = effective_before[colon + 1..].trim_start();
         let in_quotes = is_inside_quotes(val_before);
-        let prefix = val_before.trim_matches('"').trim_matches('\'').to_owned();
+        let prefix = val_before.trim_matches(['"', '\'']).to_owned();
         let mut exact_path = container_path.clone();
         if !key.is_empty() {
-            exact_path.push(PathSeg::Key(key.clone()));
+            exact_path.push(PathSeg::Key(key));
         }
         CursorContext {
             container_path,
             exact_path,
-            current_key: (!key.is_empty()).then_some(key),
             in_value: true,
             in_quotes,
             prefix,
@@ -603,10 +747,7 @@ fn resolve_yaml_lexical(text: &str, off: usize) -> CursorContext {
         }
     } else {
         let in_quotes = is_inside_quotes(effective_before);
-        let prefix = effective_before
-            .trim_matches('"')
-            .trim_matches('\'')
-            .to_owned();
+        let prefix = effective_before.trim_matches(['"', '\'']).to_owned();
         let mut exact_path = container_path.clone();
         if !prefix.is_empty() {
             exact_path.push(PathSeg::Key(prefix.clone()));
@@ -614,7 +755,6 @@ fn resolve_yaml_lexical(text: &str, off: usize) -> CursorContext {
         CursorContext {
             container_path,
             exact_path,
-            current_key: (!prefix.is_empty()).then_some(prefix.clone()),
             in_value: false,
             in_quotes,
             prefix,
@@ -665,7 +805,7 @@ fn resolve_kv_lexical(text: &str, off: usize, fmt: F) -> CursorContext {
             container_path.clear();
             existing_keys.clear();
             for part in inner.split('.') {
-                let p = part.trim().trim_matches('"').trim_matches('\'');
+                let p = part.trim().trim_matches(['"', '\'']);
                 if !p.is_empty() {
                     container_path.push(PathSeg::Key(p.to_owned()));
                 }
@@ -674,7 +814,7 @@ fn resolve_kv_lexical(text: &str, off: usize, fmt: F) -> CursorContext {
                 container_path.push(PathSeg::Index(0));
             }
         } else if let Some(pos) = find_sep(t) {
-            let k = t[..pos].trim().trim_matches('"').trim_matches('\'');
+            let k = t[..pos].trim().trim_matches(['"', '\'']);
             if !k.is_empty() {
                 existing_keys.insert(k.to_owned());
             }
@@ -686,25 +826,21 @@ fn resolve_kv_lexical(text: &str, off: usize, fmt: F) -> CursorContext {
         let raw_key = trimmed[..pos].trim();
         let val_before = trimmed[pos + 1..].trim_start();
         let in_quotes = is_inside_quotes(val_before);
-        let prefix = val_before.trim_matches('"').trim_matches('\'').to_owned();
+        let prefix = val_before.trim_matches(['"', '\'']).to_owned();
         let mut exact_path = container_path.clone();
-        let mut last_key = None;
         if has_sections {
             for part in raw_key.split('.') {
-                let p = part.trim().trim_matches('"').trim_matches('\'');
+                let p = part.trim().trim_matches(['"', '\'']);
                 if !p.is_empty() {
                     exact_path.push(PathSeg::Key(p.to_owned()));
-                    last_key = Some(p.to_owned());
                 }
             }
         } else if !raw_key.is_empty() {
             exact_path.push(PathSeg::Key(raw_key.to_owned()));
-            last_key = Some(raw_key.to_owned());
         }
         CursorContext {
             container_path,
             exact_path,
-            current_key: last_key,
             in_value: true,
             in_quotes,
             prefix,
@@ -714,14 +850,13 @@ fn resolve_kv_lexical(text: &str, off: usize, fmt: F) -> CursorContext {
     } else {
         let in_quotes = has_sections && is_inside_quotes(trimmed);
         let prefix = if has_sections {
-            trimmed.trim_matches('"').trim_matches('\'').to_owned()
+            trimmed.trim_matches(['"', '\'']).to_owned()
         } else {
             trimmed.to_owned()
         };
         CursorContext {
             container_path: container_path.clone(),
             exact_path: container_path,
-            current_key: (!prefix.is_empty()).then_some(prefix.clone()),
             in_value: false,
             in_quotes,
             prefix,
@@ -794,15 +929,14 @@ fn resolve_markup_lexical(text: &str, off: usize) -> CursorContext {
                 .next()
                 .unwrap_or("")
                 .to_owned();
-            let prefix = after_eq.trim_matches('"').trim_matches('\'').to_owned();
+            let prefix = after_eq.trim_matches(['"', '\'']).to_owned();
             let mut exact_path = container_path.clone();
             if !attr.is_empty() {
-                exact_path.push(PathSeg::Key(attr.clone()));
+                exact_path.push(PathSeg::Key(attr));
             }
             return CursorContext {
                 container_path,
                 exact_path,
-                current_key: (!attr.is_empty()).then_some(attr),
                 in_value: true,
                 in_quotes,
                 prefix,
@@ -842,21 +976,13 @@ fn resolve_brace_lexical(text: &str, off: usize, fmt: F) -> CursorContext {
 
     while i < bytes.len() {
         let b = bytes[i];
-        if (allow_slash_comment && b == b'/' && bytes.get(i + 1) == Some(&b'/'))
-            || (allow_hash_comment && b == b'#')
-            || (allow_lua_comment && b == b'-' && bytes.get(i + 1) == Some(&b'-'))
-        {
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
-            }
-            continue;
-        }
-        if allow_slash_comment && b == b'/' && bytes.get(i + 1) == Some(&b'*') {
-            i += 2;
-            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                i += 1;
-            }
-            i = (i + 2).min(bytes.len());
+        if skip_comment(
+            bytes,
+            &mut i,
+            allow_slash_comment,
+            allow_hash_comment,
+            allow_lua_comment,
+        ) {
             continue;
         }
         if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
@@ -864,26 +990,11 @@ fn resolve_brace_lexical(text: &str, off: usize, fmt: F) -> CursorContext {
             continue;
         }
         if b == b'"' || (matches!(fmt, F::Json5 | F::Lua | F::Textproto) && b == b'\'') {
-            let q = b;
-            i += 1;
-            let s_start = i;
-            let mut esc = false;
-            let mut closed = false;
-            while i < bytes.len() {
-                if esc {
-                    esc = false;
-                } else if bytes[i] == b'\\' {
-                    esc = true;
-                } else if bytes[i] == q {
-                    closed = true;
-                    break;
-                }
-                i += 1;
-            }
-            let content = &text[s_start..i];
+            let (end, closed) = scan_quoted(bytes, i, b);
+            let content = &text[i + 1..end];
             if closed {
                 last_ident_or_str = Some(content.to_owned());
-                i += 1;
+                i = end + 1;
             } else {
                 in_quotes = true;
                 unclosed_prefix = content.to_owned();
@@ -1002,10 +1113,7 @@ fn resolve_brace_lexical(text: &str, off: usize, fmt: F) -> CursorContext {
     }
 
     let mut container_path = Vec::new();
-    let start_frame = if matches!(fmt, F::Json | F::Jsonc | F::Json5 | F::Ndjson | F::Rfc7464)
-        && stack.len() > 1
-        && stack[0].pending_key.is_none()
-    {
+    let start_frame = if is_json_format(fmt) && stack.len() > 1 && stack[0].pending_key.is_none() {
         1
     } else {
         0
@@ -1021,7 +1129,6 @@ fn resolve_brace_lexical(text: &str, off: usize, fmt: F) -> CursorContext {
     let top = stack.last().unwrap();
     let existing_keys = top.seen_keys.clone();
     let in_value = top.expecting_value;
-    let current_key = (!top.is_array).then(|| top.pending_key.clone()).flatten();
     let mut exact_path = container_path.clone();
     if top.is_array {
         exact_path.push(PathSeg::Index(top.array_idx));
@@ -1044,7 +1151,6 @@ fn resolve_brace_lexical(text: &str, off: usize, fmt: F) -> CursorContext {
     CursorContext {
         container_path,
         exact_path,
-        current_key,
         in_value,
         in_quotes,
         prefix: unclosed_prefix,
@@ -1088,4 +1194,35 @@ fn find_unquoted_colon(s: &str) -> Option<usize> {
 
 fn is_inside_quotes(s: &str) -> bool {
     scan_unquoted_state(s, false).0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn yaml_lexical_clears_stale_section_keys_on_dedent() {
+        let doc = "alpha:\n  host: a\n  port: 80\nbeta:\n  name: b\n  ";
+        let ctx = resolve_yaml_lexical(doc, doc.len());
+        assert_eq!(ctx.container_path, vec![PathSeg::Key("beta".into())]);
+        assert!(ctx.existing_keys.contains("name"));
+        assert!(!ctx.existing_keys.contains("host"));
+        assert!(!ctx.existing_keys.contains("port"));
+    }
+
+    #[test]
+    fn yaml_flow_mapping_cursor_does_not_duplicate_key_path() {
+        let doc = "a: {  }";
+        let session = stury::edit(doc.as_bytes(), F::Yaml).unwrap();
+        let (tape, _, prov) = session.project_tape().unwrap();
+        let ctx = resolve_cursor_context(
+            doc,
+            F::Yaml,
+            5,
+            Some((session.tree(), &tape, prov.as_slice())),
+        );
+        assert_eq!(ctx.container_path, vec![PathSeg::Key("a".into())]);
+        assert_eq!(ctx.exact_path, vec![PathSeg::Key("a".into())]);
+        assert!(!ctx.in_value);
+    }
 }

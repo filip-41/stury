@@ -49,10 +49,9 @@ pub enum XmlMixedMode {
 
 /// Configuration options for parsing XML 1.0 + Namespaces documents into [`TreeTape`].
 ///
-/// [`XmlReadOptions::default()`] takes the zero-overhead single-pass Markup [`TreeTape`] path
-/// identical to [`parse_xml_to_tape`]. Enabling `arrays`, `with_attrs`, or a non-`Preserve`
-/// `mixed_mode` projects the validated XML document into a canonical object/array [`TreeTape`]
-/// (`{ "<root>": ... }`).
+/// [`XmlReadOptions::default()`] takes the zero-overhead single-pass Markup [`TreeTape`] path.
+/// Enabling `arrays`, `with_attrs`, or a non-`Preserve` `mixed_mode` projects the validated XML
+/// document into a canonical object/array [`TreeTape`] (`{ "<root>": ... }`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct XmlReadOptions {
     /// Element tag names forced to always project as arrays (`[...]`) even when only a single
@@ -90,65 +89,37 @@ impl XmlReadOptions {
     }
 }
 
-/// Parses UTF-8 XML 1.0 + Namespaces `src` directly into a document-order Markup [`TreeTape`]
-/// and optional [`TreeFacts`] without building a CST, enforcing [`MAX_XML_DEPTH`].
-///
-/// Produces identical tape nodes, namespace scopes, semantic facts, and error verdicts as
-/// [`super::cst::parse_xml_cst`] followed by [`super::cst::project_xml_tape`], except that
-/// depth overflow returns [`CstLimitError::DepthExceeded`] (whereas `parse_xml_cst` keeps
-/// [`CstLimitError::NodeLimitExceeded`]).
-pub fn parse_xml_to_tape(src: &[u8]) -> Result<(TreeTape<'_>, Option<TreeFacts>), EE> {
-    parse_xml_tape_with_options(src, &XmlReadOptions::default())
-}
-
 /// Parses UTF-8 XML 1.0 + Namespaces `src` into a [`TreeTape`] and optional [`TreeFacts`]
 /// according to `opts`.
 ///
 /// When `opts` uses default projection settings (`arrays` empty, `mixed_mode == Preserve`,
-/// `with_attrs == false`), runs the zero-overhead single-pass Markup [`TreeTape`] parser
-/// identical to [`parse_xml_to_tape_with_depth`]. Otherwise validates and parses XML with the
-/// same strict XML 1.0 + Namespaces parser and projects the document into an object/array
-/// [`TreeTape`] (`{ "<root>": ... }`) honoring `arrays`, `mixed_mode`, and `with_attrs`.
-pub fn parse_xml_tape_with_options<'a>(
+/// `with_attrs == false`), runs the zero-overhead single-pass Markup [`TreeTape`] parser.
+/// Otherwise validates and parses XML with the same strict XML 1.0 + Namespaces parser and
+/// projects the document into an object/array [`TreeTape`] (`{ "<root>": ... }`) honoring
+/// `arrays`, `mixed_mode`, and `with_attrs`.
+pub fn parse_xml_tape<'a>(
     src: &'a [u8],
     opts: &XmlReadOptions,
 ) -> Result<(TreeTape<'a>, Option<TreeFacts>), EE> {
+    let (markup, facts) =
+        parse_xml_to_tape_with_depth_offset(src, opts.max_depth).map_err(|(e, _)| e)?;
     if opts.is_default_markup() {
-        return parse_xml_to_tape_with_depth(src, opts.max_depth);
+        return Ok((markup, facts));
     }
-    let (markup, _) = parse_xml_to_tape_with_depth(src, opts.max_depth)?;
     let tape = project_markup_with_options(&markup, src, opts)?;
     Ok((tape, None))
 }
 
 /// Strictly validates UTF-8 XML 1.0 + Namespaces `src` without allocating a CST, tape, or facts,
-/// enforcing [`MAX_XML_DEPTH`].
-pub fn validate_xml(src: &[u8]) -> Result<(), EE> {
-    validate_xml_with_depth(src, MAX_XML_DEPTH)
-}
-
-/// Strictly validates UTF-8 XML 1.0 + Namespaces `src` without allocating a CST, tape, or facts,
 /// enforcing `max_depth`.
-pub fn validate_xml_with_depth(src: &[u8], max_depth: usize) -> Result<(), EE> {
-    validate_xml_with_depth_offset(src, max_depth).map_err(|(e, _)| e)
+pub fn validate(src: &[u8], max_depth: usize) -> Result<(), EE> {
+    validate_offset(src, max_depth).map_err(|(e, _)| e)
 }
 
-pub(crate) fn validate_xml_with_depth_offset(
-    src: &[u8],
-    max_depth: usize,
-) -> Result<(), (EE, usize)> {
+pub(crate) fn validate_offset(src: &[u8], max_depth: usize) -> Result<(), (EE, usize)> {
     XmlParser::<ValidatePolicy<'_>>::new(src, max_depth, XmlEnc::Utf8 { has_bom: false }, 16)
         .parse_document_with_offset()
         .map(|_| ())
-}
-
-/// Parses UTF-8 XML 1.0 + Namespaces `src` directly into a [`TreeTape`] and optional
-/// [`TreeFacts`] without building a CST, enforcing `max_depth`.
-pub fn parse_xml_to_tape_with_depth(
-    src: &[u8],
-    max_depth: usize,
-) -> Result<(TreeTape<'_>, Option<TreeFacts>), EE> {
-    parse_xml_to_tape_with_depth_offset(src, max_depth).map_err(|(e, _)| e)
 }
 
 pub(crate) fn parse_xml_to_tape_with_depth_offset(
@@ -1228,13 +1199,13 @@ fn project_markup_with_options<'a>(
 mod tests {
     use super::*;
     #[cfg(feature = "cst")]
-    use crate::formats::xml::cst::{parse_xml_cst, parse_xml_cst_with_depth, project_xml_tape};
+    use crate::formats::xml::cst::{parse_xml_cst, project_xml_tape};
     #[cfg(feature = "cst")]
     use crate::model::cst::source::SourceBuf;
 
     fn assert_matches_cst(xml: &[u8]) {
-        let direct_res = parse_xml_to_tape(xml);
-        let val_res = validate_xml(xml);
+        let direct_res = parse_xml_tape(xml, &crate::formats::xml::XmlReadOptions::default());
+        let val_res = crate::formats::xml::validate(xml, crate::formats::xml::MAX_XML_DEPTH);
         assert_eq!(
             val_res.is_ok(),
             direct_res.is_ok(),
@@ -1246,7 +1217,7 @@ mod tests {
             let cst_res = SourceBuf::from_utf8(xml.to_vec())
                 .map_err(|_| EE::SyntaxError)
                 .and_then(|src| {
-                    let tree = parse_xml_cst(src)?;
+                    let tree = parse_xml_cst(src, crate::formats::xml::MAX_XML_DEPTH)?;
                     let (tape, facts, _) = project_xml_tape(&tree)?;
                     let nodes = tape.nodes().to_vec();
                     let counts: Vec<(u32, u32)> = (0..nodes.len() as u32)
@@ -1377,16 +1348,34 @@ mod tests {
         ];
         for &xml in invalid_cases {
             assert_matches_cst(xml);
-            assert!(parse_xml_to_tape(xml).is_err());
+            assert!(parse_xml_tape(xml, &crate::formats::xml::XmlReadOptions::default()).is_err());
         }
 
         let deep = b"<a><b><c/></b></a>";
-        assert!(parse_xml_to_tape_with_depth(deep, 3).is_ok());
-        assert!(parse_xml_to_tape_with_depth(deep, 2).is_err());
-        assert!(validate_xml_with_depth(deep, 3).is_ok());
-        assert!(validate_xml_with_depth(deep, 2).is_err());
+        assert!(
+            parse_xml_tape(
+                deep,
+                &crate::formats::xml::XmlReadOptions {
+                    max_depth: 3,
+                    ..Default::default()
+                }
+            )
+            .is_ok()
+        );
+        assert!(
+            parse_xml_tape(
+                deep,
+                &crate::formats::xml::XmlReadOptions {
+                    max_depth: 2,
+                    ..Default::default()
+                }
+            )
+            .is_err()
+        );
+        assert!(crate::formats::xml::validate(deep, 3).is_ok());
+        assert!(crate::formats::xml::validate(deep, 2).is_err());
         #[cfg(feature = "cst")]
-        assert!(parse_xml_cst_with_depth(SourceBuf::from_utf8(deep.to_vec()).unwrap(), 2).is_err());
+        assert!(parse_xml_cst(SourceBuf::from_utf8(deep.to_vec()).unwrap(), 2).is_err());
     }
 
     #[test]
@@ -1412,9 +1401,21 @@ mod tests {
 
             xml.truncate(xml.len() - 2);
             xml.push_str(dup_tail);
-            assert!(parse_xml_to_tape(xml.as_bytes()).is_err());
+            assert!(
+                parse_xml_tape(
+                    xml.as_bytes(),
+                    &crate::formats::xml::XmlReadOptions::default()
+                )
+                .is_err()
+            );
             #[cfg(feature = "cst")]
-            assert!(parse_xml_cst(SourceBuf::from_utf8(xml.into_bytes()).unwrap()).is_err());
+            assert!(
+                parse_xml_cst(
+                    SourceBuf::from_utf8(xml.into_bytes()).unwrap(),
+                    crate::formats::xml::MAX_XML_DEPTH
+                )
+                .is_err()
+            );
         }
     }
 
@@ -1430,15 +1431,16 @@ mod tests {
     }
 
     fn proj_json(xml: &[u8], opts: &XmlReadOptions) -> String {
-        let (tape, _) = parse_xml_tape_with_options(xml, opts).unwrap();
+        let (tape, _) = parse_xml_tape(xml, opts).unwrap();
         tape_to_compact_json(&tape)
     }
 
     #[test]
     fn xml_read_options_default_matches_markup_fast_path() {
         let xml = br#"<root id="1"><item>a</item></root>"#;
-        let (t1, f1) = parse_xml_to_tape(xml).unwrap();
-        let (t2, f2) = parse_xml_tape_with_options(xml, &XmlReadOptions::default()).unwrap();
+        let (t1, f1) =
+            parse_xml_tape(xml, &crate::formats::xml::XmlReadOptions::default()).unwrap();
+        let (t2, f2) = parse_xml_tape(xml, &XmlReadOptions::default()).unwrap();
         assert_eq!(t1.nodes().len(), t2.nodes().len());
         assert_eq!(t1.nodes()[0].kind(), Some(NK::Document));
         assert_eq!(t2.nodes()[0].kind(), Some(NK::Document));
@@ -1451,7 +1453,7 @@ mod tests {
             arrays: alloc::vec![String::from("item")],
             ..XmlReadOptions::default()
         };
-        let (tape, facts) = parse_xml_tape_with_options(
+        let (tape, facts) = parse_xml_tape(
             br#"<root><meta>ok</meta><item>only-one</item></root>"#,
             &opts,
         )
@@ -1568,7 +1570,7 @@ mod tests {
 
         // Depth limits and syntax errors still apply under non-default options.
         assert!(
-            parse_xml_tape_with_options(
+            parse_xml_tape(
                 b"<a><b><c/></b></a>",
                 &XmlReadOptions {
                     with_attrs: true,

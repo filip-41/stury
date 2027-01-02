@@ -31,10 +31,8 @@ pub use proto::{
     OrcIntStats, OrcStringStats, OrcStripeInfo, OrcTimestampStats, OrcType, OrcTypeKind,
 };
 #[allow(unused_imports)]
-pub(crate) use proto::{OrcMetadata, OrcPostScript};
-#[allow(unused_imports)]
 pub(crate) use reader::{OrcMorsel, OrcMorselSource, OrcWorkerState};
-pub use reader::{OrcReadOptions, OrcSource, read_orc_batches, read_orc_source_batches};
+pub use reader::{OrcReadOptions, OrcSource, read_orc_batches};
 pub use write::{OrcBatchWriter, OrcWriteOptions};
 
 crate::model::diag::define_standard_columnar_error!(

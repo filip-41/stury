@@ -15,7 +15,7 @@ use crate::engine::EngineError;
 use crate::engine::budget::MemoryReservation;
 use crate::host::{CancelToken, Clock};
 use crate::ir::{
-    ACC_STEP_BACKTRACK, ErrorMode, JqBinOp, JqEmbedSpec, JqProgram, LogicMode, Op, STEP_OPT,
+    ACC_STEP_BACKTRACK, EmbedSpec, ErrorMode, JqBinOp, JqProgram, LogicMode, Op, STEP_OPT,
 };
 use crate::model::NodeKind;
 
@@ -78,7 +78,7 @@ pub trait JqEmbedHook {
     /// Evaluates embedded query `spec` against `input` (and optional `arg2` bindings).
     fn eval_embed(
         &mut self,
-        spec: &JqEmbedSpec,
+        spec: &EmbedSpec,
         input: ValueHandle,
         arg2: Option<ValueHandle>,
         store: &mut VmStore<'_>,
@@ -715,13 +715,9 @@ impl<'prog> JqVm<'_, '_, 'prog, '_, '_> {
                     }
                     continue;
                 }
-                Op::BinOp | Op::Add | Op::Gt => {
+                Op::BinOp => {
                     let (rhs, lhs) = self.pop2();
-                    let op = match instr.op {
-                        Op::Add => JqBinOp::Add,
-                        Op::Gt => JqBinOp::Gt,
-                        _ => JqBinOp::from_u8(instr.flags).unwrap_or(JqBinOp::Add),
-                    };
+                    let op = JqBinOp::from_u8(instr.flags).unwrap_or(JqBinOp::Add);
                     if dcfg.logic == LogicMode::Jq2vl
                         && let Some(fast) = try_fast_jq_binop(op, lhs, rhs)
                     {
@@ -768,7 +764,7 @@ impl<'prog> JqVm<'_, '_, 'prog, '_, '_> {
                         continue;
                     }
                 }
-                Op::Iter | Op::JqIter => {
+                Op::JqIter => {
                     let (top, top_prov) = self.pop_val_prov();
                     if !self.s.uses_path
                         && let Some((tid, nidx)) = top.as_tree_node()
@@ -789,9 +785,7 @@ impl<'prog> JqVm<'_, '_, 'prog, '_, '_> {
                         pc += 1;
                         continue;
                     }
-                    if let Some((npc, nbt)) =
-                        self.exec_iter_slow(pc, instr.op, opt, top, top_prov)?
-                    {
+                    if let Some((npc, nbt)) = self.exec_iter_slow(pc, opt, top, top_prov)? {
                         (pc, bt) = (npc, nbt);
                         continue;
                     }
@@ -882,7 +876,7 @@ impl<'prog> JqVm<'_, '_, 'prog, '_, '_> {
                 Op::CallBuiltin => {
                     self.s.st.steps = vm_steps;
                     if let Some((npc, nbt)) =
-                        self.exec_builtin(pc, instr.flags, instr.reg_a as usize, instr.imm32)?
+                        self.exec_builtin(pc, instr.reg_a as usize, instr.imm32)?
                     {
                         vm_steps = self.s.st.steps;
                         (pc, bt) = (npc, nbt);

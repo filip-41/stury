@@ -124,6 +124,7 @@ fuzz_target!(|data: &[u8]| {
     // 2. Full batch reader parity: read_csv_batches vs read_csv_read_at_batches.
     let res_slice = read_csv_batches(
         src,
+        None,
         opts.clone(),
         None,
         Vec::new(),
@@ -146,6 +147,7 @@ fuzz_target!(|data: &[u8]| {
     if src.len() >= 16 {
         let res_mt = read_csv_batches(
             src,
+            None,
             opts.clone(),
             None,
             Vec::new(),

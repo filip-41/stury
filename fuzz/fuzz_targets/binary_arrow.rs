@@ -77,32 +77,31 @@ fn fuzz_cbor(payload: &[u8], flags: u8, scalar: &ScalarValue) {
 
     if let Some(doc) = check_binary_parse_parity(
         "cbor",
-        validate_cbor(payload),
-        parse_cbor(payload),
-        cbor::validate_with_options(payload, opts),
-        cbor::parse_with_options(payload, opts),
-        parse_cbor_stream(payload),
-        cbor::parse_stream_with_options(payload, opts),
+        validate_cbor(payload, CborOptions::default()),
+        parse_cbor(payload, CborOptions::default()),
+        cbor::validate(payload, opts),
+        cbor::parse(payload, opts),
+        parse_cbor_stream(payload, CborOptions::default()),
+        cbor::parse_stream(payload, opts),
     ) {
         // Non-deterministic CborWriter round-trip.
         let nd_opts = CborWriteOptions {
             deterministic: false,
-            legacy_length_first_keys: false,
             max_depth: 64,
         };
         if let Some(nd_out) = encode_cbor_doc(&doc, nd_opts) {
-            parse_cbor(&nd_out).expect("non-deterministic CborWriter output must re-parse");
+            parse_cbor(&nd_out, CborOptions::default())
+                .expect("non-deterministic CborWriter output must re-parse");
         }
 
         // Deterministic CborWriter round-trip + idempotency check.
         let det_opts = CborWriteOptions {
             deterministic: true,
-            legacy_length_first_keys: (flags & 4) != 0,
             max_depth: 64,
         };
         if let Some(det1) = encode_cbor_doc(&doc, det_opts) {
-            let doc2 =
-                parse_cbor(&det1).expect("deterministic CborWriter output must parse cleanly");
+            let doc2 = parse_cbor(&det1, CborOptions::default())
+                .expect("deterministic CborWriter output must parse cleanly");
             if let Some(det2) = encode_cbor_doc(&doc2, det_opts) {
                 assert_eq!(
                     det1, det2,
@@ -118,19 +117,19 @@ fn fuzz_cbor(payload: &[u8], flags: u8, scalar: &ScalarValue) {
     if let Ok(mut w) = CborWriter::from_write_options(cbor_wo)
         && let Some(out) = write_and_finish_scalar(&mut w, scalar)
     {
-        parse_cbor(&out).expect("CborWriter::write_scalar output must parse");
+        parse_cbor(&out, CborOptions::default())
+            .expect("CborWriter::write_scalar output must parse");
     }
 
     let det_opts = CborWriteOptions {
         deterministic: true,
-        legacy_length_first_keys: (flags & 16) != 0,
         max_depth: 64,
     };
     if let Some(det1) = write_and_finish_scalar(&mut CborWriter::new(det_opts), scalar) {
-        let reparsed1 = parse_cbor(&det1)
+        let reparsed1 = parse_cbor(&det1, CborOptions::default())
             .expect("deterministic CborWriter::write_scalar output must parse cleanly");
         if let Some(det2) = encode_cbor_doc(&reparsed1, det_opts) {
-            let reparsed2 = parse_cbor(&det2)
+            let reparsed2 = parse_cbor(&det2, CborOptions::default())
                 .expect("second deterministic CBOR scalar re-encode must parse cleanly");
             if let Some(det3) = encode_cbor_doc(&reparsed2, det_opts) {
                 assert_eq!(
@@ -153,12 +152,12 @@ fn fuzz_msgpack(payload: &[u8], flags: u8, scalar: &ScalarValue) {
 
     if let Some(doc) = check_binary_parse_parity(
         "msgpack",
-        validate_msgpack(payload),
-        parse_msgpack(payload),
-        msgpack::validate_with_options(payload, opts),
-        msgpack::parse_with_options(payload, opts),
-        parse_msgpack_stream(payload),
-        msgpack::parse_stream_with_options(payload, opts),
+        validate_msgpack(payload, MsgPackOptions::default()),
+        parse_msgpack(payload, MsgPackOptions::default()),
+        msgpack::validate(payload, opts),
+        msgpack::parse(payload, opts),
+        parse_msgpack_stream(payload, MsgPackOptions::default()),
+        msgpack::parse_stream(payload, opts),
     ) {
         let wopts = MsgPackWriteOptions {
             sort_keys: (flags & 4) != 0,
@@ -168,7 +167,8 @@ fn fuzz_msgpack(payload: &[u8], flags: u8, scalar: &ScalarValue) {
         if let Some(out) =
             write_and_finish_tree(&mut MsgPackWriter::new(wopts), &doc.tape, Some(&doc.facts))
         {
-            parse_msgpack(&out).expect("MsgPackWriter::write_tree output must re-parse");
+            parse_msgpack(&out, MsgPackOptions::default())
+                .expect("MsgPackWriter::write_tree output must re-parse");
         }
     }
 
@@ -179,7 +179,8 @@ fn fuzz_msgpack(payload: &[u8], flags: u8, scalar: &ScalarValue) {
         max_depth: 64,
     };
     if let Some(out) = write_and_finish_scalar(&mut MsgPackWriter::new(wopts), scalar) {
-        parse_msgpack(&out).expect("MsgPackWriter::write_scalar output must parse");
+        parse_msgpack(&out, MsgPackOptions::default())
+            .expect("MsgPackWriter::write_scalar output must parse");
     }
 
     let mut mp_wo = WriteOptions::default();
@@ -187,7 +188,8 @@ fn fuzz_msgpack(payload: &[u8], flags: u8, scalar: &ScalarValue) {
     if let Ok(mut w) = MsgPackWriter::from_write_options(mp_wo)
         && let Some(out2) = write_and_finish_scalar(&mut w, scalar)
     {
-        parse_msgpack(&out2).expect("MsgPackWriter::from_write_options output must parse");
+        parse_msgpack(&out2, MsgPackOptions::default())
+            .expect("MsgPackWriter::from_write_options output must parse");
     }
 }
 
@@ -302,14 +304,12 @@ fn fuzz_arrow(payload: &[u8], b0: u8, b1: u8, b2: u8, u: &mut Unstructured<'_>) 
         _ => ArrowCompression::Zstd,
     };
     let alignment = if (b0 & 4) != 0 { 64 } else { 8 };
-    let use_string_view = (b0 & 8) != 0;
 
     // 2a. Arrow IPC File round-trip.
     let file_opts = ArrowWriteOptions {
         format: ArrowFormat::File,
         compression,
         alignment,
-        use_string_view,
         ..ArrowWriteOptions::default()
     };
     if let Some(mut file_bytes) =
@@ -371,7 +371,6 @@ fn fuzz_arrow(payload: &[u8], b0: u8, b1: u8, b2: u8, u: &mut Unstructured<'_>) 
         format: ArrowFormat::Stream,
         compression,
         alignment,
-        use_string_view,
         ..ArrowWriteOptions::default()
     };
     if let Some(mut stream_bytes) =

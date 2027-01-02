@@ -47,6 +47,7 @@ fuzz_target!(|data: &[u8]| {
         ],
         dups,
         drift,
+        None,
     )
     .expect("static projection plan is valid");
     let scan_opts = NdjsonScanOptions {
@@ -80,7 +81,7 @@ fuzz_target!(|data: &[u8]| {
                     for col in &batch.columns {
                         assert_eq!(col.len(), batch.raw_len());
                     }
-                    let _ = batch.compact_dead_buffers();
+                    let _ = batch.compact_dead_buffers(None);
                 }
                 Ok(false) => break,
                 Err(_) => {

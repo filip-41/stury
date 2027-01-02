@@ -132,9 +132,9 @@ pub(crate) fn format_json_short(h: VH, store: &VmStore<'_>) -> String {
 
 #[inline]
 fn write_b64_json_str(b: &[u8], out: &mut impl JsonOut) {
-    let mut enc = String::with_capacity(b.len().div_ceil(3) * 4);
-    encode_base64_std_sink(b, &mut enc);
-    write_json_str_out(enc.as_bytes(), out);
+    out.push_ascii(b'"');
+    encode_base64_std_sink(b, out);
+    out.push_ascii(b'"');
 }
 
 #[inline]
@@ -284,14 +284,11 @@ pub(crate) fn unpack_node<'a>(mut node: NodeRef<'a>, store: &'a VmStore<'_>) -> 
                         }
                         U::Array(kids)
                     }
-                    Some(NK::Object) => U::Object(
-                        tv.object_pairs(idx)
-                            .into_iter()
-                            .map(|(k, v)| {
-                                (NodeKey::Tree(tv, k as usize), NodeRef::Tree(tv, v as usize))
-                            })
-                            .collect(),
-                    ),
+                    Some(NK::Object) => U::Object(tv.object_pairs_mapped(
+                        idx,
+                        |k, v| (NodeKey::Tree(tv, k as usize), NodeRef::Tree(tv, v as usize)),
+                        |p, v| p.1 = NodeRef::Tree(tv, v as usize),
+                    )),
                     _ => U::Str(NodeKey::Tree(tv, idx)),
                 };
             }

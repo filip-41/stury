@@ -40,6 +40,7 @@ fn read_csv_default<'a>(
 ) -> (stury::formats::csv::CsvSchema, Vec<VectorBatch<'a>>) {
     read_csv_batches(
         bytes,
+        None,
         CsvOptions::default(),
         None,
         Vec::new(),
@@ -104,6 +105,7 @@ fn assert_chunk_boundary_sweep(use_read_at: bool) {
                     collect_rows(
                         &read_csv_batches(
                             bytes,
+                            None,
                             opts.clone(),
                             None,
                             Vec::new(),
@@ -143,7 +145,7 @@ fn assert_chunk_boundary_sweep(use_read_at: bool) {
             collect_rows(&read_csv_read_at_default(Arc::clone(r), opts, &pool4).1)
         } else {
             collect_rows(
-                &read_csv_batches(bytes, opts, None, Vec::new(), &pool4, &NeverCancel)
+                &read_csv_batches(bytes, None, opts, None, Vec::new(), &pool4, &NeverCancel)
                     .unwrap()
                     .1,
             )
@@ -193,6 +195,7 @@ fn large_file_parallel_quote_free_quoted_filter_and_batch_reuse() {
 
     let (_, b_inline) = read_csv_batches(
         csv_qf.as_bytes(),
+        None,
         CsvOptions::default(),
         Some(&proj),
         Vec::new(),
@@ -211,6 +214,7 @@ fn large_file_parallel_quote_free_quoted_filter_and_batch_reuse() {
 
     let (_, b_par) = read_csv_batches(
         csv_qf.as_bytes(),
+        None,
         CsvOptions::default(),
         Some(&proj),
         preds.clone(),
@@ -340,6 +344,7 @@ id,name,score,active,dt\n\
     ];
     let (schema, batches) = read_csv_batches(
         csv_data.as_bytes(),
+        None,
         CsvOptions {
             chunk_size: 64,
             ..CsvOptions::default()
@@ -423,6 +428,7 @@ fn read_at_file_large_outline_strings_filter_pushdown_and_duckdb_parity() {
 
     let (schema_mem, mem_batches) = read_csv_batches(
         csv.as_bytes(),
+        None,
         CsvOptions::default(),
         Some(&proj),
         preds.clone(),
@@ -996,6 +1002,7 @@ fn read_at_shares_chunk_slab_zero_copy_for_long_unescaped_strings() {
     let want_all = collect_rows(
         &read_csv_batches(
             &bytes,
+            None,
             opts.clone(),
             None,
             Vec::new(),
@@ -1235,7 +1242,7 @@ fn speculative_chunking_boundary_refutation_late_quote_and_fused_predicates() {
             ..CsvOptions::default()
         };
         let (_, filt) =
-            read_csv_batches(lq_bytes, opts, None, preds, &pool4, &NeverCancel).unwrap();
+            read_csv_batches(lq_bytes, None, opts, None, preds, &pool4, &NeverCancel).unwrap();
         let got = collect_rows(&filt);
         let expected: Vec<Vec<ScalarValue>> = lq_rows
             .iter()
@@ -1361,6 +1368,7 @@ fn speculative_slice_chunking_sound_on_multiline_quoted_field_with_fake_rows() {
             };
             let (_, ref_1t) = read_csv_batches(
                 bytes,
+                None,
                 opts.clone(),
                 None,
                 Vec::new(),
@@ -1368,9 +1376,16 @@ fn speculative_slice_chunking_sound_on_multiline_quoted_field_with_fake_rows() {
                 &NeverCancel,
             )
             .unwrap();
-            let (_, par_4t) =
-                read_csv_batches(bytes, opts.clone(), None, Vec::new(), &pool4, &NeverCancel)
-                    .unwrap();
+            let (_, par_4t) = read_csv_batches(
+                bytes,
+                None,
+                opts.clone(),
+                None,
+                Vec::new(),
+                &pool4,
+                &NeverCancel,
+            )
+            .unwrap();
             let want = collect_rows(&ref_1t);
             let got = collect_rows(&par_4t);
             assert_eq!(
@@ -1759,11 +1774,17 @@ fn csv_rfc4180_and_spectrum_conformance() {
     };
 
     for &(name, input, expected) in spectrum_cases {
-        validate(input.as_bytes())
-            .unwrap_or_else(|e| panic!("csv::validate failed on {name}: {e}"));
+        validate(
+            input.as_bytes(),
+            CsvOptions::default(),
+            &InlineExecutor,
+            &NeverCancel,
+        )
+        .unwrap_or_else(|e| panic!("csv::validate failed on {name}: {e}"));
 
         let (schema, batches) = read_csv_batches(
             input.as_bytes(),
+            None,
             raw_opts.clone(),
             None,
             Vec::new(),
@@ -1817,6 +1838,7 @@ fn csv_rfc4180_and_spectrum_conformance() {
         w.finish(&mut out).unwrap();
         let (_, rt_batches) = read_csv_batches(
             &out,
+            None,
             raw_opts.clone(),
             None,
             Vec::new(),
@@ -1850,6 +1872,7 @@ fn csv_rfc4180_and_spectrum_conformance() {
     for &(name, input, expected) in rfc_cases {
         let (_, batches) = read_csv_batches(
             input.as_bytes(),
+            None,
             raw_opts.clone(),
             None,
             Vec::new(),
@@ -1873,10 +1896,19 @@ fn csv_rfc4180_and_spectrum_conformance() {
     }
 
     // Unclosed quote at EOF must be rejected by both csv::validate and read_csv_batches.
-    assert!(validate(b"a,b\n1,\"unclosed").is_err());
+    assert!(
+        validate(
+            b"a,b\n1,\"unclosed",
+            CsvOptions::default(),
+            &InlineExecutor,
+            &NeverCancel
+        )
+        .is_err()
+    );
     assert!(
         read_csv_batches(
             b"a,b\n1,\"unclosed",
+            None,
             raw_opts.clone(),
             None,
             Vec::new(),
@@ -1890,6 +1922,7 @@ fn csv_rfc4180_and_spectrum_conformance() {
     assert!(
         read_csv_batches(
             b"a,b,c\n1,2\n",
+            None,
             raw_opts.clone(),
             None,
             Vec::new(),
@@ -1904,6 +1937,7 @@ fn csv_rfc4180_and_spectrum_conformance() {
     };
     let (_, rag_batches) = read_csv_batches(
         b"a,b,c\n1,2\n",
+        None,
         ragged_opts,
         None,
         Vec::new(),

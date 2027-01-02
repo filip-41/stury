@@ -1,4 +1,4 @@
-//! Unified single-pass TOML 1.0/1.1 parser (`TomlParser<P: TomlModePolicy>`) driving direct
+//! Unified single-pass TOML 1.1 parser (`TomlParser<P: TomlModePolicy>`) driving direct
 //! zero-CST [`TreeTape`] construction (`TapePolicy`), strict validation (`ValidatePolicy`), and
 //! lossless [`crate::model::cst::tree::CstTree`] construction (`CstPolicy` in `parse.rs`),
 //! backed by a flat `DomArena` and explicit stacks (`no_std + alloc`, `#![forbid(unsafe_code)]`).
@@ -20,7 +20,7 @@ use super::scalar::{
     TomlDateTimeKind, TomlNumber, decode_toml_string, looks_like_datetime, next_utf8_char,
     parse_toml_number, scan_toml_datetime, scan_toml_string,
 };
-use super::{TomlLimits, TomlParseOptions, TomlSpec};
+use super::{TomlLimits, TomlParseOptions};
 
 pub(crate) const NIL: u32 = u32::MAX;
 const INDEXED_AFTER: u8 = 16;
@@ -69,67 +69,35 @@ const BYTE_CLS: [u8; 256] = {
     t
 };
 
-/// Parses a TOML 1.1 document directly into a zero-copy [`TreeTape`] without building a CST.
-pub fn parse_toml_tape(src: &[u8]) -> Result<TreeTape<'_>, EE> {
-    parse_toml_tape_with_options(src, &TomlParseOptions::default())
+/// Parses a TOML 1.1 document directly into a zero-copy [`TreeTape`] under [`TomlParseOptions`].
+pub fn parse_toml_tape<'a>(src: &'a [u8], opts: &TomlParseOptions) -> Result<TreeTape<'a>, EE> {
+    parse_toml_tape_offset(src, opts).map_err(|(e, _)| e)
 }
 
-/// Parses a TOML document directly into a zero-copy [`TreeTape`] under explicit [`TomlParseOptions`].
-pub fn parse_toml_tape_with_options<'a>(
+pub(crate) fn parse_toml_tape_offset<'a>(
     src: &'a [u8],
     opts: &TomlParseOptions,
-) -> Result<TreeTape<'a>, EE> {
-    parse_toml_tape_with_options_and_seed_offset(src, opts, default_seed(src.len()))
-        .map_err(|(e, _)| e)
-}
-
-/// Parses a TOML document directly into a zero-copy [`TreeTape`] under explicit
-/// [`TomlParseOptions`] and a caller-supplied hash `seed`.
-pub fn parse_toml_tape_with_options_and_seed<'a>(
-    src: &'a [u8],
-    opts: &TomlParseOptions,
-    seed: u64,
-) -> Result<TreeTape<'a>, EE> {
-    parse_toml_tape_with_options_and_seed_offset(src, opts, seed).map_err(|(e, _)| e)
-}
-
-pub(crate) fn parse_toml_tape_with_options_and_seed_offset<'a>(
-    src: &'a [u8],
-    opts: &TomlParseOptions,
-    seed: u64,
 ) -> Result<TreeTape<'a>, (EE, usize)> {
     if src.len() > u32::MAX as usize {
         return Err((EE::Limit(CstLimitError::SourceTooLarge), 0));
     }
-    let (_, arena) = TomlParser::<TapePolicy<'a>>::new_with_seed(src, opts.spec, opts.limits, seed)
-        .parse_with_offset()?;
+    let seed = opts.seed.unwrap_or_else(|| default_seed(src.len()));
+    let (_, arena) =
+        TomlParser::<TapePolicy<'a>>::new_with_seed(src, opts.limits, seed).parse_with_offset()?;
     emit_tape(src, &arena).map_err(|e| (e, 0))
 }
 
-/// Strictly validates raw UTF-8 TOML bytes under explicit [`TomlParseOptions`] without building a CST.
-pub fn validate_with_options(src: &[u8], opts: &TomlParseOptions) -> Result<(), EE> {
-    validate_with_options_and_seed_offset(src, opts, default_seed(src.len())).map_err(|(e, _)| e)
+/// Strictly validates raw UTF-8 TOML 1.1 bytes under [`TomlParseOptions`] without building a CST.
+pub fn validate(src: &[u8], opts: &TomlParseOptions) -> Result<(), EE> {
+    validate_offset(src, opts).map_err(|(e, _)| e)
 }
 
-/// Strictly validates raw UTF-8 TOML bytes under explicit [`TomlParseOptions`] and a
-/// caller-supplied hash `seed` without building a CST.
-pub fn validate_with_options_and_seed(
-    src: &[u8],
-    opts: &TomlParseOptions,
-    seed: u64,
-) -> Result<(), EE> {
-    validate_with_options_and_seed_offset(src, opts, seed).map_err(|(e, _)| e)
-}
-
-pub(crate) fn validate_with_options_and_seed_offset(
-    src: &[u8],
-    opts: &TomlParseOptions,
-    seed: u64,
-) -> Result<(), (EE, usize)> {
+pub(crate) fn validate_offset(src: &[u8], opts: &TomlParseOptions) -> Result<(), (EE, usize)> {
     if src.len() > u32::MAX as usize {
         return Err((EE::Limit(CstLimitError::SourceTooLarge), 0));
     }
-    TomlParser::<ValidatePolicy<'_>>::new_with_seed(src, opts.spec, opts.limits, seed)
+    let seed = opts.seed.unwrap_or_else(|| default_seed(src.len()));
+    TomlParser::<ValidatePolicy<'_>>::new_with_seed(src, opts.limits, seed)
         .parse_with_offset()
         .map(|_| ())
 }
@@ -262,10 +230,10 @@ fn eat_eol_raw(src: &[u8], pos: &mut usize) -> Result<bool, EE> {
 }
 
 #[inline]
-fn skip_ws_raw(src: &[u8], pos: &mut usize, allow_nl: bool) -> Result<(), EE> {
+fn skip_ws_raw(src: &[u8], pos: &mut usize) -> Result<(), EE> {
     loop {
         skip_hws_raw(src, pos);
-        if !allow_nl || *pos >= src.len() {
+        if *pos >= src.len() {
             return Ok(());
         }
         if src[*pos] == b'#' {
@@ -728,7 +696,7 @@ pub(crate) enum ScalarStyle {
 /// Structural CST node lifecycle event (no-op in non-CST policies).
 #[derive(Clone, Copy)]
 pub(crate) enum NodeEv {
-    StartDoc(TomlSpec),
+    StartDoc,
     StartEntry(bool),
     StartItem,
     StartKeyPath,
@@ -765,7 +733,7 @@ pub(crate) trait TomlModePolicy: sealed::Sealed + Sized {
         Ok(())
     }
 
-    fn collect_lead(s: &mut Self::Sink, pos: &mut usize, allow_nl: bool) -> Result<Self::Lead, EE>;
+    fn collect_lead(s: &mut Self::Sink, pos: &mut usize) -> Result<Self::Lead, EE>;
 
     fn skip_hws(s: &mut Self::Sink, pos: &mut usize) -> Result<(), EE>;
 
@@ -825,9 +793,9 @@ pub(crate) trait TomlModePolicy: sealed::Sealed + Sized {
         _start: usize,
         _end: usize,
         _lead: Self::Lead,
-        inline_allow_nl: Option<bool>,
+        is_inline: bool,
     ) -> Result<(), EE> {
-        if inline_allow_nl.is_none() {
+        if !is_inline {
             Self::expect_eol(s, pos)
         } else {
             Ok(())
@@ -839,7 +807,6 @@ pub(crate) trait TomlModePolicy: sealed::Sealed + Sized {
         _s: &mut Self::Sink,
         pos: &mut usize,
         _is_array: bool,
-        _allow_nl: bool,
         _lead: Self::Lead,
     ) -> Result<(), EE> {
         *pos += 1;
@@ -847,12 +814,7 @@ pub(crate) trait TomlModePolicy: sealed::Sealed + Sized {
     }
 
     #[inline(always)]
-    fn on_comma(
-        _s: &mut Self::Sink,
-        pos: &mut usize,
-        _allow_nl: bool,
-        _lead: Self::Lead,
-    ) -> Result<(), EE> {
+    fn on_comma(_s: &mut Self::Sink, pos: &mut usize, _lead: Self::Lead) -> Result<(), EE> {
         *pos += 1;
         Ok(())
     }
@@ -863,10 +825,10 @@ pub(crate) trait TomlModePolicy: sealed::Sealed + Sized {
         pos: &mut usize,
         _close_child: bool,
         _lead: Self::Lead,
-        parent_allow_nl: Option<bool>,
+        in_parent: bool,
     ) -> Result<(), EE> {
         *pos += 1;
-        if parent_allow_nl.is_none() {
+        if !in_parent {
             Self::expect_eol(s, pos)
         } else {
             Ok(())
@@ -892,11 +854,11 @@ impl<'a, const STORE_SCALARS: bool> TomlModePolicy for DirectPolicy<'a, STORE_SC
     }
 
     #[inline(always)]
-    fn collect_lead(s: &mut Self::Sink, pos: &mut usize, allow_nl: bool) -> Result<(), EE> {
+    fn collect_lead(s: &mut Self::Sink, pos: &mut usize) -> Result<(), EE> {
         if *pos < s.len() {
             let b = s[*pos];
-            if b == b' ' || b == b'\t' || (allow_nl && matches!(b, b'\n' | b'\r' | b'#')) {
-                skip_ws_raw(s, pos, allow_nl)?;
+            if matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b'#') {
+                skip_ws_raw(s, pos)?;
             }
         }
         Ok(())
@@ -914,11 +876,10 @@ impl<'a, const STORE_SCALARS: bool> TomlModePolicy for DirectPolicy<'a, STORE_SC
     }
 }
 
-/// Single-pass policy-parameterized TOML 1.0/1.1 parser.
+/// Single-pass policy-parameterized TOML 1.1 parser.
 pub(crate) struct TomlParser<P: TomlModePolicy> {
     sink: P::Sink,
     pos: usize,
-    spec: TomlSpec,
     arena: DomArena,
     cur_table: u32,
     cur_depth: usize,
@@ -929,17 +890,11 @@ pub(crate) struct TomlParser<P: TomlModePolicy> {
 }
 
 impl<P: TomlModePolicy> TomlParser<P> {
-    pub(crate) fn new_with_seed(
-        sink: P::Sink,
-        spec: TomlSpec,
-        limits: TomlLimits,
-        hash_seed: u64,
-    ) -> Self {
+    pub(crate) fn new_with_seed(sink: P::Sink, limits: TomlLimits, hash_seed: u64) -> Self {
         let src_len = P::bytes(&sink).len();
         Self {
             sink,
             pos: 0,
-            spec,
             arena: DomArena::new_with_seed(src_len, limits, hash_seed),
             cur_table: 0,
             cur_depth: 0,
@@ -957,7 +912,7 @@ impl<P: TomlModePolicy> TomlParser<P> {
 
     #[inline(never)]
     fn decode_to_buf(&mut self, start: usize, end: usize) -> Result<(u8, u64, u8), EE> {
-        let dec = decode_toml_string(&P::bytes(&self.sink)[start..end], self.spec)?;
+        let dec = decode_toml_string(&P::bytes(&self.sink)[start..end])?;
         let bytes = dec.as_bytes();
         if bytes.len() > crate::model::MAX_SCALAR_LEN {
             return Err(EE::Limit(CstLimitError::SourceTooLarge));
@@ -1001,14 +956,13 @@ impl<P: TomlModePolicy> TomlParser<P> {
                     ));
                 }
                 b'\\' if !lit => {
-                    let end = scan_toml_string(s, start, false, false, self.spec)?;
+                    let end = scan_toml_string(s, start, false, false)?;
                     self.pos = end;
                     if decode {
                         return self.decode_to_buf(start, end);
                     }
                     if end.saturating_sub(cs + 1) > crate::model::MAX_SCALAR_LEN
-                        && decode_toml_string(&s[start..end], self.spec)?.len()
-                            > crate::model::MAX_SCALAR_LEN
+                        && decode_toml_string(&s[start..end])?.len() > crate::model::MAX_SCALAR_LEN
                     {
                         return Err(EE::Limit(CstLimitError::SourceTooLarge));
                     }
@@ -1194,7 +1148,7 @@ impl<P: TomlModePolicy> TomlParser<P> {
 
     #[inline(never)]
     fn scan_datetime_into(&mut self, slot: u32, start: usize) -> Result<(), EE> {
-        let (end, dt) = scan_toml_datetime(P::bytes(&self.sink), start, self.spec)?;
+        let (end, dt) = scan_toml_datetime(P::bytes(&self.sink), start)?;
         self.pos = end;
         if matches!(dt.kind, TomlDateTimeKind::LocalTime)
             && end - start > crate::model::MAX_SCALAR_LEN
@@ -1228,7 +1182,6 @@ impl<P: TomlModePolicy> TomlParser<P> {
         &mut self,
         slot: u32,
         lead: P::Lead,
-        inline_allow_nl: bool,
     ) -> Result<(), EE> {
         let s = P::bytes(&self.sink);
         let start = self.pos;
@@ -1239,7 +1192,7 @@ impl<P: TomlModePolicy> TomlParser<P> {
                 let tri: &[u8] = if lit { b"'''" } else { b"\"\"\"" };
                 let multi = s.get(start..start + 3) == Some(tri);
                 if multi {
-                    let end = scan_toml_string(s, start, lit, true, self.spec)?;
+                    let end = scan_toml_string(s, start, lit, true)?;
                     self.pos = end;
                     if P::STORE_SCALARS {
                         let (kind, val, fl) = self.decode_to_buf(start, end)?;
@@ -1247,8 +1200,7 @@ impl<P: TomlModePolicy> TomlParser<P> {
                         (n.kind, n.val) = (kind, val);
                         n.flags |= fl;
                     } else if end.saturating_sub(start + 6) > crate::model::MAX_SCALAR_LEN
-                        && decode_toml_string(&s[start..end], self.spec)?.len()
-                            > crate::model::MAX_SCALAR_LEN
+                        && decode_toml_string(&s[start..end])?.len() > crate::model::MAX_SCALAR_LEN
                     {
                         return Err(EE::Limit(CstLimitError::SourceTooLarge));
                     }
@@ -1348,18 +1300,14 @@ impl<P: TomlModePolicy> TomlParser<P> {
             start,
             end,
             lead,
-            if TOP_LEVEL {
-                None
-            } else {
-                Some(inline_allow_nl)
-            },
+            !TOP_LEVEL,
         )
     }
 
     fn parse_document(&mut self) -> Result<(), EE> {
-        P::node(&mut self.sink, NodeEv::StartDoc(self.spec))?;
+        P::node(&mut self.sink, NodeEv::StartDoc)?;
         loop {
-            let lead = P::collect_lead(&mut self.sink, &mut self.pos, true)?;
+            let lead = P::collect_lead(&mut self.sink, &mut self.pos)?;
             let src = P::bytes(&self.sink);
             if self.pos >= src.len() {
                 let eof = self.pos;
@@ -1443,7 +1391,7 @@ impl<P: TomlModePolicy> TomlParser<P> {
                     self.parse_entry_head(self.cur_table, self.cur_depth, lead)?;
                 let b = *P::bytes(&self.sink).get(self.pos).ok_or(EE::SyntaxError)?;
                 if b != b'[' && b != b'{' {
-                    self.scan_scalar_into::<true>(slot, val_lead, false)?;
+                    self.scan_scalar_into::<true>(slot, val_lead)?;
                 } else {
                     self.parse_container_value(slot, depth, val_lead)?;
                 }
@@ -1458,13 +1406,12 @@ impl<P: TomlModePolicy> TomlParser<P> {
         if !top.is_array {
             self.arena.seal_table(top.node, &mut self.seal_scratch);
         }
-        let parent_allow_nl = self.stack.last().map(|p| p.is_array || self.spec.is_v11());
         P::close_container(
             &mut self.sink,
             &mut self.pos,
             close_child,
             lead,
-            parent_allow_nl,
+            !self.stack.is_empty(),
         )?;
         if let Some(p) = self.stack.last_mut() {
             p.expect_comma = true;
@@ -1484,8 +1431,7 @@ impl<P: TomlModePolicy> TomlParser<P> {
             if b == b'[' || b == b'{' {
                 let is_array = b == b'[';
                 self.arena.check_depth(depth.max(self.stack.len() + 1))?;
-                let allow_nl = is_array || self.spec.is_v11();
-                P::open_container(&mut self.sink, &mut self.pos, is_array, allow_nl, lead)?;
+                P::open_container(&mut self.sink, &mut self.pos, is_array, lead)?;
                 let n = &mut self.arena.nodes[slot as usize];
                 n.kind = if is_array { K_ARRAY } else { K_TABLE };
                 if !is_array {
@@ -1499,28 +1445,22 @@ impl<P: TomlModePolicy> TomlParser<P> {
                 });
             } else {
                 self.arena.check_depth(depth)?;
-                let top = *self.stack.last().unwrap();
-                let allow_nl = top.is_array || self.spec.is_v11();
-                self.scan_scalar_into::<false>(slot, lead, allow_nl)?;
+                self.scan_scalar_into::<false>(slot, lead)?;
                 self.stack.last_mut().unwrap().expect_comma = true;
             }
             loop {
                 let Some(&top) = self.stack.last() else {
                     return Ok(());
                 };
-                let allow_nl = top.is_array || self.spec.is_v11();
                 let close_ch = if top.is_array { b']' } else { b'}' };
-                lead = P::collect_lead(&mut self.sink, &mut self.pos, allow_nl)?;
+                lead = P::collect_lead(&mut self.sink, &mut self.pos)?;
                 let c = *P::bytes(&self.sink).get(self.pos).ok_or(EE::SyntaxError)?;
                 if top.expect_comma {
                     if c == b',' {
-                        P::on_comma(&mut self.sink, &mut self.pos, allow_nl, lead)?;
-                        lead = P::collect_lead(&mut self.sink, &mut self.pos, allow_nl)?;
+                        P::on_comma(&mut self.sink, &mut self.pos, lead)?;
+                        lead = P::collect_lead(&mut self.sink, &mut self.pos)?;
                         let nc = *P::bytes(&self.sink).get(self.pos).ok_or(EE::SyntaxError)?;
                         if nc == close_ch {
-                            if !top.is_array && !self.spec.is_v11() {
-                                return Err(EE::SyntaxError);
-                            }
                             self.close_inline_frame(false, lead)?;
                             continue;
                         }

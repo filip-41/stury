@@ -778,7 +778,6 @@ impl SpillByteBudget {
         if delta == 0 {
             return Ok(());
         }
-        #[allow(deprecated)]
         self.used_bytes
             .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |cur| {
                 cur.checked_add(delta)
@@ -1168,7 +1167,7 @@ pub trait StoreVfs: Send + Sync {
 /// when `try_once` returns [`IoError::WouldBlock`].
 ///
 /// Under `no_std` or `wasm32-unknown-unknown`, performs a single non-blocking attempt.
-#[cfg_attr(not(feature = "dbsty"), allow(dead_code))]
+#[cfg(feature = "dbsty")]
 pub(crate) fn acquire_store_lock_with_timeout(
     busy_timeout_ms: u64,
     mut try_once: impl FnMut() -> Result<Box<dyn StoreLock>, IoError>,
@@ -1275,7 +1274,7 @@ fn validate_store_segment(name: &str) -> Result<&str, IoError> {
 /// OS file-backed [`StoreFile`] (and advisory [`StoreLock`] guard when `locked == true`) using
 /// lock-free positional I/O on Unix and Windows.
 #[cfg(feature = "std")]
-pub struct OsStoreFile {
+struct OsStoreFile {
     file: PosFile,
     locked: bool,
 }
@@ -1294,7 +1293,7 @@ impl fmt::Debug for OsStoreFile {
 impl OsStoreFile {
     /// Wraps an already-opened [`std::fs::File`] as an [`OsStoreFile`].
     #[must_use]
-    pub fn from_file(file: std::fs::File) -> Self {
+    fn from_file(file: std::fs::File) -> Self {
         Self {
             file: PosFile::new(file),
             locked: false,
@@ -1604,58 +1603,14 @@ impl Clock for NoopClock {
     }
 }
 
-/// Monotonic clock anchored to [`std::time::Instant::now`] at construction (no-op returning `0` on
-/// `wasm32-unknown-unknown`, where `Instant::now()` panics at runtime).
-#[cfg(feature = "std")]
-#[derive(Debug, Clone, Copy)]
-pub struct MonotonicClock {
-    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-    origin: std::time::Instant,
-}
-
-#[cfg(feature = "std")]
-impl MonotonicClock {
-    /// Creates a new monotonic clock anchored to the current instant.
-    #[inline]
-    #[must_use]
-    pub fn new() -> Self {
-        Self {
-            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-            origin: std::time::Instant::now(),
-        }
-    }
-}
-
-#[cfg(feature = "std")]
-impl Default for MonotonicClock {
-    #[inline]
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-#[cfg(feature = "std")]
-impl Clock for MonotonicClock {
-    #[inline]
-    fn now_ns(&self) -> u64 {
-        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-        {
-            u64::try_from(self.origin.elapsed().as_nanos()).unwrap_or(u64::MAX)
-        }
-        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-        {
-            0
-        }
-    }
-}
-
 /// System clock returning monotonic elapsed nanoseconds via [`Clock::now_ns`] and Unix-epoch
 /// wall-clock nanoseconds via [`Clock::wall_ns`] (both return `0` on `wasm32-unknown-unknown`,
 /// where `Instant::now()` and `SystemTime::now()` panic at runtime).
 #[cfg(feature = "std")]
 #[derive(Debug, Clone, Copy)]
 pub struct SystemClock {
-    mono: MonotonicClock,
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    origin: std::time::Instant,
 }
 
 #[cfg(feature = "std")]
@@ -1665,7 +1620,8 @@ impl SystemClock {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            mono: MonotonicClock::new(),
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            origin: std::time::Instant::now(),
         }
     }
 }
@@ -1682,7 +1638,14 @@ impl Default for SystemClock {
 impl Clock for SystemClock {
     #[inline]
     fn now_ns(&self) -> u64 {
-        self.mono.now_ns()
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        {
+            u64::try_from(self.origin.elapsed().as_nanos()).unwrap_or(u64::MAX)
+        }
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        {
+            0
+        }
     }
 
     #[inline]
@@ -1819,17 +1782,11 @@ mod tests {
 
     #[cfg(feature = "std")]
     #[test]
-    fn os_seed_and_monotonic_clock() {
+    fn os_seed_and_system_clock() {
         let s1 = os_seed();
         let s2 = os_seed();
         // Two independent calls should not both be trivially zero.
         assert!(s1 != 0 || s2 != 0);
-
-        let clock = MonotonicClock::new();
-        let t0 = clock.now_ns();
-        let t1 = clock.now_ns();
-        assert!(t1 >= t0);
-        assert!(clock.wall_ns() >= t0);
 
         let sys = SystemClock::new();
         let s0 = sys.now_ns();
@@ -1965,7 +1922,7 @@ mod tests {
 
     #[cfg(all(feature = "std", not(miri), not(target_family = "wasm")))]
     #[test]
-    fn file_read_at_and_temp_spill_io_cleanup() {
+    fn file_read_at_reads_and_checks_eof() {
         let seed = os_seed();
         let base = std::env::temp_dir().join(alloc::format!("stury-io-test-{seed:016x}"));
         std::fs::create_dir_all(&base).unwrap();

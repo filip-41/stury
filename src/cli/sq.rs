@@ -1,4 +1,4 @@
-//! Stury Query (`sq`) execution, declarative `check --sq`, and lossless CST `edit --sq`.
+//! Stury Query (`sq`) execution, declarative `validate --sq`, and lossless CST `edit --sq`.
 
 #![forbid(unsafe_code)]
 
@@ -91,7 +91,6 @@ fn sq_ro<'a>(
     ro.compile.file_name = file;
     ro.compile.search_paths = refs;
     ro.compile.loader = Some(ld);
-    ro.compile.shadowing_policy = o.sq_shadowing;
     if let Some(d) = o.max_depth {
         ro.compile.max_depth = d;
     }
@@ -153,7 +152,7 @@ impl SqPrep {
         let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
         let mut ro = sq_ro(o, lbl, &refs, &ld, &clock);
         ro.compile.wrap_mode = wrap;
-        let c = match eng.compile_sq_with_options(src, &ro.compile) {
+        let c = match eng.compile_sq(src, &ro.compile) {
             Ok(c) => c,
             Err(e) => return map_sq_err(o, e, src).map(Err),
         };
@@ -545,7 +544,6 @@ pub(crate) fn run_sq(o: &CliOptions, cfg: Option<&ProjectConfig>) -> Res {
                     let eff = resolve_opt_for_file(o, cfg, (ctx.0 != "<stdin>").then_some(ctx.0));
                     let ro = read_opts_from_cli(&eff)?;
                     let bypass_cst = (f == F::Dotenv && eff.expand_env)
-                        || (f == F::Toml && eff.toml_spec == Some(0))
                         || (f == F::Yaml && eff.yaml_schema.is_some());
                     if !bypass_cst && f.caps().flags.contains(C::HAS_CST) {
                         if eff.max_depth.is_some() || eff.max_nodes.is_some() {
@@ -592,7 +590,7 @@ pub(crate) fn run_check_sq(o: &CliOptions, cfg: Option<&ProjectConfig>) -> Res {
         (f.clone(), "<check>".into())
     } else {
         return Err(E::usage(
-            "stury: check --sq requires a check expression or -f FILE",
+            "stury: validate --sq requires a check expression or -f FILE",
         ));
     };
     match SqPrep::compile(o, cfg, &s, &lbl, SqWrapMode::Check, false)? {
@@ -634,7 +632,7 @@ fn run_sq_check_body(
     }
     if !o.null_input && o.files.is_empty() && io::stdin().is_terminal() {
         return Err(E::usage(
-            "stury: check --sq requires input file(s) or piped stdin",
+            "stury: validate --sq requires input file(s) or piped stdin",
         ));
     }
     let mut ci = CiSession::start_if(CiSession::is_requested(o), o, cfg)?;
@@ -827,10 +825,7 @@ fn run_sq_check_body(
                         .unwrap_or(None))
                     })?
                 } else {
-                    if eff.max_depth.is_some()
-                        || eff.max_nodes.is_some()
-                        || (f == F::Toml && eff.toml_spec == Some(0))
-                    {
+                    if eff.max_depth.is_some() || eff.max_nodes.is_some() {
                         for_each_doc(&raw, f, &nm, &read_opts_from_cli(&eff)?, |_| Ok(None))?;
                     }
                     chk(&raw, f, &nm, 0, false)?.unwrap_or(None)
@@ -839,7 +834,7 @@ fn run_sq_check_body(
             f => {
                 let _ = se.flush();
                 return Err(E::usage(format!(
-                    "stury: check --sq does not support format '{}'",
+                    "stury: validate --sq does not support format '{}'",
                     f.name()
                 )));
             }
@@ -937,7 +932,7 @@ mod tests {
             src.push_str(" let a = [a, a];");
         }
         src.push_str(" a");
-        let c = eng.compile_sq_with_options(&src, &ro.compile).unwrap();
+        let c = eng.compile_sq(&src, &ro.compile).unwrap();
         let mut runner = SqSessionRunner::try_new(&c, &ro).unwrap();
         let err = runner
             .eval_owned(&eng, |_| (ValueHandle::NULL, Vec::new()), &ro)
@@ -955,7 +950,7 @@ mod tests {
         let mut ro = SqRunOptions::default();
         ro.compile.wrap_mode = SqWrapMode::Check;
         let c = eng
-            .compile_sq_with_options("shape Ev { d: int } input: Ev; check {}", &ro.compile)
+            .compile_sq("shape Ev { d: int } input: Ev; check {}", &ro.compile)
             .unwrap();
         assert!(
             SqSessionRunner::try_new(&c, &ro).is_none(),

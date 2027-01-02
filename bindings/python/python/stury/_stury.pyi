@@ -25,7 +25,6 @@ SqlSource = Union[BytesLike, ArrowSource, dict[str, Union[BytesLike, ArrowSource
 class ReadOptionsDict(TypedDict, total=False):
     proto_schema: str
     proto_message: str
-    table: Union[str, int]
     sheet: Union[str, int]
     delimiter: str
     has_header: bool
@@ -33,7 +32,6 @@ class ReadOptionsDict(TypedDict, total=False):
 
 class DeclarativeHtmlRule(TypedDict, total=False):
     set_tag: str
-    tag_name: str
     set_attrs: dict[str, str]
     remove_attrs: list[str]
     remove: bool
@@ -47,6 +45,7 @@ class DeclarativeHtmlRule(TypedDict, total=False):
 
 HtmlHandler = Union[Callable[[HtmlElement], Any], DeclarativeHtmlRule]
 
+__version__: str
 FORMATS: tuple[str, ...]
 
 class SturyError(Exception): ...
@@ -204,7 +203,6 @@ class RecordBatch:
         tab: bool = False,
         refuse_facts: bool = False,
     ) -> bytes: ...
-    def query_arrow(self, expr: str, lang: str = "sql") -> RecordBatchStream: ...
 
 class Table:
     @property
@@ -235,8 +233,6 @@ class Table:
         tab: bool = False,
         refuse_facts: bool = False,
     ) -> bytes: ...
-    def query(self, expr: str, lang: str = "sql") -> list[dict[str, Any]]: ...
-    def query_arrow(self, expr: str, lang: str = "sql") -> RecordBatchStream: ...
 
 class RecordBatchStream:
     @property
@@ -244,7 +240,6 @@ class RecordBatchStream:
     def __arrow_c_schema__(self) -> object: ...
     def __arrow_c_stream__(self, requested_schema: Optional[object] = None) -> object: ...
     def read_all(self) -> Table: ...
-    def cancel(self) -> None: ...
     def close(self) -> None: ...
     def __iter__(self) -> Iterator[RecordBatch]: ...
     def __next__(self) -> RecordBatch: ...
@@ -326,9 +321,6 @@ class ReadTx:
     def query_arrow(
         self, sql: str, *, params: Optional[dict[str, Any]] = None
     ) -> RecordBatchStream: ...
-    def query(
-        self, sql: str, *, params: Optional[dict[str, Any]] = None
-    ) -> list[dict[str, Any]]: ...
     def close(self) -> None: ...
     def __enter__(self) -> ReadTx: ...
     def __exit__(
@@ -399,8 +391,7 @@ class OptimisticTx:
 
 class Database:
     def read(self) -> ReadTx: ...
-    def write(self) -> WriteTx: ...
-    def try_write(self) -> WriteTx: ...
+    def write(self, blocking: bool = True) -> WriteTx: ...
     def optimistic(self) -> OptimisticTx: ...
     def tables(self) -> list[str]: ...
     def indexes(self, table: Optional[str] = None) -> list[dict[str, Any]]: ...
@@ -433,9 +424,6 @@ class Database:
     def query_arrow(
         self, sql: str, *, params: Optional[dict[str, Any]] = None
     ) -> RecordBatchStream: ...
-    def query(
-        self, sql: str, *, params: Optional[dict[str, Any]] = None
-    ) -> list[dict[str, Any]]: ...
     def close(self) -> None: ...
     def __enter__(self) -> Database: ...
     def __exit__(
@@ -445,7 +433,6 @@ class Database:
         exc_tb: Optional[TracebackType] = None,
     ) -> bool: ...
 
-def version() -> str: ...
 def format_caps(format: str) -> FormatCaps: ...
 def sniff(data: BytesLike) -> SniffResult: ...
 def validate(
@@ -459,18 +446,6 @@ def convert(
     data: BytesLike,
     to: str,
     from_format: Optional[str] = None,
-    *,
-    compact: bool = False,
-    sort_keys: bool = False,
-    ascii: bool = False,
-    tab: bool = False,
-    refuse_facts: bool = False,
-    options: Optional[ReadOptionsDict] = None,
-    executor: Optional[ThreadPool] = None,
-) -> bytes: ...
-def format(
-    data: BytesLike,
-    format: Optional[str] = None,
     *,
     compact: bool = False,
     sort_keys: bool = False,
@@ -536,7 +511,6 @@ def merge(
     format: Optional[str] = None,
     *,
     strategy: Literal["fail", "ours", "theirs", "markers"] = "fail",
-    favor: Optional[Literal["ours", "theirs"]] = None,
     diff3: bool = False,
     base_label: Optional[str] = None,
     ours_label: Optional[str] = None,
@@ -570,17 +544,6 @@ def query(
     lang: str = "sq",
     format: Optional[str] = None,
     *,
-    as_arrow: Literal[True],
-    as_json: Literal[False] = False,
-) -> RecordBatchStream: ...
-@overload
-def query(
-    data: BytesLike,
-    expr: str,
-    lang: str = "sq",
-    format: Optional[str] = None,
-    *,
-    as_arrow: Literal[False] = False,
     as_json: Literal[True],
 ) -> bytes: ...
 @overload
@@ -590,7 +553,6 @@ def query(
     lang: str = "sq",
     format: Optional[str] = None,
     *,
-    as_arrow: Literal[False] = False,
     as_json: Literal[False] = False,
 ) -> list[Any]: ...
 @overload
@@ -600,11 +562,10 @@ def query(
     lang: str = "sq",
     format: Optional[str] = None,
     *,
-    as_arrow: bool = False,
     as_json: bool = False,
-) -> Union[list[Any], bytes, RecordBatchStream]: ...
+) -> Union[list[Any], bytes]: ...
 def query_arrow(
-    data: Union[BytesLike, ArrowSource],
+    data: SqlSource,
     expr: str,
     lang: str = "sql",
     format: Optional[str] = None,
@@ -612,56 +573,6 @@ def query_arrow(
     params: Optional[dict[str, Any]] = None,
     options: Optional[ReadOptionsDict] = None,
 ) -> RecordBatchStream: ...
-def sql(
-    source: SqlSource,
-    query: str,
-    *,
-    params: Optional[dict[str, Any]] = None,
-    format: Optional[str] = None,
-    options: Optional[ReadOptionsDict] = None,
-) -> RecordBatchStream: ...
-@overload
-def write(
-    source: Union[BytesLike, ArrowSource],
-    to: str,
-    *,
-    path: None = None,
-    compact: bool = False,
-    sort_keys: bool = False,
-    ascii: bool = False,
-    tab: bool = False,
-    refuse_facts: bool = False,
-    format: Optional[str] = None,
-    options: Optional[ReadOptionsDict] = None,
-) -> bytes: ...
-@overload
-def write(
-    source: Union[BytesLike, ArrowSource],
-    to: str,
-    *,
-    path: PathArg,
-    compact: bool = False,
-    sort_keys: bool = False,
-    ascii: bool = False,
-    tab: bool = False,
-    refuse_facts: bool = False,
-    format: Optional[str] = None,
-    options: Optional[ReadOptionsDict] = None,
-) -> None: ...
-@overload
-def write(
-    source: Union[BytesLike, ArrowSource],
-    to: str,
-    *,
-    path: Optional[PathArg] = None,
-    compact: bool = False,
-    sort_keys: bool = False,
-    ascii: bool = False,
-    tab: bool = False,
-    refuse_facts: bool = False,
-    format: Optional[str] = None,
-    options: Optional[ReadOptionsDict] = None,
-) -> Optional[bytes]: ...
 def from_arrow(obj: object) -> Table: ...
 def open_edit(data: BytesLike, format: Optional[str] = None) -> EditSession: ...
 def patch_workbook(

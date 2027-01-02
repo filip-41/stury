@@ -9,7 +9,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::model::MAX_SCALAR_LEN;
-use crate::model::columnar::builders::{PackError, PackGrowth, StringViewPacker};
+use crate::model::columnar::builders::{PackError, PackGrowth, PrimColBuilder, StringViewPacker};
 use crate::model::columnar::{
     BudgetAccount, ColumnData, ColumnVector, LogicalType, ScalarValue, TimeUnit, TimezoneTable,
     ValidityBitmap, VariantColumn, VariantMeta, VariantSubtreeEncoder, encode_scalar_into,
@@ -17,8 +17,8 @@ use crate::model::columnar::{
 };
 pub(crate) use crate::model::decimal::fits_decimal_precision;
 use crate::model::wire::{
-    decode_be_decimal_i128, encode_be_decimal_minimal, write_uleb128, zigzag_decode_32,
-    zigzag_decode_64, zigzag_encode_32, zigzag_encode_64,
+    decode_be_decimal_i128, write_uleb128, zigzag_decode_32, zigzag_decode_64, zigzag_encode_32,
+    zigzag_encode_64,
 };
 
 use super::container::BudgetLease;
@@ -46,9 +46,15 @@ pub(crate) fn write_bytes(bytes: &[u8], out: &mut Vec<u8>) {
 
 /// Encodes an `i128` as minimal big-endian two's complement bytes (Avro `decimal` on `bytes`).
 pub(crate) fn encode_decimal_be_minimal(val: i128, out: &mut Vec<u8>) {
-    let mut v = Vec::with_capacity(16);
-    encode_be_decimal_minimal(val, &mut v);
-    write_bytes(&v, out);
+    let be = val.to_be_bytes();
+    let mut start = 0usize;
+    while start < 15
+        && ((be[start] == 0x00 && (be[start + 1] & 0x80) == 0)
+            || (be[start] == 0xFF && (be[start + 1] & 0x80) != 0))
+    {
+        start += 1;
+    }
+    write_bytes(&be[start..], out);
 }
 
 /// Maximum cumulative zero-byte elements permitted across an Avro stream/file
@@ -469,6 +475,16 @@ impl<'a> AvroCursor<'a> {
         }
     }
 
+    #[inline]
+    fn read_enum_idx(&mut self, symbols: &[alloc::string::String]) -> Result<usize, AvroError> {
+        let idx = self.read_i32()?;
+        ensure(
+            idx >= 0 && (idx as usize) < symbols.len(),
+            "Avro enum index out of bounds",
+        )?;
+        Ok(idx as usize)
+    }
+
     /// Reads a datum into a [`ScalarValue`] (used for nested `Struct`/`List`/`Map` and general
     /// `Union` branches).
     pub(crate) fn read_scalar(
@@ -541,12 +557,8 @@ impl<'a> AvroCursor<'a> {
                 }
             }
             AvroType::Enum(e) => {
-                let idx = self.read_i32()?;
-                ensure(
-                    idx >= 0 && (idx as usize) < e.symbols.len(),
-                    "Avro enum index out of bounds",
-                )?;
-                Ok(ScalarValue::Utf8(e.symbols[idx as usize].clone()))
+                let idx = self.read_enum_idx(&e.symbols)?;
+                Ok(ScalarValue::Utf8(e.symbols[idx].clone()))
             }
             AvroType::Array(elem) => {
                 let min_el = min_encoded_size(elem, depth + 1, self.max_depth);
@@ -599,14 +611,9 @@ impl<'a> AvroCursor<'a> {
                     Ok(inner)
                 } else {
                     let mut enc = VariantSubtreeEncoder::new();
-                    encode_scalar_into(&mut enc, &inner, 0, 64, true);
                     let mut meta = Vec::new();
                     let mut val = Vec::new();
-                    if !enc.finish_into(&mut meta, &mut val) {
-                        return Err(AvroError::Corrupt(
-                            "failed to encode Avro union branch into variant",
-                        ));
-                    }
+                    encode_union_variant_into(&mut enc, &inner, &mut meta, &mut val)?;
                     let mut framed = Vec::new();
                     frame_variant_into(&meta, &val, &mut framed);
                     Ok(ScalarValue::Variant(framed))
@@ -634,62 +641,38 @@ fn read_avro_decimal_raw<'a>(
     }
 }
 
-pub(crate) struct PrimCol<T> {
-    vals: Vec<T>,
-    val: ValidityBitmap,
-    has_null: bool,
-    lease: BudgetLease,
+fn encode_union_variant_into(
+    enc: &mut VariantSubtreeEncoder,
+    scalar: &ScalarValue,
+    meta_scratch: &mut Vec<u8>,
+    payload_scratch: &mut Vec<u8>,
+) -> Result<(), AvroError> {
+    enc.reset(false);
+    encode_scalar_into(enc, scalar, 0, 64, true);
+    meta_scratch.clear();
+    payload_scratch.clear();
+    if !enc.finish_into(meta_scratch, payload_scratch) {
+        return Err(AvroError::Corrupt(
+            "failed to encode Avro union branch into variant",
+        ));
+    }
+    Ok(())
 }
 
-impl<T: Default> PrimCol<T> {
-    #[inline(always)]
-    fn new(cap: usize, budget: Option<&Arc<dyn BudgetAccount>>) -> Result<Self, AvroError> {
-        let bm_bytes = cap.div_ceil(64).saturating_mul(8);
-        let need = cap
-            .checked_mul(core::mem::size_of::<T>())
-            .and_then(|n| n.checked_add(bm_bytes))
-            .ok_or(AvroError::OutOfMemory)?;
-        let mut lease = BudgetLease::new(budget);
-        lease.try_grow_or(need, AvroError::OutOfMemory)?;
-        let mut vals = Vec::new();
-        vals.try_reserve_exact(cap)
-            .map_err(|_| AvroError::OutOfMemory)?;
-        Ok(Self {
-            vals,
-            val: ValidityBitmap::with_capacity(cap),
-            has_null: false,
-            lease,
-        })
-    }
-
-    #[inline(always)]
-    fn push_null(&mut self) {
-        self.vals.push(T::default());
-        self.val.push(false);
-        self.has_null = true;
-    }
-
-    #[inline(always)]
-    fn push(&mut self, v: T) {
-        self.vals.push(v);
-        self.val.push(true);
-    }
-
-    #[inline(always)]
-    fn finish(
-        self,
-        lt: LogicalType,
-        wrap: impl FnOnce(Vec<T>) -> ColumnData<'static>,
-    ) -> ColumnVector<'static> {
-        let Self {
-            vals,
-            val,
-            has_null,
-            lease,
-        } = self;
-        drop(lease);
-        ColumnVector::with_validity(lt, wrap(vals), has_null.then_some(val))
-    }
+#[inline]
+fn push_variant_null(
+    meta: &mut VariantMeta,
+    packer: &mut StringViewPacker,
+    val: &mut ValidityBitmap,
+    has_null: &mut bool,
+) {
+    meta.push_row_meta(
+        packer.views.len(),
+        &crate::model::columnar::VARIANT_EMPTY_METADATA,
+    );
+    packer.views.push(VariantColumn::null_view());
+    val.push(false);
+    *has_null = true;
 }
 
 /// Typed per-column accumulator guaranteeing every emitted `VectorBatch` strictly matches the
@@ -698,30 +681,30 @@ pub(crate) enum ColBuilder {
     Null {
         len: usize,
     },
-    Bool(PrimCol<u8>),
+    Bool(PrimColBuilder<u8>),
     I32 {
         lt: LogicalType,
-        col: PrimCol<i32>,
+        col: PrimColBuilder<i32>,
     },
     I64 {
         lt: LogicalType,
-        col: PrimCol<i64>,
+        col: PrimColBuilder<i64>,
     },
-    F64(PrimCol<f64>),
+    F64(PrimColBuilder<f64>),
     DecI32 {
         lt: LogicalType,
         prec: u8,
-        col: PrimCol<i32>,
+        col: PrimColBuilder<i32>,
     },
     DecI64 {
         lt: LogicalType,
         prec: u8,
-        col: PrimCol<i64>,
+        col: PrimColBuilder<i64>,
     },
     DecI128 {
         lt: LogicalType,
         prec: u8,
-        col: PrimCol<i128>,
+        col: PrimColBuilder<i128>,
     },
     Str {
         lt: LogicalType,
@@ -755,19 +738,21 @@ impl ColBuilder {
         let b = budget.as_ref();
         Ok(match (&lt, inner) {
             (LogicalType::Null, AvroType::Null) => Self::Null { len: 0 },
-            (LogicalType::Bool, AvroType::Boolean) => Self::Bool(PrimCol::new(cap, b)?),
+            (LogicalType::Bool, AvroType::Boolean) => {
+                Self::Bool(PrimColBuilder::new(cap, b).map_err(map_pack_err)?)
+            }
             (LogicalType::Int32 | LogicalType::Date32, AvroType::Int(_)) => Self::I32 {
                 lt,
-                col: PrimCol::new(cap, b)?,
+                col: PrimColBuilder::new(cap, b).map_err(map_pack_err)?,
             },
             (LogicalType::Int64 | LogicalType::Timestamp64 { .. }, AvroType::Long(_)) => {
                 Self::I64 {
                     lt,
-                    col: PrimCol::new(cap, b)?,
+                    col: PrimColBuilder::new(cap, b).map_err(map_pack_err)?,
                 }
             }
             (LogicalType::Float64, AvroType::Float | AvroType::Double) => {
-                Self::F64(PrimCol::new(cap, b)?)
+                Self::F64(PrimColBuilder::new(cap, b).map_err(map_pack_err)?)
             }
             (LogicalType::Decimal { precision, .. }, AvroType::Bytes(_) | AvroType::Fixed(_)) => {
                 let prec = *precision;
@@ -775,19 +760,19 @@ impl ColBuilder {
                     Self::DecI32 {
                         lt,
                         prec,
-                        col: PrimCol::new(cap, b)?,
+                        col: PrimColBuilder::new(cap, b).map_err(map_pack_err)?,
                     }
                 } else if prec <= 18 {
                     Self::DecI64 {
                         lt,
                         prec,
-                        col: PrimCol::new(cap, b)?,
+                        col: PrimColBuilder::new(cap, b).map_err(map_pack_err)?,
                     }
                 } else {
                     Self::DecI128 {
                         lt,
                         prec,
-                        col: PrimCol::new(cap, b)?,
+                        col: PrimColBuilder::new(cap, b).map_err(map_pack_err)?,
                     }
                 }
             }
@@ -871,15 +856,7 @@ impl ColBuilder {
                     val,
                     has_null,
                     ..
-                } => {
-                    meta.push_row_meta(
-                        packer.views.len(),
-                        &crate::model::columnar::VARIANT_EMPTY_METADATA,
-                    );
-                    packer.views.push(VariantColumn::null_view());
-                    val.push(false);
-                    *has_null = true;
-                }
+                } => push_variant_null(meta, packer, val, has_null),
                 Self::Generic { scalars, .. } => scalars.push(ScalarValue::Null),
             }
             return Ok(());
@@ -916,14 +893,7 @@ impl ColBuilder {
                     AvroType::String(_) => cur.read_str()?.as_bytes(),
                     AvroType::Bytes(_) => cur.read_bytes()?,
                     AvroType::Fixed(f) => cur.read_exact(f.size)?,
-                    AvroType::Enum(e) => {
-                        let idx = cur.read_i32()?;
-                        ensure(
-                            idx >= 0 && (idx as usize) < e.symbols.len(),
-                            "Avro enum index out of bounds",
-                        )?;
-                        e.symbols[idx as usize].as_bytes()
-                    }
+                    AvroType::Enum(e) => e.symbols[cur.read_enum_idx(&e.symbols)?].as_bytes(),
                     _ => {
                         return Err(AvroError::Corrupt(
                             "unexpected Avro type for string builder",
@@ -952,24 +922,10 @@ impl ColBuilder {
                 )?;
                 let branch = &bs[idx as usize];
                 if matches!(branch, AvroType::Null) {
-                    meta.push_row_meta(
-                        packer.views.len(),
-                        &crate::model::columnar::VARIANT_EMPTY_METADATA,
-                    );
-                    packer.views.push(VariantColumn::null_view());
-                    val.push(false);
-                    *has_null = true;
+                    push_variant_null(meta, packer, val, has_null);
                 } else {
                     let s = cur.read_scalar(branch, 1)?;
-                    enc.reset(false);
-                    encode_scalar_into(enc, &s, 0, 64, true);
-                    meta_scratch.clear();
-                    payload_scratch.clear();
-                    if !enc.finish_into(meta_scratch, payload_scratch) {
-                        return Err(AvroError::Corrupt(
-                            "failed to encode Avro union branch into variant",
-                        ));
-                    }
+                    encode_union_variant_into(enc, &s, meta_scratch, payload_scratch)?;
                     let row_idx = packer.views.len();
                     packer
                         .push_bytes(payload_scratch, budget.as_ref())

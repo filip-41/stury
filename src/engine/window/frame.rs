@@ -269,11 +269,13 @@ fn compute_range_bounds_ordered<T: Copy + PartialOrd>(
     let n = vals.len();
     let mut bounds = Vec::with_capacity(n);
     let (mut lo_ptr, mut hi_ptr) = (0usize, 0usize);
-    let nn_start = vals.iter().position(Option::is_some).unwrap_or(n);
-    let nn_end = vals
-        .iter()
-        .rposition(Option::is_some)
-        .map_or(nn_start, |p| p + 1);
+    let (nn_start, nn_end) = if use_bsearch {
+        let s = vals.iter().position(Option::is_some).unwrap_or(n);
+        let e = vals.iter().rposition(Option::is_some).map_or(s, |p| p + 1);
+        (s, e)
+    } else {
+        (0, 0)
+    };
     let nn_slice = &vals[nn_start..nn_end];
 
     let cmp_target = |v: T, target: T, inclusive: bool| match (desc, inclusive) {

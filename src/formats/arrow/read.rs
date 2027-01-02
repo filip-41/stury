@@ -182,9 +182,9 @@ impl ArrowFileSource {
                 if !acct.try_reserve(len) {
                     return Err(ArrowError::OutOfMemory);
                 }
-                TrackedBuf::from_foreign_with_budget(owner, len, Arc::clone(acct))
+                TrackedBuf::from_foreign(owner, Some((len, Arc::clone(acct))))
             } else {
-                TrackedBuf::from_foreign(owner)
+                TrackedBuf::from_foreign(owner, None)
             };
             Some(Arc::new(tb))
         } else {
@@ -196,7 +196,7 @@ impl ArrowFileSource {
     /// Opens an Arrow IPC File from a shared `Arc<[u8]>`, enabling zero-copy
     /// [`TrackedBuf::from_shared`] buffer slicing for all uncompressed columns.
     pub fn from_shared(bytes: Arc<[u8]>, opts: ArrowReadOptions) -> Result<Self, ArrowError> {
-        let sh = Arc::new(TrackedBuf::from_shared(Arc::clone(&bytes)));
+        let sh = Arc::new(TrackedBuf::from_shared(Arc::clone(&bytes), None));
         Self::open(
             Arc::new(crate::host::OwnedReadAt::new(bytes)),
             Some(sh),
@@ -781,9 +781,9 @@ impl Body {
             if !a.try_reserve(len) {
                 return Err(ArrowError::OutOfMemory);
             }
-            Arc::new(TrackedBuf::with_budget(data, len, Arc::clone(a)))
+            Arc::new(TrackedBuf::new(data, Some((len, Arc::clone(a)))))
         } else {
-            Arc::new(TrackedBuf::new(data))
+            Arc::new(TrackedBuf::new(data, None))
         };
         Ok(Self { buf, base: 0, len })
     }
@@ -1149,7 +1149,7 @@ impl<'a> Ctx<'a> {
                         self.charge(u.len())?;
                         Ok((
                             Some(BufRef::O(
-                                BufferBacking::from_vec_with_budget(u, self.opts.budget.as_ref())
+                                BufferBacking::from_vec(u, self.opts.budget.as_ref())
                                     .ok_or(ArrowError::OutOfMemory)?,
                             )),
                             None,
@@ -1175,7 +1175,7 @@ impl<'a> Ctx<'a> {
             .ok_or(bad("Buffer underflow"))?;
         let key = (to_usize(doff, "off")?, to_usize(dlen, "len")?);
         match self.next_buf(true)? {
-            None => Ok(BufferBacking::from_vec(Vec::new())),
+            None => Ok(BufferBacking::from_vec(Vec::new(), None).unwrap()),
             Some(BufRef::O(bk)) => Ok(bk),
             Some(BufRef::B(raw)) => {
                 if let Some(bk) = cache.get(&key) {
@@ -1184,7 +1184,7 @@ impl<'a> Ctx<'a> {
                 let mut owned = Vec::new();
                 reserve_exact(&mut owned, raw.len())?;
                 owned.extend_from_slice(raw);
-                let bk = BufferBacking::from_vec_with_budget(owned, self.opts.budget.as_ref())
+                let bk = BufferBacking::from_vec(owned, self.opts.budget.as_ref())
                     .ok_or(ArrowError::OutOfMemory)?;
                 cache.insert(key, bk.clone());
                 Ok(bk)
@@ -1611,9 +1611,8 @@ impl<'a> Ctx<'a> {
                     }
                 }
                 if !outline.is_empty() {
-                    let bk =
-                        BufferBacking::from_vec_with_budget(outline, self.opts.budget.as_ref())
-                            .ok_or(ArrowError::OutOfMemory)?;
+                    let bk = BufferBacking::from_vec(outline, self.opts.budget.as_ref())
+                        .ok_or(ArrowError::OutOfMemory)?;
                     let _ = buffers.push(bk);
                 }
             }
@@ -1676,8 +1675,7 @@ impl<'a> Ctx<'a> {
             }
         }
         if !pack_buf.is_empty() {
-            let bk = BufferBacking::from_vec_with_budget(pack_buf, budget)
-                .ok_or(ArrowError::OutOfMemory)?;
+            let bk = BufferBacking::from_vec(pack_buf, budget).ok_or(ArrowError::OutOfMemory)?;
             let _ = vc.buffers.push(bk);
         }
         Ok(ColumnVector::with_validity(
@@ -2290,7 +2288,7 @@ impl<'a> Ctx<'a> {
                         && outline.len().saturating_add(s.len()) > MAX_BUFFER_CHUNK_BYTES
                     {
                         let v = core::mem::take(&mut outline);
-                        let bk = BufferBacking::from_vec_with_budget(v, self.opts.budget.as_ref())
+                        let bk = BufferBacking::from_vec(v, self.opts.budget.as_ref())
                             .ok_or(ArrowError::OutOfMemory)?;
                         let _ = buffers.push(bk);
                     }
@@ -2330,7 +2328,7 @@ impl<'a> Ctx<'a> {
                 }
             }
             if !outline.is_empty() {
-                let bk = BufferBacking::from_vec_with_budget(outline, self.opts.budget.as_ref())
+                let bk = BufferBacking::from_vec(outline, self.opts.budget.as_ref())
                     .ok_or(ArrowError::OutOfMemory)?;
                 let _ = buffers.push(bk);
             }
@@ -2652,26 +2650,89 @@ pub(crate) fn append_cols(
 #[cfg(test)]
 mod bounds_and_budget_tests {
     use super::*;
-    use crate::formats::arrow::write::{ArrowWriteOptions, write_arrow_file};
+    use crate::formats::arrow::flatbuf::FbBuilder;
+    use crate::formats::arrow::schema::{
+        encode_batch_message, encode_footer, encode_schema_message,
+    };
+    use crate::formats::arrow::write::ArrowWriteOptions;
     use crate::host::{InlineExecutor, NeverCancel, OwnedReadAt};
     use crate::model::columnar::ScalarValue;
 
+    /// Builds a minimal classic offset-based `ArrowType::Utf8` IPC file to exercise the reader's
+    /// classic `Utf8` fast paths and offset validation now that the writer always emits `Utf8View`.
+    fn raw_classic_utf8_file(rows: &[&str]) -> Vec<u8> {
+        let schema = ArrowSchema {
+            fields: vec![ArrowField {
+                name: alloc::string::String::from("s"),
+                data_type: ArrowType::Utf8,
+                nullable: true,
+                dictionary: None,
+            }],
+            big_endian: false,
+        };
+        let mut fb = FbBuilder::new();
+        let mut out = Vec::new();
+        out.extend_from_slice(b"ARROW1\0\0");
+
+        let push_meta = |out: &mut Vec<u8>, bytes: &[u8]| -> usize {
+            let pad = (8 + bytes.len()).wrapping_neg() & 7;
+            out.extend_from_slice(&IPC_CONTINUATION.to_le_bytes());
+            out.extend_from_slice(&((bytes.len() + pad) as i32).to_le_bytes());
+            out.extend_from_slice(bytes);
+            out.resize(out.len() + pad, 0);
+            8 + bytes.len() + pad
+        };
+        let sm = encode_schema_message(&mut fb, &schema, &[]);
+        push_meta(&mut out, sm);
+
+        let mut offs = Vec::with_capacity((rows.len() + 1) * 4);
+        let mut data = Vec::new();
+        offs.extend_from_slice(&0i32.to_le_bytes());
+        for s in rows {
+            data.extend_from_slice(s.as_bytes());
+            offs.extend_from_slice(&(data.len() as i32).to_le_bytes());
+        }
+        let mut nodes = Vec::with_capacity(16);
+        nodes.extend_from_slice(&(rows.len() as i64).to_le_bytes());
+        nodes.extend_from_slice(&0i64.to_le_bytes());
+        let mut braw = Vec::with_capacity(48);
+        let mut body = Vec::new();
+        for b in [&[][..], offs.as_slice(), data.as_slice()] {
+            let off = body.len() as i64;
+            braw.extend_from_slice(&off.to_le_bytes());
+            braw.extend_from_slice(&(b.len() as i64).to_le_bytes());
+            body.extend_from_slice(b);
+            let pad = body.len().wrapping_neg() & 7;
+            body.resize(body.len() + pad, 0);
+        }
+        let blk_off = out.len() as i64;
+        let bm = encode_batch_message(
+            &mut fb,
+            None,
+            rows.len() as i64,
+            &nodes,
+            &braw,
+            ArrowCompression::None,
+            &[],
+            body.len() as i64,
+        );
+        let mlen = push_meta(&mut out, bm) as i32;
+        out.extend_from_slice(&body);
+
+        out.extend_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0]);
+        let rblks = [IpcBlock(blk_off, mlen, body.len() as i64)];
+        let ftr = encode_footer(&mut fb, &schema, &[], &[], &rblks);
+        out.extend_from_slice(ftr);
+        out.extend_from_slice(&(ftr.len() as i32).to_le_bytes());
+        out.extend_from_slice(ARROW_MAGIC);
+        out
+    }
+
     #[test]
     fn inline_fast_path_ge_32_rows_with_short_data_buffer() {
-        let mut scalars = vec![ScalarValue::Utf8(alloc::string::String::new()); 40];
-        scalars[39] = ScalarValue::Utf8(alloc::string::String::from("hi"));
-        let col = ColumnVector::try_from_scalars(LogicalType::Utf8, &scalars).unwrap();
-        let batch = VectorBatch::dense(vec![col], 40, 0);
-        let bytes = write_arrow_file(
-            &["s"],
-            &[LogicalType::Utf8],
-            core::slice::from_ref(&batch),
-            ArrowWriteOptions {
-                use_string_view: false,
-                ..ArrowWriteOptions::default()
-            },
-        )
-        .unwrap();
+        let mut rows = vec![""; 40];
+        rows[39] = "hi";
+        let bytes = raw_classic_utf8_file(&rows);
         let rd = Arc::new(OwnedReadAt::new(Arc::from(bytes)));
         let (_, batches) = read_arrow_file(
             rd,
@@ -2696,22 +2757,7 @@ mod bounds_and_budget_tests {
 
     #[test]
     fn non_monotonic_and_negative_offsets_return_corrupt_without_underflow() {
-        let scalars = vec![
-            ScalarValue::Utf8(alloc::string::String::from("hello")),
-            ScalarValue::Utf8(alloc::string::String::from("world")),
-        ];
-        let col = ColumnVector::try_from_scalars(LogicalType::Utf8, &scalars).unwrap();
-        let batch = VectorBatch::dense(vec![col], 2, 0);
-        let valid_bytes = write_arrow_file(
-            &["s"],
-            &[LogicalType::Utf8],
-            core::slice::from_ref(&batch),
-            ArrowWriteOptions {
-                use_string_view: false,
-                ..ArrowWriteOptions::default()
-            },
-        )
-        .unwrap();
+        let valid_bytes = raw_classic_utf8_file(&["hello", "world"]);
         let pat: [u8; 12] = [0, 0, 0, 0, 5, 0, 0, 0, 10, 0, 0, 0];
         let pos = valid_bytes
             .windows(pat.len())
@@ -2736,14 +2782,38 @@ mod bounds_and_budget_tests {
     }
 
     #[test]
+    fn classic_utf8_rejects_mid_codepoint_offset_split() {
+        let mut bytes = raw_classic_utf8_file(&["é", ""]);
+        let pat: [u8; 12] = [0, 0, 0, 0, 2, 0, 0, 0, 2, 0, 0, 0];
+        let pos = bytes
+            .windows(pat.len())
+            .position(|w| w == pat)
+            .expect("offset buffer pattern present");
+        bytes[pos + 4..pos + 8].copy_from_slice(&1i32.to_le_bytes());
+        let rd = Arc::new(OwnedReadAt::new(Arc::from(bytes)));
+        assert!(matches!(
+            read_arrow_file(
+                rd,
+                ArrowReadOptions::default(),
+                &InlineExecutor,
+                &NeverCancel,
+            ),
+            Err(ArrowError::Corrupt(_))
+        ));
+    }
+
+    #[test]
     fn arrow_file_source_new_enforces_budget() {
         let col = ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![1, 2, 3]));
         let batch = VectorBatch::dense(vec![col], 3, 0);
-        let bytes = write_arrow_file(
+        let bytes = crate::formats::arrow::write_arrow(
             &["n"],
             &[LogicalType::Int64],
             core::slice::from_ref(&batch),
-            ArrowWriteOptions::default(),
+            crate::formats::arrow::ArrowWriteOptions {
+                format: crate::formats::arrow::ArrowFormat::File,
+                ..(ArrowWriteOptions::default())
+            },
         )
         .unwrap();
         let file_len = bytes.len();
@@ -2828,13 +2898,13 @@ mod bounds_and_budget_tests {
             LogicalType::Utf8,
             LogicalType::Utf8,
         ];
-        let bytes = write_arrow_file(
+        let bytes = crate::formats::arrow::write_arrow(
             &["id", "flag", "short", "long", "mixed"],
             &schema_types,
             &input_batches,
-            ArrowWriteOptions {
-                use_string_view: false,
-                ..ArrowWriteOptions::default()
+            crate::formats::arrow::ArrowWriteOptions {
+                format: crate::formats::arrow::ArrowFormat::File,
+                ..(ArrowWriteOptions::default())
             },
         )
         .unwrap();

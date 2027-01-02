@@ -21,13 +21,13 @@ use super::dates::{
 };
 use super::formula::{normalize_formula, shift_formula_refs};
 use super::{
-    CellCoord, CellData, CellValue, FastCol, SheetData, SheetError, SheetFormat, SheetInfo,
-    SheetLimits, SheetParseFlags, SheetSchema, WorkbookData, apply_merge_ranges,
-    charge_sheet_bytes, compact_hidden_ranges, finalize_fast_schema, pack_sv, parse_a1, scan_xml,
-    sheet_to_batches_with_header_row, vec1_batch as vec1,
+    CELL_OVERHEAD_BYTES, CellCoord, CellData, CellValue, FastCol, SheetData, SheetError,
+    SheetFormat, SheetInfo, SheetLimits, SheetParseFlags, SheetSchema, WorkbookData,
+    apply_merge_ranges, charge_sheet_bytes, compact_hidden_ranges, finalize_fast_schema, pack_sv,
+    parse_a1, scan_xml, sheet_to_batches_with_header_row, vec1_batch as vec1,
 };
 
-fn parse_ooxml_hex4(b: &[u8], off: usize) -> Option<u32> {
+pub(super) fn parse_ooxml_hex4(b: &[u8], off: usize) -> Option<u32> {
     let seg = b.get(off..off + 7)?;
     (seg[0] == b'_' && seg[1] == b'x' && seg[6] == b'_')
         .then(|| core::str::from_utf8(&seg[2..6]).ok())
@@ -289,10 +289,12 @@ pub(crate) fn parse_workbook_meta(
     limits: &SheetLimits,
 ) -> Result<(bool, Vec<SheetInfo>), SheetError> {
     let wb_bytes = archive
-        .read_entry_by_name_bounded("xl/workbook.xml", limits.max_uncompressed_bytes)?
+        .read_entry_by_name("xl/workbook.xml", Some(limits.max_uncompressed_bytes))?
         .ok_or(SheetError::InvalidFormat("missing xl/workbook.xml"))?;
-    let rels_bytes = archive
-        .read_entry_by_name_bounded("xl/_rels/workbook.xml.rels", limits.max_uncompressed_bytes)?;
+    let rels_bytes = archive.read_entry_by_name(
+        "xl/_rels/workbook.xml.rels",
+        Some(limits.max_uncompressed_bytes),
+    )?;
     parse_workbook_meta_bytes(&wb_bytes, rels_bytes.as_deref(), limits)
 }
 
@@ -455,9 +457,6 @@ pub(crate) fn parse_shared_strings_bytes(
     })?;
     Ok(items)
 }
-
-/// Estimated per-cell `BTreeMap<CellCoord, CellData>` node memory overhead in bytes.
-const XLSX_CELL_OVERHEAD_BYTES: usize = 112;
 
 fn charge_xlsx_bytes(total: &mut usize, add: usize, limit: usize) -> Result<(), SheetError> {
     charge_sheet_bytes(total, add, limit, "XLSX strings exceed budget")
@@ -701,7 +700,7 @@ pub(crate) fn parse_worksheet_xml(
                         mat_limit,
                     )?;
                     if !matches!(val, CellValue::Empty) || formula.is_some() {
-                        charge_xlsx_bytes(total_mat_bytes, XLSX_CELL_OVERHEAD_BYTES, mat_limit)?;
+                        charge_xlsx_bytes(total_mat_bytes, CELL_OVERHEAD_BYTES, mat_limit)?;
                         bump_dims(&mut max_row, &mut max_col, cell_coord)?;
                         cells.insert(
                             cell_coord,
@@ -727,7 +726,7 @@ pub(crate) fn parse_worksheet_xml(
         if let Some((mc, mf)) = shared_formulas.get(&si) {
             let shifted = shift_shared_bounded(*mc, mf, coord, total_mat_bytes, mat_limit)?;
             if !cells.contains_key(&coord) {
-                charge_xlsx_bytes(total_mat_bytes, XLSX_CELL_OVERHEAD_BYTES, mat_limit)?;
+                charge_xlsx_bytes(total_mat_bytes, CELL_OVERHEAD_BYTES, mat_limit)?;
             }
             bump_dims(&mut max_row, &mut max_col, coord)?;
             cells
@@ -855,7 +854,7 @@ fn load_styles_and_sst(
     archive: &ZipArchive<'_>,
     limits: &SheetLimits,
 ) -> Result<(XlsxStyles, Vec<String>), SheetError> {
-    let rd = |p| archive.read_entry_by_name_bounded(p, limits.max_uncompressed_bytes);
+    let rd = |p| archive.read_entry_by_name(p, Some(limits.max_uncompressed_bytes));
     let styles = rd("xl/styles.xml")?.map_or_else(
         || Ok(XlsxStyles::default()),
         |b| parse_styles_xml(&b, limits.max_xml_depth),
@@ -879,7 +878,7 @@ fn read_xlsx_sheet_entry(
     total_mat_bytes: &mut usize,
 ) -> Result<SheetData, SheetError> {
     let ws_bytes = archive
-        .read_entry_by_name_bounded(&info.path, limits.max_uncompressed_bytes)?
+        .read_entry_by_name(&info.path, Some(limits.max_uncompressed_bytes))?
         .ok_or(SheetError::InvalidFormat("missing worksheet XML entry"))?;
     parse_worksheet_xml(
         &ws_bytes,
@@ -1264,7 +1263,7 @@ fn try_stream_xlsx_batches(
         }
         sst.push(pack_sv(b, &mut out));
     }
-    let bk = (!out.is_empty()).then(|| BufferBacking::from_vec(out));
+    let bk = (!out.is_empty()).then(|| BufferBacking::from_vec(out, None).unwrap());
     let mut st = Streamer {
         sst: &sst,
         bk: bk.as_ref(),
@@ -1340,7 +1339,7 @@ pub(crate) fn read_xlsx_batches(
     } else if store_ok {
         archive.raw_entry_bytes(ws)
     } else {
-        owned = archive.read_entry_bounded(ws, lim.max_uncompressed_bytes)?;
+        owned = archive.read_entry(ws, Some(lim.max_uncompressed_bytes))?;
         &owned
     };
     let mut total_mat_bytes = 0usize;

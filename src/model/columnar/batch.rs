@@ -86,7 +86,7 @@ impl<'src> OutlierRows<'src> {
     }
 
     /// Rewrites live outlier buffers when `< 25%` of backing bytes are referenced.
-    pub(crate) fn compact_dead_buffers_with_budget(
+    pub(crate) fn compact_dead_buffers(
         &mut self,
         sel: Option<&[u32]>,
         raw_len: usize,
@@ -134,13 +134,13 @@ impl<'src> OutlierRows<'src> {
 
     /// Converts all borrowed outlier buffers into owned `'static` buffers.
     #[must_use]
-    pub(crate) fn into_owned_with_budget(
+    pub(crate) fn into_owned(
         self,
         budget: Option<&Arc<dyn BudgetAccount>>,
     ) -> Option<OutlierRows<'static>> {
         Some(OutlierRows {
             entries: self.entries,
-            buffers: self.buffers.into_owned_with_budget(budget)?,
+            buffers: self.buffers.into_owned(budget)?,
         })
     }
 }
@@ -215,10 +215,13 @@ impl<'src> VectorBatch<'src> {
         BatchSeq(self.batch_seq, self.batch_sub_seq)
     }
 
-    /// Resets row data, selection vector, and outlier mask/rows while preserving `Vec` capacities.
-    pub fn clear_for_reuse(&mut self) {
+    fn clear_for_reuse_inner(&mut self, keep_shared_dicts: bool) {
         for col in &mut self.columns {
-            col.clear_for_reuse();
+            if keep_shared_dicts {
+                col.clear_for_reuse_keep_shared_dicts();
+            } else {
+                col.clear_for_reuse();
+            }
         }
         self.sel = None;
         self.raw_len = 0;
@@ -227,18 +230,16 @@ impl<'src> VectorBatch<'src> {
         self.outlier_rows = None;
     }
 
+    /// Resets row data, selection vector, and outlier mask/rows while preserving `Vec` capacities.
+    pub fn clear_for_reuse(&mut self) {
+        self.clear_for_reuse_inner(false);
+    }
+
     /// Resets row data, selection vector, and outlier mask/rows while preserving `Vec` capacities
     /// and keeping shared dictionary value tables attached for cursor reuse.
     #[allow(dead_code)]
     pub(crate) fn clear_for_reuse_keep_shared_dicts(&mut self) {
-        for col in &mut self.columns {
-            col.clear_for_reuse_keep_shared_dicts();
-        }
-        self.sel = None;
-        self.raw_len = 0;
-        self.batch_sub_seq = 0;
-        self.outlier_mask = None;
-        self.outlier_rows = None;
+        self.clear_for_reuse_inner(true);
     }
 
     crate::model::ref_getters! {
@@ -380,26 +381,17 @@ impl<'src> VectorBatch<'src> {
         }
     }
 
-    /// Rewrites live out-of-line (`> 12 B`) [`StringView`] payloads into fresh owned buffers when
-    /// `live_bytes * 4 < backing_bytes` on any column or outlier rows.
-    pub fn compact_dead_buffers(&mut self) -> bool {
-        self.compact_dead_buffers_with_budget(None)
-    }
-
     /// Rewrites live out-of-line (`> 12 B`) [`StringView`] payloads per column when
     /// `live_bytes * 4 < backing_bytes`, reserving against `budget` if provided or inherited.
-    pub(crate) fn compact_dead_buffers_with_budget(
-        &mut self,
-        budget: Option<&Arc<dyn BudgetAccount>>,
-    ) -> bool {
+    pub fn compact_dead_buffers(&mut self, budget: Option<&Arc<dyn BudgetAccount>>) -> bool {
         let sel = self.sel.as_deref();
         let raw_len = self.raw_len;
         let mut any = false;
         for col in &mut self.columns {
-            any |= col.compact_dead_buffers_with_budget(sel, raw_len, budget);
+            any |= col.compact_dead_buffers(sel, raw_len, budget);
         }
         if let Some(outliers) = &mut self.outlier_rows {
-            any |= outliers.compact_dead_buffers_with_budget(sel, raw_len, budget);
+            any |= outliers.compact_dead_buffers(sel, raw_len, budget);
         }
         any
     }
@@ -423,17 +415,14 @@ impl<'src> VectorBatch<'src> {
     /// Converts all borrowed per-column and outlier backing buffers into owned `'static` buffers,
     /// reserving against `budget` when provided.
     #[must_use]
-    pub(crate) fn into_owned_with_budget(
-        self,
-        budget: Option<&Arc<dyn BudgetAccount>>,
-    ) -> Option<OwnedBatch> {
+    pub fn into_owned(self, budget: Option<&Arc<dyn BudgetAccount>>) -> Option<OwnedBatch> {
         let columns = self
             .columns
             .into_iter()
-            .map(|c| c.into_owned_with_budget(budget))
+            .map(|c| c.into_owned(budget))
             .collect::<Option<Vec<_>>>()?;
         let outlier_rows = match self.outlier_rows {
-            Some(o) => Some(o.into_owned_with_budget(budget)?),
+            Some(o) => Some(o.into_owned(budget)?),
             None => None,
         };
         Some(VectorBatch {
@@ -447,15 +436,8 @@ impl<'src> VectorBatch<'src> {
         })
     }
 
-    /// Converts all borrowed backing buffers into owned `'static` buffers.
-    #[must_use]
-    pub fn into_owned(self) -> OwnedBatch {
-        self.into_owned_with_budget(None)
-            .expect("unbounded into_owned cannot fail")
-    }
-
     /// Remaps all custom [`super::TimezoneTable`] IDs across every column in this batch in place
-    /// using `map` (as returned by [`super::TimezoneTable::merge_from`]).
+    /// using `map` (as returned by [`super::TimezoneTable::try_merge_from`]).
     #[allow(dead_code)]
     pub fn remap_timezones(&mut self, map: &[u16]) {
         if map.is_empty() {
@@ -536,7 +518,9 @@ pub fn concat_batches(
                     alloc::string::String::from("concatenated batch row index exceeds u32::MAX")
                 })?;
                 let new_sv = StringView::try_new_inline(raw).unwrap_or_else(|| {
-                    let bidx = dst.buffers.push(BufferBacking::from_vec(raw.to_vec()));
+                    let bidx = dst
+                        .buffers
+                        .push(BufferBacking::from_vec(raw.to_vec(), None).unwrap());
                     StringView::new_outline(raw, bidx, 0)
                 });
                 dst.push_row(row_u32, new_sv);
@@ -596,7 +580,7 @@ mod tests {
             ScalarValue::Utf8(alloc::string::String::from("0123456789_long_stri"))
         );
 
-        assert!(batch.compact_dead_buffers());
+        assert!(batch.compact_dead_buffers(None));
         let ColumnData::StringView { buffers, .. } = &batch.columns[1].data else {
             unreachable!()
         };
@@ -606,9 +590,9 @@ mod tests {
             batch.columns[1].slice_row_scalar(0),
             ScalarValue::Utf8(alloc::string::String::from("0123456789_long_stri"))
         );
-        assert!(!batch.compact_dead_buffers());
+        assert!(!batch.compact_dead_buffers(None));
 
-        let mut owned: OwnedBatch = batch.into_owned();
+        let mut owned: OwnedBatch = batch.into_owned(None).unwrap();
         assert_eq!(
             owned.columns[1].slice_row_scalar(0),
             ScalarValue::Utf8(alloc::string::String::from("0123456789_long_stri"))
@@ -648,10 +632,10 @@ mod tests {
         }
         b.raw_len = 1;
 
-        let mut owned = b.into_owned_with_budget(Some(&acct)).unwrap();
+        let mut owned = b.into_owned(Some(&acct)).unwrap();
         assert_eq!(budget.used(), 200);
 
-        assert!(owned.compact_dead_buffers());
+        assert!(owned.compact_dead_buffers(None));
         assert_eq!(budget.used(), 20);
         assert_eq!(
             owned.columns[0].slice_row_scalar(0),
@@ -669,9 +653,9 @@ mod tests {
         }
         b2.raw_len = 1;
 
-        let mut owned2 = b2.into_owned_with_budget(Some(&tight_acct)).unwrap();
+        let mut owned2 = b2.into_owned(Some(&tight_acct)).unwrap();
         assert_eq!(tight.used(), 200);
-        assert!(!owned2.compact_dead_buffers_with_budget(Some(&tight_acct)));
+        assert!(!owned2.compact_dead_buffers(Some(&tight_acct)));
         assert_eq!(tight.used(), 200);
         assert_eq!(
             owned2.columns[0].slice_row_scalar(0),
@@ -734,7 +718,7 @@ mod tests {
                 }
             }
             if let ColumnData::StringView { views, buffers } = &mut b.columns[1].data {
-                let bi = buffers.push(BufferBacking::from_vec(payload.clone()));
+                let bi = buffers.push(BufferBacking::from_vec(payload.clone(), None).unwrap());
                 for (off, len) in offs {
                     views.push(StringView::new_outline(
                         &payload[off..off + len],

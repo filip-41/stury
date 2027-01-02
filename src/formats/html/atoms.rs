@@ -298,29 +298,117 @@ pub(crate) fn canon_tag_name(ns: Namespace, lower: &[u8]) -> alloc::string::Stri
     alloc::string::String::from_utf8_lossy(lower).into_owned()
 }
 
-const SVG_TAGS: &str = "\
-altGlyph altGlyphDef altGlyphItem animateColor animateMotion animateTransform clipPath \
-feBlend feColorMatrix feComponentTransfer feComposite feConvolveMatrix feDiffuseLighting \
-feDisplacementMap feDistantLight feDropShadow feFlood feFuncA feFuncB feFuncG feFuncR \
-feGaussianBlur feImage feMerge feMergeNode feMorphology feOffset fePointLight \
-feSpecularLighting feSpotLight feTile feTurbulence foreignObject glyphRef \
-linearGradient radialGradient textPath";
+const SVG_TAGS: &[&str] = &[
+    "altGlyph",
+    "altGlyphDef",
+    "altGlyphItem",
+    "animateColor",
+    "animateMotion",
+    "animateTransform",
+    "clipPath",
+    "feBlend",
+    "feColorMatrix",
+    "feComponentTransfer",
+    "feComposite",
+    "feConvolveMatrix",
+    "feDiffuseLighting",
+    "feDisplacementMap",
+    "feDistantLight",
+    "feDropShadow",
+    "feFlood",
+    "feFuncA",
+    "feFuncB",
+    "feFuncG",
+    "feFuncR",
+    "feGaussianBlur",
+    "feImage",
+    "feMerge",
+    "feMergeNode",
+    "feMorphology",
+    "feOffset",
+    "fePointLight",
+    "feSpecularLighting",
+    "feSpotLight",
+    "feTile",
+    "feTurbulence",
+    "foreignObject",
+    "glyphRef",
+    "linearGradient",
+    "radialGradient",
+    "textPath",
+];
 
-const SVG_ATTRS: &str = "\
-attributeName attributeType baseFrequency baseProfile calcMode clipPathUnits diffuseConstant \
-edgeMode filterUnits glyphRef gradientTransform gradientUnits kernelMatrix kernelUnitLength \
-keyPoints keySplines keyTimes lengthAdjust limitingConeAngle markerHeight markerUnits \
-markerWidth maskContentUnits maskUnits numOctaves pathLength patternContentUnits \
-patternTransform patternUnits pointsAtX pointsAtY pointsAtZ preserveAlpha preserveAspectRatio \
-primitiveUnits refX refY repeatCount repeatDur requiredExtensions requiredFeatures \
-specularConstant specularExponent spreadMethod startOffset stdDeviation stitchTiles \
-surfaceScale systemLanguage tableValues targetX targetY textLength viewBox viewTarget \
-xChannelSelector yChannelSelector zoomAndPan";
+const SVG_ATTRS: &[&str] = &[
+    "attributeName",
+    "attributeType",
+    "baseFrequency",
+    "baseProfile",
+    "calcMode",
+    "clipPathUnits",
+    "diffuseConstant",
+    "edgeMode",
+    "filterUnits",
+    "glyphRef",
+    "gradientTransform",
+    "gradientUnits",
+    "kernelMatrix",
+    "kernelUnitLength",
+    "keyPoints",
+    "keySplines",
+    "keyTimes",
+    "lengthAdjust",
+    "limitingConeAngle",
+    "markerHeight",
+    "markerUnits",
+    "markerWidth",
+    "maskContentUnits",
+    "maskUnits",
+    "numOctaves",
+    "pathLength",
+    "patternContentUnits",
+    "patternTransform",
+    "patternUnits",
+    "pointsAtX",
+    "pointsAtY",
+    "pointsAtZ",
+    "preserveAlpha",
+    "preserveAspectRatio",
+    "primitiveUnits",
+    "refX",
+    "refY",
+    "repeatCount",
+    "repeatDur",
+    "requiredExtensions",
+    "requiredFeatures",
+    "specularConstant",
+    "specularExponent",
+    "spreadMethod",
+    "startOffset",
+    "stdDeviation",
+    "stitchTiles",
+    "surfaceScale",
+    "systemLanguage",
+    "tableValues",
+    "targetX",
+    "targetY",
+    "textLength",
+    "viewBox",
+    "viewTarget",
+    "xChannelSelector",
+    "yChannelSelector",
+    "zoomAndPan",
+];
 
 #[inline]
-fn lookup_ci(list: &'static str, lower: &[u8]) -> Option<&'static str> {
-    list.split(' ')
-        .find(|s| s.as_bytes().eq_ignore_ascii_case(lower))
+fn lookup_ci(list: &'static [&'static str], lower: &[u8]) -> Option<&'static str> {
+    let idx = list
+        .binary_search_by(|s| {
+            s.bytes()
+                .map(|b| b.to_ascii_lowercase())
+                .cmp(lower.iter().map(|b| b.to_ascii_lowercase()))
+        })
+        .ok()?;
+    Some(list[idx])
 }
 
 /// Adjusts an ASCII-lowercased SVG element name to its canonical camelCase form per WHATWG 13.2.6.5.

@@ -700,12 +700,6 @@ impl NamespaceTable {
     }
 }
 
-/// Sparse read-only XML namespace scope table attached to [`crate::model::TreeTape`].
-///
-/// Alias for [`NamespaceTable`] mapping preorder element indices to their enclosing namespace
-/// declarations for O(depth) prefix resolution and XPath virtual namespace axes.
-pub type NsScopeTable = NamespaceTable;
-
 /// Spelling style hint recorded for a scalar or container node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -853,7 +847,7 @@ pub struct FactEntry {
 #[derive(Debug, Clone, Eq)]
 enum FactsNamespaces {
     Owned(NamespaceTable),
-    Shared(Arc<NsScopeTable>), // always non-empty
+    Shared(Arc<NamespaceTable>), // always non-empty
 }
 
 impl FactsNamespaces {
@@ -977,9 +971,9 @@ impl TreeFacts {
         self.namespaces.as_table_mut()
     }
 
-    /// Promotes the finalized namespace table into a shared `Arc<NsScopeTable>` without cloning,
+    /// Promotes the finalized namespace table into a shared `Arc<NamespaceTable>` without cloning,
     /// returning `None` when no namespace scopes exist.
-    pub(crate) fn share_ns_scopes(&mut self) -> Option<Arc<NsScopeTable>> {
+    pub(crate) fn share_ns_scopes(&mut self) -> Option<Arc<NamespaceTable>> {
         if self.namespaces.is_empty() {
             return None;
         }
@@ -1166,7 +1160,7 @@ mod tests {
         assert_eq!(ns.resolve_default(s2), Some(u_root));
         assert_eq!(ns.resolve_prefix(s2, p_a), Some(u_a1));
 
-        let scope_table: NsScopeTable = ns.clone();
+        let scope_table: NamespaceTable = ns.clone();
         assert!(!scope_table.is_empty());
         assert_eq!(scope_table.resolve_in_scope(0, b""), Some(u_root));
         assert_eq!(scope_table.resolve_in_scope(0, b"a"), Some(u_a1));

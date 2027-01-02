@@ -24,8 +24,8 @@ use super::diag::{CliError as E, EXIT_FALSE_OR_DIRTY, EXIT_OK, format_unified_di
 use super::highlight::maybe_highlight_output;
 use super::input::{
     Obj, Res, emit_bytes, has_sheet_read_opts, has_xml_opts, input_files, jopts, map_write_err,
-    parse_custom_doc_scalar, read_opts_from_cli, scan_table_to_scalar_rows, source_err_to_cli, ss,
-    su, table_source_from_input,
+    parse_custom_doc_scalar, read_opts_from_cli, scan_table_to_scalar_rows, ss, su,
+    table_source_from_input,
 };
 use super::io::{InputSource, LazyExecutor, open_input_cli, refuse_compressed_in_place};
 #[cfg(not(target_family = "wasm"))]
@@ -67,12 +67,12 @@ fn encode_json_to_bin<'a, S: stury::model::DemandSink, E: Into<stury::model::Sou
                 .all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
             {
                 reset(&mut sink, rec);
-                stury::formats::json::parse_with_options(rec, &mut sink, jopts)?;
+                stury::formats::json::parse(rec, &mut sink, jopts)?;
             }
             pos = e + usize::from(e < body.len());
         }
     } else {
-        stury::formats::json::parse_with_options(body, &mut sink, jopts)?;
+        stury::formats::json::parse(body, &mut sink, jopts)?;
     }
     finish(sink).map_err(Into::into)
 }
@@ -370,7 +370,6 @@ fn format_one(
     let custom_tbl = md_table_view
         || (matches!(in_f, F::Csv | F::Tsv)
             && (qg.is_some()
-                || o.no_header
                 || o.ragged
                 || o.delimiter.is_some()
                 || o.header.is_some()
@@ -382,7 +381,7 @@ fn format_one(
         && tf.contains(C::WRITE_BATCH)
         && (is_batch_only(out_f) || matches!(out_f, F::Ndjson | F::Rfc7464));
     let sheet_read_opts = matches!(in_f, F::Xlsx | F::Ods)
-        && (o.no_header || o.sheet.is_some() || o.eval_formulas || has_sheet_read_opts(o));
+        && (o.no_header() || o.sheet.is_some() || o.eval_formulas || has_sheet_read_opts(o));
     let need_custom_tree = o.dups != CliDupsPolicy::Default
         || !o.redact.is_empty()
         || (out_f == F::Xml && o.xml_root.is_some())
@@ -467,8 +466,16 @@ fn format_one(
                 && !fc.native_facts.is_empty()
                 && (matches!(o.facts_policy, FP::Strict | FP::Warn)
                     || !tc.native_facts.is_empty()));
-        let (out, dropped) = stury::convert_with_read_options_report(&raw, in_f, out_f, &ro, &wo)
-            .map_err(|e| {
+        let (out, rep) = stury::convert(
+            &raw,
+            in_f,
+            out_f,
+            Some(&ro),
+            &wo,
+            &stury::host::InlineExecutor,
+            &stury::host::NeverCancel,
+        )
+        .map_err(|e| {
             if o.facts_policy == FP::Strict && e.message().contains("semantic facts") {
                 E::rt_at(&nm, format!("--facts-policy strict: {e}"))
                     .with_hint("pass --facts-policy drop to allow dropping unsupported facts")
@@ -476,7 +483,7 @@ fn format_one(
                 at(&e)
             }
         })?;
-        return Ok((out, orig_for_cmp.or(Some(raw)), dropped));
+        return Ok((out, orig_for_cmp.or(Some(raw)), rep.dropped_facts));
     }
 
     let (src, orig) = capture_orig(src, &nm, o)?;
@@ -748,7 +755,7 @@ impl LeftLookup {
 
 fn parse_dv(b: &[u8], fmt: F, nm: &str, ro: &ReadOptions) -> Result<DiffValue, E> {
     with_doc_tape::<_, stury::model::SourceError>(b, fmt, ro, |t, _| Ok(DiffValue::from_tape(t, 0)))
-        .map_err(|e| source_err_to_cli(nm, e))
+        .map_err(|e| E::rt_at(nm, e))
 }
 
 fn parse_multi_dv(b: &[u8], fmt: F, nm: &str, ro: &ReadOptions) -> Result<Vec<DiffValue>, E> {
@@ -757,7 +764,7 @@ fn parse_multi_dv(b: &[u8], fmt: F, nm: &str, ro: &ReadOptions) -> Result<Vec<Di
         docs.push(DiffValue::from_tape(t, 0));
         Ok(())
     })
-    .map_err(|e| source_err_to_cli(nm, e))?;
+    .map_err(|e| E::rt_at(nm, e))?;
     Ok(docs)
 }
 
@@ -920,7 +927,13 @@ pub(crate) fn run_diff(o: &CliOptions) -> Res {
                 E::rt_at(pn, e)
             }
         })?;
-        let r = diff_batches(&lbs, &rbs, &keys).map_err(E::rt)?;
+        let r = diff_batches(
+            &lbs,
+            &rbs,
+            &keys,
+            &stury::ops::diff::ColumnarDiffOptions::default(),
+        )
+        .map_err(E::rt)?;
         let eq = r.added.is_empty() && r.removed.is_empty() && r.modified.is_empty();
         let cname = |ci: usize| {
             cols.get(ci)
@@ -1082,7 +1095,7 @@ pub(crate) fn run_diff(o: &CliOptions) -> Res {
                 with_doc_tape::<_, stury::model::SourceError>(&bn, fn_, &ro, |tn, _| {
                     Ok(diff_tapes(to, tn, &dopts))
                 })
-                .map_err(|e| source_err_to_cli(pn, e))
+                .map_err(|e| E::rt_at(pn, e))
                 .and_then(|r| r.map_err(E::rt))
                 .map(|ops| {
                     let has_rem =
@@ -1108,7 +1121,7 @@ pub(crate) fn run_diff(o: &CliOptions) -> Res {
                 }),
             )
         })
-        .map_err(|e| source_err_to_cli(po, e))??
+        .map_err(|e| E::rt_at(po, e))??
     } else {
         let (l, r) = (load_dv(so, fo, po)?, load_dv(sn, fn_, pn)?);
         (
@@ -1362,13 +1375,12 @@ pub(crate) fn run_merge(o: &CliOptions) -> Res {
     }
     if strategy == CS::Markers && !fmt.caps().flags.contains(C::HAS_CST) {
         return Err(E::usage(format!(
-            "stury: merge --strategy conflict-markers is not supported for non-CST format '{}'",
+            "stury: merge --strategy markers is not supported for non-CST format '{}'",
             fmt.name()
         )));
     }
     let mopts = MergeOptions {
         strategy,
-        favor: o.merge_favor.unwrap_or_default(),
         diff3: o.merge_diff3,
         base_label: o.merge_base_label.as_deref(),
         ours_label: o.merge_ours_label.as_deref(),

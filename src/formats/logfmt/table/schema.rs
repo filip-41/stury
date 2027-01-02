@@ -584,8 +584,7 @@ impl ProjColBuilder {
                 let validity = (!valid.all_are_valid()).then_some(valid);
                 let pack_bytes = pack.len();
                 if !pack.is_empty() {
-                    let backing =
-                        BufferBacking::from_vec_with_budget(pack, budget).ok_or_else(oom_err)?;
+                    let backing = BufferBacking::from_vec(pack, budget).ok_or_else(oom_err)?;
                     buffers.push(backing);
                 }
                 Ok((
@@ -746,7 +745,7 @@ pub(super) fn sniff_log_format_read_at(
 /// Returns `true` when `pred` can be safely evaluated on raw bytes inside the projection fast
 /// path.
 #[inline]
-pub fn supports_raw_byte_predicate(pred: &ScanPredicate, schema: &[LogicalType]) -> bool {
+pub(crate) fn supports_raw_byte_predicate(pred: &ScanPredicate, schema: &[LogicalType]) -> bool {
     let Some(ty) = schema.get(pred.col) else {
         return false;
     };

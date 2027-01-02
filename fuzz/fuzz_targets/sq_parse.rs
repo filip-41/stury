@@ -110,7 +110,7 @@ fuzz_target!(|data: &[u8]| {
     // 1. Relational table engine: exercises `lang/sq/lower_plan.rs` (`PlanArena` + optimizer +
     //    vectorized pipeline) alongside VM fallback.
     let engine = build_relational_engine();
-    let _ = engine.query_sq_with_options(src, &run_opts);
+    let _ = engine.query_sq(src, &run_opts);
 
     // 2. Direct in-memory scalar evaluation.
     let scalar_doc = ScalarValue::Struct(vec![

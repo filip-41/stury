@@ -63,7 +63,7 @@ const ZIP_MAGICS: &[&[u8]] = &[b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08"];
 ///
 /// Rejects embedded `\n`, `\r`, or `\0`. On Windows, strips `\\?\UNC\` (to `//`) before `\\?\`
 /// and normalizes `\` to `/` for Git Bash `sh.exe`.
-pub(crate) fn format_driver_command(bin_path: &str) -> Result<String, E> {
+fn format_driver_command(bin_path: &str) -> Result<String, E> {
     if bin_path.is_empty() {
         return Err(E::usage("stury: --stury-bin path cannot be empty"));
     }
@@ -89,7 +89,7 @@ fn normalize_bin_path(raw: &str) -> String {
 }
 
 /// Strips Windows verbatim prefixes, checking `\\?\UNC\` before `\\?\`.
-pub(crate) fn strip_verbatim_for_shell(raw: &str) -> String {
+fn strip_verbatim_for_shell(raw: &str) -> String {
     let s = super::io::strip_win_verbatim(raw.to_owned());
     if raw.starts_with(r"\\?\UNC\") {
         format!("//{}", &s[2..])
@@ -98,7 +98,7 @@ pub(crate) fn strip_verbatim_for_shell(raw: &str) -> String {
     }
 }
 
-pub(crate) fn posix_single_quote(s: &str) -> String {
+fn posix_single_quote(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('\'');
     for ch in s.chars() {
@@ -112,7 +112,7 @@ pub(crate) fn posix_single_quote(s: &str) -> String {
     out
 }
 
-pub(crate) fn validate_driver_name(name: &str) -> Result<(), E> {
+fn validate_driver_name(name: &str) -> Result<(), E> {
     if name.is_empty()
         || name.len() > 32
         || !name
@@ -234,9 +234,9 @@ fn format_patterns(fmt: &str) -> Result<&'static [&'static str], E> {
         "json" => Ok(&["*.json"]),
         "jsonc" => Ok(&["*.jsonc"]),
         "json5" => Ok(&["*.json5"]),
-        "yaml" | "yml" => Ok(&["*.yaml", "*.yml"]),
+        "yaml" => Ok(&["*.yaml", "*.yml"]),
         "toml" => Ok(&["*.toml"]),
-        "hcl" | "tf" => Ok(&["*.hcl", "*.tf", "*.tfvars"]),
+        "hcl" => Ok(&["*.hcl", "*.tf", "*.tfvars"]),
         "ini" => Ok(&["*.ini"]),
         "dotenv" => Ok(&[".env", ".env.*"]),
         "properties" => Ok(&["*.properties"]),

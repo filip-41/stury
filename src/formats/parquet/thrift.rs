@@ -566,7 +566,7 @@ impl<'a> CompactReader<'a> {
         let len = self.read_varint_u32()? as usize;
         let slice = self.read_exact(len)?;
         let mut out = Vec::new();
-        out.try_reserve_exact(len.min(4096))
+        out.try_reserve_exact(len)
             .map_err(|_| ParquetError::OutOfMemory)?;
         out.extend_from_slice(slice);
         Ok(out)
@@ -813,6 +813,9 @@ fn expand_top_projection_to_leaves(
     top_cols: &[usize],
 ) -> Option<Vec<usize>> {
     let root_n = usize::try_from(schema.first()?.num_children?).ok()?;
+    if root_n > schema.len().saturating_sub(1) {
+        return None;
+    }
     let mut ranges = Vec::with_capacity(root_n);
     let mut idx = 1usize;
     let mut leaf_count = 0usize;

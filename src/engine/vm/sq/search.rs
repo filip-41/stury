@@ -357,7 +357,7 @@ fn glob_matches(pat: &str, text: &str) -> bool {
         escape: crate::model::glob::GlobEscape::Backslash,
         ..crate::model::glob::GlobOptions::FLAT
     };
-    crate::model::glob::match_glob(pat, text, SQ_GLOB)
+    crate::model::glob::match_glob(pat, text, SQ_GLOB, None).unwrap_or(false)
 }
 
 pub(super) fn match_pattern_spec(

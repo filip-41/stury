@@ -5,12 +5,12 @@ use std::sync::Arc;
 use arbitrary::Unstructured;
 use libfuzzer_sys::fuzz_target;
 use stury::formats::json;
+use stury::formats::parquet::CompressionCodec;
 use stury::formats::parquet::write::{ParquetBatchWriter, ParquetWriteOptions};
-use stury::formats::parquet::{CompressionCodec, read_parquet_batches};
 use stury::formats::xml::cst::{parse_xml_cst, project_xml_tape};
 use stury::formats::xml::write::{XmlBatchWriter, XmlWriteOptions, XmlWriter};
-use stury::formats::yaml::cst::{QuotingPolicy, parse_yaml_cst, project_yaml_tape};
-use stury::formats::yaml::write::{FactsPolicy, YamlBatchWriter, YamlWriteOptions, YamlWriter};
+use stury::formats::yaml::cst::{QuotingPolicy, parse_yaml_cst, project_yaml_document_tape};
+use stury::formats::yaml::write::{YamlBatchWriter, YamlWriteOptions, YamlWriter};
 use stury::host::{ByteRead, InlineExecutor, IoError, NeverCancel, OwnedReadAt};
 use stury::io::stream::{ChunkTranscoder, TextEncoding, TranscodePolicy, TranscodingReader};
 use stury::model::cst::SourceBuf;
@@ -164,31 +164,30 @@ fuzz_target!(|data: &[u8]| {
             QuotingPolicy::Yaml12Strict
         },
         explicit_doc_start: (b2 & 128) != 0,
-        facts_policy: if (b0 & 32) == 0 {
-            FactsPolicy::Drop
-        } else {
-            FactsPolicy::Refuse
-        },
         ..YamlWriteOptions::default()
     };
-    if let Ok(mut yw) = YamlWriter::with_options(yaml_opts.clone())
+    if let Ok(mut yw) = YamlWriter::new(yaml_opts.clone())
         && let Some(out) = write_and_finish_scalar(&mut yw, &scalar)
         && let Ok(src) = SourceBuf::from_utf8(out)
     {
-        let _ = parse_yaml_cst(src);
+        let _ = parse_yaml_cst(src, stury::formats::yaml::DEFAULT_YAML_MAX_DEPTH);
     }
-    if let Ok(tape) = json::build(payload)
-        && let Ok(mut yw) = YamlWriter::with_options(yaml_opts.clone())
+    if let Ok(tape) = json::build(payload, stury::formats::json::ParseOptions::default())
+        && let Ok(mut yw) = YamlWriter::new(yaml_opts.clone())
     {
         let _ = write_and_finish_tree(&mut yw, &tape, None);
     } else if let Ok(src) = SourceBuf::from_utf8(payload.to_vec())
-        && let Ok(tree) = parse_yaml_cst(src)
-        && let Ok((tape, facts, _)) = project_yaml_tape(&tree)
-        && let Ok(mut yw) = YamlWriter::with_options(yaml_opts.clone())
+        && let Ok(tree) = parse_yaml_cst(src, stury::formats::yaml::DEFAULT_YAML_MAX_DEPTH)
+        && let Ok((tape, facts, _)) = project_yaml_document_tape(
+            &tree,
+            0,
+            stury::formats::yaml::YamlReadOptions::for_source_len(tree.source().len()),
+        )
+        && let Ok(mut yw) = YamlWriter::new(yaml_opts.clone())
     {
         let _ = write_and_finish_tree(&mut yw, &tape, facts.as_ref());
     }
-    if let Ok(mut ybw) = YamlBatchWriter::with_options(yaml_opts) {
+    if let Ok(mut ybw) = YamlBatchWriter::new(yaml_opts) {
         let _ = write_and_finish_batches(&mut ybw, &col_names, &schema, &[&batch]);
     }
 
@@ -202,20 +201,20 @@ fuzz_target!(|data: &[u8]| {
         row_tag: String::from("row"),
         wrap_multi_root: false,
     };
-    if let Ok(mut xw) = XmlWriter::with_options(xml_opts.clone())
+    if let Ok(mut xw) = XmlWriter::new(xml_opts.clone())
         && let Some(out) = write_and_finish_scalar(&mut xw, &scalar)
         && let Ok(src) = SourceBuf::from_utf8(out)
     {
-        let _ = parse_xml_cst(src);
+        let _ = parse_xml_cst(src, stury::formats::xml::MAX_XML_DEPTH);
     }
     if let Ok(src) = SourceBuf::from_utf8(payload.to_vec())
-        && let Ok(tree) = parse_xml_cst(src)
+        && let Ok(tree) = parse_xml_cst(src, stury::formats::xml::MAX_XML_DEPTH)
         && let Ok((tape, facts, _)) = project_xml_tape(&tree)
-        && let Ok(mut xw) = XmlWriter::with_options(xml_opts.clone())
+        && let Ok(mut xw) = XmlWriter::new(xml_opts.clone())
     {
         let _ = write_and_finish_tree(&mut xw, &tape, facts.as_ref());
     }
-    if let Ok(mut xbw) = XmlBatchWriter::with_options(xml_opts) {
+    if let Ok(mut xbw) = XmlBatchWriter::new(xml_opts) {
         let _ = write_and_finish_batches(&mut xbw, &col_names, &schema, &[&batch]);
     }
 
@@ -236,13 +235,24 @@ fuzz_target!(|data: &[u8]| {
         float32_columns: if (b2 & 1) != 0 { vec![3] } else { Vec::new() },
         ..ParquetWriteOptions::default()
     };
-    if let Ok(mut pw) = ParquetBatchWriter::with_options(pq_opts)
+    if let Ok(mut pw) = ParquetBatchWriter::new(pq_opts)
         && let Some(pq_bytes) = write_and_finish_batches(&mut pw, &col_names, &schema, &[&batch])
     {
         let reader = Arc::new(OwnedReadAt::from_vec(pq_bytes));
-        let read_back =
-            read_parquet_batches(reader, None, Vec::new(), &InlineExecutor, &NeverCancel)
-                .expect("ParquetReader must read back valid ParquetBatchWriter output");
+        let read_back = stury::formats::parquet::ParquetSource::new(
+            reader,
+            None,
+            stury::formats::parquet::ParquetReadOptions {
+                projection: None,
+                predicates: Vec::new(),
+                target_parallelism: stury::host::Executor::parallelism(&InlineExecutor),
+                ..Default::default()
+            },
+        )
+        .and_then(|__s| {
+            stury::formats::parquet::read_parquet_batches(&__s, &InlineExecutor, &NeverCancel)
+        })
+        .expect("ParquetReader must read back valid ParquetBatchWriter output");
         assert_eq!(
             batch_row_count(&read_back),
             expected_rows,

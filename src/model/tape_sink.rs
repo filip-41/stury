@@ -273,7 +273,7 @@ impl<'src> TapeSink<'src> {
 
     #[cfg(feature = "fmt-xml")]
     #[inline]
-    pub(crate) fn set_ns_scopes(&mut self, scopes: Arc<super::facts::NsScopeTable>) {
+    pub(crate) fn set_ns_scopes(&mut self, scopes: Arc<super::facts::NamespaceTable>) {
         self.tape.ns_scopes = Some(scopes);
     }
 

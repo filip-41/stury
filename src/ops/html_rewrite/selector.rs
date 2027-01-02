@@ -1,5 +1,5 @@
 //! Streaming CSS4 selector compiler and O(P * D) ancestor matcher reusing
-//! [`crate::lang::css::compile_with_options`] and [`crate::ir::nav`].
+//! [`crate::lang::css::compile`] and [`crate::ir::nav`].
 
 #![forbid(unsafe_code)]
 
@@ -18,7 +18,7 @@ use crate::formats::html::tokenizer::is_html_ws;
 use crate::ir::nav::{
     AttrCase, AttrOp, CssPseudo, DisplaySuffix, NavAxis, NavOp, NavPlan, NavPred, NodeTest,
 };
-use crate::lang::css::{CssOptions, compile_with_options};
+use crate::lang::css::{CssOptions, compile};
 
 use super::tokens::AttrSpan;
 use super::{OpenFrame, RewriterError};
@@ -193,7 +193,6 @@ struct ComplexSelector(Vec<(Option<Combinator>, Compound)>);
 pub(super) struct StreamingSelectorList {
     selectors: Vec<ComplexSelector>,
     tag_filter: TagFilter,
-    needs_ancestor_attrs: bool,
     ancestor_attr_names: BTreeSet<Box<str>>,
 }
 
@@ -259,7 +258,7 @@ pub(super) struct ElementView<'a> {
     pub(super) is_first_legend: bool,
 }
 
-/// Compiles a CSS4 selector string via [`crate::lang::css::compile_with_options`] and validates
+/// Compiles a CSS4 selector string via [`crate::lang::css::compile`] and validates
 /// that all operators and pseudo-classes are streamable in O(1) memory per open ancestor frame.
 pub(super) fn compile_streaming_selector(
     selector: &str,
@@ -270,7 +269,7 @@ pub(super) fn compile_streaming_selector(
         max_depth: MAX_SELECTOR_DEPTH,
         ..CssOptions::default()
     };
-    let plan = compile_with_options(selector, &opts).map_err(|e| bad_sel(format!("{e}")))?;
+    let plan = compile(selector, &opts).map_err(|e| bad_sel(format!("{e}")))?;
     if plan.display_suffix != DisplaySuffix::Default {
         return Err(bad_sel(
             "CSS display suffixes are not supported in streaming HTML rewriter",
@@ -303,11 +302,9 @@ pub(super) fn compile_streaming_selector(
             collect_pred_attrs(pred, true, &mut ancestor_attr_names);
         }
     }
-    let needs_ancestor_attrs = !ancestor_attr_names.is_empty();
     Ok(StreamingSelectorList {
         selectors,
         tag_filter,
-        needs_ancestor_attrs,
         ancestor_attr_names,
     })
 }
@@ -748,8 +745,8 @@ impl StreamingSelectorList {
     }
 
     #[inline(always)]
-    pub(super) const fn needs_ancestor_attrs(&self) -> bool {
-        self.needs_ancestor_attrs
+    pub(super) fn needs_ancestor_attrs(&self) -> bool {
+        !self.ancestor_attr_names.is_empty()
     }
 
     #[inline]

@@ -82,7 +82,7 @@ pub fn needs_quoting(raw: &[u8], ascii: bool) -> bool {
 }
 
 /// Writes `raw` as either a bare `logfmt` value or a strictly escaped double-quoted value.
-pub fn write_logfmt_quoted(raw: &[u8], ascii: bool, out: &mut Vec<u8>) {
+fn write_logfmt_quoted(raw: &[u8], ascii: bool, out: &mut Vec<u8>) {
     if needs_quoting(raw, ascii) {
         write_quoted_escaped_str_sink(raw, b'"', ascii, out);
     } else {
@@ -90,14 +90,36 @@ pub fn write_logfmt_quoted(raw: &[u8], ascii: bool, out: &mut Vec<u8>) {
     }
 }
 
-/// Encodes binary bytes uniformly according to `fmt` (`Base64` or lowercase `Hex`).
-fn write_logfmt_binary(raw: &[u8], fmt: BinaryFormat, ascii: bool, out: &mut Vec<u8>) {
-    let mut enc = Vec::new();
-    match fmt {
-        BinaryFormat::Base64 => encode_base64_std_sink(raw, &mut enc),
-        BinaryFormat::Hex => encode_hex_lower_sink(raw, &mut enc),
+#[inline]
+fn check_logfmt_opts(opts: &WriteOptions) -> Result<(), WriteError> {
+    if opts.tab {
+        return Err(WriteError::BadOption("--tab is not supported with logfmt"));
     }
-    write_logfmt_quoted(&enc, ascii, out);
+    Ok(())
+}
+
+#[inline]
+fn check_logfmt_key(key: &str) -> Result<(), WriteError> {
+    if !is_valid_logfmt_key(key.as_bytes()) {
+        return Err(WriteError::UnsupportedValue("invalid logfmt key"));
+    }
+    Ok(())
+}
+
+/// Encodes binary bytes uniformly according to `fmt` (`Base64` or lowercase `Hex`).
+fn write_logfmt_binary(
+    raw: &[u8],
+    fmt: BinaryFormat,
+    ascii: bool,
+    scratch: &mut Vec<u8>,
+    out: &mut Vec<u8>,
+) {
+    scratch.clear();
+    match fmt {
+        BinaryFormat::Base64 => encode_base64_std_sink(raw, scratch),
+        BinaryFormat::Hex => encode_hex_lower_sink(raw, scratch),
+    }
+    write_logfmt_quoted(scratch, ascii, out);
 }
 
 #[inline]
@@ -118,9 +140,7 @@ enum OutSink<'a> {
 
 impl OutSink<'_> {
     fn emit(&mut self, key: &str, val: &[u8]) -> Result<(), WriteError> {
-        if !is_valid_logfmt_key(key.as_bytes()) {
-            return Err(WriteError::UnsupportedValue("invalid logfmt key"));
-        }
+        check_logfmt_key(key)?;
         match self {
             Self::Sorted(pairs) => pairs.push((String::from(key), val.to_vec())),
             Self::Direct { buf, count } => {
@@ -137,10 +157,16 @@ impl OutSink<'_> {
     }
 }
 
-fn encode_json_subtree(tape: &TreeTape<'_>, idx: usize, ascii: bool, out: &mut Vec<u8>) {
-    let mut raw = Vec::new();
-    crate::model::write::write_tape_json_compact_at(tape, idx, &mut raw);
-    write_logfmt_quoted(&raw, ascii, out);
+fn encode_json_subtree(
+    tape: &TreeTape<'_>,
+    idx: usize,
+    ascii: bool,
+    scratch: &mut Vec<u8>,
+    out: &mut Vec<u8>,
+) {
+    scratch.clear();
+    crate::model::write::write_tape_json_compact_at(tape, idx, scratch);
+    write_logfmt_quoted(scratch, ascii, out);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -227,7 +253,7 @@ fn emit_object_pairs(
             }
             Some(NodeKind::Bytes) => {
                 let raw = tape.raw_bytes(vn).unwrap_or(&[]);
-                write_logfmt_binary(raw, binary_format, ascii, val_buf);
+                write_logfmt_binary(raw, binary_format, ascii, val_scratch, val_buf);
                 sink.emit(full_key, val_buf)?;
             }
             _ => {
@@ -235,7 +261,7 @@ fn emit_object_pairs(
                 {
                     sink.emit(full_key, val_buf)?;
                 } else {
-                    encode_json_subtree(tape, vi, ascii, val_buf);
+                    encode_json_subtree(tape, vi, ascii, val_scratch, val_buf);
                     sink.emit(full_key, val_buf)?;
                 }
             }
@@ -250,6 +276,7 @@ fn format_scalar_logfmt(
     val: &ScalarValue,
     ascii: bool,
     binary_format: BinaryFormat,
+    scratch: &mut Vec<u8>,
     out: &mut Vec<u8>,
 ) {
     match val {
@@ -268,7 +295,7 @@ fn format_scalar_logfmt(
             write_decimal128_bytes(*value, *scale, out);
         }
         ScalarValue::Utf8(s) => write_logfmt_quoted(s.as_bytes(), ascii, out),
-        ScalarValue::Binary(b) => write_logfmt_binary(b, binary_format, ascii, out),
+        ScalarValue::Binary(b) => write_logfmt_binary(b, binary_format, ascii, scratch, out),
         other => {
             let mut j = String::new();
             format_scalar_json(other, &mut j);
@@ -332,9 +359,7 @@ pub struct LogfmtWriter {
 impl LogfmtWriter {
     /// Creates a new [`LogfmtWriter`].
     pub fn new(opts: WriteOptions) -> Result<Self, WriteError> {
-        if opts.tab {
-            return Err(WriteError::BadOption("--tab is not supported with logfmt"));
-        }
+        check_logfmt_opts(&opts)?;
         Ok(Self {
             opts,
             bytes_written: 0,
@@ -376,6 +401,11 @@ impl FormatWriter for LogfmtWriter {
         out: &mut dyn ByteWrite,
     ) -> Result<WriteReport, WriteError> {
         let dropped = present_facts_fast(tape, facts) - FormatId::Logfmt.caps().native_facts;
+        crate::model::write::check_facts_policy(
+            self.opts.facts_policy,
+            dropped,
+            "logfmt cannot preserve unsupported facts",
+        )?;
         let nodes = tape.nodes();
         if nodes.is_empty() {
             return Ok(WriteReport {
@@ -445,6 +475,7 @@ pub struct LogfmtBatchWriter {
     opts: WriteOptions,
     cols: BatchColLayout,
     bytes_written: u64,
+    scratch: Vec<u8>,
     buf: Vec<u8>,
 }
 
@@ -452,13 +483,12 @@ pub struct LogfmtBatchWriter {
 impl LogfmtBatchWriter {
     /// Creates a new [`LogfmtBatchWriter`].
     pub fn new(opts: WriteOptions) -> Result<Self, WriteError> {
-        if opts.tab {
-            return Err(WriteError::BadOption("--tab is not supported with logfmt"));
-        }
+        check_logfmt_opts(&opts)?;
         Ok(Self {
             opts,
             cols: BatchColLayout::default(),
             bytes_written: 0,
+            scratch: Vec::new(),
             buf: Vec::with_capacity(16 * 1024),
         })
     }
@@ -490,12 +520,7 @@ impl FormatBatchWriter for LogfmtBatchWriter {
             column_names,
             column_names.len().max(schema.len()),
             self.opts.sort_keys,
-            |name| {
-                if !is_valid_logfmt_key(name.as_bytes()) {
-                    return Err(WriteError::UnsupportedValue("invalid logfmt key"));
-                }
-                Ok(())
-            },
+            check_logfmt_key,
         )?;
         Ok(())
     }
@@ -507,12 +532,7 @@ impl FormatBatchWriter for LogfmtBatchWriter {
     ) -> Result<(), WriteError> {
         let ncols = batch.columns.len();
         self.cols
-            .ensure_validated(&[], ncols, self.opts.sort_keys, |name| {
-                if !is_valid_logfmt_key(name.as_bytes()) {
-                    return Err(WriteError::UnsupportedValue("invalid logfmt key"));
-                }
-                Ok(())
-            })?;
+            .ensure_validated(&[], ncols, self.opts.sort_keys, check_logfmt_key)?;
         let sel = batch.sel.as_deref();
         let ascii = self.opts.ascii;
         let binary_format = self.opts.binary_format;
@@ -560,7 +580,13 @@ impl FormatBatchWriter for LogfmtBatchWriter {
                     }
                     _ => {
                         let sv = col.slice_row_typed_scalar(phys);
-                        format_scalar_logfmt(&sv, ascii, binary_format, &mut self.buf);
+                        format_scalar_logfmt(
+                            &sv,
+                            ascii,
+                            binary_format,
+                            &mut self.scratch,
+                            &mut self.buf,
+                        );
                     }
                 }
             }

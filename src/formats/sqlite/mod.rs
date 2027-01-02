@@ -34,7 +34,7 @@ pub(crate) use btree::PageBitset;
 #[allow(unused_imports)]
 pub(crate) use btree::{
     BtreeCell, BtreeCellRef, BtreeCursor, BtreePartition, BtreeSubtree,
-    MAX_PARTITION_TRAILING_BYTES, OwnedBtreeCursor, partition_root_subtrees,
+    MAX_PARTITION_TRAILING_BYTES, partition_root_subtrees,
 };
 #[cfg(feature = "__columnar")]
 pub use columnar::SqliteMorselSource;
@@ -892,22 +892,15 @@ pub fn validate_sqlite_bytes(
         }
         let mut seen_btree = PageBitset::new();
         seen_btree.insert(1);
-        let mut btree = BtreeCursor::open_with_sets(
-            reader.reader(),
-            *reader.header(),
-            reader.page_count(),
-            tbl.root_page,
-            tbl.without_rowid,
-            seen_btree,
-            PageBitset::new(),
-        )?;
-        while let Some(cell) = btree.next_cell_ref()? {
-            if cancel.is_cancelled() {
-                return Err(SqliteError::Cancelled);
-            }
-            record::validate_record(cell.payload, reader.header().text_encoding)?;
-        }
-        Ok(())
+        reader
+            .validate_btree_root(
+                tbl.root_page,
+                tbl.without_rowid,
+                seen_btree,
+                PageBitset::new(),
+                cancel,
+            )
+            .map(|_| ())
     } else {
         reader.validate(cancel)
     }

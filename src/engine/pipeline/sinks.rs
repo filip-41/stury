@@ -1132,7 +1132,7 @@ impl PipelineSink for BuiltInSink {
                 for c in parts {
                     merged.merge(c)?;
                 }
-                push_all_batches(out_sink, merged.finish_with_budget(Some(ctx.budget_acct))?)?;
+                push_all_batches(out_sink, merged.finish(Some(ctx.budget_acct))?)?;
             }
             Self::Window(spec) if spec.partition_by.is_empty() => {
                 let (all, res, eval_budget) = if ctx.budget.spill_io().is_some() {
@@ -1178,7 +1178,16 @@ impl PipelineSink for BuiltInSink {
                 };
                 push_all_batches(
                     out_sink,
-                    eval_window_owned(all, res, spec, ctx.cmp_mode, eval_budget, exec, cancel)?,
+                    eval_window_owned(
+                        all,
+                        res,
+                        spec,
+                        ctx.cmp_mode,
+                        ctx.hash_seed,
+                        eval_budget,
+                        exec,
+                        cancel,
+                    )?,
                 )?;
             }
             Self::Window(spec) => eval_window_partitioned_into_sink(

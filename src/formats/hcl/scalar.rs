@@ -26,12 +26,6 @@ pub(super) enum HclNumber {
     Float(f64),
 }
 
-macro_rules! fns {
-    ($($(#[$m:meta])* $vis:vis fn $name:ident ($($a:tt)*) $(-> $r:ty)? = $b:expr;)*) => {$(
-        $(#[$m])* $vis fn $name ($($a)*) $(-> $r)? { $b }
-    )*};
-}
-
 /// Returns `true` if `b` is an ASCII HCL2 identifier start byte.
 #[inline]
 pub(crate) const fn is_ident_start_ascii(b: u8) -> bool {
@@ -42,64 +36,170 @@ const fn is_ident_cont_ascii(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
 }
 
-fns!(
-    /// Returns `true` if `s` is a valid non-empty HCL2 identifier.
-    #[must_use] pub(super) fn is_hcl_ident(s: &str) -> bool = { let mut cs = s.chars(); let Some(f) = cs.next() else { return false }; (if f.is_ascii() { is_ident_start_ascii(f as u8) } else { f.is_alphabetic() }) && cs.all(|c| if c.is_ascii() { is_ident_cont_ascii(c as u8) } else { c.is_alphabetic() || c.is_numeric() }) };
-    #[inline] pub(crate) fn step_eol_at(src: &[u8], i: usize) -> Option<usize> = if src.get(i) == Some(&b'\n') { Some(i + 1) } else if src.get(i..i + 2) == Some(b"\r\n") { Some(i + 2) } else { None };
-    /// Iteratively scans an HCL2 double-quoted string starting at `src[start]`, returning `(end, has_tpl)`.
-    #[inline] pub(crate) fn scan_hcl_quoted_budgeted(src: &[u8], start: usize, max_d: usize, budget: &mut usize) -> Result<(usize, bool), EE> = {
-        if src.get(start) != Some(&b'"') { return Err(EE::SyntaxError); }
-        let (mut i, lim) = (start + 1, src.len());
-        while i < lim {
-            let (chunks, _) = src[i..].as_chunks::<8>();
-            for &chunk in chunks {
-                if swar_has_hcl_str_special(u64::from_ne_bytes(chunk)) {
-                    break;
-                }
-                i += 8;
-            }
-            for &b in &src[i..] {
-                if STR_SAFE[b as usize] == 0 { break; }
-                i += 1;
-            }
-            if i >= lim { return Err(EE::SyntaxError); }
-            match src[i] {
-                b'"' => return Ok((i + 1, false)),
-                b'\\' => i = decode_hcl_escape(src, i)?.1,
-                b @ (b'$' | b'%') if i + 2 < lim && src[i + 1] == b && src[i + 2] == b'{' => i += 3,
-                b'$' | b'%' if i + 1 < lim && src[i + 1] == b'{' => {
-                    let (e, _, ht) = run_str_scan(src, i, StrFrame::Quoted(false, lim), max_d, budget)?;
-                    return Ok((e, ht));
-                }
-                b'$' | b'%' => i += 1,
-                _ => return Err(EE::SyntaxError),
-            }
+/// Returns `true` if `s` is a valid non-empty HCL2 identifier.
+#[must_use]
+pub(super) fn is_hcl_ident(s: &str) -> bool {
+    let mut cs = s.chars();
+    let Some(f) = cs.next() else { return false };
+    (if f.is_ascii() {
+        is_ident_start_ascii(f as u8)
+    } else {
+        f.is_alphabetic()
+    }) && cs.all(|c| {
+        if c.is_ascii() {
+            is_ident_cont_ascii(c as u8)
+        } else {
+            c.is_alphabetic() || c.is_numeric()
         }
-        Err(EE::SyntaxError)
-    };
-    /// Iteratively scans an HCL2 heredoc starting at `src[start]`, returning `(close_hi, indented, has_tpl)`.
-    pub(crate) fn scan_hcl_heredoc_budgeted(src: &[u8], start: usize, max_d: usize, budget: &mut usize) -> Result<(usize, bool, bool), EE> = { let frame = open_heredoc_frame(src, start, src.len(), budget)?; run_str_scan(src, start, frame, max_d, budget) };
-    /// Iteratively finds the closing `}` of a `${...}` / `%{...}` template starting just after `${` / `%{`.
-    fn scan_hcl_template_close(src: &[u8], start: usize, lim: usize, max_d: usize) -> Result<usize, EE> = { let mut budget = lim.saturating_sub(start).saturating_mul(4).max(64 * 1024); scan_hcl_template_close_budgeted(src, start, lim, max_d, &mut budget) };
-    /// Parses an HCL2 numeric literal (allowing leading zeros such as `08` or `-007`).
-    pub(crate) fn parse_hcl_number(raw: &[u8]) -> Result<HclNumber, EE> = { let s = core::str::from_utf8(raw).map_err(|_| EE::SyntaxError)?; if !s.contains(['.', 'e', 'E']) && let Ok(v) = s.parse::<i64>() { return Ok(HclNumber::Int(v)); } Ok(HclNumber::Float(s.parse::<f64>().map_err(|_| EE::SyntaxError)?)) };
-    /// Writes an HCL2 double-quoted plain string literal into `out`, escaping quotes, backslashes, controls, and `${`/`%{` when `escape_templates` is `true`.
-    pub(crate) fn write_hcl_quoted_string(s: &[u8], ascii: bool, escape_templates: bool, out: &mut Vec<u8>) = { out.push(b'"'); write_hcl_lit(s, ascii, escape_templates, out); out.push(b'"'); };
-    fn leading_ws(line: &str, lim: usize) -> (usize, usize, bool) = { let (mut c, mut b) = (0, 0); for ch in line.chars() { if !ch.is_whitespace() { return (c, b, false); } else if lim == 0 || c < lim { b += ch.len_utf8(); } c += 1; } (c, b, true) };
-    /// Formats a primitive [`ValueSpec`] as an HCL2 CST token.
-    pub(crate) fn format_hcl_scalar(val: &ValueSpec) -> Result<(TK, u8, Vec<u8>), EE> = {
-        let mut out = Vec::new();
-        match val {
-            ValueSpec::Null => Ok((TK::NULL, 0, b"null".to_vec())),
-            ValueSpec::Bool(b) => Ok((TK::BOOL, 0, if *b { b"true".as_slice() } else { b"false".as_slice() }.to_vec())),
-            ValueSpec::Int(v) => { write_i64_bytes(*v, &mut out); Ok((TK::NUMBER, 0, out)) }
-            ValueSpec::Float(f) if f.is_finite() => { write_f64_display_bytes(*f, &mut out); Ok((TK::NUMBER, 0, out)) }
-            ValueSpec::Float(_) => Err(EE::UnspellableValue),
-            ValueSpec::String(s) => { write_hcl_quoted_string(s.as_bytes(), false, true, &mut out); Ok((TK::STRING, TF::DOUBLE_QUOTED, out)) }
-            _ => Err(EE::InvalidTarget),
+    })
+}
+
+#[inline]
+pub(crate) fn step_eol_at(src: &[u8], i: usize) -> Option<usize> {
+    if src.get(i) == Some(&b'\n') {
+        Some(i + 1)
+    } else if src.get(i..i + 2) == Some(b"\r\n") {
+        Some(i + 2)
+    } else {
+        None
+    }
+}
+
+/// Iteratively scans an HCL2 double-quoted string starting at `src[start]`, returning `(end, has_tpl)`.
+#[inline]
+pub(crate) fn scan_hcl_quoted_budgeted(
+    src: &[u8],
+    start: usize,
+    max_d: usize,
+    budget: &mut usize,
+) -> Result<(usize, bool), EE> {
+    if src.get(start) != Some(&b'"') {
+        return Err(EE::SyntaxError);
+    }
+    let (mut i, lim) = (start + 1, src.len());
+    while i < lim {
+        let (chunks, _) = src[i..].as_chunks::<8>();
+        for &chunk in chunks {
+            if swar_has_hcl_str_special(u64::from_ne_bytes(chunk)) {
+                break;
+            }
+            i += 8;
         }
-    };
-);
+        for &b in &src[i..] {
+            if STR_SAFE[b as usize] == 0 {
+                break;
+            }
+            i += 1;
+        }
+        if i >= lim {
+            return Err(EE::SyntaxError);
+        }
+        match src[i] {
+            b'"' => return Ok((i + 1, false)),
+            b'\\' => i = decode_hcl_escape(src, i)?.1,
+            b @ (b'$' | b'%') if i + 2 < lim && src[i + 1] == b && src[i + 2] == b'{' => i += 3,
+            b'$' | b'%' if i + 1 < lim && src[i + 1] == b'{' => {
+                let (e, _, ht) = run_str_scan(src, i, StrFrame::Quoted(false, lim), max_d, budget)?;
+                return Ok((e, ht));
+            }
+            b'$' | b'%' => i += 1,
+            _ => return Err(EE::SyntaxError),
+        }
+    }
+    Err(EE::SyntaxError)
+}
+
+/// Iteratively scans an HCL2 heredoc starting at `src[start]`, returning `(close_hi, indented, has_tpl)`.
+pub(crate) fn scan_hcl_heredoc_budgeted(
+    src: &[u8],
+    start: usize,
+    max_d: usize,
+    budget: &mut usize,
+) -> Result<(usize, bool, bool), EE> {
+    let frame = open_heredoc_frame(src, start, src.len(), budget)?;
+    run_str_scan(src, start, frame, max_d, budget)
+}
+
+/// Iteratively finds the closing `}` of a `${...}` / `%{...}` template starting just after `${` / `%{`.
+fn scan_hcl_template_close(
+    src: &[u8],
+    start: usize,
+    lim: usize,
+    max_d: usize,
+) -> Result<usize, EE> {
+    let mut budget = lim.saturating_sub(start).saturating_mul(4).max(64 * 1024);
+    scan_hcl_template_close_budgeted(src, start, lim, max_d, &mut budget)
+}
+
+/// Parses an HCL2 numeric literal (allowing leading zeros such as `08` or `-007`).
+pub(crate) fn parse_hcl_number(raw: &[u8]) -> Result<HclNumber, EE> {
+    let s = core::str::from_utf8(raw).map_err(|_| EE::SyntaxError)?;
+    if !s.contains(['.', 'e', 'E'])
+        && let Ok(v) = s.parse::<i64>()
+    {
+        return Ok(HclNumber::Int(v));
+    }
+    Ok(HclNumber::Float(
+        s.parse::<f64>().map_err(|_| EE::SyntaxError)?,
+    ))
+}
+
+/// Writes an HCL2 double-quoted plain string literal into `out`, escaping quotes, backslashes, controls, and `${`/`%{` when `escape_templates` is `true`.
+pub(crate) fn write_hcl_quoted_string(
+    s: &[u8],
+    ascii: bool,
+    escape_templates: bool,
+    out: &mut Vec<u8>,
+) {
+    out.push(b'"');
+    write_escaped_u_str(s, ascii, false, escape_templates, out);
+    out.push(b'"');
+}
+
+fn leading_ws(line: &str, lim: usize) -> (usize, usize, bool) {
+    let (mut c, mut b) = (0, 0);
+    for ch in line.chars() {
+        if !ch.is_whitespace() {
+            return (c, b, false);
+        } else if lim == 0 || c < lim {
+            b += ch.len_utf8();
+        }
+        c += 1;
+    }
+    (c, b, true)
+}
+
+/// Formats a primitive [`ValueSpec`] as an HCL2 CST token.
+pub(crate) fn format_hcl_scalar(val: &ValueSpec) -> Result<(TK, u8, Vec<u8>), EE> {
+    let mut out = Vec::new();
+    match val {
+        ValueSpec::Null => Ok((TK::NULL, 0, b"null".to_vec())),
+        ValueSpec::Bool(b) => Ok((
+            TK::BOOL,
+            0,
+            if *b {
+                b"true".as_slice()
+            } else {
+                b"false".as_slice()
+            }
+            .to_vec(),
+        )),
+        ValueSpec::Int(v) => {
+            write_i64_bytes(*v, &mut out);
+            Ok((TK::NUMBER, 0, out))
+        }
+        ValueSpec::Float(f) if f.is_finite() => {
+            write_f64_display_bytes(*f, &mut out);
+            Ok((TK::NUMBER, 0, out))
+        }
+        ValueSpec::Float(_) => Err(EE::UnspellableValue),
+        ValueSpec::String(s) => {
+            write_hcl_quoted_string(s.as_bytes(), false, true, &mut out);
+            Ok((TK::STRING, TF::DOUBLE_QUOTED, out))
+        }
+        _ => Err(EE::InvalidTarget),
+    }
+}
 
 const IDENT_CONT: [u8; 256] = {
     let (mut t, mut i) = ([0u8; 256], 0);
@@ -650,10 +750,6 @@ pub(crate) fn decode_hcl_heredoc_preserving_tpl(
     Ok(out)
 }
 
-fn write_hcl_lit(s: &[u8], ascii: bool, esc_tpl: bool, out: &mut Vec<u8>) {
-    write_escaped_u_str(s, ascii, false, esc_tpl, out);
-}
-
 /// Writes an HCL2 double-quoted string containing live `${...}` / `%{...}` templates, emitting
 /// balanced template spans verbatim (without escaping inner `"`) while preserving `$${` / `%%{`
 /// escapes and bounding unclosed template rescans to O(N).
@@ -710,7 +806,7 @@ pub(crate) fn write_hcl_template_string(s: &[u8], ascii: bool, out: &mut Vec<u8>
                 }
                 n += 1;
             }
-            write_hcl_lit(&s[i..n], ascii, false, out);
+            write_escaped_u_str(&s[i..n], ascii, false, false, out);
             i = n;
         }
     }

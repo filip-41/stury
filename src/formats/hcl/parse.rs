@@ -34,8 +34,6 @@ const ATTR_TAG: u32 = u32::MAX;
 
 macro_rules! fwd { ($($i:item)*) => { $($i)* }; }
 fwd! {
-    /// Parses an HCL2 document into a lossless [`CstTree`] with default [`HclLimits`].
-    pub fn parse_hcl_cst(src: SourceBuf) -> Result<CstTree, EditError> { parse_hcl_cst_with_limits(src, HclLimits::default()) }
     /// Validates raw UTF-8 bytes as HCL2 without allocating a CST.
     pub fn validate(src: &[u8]) -> Result<(), EditError> {
         validate_with_limits_offset(src, HclLimits::default()).map_err(|(e, _)| e)
@@ -884,7 +882,7 @@ fn emit_hcl_direct<'a>(
 }
 
 /// Parses an HCL2 document into a lossless [`CstTree`] enforcing `limits`.
-pub fn parse_hcl_cst_with_limits(src: SourceBuf, limits: HclLimits) -> Result<CstTree, EditError> {
+pub fn parse_hcl_cst(src: SourceBuf, limits: HclLimits) -> Result<CstTree, EditError> {
     parse_hcl_cst_with_limits_offset(src, limits).map_err(|(e, _)| e)
 }
 

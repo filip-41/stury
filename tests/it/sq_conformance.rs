@@ -11,9 +11,7 @@ use crate::common::FlagCancel;
 use crate::common::columnar::col_i64;
 use stury::host::{Clock, InlineExecutor, NeverCancel, NoopClock};
 use stury::lang::ModuleLoader;
-use stury::lang::sq::{
-    ShadowingPolicy, SqCompileOptions, SqErrorKind, compile_sq, compile_sq_with_options,
-};
+use stury::lang::sq::{SqCompileOptions, SqErrorKind, compile_sq};
 use stury::lang::sql::TableSchema;
 use stury::model::columnar::{LogicalType, OwnedBatch, ScalarValue};
 use stury::model::cst::FormatId;
@@ -184,7 +182,8 @@ fn expect_seq(src: &str, json: &str, want: &[&str]) {
 
 #[track_caller]
 fn expect_compile_err(src: &str, kind: SqErrorKind, substr: &str) {
-    let err = compile_sq(src).expect_err(&format!("expected compile error for `{src}`"));
+    let err = compile_sq(src, &SqCompileOptions::default())
+        .expect_err(&format!("expected compile error for `{src}`"));
     assert_eq!(
         err.kind, kind,
         "wrong error kind for `{src}`: got {:?} ({})",
@@ -432,14 +431,15 @@ fn three_way_equality_facts_and_view_identity() {
     ]);
 
     // `uses_facts` compiler analysis: `==` NEVER forces uses_facts; `.@`/`.&`/`same`/`is`/`with` DO!
-    assert!(!compile_sq("input.a == input.b").unwrap().uses_facts);
-    assert!(!compile_sq("input.a != input.b").unwrap().uses_facts);
-    assert!(compile_sq("input.a same input.b").unwrap().uses_facts);
-    assert!(compile_sq("input.a is input.b").unwrap().uses_facts);
-    assert!(compile_sq("input.a.@style").unwrap().uses_facts);
-    assert!(compile_sq("input.a.&id").unwrap().uses_facts);
+    let def = SqCompileOptions::default();
+    assert!(!compile_sq("input.a == input.b", &def).unwrap().uses_facts);
+    assert!(!compile_sq("input.a != input.b", &def).unwrap().uses_facts);
+    assert!(compile_sq("input.a same input.b", &def).unwrap().uses_facts);
+    assert!(compile_sq("input.a is input.b", &def).unwrap().uses_facts);
+    assert!(compile_sq("input.a.@style", &def).unwrap().uses_facts);
+    assert!(compile_sq("input.a.&id", &def).unwrap().uses_facts);
     assert!(
-        compile_sq("input.a with { @comment: 'x' }")
+        compile_sq("input.a with { @comment: 'x' }", &def)
             .unwrap()
             .uses_facts
     );
@@ -533,8 +533,9 @@ fn paths_slices_projections_and_sequence_categories() {
     ]);
 
     // Sequence-vs-value static rules
-    assert!(compile_sq("[input.users[*].email]").is_ok());
-    assert!(compile_sq("[1, ...input.users[*].email]").is_ok());
+    let def = SqCompileOptions::default();
+    assert!(compile_sq("[input.users[*].email]", &def).is_ok());
+    assert!(compile_sq("[1, ...input.users[*].email]", &def).is_ok());
     expect_compile_err_cases(&[
         ("[input.users[*].email, 1]", SqErrorKind::Semantic, ""),
         ("input.users[*].email + 'x'", SqErrorKind::Semantic, ""),
@@ -1089,20 +1090,30 @@ fn closed_shapes_typo_suggestions_and_runtime_validation() {
         "did you mean 'name'",
     );
     // Open shapes (`...`) and map types allow arbitrary fields
-    assert!(compile_sq("shape Open { name: string, ... } input: [Open]; input[0].nmae").is_ok());
-    assert!(compile_sq("input: { [string]: { a: int } }; input.anything.a").is_ok());
+    let def = SqCompileOptions::default();
+    assert!(
+        compile_sq(
+            "shape Open { name: string, ... } input: [Open]; input[0].nmae",
+            &def
+        )
+        .is_ok()
+    );
+    assert!(compile_sq("input: { [string]: { a: int } }; input.anything.a", &def).is_ok());
 
     // Recursive shape + union types + 30-deep diamond shape memoization
     assert!(
-        compile_sq("shape Node { val: int | string, next?: Node } input: Node; input.next?.val")
-            .is_ok()
+        compile_sq(
+            "shape Node { val: int | string, next?: Node } input: Node; input.next?.val",
+            &def
+        )
+        .is_ok()
     );
     let mut diamond = String::from("shape S0 { v: int } ");
     for i in 1..=30 {
         diamond.push_str(&format!("shape S{i} {{ a: S{}, b: S{} }} ", i - 1, i - 1));
     }
     diamond.push_str("input: S30; input.a.a");
-    assert!(compile_sq(&diamond).is_ok());
+    assert!(compile_sq(&diamond, &def).is_ok());
 
     // Runtime shape validation & typed let / typed def parameter checks
     expect_one(
@@ -1125,15 +1136,10 @@ fn closed_shapes_typo_suggestions_and_runtime_validation() {
         "[null,2]",
     );
 
-    // Shadowing policy enforcement
+    // Shadowing emits warnings by default.
     let opts_warn = SqCompileOptions::default();
-    let c = compile_sq_with_options("let lower = 1; lower", &opts_warn).expect("warn compiles");
+    let c = compile_sq("let lower = 1; lower", &opts_warn).expect("warn compiles");
     assert!(!c.warnings.is_empty());
-    let opts_enf = SqCompileOptions {
-        shadowing_policy: ShadowingPolicy::Enforce,
-        ..SqCompileOptions::default()
-    };
-    assert!(compile_sq_with_options("let lower = 1; lower", &opts_enf).is_err());
 }
 
 #[test]
@@ -1217,12 +1223,11 @@ fn namespaced_modules_and_security_checks() {
         loader: Some(&loader),
         ..SqCompileOptions::default()
     };
-    let cyc = compile_sq_with_options("import \"a\" as a; a.fa(1)", &c_opts).expect_err("cycle");
+    let cyc = compile_sq("import \"a\" as a; a.fa(1)", &c_opts).expect_err("cycle");
     assert_eq!(cyc.kind, SqErrorKind::Module);
 
     // Path traversal rejected
-    let trav =
-        compile_sq_with_options("import \"../secret\" as s; 1", &c_opts).expect_err("traversal");
+    let trav = compile_sq("import \"../secret\" as s; 1", &c_opts).expect_err("traversal");
     assert_eq!(trav.kind, SqErrorKind::Module);
 }
 
@@ -1245,8 +1250,8 @@ import "std/encode" as enc;
     b64_rt: enc.base64_decode('aGk='),
     hex: enc.hex_encode('AB'),
     hex_rt: enc.hex_decode('4142'),
-    url: enc.url_encode('a b'),
-    url_rt: enc.url_decode('a%20b')
+    url: enc.uri_encode('a b'),
+    url_rt: enc.uri_decode('a%20b')
 }
 "#,
         "null",
@@ -1287,7 +1292,7 @@ import "std/crypto" as crypto;
         r#"
 import "std/stats" as st;
 {
-    m: st.mean([1, 2, 3, 4]),
+    m: st.avg([1, 2, 3, 4]),
     med: st.median([1, 2, 3, 4, 5]),
     p50: st.percentile([10, 20, 30, 40], 0.5),
     frac: st.fractions([1, 3, 6]),
@@ -1365,7 +1370,7 @@ import "std/net" as net;
             "null",
             r#"{"a":1,"f":[1]}"#,
         ),
-        ("dedup([3, 1, 2, 1, 3, 4])", "null", "[3,1,2,4]"),
+        ("distinct([3, 1, 2, 1, 3, 4])", "null", "[3,1,2,4]"),
         (
             "from_members([for { key, value } in members(input) { yield { key: upper(key), value: value * 10 } }])",
             r#"{"b":1,"a":2}"#,
@@ -1465,7 +1470,7 @@ update {
         "update { set input.a = {}; set input.a.x = 1 }",
         "update { rename input.b -> a }",
         "update { drop input.tags[0]; insert 9 before input.tags[0] }",
-        "update { set input.b.@comment = 'x'; set input.b.@comment_head = 'y' }",
+        "update { set input.b.@comment = 'x'; set input.b.@comment = 'y' }",
     ] {
         assert!(
             eng.update_doc_sq(
@@ -1620,7 +1625,10 @@ fn bidirectional_embeds_relational_plan_and_budgets() {
 
         // Direct relational execution via `QueryEngine::query_sq`
         let rel = eng
-            .query_sq("for r in input { where r.amt >= 10; order by r.amt desc; yield { id: r.id, amt: r.amt } }")
+            .query_sq(
+                "for r in input { where r.amt >= 10; order by r.amt desc; yield { id: r.id, amt: r.amt } }",
+                &SqRunOptions::default(),
+            )
             .expect("relational query_sq");
         assert_eq!(rel.values.len(), 2);
         assert_eq!(scalar_to_json(&rel.values[0]), r#"{"id":2,"amt":25}"#);
@@ -1628,7 +1636,7 @@ fn bidirectional_embeds_relational_plan_and_budgets() {
 
         // `~sq{...}` inside SQL!
         let plan = eng
-            .compile_sql("SELECT id, ~sq{ 21 * 2 } AS answer FROM input ORDER BY id")
+            .compile_sql("SELECT id, ~sq{ 21 * 2 } AS answer FROM _ ORDER BY id")
             .expect("compile sql with ~sq");
         let sql_res = eng
             .execute(&plan, &InlineExecutor, &NeverCancel, &NoopClock)
@@ -1707,7 +1715,7 @@ fn sq_plan_vs_vm_parity_and_executor_forwarding() {
     let exec = CountingExec(std::sync::atomic::AtomicUsize::new(0));
     let opts = SqRunOptions::default().with_executor(&exec);
     let r2a = eng
-        .query_sq_with_options("for r in input { where present(r.val); yield r.id }", &opts)
+        .query_sq("for r in input { where present(r.val); yield r.id }", &opts)
         .expect("present(null) plan");
     assert!(r2a.used_relational_plan);
     assert_eq!(
@@ -1721,7 +1729,10 @@ fn sq_plan_vs_vm_parity_and_executor_forwarding() {
 
     // 2e. `order by ... desc` defaults to NULLS LAST in BOTH plan and VM.
     let r2e_plan = eng
-        .query_sq("for r in input { order by r.val desc; yield r.id }")
+        .query_sq(
+            "for r in input { order by r.val desc; yield r.id }",
+            &SqRunOptions::default(),
+        )
         .expect("order desc plan");
     assert!(r2e_plan.used_relational_plan);
     assert_eq!(
@@ -1739,7 +1750,10 @@ fn sq_plan_vs_vm_parity_and_executor_forwarding() {
     );
 
     // 2d. `for r in input.nonexistent` must NOT silently scan the primary table.
-    let r2d = eng.query_sq("for r in input.nonexistent { yield r.id }");
+    let r2d = eng.query_sq(
+        "for r in input.nonexistent { yield r.id }",
+        &SqRunOptions::default(),
+    );
     assert!(
         r2d.is_err(),
         "expected error on input.nonexistent, got {r2d:?}"
@@ -1774,7 +1788,10 @@ fn sq_plan_vs_vm_parity_and_executor_forwarding() {
         .with_primary(Arc::new(l_tbl))
         .with_table("rhs", Arc::new(r_tbl));
     let r2b = join_eng
-        .query_sq("for l in input { join r in sources.rhs on l.dept == r.dept; order by l.id; yield { lid: l.id, rid: r.id } }")
+        .query_sq(
+            "for l in input { join r in sources.rhs on l.dept == r.dept; order by l.id; yield { lid: l.id, rid: r.id } }",
+            &SqRunOptions::default(),
+        )
         .expect("null-eq join plan");
     assert!(r2b.used_relational_plan);
     assert_eq!(
@@ -1786,6 +1803,7 @@ fn sq_plan_vs_vm_parity_and_executor_forwarding() {
     let r2c = join_eng
         .query_sq(
             "for r in input { group by r.dept into g { let dept = 'OVERRIDE'; yield { dept: dept, n: count(g) } } }",
+            &SqRunOptions::default(),
         )
         .expect("group let override plan");
     assert!(r2c.used_relational_plan);
@@ -2020,9 +2038,9 @@ fn sq_shape_validation_limits_group_absent_and_module_visit() {
 
     // Builtin sync smoke tests (newly wired + standard math/string/cast).
     expect_one(
-        "{ c: clamp(15, 0, 10), cw: clean_whitespace(\"  a\\t\\n b  \"), sn: to_snake('HTTPServer'), kb: to_kebab('fooBar'), cm: to_camel('foo_bar'), ps: to_pascal('foo-bar'), pl: pad_left('7', 3, '0'), pr: pad_right('x', 3, '.'), tn: to_number('42'), tr: present(try_number('nope')), qs: parse_qs('a=1&b=2').b, pqs: parse_query_string('x=9').x, h: fnv1a64('abc') != 0, e0: exp(0), l1: log(1), s0: sin(0), c0: cos(0), t0: tan(0), l2: log2(8), l10: log10(100) }",
+        "{ c: clamp(15, 0, 10), cw: clean_whitespace(\"  a\\t\\n b  \"), sn: to_snake('HTTPServer'), kb: to_kebab('fooBar'), cm: to_camel('foo_bar'), ps: to_pascal('foo-bar'), pl: pad_left('7', 3, '0'), pr: pad_right('x', 3, '.'), tn: to_number('42'), tr: present(try_number('nope')), pq: parse_query('a=1&b=2').b, h: fnv1a64('abc') != 0, e0: exp(0), l1: log(1), s0: sin(0), c0: cos(0), t0: tan(0), l2: log2(8), l10: log10(100) }",
         "null",
-        r#"{"c":10,"cw":"a b","sn":"http_server","kb":"foo-bar","cm":"fooBar","ps":"FooBar","pl":"007","pr":"x..","tn":42,"tr":false,"qs":"2","pqs":"9","h":true,"e0":1,"l1":0,"s0":0,"c0":1,"t0":0,"l2":3,"l10":2}"#,
+        r#"{"c":10,"cw":"a b","sn":"http_server","kb":"foo-bar","cm":"fooBar","ps":"FooBar","pl":"007","pr":"x..","tn":42,"tr":false,"pq":"2","h":true,"e0":1,"l1":0,"s0":0,"c0":1,"t0":0,"l2":3,"l10":2}"#,
     );
 }
 
@@ -2037,11 +2055,17 @@ fn sq_scalar_yield_xml_loc_and_bom_utf16() {
     .expect("batch");
     let eng = QueryEngine::new().with_primary(Arc::new(tbl));
     let obj_c = eng
-        .compile_sq("for r in input { yield { value: r.val } }")
+        .compile_sq(
+            "for r in input { yield { value: r.val } }",
+            &SqCompileOptions::default(),
+        )
         .expect("compile obj yield");
     assert!(!obj_c.is_scalar_yield());
     let obj_res = eng
-        .query_sq("for r in input { yield { value: r.val } }")
+        .query_sq(
+            "for r in input { yield { value: r.val } }",
+            &SqRunOptions::default(),
+        )
         .expect("query obj yield");
     assert!(obj_res.used_relational_plan);
     assert_eq!(
@@ -2053,7 +2077,10 @@ fn sq_scalar_yield_xml_loc_and_bom_utf16() {
         vec![r#"{"value":10}"#, r#"{"value":20}"#]
     );
     let sc_c = eng
-        .compile_sq("for r in input { yield r.val }")
+        .compile_sq(
+            "for r in input { yield r.val }",
+            &SqCompileOptions::default(),
+        )
         .expect("compile scalar yield");
     assert!(sc_c.is_scalar_yield());
 
@@ -2083,7 +2110,9 @@ fn sq_scalar_yield_xml_loc_and_bom_utf16() {
     // UTF-8 BOM + UTF-16 LE BOM work in query_sq_doc, check_sq_doc, update_doc_sq
     // and pre-compiled `eval_compiled_sq_*` helpers.
     let bom_jsonc = b"\xEF\xBB\xBF// hi\n{\"a\": 1}\n";
-    let q_c = eng.compile_sq("input.a").expect("compile input.a");
+    let q_c = eng
+        .compile_sq("input.a", &SqCompileOptions::default())
+        .expect("compile input.a");
     let q_res = eng
         .eval_compiled_sq_doc(&q_c, bom_jsonc, FormatId::Jsonc, &SqRunOptions::default())
         .expect("bom jsonc query");
@@ -2231,7 +2260,9 @@ fn fast_json_check_surgical_update_and_line_tape_builtins() {
         };
         let line = br#"{"a":42,"arr":[1,2,3],"obj":{"x":1,"y":2}}"#;
         let run_on_line = |src: &str| -> String {
-            let compiled = eng.compile_sq(src).expect("compile sq");
+            let compiled = eng
+                .compile_sq(src, &SqCompileOptions::default())
+                .expect("compile sq");
             let prog = compiled.bytecode.as_ref().expect("bytecode");
             let mut store = VmStore::new(line);
             let input_h = QueryEngine::parse_json_line_into_tape(line, &mut store)
@@ -2284,9 +2315,13 @@ fn fast_json_check_surgical_update_and_line_tape_builtins() {
     assert_eq!(v_res.bytes, br#"{"org":"acme-v2","version":3,"flag":true}"#);
 
     // 5. `eval_compiled_sq_tape` evaluates directly against a borrowed `TreeTape`.
-    let tape = stury::formats::json::build(v_src).expect("json tape");
+    let tape = stury::formats::json::build(v_src, stury::formats::json::ParseOptions::default())
+        .expect("json tape");
     let c_tape = eng
-        .compile_sq("{ o: input.org, off: loc(input.version).offset, raw: raw(input.version) }")
+        .compile_sq(
+            "{ o: input.org, off: loc(input.version).offset, raw: raw(input.version) }",
+            &SqCompileOptions::default(),
+        )
         .expect("compile tape query");
     let t_res = eng
         .eval_compiled_sq_tape(

@@ -27,26 +27,13 @@ pub use edit::{
     AttrQuote, ByteSpan, HtmlChildSpec, HtmlCommitResult, HtmlEditError, HtmlEditor, HtmlInsertPos,
     HtmlNodeId,
 };
-#[doc(hidden)]
-pub use tokenizer::{TestHtmlToken, tokenize_for_test};
-pub use write::{HtmlWriter, write_html};
+pub use write::HtmlWriter;
 
 /// Default maximum element nesting depth enforced by [`parse_html`].
 pub(crate) const DEFAULT_HTML_MAX_DEPTH: usize = 512;
 
 /// Default maximum node count enforced by [`parse_html`].
 const DEFAULT_HTML_MAX_NODES: usize = 1_000_000;
-
-/// HTML5 specification compatibility mode.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum SpecMode {
-    /// WHATWG HTML Living Standard (2026): native `<?target data?>` processing instructions and
-    /// customizable `<select>`.
-    #[default]
-    Living2026,
-    /// Legacy `html5lib-tests` mode (`<?...>` as bogus comment and historical `in select` modes).
-    Html5LibLegacy,
-}
 
 /// Document quirks mode determined from the DOCTYPE per WHATWG §13.2.6.4.1.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -72,8 +59,6 @@ pub struct HtmlParseOptions {
     /// When `false`, deeper elements fold as siblings per browser DOM parsers while maintaining
     /// O(N) time.
     pub strict_depth: bool,
-    /// WHATWG Living Standard 2026 vs legacy `html5lib-tests` mode.
-    pub spec_mode: SpecMode,
     /// Whether scripting is treated as enabled (`<noscript>` parsed as rawtext).
     pub scripting: bool,
 }
@@ -85,7 +70,6 @@ impl Default for HtmlParseOptions {
             max_depth: DEFAULT_HTML_MAX_DEPTH,
             max_nodes: DEFAULT_HTML_MAX_NODES,
             strict_depth: true,
-            spec_mode: SpecMode::Living2026,
             scripting: false,
         }
     }
@@ -147,16 +131,9 @@ pub struct HtmlDocument<'src> {
     pub quirks_mode: QuirksMode,
 }
 
-/// Parses an HTML5 document into a preorder [`TreeTape`] and optional [`TreeFacts`] using
-/// default [`HtmlParseOptions`].
-pub fn parse_html(src: &[u8]) -> Result<(TreeTape<'_>, Option<TreeFacts>), HtmlError> {
-    let doc = parse_html_with_options(src, &HtmlParseOptions::default())?;
-    Ok((doc.tape, doc.facts))
-}
-
-/// Parses an HTML5 document with explicit [`HtmlParseOptions`], returning [`HtmlDocument`]
+/// Parses an HTML5 document with [`HtmlParseOptions`], returning [`HtmlDocument`]
 /// (including resolved [`QuirksMode`]).
-pub fn parse_html_with_options<'src>(
+pub fn parse_html<'src>(
     src: &'src [u8],
     opts: &HtmlParseOptions,
 ) -> Result<HtmlDocument<'src>, HtmlError> {
@@ -179,16 +156,6 @@ pub(crate) fn validate_html_with_options(
     Ok(())
 }
 
-/// Parses an HTML5 fragment in the context of `context_tag` in the HTML namespace (e.g.
-/// `"body"`, `"tbody"`, `"div"`), per WHATWG §13.4.
-pub fn parse_html_fragment<'src>(
-    src: &'src [u8],
-    context_tag: &str,
-    opts: &HtmlParseOptions,
-) -> Result<HtmlDocument<'src>, HtmlError> {
-    parse_html_fragment_in_namespace(src, Namespace::Html, context_tag, opts)
-}
-
 /// Parses an HTML5 fragment in the context of an element `(namespace, context_tag)` (e.g.
 /// `(Namespace::Html, "tbody")`, `(Namespace::Svg, "path")`, `(Namespace::MathMl, "mi")`),
 /// per WHATWG §13.4.
@@ -197,7 +164,7 @@ pub fn parse_html_fragment<'src>(
 /// namespaces ([`Namespace::Svg`], [`Namespace::MathMl`]), `context_tag` is matched
 /// case-sensitively per DOM/WHATWG (e.g. `"foreignObject"`, `"desc"`, `"title"`, `"mi"`,
 /// `"annotation-xml"`).
-pub fn parse_html_fragment_in_namespace<'src>(
+pub fn parse_html_fragment<'src>(
     src: &'src [u8],
     namespace: Namespace,
     context_tag: &str,

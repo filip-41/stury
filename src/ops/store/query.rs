@@ -19,7 +19,6 @@ use crate::lang::sql::TableSchema;
 use crate::model::columnar::{
     BATCH_SIZE, BudgetAccount, CmpOp, ColumnStats, DynamicFilterSlot, IndexStats, LogicalType,
     MorselSource, OwnedBatch, PredicateOp, ScalarValue, ScanPredicate, TableStats, VectorBatch,
-    apply_scan_predicates,
 };
 use crate::model::sketches::UltraLogLog;
 use crate::model::{SourceError, SourceErrorKind};
@@ -32,7 +31,7 @@ use super::db::{DbEngine, ReadTx, SearchFilterOp, bitmap_get, set_bitmap_bit};
 use super::manifest::StySegmentMeta;
 use super::sidx::{CandidateDocs, SearchOptions, TrigramQuery};
 use super::wire::encode_pk_scalar;
-use super::{CommitSeq, DbError, IndexDef, IndexId, IndexKind, TableDef, ensure};
+use super::{DbError, IndexDef, IndexId, IndexKind, TableDef, ensure};
 
 pub(crate) fn db_err_to_source(err: DbError) -> SourceError {
     match err {
@@ -69,20 +68,12 @@ fn resolve_projection(
     projection: Option<&[usize]>,
 ) -> Result<(Vec<usize>, TableSchema), EngineError> {
     let n = def.columns.len();
-    let cols: Vec<usize> = match projection {
-        Some(proj) => {
-            for &idx in proj {
-                if idx >= n {
-                    return Err(EngineError::ColumnOutOfBounds {
-                        index: idx,
-                        num_columns: n,
-                    });
-                }
-            }
-            proj.to_vec()
+    let cols = super::db::validate_proj_cols(n, projection).map_err(|index| {
+        EngineError::ColumnOutOfBounds {
+            index,
+            num_columns: n,
         }
-        None => (0..n).collect(),
-    };
+    })?;
     let schema = TableSchema::from_pairs(cols.iter().map(|&i| {
         (
             def.columns[i].name.clone(),
@@ -261,8 +252,8 @@ impl MorselSource<'static> for BitmapFilterMorselSource {
         cancel: &dyn CancelToken,
     ) -> Result<bool, SourceError> {
         while self.inner.next_batch(morsel, &mut st.inner, out, cancel)? {
-            let si = (out.batch_seq >> 24) as usize;
-            let sub = (out.batch_seq & 0xFF_FFFF) as usize;
+            let si = (out.batch_seq >> 32) as usize;
+            let sub = (out.batch_seq & 0xFFFF_FFFF) as usize;
             let base = self.meta.stripe_first_row(si).unwrap_or(0) as usize + sub * BATCH_SIZE;
             if self.has_any_excluded(base, out.raw_len) {
                 st.post.sel.clear();
@@ -275,7 +266,7 @@ impl MorselSource<'static> for BitmapFilterMorselSource {
                     continue;
                 }
                 if st.post.sel.len() < out.raw_len {
-                    out.apply_selection(st.post.sel.clone());
+                    out.apply_selection(core::mem::take(&mut st.post.sel));
                 }
             }
             if !st
@@ -387,20 +378,6 @@ impl DbTableSource {
             stats,
         })
     }
-
-    /// Returns the MVCC [`CommitSeq`] pinned by this source's snapshot.
-    #[inline]
-    #[must_use]
-    pub fn snapshot_seq(&self) -> CommitSeq {
-        self.tx.read_seq()
-    }
-
-    /// Returns the underlying catalog [`TableDef`].
-    #[inline]
-    #[must_use]
-    pub const fn table_def(&self) -> &TableDef {
-        &self.def
-    }
 }
 
 fn col_is_pk_sql_order_safe(ty: &LogicalType) -> bool {
@@ -413,20 +390,25 @@ fn encode_scalar_cmp_bytes(val: &ScalarValue) -> Option<Vec<u8>> {
     Some(b)
 }
 
-type BoundPair = (Option<(ScalarValue, bool)>, Option<(ScalarValue, bool)>);
+struct BoundEntry {
+    val: ScalarValue,
+    enc: Vec<u8>,
+    inc: bool,
+}
+type BoundPair = (Option<BoundEntry>, Option<BoundEntry>);
 
 fn tighten_bound(
-    slot: &mut Option<(ScalarValue, bool)>,
-    cand: ScalarValue,
+    slot: &mut Option<BoundEntry>,
+    val: ScalarValue,
     inc: bool,
     tighter: core::cmp::Ordering,
 ) -> Option<()> {
-    let cb = encode_scalar_cmp_bytes(&cand)?;
+    let enc = encode_scalar_cmp_bytes(&val)?;
     match slot {
-        None => *slot = Some((cand, inc)),
-        Some((cur, cur_inc)) => match cb.cmp(&encode_scalar_cmp_bytes(cur)?) {
-            ord if ord == tighter => *slot = Some((cand, inc)),
-            core::cmp::Ordering::Equal => *cur_inc = *cur_inc && inc,
+        None => *slot = Some(BoundEntry { val, enc, inc }),
+        Some(cur) => match enc.cmp(&cur.enc) {
+            ord if ord == tighter => *slot = Some(BoundEntry { val, enc, inc }),
+            core::cmp::Ordering::Equal => cur.inc = cur.inc && inc,
             _ => {}
         },
     }
@@ -434,23 +416,17 @@ fn tighten_bound(
 }
 
 fn is_contradictory_bounds(pair: &BoundPair) -> bool {
-    let (Some((lo, lo_inc)), Some((hi, hi_inc))) = pair else {
+    let (Some(lo), Some(hi)) = pair else {
         return false;
     };
-    let (Some(lb), Some(hb)) = (encode_scalar_cmp_bytes(lo), encode_scalar_cmp_bytes(hi)) else {
-        return false;
-    };
-    lb > hb || (lb == hb && (!*lo_inc || !*hi_inc))
+    lo.enc > hi.enc || (lo.enc == hi.enc && (!lo.inc || !hi.inc))
 }
 
 fn is_exact_eq_bound(pair: &BoundPair) -> Option<ScalarValue> {
-    let (Some((lo, true)), Some((hi, true))) = pair else {
+    let (Some(lo), Some(hi)) = pair else {
         return None;
     };
-    let (Some(lb), Some(hb)) = (encode_scalar_cmp_bytes(lo), encode_scalar_cmp_bytes(hi)) else {
-        return None;
-    };
-    (lb == hb).then(|| lo.clone())
+    (lo.inc && hi.inc && lo.enc == hi.enc).then(|| lo.val.clone())
 }
 
 enum IndexAccessPlan<'a> {
@@ -512,11 +488,11 @@ fn plan_for_key_cols<'a>(
     if let Some((lo_opt, hi_opt)) = bounds.get(&next_col)
         && (lo_opt.is_some() || hi_opt.is_some())
     {
-        let make_bound = |opt: &Option<(ScalarValue, bool)>| match opt {
-            Some((v, inc)) => {
+        let make_bound = |opt: &Option<BoundEntry>| match opt {
+            Some(entry) => {
                 let mut k = eq_vals.clone();
-                k.push(v.clone());
-                if *inc {
+                k.push(entry.val.clone());
+                if entry.inc {
                     Bound::Included(k)
                 } else {
                     Bound::Excluded(k)
@@ -783,6 +759,167 @@ impl DbTableSource {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn open_range_stream_source(
+        &self,
+        idx_name: Option<&str>,
+        lo: Bound<Vec<ScalarValue>>,
+        hi: Bound<Vec<ScalarValue>>,
+        proj_cols: &[usize],
+        predicates: &[ScanPredicate],
+        schema: TableSchema,
+        df: Option<Arc<DynamicFilterSlot>>,
+        bud: Option<Arc<dyn BudgetAccount>>,
+        stream_limit: Option<usize>,
+        exec: &dyn Executor,
+        cancel: &dyn CancelToken,
+    ) -> Result<Box<dyn DynMorselSource<'static>>, EngineError> {
+        match self
+            .tx
+            .open_range_stream(
+                &self.def.name,
+                idx_name,
+                lo.as_ref().map(Vec::as_slice),
+                hi.as_ref().map(Vec::as_slice),
+                proj_cols,
+                predicates.to_vec(),
+                df,
+                stream_limit,
+            )
+            .map_err(db_err_to_engine)?
+        {
+            Some(s) => Ok(Box::new(s)),
+            None => empty_source(schema, bud, exec, cancel),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_index_plan(
+        &self,
+        plan: IndexAccessPlan<'_>,
+        proj_cols: &[usize],
+        predicates: &[ScanPredicate],
+        out_schema: TableSchema,
+        dynamic_filter: Option<Arc<DynamicFilterSlot>>,
+        budget: Option<Arc<dyn BudgetAccount>>,
+        stream_limit: Option<usize>,
+        exec: &dyn Executor,
+        cancel: &dyn CancelToken,
+    ) -> Result<Box<dyn DynMorselSource<'static>>, EngineError> {
+        match plan {
+            IndexAccessPlan::Empty => empty_source(out_schema, budget, exec, cancel),
+            IndexAccessPlan::Exact { idx_name, vals } => {
+                let batches = self.fetch_lookup_batches(idx_name, &vals, proj_cols, &out_schema)?;
+                BatchTableSource::new(out_schema, batches).open_source(
+                    None,
+                    predicates,
+                    dynamic_filter,
+                    budget,
+                    exec,
+                    cancel,
+                )
+            }
+            IndexAccessPlan::InList { idx_name, vals } => {
+                let batches = self.lookup_index_keys_batch(idx_name, &vals, proj_cols, cancel)?;
+                BatchTableSource::new(out_schema, batches).open_source(
+                    None,
+                    predicates,
+                    dynamic_filter,
+                    budget,
+                    exec,
+                    cancel,
+                )
+            }
+            IndexAccessPlan::Range {
+                idx_name, lo, hi, ..
+            } => self.open_range_stream_source(
+                idx_name,
+                lo,
+                hi,
+                proj_cols,
+                predicates,
+                out_schema,
+                dynamic_filter,
+                budget,
+                stream_limit,
+                exec,
+                cancel,
+            ),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_sty_with_delta(
+        &self,
+        proj_cols: &[usize],
+        predicates: &[ScanPredicate],
+        out_schema: TableSchema,
+        dynamic_filter: Option<Arc<DynamicFilterSlot>>,
+        budget: Option<Arc<dyn BudgetAccount>>,
+        exec: &dyn Executor,
+        cancel: &dyn CancelToken,
+    ) -> Result<Box<dyn DynMorselSource<'static>>, EngineError> {
+        let mut plan = self
+            .tx
+            .collect_sty_delta(self.def.table_id, cancel)
+            .map_err(db_err_to_engine)?;
+        let mut sources: Vec<Box<dyn DynMorselSource<'static>>> =
+            Vec::with_capacity(self.segments.len() + 1);
+        for seg in &self.segments {
+            let extra = plan
+                .shadowed_by_seg
+                .remove(&seg.meta_entry.seg_id)
+                .unwrap_or_default();
+            let has_del = seg.meta_entry.deleted_bitmap.iter().any(|&b| b != 0);
+            if !has_del && extra.is_empty() {
+                sources.push(Box::new(seg.open_source(
+                    proj_cols.to_vec(),
+                    predicates.to_vec(),
+                    budget.clone(),
+                    dynamic_filter.clone(),
+                )?));
+            } else {
+                let mut excluded = seg.meta_entry.deleted_bitmap.clone();
+                for ord in extra {
+                    set_bitmap_bit(&mut excluded, ord as usize);
+                }
+                sources.push(Box::new(BitmapFilterMorselSource {
+                    inner: seg.open_source(proj_cols.to_vec(), Vec::new(), budget.clone(), None)?,
+                    meta: Arc::clone(&seg.sty_meta),
+                    excluded,
+                    predicates: predicates.to_vec(),
+                    dynamic_filter: dynamic_filter.clone(),
+                }));
+            }
+        }
+        if !plan.mem_live.is_empty() {
+            let mem_batches = self
+                .tx
+                .materialize_batches(&self.def, plan.mem_live, proj_cols, cancel)
+                .map_err(db_err_to_engine)?;
+            if !mem_batches.is_empty() {
+                sources.push(
+                    BatchTableSource::new(out_schema.clone(), mem_batches).open_source(
+                        None,
+                        predicates,
+                        dynamic_filter,
+                        budget,
+                        exec,
+                        cancel,
+                    )?,
+                );
+            }
+        }
+        match sources.len() {
+            0 => empty_source(out_schema, None, exec, cancel),
+            1 => Ok(sources.pop().unwrap()),
+            _ => Ok(Box::new(ConcatMorselSource::from_table_schema(
+                &out_schema,
+                sources,
+            ))),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn open_internal(
         &self,
         projection: Option<&[usize]>,
@@ -829,35 +966,6 @@ impl DbTableSource {
         } else {
             None
         };
-        let wrap_batches = |schema, batches, df, bud| {
-            BatchTableSource::new(schema, batches)
-                .open_source(None, predicates, df, bud, exec, cancel)
-        };
-        let open_range = |idx_name: Option<&str>,
-                          lo: Bound<Vec<ScalarValue>>,
-                          hi: Bound<Vec<ScalarValue>>,
-                          schema: TableSchema,
-                          df: Option<Arc<DynamicFilterSlot>>,
-                          bud: Option<Arc<dyn BudgetAccount>>|
-         -> Result<Box<dyn DynMorselSource<'static>>, EngineError> {
-            match self
-                .tx
-                .open_range_stream(
-                    &self.def.name,
-                    idx_name,
-                    lo.as_ref().map(Vec::as_slice),
-                    hi.as_ref().map(Vec::as_slice),
-                    &proj_cols,
-                    predicates.to_vec(),
-                    df,
-                    stream_limit,
-                )
-                .map_err(db_err_to_engine)?
-            {
-                Some(s) => Ok(Box::new(s)),
-                None => empty_source(schema, bud, exec, cancel),
-            }
-        };
         if let Some(plan) = idx_plan {
             let prefer_sty = matches!(self.clean_mode, CleanMode::SingleCleanSty(_))
                 && !predicates.is_empty()
@@ -870,22 +978,17 @@ impl DbTableSource {
                     }
                 );
             if !prefer_sty {
-                return match plan {
-                    IndexAccessPlan::Empty => empty_source(out_schema, budget, exec, cancel),
-                    IndexAccessPlan::Exact { idx_name, vals } => {
-                        let batches =
-                            self.fetch_lookup_batches(idx_name, &vals, &proj_cols, &out_schema)?;
-                        wrap_batches(out_schema, batches, dynamic_filter, budget)
-                    }
-                    IndexAccessPlan::InList { idx_name, vals } => {
-                        let batches =
-                            self.lookup_index_keys_batch(idx_name, &vals, &proj_cols, cancel)?;
-                        wrap_batches(out_schema, batches, dynamic_filter, budget)
-                    }
-                    IndexAccessPlan::Range {
-                        idx_name, lo, hi, ..
-                    } => open_range(idx_name, lo, hi, out_schema, dynamic_filter, budget),
-                };
+                return self.open_index_plan(
+                    plan,
+                    &proj_cols,
+                    predicates,
+                    out_schema,
+                    dynamic_filter,
+                    budget,
+                    stream_limit,
+                    exec,
+                    cancel,
+                );
             }
         }
         if matches!(self.clean_mode, CleanMode::SingleCleanSty(_))
@@ -911,7 +1014,14 @@ impl DbTableSource {
                                 cancel,
                             )
                             .map_err(db_err_to_engine)?;
-                        return wrap_batches(out_schema, batches, dynamic_filter, budget);
+                        return BatchTableSource::new(out_schema, batches).open_source(
+                            None,
+                            predicates,
+                            dynamic_filter,
+                            budget,
+                            exec,
+                            cancel,
+                        );
                     }
                     _ => {}
                 }
@@ -924,66 +1034,15 @@ impl DbTableSource {
             )?));
         }
         if self.clean_mode == CleanMode::StyWithDelta && text_filters.is_empty() {
-            let mut plan = self
-                .tx
-                .collect_sty_delta(self.def.table_id, cancel)
-                .map_err(db_err_to_engine)?;
-            let mut sources: Vec<Box<dyn DynMorselSource<'static>>> =
-                Vec::with_capacity(self.segments.len() + 1);
-            for seg in &self.segments {
-                let extra = plan
-                    .shadowed_by_seg
-                    .remove(&seg.meta_entry.seg_id)
-                    .unwrap_or_default();
-                let has_del = seg.meta_entry.deleted_bitmap.iter().any(|&b| b != 0);
-                if !has_del && extra.is_empty() {
-                    sources.push(Box::new(seg.open_source(
-                        proj_cols.clone(),
-                        predicates.to_vec(),
-                        budget.clone(),
-                        dynamic_filter.clone(),
-                    )?));
-                } else {
-                    let mut excluded = seg.meta_entry.deleted_bitmap.clone();
-                    for ord in extra {
-                        set_bitmap_bit(&mut excluded, ord as usize);
-                    }
-                    sources.push(Box::new(BitmapFilterMorselSource {
-                        inner: seg.open_source(
-                            proj_cols.clone(),
-                            Vec::new(),
-                            budget.clone(),
-                            None,
-                        )?,
-                        meta: Arc::clone(&seg.sty_meta),
-                        excluded,
-                        predicates: predicates.to_vec(),
-                        dynamic_filter: dynamic_filter.clone(),
-                    }));
-                }
-            }
-            if !plan.mem_live.is_empty() {
-                let mem_batches = self
-                    .tx
-                    .materialize_batches(&self.def, plan.mem_live, &proj_cols, cancel)
-                    .map_err(db_err_to_engine)?;
-                if !mem_batches.is_empty() {
-                    sources.push(wrap_batches(
-                        out_schema.clone(),
-                        mem_batches,
-                        dynamic_filter,
-                        budget,
-                    )?);
-                }
-            }
-            return match sources.len() {
-                0 => empty_source(out_schema, None, exec, cancel),
-                1 => Ok(sources.pop().unwrap()),
-                _ => Ok(Box::new(ConcatMorselSource::from_table_schema(
-                    &out_schema,
-                    sources,
-                ))),
-            };
+            return self.open_sty_with_delta(
+                &proj_cols,
+                predicates,
+                out_schema,
+                dynamic_filter,
+                budget,
+                exec,
+                cancel,
+            );
         }
         if self.clean_mode == CleanMode::ExactEmpty {
             return empty_source(out_schema, budget, exec, cancel);
@@ -993,15 +1052,27 @@ impl DbTableSource {
                 .tx
                 .scan_table_text_prefiltered(&self.def.name, &proj_cols, &text_filters, cancel)
                 .map_err(db_err_to_engine)?;
-            return wrap_batches(out_schema, b, dynamic_filter, budget);
+            return BatchTableSource::new(out_schema, b).open_source(
+                None,
+                predicates,
+                dynamic_filter,
+                budget,
+                exec,
+                cancel,
+            );
         }
-        open_range(
+        self.open_range_stream_source(
             None,
             Bound::Unbounded,
             Bound::Unbounded,
+            &proj_cols,
+            predicates,
             out_schema,
             dynamic_filter,
             budget,
+            stream_limit,
+            exec,
+            cancel,
         )
     }
 }
@@ -1023,18 +1094,34 @@ impl DbTableSource {
                 scan_cols.len() - 1
             });
         let extra_col = scan_cols.len() > proj_cols.len();
-        let pred = [ScanPredicate { col: pred_pos, op }];
-        let batches = self
+        let Some(src) = self
             .tx
-            .scan_table(&self.def.name, Some(&scan_cols), cancel)
-            .map_err(db_err_to_engine)?;
-        let (mut out, mut sel) = (Vec::new(), Vec::new());
-        for mut b in batches {
-            apply_scan_predicates(&pred, &mut b, &mut sel);
+            .open_range_stream(
+                &self.def.name,
+                None,
+                Bound::Unbounded,
+                Bound::Unbounded,
+                &scan_cols,
+                vec![ScanPredicate { col: pred_pos, op }],
+                None,
+                None,
+            )
+            .map_err(db_err_to_engine)?
+        else {
+            return Ok(Vec::new());
+        };
+        let mut cursor = src.new_cursor();
+        let mut out = Vec::new();
+        let mut batch = VectorBatch::dense(Vec::new(), 0, 0);
+        while cursor
+            .next_batch(&mut batch, cancel)
+            .map_err(EngineError::Source)?
+        {
+            let mut b = core::mem::replace(&mut batch, VectorBatch::dense(Vec::new(), 0, 0));
+            if extra_col {
+                b.columns.pop();
+            }
             if !b.is_empty() {
-                if extra_col {
-                    b.columns.pop();
-                }
                 out.push(b);
             }
         }
@@ -1178,19 +1265,7 @@ impl TableSource for DbTableSource {
     }
 }
 
-impl DbEngine {
-    /// Opens a [`DbTableSource`] for `name` pinned to a fresh Snapshot Isolation read transaction.
-    pub fn table_source(self: &Arc<Self>, name: &str) -> Result<DbTableSource, DbError> {
-        DbTableSource::new(Arc::clone(self), name)
-    }
-}
-
 impl ReadTx {
-    /// Opens a [`DbTableSource`] for `name` pinned to this read transaction's exact snapshot.
-    pub fn table_source(self: &Arc<Self>, name: &str) -> Result<DbTableSource, DbError> {
-        DbTableSource::from_read_tx(Arc::clone(self), name)
-    }
-
     /// Runs a ranked BM25F full-text search against `index_name` on `table` and wraps the hits
     /// as a [`BatchTableSource`] with schema `[...table_cols, _score: Float64]`.
     pub fn search_source(
@@ -1559,7 +1634,7 @@ mod tests {
         w.commit().unwrap();
         db.flush_and_checkpoint().unwrap();
 
-        let src = Arc::new(db.table_source("users").unwrap());
+        let src = Arc::new(DbTableSource::new(Arc::clone(&db), "users").unwrap());
         assert_eq!(src.exact_row_count(), Some(20));
         let stats = src.table_stats().unwrap();
         assert_eq!(
@@ -1583,7 +1658,9 @@ mod tests {
         );
         w2.commit().unwrap();
         assert_eq!(
-            db.table_source("users").unwrap().exact_row_count(),
+            DbTableSource::new(Arc::clone(&db), "users")
+                .unwrap()
+                .exact_row_count(),
             Some(20)
         );
 
@@ -1618,7 +1695,7 @@ mod tests {
         let tx = Arc::new(db.begin_read().unwrap());
         db.flush_and_checkpoint().unwrap();
 
-        let src = Arc::new(tx.table_source("users").unwrap());
+        let src = Arc::new(DbTableSource::from_read_tx(Arc::clone(&tx), "users").unwrap());
         assert_ne!(src.exact_row_count(), Some(0));
         let res = QueryEngine::new()
             .with_table("users", src)
@@ -1636,7 +1713,7 @@ mod tests {
         w.commit().unwrap();
 
         let probe = |tbl: &str, k: ScalarValue| {
-            let src = db.table_source(tbl).unwrap();
+            let src = DbTableSource::new(Arc::clone(&db), tbl).unwrap();
             let bs = src
                 .row_lookup()
                 .unwrap()
@@ -1743,7 +1820,7 @@ mod tests {
             if flushed {
                 db.flush_and_checkpoint().unwrap();
             }
-            let src = db.table_source("emp").unwrap();
+            let src = DbTableSource::new(Arc::clone(&db), "emp").unwrap();
             let stats = src.table_stats().unwrap();
             assert_eq!(stats.indexes.len(), 3);
             assert!(
@@ -2047,7 +2124,7 @@ mod tests {
         db.flush_and_checkpoint().unwrap();
 
         assert!(
-            db.table_source("flt_r")
+            DbTableSource::new(Arc::clone(&db), "flt_r")
                 .unwrap()
                 .table_stats()
                 .unwrap()
@@ -2275,7 +2352,9 @@ mod tests {
         w2.commit().unwrap();
 
         assert_eq!(
-            db.table_source("clean_t").unwrap().exact_row_count(),
+            DbTableSource::new(Arc::clone(&db), "clean_t")
+                .unwrap()
+                .exact_row_count(),
             Some(20)
         );
 
@@ -2283,12 +2362,14 @@ mod tests {
         w3.put("clean_t", vec![s_i64(21), s_str("c21")]).unwrap();
         w3.commit().unwrap();
         assert_eq!(
-            db.table_source("clean_t").unwrap().clean_mode,
+            DbTableSource::new(Arc::clone(&db), "clean_t")
+                .unwrap()
+                .clean_mode,
             CleanMode::StyWithDelta
         );
 
         db.flush_and_checkpoint().unwrap();
-        let vlog_src = db.table_source("vlog_t").unwrap();
+        let vlog_src = DbTableSource::new(Arc::clone(&db), "vlog_t").unwrap();
         assert_eq!(vlog_src.clean_mode, CleanMode::MvccMerged);
         assert_eq!(vlog_src.table_stats().unwrap().sorted_prefix, vec![0]);
 
@@ -2321,7 +2402,7 @@ mod tests {
         db.flush_and_checkpoint().unwrap();
 
         assert_eq!(
-            db.table_source("pk_t")
+            DbTableSource::new(Arc::clone(&db), "pk_t")
                 .unwrap()
                 .table_stats()
                 .unwrap()

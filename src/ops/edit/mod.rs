@@ -35,7 +35,6 @@ use alloc::vec::Vec;
 use crate::model::TreeTape;
 use crate::model::cst::driver::{CstEditDriver, DeleteOutcome, HoistedComment, MutationKind};
 use crate::model::cst::editor::{BatchEditor, TapeProvenance, TextEdit, apply_edits};
-use crate::model::cst::layout::ScalarEdit;
 use crate::model::cst::source::{SourceBuf, SourceEncoding};
 use crate::model::cst::tree::{ChildId, CstTree, NodeId, TokenId, TriviaPiece};
 use crate::model::cst::trivia::CommentPolicy;
@@ -48,7 +47,6 @@ pub use crate::model::cst::driver::{
 pub use crate::model::cst::layout::EditError;
 pub use path::{
     EditStep, EditTarget, OwnedStep, as_edit_steps, parse_json_pointer, with_owned_pointer_retry,
-    with_pointer_retry,
 };
 
 /// Resolves the active [`CstEditDriver`] for `format`.
@@ -61,19 +59,25 @@ pub(crate) fn driver_for_format(format: FormatId) -> Result<&'static dyn CstEdit
 fn write_tape_to_format(
     tape: &TreeTape<'_>,
     facts: Option<&TreeFacts>,
+    src_format: FormatId,
     target_format: FormatId,
 ) -> Result<(Vec<u8>, FactMask), EditError> {
+    #[cfg(any(feature = "fmt-yaml", feature = "fmt-xml"))]
+    if matches!(src_format, FormatId::Xml | FormatId::Yaml) && target_format == FormatId::Json {
+        let mut out = Vec::with_capacity(tape.src().len());
+        crate::model::cst::helpers::emit_tape_json(tape, &mut out)?;
+        let dropped = crate::model::write::present_facts_fast(tape, facts)
+            - FormatId::Json.caps().native_facts;
+        return Ok((out, dropped));
+    }
+    let _ = src_format;
     use crate::model::write::{WriteError, WriteOptions};
     let map_we = |e: WriteError| match e {
         WriteError::UnsupportedValue(_) => EditError::UnspellableValue,
         _ => EditError::InvalidTarget,
     };
-    let wfmt = match target_format {
-        FormatId::Jsonc | FormatId::Json5 => FormatId::Json,
-        other => other,
-    };
     let mut writer =
-        crate::formats::make_tree_writer(wfmt, WriteOptions::default()).map_err(map_we)?;
+        crate::formats::make_tree_writer(target_format, WriteOptions::default()).map_err(map_we)?;
     let mut out = Vec::new();
     let r1 = writer.write_tree(tape, facts, &mut out).map_err(map_we)?;
     let r2 = writer.finish(&mut out).map_err(map_we)?;
@@ -89,23 +93,13 @@ fn convert_tree_to_format(
     if tree.format().is_strict_subset_of(target_format) {
         return Ok((tree.render(), FactMask::NONE));
     }
-    match (tree.format(), target_format) {
-        #[cfg(feature = "fmt-json")]
-        (FormatId::Jsonc | FormatId::Json5, FormatId::Json) => {
-            return crate::formats::json::cst::convert_cst_to_strict_json(tree);
-        }
-        #[cfg(feature = "fmt-yaml")]
-        (FormatId::Yaml, FormatId::Json | FormatId::Jsonc | FormatId::Json5) => {
-            return crate::formats::yaml::cst::convert_yaml_to_json(tree);
-        }
-        #[cfg(feature = "fmt-xml")]
-        (FormatId::Xml, FormatId::Json) => {
-            return crate::formats::xml::cst::convert_xml_to_json(tree);
-        }
-        _ => {}
+    #[cfg(feature = "fmt-json")]
+    if matches!(tree.format(), FormatId::Jsonc | FormatId::Json5) && target_format == FormatId::Json
+    {
+        return crate::formats::json::cst::convert_cst_to_strict_json(tree);
     }
     let (tape, facts, _) = driver.project_tape(tree)?;
-    write_tape_to_format(&tape, facts.as_ref(), target_format)
+    write_tape_to_format(&tape, facts.as_ref(), tree.format(), target_format)
 }
 
 /// Single path-addressed mutation inside an atomic [`EditSession::apply_batch`] call.
@@ -238,7 +232,7 @@ impl ValueSpec {
                     ),
                     SV::Decimal128 { value, scale, .. } => {
                         let mut s = String::new();
-                        crate::model::write::format_decimal128(*value, *scale, &mut s);
+                        crate::model::write::write_decimal128_bytes(*value, *scale, &mut s);
                         TreeStep::Scalar(ValueSpec::Raw(s))
                     }
                     SV::Date32(d) => TreeStep::Scalar(ValueSpec::Int(i64::from(*d))),
@@ -246,13 +240,9 @@ impl ValueSpec {
                     SV::Float64(f) => TreeStep::Scalar(ValueSpec::Float(*f)),
                     SV::Utf8(s) => TreeStep::Scalar(ValueSpec::String(s.clone())),
                     SV::Binary(b) | SV::Variant(b) => {
-                        const HEX: &[u8; 16] = b"0123456789abcdef";
                         let mut s = String::with_capacity(2 + b.len() * 2);
                         s.push_str("0x");
-                        for &byte in b {
-                            s.push(HEX[(byte >> 4) as usize] as char);
-                            s.push(HEX[(byte & 15) as usize] as char);
-                        }
+                        crate::model::write::encode_hex_lower_sink(b, &mut s);
                         TreeStep::Scalar(ValueSpec::String(s))
                     }
                     SV::List(xs) => TreeStep::Arr(xs),
@@ -476,6 +466,10 @@ impl EditSession {
     pub fn tree(&self) -> &CstTree {
         &self.tree
     }
+
+    pub(crate) fn tree_mut(&mut self) -> &mut CstTree {
+        &mut self.tree
+    }
     /// Returns the session's [`FormatId`].
     #[inline]
     #[must_use]
@@ -576,8 +570,12 @@ impl EditSession {
     ) -> Result<(TreeTape<'_>, Option<TreeFacts>, Vec<TapeProvenance>), EditError> {
         #[cfg(feature = "fmt-html")]
         if let Some(ref hs) = self.html {
-            let (tape, facts) = crate::formats::html::parse_html(hs.editor.source())
-                .map_err(|_| EditError::SyntaxError)?;
+            let doc = crate::formats::html::parse_html(
+                hs.editor.source(),
+                &crate::formats::html::HtmlParseOptions::default(),
+            )
+            .map_err(|_| EditError::SyntaxError)?;
+            let (tape, facts) = (doc.tape, doc.facts);
             let prov = crate::formats::html::cst::build_html_tape_provenance(&tape, &self.tree);
             return Ok((tape, facts, prov));
         }
@@ -767,18 +765,6 @@ impl EditSession {
         /// Collapses a multiline container subtree into compact single-line flow layout.
         pub fn block_to_flow(&mut self, target: EditTarget<'_>) -> Result<(), EditError> {
             kind: MutationKind::LayoutConvert
-        }
-    }
-
-    /// Applies a [`ScalarEdit`] (`Logical` or `RawToken`) to the scalar at `target`.
-    pub fn set_scalar(
-        &mut self,
-        target: EditTarget<'_>,
-        edit: ScalarEdit<'_>,
-    ) -> Result<(), EditError> {
-        match edit {
-            ScalarEdit::Logical(s) => self.set(target, ValueSpec::String(String::from(s))),
-            ScalarEdit::RawToken(raw) => self.replace_raw(target, raw),
         }
     }
 
@@ -1535,6 +1521,7 @@ mod tests {
                     old_value: None,
                     value: crate::ops::diff::DiffValue::Bytes(vec![1, 2]),
                 }],
+                &crate::ops::diff::PatchOptions::default(),
             )
             .is_err()
         );

@@ -18,7 +18,6 @@ use stury::model::columnar::{BudgetAccount, ScalarValue};
 use stury::model::datetime::civil_from_days_i64;
 use stury::model::format::FormatId as F;
 use stury::model::write::WriteOptions;
-use stury::ops::query::QueryEngine;
 
 use super::RunExit;
 use super::args::{CliOptions, OutputFormat};
@@ -29,17 +28,17 @@ use super::follow::{
     CarryBuf, DEFAULT_MAX_CARRY_BYTES, DEFAULT_POLL_MS, FollowMode, TrackedFile,
     build_streaming_write_opts, compile_follow_query, emit_streaming_scalars,
 };
-use super::input::Res;
+use super::input::{Res, make_engine};
 use super::out::OutWriter;
 
 /// Maximum number of sliding panes (`--window / --every`).
 pub(crate) const MAX_PANES: usize = 360;
 
 /// Maximum number of consecutive empty catch-up windows emitted under `--emit-empty`.
-pub(crate) const MAX_EMPTY_CATCHUP: u64 = 10;
+const MAX_EMPTY_CATCHUP: u64 = 10;
 
 /// Minimum allowed `--every` interval (`1ms`).
-pub(crate) const MIN_EVERY_NS: u64 = 1_000_000;
+const MIN_EVERY_NS: u64 = 1_000_000;
 
 const NS_PER_US: u64 = 1_000;
 const NS_PER_MS: u64 = 1_000_000;
@@ -121,7 +120,7 @@ pub(crate) fn parse_duration_ns(raw: &str) -> Result<u64, String> {
 }
 
 /// Formats a Unix-epoch wall timestamp in nanoseconds as RFC 3339 UTC (`YYYY-MM-DDTHH:MM:SS.mmmZ`).
-pub(crate) fn format_rfc3339_utc(wall_ns: u64) -> String {
+fn format_rfc3339_utc(wall_ns: u64) -> String {
     let secs = wall_ns / NS_PER_SEC;
     let ms = (wall_ns % NS_PER_SEC) / NS_PER_MS;
     let days = (secs / 86_400) as i64;
@@ -136,7 +135,7 @@ pub(crate) fn format_rfc3339_utc(wall_ns: u64) -> String {
 /// Computes the clamped poll sleep duration in milliseconds so a long `--follow-poll-ms`
 /// never delays an imminent window tick.
 #[inline]
-pub(crate) fn clamp_sleep_ms(poll_ms: u64, remaining_ns: u64) -> u64 {
+fn clamp_sleep_ms(poll_ms: u64, remaining_ns: u64) -> u64 {
     poll_ms.min(remaining_ns.div_ceil(NS_PER_MS).max(1))
 }
 
@@ -180,24 +179,56 @@ impl Drop for WindowPane {
     }
 }
 
+struct WindowMemGuard {
+    pool: Option<BudgetPool>,
+    reserved: usize,
+}
+
+impl WindowMemGuard {
+    const fn empty() -> Self {
+        Self {
+            pool: None,
+            reserved: 0,
+        }
+    }
+
+    const fn new(pool: BudgetPool, reserved: usize) -> Self {
+        Self {
+            pool: Some(pool),
+            reserved,
+        }
+    }
+}
+
+impl Drop for WindowMemGuard {
+    fn drop(&mut self) {
+        if self.reserved > 0
+            && let Some(pool) = &self.pool
+        {
+            pool.release(self.reserved);
+            self.reserved = 0;
+        }
+    }
+}
+
 /// Snapshot emitted when a tumbling or sliding window closes.
-#[derive(Debug, Clone)]
-pub(crate) struct EmittedWindow {
-    pub(crate) start_wall_ns: u64,
-    pub(crate) end_wall_ns: u64,
-    pub(crate) records: Vec<ScalarValue>,
+struct EmittedWindow {
+    start_wall_ns: u64,
+    end_wall_ns: u64,
+    records: Vec<ScalarValue>,
+    _mem: WindowMemGuard,
 }
 
 /// Tick outcome from advancing the window clock.
-#[derive(Debug, Default)]
-pub(crate) struct AdvanceOutcome {
-    pub(crate) windows: Vec<EmittedWindow>,
-    pub(crate) skipped_empty: u64,
+#[derive(Default)]
+struct AdvanceOutcome {
+    windows: Vec<EmittedWindow>,
+    skipped_empty: u64,
 }
 
 /// Sliding/tumbling window buffer backed by [`BudgetPool`] with NTP rollback clamping and
 /// sleep-wake catch-up bounding.
-pub(crate) struct WindowState {
+struct WindowState {
     every_ns: u64,
     max_panes: usize,
     emit_empty: bool,
@@ -259,20 +290,43 @@ impl WindowState {
         self.panes.iter().map(|p| p.records.len()).sum()
     }
 
-    fn snapshot_current(&self, end_wall_ns: u64) -> EmittedWindow {
+    fn snapshot_current(&mut self, end_wall_ns: u64) -> Result<EmittedWindow, E> {
         let start_wall_ns = self
             .panes
             .front()
             .map_or(end_wall_ns, |p| p.start_wall_ns.min(end_wall_ns));
+        if self.max_panes == 1
+            && let Some(pane) = self.panes.front_mut()
+        {
+            let records = std::mem::take(&mut pane.records);
+            let reserved = std::mem::take(&mut pane.reserved);
+            return Ok(EmittedWindow {
+                start_wall_ns,
+                end_wall_ns,
+                records,
+                _mem: WindowMemGuard::new(self.pool.clone(), reserved),
+            });
+        }
+        let total_bytes = self
+            .panes
+            .iter()
+            .fold(0usize, |acc, p| acc.saturating_add(p.reserved));
+        if total_bytes > 0 && !self.pool.try_reserve(total_bytes) {
+            return Err(E::runtime(format!(
+                "stury: window snapshot exceeds --max-memory ({} bytes)",
+                self.max_memory
+            )));
+        }
         let mut records = Vec::with_capacity(self.total_records());
         for pane in &self.panes {
             records.extend(pane.records.iter().cloned());
         }
-        EmittedWindow {
+        Ok(EmittedWindow {
             start_wall_ns,
             end_wall_ns,
             records,
-        }
+            _mem: WindowMemGuard::new(self.pool.clone(), total_bytes),
+        })
     }
 
     fn rotate_pane(&mut self, wall_ns: u64) {
@@ -284,11 +338,11 @@ impl WindowState {
 
     /// Advances the scheduler to `clock.now_ns()`, closing the active window and handling idle
     /// sleep-wake catch-up gaps with `MAX_EMPTY_CATCHUP`.
-    pub(crate) fn advance(&mut self, clock: &dyn Clock) -> AdvanceOutcome {
+    fn advance(&mut self, clock: &dyn Clock) -> Result<AdvanceOutcome, E> {
         let now_mono = clock.now_ns();
         let mut out = AdvanceOutcome::default();
         if now_mono < self.next_emit_ns {
-            return out;
+            return Ok(out);
         }
         let now_wall = self.clamp_wall(clock.wall_ns());
         let ticks_due =
@@ -297,14 +351,14 @@ impl WindowState {
         // Close the pane that collected records before this tick.
         let first_count = self.total_records();
         if first_count > 0 || self.emit_empty {
-            out.windows.push(self.snapshot_current(now_wall));
+            out.windows.push(self.snapshot_current(now_wall)?);
         }
 
         let extra_ticks = ticks_due.saturating_sub(1);
         if extra_ticks == 0 {
             self.rotate_pane(now_wall);
             self.next_emit_ns = self.next_emit_ns.saturating_add(self.every_ns);
-            return out;
+            return Ok(out);
         }
 
         // Sleep-wake / idle gap: emit empty sliding catch-up ticks up to MAX_EMPTY_CATCHUP,
@@ -319,7 +373,7 @@ impl WindowState {
             self.rotate_pane(now_wall);
             if self.emit_empty {
                 if emit_budget > 0 {
-                    out.windows.push(self.snapshot_current(now_wall));
+                    out.windows.push(self.snapshot_current(now_wall)?);
                     emit_budget -= 1;
                 } else {
                     out.skipped_empty = out.skipped_empty.saturating_add(1);
@@ -337,6 +391,7 @@ impl WindowState {
                         start_wall_ns: now_wall,
                         end_wall_ns: now_wall,
                         records: Vec::new(),
+                        _mem: WindowMemGuard::empty(),
                     });
                 }
                 out.skipped_empty = out.skipped_empty.saturating_add(tail - tail_emit);
@@ -349,25 +404,25 @@ impl WindowState {
         self.next_emit_ns = self
             .next_emit_ns
             .saturating_add(ticks_due.saturating_mul(self.every_ns));
-        out
+        Ok(out)
     }
 
     /// Flushes the currently active window immediately if it contains any records (or if
     /// `--emit-empty` is set and `include_empty` is requested).
-    pub(crate) fn flush_final(
+    fn flush_final(
         &mut self,
         clock: &dyn Clock,
         include_empty: bool,
-    ) -> Option<EmittedWindow> {
+    ) -> Result<Option<EmittedWindow>, E> {
         let now_wall = self.clamp_wall(clock.wall_ns());
         let has_active = self.panes.back().is_some_and(|p| !p.records.is_empty());
         if !(has_active || (include_empty && self.total_records() == 0)) {
-            return None;
+            return Ok(None);
         }
-        let win = self.snapshot_current(now_wall);
+        let win = self.snapshot_current(now_wall)?;
         self.panes.clear();
         self.panes.push_back(WindowPane::new(now_wall, &self.pool));
-        Some(win)
+        Ok(Some(win))
     }
 }
 
@@ -474,10 +529,22 @@ fn attach_window_meta(
     }
 }
 
+fn ingest_record(
+    raw_rec: &[u8],
+    mode: FollowMode,
+    o: &CliOptions,
+    state: &mut WindowState,
+) -> Result<(), E> {
+    if let Some(sc) = parse_record_scalar(raw_rec, mode, o)? {
+        state.push_record(sc)?;
+    }
+    Ok(())
+}
+
 struct WindowEmitter<'a> {
     filter: &'a CompiledQuery,
     o: &'a CliOptions,
-    eng: &'a QueryEngine,
+    eng: &'a stury::ops::query::QueryEngine,
     eval_clock: &'a SystemClock,
     out_fmt: F,
     wo: WriteOptions,
@@ -489,7 +556,7 @@ impl<'a> WindowEmitter<'a> {
     fn new(
         filter: &'a CompiledQuery,
         o: &'a CliOptions,
-        eng: &'a QueryEngine,
+        eng: &'a stury::ops::query::QueryEngine,
         eval_clock: &'a SystemClock,
     ) -> Self {
         let (out_fmt, wo) = build_streaming_write_opts(o);
@@ -511,7 +578,7 @@ impl<'a> WindowEmitter<'a> {
         clock: &dyn Clock,
         out: &mut OutWriter,
     ) -> Result<Option<RunExit>, E> {
-        let adv = state.advance(clock);
+        let adv = state.advance(clock)?;
         report_skipped_empty(adv.skipped_empty);
         for win in adv.windows {
             if let Some(exit) = self.emit_window(win, cancel::token(), out)? {
@@ -528,7 +595,7 @@ impl<'a> WindowEmitter<'a> {
         include_empty: bool,
         out: &mut OutWriter,
     ) -> Res {
-        if let Some(win) = state.flush_final(clock, include_empty)
+        if let Some(win) = state.flush_final(clock, include_empty)?
             && let Some(exit) = self.emit_window(win, cancel::token(), out)?
         {
             return Ok(exit);
@@ -543,9 +610,14 @@ impl<'a> WindowEmitter<'a> {
         cancel_tok: &dyn CancelToken,
         out: &mut OutWriter,
     ) -> Result<Option<RunExit>, E> {
-        let (start_wall_ns, end_wall_ns, count) =
-            (win.start_wall_ns, win.end_wall_ns, win.records.len());
-        let input_scalar = ScalarValue::List(win.records);
+        let EmittedWindow {
+            start_wall_ns,
+            end_wall_ns,
+            records,
+            _mem: mem_guard,
+        } = win;
+        let count = records.len();
+        let input_scalar = ScalarValue::List(records);
         let inp = QueryInput {
             raw: &[],
             format: F::Ndjson,
@@ -553,14 +625,17 @@ impl<'a> WindowEmitter<'a> {
             ndjson_rows: None,
             raw_line: false,
         };
-        let vals = match eval_compiled_with_cancel(
+        let vals = eval_compiled_with_cancel(
             self.filter,
             inp,
             self.o,
             self.eng,
             self.eval_clock,
             cancel_tok,
-        ) {
+        );
+        drop(input_scalar);
+        drop(mem_guard);
+        let vals = match vals {
             Ok(v) => v,
             Err(EvalError::Cancelled) => return Err(cancel::cancelled_error()),
             Err(EvalError::Compile(m, _) | EvalError::Runtime(m)) => {
@@ -621,7 +696,7 @@ pub(crate) fn run_follow_window(o: &CliOptions) -> Res {
     let poll_ms = o.follow_poll_ms.unwrap_or(DEFAULT_POLL_MS);
     let max_memory = o.max_memory.unwrap_or(DEFAULT_MAX_CARRY_BYTES);
     let clock = SystemClock::new();
-    let eng = QueryEngine::new();
+    let eng = make_engine(o);
     let mut out = OutWriter::for_options(o)?;
     let mut state = WindowState::new(every_ns, window_ns, o.emit_empty, max_memory, &clock);
     let mut emitter = WindowEmitter::new(&filter, o, &eng, &clock);
@@ -629,7 +704,7 @@ pub(crate) fn run_follow_window(o: &CliOptions) -> Res {
     let use_stdin = o.files.is_empty() || (o.files.len() == 1 && o.files[0] == "-");
     let flush_on_cancel =
         |state: &mut WindowState, emitter: &mut WindowEmitter<'_>, out: &mut OutWriter| -> Res {
-            if let Some(win) = state.flush_final(&clock, false) {
+            if let Ok(Some(win)) = state.flush_final(&clock, false) {
                 let _ = emitter.emit_window(win, &NeverCancel, out);
             }
             let _ = out.flush_final();
@@ -650,17 +725,13 @@ pub(crate) fn run_follow_window(o: &CliOptions) -> Res {
                 Ok(StdinEvent::Bytes(chunk)) => {
                     carry.push_checked(&chunk, "<stdin>", max_memory)?;
                     while let Some((start, end)) = carry.next_record_range() {
-                        if let Some(sc) = parse_record_scalar(&carry.buf[start..end], mode, o)? {
-                            state.push_record(sc)?;
-                        }
+                        ingest_record(&carry.buf[start..end], mode, o, &mut state)?;
                     }
                     carry.compact();
                 }
                 Ok(StdinEvent::Eof) => {
-                    if let Some(tail) = carry.take_remaining()
-                        && let Some(sc) = parse_record_scalar(&tail, mode, o)?
-                    {
-                        state.push_record(sc)?;
+                    if let Some(tail) = carry.take_remaining() {
+                        ingest_record(&tail, mode, o, &mut state)?;
                     }
                     return emitter.flush_and_finish(&mut state, &clock, o.emit_empty, &mut out);
                 }
@@ -713,9 +784,7 @@ pub(crate) fn run_follow_window(o: &CliOptions) -> Res {
                 any_activity = true;
             }
             while let Some((start, end)) = tf.next_record_range() {
-                if let Some(sc) = parse_record_scalar(&tf.carry.buf[start..end], tf.mode, o)? {
-                    state.push_record(sc)?;
-                }
+                ingest_record(&tf.carry.buf[start..end], tf.mode, o, &mut state)?;
             }
             tf.compact_carry();
             if n == 0 && o.follow && (tf.check_truncate() || tf.check_rotate()) {
@@ -730,10 +799,8 @@ pub(crate) fn run_follow_window(o: &CliOptions) -> Res {
         if !any_activity {
             if !o.follow {
                 for tf in &mut tracked {
-                    if let Some(tail) = tf.take_remaining()
-                        && let Some(sc) = parse_record_scalar(&tail, tf.mode, o)?
-                    {
-                        state.push_record(sc)?;
+                    if let Some(tail) = tf.take_remaining() {
+                        ingest_record(&tail, tf.mode, o, &mut state)?;
                     }
                 }
                 return emitter.flush_and_finish(&mut state, &clock, o.emit_empty, &mut out);
@@ -829,16 +896,16 @@ mod tests {
         let mut st = WindowState::new(5 * NS_PER_SEC, 15 * NS_PER_SEC, false, 1024 * 1024, &clock);
 
         st.push_record(ScalarValue::Int64(1)).unwrap();
-        assert!(st.advance(&clock).windows.is_empty());
+        assert!(st.advance(&clock).unwrap().windows.is_empty());
 
         clock.advance_ms(5_000);
-        let a1 = st.advance(&clock);
+        let a1 = st.advance(&clock).unwrap();
         assert_eq!(a1.windows.len(), 1);
         assert_eq!(a1.windows[0].records, vec![ScalarValue::Int64(1)]);
 
         st.push_record(ScalarValue::Int64(2)).unwrap();
         clock.advance_ms(5_000);
-        let a2 = st.advance(&clock);
+        let a2 = st.advance(&clock).unwrap();
         assert_eq!(a2.windows.len(), 1);
         assert_eq!(
             a2.windows[0].records,
@@ -847,7 +914,7 @@ mod tests {
 
         st.push_record(ScalarValue::Int64(3)).unwrap();
         clock.advance_ms(5_000);
-        let a3 = st.advance(&clock);
+        let a3 = st.advance(&clock).unwrap();
         assert_eq!(
             a3.windows[0].records,
             vec![
@@ -860,7 +927,7 @@ mod tests {
         // Pane containing `1` drops out after pushing pane 4.
         st.push_record(ScalarValue::Int64(4)).unwrap();
         clock.advance_ms(5_000);
-        let a4 = st.advance(&clock);
+        let a4 = st.advance(&clock).unwrap();
         assert_eq!(
             a4.windows[0].records,
             vec![
@@ -880,14 +947,14 @@ mod tests {
         st.push_record(ScalarValue::Int64(1)).unwrap();
         // Jump 15s (3 ticks due, extra_ticks = 2 <= max_panes = 3).
         clock.advance_ms(15_000);
-        let gap = st.advance(&clock);
+        let gap = st.advance(&clock).unwrap();
         assert_eq!(gap.windows.len(), 1);
         assert_eq!(gap.windows[0].records, vec![ScalarValue::Int64(1)]);
 
         // A new record after the gap belongs to tick 4; pane containing `1` must have expired.
         st.push_record(ScalarValue::Int64(2)).unwrap();
         clock.advance_ms(5_000);
-        let next = st.advance(&clock);
+        let next = st.advance(&clock).unwrap();
         assert_eq!(next.windows.len(), 1);
         assert_eq!(next.windows[0].records, vec![ScalarValue::Int64(2)]);
     }
@@ -903,7 +970,7 @@ mod tests {
         // Simulate NTP jumping wall clock backwards by 1 hour.
         clock.set_wall_ns(base_wall.saturating_sub(3_600 * NS_PER_SEC));
 
-        let adv = st.advance(&clock);
+        let adv = st.advance(&clock).unwrap();
         assert_eq!(adv.windows.len() as u64, MAX_EMPTY_CATCHUP);
         assert_eq!(adv.skipped_empty, 15);
         assert_eq!(adv.windows[0].records, vec![ScalarValue::Int64(42)]);
@@ -919,6 +986,22 @@ mod tests {
         let mut st = WindowState::new(NS_PER_SEC, NS_PER_SEC, false, 64, &clock);
         let big = ScalarValue::Utf8("x".repeat(200));
         assert!(st.push_record(big).is_err());
+
+        // Sliding window snapshot must also respect the pool limit.
+        let c2 = VirtualClock::new(0);
+        let mut sliding = WindowState::new(NS_PER_SEC, 2 * NS_PER_SEC, false, 128, &c2);
+        let rec = ScalarValue::Utf8("y".repeat(40));
+        sliding.push_record(rec).unwrap();
+        c2.advance_ms(1_000);
+        assert!(sliding.advance(&c2).is_err());
+
+        // Tumbling window moves records without double-charging the pool.
+        let c3 = VirtualClock::new(0);
+        let mut tumbling = WindowState::new(NS_PER_SEC, NS_PER_SEC, false, 128, &c3);
+        let rec3 = ScalarValue::Utf8("z".repeat(40));
+        tumbling.push_record(rec3).unwrap();
+        c3.advance_ms(1_000);
+        assert_eq!(tumbling.advance(&c3).unwrap().windows.len(), 1);
     }
 
     #[test]
@@ -944,7 +1027,7 @@ mod tests {
             Ok(f) => f,
             Err(_) => panic!("compile_query failed"),
         };
-        let eng = QueryEngine::new();
+        let eng = make_engine(&o);
         let eval_clock = SystemClock::new();
         let mut out = OutWriter::for_options(&o).unwrap();
         let mut emitter = WindowEmitter::new(&filter, &o, &eng, &eval_clock);
@@ -952,6 +1035,7 @@ mod tests {
             start_wall_ns: 0,
             end_wall_ns: NS_PER_SEC,
             records: vec![ScalarValue::Int64(7)],
+            _mem: WindowMemGuard::empty(),
         };
         assert!(
             emitter

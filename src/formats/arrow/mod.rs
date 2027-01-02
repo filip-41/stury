@@ -26,7 +26,7 @@ pub use read::{
 };
 #[doc(hidden)]
 pub use read::{ArrowMorsel, ArrowWorkerState};
-pub use write::{ArrowBatchWriter, ArrowWriteOptions, write_arrow_file, write_arrow_stream};
+pub use write::{ArrowBatchWriter, ArrowWriteOptions, write_arrow};
 
 /// Arrow IPC File leading/trailing magic bytes (`"ARROW1"`).
 pub(crate) const ARROW_MAGIC: &[u8; 6] = b"ARROW1";
@@ -210,13 +210,6 @@ pub struct ArrowField {
 }
 
 impl ArrowField {
-    /// Maps this Arrow field to stury's columnar [`LogicalType`].
-    #[must_use]
-    pub fn logical_type(&self) -> LogicalType {
-        let base = self.data_type.logical_type();
-        self.wrap_dict_logical_type(base)
-    }
-
     /// Maps this Arrow field to stury's columnar [`LogicalType`], interning any named timestamp
     /// timezones into `tzs` (`0` = naive, `1` = `"UTC"`, `>= 2` = index in `tzs`).
     #[must_use]
@@ -244,19 +237,11 @@ impl ArrowField {
 }
 
 impl ArrowType {
-    /// Maps this [`ArrowType`] to stury's columnar [`LogicalType`] (mapping any non-empty
-    /// timezone string to `tz_id = 1`; use [`Self::logical_type_with_tz`] to preserve named
-    /// timezones).
-    #[must_use]
-    pub fn logical_type(&self) -> LogicalType {
-        self.map_logical_type(&mut |tz| u16::from(tz.is_some_and(|s| !s.is_empty())))
-    }
-
     /// Maps this [`ArrowType`] to stury's columnar [`LogicalType`], interning named timestamp
     /// timezones into `tzs` (`0` = naive, `1` = `"UTC"`, `>= 2` = custom zone index).
     #[must_use]
     pub fn logical_type_with_tz(&self, tzs: &mut TimezoneTable) -> LogicalType {
-        self.map_logical_type(&mut |tz| tzs.intern(tz))
+        self.map_logical_type(&mut |tz| tzs.try_intern(tz).unwrap_or(TimezoneTable::UTC))
     }
 
     #[must_use]

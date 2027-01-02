@@ -10,7 +10,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 /// RocksDB / LevelDB / Snappy CRC-32C masking additive constant.
-pub const CRC32C_MASK_DELTA: u32 = 0xA282_EAD8;
+pub(crate) const CRC32C_MASK_DELTA: u32 = 0xA282_EAD8;
 
 /// Masks a raw Castagnoli CRC-32C checksum using the RocksDB framing formula.
 #[inline]
@@ -29,15 +29,18 @@ pub const fn unmask_crc32c(masked: u32) -> u32 {
 /// Verifies that `crc_fn(data)` matches the RocksDB-masked CRC-32C checksum `expected`.
 #[inline]
 #[must_use]
-pub fn verify_masked_crc(data: &[u8], expected: u32, crc_fn: impl FnOnce(&[u8]) -> u32) -> bool {
-    let raw = crc_fn(data);
-    raw == unmask_crc32c(expected) && mask_crc32c(raw) == expected
+pub(crate) fn verify_masked_crc(
+    data: &[u8],
+    expected: u32,
+    crc_fn: impl FnOnce(&[u8]) -> u32,
+) -> bool {
+    crc_fn(data) == unmask_crc32c(expected)
 }
 
 /// Rounds `len` up to the next multiple of non-zero `align`, returning `None` on overflow or `align == 0`.
 #[inline]
 #[must_use]
-pub const fn align_up(len: usize, align: usize) -> Option<usize> {
+pub(crate) const fn align_up(len: usize, align: usize) -> Option<usize> {
     if align == 0 {
         return None;
     }
@@ -51,7 +54,7 @@ pub const fn align_up(len: usize, align: usize) -> Option<usize> {
 
 /// Zero-pads `buf` so `buf.len()` becomes a multiple of `align`, returning `oom` on allocation failure.
 #[inline]
-pub fn pad_to_align<E>(buf: &mut Vec<u8>, align: usize, oom: E) -> Result<(), E> {
+pub(crate) fn pad_to_align<E>(buf: &mut Vec<u8>, align: usize, oom: E) -> Result<(), E> {
     let Some(target) = align_up(buf.len(), align) else {
         return Err(oom);
     };
@@ -66,13 +69,12 @@ pub fn pad_to_align<E>(buf: &mut Vec<u8>, align: usize, oom: E) -> Result<(), E>
 /// Returns `true` when every byte in `bytes` is `0x00`.
 #[inline]
 #[must_use]
-pub fn check_all_zero(bytes: &[u8]) -> bool {
+pub(crate) fn check_all_zero(bytes: &[u8]) -> bool {
     bytes.iter().all(|&b| b == 0)
 }
 
 /// Formats 16 big-endian UUID bytes as lowercase RFC 4122 (`8-4-4-4-12`), preserving unsigned
 /// 16-byte lexicographic order.
-#[allow(dead_code)]
 #[inline]
 pub(crate) fn format_uuid_rfc4122(raw: &[u8; 16], out: &mut [u8; 36]) {
     const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -90,7 +92,7 @@ pub(crate) fn format_uuid_rfc4122(raw: &[u8; 16], out: &mut [u8; 36]) {
 
 /// Generic bounds-checked little-endian slice cursor mapping errors via `fn(&'static str) -> E`.
 #[derive(Debug)]
-pub struct LeCursor<'a, E = ()> {
+pub(crate) struct LeCursor<'a, E = ()> {
     buf: &'a [u8],
     mk_err: fn(&'static str) -> E,
 }
@@ -108,7 +110,7 @@ impl<'a> LeCursor<'a, ()> {
     /// Creates a lightweight cursor over `buf` whose error type is `()`.
     #[inline(always)]
     #[must_use]
-    pub const fn slice_only(buf: &'a [u8]) -> Self {
+    pub(crate) const fn slice_only(buf: &'a [u8]) -> Self {
         Self {
             buf,
             mk_err: |_| (),
@@ -121,7 +123,7 @@ macro_rules! le_readers {
         $(
             /// Reads a little-endian primitive integer or float from the cursor.
             #[inline(always)]
-            pub fn $name(&mut self, ctx: &'static str) -> Result<$ty, E> {
+            pub(crate) fn $name(&mut self, ctx: &'static str) -> Result<$ty, E> {
                 Ok(<$ty>::from_le_bytes(self.array::<$n>(ctx)?))
             }
         )+
@@ -132,41 +134,41 @@ impl<'a, E> LeCursor<'a, E> {
     /// Creates a new [`LeCursor`] over `buf` using `mk_err` to construct bounds/format errors.
     #[inline(always)]
     #[must_use]
-    pub const fn new(buf: &'a [u8], mk_err: fn(&'static str) -> E) -> Self {
+    pub(crate) const fn new(buf: &'a [u8], mk_err: fn(&'static str) -> E) -> Self {
         Self { buf, mk_err }
     }
 
     /// Constructs a cursor error for `ctx` via the configured error constructor.
     #[inline(always)]
     #[must_use]
-    pub fn err(&self, ctx: &'static str) -> E {
+    pub(crate) fn err(&self, ctx: &'static str) -> E {
         (self.mk_err)(ctx)
     }
 
     /// Returns the number of unread bytes remaining.
     #[inline(always)]
     #[must_use]
-    pub const fn remaining(&self) -> usize {
+    pub(crate) const fn remaining(&self) -> usize {
         self.buf.len()
     }
 
     /// Returns `true` when zero bytes remain.
     #[inline(always)]
     #[must_use]
-    pub const fn is_empty(&self) -> bool {
+    pub(crate) const fn is_empty(&self) -> bool {
         self.buf.is_empty()
     }
 
     /// Returns the unread tail slice without advancing.
     #[inline(always)]
     #[must_use]
-    pub const fn as_slice(&self) -> &'a [u8] {
+    pub(crate) const fn as_slice(&self) -> &'a [u8] {
         self.buf
     }
 
     /// Consumes and returns the next `len` bytes.
     #[inline(always)]
-    pub fn slice(&mut self, len: usize, ctx: &'static str) -> Result<&'a [u8], E> {
+    pub(crate) fn slice(&mut self, len: usize, ctx: &'static str) -> Result<&'a [u8], E> {
         let (head, tail) = self
             .buf
             .split_at_checked(len)
@@ -177,20 +179,20 @@ impl<'a, E> LeCursor<'a, E> {
 
     /// Advances past `len` bytes without returning them.
     #[inline(always)]
-    pub fn skip(&mut self, len: usize, ctx: &'static str) -> Result<(), E> {
+    pub(crate) fn skip(&mut self, len: usize, ctx: &'static str) -> Result<(), E> {
         let _ = self.slice(len, ctx)?;
         Ok(())
     }
 
     /// Consumes a fixed-size `[u8; N]` array from the cursor.
     #[inline(always)]
-    pub fn array<const N: usize>(&mut self, ctx: &'static str) -> Result<[u8; N], E> {
+    pub(crate) fn array<const N: usize>(&mut self, ctx: &'static str) -> Result<[u8; N], E> {
         Ok(self.slice(N, ctx)?.as_chunks::<N>().0[0])
     }
 
     /// Reads a single byte.
     #[inline(always)]
-    pub fn u8(&mut self, ctx: &'static str) -> Result<u8, E> {
+    pub(crate) fn u8(&mut self, ctx: &'static str) -> Result<u8, E> {
         Ok(self.array::<1>(ctx)?[0])
     }
 
@@ -208,7 +210,7 @@ impl<'a, E> LeCursor<'a, E> {
 
     /// Consumes `len` bytes and verifies that every byte is `0x00`.
     #[inline]
-    pub fn check_zeros(&mut self, len: usize, ctx: &'static str) -> Result<(), E> {
+    pub(crate) fn check_zeros(&mut self, len: usize, ctx: &'static str) -> Result<(), E> {
         if check_all_zero(self.slice(len, ctx)?) {
             Ok(())
         } else {
@@ -218,7 +220,7 @@ impl<'a, E> LeCursor<'a, E> {
 
     /// Reads a `u16`-prefixed (`wide == false`) or `u32`-prefixed (`wide == true`) byte slice.
     #[inline]
-    pub fn len_bytes(&mut self, wide: bool, ctx: &'static str) -> Result<&'a [u8], E> {
+    pub(crate) fn len_bytes(&mut self, wide: bool, ctx: &'static str) -> Result<&'a [u8], E> {
         let n = if wide {
             usize::try_from(self.u32(ctx)?).map_err(|_| (self.mk_err)(ctx))?
         } else {
@@ -228,7 +230,7 @@ impl<'a, E> LeCursor<'a, E> {
     }
 
     /// Reads a length-prefixed UTF-8 string using fallible exact reservation.
-    pub fn str_len(&mut self, wide: bool, ctx: &'static str, oom: E) -> Result<String, E> {
+    pub(crate) fn str_len(&mut self, wide: bool, ctx: &'static str, oom: E) -> Result<String, E> {
         let s = core::str::from_utf8(self.len_bytes(wide, ctx)?).map_err(|_| (self.mk_err)(ctx))?;
         let mut out = String::new();
         out.try_reserve_exact(s.len()).map_err(|_| oom)?;
@@ -237,7 +239,7 @@ impl<'a, E> LeCursor<'a, E> {
     }
 
     /// Reads a length-prefixed byte vector using fallible exact reservation.
-    pub fn vec_len(&mut self, wide: bool, ctx: &'static str, oom: E) -> Result<Vec<u8>, E> {
+    pub(crate) fn vec_len(&mut self, wide: bool, ctx: &'static str, oom: E) -> Result<Vec<u8>, E> {
         let raw = self.len_bytes(wide, ctx)?;
         let mut out = Vec::new();
         out.try_reserve_exact(raw.len()).map_err(|_| oom)?;
@@ -247,13 +249,13 @@ impl<'a, E> LeCursor<'a, E> {
 
     /// Reads a `u16`-length-prefixed byte vector.
     #[inline]
-    pub fn vec_u16(&mut self, ctx: &'static str, oom: E) -> Result<Vec<u8>, E> {
+    pub(crate) fn vec_u16(&mut self, ctx: &'static str, oom: E) -> Result<Vec<u8>, E> {
         self.vec_len(false, ctx, oom)
     }
 
     /// Reads a `u32`-length-prefixed byte vector.
     #[inline]
-    pub fn vec_u32(&mut self, ctx: &'static str, oom: E) -> Result<Vec<u8>, E> {
+    pub(crate) fn vec_u32(&mut self, ctx: &'static str, oom: E) -> Result<Vec<u8>, E> {
         self.vec_len(true, ctx, oom)
     }
 }
@@ -266,7 +268,7 @@ const PB_MAX_FIELD_NUMBER: u32 = (1 << 29) - 1;
 /// Returns `None` on truncated input, more than 10 bytes, or overflow on the 10th byte (`> 1`).
 /// On success, advances `*pos` past the decoded varint.
 #[inline]
-pub fn read_uleb128(data: &[u8], pos: &mut usize) -> Option<u64> {
+pub(crate) fn read_uleb128(data: &[u8], pos: &mut usize) -> Option<u64> {
     let mut cur = *pos;
     let mut result = 0u64;
     let mut shift = 0u32;
@@ -288,7 +290,7 @@ pub fn read_uleb128(data: &[u8], pos: &mut usize) -> Option<u64> {
 
 /// Encodes `v` as an unsigned LEB128 varint and appends the bytes to `out`.
 #[inline]
-pub fn write_uleb128(out: &mut Vec<u8>, mut v: u64) {
+pub(crate) fn write_uleb128(out: &mut Vec<u8>, mut v: u64) {
     while v >= 0x80 {
         out.push((v as u8) | 0x80);
         v >>= 7;
@@ -299,42 +301,42 @@ pub fn write_uleb128(out: &mut Vec<u8>, mut v: u64) {
 /// ZigZag-encodes a signed 32-bit integer into an unsigned 32-bit integer.
 #[inline]
 #[must_use]
-pub const fn zigzag_encode_32(v: i32) -> u32 {
+pub(crate) const fn zigzag_encode_32(v: i32) -> u32 {
     ((v << 1) ^ (v >> 31)) as u32
 }
 
 /// ZigZag-decodes an unsigned 32-bit integer back into a signed 32-bit integer.
 #[inline]
 #[must_use]
-pub const fn zigzag_decode_32(v: u32) -> i32 {
+pub(crate) const fn zigzag_decode_32(v: u32) -> i32 {
     ((v >> 1) as i32) ^ -((v & 1) as i32)
 }
 
 /// ZigZag-encodes a signed 64-bit integer into an unsigned 64-bit integer.
 #[inline]
 #[must_use]
-pub const fn zigzag_encode_64(v: i64) -> u64 {
+pub(crate) const fn zigzag_encode_64(v: i64) -> u64 {
     ((v << 1) ^ (v >> 63)) as u64
 }
 
 /// ZigZag-decodes an unsigned 64-bit integer back into a signed 64-bit integer.
 #[inline]
 #[must_use]
-pub const fn zigzag_decode_64(v: u64) -> i64 {
+pub(crate) const fn zigzag_decode_64(v: u64) -> i64 {
     ((v >> 1) as i64) ^ -((v & 1) as i64)
 }
 
 /// ZigZag-encodes a signed 128-bit integer into an unsigned 128-bit integer.
 #[inline]
 #[must_use]
-pub const fn zigzag_encode_128(v: i128) -> u128 {
+pub(crate) const fn zigzag_encode_128(v: i128) -> u128 {
     ((v << 1) ^ (v >> 127)) as u128
 }
 
 /// ZigZag-decodes an unsigned 128-bit integer back into a signed 128-bit integer.
 #[inline]
 #[must_use]
-pub const fn zigzag_decode_128(v: u128) -> i128 {
+pub(crate) const fn zigzag_decode_128(v: u128) -> i128 {
     ((v >> 1) as i128) ^ -((v & 1) as i128)
 }
 
@@ -344,7 +346,7 @@ pub const fn zigzag_decode_128(v: u128) -> i128 {
 /// Returns `None` if `bytes` is empty or longer than 16 bytes.
 #[inline]
 #[must_use]
-pub fn decode_be_decimal_i128(bytes: &[u8]) -> Option<i128> {
+pub(crate) fn decode_be_decimal_i128(bytes: &[u8]) -> Option<i128> {
     if bytes.is_empty() || bytes.len() > 16 {
         return None;
     }
@@ -354,27 +356,9 @@ pub fn decode_be_decimal_i128(bytes: &[u8]) -> Option<i128> {
     Some(i128::from_be_bytes(buf))
 }
 
-/// Encodes `value` as minimal sign-extended big-endian two's-complement bytes (at least 1 byte)
-/// and appends them to `out` (Avro / Parquet `DECIMAL` representation).
-#[inline]
-pub fn encode_be_decimal_minimal(value: i128, out: &mut Vec<u8>) {
-    let be = value.to_be_bytes();
-    let mut start = 0usize;
-    while start < 15 {
-        let cur = be[start];
-        let next = be[start + 1];
-        if (cur == 0x00 && (next & 0x80) == 0) || (cur == 0xFF && (next & 0x80) != 0) {
-            start += 1;
-        } else {
-            break;
-        }
-    }
-    out.extend_from_slice(&be[start..]);
-}
-
 /// Minimal stateless bounds-checked cursor over a Protocol Buffers wire-format byte slice.
 #[derive(Debug, Clone, Copy)]
-pub struct PbWireCursor<'a> {
+pub(crate) struct PbWireCursor<'a> {
     data: &'a [u8],
     pos: usize,
 }
@@ -383,27 +367,27 @@ impl<'a> PbWireCursor<'a> {
     /// Creates a new cursor starting at byte `0` of `data`.
     #[inline]
     #[must_use]
-    pub const fn new(data: &'a [u8]) -> Self {
+    pub(crate) const fn new(data: &'a [u8]) -> Self {
         Self { data, pos: 0 }
     }
 
     /// Returns the current byte offset within the underlying slice.
     #[inline]
     #[must_use]
-    pub const fn pos(&self) -> usize {
+    pub(crate) const fn pos(&self) -> usize {
         self.pos
     }
 
     /// Returns `true` when the cursor has reached or passed the end of the slice.
     #[inline]
     #[must_use]
-    pub const fn is_eof(&self) -> bool {
+    pub(crate) const fn is_eof(&self) -> bool {
         self.pos >= self.data.len()
     }
 
     /// Reads an unsigned LEB128 varint (strictly at most 10 bytes, rejecting 64-bit overflow).
     #[inline]
-    pub fn read_varint(&mut self) -> Option<u64> {
+    pub(crate) fn read_varint(&mut self) -> Option<u64> {
         read_uleb128(self.data, &mut self.pos)
     }
 
@@ -411,7 +395,7 @@ impl<'a> PbWireCursor<'a> {
     ///
     /// Rejects wire types above `5` and field numbers outside `1..=536_870_911`.
     #[inline]
-    pub fn read_tag(&mut self) -> Option<(u32, u8)> {
+    pub(crate) fn read_tag(&mut self) -> Option<(u32, u8)> {
         let raw = self.read_varint()?;
         let wire_type = (raw & 0x07) as u8;
         if wire_type > 5 {
@@ -426,7 +410,7 @@ impl<'a> PbWireCursor<'a> {
 
     /// Reads a length-delimited byte slice (wire type `2`).
     #[inline]
-    pub fn read_len_bytes(&mut self) -> Option<&'a [u8]> {
+    pub(crate) fn read_len_bytes(&mut self) -> Option<&'a [u8]> {
         let len = usize::try_from(self.read_varint()?).ok()?;
         let end = self.pos.checked_add(len)?;
         let slice = self.data.get(self.pos..end)?;
@@ -436,7 +420,7 @@ impl<'a> PbWireCursor<'a> {
 
     /// Reads a little-endian 32-bit fixed value (wire type `5`).
     #[inline]
-    pub fn read_fixed32(&mut self) -> Option<u32> {
+    pub(crate) fn read_fixed32(&mut self) -> Option<u32> {
         let end = self.pos.checked_add(4)?;
         let bytes = self.data.get(self.pos..end)?;
         self.pos = end;
@@ -445,7 +429,7 @@ impl<'a> PbWireCursor<'a> {
 
     /// Reads a little-endian 64-bit fixed value (wire type `1`).
     #[inline]
-    pub fn read_fixed64(&mut self) -> Option<u64> {
+    pub(crate) fn read_fixed64(&mut self) -> Option<u64> {
         let end = self.pos.checked_add(8)?;
         let bytes = self.data.get(self.pos..end)?;
         self.pos = end;
@@ -470,7 +454,12 @@ impl<'a> PbWireCursor<'a> {
     ///
     /// For wire type `3` (start group), consumes through the matching end group tag (wire type `4`
     /// with the same `field_number`). Wire type `4` at top level returns `None`.
-    pub fn skip_field(&mut self, wire_type: u8, field_number: u32, max_depth: usize) -> Option<()> {
+    pub(crate) fn skip_field(
+        &mut self,
+        wire_type: u8,
+        field_number: u32,
+        max_depth: usize,
+    ) -> Option<()> {
         if wire_type != 3 {
             return self.skip_scalar(wire_type);
         }
@@ -584,36 +573,32 @@ mod tests {
     }
 
     #[test]
-    fn be_decimal_minimal_roundtrip_and_bounds() {
+    fn be_decimal_decode_bounds_and_sign_extension() {
         assert_eq!(decode_be_decimal_i128(&[]), None);
         assert_eq!(decode_be_decimal_i128(&[0u8; 17]), None);
-        for v in [
-            0i128,
-            1,
-            -1,
-            127,
-            128,
-            -128,
-            -129,
-            i64::MIN as i128,
-            i64::MAX as i128,
-            i128::MIN,
-            i128::MAX,
-        ] {
-            let mut out = Vec::new();
-            encode_be_decimal_minimal(v, &mut out);
-            assert!(!out.is_empty() && out.len() <= 16);
-            assert_eq!(decode_be_decimal_i128(&out), Some(v));
-        }
-        let mut z = Vec::new();
-        encode_be_decimal_minimal(0, &mut z);
-        assert_eq!(z, vec![0x00]);
-        let mut neg1 = Vec::new();
-        encode_be_decimal_minimal(-1, &mut neg1);
-        assert_eq!(neg1, vec![0xFF]);
-        let mut p128 = Vec::new();
-        encode_be_decimal_minimal(128, &mut p128);
-        assert_eq!(p128, vec![0x00, 0x80]);
+        assert_eq!(decode_be_decimal_i128(&[0x00]), Some(0));
+        assert_eq!(decode_be_decimal_i128(&[0x01]), Some(1));
+        assert_eq!(decode_be_decimal_i128(&[0xFF]), Some(-1));
+        assert_eq!(decode_be_decimal_i128(&[0x7F]), Some(127));
+        assert_eq!(decode_be_decimal_i128(&[0x00, 0x80]), Some(128));
+        assert_eq!(decode_be_decimal_i128(&[0x80]), Some(-128));
+        assert_eq!(decode_be_decimal_i128(&[0xFF, 0x7F]), Some(-129));
+        assert_eq!(
+            decode_be_decimal_i128(&i64::MIN.to_be_bytes()),
+            Some(i64::MIN as i128)
+        );
+        assert_eq!(
+            decode_be_decimal_i128(&i64::MAX.to_be_bytes()),
+            Some(i64::MAX as i128)
+        );
+        assert_eq!(
+            decode_be_decimal_i128(&i128::MIN.to_be_bytes()),
+            Some(i128::MIN)
+        );
+        assert_eq!(
+            decode_be_decimal_i128(&i128::MAX.to_be_bytes()),
+            Some(i128::MAX)
+        );
     }
 
     #[test]

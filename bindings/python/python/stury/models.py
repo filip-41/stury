@@ -443,25 +443,6 @@ def _local_scope_prefix(cls: type) -> str | None:
     return base_qn[: idx + len(marker)]
 
 
-def _caller_scope_prefix(code: Any) -> str | None:
-    co_qn = getattr(code, "co_qualname", None)
-    if isinstance(co_qn, str):
-        return f"{co_qn}.<locals>."
-    co_name = getattr(code, "co_name", None)
-    if isinstance(co_name, str):
-        # Python 3.9/3.10 lack `code.co_qualname`; leading "." marks suffix matching.
-        return f".{co_name}.<locals>."
-    return None
-
-
-def _match_local_scope_prefix(cls_prefix: str | None, scope_prefix: str) -> bool:
-    if cls_prefix is None:
-        return False
-    if scope_prefix.startswith("."):
-        return cls_prefix == scope_prefix[1:] or cls_prefix.endswith(scope_prefix)
-    return cls_prefix == scope_prefix
-
-
 def _same_local_scope(
     cls: type,
     origin_module: str | None,
@@ -471,7 +452,7 @@ def _same_local_scope(
         return True
     if getattr(cls, "__module__", None) != origin_module:
         return False
-    return _match_local_scope_prefix(_local_scope_prefix(cls), origin_prefix)
+    return _local_scope_prefix(cls) == origin_prefix
 
 
 def _is_out_of_scope_local(base: type, local_scope: tuple[str, str] | None) -> bool:
@@ -488,12 +469,11 @@ def _caller_localns(
     if caller is None:
         return None, None
     mod_name = caller.f_globals.get("__name__")
-    scope_prefix = _caller_scope_prefix(caller.f_code)
+    scope_prefix = f"{caller.f_code.co_qualname}.<locals>."
     if (
         isinstance(mod_name, str)
-        and scope_prefix is not None
         and mod_name == cls.__module__
-        and _match_local_scope_prefix(origin_prefix, scope_prefix)
+        and origin_prefix == scope_prefix
     ):
         return dict(caller.f_locals), (cls.__module__, origin_prefix)
     return None, None
@@ -578,7 +558,7 @@ def _substitute_typevars(tp: Any, mapping: dict[Any, Any]) -> Any:
     )
     if new_args == args:
         return tp
-    if origin is typing.Union or (sys.version_info >= (3, 10) and origin is types.UnionType):
+    if origin is typing.Union or origin is types.UnionType:
         return typing.Union[new_args]
     try:
         return origin[new_args]
@@ -746,11 +726,7 @@ def _type_to_spec(
         )
         return _apply_field_constraints({"kind": "dict", "key": k_spec, "value": v_spec}, fi)
 
-    union_types: tuple[Any, ...] = (typing.Union,)
-    if sys.version_info >= (3, 10):
-        union_types = (typing.Union, types.UnionType)
-
-    if origin in union_types:
+    if origin in (typing.Union, types.UnionType):
         disc = fi.discriminator if fi is not None else None
         if disc is not None:
             tagged: list[tuple[str, dict[str, Any]]] = []
@@ -1330,12 +1306,10 @@ def _build_typed_dict_spec(
             is_req = fname in req_keys
             origin = typing.get_origin(ftype)
             targs = typing.get_args(ftype)
-            req_cls = getattr(typing, "Required", None)
-            not_req_cls = getattr(typing, "NotRequired", None)
-            if req_cls is not None and origin is req_cls and targs:
+            if origin is typing.Required and targs:
                 inner_tp = targs[0]
                 is_req = True
-            elif not_req_cls is not None and origin is not_req_cls and targs:
+            elif origin is typing.NotRequired and targs:
                 inner_tp = targs[0]
                 is_req = False
             entry: dict[str, Any] = {
@@ -1898,10 +1872,9 @@ class TypeAdapter(Generic[T]):
             caller = frame.f_back if frame is not None else None
             if caller is not None and caller.f_code.co_name != "<module>":
                 mod_name = caller.f_globals.get("__name__")
-                scope_prefix = _caller_scope_prefix(caller.f_code)
-                if isinstance(mod_name, str) and scope_prefix is not None:
+                if isinstance(mod_name, str):
                     localns = dict(caller.f_locals)
-                    local_scope = (mod_name, scope_prefix)
+                    local_scope = (mod_name, f"{caller.f_code.co_qualname}.<locals>.")
         finally:
             del frame, caller
         spec = _type_to_spec(tp, {}, localns=localns, local_scope=local_scope)

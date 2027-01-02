@@ -13,7 +13,7 @@ use alloc::vec::Vec;
 use core::cmp::Ordering;
 
 use crate::host::{ReadAt, SyncLock};
-use crate::io::checksum::{compute_masked_crc, crc32c, xxh64_seed0};
+use crate::io::checksum::{compute_masked_crc, crc32c, xxh64};
 use crate::model::columnar::Sbbf256;
 use crate::model::columnar::encoding::{pack32_u32, read_uleb128, unpack32_u32};
 use crate::model::wire::{pad_to_align, verify_masked_crc, write_uleb128};
@@ -292,7 +292,11 @@ fn dec_dl(q: u8) -> f64 {
     }
 }
 
-fn tokenize_field_tfs(text: &str, tbuf: &mut Vec<String>, tfm: &mut BTreeMap<String, u32>) -> u32 {
+pub(crate) fn tokenize_field_tfs(
+    text: &str,
+    tbuf: &mut Vec<String>,
+    tfm: &mut BTreeMap<String, u32>,
+) -> u32 {
     tbuf.clear();
     tokenize_utf8(text, tbuf);
     let dl = u32::try_from(tbuf.len()).unwrap_or(u32::MAX);
@@ -375,11 +379,12 @@ impl SidxWriter {
         let (mut term_dict, mut sbbf_bytes) = (Vec::new(), Vec::new());
         let term_cnt = u32::try_from(tpost.len()).map_err(|_| InvalidArgument("too many terms"))?;
         if term_cnt > 0 {
-            let mut sbbf = Sbbf256::with_ndv_parquet(tpost.len());
+            let mut sbbf =
+                Sbbf256::with_ndv(tpost.len(), crate::model::columnar::SbbfMode::Parquet);
             let (mut prev, mut tail) = (&[][..], Vec::with_capacity(24));
             for (key, list) in &tpost {
                 let kb = key.as_bytes();
-                sbbf.insert_hash(xxh64_seed0(kb));
+                sbbf.insert_hash(xxh64(kb, 0));
                 let off = postings.len() as u64;
                 encode_postings(list.len(), |i| list[i], true, &mut postings)?;
                 let df = list.len() as u32;
@@ -684,7 +689,8 @@ impl SidxReader {
         let sbbf = (!trailer.sbbf.is_empty())
             .then(|| {
                 let raw = read_section(reader.as_ref(), trailer.sbbf, "sbbf")?;
-                Sbbf256::from_bytes_parquet(&raw).ok_or(Corrupt("sbbf"))
+                Sbbf256::from_bytes(&raw, crate::model::columnar::SbbfMode::Parquet)
+                    .ok_or(Corrupt("sbbf"))
             })
             .transpose()?;
         let sections = SyncLock::new([None, None, None]);
@@ -703,7 +709,7 @@ impl SidxReader {
     }
     #[must_use]
     fn may_contain_term_key(&self, key: &[u8]) -> bool {
-        let h = xxh64_seed0(key);
+        let h = xxh64(key, 0);
         self.header.term_cnt > 0 && self.sbbf.as_ref().is_none_or(|f| f.contains_hash(h))
     }
 
@@ -1122,7 +1128,7 @@ impl SidxReader {
                 let in_sbbf = self
                     .sbbf
                     .as_ref()
-                    .is_none_or(|f| f.contains_hash(xxh64_seed0(k)));
+                    .is_none_or(|f| f.contains_hash(xxh64(k, 0)));
                 let ord = prev.is_empty() || prev.as_slice() < k;
                 chk(
                     e.doc_freq > 0 && e.doc_freq <= dc && ord && in_sbbf,

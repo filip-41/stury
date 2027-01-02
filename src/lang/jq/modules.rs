@@ -426,7 +426,7 @@ fn find_module_file(
 mod tests {
     use super::*;
     use crate::lang::MapModuleLoader;
-    use crate::lang::jq::compile_jq_with_options;
+    use crate::lang::jq::compile_jq;
 
     #[test]
     fn windows_host_paths_normalize_while_import_backslashes_rejected() {
@@ -437,8 +437,8 @@ mod tests {
             file_name: r"C:\Users\dev\app\main.jq",
             ..JqCompileOptions::default()
         };
-        assert!(compile_jq_with_options(r#"import "foo" as f; f::answer"#, &opts).is_ok());
-        assert!(compile_jq_with_options(r#"import "sub\\foo" as f; f::answer"#, &opts).is_err());
+        assert!(compile_jq(r#"import "foo" as f; f::answer"#, &opts).is_ok());
+        assert!(compile_jq(r#"import "sub\\foo" as f; f::answer"#, &opts).is_err());
         assert_eq!(normalize_host_path(r"C:\a\b\..\c"), "C:/a/c");
         assert_eq!(normalize_host_path(r"C:\..\x"), "C:/x");
         assert!(is_within_root("C:/Users/dev/mods/sub", "C:/Users/dev/mods"));
@@ -489,7 +489,7 @@ mod tests {
             r#"import "foo" as w {search: ".//etc"}; w::pwn"#,
             "import \"a\\u0000b\" as w; w::pwn",
         ] {
-            assert!(compile_jq_with_options(src, &opts).is_err(), "{src}");
+            assert!(compile_jq(src, &opts).is_err(), "{src}");
         }
         assert!(inspect_module_meta(".//etc/passwd", &opts).is_err());
     }

@@ -134,8 +134,6 @@ pub enum AggOp {
     VarSamp(usize),
     /// Population variance via Chan's parallel-mergeable Welford state (`VAR_POP(col)`).
     VarPop(usize),
-    /// Exact median (linearly interpolated continuous quantile `0.5`) (`MEDIAN(col)`).
-    Median(usize),
     /// Exact continuous quantile with linear interpolation (`QUANTILE_CONT(col, q)`).
     QuantileCont {
         /// Source numeric column index.
@@ -178,7 +176,6 @@ impl AggOp {
             | Self::StddevPop(c)
             | Self::VarSamp(c)
             | Self::VarPop(c)
-            | Self::Median(c)
             | Self::QuantileCont { col: c, .. }
             | Self::QuantileDisc { col: c, .. } => f(c),
             Self::StringAgg { col, sep } => {
@@ -923,14 +920,9 @@ impl FrameInterval {
     /// using checked arithmetic.
     pub fn add_unit(&mut self, unit: &str, count: i64) -> Result<(), &'static str> {
         let mut buf = [0u8; 16];
-        if unit.len() > buf.len() {
-            return Err("unknown interval unit");
-        }
-        for (dst, b) in buf.iter_mut().zip(unit.bytes()) {
-            *dst = b.to_ascii_lowercase();
-        }
-        let lower =
-            core::str::from_utf8(&buf[..unit.len()]).map_err(|_| "unknown interval unit")?;
+        let lower_bytes = crate::model::lower_ascii_into(unit.as_bytes(), &mut buf)
+            .ok_or("unknown interval unit")?;
+        let lower = core::str::from_utf8(lower_bytes).map_err(|_| "unknown interval unit")?;
         let (m, d, ns) = match lower {
             "year" | "years" | "y" => (12i64, 0i64, 0i64),
             "quarter" | "quarters" => (3, 0, 0),

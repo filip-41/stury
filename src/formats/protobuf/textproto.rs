@@ -13,13 +13,12 @@ use crate::model::cst::helpers::AdaptiveNameIndex;
 use crate::model::facts::{FactMask, TreeFacts};
 use crate::model::format::FormatId;
 use crate::model::hex_nibble;
-use crate::model::typed_model::TapeBuilder;
 use crate::model::write::{
     FormatWriter, WriteError, WriteOptions, WriteReport, emit_comments_with, for_each_obj_pair,
     present_facts, write_f64_json_bytes, write_quoted_escaped_str_sink,
 };
 use crate::model::{
-    DemandSink, MAX_SCALAR_LEN, NodeKind, NodeRole, SinkAction, TapeSink, TreeTape, node_flags,
+    DemandSink, MAX_SCALAR_LEN, NodeKind, NodeRole, TapeSink, TreeTape, node_flags,
 };
 
 use super::{ProtobufError, ProtobufOptions};
@@ -32,38 +31,14 @@ pub(crate) enum TpNum {
     Float(f64),
 }
 
-/// Validates `.textproto` UTF-8 bytes strictly.
-pub fn validate_textproto(bytes: &[u8]) -> Result<(), ProtobufError> {
-    validate_textproto_with_options(bytes, ProtobufOptions::default())
-}
-
 /// Validates `.textproto` UTF-8 bytes strictly under `opts` without building a [`TreeTape`].
-pub(crate) fn validate_textproto_with_options(
-    bytes: &[u8],
-    opts: ProtobufOptions,
-) -> Result<(), ProtobufError> {
+pub fn validate_textproto(bytes: &[u8], opts: ProtobufOptions) -> Result<(), ProtobufError> {
     let _ = parse_tp_entries(bytes, opts)?;
     Ok(())
 }
 
-/// Parses `.textproto` bytes into a [`TreeTape<'static>`].
-pub fn parse_textproto(bytes: &[u8]) -> Result<TreeTape<'static>, ProtobufError> {
-    parse_textproto_with_options(bytes, ProtobufOptions::default())
-}
-
-/// Parses `.textproto` bytes under `opts`.
-pub fn parse_textproto_with_options(
-    bytes: &[u8],
-    opts: ProtobufOptions,
-) -> Result<TreeTape<'static>, ProtobufError> {
-    let (entries, head, len) = parse_tp_entries(bytes, opts)?;
-    let mut tb = TapeBuilder::with_capacity(entries.len().saturating_mul(2).saturating_add(2));
-    emit_tp_msg_out(&entries, head, len, &mut tb)?;
-    Ok(tb.finish()?)
-}
-
-/// Parses `.textproto` bytes directly into a zero-copy [`TreeTape<'a>`].
-pub(crate) fn parse_textproto_tape_with_options<'a>(
+/// Parses `.textproto` bytes under `opts` directly into a zero-copy [`TreeTape<'a>`].
+pub fn parse_textproto<'a>(
     bytes: &'a [u8],
     opts: ProtobufOptions,
 ) -> Result<TreeTape<'a>, ProtobufError> {
@@ -75,8 +50,10 @@ pub(crate) fn parse_textproto_tape_with_options<'a>(
         let mut out = DirectTpSink {
             base: bytes.as_ptr() as usize,
             src_len: bytes.len(),
-            sink: &mut sink,
-            regs: &mut regs,
+            em: super::TapeSinkEmitter {
+                sink: &mut sink,
+                regs: &mut regs,
+            },
         };
         emit_tp_msg_out(&entries, head, len, &mut out)
     };
@@ -698,92 +675,13 @@ fn parse_hex_n(b: &[u8], max: usize, exact: bool) -> Result<(u32, usize), &'stat
     Ok((val, used))
 }
 
-trait TpTapeOut {
-    fn open(&mut self, k: NodeKind) -> Result<(), ProtobufError>;
-    fn close(&mut self, k: NodeKind) -> Result<(), ProtobufError>;
-    fn key(&mut self, k: &str) -> Result<(), ProtobufError>;
-    fn bool(&mut self, v: bool) -> Result<(), ProtobufError>;
-    fn i64(&mut self, v: i64) -> Result<(), ProtobufError>;
-    fn u64(&mut self, v: u64) -> Result<(), ProtobufError>;
-    fn f64(&mut self, v: f64) -> Result<(), ProtobufError>;
-    fn str(&mut self, s: &str) -> Result<(), ProtobufError>;
-    fn bytes(&mut self, b: &[u8]) -> Result<(), ProtobufError>;
-}
-
-impl TpTapeOut for TapeBuilder {
-    #[inline]
-    fn open(&mut self, k: NodeKind) -> Result<(), ProtobufError> {
-        if k == NodeKind::Object {
-            self.begin_object();
-        } else {
-            self.begin_array();
-        }
-        Ok(())
-    }
-    #[inline]
-    fn close(&mut self, k: NodeKind) -> Result<(), ProtobufError> {
-        if k == NodeKind::Object {
-            self.end_object();
-        } else {
-            self.end_array();
-        }
-        Ok(())
-    }
-    #[inline]
-    fn key(&mut self, k: &str) -> Result<(), ProtobufError> {
-        self.key(k);
-        Ok(())
-    }
-    #[inline]
-    fn bool(&mut self, v: bool) -> Result<(), ProtobufError> {
-        self.bool(v);
-        Ok(())
-    }
-    #[inline]
-    fn i64(&mut self, v: i64) -> Result<(), ProtobufError> {
-        self.i64(v);
-        Ok(())
-    }
-    #[inline]
-    fn u64(&mut self, v: u64) -> Result<(), ProtobufError> {
-        self.u64(v);
-        Ok(())
-    }
-    #[inline]
-    fn f64(&mut self, v: f64) -> Result<(), ProtobufError> {
-        self.f64(v);
-        Ok(())
-    }
-    #[inline]
-    fn str(&mut self, s: &str) -> Result<(), ProtobufError> {
-        self.str(s);
-        Ok(())
-    }
-    #[inline]
-    fn bytes(&mut self, b: &[u8]) -> Result<(), ProtobufError> {
-        self.bytes(b);
-        Ok(())
-    }
-}
-
 struct DirectTpSink<'a, 'src> {
     base: usize,
     src_len: usize,
-    sink: &'a mut TapeSink<'src>,
-    regs: &'a mut <TapeSink<'src> as DemandSink>::Regs,
+    em: super::TapeSinkEmitter<'a, 'src>,
 }
 
-impl<'src> DirectTpSink<'_, 'src> {
-    #[inline(always)]
-    fn chk(
-        &mut self,
-        (nr, act): (<TapeSink<'src> as DemandSink>::Regs, SinkAction),
-    ) -> Result<(), ProtobufError> {
-        *self.regs = nr;
-        (act == SinkAction::Continue)
-            .then_some(())
-            .ok_or(ProtobufError::LimitExceeded(0, "tape node limit exceeded"))
-    }
+impl DirectTpSink<'_, '_> {
     #[inline]
     fn emit_str(&mut self, s: &str, role: NodeRole) -> Result<(), ProtobufError> {
         let b = s.as_bytes();
@@ -798,8 +696,8 @@ impl<'src> DirectTpSink<'_, 'src> {
             && p.saturating_add(b.len()) <= self.base.saturating_add(self.src_len)
             && b.len() <= MAX_SCALAR_LEN
         {
-            self.sink.on_scalar(
-                *self.regs,
+            self.em.sink.on_scalar(
+                *self.em.regs,
                 (p - self.base) as u64,
                 b.len() as u32,
                 NodeKind::String,
@@ -807,83 +705,63 @@ impl<'src> DirectTpSink<'_, 'src> {
                 fl,
             )
         } else {
-            self.sink
-                .on_scalar_bytes(*self.regs, b, NodeKind::String, role, fl)
+            self.em
+                .sink
+                .on_scalar_bytes(*self.em.regs, b, NodeKind::String, role, fl)
         };
-        self.chk(r)
+        self.em.check(r)
     }
-}
 
-impl TpTapeOut for DirectTpSink<'_, '_> {
     #[inline]
     fn open(&mut self, k: NodeKind) -> Result<(), ProtobufError> {
-        let r = self.sink.on_open(*self.regs, 0, k, NodeRole::Value);
-        self.chk(r)
+        self.em.open(k)
     }
+
     #[inline]
     fn close(&mut self, k: NodeKind) -> Result<(), ProtobufError> {
-        let r = self.sink.on_close(*self.regs, 0, k);
-        self.chk(r)
+        self.em.close(k)
     }
+
     #[inline]
     fn key(&mut self, k: &str) -> Result<(), ProtobufError> {
         self.emit_str(k, NodeRole::Key)
     }
+
     #[inline]
     fn bool(&mut self, v: bool) -> Result<(), ProtobufError> {
-        let r = self.sink.on_scalar(
-            *self.regs,
-            0,
-            0,
-            if v { NodeKind::True } else { NodeKind::False },
-            NodeRole::Value,
-            0,
-        );
-        self.chk(r)
+        self.em.bool_val(v)
     }
+
     #[inline]
     fn i64(&mut self, v: i64) -> Result<(), ProtobufError> {
-        let r =
-            self.sink
-                .on_typed_scalar(*self.regs, v as u64, 0, NodeKind::Int, NodeRole::Value, 0);
-        self.chk(r)
+        self.em.i64(v)
     }
+
     #[inline]
     fn u64(&mut self, v: u64) -> Result<(), ProtobufError> {
-        let r = self
-            .sink
-            .on_typed_scalar(*self.regs, v, 0, NodeKind::Uint, NodeRole::Value, 0);
-        self.chk(r)
+        self.em.u64(v)
     }
+
     #[inline]
     fn f64(&mut self, v: f64) -> Result<(), ProtobufError> {
-        let r = self.sink.on_typed_scalar(
-            *self.regs,
-            v.to_bits(),
-            0,
-            NodeKind::Float,
-            NodeRole::Value,
-            0,
-        );
-        self.chk(r)
+        self.em.f64(v)
     }
+
     #[inline]
     fn str(&mut self, s: &str) -> Result<(), ProtobufError> {
         self.emit_str(s, NodeRole::Value)
     }
+
     #[inline]
     fn bytes(&mut self, b: &[u8]) -> Result<(), ProtobufError> {
-        let r = self
-            .sink
-            .on_scalar_bytes(*self.regs, b, NodeKind::Bytes, NodeRole::Value, 0);
-        self.chk(r)
+        self.em.bytes_val(b)
     }
 }
 
-fn emit_tp_val_out<O: TpTapeOut>(
+fn emit_tp_val_out(
     entries: &[TpEntry<'_>],
     v: &TpVal<'_>,
-    out: &mut O,
+    out: &mut DirectTpSink<'_, '_>,
 ) -> Result<(), ProtobufError> {
     match v {
         TpVal::Bool(b) => out.bool(*b),
@@ -903,11 +781,11 @@ fn emit_tp_val_out<O: TpTapeOut>(
     }
 }
 
-fn emit_tp_msg_out<O: TpTapeOut>(
+fn emit_tp_msg_out(
     entries: &[TpEntry<'_>],
     head: u32,
     len: u32,
-    out: &mut O,
+    out: &mut DirectTpSink<'_, '_>,
 ) -> Result<(), ProtobufError> {
     out.open(NodeKind::Object)?;
     let n = len as usize;

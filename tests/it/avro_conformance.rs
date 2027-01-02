@@ -91,14 +91,27 @@ fn avro_cross_format_roundtrip_and_cli_smoke() {
 {"id":2,"name":"bob"}
 "#;
     let wo = WriteOptions::default();
-    let avro = stury::convert(ndjson, FormatId::Ndjson, FormatId::Avro, &wo).unwrap();
-    stury::validate(&avro, FormatId::Avro).unwrap();
+    let ro = stury::ReadOptions::default();
+    let (ex, nc) = (&stury::host::InlineExecutor, &stury::host::NeverCancel);
+    let (avro, _) =
+        stury::convert(ndjson, FormatId::Ndjson, FormatId::Avro, None, &wo, ex, nc).unwrap();
+    stury::validate(&avro, FormatId::Avro, &ro, ex, nc).unwrap();
     assert_eq!(stury::sniff(&avro).format, Some(FormatId::Avro));
     assert_eq!(stury::sniff(&avro).score, 100);
 
-    let parquet = stury::convert(&avro, FormatId::Avro, FormatId::Parquet, &wo).unwrap();
-    stury::validate(&parquet, FormatId::Parquet).unwrap();
-    let csv = stury::convert(&parquet, FormatId::Parquet, FormatId::Csv, &wo).unwrap();
+    let (parquet, _) =
+        stury::convert(&avro, FormatId::Avro, FormatId::Parquet, None, &wo, ex, nc).unwrap();
+    stury::validate(&parquet, FormatId::Parquet, &ro, ex, nc).unwrap();
+    let (csv, _) = stury::convert(
+        &parquet,
+        FormatId::Parquet,
+        FormatId::Csv,
+        None,
+        &wo,
+        ex,
+        nc,
+    )
+    .unwrap();
     assert_eq!(
         std::str::from_utf8(&csv).unwrap(),
         "id,name\n1,alice\n2,bob\n"

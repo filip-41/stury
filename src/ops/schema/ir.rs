@@ -35,10 +35,10 @@ macro_rules! id_newtype {
         #[allow(dead_code)]
         impl $name {
             /// Sentinel representing an absent handle.
-            pub const NONE: Self = Self(u32::MAX);
+            $vis const NONE: Self = Self(u32::MAX);
             /// Returns `true` when this handle equals [`Self::NONE`].
             #[must_use]
-            pub const fn is_none(self) -> bool { self.0 == u32::MAX }
+            $vis const fn is_none(self) -> bool { self.0 == u32::MAX }
         }
     };
 }
@@ -665,7 +665,7 @@ pub struct SchemaPathInfo {
 }
 
 #[inline]
-pub(crate) fn is_composite_lit(lit: &SchemaLiteral) -> bool {
+fn is_composite_lit(lit: &SchemaLiteral) -> bool {
     matches!(lit, SchemaLiteral::Array(_) | SchemaLiteral::Object(_))
 }
 
@@ -984,7 +984,7 @@ pub(crate) fn tape_to_schema_lit(
 #[cfg(feature = "schema-tools")]
 pub(crate) fn quote_json_str(s: &str) -> String {
     let mut out = Vec::with_capacity(s.len() + 2);
-    crate::model::write::write_json_escaped_str(s.as_bytes(), false, &mut out);
+    crate::model::write::write_quoted_escaped_str_sink(s.as_bytes(), b'"', false, &mut out);
     String::from_utf8(out).unwrap_or_default()
 }
 #[cfg(feature = "schema-tools")]
@@ -1184,7 +1184,7 @@ impl CompiledNum {
 
 /// Seeded 64-bit SplitMix-based hash folded to 32 bits for JSON object property key probing.
 #[inline]
-pub(crate) fn key_hash32(bytes: &[u8], seed: u64) -> u32 {
+fn key_hash32(bytes: &[u8], seed: u64) -> u32 {
     let mut h = seed ^ (bytes.len() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
     let (chunks, rem) = bytes.as_chunks::<8>();
     for c in chunks {
@@ -2669,15 +2669,17 @@ impl SchemaDoc {
                         }
                     }
                     if collect_props {
+                        let mut prop_visited = Vec::new();
                         for pe in &obj.props {
                             if let Some(name) = self.sym(pe.name) {
+                                prop_visited.clear();
                                 let entry = info.properties.entry(String::from(name)).or_default();
                                 self.merge_inspect(
                                     pe.schema,
                                     entry,
                                     false,
                                     depth + 1,
-                                    &mut Vec::new(),
+                                    &mut prop_visited,
                                 );
                             }
                         }
@@ -2752,16 +2754,9 @@ impl SchemaDoc {
             | NodeKind::TypeGuard
             | NodeKind::Numeric
             | NodeKind::String
-            | NodeKind::Binary => t1,
-            NodeKind::Const => {
-                t1 && self
-                    .literals
-                    .get(dn.payload_a as usize)
-                    .is_none_or(|l| !is_composite_lit(l))
-            }
-            NodeKind::Enum => {
-                t1 && !matches!(self.constraint(deref_id), Constraint::Enum(ls) if ls.iter().any(is_composite_lit))
-            }
+            | NodeKind::Binary
+            | NodeKind::Const
+            | NodeKind::Enum => self.can_stream_scalar_node(deref_id),
             NodeKind::Object => {
                 let o = &self.obj_specs[dn.payload_a as usize];
                 let tier_ok = if o.dep_required.is_empty() {
@@ -3541,7 +3536,7 @@ impl NormalizedPattern {
             pikevm: None,
         }
     }
-    pub(crate) fn compile_automaton(&mut self) -> Result<(), SchemaError> {
+    fn compile_automaton(&mut self) -> Result<(), SchemaError> {
         if self.capability == RegexCapability::NonRegular
             || self.dfa.is_some()
             || self.pikevm.is_some()
@@ -3827,15 +3822,15 @@ impl ClsState {
 }
 
 fn normalize_ecma262_regex(raw: &str) -> Result<NormalizedPattern, SchemaError> {
-    let chars: Vec<char> = raw.chars().collect();
+    let bytes = raw.as_bytes();
     let (mut in_cls, mut depth, mut has_top_alt, mut i) = (false, 0usize, false, 0usize);
-    while i < chars.len() {
-        match chars[i] {
-            '\\' => {
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => {
                 if !in_cls
-                    && let Some(&nx) = chars.get(i + 1)
-                    && ((nx.is_ascii_digit() && nx != '0')
-                        || (nx == 'k' && chars.get(i + 2) == Some(&'<')))
+                    && let Some(&nx) = bytes.get(i + 1)
+                    && ((nx.is_ascii_digit() && nx != b'0')
+                        || (nx == b'k' && bytes.get(i + 2) == Some(&b'<')))
                 {
                     return Ok(NormalizedPattern::uncompiled(
                         raw,
@@ -3845,17 +3840,22 @@ fn normalize_ecma262_regex(raw: &str) -> Result<NormalizedPattern, SchemaError> 
                         RegexCapability::NonRegular,
                     ));
                 }
-                i += 2;
+                i += 1;
+                if i < bytes.len() {
+                    let ch = raw[i..].chars().next().unwrap_or('\0');
+                    i += ch.len_utf8();
+                }
                 continue;
             }
-            c if in_cls => in_cls = c != ']',
-            '[' => in_cls = true,
-            '(' => {
+            b']' if in_cls => in_cls = false,
+            _ if in_cls => {}
+            b'[' => in_cls = true,
+            b'(' => {
                 depth += 1;
-                if chars.get(i + 1) == Some(&'?')
-                    && (matches!(chars.get(i + 2), Some('=' | '!'))
-                        || (chars.get(i + 2) == Some(&'<')
-                            && matches!(chars.get(i + 3), Some('=' | '!'))))
+                if bytes.get(i + 1) == Some(&b'?')
+                    && (matches!(bytes.get(i + 2), Some(b'=' | b'!'))
+                        || (bytes.get(i + 2) == Some(&b'<')
+                            && matches!(bytes.get(i + 3), Some(b'=' | b'!'))))
                 {
                     return Ok(NormalizedPattern::uncompiled(
                         raw,
@@ -3866,26 +3866,27 @@ fn normalize_ecma262_regex(raw: &str) -> Result<NormalizedPattern, SchemaError> 
                     ));
                 }
             }
-            ')' => depth = depth.saturating_sub(1),
-            '|' if depth == 0 => has_top_alt = true,
+            b')' => depth = depth.saturating_sub(1),
+            b'|' if depth == 0 => has_top_alt = true,
             _ => {}
         }
         i += 1;
     }
-    let ends_dollar = chars.last() == Some(&'$')
-        && chars[..chars.len() - 1]
+    let ends_dollar = bytes.last() == Some(&b'$')
+        && bytes[..bytes.len() - 1]
             .iter()
             .rev()
-            .take_while(|&&c| c == '\\')
+            .take_while(|&&b| b == b'\\')
             .count()
             % 2
             == 0;
-    let anchored = !has_top_alt && chars.first() == Some(&'^') && ends_dollar && chars.len() >= 2;
+    let anchored = !has_top_alt && bytes.first() == Some(&b'^') && ends_dollar && bytes.len() >= 2;
     let slice = if anchored {
-        &chars[1..chars.len() - 1]
+        &raw[1..raw.len() - 1]
     } else {
-        &chars[..]
+        raw
     };
+    let sbytes = slice.as_bytes();
     let mut out = String::with_capacity(raw.len() + 16);
     if anchored {
         out.push_str(r"\A(?:");
@@ -3893,10 +3894,12 @@ fn normalize_ecma262_regex(raw: &str) -> Result<NormalizedPattern, SchemaError> 
     in_cls = false;
     let (mut cls_st, mut k) = (ClsState::Start, 0usize);
     while k < slice.len() {
-        let c = slice[k];
-        if c == '\\'
-            && let Some(&nx) = slice.get(k + 1)
+        let ch = slice[k..].chars().next().unwrap();
+        let next_off = k + ch.len_utf8();
+        if ch == '\\'
+            && let Some(nx) = slice.get(next_off..).and_then(|s| s.chars().next())
         {
+            let after_nx = next_off + nx.len_utf8();
             match nx {
                 'd' | 'D' | 'w' | 'W' | 's' | 'S' => {
                     let body = match nx.to_ascii_lowercase() {
@@ -3907,7 +3910,7 @@ fn normalize_ecma262_regex(raw: &str) -> Result<NormalizedPattern, SchemaError> 
                     write_class_body(&mut out, nx.is_ascii_uppercase(), in_cls, body, "");
                     cls_st = ClsState::Start;
                 }
-                '0' if !slice.get(k + 2).is_some_and(char::is_ascii_digit) => {
+                '0' if !sbytes.get(after_nx).is_some_and(u8::is_ascii_digit) => {
                     out.push_str(r"\x00");
                     cls_st = cls_st.on_atom();
                 }
@@ -3915,12 +3918,13 @@ fn normalize_ecma262_regex(raw: &str) -> Result<NormalizedPattern, SchemaError> 
                     out.push('/');
                     cls_st = cls_st.on_atom();
                 }
-                'u' if slice.get(k + 2) == Some(&'{') => {
+                'u' if sbytes.get(after_nx) == Some(&b'{') => {
                     out.push_str(r"\u{");
-                    k += 3;
-                    while k < slice.len() && slice[k] != '}' {
-                        out.push(slice[k]);
-                        k += 1;
+                    k = after_nx + 1;
+                    while k < slice.len() && sbytes[k] != b'}' {
+                        let uc = slice[k..].chars().next().unwrap();
+                        out.push(uc);
+                        k += uc.len_utf8();
                     }
                     if k < slice.len() {
                         out.push('}');
@@ -3929,14 +3933,16 @@ fn normalize_ecma262_regex(raw: &str) -> Result<NormalizedPattern, SchemaError> 
                     cls_st = cls_st.on_atom();
                     continue;
                 }
-                'u' if k + 5 < slice.len()
-                    && slice[k + 2..k + 6].iter().all(char::is_ascii_hexdigit) =>
+                'u' if after_nx + 4 <= sbytes.len()
+                    && sbytes[after_nx..after_nx + 4]
+                        .iter()
+                        .all(u8::is_ascii_hexdigit) =>
                 {
                     out.push_str(r"\u{");
-                    out.extend(&slice[k + 2..k + 6]);
+                    out.push_str(&slice[after_nx..after_nx + 4]);
                     out.push('}');
                     cls_st = cls_st.on_atom();
-                    k += 6;
+                    k = after_nx + 4;
                     continue;
                 }
                 _ => {
@@ -3944,40 +3950,41 @@ fn normalize_ecma262_regex(raw: &str) -> Result<NormalizedPattern, SchemaError> 
                     cls_st = cls_st.on_atom();
                 }
             }
-            k += 2;
+            k = after_nx;
             continue;
         }
-        if !in_cls && c == '[' {
-            if slice.get(k + 1) == Some(&']') {
+        if !in_cls && ch == '[' {
+            if sbytes.get(next_off) == Some(&b']') {
                 out.push_str(r"[^\s\S]");
-                k += 2;
+                k = next_off + 1;
                 continue;
             }
-            if slice.get(k + 1) == Some(&'^') && slice.get(k + 2) == Some(&']') {
+            if sbytes.get(next_off) == Some(&b'^') && sbytes.get(next_off + 1) == Some(&b']') {
                 out.push_str(r"[\s\S]");
-                k += 3;
+                k = next_off + 2;
                 continue;
             }
             (in_cls, cls_st) = (true, ClsState::Start);
             out.push('[');
-            k += 1;
-            if slice.get(k) == Some(&'^') {
+            k = next_off;
+            if sbytes.get(k) == Some(&b'^') {
                 out.push('^');
                 k += 1;
             }
             continue;
         }
         if in_cls {
-            cls_st.step(&mut out, &mut in_cls, c, slice.get(k + 1).copied(), false);
+            let next_ch = slice.get(next_off..).and_then(|s| s.chars().next());
+            cls_st.step(&mut out, &mut in_cls, ch, next_ch, false);
         } else {
-            match c {
+            match ch {
                 '^' => out.push_str(r"\A"),
                 '$' => out.push_str(r"\z"),
                 '.' => out.push_str(r"[^\n\r\u{2028}\u{2029}]"),
-                _ => out.push(c),
+                _ => out.push(ch),
             }
         }
-        k += 1;
+        k = next_off;
     }
     if anchored {
         out.push_str(r")\z");
@@ -4421,5 +4428,81 @@ mod tests {
             assert_eq!(doc.intern_qname("urn:ns", &format!("e{i}")), id);
         }
         assert_eq!(doc.qnames.len(), 500);
+    }
+
+    #[test]
+    fn merge_inspect_populates_shared_ref_siblings_and_self_recursive_prop() {
+        let mut doc = SchemaDoc::new(SchemaDialect::JsonDraft202012);
+        let shared = doc.push_type(SchemaType::STRING).unwrap();
+        let ref_a = doc
+            .push_node(SchemaNode::new(
+                NodeKind::StaticRef,
+                SchemaType::ANY,
+                shared.0,
+                0,
+            ))
+            .unwrap();
+        let ref_b = doc
+            .push_node(SchemaNode::new(
+                NodeKind::StaticRef,
+                SchemaType::ANY,
+                shared.0,
+                0,
+            ))
+            .unwrap();
+        let root_slot = SchemaNodeId(doc.nodes.len() as u32);
+        let ref_self = SchemaNodeId(root_slot.0 + 1);
+
+        let ka = doc.intern("first");
+        let kb = doc.intern("second");
+        let knext = doc.intern("next");
+        let root = doc
+            .push_obj(
+                SchemaType::OBJECT,
+                ObjectSpec {
+                    props: vec![
+                        PropEntry {
+                            name: ka,
+                            schema: ref_a,
+                        },
+                        PropEntry {
+                            name: kb,
+                            schema: ref_b,
+                        },
+                        PropEntry {
+                            name: knext,
+                            schema: ref_self,
+                        },
+                    ],
+                    ..ObjectSpec::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(root, root_slot);
+        let pushed_self = doc
+            .push_node(SchemaNode::new(
+                NodeKind::StaticRef,
+                SchemaType::ANY,
+                root.0,
+                0,
+            ))
+            .unwrap();
+        assert_eq!(pushed_self, ref_self);
+        doc.root = root;
+        doc.compile().unwrap();
+
+        let info = doc.inspect_path(&[]).expect("root path info");
+        assert_eq!(
+            info.properties.get("first").map(|p| &p.types),
+            Some(&vec![String::from("string")])
+        );
+        assert_eq!(
+            info.properties.get("second").map(|p| &p.types),
+            Some(&vec![String::from("string")])
+        );
+        assert_eq!(
+            info.properties.get("next").map(|p| &p.types),
+            Some(&vec![String::from("object")])
+        );
     }
 }

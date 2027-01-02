@@ -19,9 +19,6 @@ use crate::model::write::{
 };
 use crate::model::{NodeKind, TreeTape};
 
-#[doc(hidden)]
-pub use crate::model::write::write_json_escaped_str;
-
 #[cfg(feature = "__columnar")]
 use crate::model::columnar::{LogicalType, ScalarValue, VectorBatch};
 #[cfg(feature = "__columnar")]
@@ -258,6 +255,7 @@ pub struct JsonBatchWriter {
     palette: Option<ColorPalette>,
     cols: BatchColLayout,
     col_prefixes: Vec<Vec<u8>>,
+    buf: Vec<u8>,
     bytes_written: u64,
 }
 
@@ -272,6 +270,7 @@ impl JsonBatchWriter {
             palette,
             cols: BatchColLayout::default(),
             col_prefixes: Vec::new(),
+            buf: Vec::new(),
             bytes_written: 0,
         })
     }
@@ -326,49 +325,54 @@ impl FormatBatchWriter for JsonBatchWriter {
     ) -> Result<(), WriteError> {
         let ncols = batch.columns.len();
         self.ensure_cols(&[], ncols);
-        let mut sink = JsonSink::new(out, &self.opts, self.palette.as_ref(), false);
-        let colon = sink.colon();
-        let rs = self.format == FormatId::Rfc7464
-            || self.opts.framing == Some(RecordFraming::RecordSeparator);
-        let sel = batch.sel.as_deref();
-        for row in 0..batch.len() {
-            let phys = sel.map_or(row, |s| s[row] as usize);
-            if rs {
-                sink.push_byte(0x1E)?;
-            }
-            if ncols == 0 {
-                sink.push_colored(C_OBJ, b"{}")?;
-            } else if self.cols.order.len() == ncols {
-                for (pos, &ci) in self.cols.order.iter().enumerate() {
-                    sink.push_bytes(&self.col_prefixes[pos])?;
-                    write_col_row_json(&batch.columns[ci], phys, 1, &mut sink)?;
+        let buf = core::mem::take(&mut self.buf);
+        let mut sink = JsonSink::with_buffers(out, &self.opts, self.palette.as_ref(), false, buf);
+        let res = (|| -> Result<(), WriteError> {
+            let colon = sink.colon();
+            let rs = self.format == FormatId::Rfc7464
+                || self.opts.framing == Some(RecordFraming::RecordSeparator);
+            let sel = batch.sel.as_deref();
+            for row in 0..batch.len() {
+                let phys = sel.map_or(row, |s| s[row] as usize);
+                if rs {
+                    sink.push_byte(0x1E)?;
                 }
-                sink.push_indent(0)?;
-                sink.push_colored(C_OBJ, b"}")?;
-            } else {
-                sink.push_colored(C_OBJ, b"{")?;
-                let mut first = true;
-                for &ci in &self.cols.order {
-                    if ci >= ncols {
-                        continue;
+                if ncols == 0 {
+                    sink.push_colored(C_OBJ, b"{}")?;
+                } else if self.cols.order.len() == ncols {
+                    for (pos, &ci) in self.cols.order.iter().enumerate() {
+                        sink.push_bytes(&self.col_prefixes[pos])?;
+                        write_col_row_json(&batch.columns[ci], phys, 1, &mut sink)?;
                     }
-                    if !first {
-                        sink.push_colored(C_OBJ, b",")?;
+                    sink.push_indent(0)?;
+                    sink.push_colored(C_OBJ, b"}")?;
+                } else {
+                    sink.push_colored(C_OBJ, b"{")?;
+                    let mut first = true;
+                    for &ci in &self.cols.order {
+                        if ci >= ncols {
+                            continue;
+                        }
+                        if !first {
+                            sink.push_colored(C_OBJ, b",")?;
+                        }
+                        first = false;
+                        sink.push_indent(1)?;
+                        sink.push_json_str(self.cols.names[ci].as_bytes(), C_FIELD)?;
+                        sink.push_colored(C_OBJ, colon)?;
+                        write_col_row_json(&batch.columns[ci], phys, 1, &mut sink)?;
                     }
-                    first = false;
-                    sink.push_indent(1)?;
-                    sink.push_json_str(self.cols.names[ci].as_bytes(), C_FIELD)?;
-                    sink.push_colored(C_OBJ, colon)?;
-                    write_col_row_json(&batch.columns[ci], phys, 1, &mut sink)?;
+                    sink.push_indent(0)?;
+                    sink.push_colored(C_OBJ, b"}")?;
                 }
-                sink.push_indent(0)?;
-                sink.push_colored(C_OBJ, b"}")?;
+                sink.push_record_end(&self.opts)?;
             }
-            sink.push_record_end(&self.opts)?;
-        }
-        sink.flush_buf()?;
-        self.bytes_written += sink.written;
-        Ok(())
+            sink.flush_buf()
+        })();
+        let written = sink.written;
+        self.buf = sink.into_buffers();
+        self.bytes_written += written;
+        res
     }
 
     fn finish(&mut self, out: &mut dyn ByteWrite) -> Result<WriteReport, WriteError> {
@@ -383,7 +387,8 @@ mod tests {
     use super::*;
 
     fn write_compact(src: &[u8], sort_keys: bool) -> String {
-        let tape = crate::formats::json::build(src).unwrap();
+        let tape = crate::formats::json::build(src, crate::formats::json::ParseOptions::default())
+            .unwrap();
         let mut out = Vec::new();
         let mut w = JsonWriter::new(
             FormatId::Json,
@@ -499,7 +504,9 @@ mod tests {
 
     #[test]
     fn ascii_output_overrides_raw_string_unquoting_while_keeping_terminators() {
-        let tape = crate::formats::json::build("\"caf\u{00e9}\u{1f600}\"".as_bytes()).unwrap();
+        let tape =
+            crate::formats::json::build("\"caf\u{00e9}\u{1f600}\"".as_bytes(), Default::default())
+                .unwrap();
         let cases: &[(bool, bool, bool, &[u8])] = &[
             (true, false, false, b"\"caf\\u00e9\\ud83d\\ude00\"\n"),
             (false, true, false, b"\"caf\\u00e9\\ud83d\\ude00\""),
@@ -534,7 +541,7 @@ mod tests {
         }
 
         // Embedded NUL under --raw-output0 -a escapes as \u0000 instead of erroring.
-        let nul_tape = crate::formats::json::build(br#""a\u0000b""#).unwrap();
+        let nul_tape = crate::formats::json::build(br#""a\u0000b""#, Default::default()).unwrap();
         let mut out_nul = Vec::new();
         JsonWriter::new(
             FormatId::Json,
@@ -550,8 +557,11 @@ mod tests {
         assert_eq!(out_nul, b"\"a\\u0000b\"\0");
 
         // Non-root tape node (`write_tape_json_at`).
-        let obj_tape =
-            crate::formats::json::build("{\"s\":\"caf\u{00e9}\u{1f600}\"}".as_bytes()).unwrap();
+        let obj_tape = crate::formats::json::build(
+            "{\"s\":\"caf\u{00e9}\u{1f600}\"}".as_bytes(),
+            Default::default(),
+        )
+        .unwrap();
         let mut out_at = Vec::new();
         crate::model::write::write_tape_json_at(
             &obj_tape,

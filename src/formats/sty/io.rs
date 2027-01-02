@@ -50,7 +50,7 @@ use super::wire::{
     MIN_FILE_SIZE, MIN_PAGE_ALIGN_EXP, MINOR_VERSION, PAGE_HEADER_LEN, PageKind, StyHeader,
     StyPageFrameHeader, StyTrailer, TRAILER_LEN, align_up, cap_flags, compute_masked_crc,
     decompress_checked, footer_flags, header_flags, pad_to_align, try_alloc_zeroed, try_vec,
-    verify_masked_crc, wire_len_to_usize, xxh64_seed0,
+    verify_masked_crc, wire_len_to_usize, xxh64,
 };
 
 const DEFAULT_STRIPE_ROWS: usize = 262_144;
@@ -423,7 +423,6 @@ impl StyFileMeta {
     pub fn column_ull_sketch(&self, col_idx: usize) -> Option<UltraLogLog> {
         decode_ull_wire(self.column_ull_sketch_blob(col_idx)?)
     }
-    #[allow(dead_code)]
     #[must_use]
     pub(crate) fn column_zone_map(&self, col_idx: usize) -> Option<&StyZoneMapEntry> {
         let d = self
@@ -434,7 +433,6 @@ impl StyFileMeta {
             .then(|| self.footer.zone_maps.get(d.col_zone_stat_idx as usize))
             .flatten()
     }
-    #[allow(dead_code)]
     #[must_use]
     pub(crate) fn column_ull_sketch_blob(&self, col_idx: usize) -> Option<&[u8]> {
         let d = self
@@ -716,7 +714,7 @@ impl<'src> StripeAccum<'src> {
         let buf = core::mem::take(&mut self.str_bufs[ci]);
         self.str_prev_bytes[ci] = buf.len();
         if let ColumnData::StringView { buffers, .. } = &mut self.cols[ci].data {
-            let _ = buffers.push(BufferBacking::from_vec(buf));
+            let _ = buffers.push(BufferBacking::from_vec(buf, None).unwrap());
         }
     }
 
@@ -985,9 +983,9 @@ impl StripeAccum<'static> {
             opts,
             0,
             |b| matches!(b, BufferBacking::Owned { .. }),
-            |b| b.clone().into_owned(),
+            |b| b.clone().into_owned(None).unwrap(),
             |dst, src, first| {
-                let owned = src.clone().into_owned();
+                let owned = src.clone().into_owned(None).unwrap();
                 if first {
                     *dst = owned;
                 } else {
@@ -1334,7 +1332,7 @@ impl StyWriter {
             endian_tag: ENDIAN_TAG_LE,
             max_cascade: MAX_CASCADE,
             writer_epoch_or_seed: self.opts.writer_epoch,
-            schema_fingerprint_xxh64: xxh64_seed0(&raw_schema),
+            schema_fingerprint_xxh64: xxh64(&raw_schema, 0),
         };
         self.write_all(out, &header.encode())?;
         self.schema = schema.to_vec();
@@ -1501,22 +1499,30 @@ struct StyChunkBuilder {
     scratch: EncodeScratch,
 }
 
+fn validate_batch_schema(
+    batch: &VectorBatch<'_>,
+    schema: &[LogicalType],
+) -> Result<(), WriteError> {
+    if batch.columns.len() != schema.len() {
+        return Err(WriteError::BadOption("batch cols mismatch"));
+    }
+    for (col, exp) in batch.columns.iter().zip(schema) {
+        let ct = col.logical_type.unwrap_dict();
+        let et = exp.unwrap_dict();
+        if ct != et && !(*ct == LogicalType::Null && (0..col.len()).all(|r| col.is_null(r))) {
+            return Err(WriteError::BadOption("batch column logical type mismatch"));
+        }
+    }
+    Ok(())
+}
+
 impl BatchChunkBuilder for StyChunkBuilder {
     fn push_batch(
         &mut self,
         batch: &VectorBatch<'_>,
         done: &mut Vec<EncodedChunk>,
     ) -> Result<(), WriteError> {
-        if batch.columns.len() != self.schema.len() {
-            return Err(WriteError::BadOption("batch cols mismatch"));
-        }
-        for (col, exp) in batch.columns.iter().zip(&self.schema) {
-            let ct = col.logical_type.unwrap_dict();
-            let et = exp.unwrap_dict();
-            if ct != et && !(*ct == LogicalType::Null && (0..col.len()).all(|r| col.is_null(r))) {
-                return Err(WriteError::BadOption("batch column logical type mismatch"));
-            }
-        }
+        validate_batch_schema(batch, &self.schema)?;
         if self.accum.push(batch, &self.opts)
             && let Some(c) = self.finish_chunk()?
         {
@@ -1566,16 +1572,7 @@ impl FormatBatchWriter for StyWriter {
         if !self.begun || self.finished {
             return Err(WriteError::BadOption("write_batch before begin"));
         }
-        if batch.columns.len() != self.schema.len() {
-            return Err(WriteError::BadOption("batch cols mismatch"));
-        }
-        for (col, exp) in batch.columns.iter().zip(&self.schema) {
-            let ct = col.logical_type.unwrap_dict();
-            let et = exp.unwrap_dict();
-            if ct != et && !(*ct == LogicalType::Null && (0..col.len()).all(|r| col.is_null(r))) {
-                return Err(WriteError::BadOption("batch column logical type mismatch"));
-            }
-        }
+        validate_batch_schema(batch, &self.schema)?;
         if self.accum.push(batch, &self.opts) {
             self.flush_pending(out).map_err(WriteError::from)?;
         }
@@ -2254,6 +2251,7 @@ pub struct StyWorkerState {
     io_buf: Vec<u8>,
     decomp_buf: Vec<u8>,
     sel_scratch: Vec<u32>,
+    sel_scratch2: Vec<u32>,
     dyn_cache: DynamicFilterWorkerCache,
 }
 
@@ -2271,8 +2269,8 @@ pub struct StyFileSource {
     meta: Arc<StyFileMeta>,
     projection: Vec<usize>,
     projected_types: Vec<LogicalType>,
-    predicates: Vec<ScanPredicate>,
     pred_proj_cols: Vec<usize>,
+    preds_by_col: Vec<Vec<ScanPredicate>>,
     budget: Option<Arc<dyn BudgetAccount>>,
     dynamic_filter: Option<Arc<DynamicFilterSlot>>,
     max_page_bytes: usize,
@@ -2318,6 +2316,16 @@ impl StyFileSource {
         let mut pred_proj_cols: Vec<usize> = opts.predicates.iter().map(|p| p.col).collect();
         pred_proj_cols.sort_unstable();
         pred_proj_cols.dedup();
+        let preds_by_col: Vec<Vec<ScanPredicate>> = pred_proj_cols
+            .iter()
+            .map(|&pc| {
+                opts.predicates
+                    .iter()
+                    .filter(|p| p.col == pc)
+                    .cloned()
+                    .collect()
+            })
+            .collect();
         let max_page_bytes = opts.max_page_bytes.min(MAX_PAGE_UNCOMPRESSED_BYTES);
         let total_stripes = meta.footer.stripes.len();
         let mut surviving_stripes = Vec::new();
@@ -2343,8 +2351,8 @@ impl StyFileSource {
             meta,
             projection,
             projected_types,
-            predicates: opts.predicates,
             pred_proj_cols,
+            preds_by_col,
             budget: opts.budget,
             dynamic_filter: opts.dynamic_filter,
             max_page_bytes,
@@ -2429,7 +2437,7 @@ impl StyFileSource {
         if self.projection.is_empty() {
             let take = (morsel.active_rows - morsel.row_cursor).min(BATCH_SIZE);
             morsel.row_cursor += take;
-            let seq = ((morsel.stripe_idx as u64) << 24) | u64::from(morsel.sub_batch);
+            let seq = ((morsel.stripe_idx as u64) << 32) | u64::from(morsel.sub_batch);
             morsel.sub_batch += 1;
             *out = VectorBatch::dense(Vec::new(), take, seq);
             return Ok(true);
@@ -2438,16 +2446,11 @@ impl StyFileSource {
             let stripe_rows = morsel.active_rows;
             morsel.loaded_cols = vec![None; self.projection.len()];
             let mut surv: Option<Vec<u32>> = None;
-            for &pc in &self.pred_proj_cols {
+            for (pred_idx, &pc) in self.pred_proj_cols.iter().enumerate() {
                 if cancel.is_cancelled() {
                     return Err(StyError::Cancelled);
                 }
-                let cpreds: Vec<ScanPredicate> = self
-                    .predicates
-                    .iter()
-                    .filter(|p| p.col == pc)
-                    .cloned()
-                    .collect();
+                let cpreds = &self.preds_by_col[pred_idx];
                 let mut page_surv = Vec::new();
                 let mut col = read_column_chunk_pages(
                     &self.reader,
@@ -2455,7 +2458,7 @@ impl StyFileSource {
                     morsel.stripe_idx,
                     self.projection[pc],
                     surv.as_deref(),
-                    Some((&cpreds, &mut page_surv)),
+                    Some((cpreds, &mut page_surv)),
                     state,
                     self.budget.as_ref(),
                     self.max_page_bytes,
@@ -2469,12 +2472,12 @@ impl StyFileSource {
                     morsel.page_cache_loaded = true;
                     return Ok(false);
                 }
-                let mut lsel: Option<Vec<u32>> = None;
-                for pred in &cpreds {
+                let mut has_lsel = false;
+                for pred in cpreds {
                     eval_column_predicate(
                         &col,
                         &pred.op,
-                        lsel.as_deref(),
+                        has_lsel.then_some(state.sel_scratch2.as_slice()),
                         col.len(),
                         &mut state.sel_scratch,
                     );
@@ -2483,9 +2486,10 @@ impl StyFileSource {
                         morsel.page_cache_loaded = true;
                         return Ok(false);
                     }
-                    lsel = Some(core::mem::take(&mut state.sel_scratch));
+                    core::mem::swap(&mut state.sel_scratch, &mut state.sel_scratch2);
+                    has_lsel = true;
                 }
-                let ls = lsel.unwrap();
+                let ls = &state.sel_scratch2;
                 let sel_prev: Vec<u32> = ls.iter().map(|&i| page_surv[i as usize]).collect();
                 let next_surv = if let Some(ref prev) = surv {
                     for &prev_pc in &self.pred_proj_cols {
@@ -2503,7 +2507,7 @@ impl StyFileSource {
                     sel_prev
                 };
                 if ls.len() != col.len() {
-                    col.compact_by_sel(&ls);
+                    col.compact_by_sel(ls);
                 }
                 morsel.loaded_cols[pc] = Some(col);
                 surv = Some(next_surv);
@@ -2541,20 +2545,19 @@ impl StyFileSource {
             let start = morsel.row_cursor;
             let end = start.saturating_add(BATCH_SIZE).min(morsel.active_rows);
             morsel.row_cursor = end;
-            let cols: Vec<_> = if start == 0 && end == morsel.active_rows {
-                morsel
-                    .loaded_cols
-                    .iter_mut()
-                    .map(|c| c.take().unwrap())
-                    .collect()
+            let mut cols = core::mem::take(&mut out.columns);
+            cols.clear();
+            cols.reserve(morsel.loaded_cols.len());
+            if start == 0 && end == morsel.active_rows {
+                for c in &mut morsel.loaded_cols {
+                    cols.push(c.take().unwrap());
+                }
             } else {
-                morsel
-                    .loaded_cols
-                    .iter()
-                    .map(|c| c.as_ref().unwrap().slice_range(start, end))
-                    .collect()
-            };
-            let seq = ((morsel.stripe_idx as u64) << 24) | u64::from(morsel.sub_batch);
+                for c in &morsel.loaded_cols {
+                    cols.push(c.as_ref().unwrap().slice_range(start, end));
+                }
+            }
+            let seq = ((morsel.stripe_idx as u64) << 32) | u64::from(morsel.sub_batch);
             morsel.sub_batch += 1;
             let mut batch = VectorBatch::dense(cols, end - start, seq);
             if state
@@ -2744,8 +2747,12 @@ fn read_column_chunk_pages(
             continue;
         }
         // Check data-page cache before touching the dict page so hits skip dict lookup entirely.
+        enum PageCol {
+            Owned(ColumnVector<'static>),
+            Shared(Arc<ColumnVector<'static>>),
+        }
         let col = if let Some(hit) = cache_get(cache, pi as u32) {
-            hit
+            PageCol::Shared(hit)
         } else {
             if dict_arc.is_none() && chunk.dict_page_idx != NONE_IDX {
                 dict_arc = Some(cached_page(cache, chunk.dict_page_idx, || {
@@ -2794,9 +2801,13 @@ fn read_column_chunk_pages(
             if col.len() != pdesc.row_count as usize {
                 return Err(StyError::CorruptFormat("decoded page len != row_count"));
             }
-            let col = Arc::new(col);
-            cache_put(cache, pi as u32, &col);
-            col
+            if cache.is_some() {
+                let col = Arc::new(col);
+                cache_put(cache, pi as u32, &col);
+                PageCol::Shared(col)
+            } else {
+                PageCol::Owned(col)
+            }
         };
         if let Some((lo, hi, psel)) = page_sel {
             if let Some((_, ref mut surv_out)) = page_preds {
@@ -2805,12 +2816,21 @@ fn read_column_chunk_pages(
             state.sel_scratch.clear();
             state.sel_scratch.extend(psel.iter().map(|&r| r - p_lo));
             let sel = &state.sel_scratch;
-            let picked = if sel.len() == col.len()
-                && sel.iter().enumerate().all(|(i, &r)| r as usize == i)
-            {
-                Arc::unwrap_or_clone(col)
-            } else {
-                match Arc::try_unwrap(col) {
+            let col_len = match &col {
+                PageCol::Owned(c) => c.len(),
+                PageCol::Shared(c) => c.len(),
+            };
+            let identity =
+                sel.len() == col_len && sel.iter().enumerate().all(|(i, &r)| r as usize == i);
+            let picked = match col {
+                PageCol::Owned(mut owned) => {
+                    if !identity {
+                        owned.compact_by_sel(sel);
+                    }
+                    owned
+                }
+                PageCol::Shared(shared) if identity => Arc::unwrap_or_clone(shared),
+                PageCol::Shared(shared) => match Arc::try_unwrap(shared) {
                     Ok(mut owned) => {
                         owned.compact_by_sel(sel);
                         owned
@@ -2825,14 +2845,17 @@ fn read_column_chunk_pages(
                             || (),
                         )
                         .expect("page selection indices are in bounds"),
-                }
+                },
             };
             decoded.push(picked);
         } else {
             if let Some((_, ref mut surv_out)) = page_preds {
                 surv_out.extend(p_lo..p_hi);
             }
-            decoded.push(Arc::unwrap_or_clone(col));
+            decoded.push(match col {
+                PageCol::Owned(owned) => owned,
+                PageCol::Shared(shared) => Arc::unwrap_or_clone(shared),
+            });
         }
     }
     Ok(concat_column_vectors(decoded, ty, budget))

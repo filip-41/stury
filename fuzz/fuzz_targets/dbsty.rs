@@ -445,7 +445,7 @@ fn exercise_open_verify_and_scan(files: BTreeMap<String, Vec<u8>>, try_rw: bool,
     let (q_str, like_pat, re_pat, sopts) = fuzz_search_params(seed);
     // 1. Read-only open + verify + scan_table + scan_rows + point get + DbTableSource SQL.
     let ro_vfs = Arc::new(FuzzStoreVfs::from_files(files.clone()));
-    if let Ok(db) = DbEngine::open_read_only(
+    if let Ok(db) = DbEngine::open(
         Arc::clone(&ro_vfs) as Arc<dyn StoreVfs>,
         DbOptions::read_only(),
     ) {

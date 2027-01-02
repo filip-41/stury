@@ -19,15 +19,14 @@ use stury::engine::vm::{
 };
 use stury::formats::json::cst::{JsonDialect, parse_json_cst, project_json_tape};
 use stury::formats::json::{
-    self, Framing, ParseOptions, StreamOptions, build_with_tier, validate_stream_with_tier,
-    validate_with_tier,
+    self, Framing, ParseOptions, StreamOptions, build, validate, validate_stream,
 };
-use stury::formats::parquet::{ParquetReadOptions, ParquetSource, read_parquet_batches};
+use stury::formats::parquet::{ParquetReadOptions, ParquetSource};
 use stury::formats::xml::cst::{parse_xml_cst, project_xml_tape};
-use stury::formats::yaml::cst::{parse_yaml_cst, project_yaml_tape};
+use stury::formats::yaml::cst::{parse_yaml_cst, project_yaml_document_tape};
 use stury::host::{InlineExecutor, NeverCancel, NoopClock, OwnedReadAt};
 use stury::kern::IsaTier;
-use stury::lang::jq::{JqCompileOptions, compile_jq_with_options};
+use stury::lang::jq::{JqCompileOptions, compile_jq};
 use stury::lang::sq::SqCompileOptions;
 use stury::lang::sql::{SqlOptions, TableSchema};
 use stury::lang::{css, jsonpath, peg, xpath};
@@ -105,20 +104,26 @@ fn replay_json_corpus() {
         let bytes = fs::read(&path).unwrap();
         let is_ndjson = path.extension().is_some_and(|e| e == "ndjson");
         if is_ndjson {
-            let port = validate_stream_with_tier(
+            let port = validate_stream(
                 &bytes,
                 Framing::Ndjson,
-                StreamOptions::default(),
-                IsaTier::Portable,
+                stury::formats::json::StreamOptions {
+                    parse: (StreamOptions::default())
+                        .parse
+                        .with_tier(IsaTier::Portable),
+                    ..(StreamOptions::default())
+                },
                 &exec,
                 &NeverCancel,
             );
             for &tier in &tiers {
-                let got = validate_stream_with_tier(
+                let got = validate_stream(
                     &bytes,
                     Framing::Ndjson,
-                    StreamOptions::default(),
-                    tier,
+                    stury::formats::json::StreamOptions {
+                        parse: (StreamOptions::default()).parse.with_tier(tier),
+                        ..(StreamOptions::default())
+                    },
                     &exec,
                     &NeverCancel,
                 );
@@ -130,16 +135,16 @@ fn replay_json_corpus() {
             continue;
         }
 
-        let v_port = validate_with_tier(&bytes, IsaTier::Portable, opts).is_ok();
-        let b_port = build_with_tier(&bytes, IsaTier::Portable, opts).ok();
+        let v_port = validate(&bytes, (opts).with_tier(IsaTier::Portable)).is_ok();
+        let b_port = build(&bytes, (opts).with_tier(IsaTier::Portable)).ok();
         for &tier in &tiers {
             assert_eq!(
-                validate_with_tier(&bytes, tier, opts).is_ok(),
+                validate(&bytes, (opts).with_tier(tier)).is_ok(),
                 v_port,
                 "{}: {tier:?}",
                 path.display()
             );
-            let b = build_with_tier(&bytes, tier, opts).ok();
+            let b = build(&bytes, (opts).with_tier(tier)).ok();
             assert_eq!(b.is_some(), b_port.is_some());
             if let (Some(t1), Some(t2)) = (b, &b_port) {
                 assert_eq!(t1.nodes(), t2.nodes());
@@ -192,8 +197,8 @@ fn replay_cst_corpus() {
             FormatId::Json => parse_json_cst(buf, JsonDialect::Json),
             FormatId::Jsonc => parse_json_cst(buf, JsonDialect::Jsonc),
             FormatId::Json5 => parse_json_cst(buf, JsonDialect::Json5),
-            FormatId::Yaml => parse_yaml_cst(buf),
-            FormatId::Xml => parse_xml_cst(buf),
+            FormatId::Yaml => parse_yaml_cst(buf, stury::formats::yaml::DEFAULT_YAML_MAX_DEPTH),
+            FormatId::Xml => parse_xml_cst(buf, stury::formats::xml::MAX_XML_DEPTH),
             _ => unreachable!(),
         }
         .unwrap_or_else(|e| panic!("failed parsing {}: {e:?}", path.display()));
@@ -207,7 +212,12 @@ fn replay_cst_corpus() {
                 assert_eq!(t.nodes().len(), p.len());
             }
             FormatId::Yaml => {
-                let (t, _, p) = project_yaml_tape(&tree).unwrap();
+                let (t, _, p) = project_yaml_document_tape(
+                    &tree,
+                    0,
+                    stury::formats::yaml::YamlReadOptions::for_source_len(tree.source().len()),
+                )
+                .unwrap();
                 assert_eq!(t.nodes().len(), p.len());
             }
             FormatId::Xml => {
@@ -283,18 +293,24 @@ fn replay_parquet_corpus() {
             target_parallelism: 2,
             dynamic_filter: None,
         };
-        let Ok(src) = ParquetSource::with_options(Arc::clone(&reader) as Arc<_>, opts) else {
+        let Ok(src) = ParquetSource::new(Arc::clone(&reader) as Arc<_>, None, opts) else {
             // Corrupt seed must fail cleanly with Err, never panic.
             continue;
         };
         let schema = src.logical_schema();
-        let all_batches = read_parquet_batches(
+        let all_batches = stury::formats::parquet::ParquetSource::new(
             Arc::clone(&reader) as Arc<_>,
             None,
-            Vec::new(),
-            &InlineExecutor,
-            &NeverCancel,
+            stury::formats::parquet::ParquetReadOptions {
+                projection: None,
+                predicates: Vec::new(),
+                target_parallelism: stury::host::Executor::parallelism(&InlineExecutor),
+                ..Default::default()
+            },
         )
+        .and_then(|__s| {
+            stury::formats::parquet::read_parquet_batches(&__s, &InlineExecutor, &NeverCancel)
+        })
         .unwrap();
 
         // Test exact filtered vs unfiltered parity with scaled Decimal / typed predicate on col 0.
@@ -321,7 +337,7 @@ fn replay_parquet_corpus() {
                 target_parallelism: 2,
                 dynamic_filter: None,
             };
-            let f_src = ParquetSource::with_options(Arc::clone(&reader) as Arc<_>, f_opts).unwrap();
+            let f_src = ParquetSource::new(Arc::clone(&reader) as Arc<_>, None, f_opts).unwrap();
             let mut st = f_src.new_worker_state();
             let mut batch = VectorBatch::new_with_schema(&schema, BATCH_SIZE);
             let mut got = Vec::new();
@@ -499,7 +515,7 @@ fn replay_jq_corpus() {
 
     for path in seed_files("jq") {
         let filter = fs::read_to_string(&path).unwrap();
-        let c_hybrid = compile_jq_with_options(
+        let c_hybrid = compile_jq(
             &filter,
             &JqCompileOptions {
                 enable_hybrid_split: true,
@@ -507,7 +523,7 @@ fn replay_jq_corpus() {
             },
         )
         .unwrap();
-        let c_pure = compile_jq_with_options(
+        let c_pure = compile_jq(
             &filter,
             &JqCompileOptions {
                 enable_hybrid_split: false,
@@ -545,13 +561,17 @@ fn replay_jq_corpus() {
 
 #[test]
 fn replay_nav_corpus() {
-    let json_tape = json::build(br#"{"a":[1,2,{"b":"x"}]}"#).unwrap();
+    let json_tape = json::build(
+        br#"{"a":[1,2,{"b":"x"}]}"#,
+        stury::formats::json::ParseOptions::default(),
+    )
+    .unwrap();
     let xml_buf = SourceBuf::from_utf8(
         b"<r id='1' xmlns:p='http://ex.test/p'><div class='c'><span/></div><a k='v'>hi</a></r>"
             .to_vec(),
     )
     .unwrap();
-    let xml_tree = parse_xml_cst(xml_buf).unwrap();
+    let xml_tree = parse_xml_cst(xml_buf, stury::formats::xml::MAX_XML_DEPTH).unwrap();
     let (xml_tape, _, _) = project_xml_tape(&xml_tree).unwrap();
 
     for path in seed_files("nav") {
@@ -567,8 +587,16 @@ fn replay_nav_corpus() {
                 quirks_mode,
             };
             if q.starts_with('$') {
-                let plan = jsonpath::compile_with_paths(q).unwrap();
-                let res = eval_plan(&json_tape, &plan, &opts).unwrap();
+                let plan = jsonpath::compile(
+                    q,
+                    &jsonpath::JsonPathOptions {
+                        track_normalized_paths: true,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                let idx = stury::engine::nav::TapeIndex::new(&json_tape);
+                let res = eval_plan(&idx, &plan, &opts).unwrap();
                 if let NavValue::NodeSet(nodes) = &res.value {
                     assert_eq!(res.normalized_paths.len(), nodes.len());
                     assert!(
@@ -578,8 +606,9 @@ fn replay_nav_corpus() {
                     );
                 }
             } else if q.starts_with('/') {
-                let plan = xpath::compile(q).unwrap();
-                let res = eval_plan(&xml_tape, &plan, &opts).unwrap();
+                let plan = xpath::compile(q, &Default::default()).unwrap();
+                let idx = stury::engine::nav::TapeIndex::new(&xml_tape);
+                let res = eval_plan(&idx, &plan, &opts).unwrap();
                 if let NavValue::NodeSet(nodes) = &res.value {
                     assert!(
                         nodes
@@ -588,8 +617,9 @@ fn replay_nav_corpus() {
                     );
                 }
             } else {
-                let plan = css::compile(q).unwrap();
-                let res = eval_plan(&xml_tape, &plan, &opts).unwrap();
+                let plan = css::compile(q, &Default::default()).unwrap();
+                let idx = stury::engine::nav::TapeIndex::new(&xml_tape);
+                let res = eval_plan(&idx, &plan, &opts).unwrap();
                 if let NavValue::NodeSet(nodes) = &res.value {
                     assert!(
                         nodes
@@ -649,7 +679,7 @@ fn replay_peg_corpus() {
             continue;
         }
 
-        let prog = peg::compile(src).unwrap();
+        let prog = peg::compile(src, &Default::default()).unwrap();
         let mut prog_nm = prog.clone();
         prog_nm.memo_count = 0;
         let eng_m = PegEngine::new(prog).unwrap();
@@ -657,8 +687,8 @@ fn replay_peg_corpus() {
         let (mut sc_m, mut sc_nm) = (PegScratch::new(), PegScratch::new());
         for &inp in inputs {
             let matched = eng_m.matches(inp, &mut sc_m);
-            let rm = eng_m.parse_to_tape(inp, false, &limits, &mut sc_m);
-            let rnm = eng_nm.parse_to_tape(inp, false, &limits, &mut sc_nm);
+            let rm = eng_m.parse_to_tape(inp, None, false, &limits, &mut sc_m);
+            let rnm = eng_nm.parse_to_tape(inp, None, false, &limits, &mut sc_nm);
             match (&rm, &rnm) {
                 (Ok(a), Ok(b)) => {
                     assert!(matched);
@@ -734,7 +764,7 @@ fn replay_sq_corpus() {
 
         if name == "relational_query.sq" {
             let res = eng
-                .query_sq_with_options(&src_text, &run_opts)
+                .query_sq(&src_text, &run_opts)
                 .unwrap_or_else(|e| panic!("relational sq seed failed ({name}): {e}"));
             assert!(
                 res.used_relational_plan,
@@ -825,25 +855,15 @@ fn optional_fuzz_corpus_seeds(subdir: &str, max_files: usize) -> Vec<(String, Ve
 #[test]
 fn replay_config_and_cst_edit_corpus() {
     use stury::formats::dotenv::{
-        self, DotenvOptions, DotenvWriter, parse_dotenv_cst_with_options,
-        project_dotenv_tape_with_options,
+        self, DotenvOptions, DotenvWriter, parse_dotenv_cst, project_dotenv_tape,
     };
-    use stury::formats::hcl::{
-        self, HclLimits, parse_hcl_cst_with_limits, project_hcl_tape, write_hcl,
-    };
-    use stury::formats::ini::{
-        self, IniOptions, IniWriter, parse_ini_cst_with_options, project_ini_tape_with_options,
-    };
-    use stury::formats::lua::{
-        self, LuaOptions, LuaWriter, parse_lua_cst_with_options, project_lua_tape_with_options,
-    };
+    use stury::formats::hcl::{self, HclLimits, parse_hcl_cst, project_hcl_tape, write_hcl};
+    use stury::formats::ini::{self, IniOptions, IniWriter, parse_ini_cst, project_ini_tape};
+    use stury::formats::lua::{self, LuaOptions, LuaWriter, parse_lua_cst, project_lua_tape};
     use stury::formats::properties::{
-        self, PropertiesOptions, PropertiesWriter, parse_properties_cst_with_options,
-        project_properties_tape_with_options,
+        self, PropertiesOptions, PropertiesWriter, parse_properties_cst, project_properties_tape,
     };
-    use stury::formats::toml::{
-        self, TomlLimits, TomlSpec, parse_toml_cst_with_limits, project_toml_tape, write_toml,
-    };
+    use stury::formats::toml::{self, TomlLimits, TomlWriter, parse_toml_cst, project_toml_tape};
     use stury::model::write::{FormatWriter, WriteOptions};
 
     // Embedded compact regression seeds for TOML, HCL, INI, Dotenv, Properties, and Lua.
@@ -862,8 +882,20 @@ fn replay_config_and_cst_edit_corpus() {
         LuaOptions::default(),
     );
 
-    assert!(toml::validate_with_spec(toml_valid, TomlSpec::V1_0).is_ok());
-    assert!(toml::validate_with_spec(b"a = 1\na = 2\n", TomlSpec::V1_0).is_err());
+    assert!(
+        toml::validate(
+            toml_valid,
+            &stury::formats::toml::TomlParseOptions::default()
+        )
+        .is_ok()
+    );
+    assert!(
+        toml::validate(
+            b"a = 1\na = 2\n",
+            &stury::formats::toml::TomlParseOptions::default()
+        )
+        .is_err()
+    );
     assert!(hcl::validate(b"resource \"broken\" { a = \n").is_err());
     assert!(lua::validate_with_options(b"return { a = ", lua_opts).is_err());
 
@@ -899,18 +931,31 @@ fn replay_config_and_cst_edit_corpus() {
         let wopts = WriteOptions::default();
         match fmt {
             FormatId::Toml => {
-                assert!(toml::validate_with_spec(raw, TomlSpec::V1_1).is_ok());
-                let t =
-                    parse_toml_cst_with_limits(src, TomlSpec::V1_1, TomlLimits::default()).unwrap();
+                assert!(
+                    toml::validate(raw, &stury::formats::toml::TomlParseOptions::default()).is_ok()
+                );
+                let t = parse_toml_cst(
+                    src,
+                    &stury::formats::toml::TomlParseOptions {
+                        limits: TomlLimits::default(),
+                        seed: None,
+                    },
+                )
+                .unwrap();
                 assert_eq!(t.render(), raw);
                 let (tape, facts, _) = project_toml_tape(&t).unwrap();
                 let mut out = Vec::new();
-                write_toml(&tape, facts.as_ref(), wopts, &mut out).unwrap();
-                assert!(toml::validate_with_spec(&out, TomlSpec::V1_1).is_ok());
+                let mut tw = TomlWriter::new(wopts).unwrap();
+                tw.write_tree(&tape, facts.as_ref(), &mut out).unwrap();
+                tw.finish(&mut out).unwrap();
+                assert!(
+                    toml::validate(&out, &stury::formats::toml::TomlParseOptions::default())
+                        .is_ok()
+                );
             }
             FormatId::Hcl => {
                 assert!(hcl::validate(raw).is_ok());
-                let t = parse_hcl_cst_with_limits(src, HclLimits::default()).unwrap();
+                let t = parse_hcl_cst(src, HclLimits::default()).unwrap();
                 assert_eq!(t.render(), raw);
                 let (tape, facts, _) = project_hcl_tape(&t).unwrap();
                 let mut out = Vec::new();
@@ -919,17 +964,17 @@ fn replay_config_and_cst_edit_corpus() {
             }
             FormatId::Ini => {
                 assert!(ini::validate_with_options(raw, ini_opts).is_ok());
-                let t = parse_ini_cst_with_options(src, ini_opts).unwrap();
+                let t = parse_ini_cst(src, ini_opts).unwrap();
                 assert_eq!(t.render(), raw);
-                let (tape, facts, _) = project_ini_tape_with_options(&t, ini_opts).unwrap();
+                let (tape, facts, _) = project_ini_tape(&t, ini_opts).unwrap();
                 let out = write_with(&mut IniWriter::new(wopts).unwrap(), &tape, facts.as_ref());
                 assert!(ini::validate_with_options(&out, ini_opts).is_ok());
             }
             FormatId::Dotenv => {
                 assert!(dotenv::validate_with_options(raw, dotenv_opts).is_ok());
-                let t = parse_dotenv_cst_with_options(src, dotenv_opts).unwrap();
+                let t = parse_dotenv_cst(src, dotenv_opts).unwrap();
                 assert_eq!(t.render(), raw);
-                let (tape, facts, _) = project_dotenv_tape_with_options(&t, dotenv_opts).unwrap();
+                let (tape, facts, _) = project_dotenv_tape(&t, dotenv_opts).unwrap();
                 let out = write_with(
                     &mut DotenvWriter::new(wopts).unwrap(),
                     &tape,
@@ -939,10 +984,9 @@ fn replay_config_and_cst_edit_corpus() {
             }
             FormatId::Properties => {
                 assert!(properties::validate_with_options(raw, props_opts).is_ok());
-                let t = parse_properties_cst_with_options(src, props_opts).unwrap();
+                let t = parse_properties_cst(src, props_opts).unwrap();
                 assert_eq!(t.render(), raw);
-                let (tape, facts, _) =
-                    project_properties_tape_with_options(&t, props_opts).unwrap();
+                let (tape, facts, _) = project_properties_tape(&t, props_opts).unwrap();
                 let out = write_with(
                     &mut PropertiesWriter::new(wopts).unwrap(),
                     &tape,
@@ -952,9 +996,9 @@ fn replay_config_and_cst_edit_corpus() {
             }
             FormatId::Lua => {
                 assert!(lua::validate_with_options(raw, lua_opts).is_ok());
-                let t = parse_lua_cst_with_options(src, lua_opts).unwrap();
+                let t = parse_lua_cst(src, lua_opts).unwrap();
                 assert_eq!(t.render(), raw);
-                let (tape, facts, _) = project_lua_tape_with_options(&t, lua_opts).unwrap();
+                let (tape, facts, _) = project_lua_tape(&t, lua_opts).unwrap();
                 let out = write_with(&mut LuaWriter::new(wopts).unwrap(), &tape, facts.as_ref());
                 assert!(lua::validate_with_options(&out, lua_opts).is_ok());
             }
@@ -992,31 +1036,35 @@ fn replay_config_and_cst_edit_corpus() {
     // Replay optional untracked `fuzz/corpus/config_cst_edit` seeds without panicking.
     for (name, bytes) in optional_fuzz_corpus_seeds("config_cst_edit", 64) {
         let payload = if bytes.len() > 2 { &bytes[2..] } else { &bytes };
-        let _ = toml::validate_with_spec(payload, TomlSpec::V1_1);
+        let _ = toml::validate(payload, &stury::formats::toml::TomlParseOptions::default());
         let _ = hcl::validate(payload);
         let _ = ini::validate_with_options(payload, ini_opts);
         let _ = dotenv::validate_with_options(payload, dotenv_opts);
         let _ = properties::validate_with_options(payload, props_opts);
         let _ = lua::validate_with_options(payload, lua_opts);
         if let Ok(src) = SourceBuf::from_utf8(payload.to_vec()) {
-            if let Ok(t) =
-                parse_toml_cst_with_limits(src.clone(), TomlSpec::V1_1, TomlLimits::default())
-            {
+            if let Ok(t) = parse_toml_cst(
+                src.clone(),
+                &stury::formats::toml::TomlParseOptions {
+                    limits: TomlLimits::default(),
+                    seed: None,
+                },
+            ) {
                 assert_eq!(t.render(), payload, "TOML corpus Law 1: {name}");
             }
-            if let Ok(t) = parse_hcl_cst_with_limits(src.clone(), HclLimits::default()) {
+            if let Ok(t) = parse_hcl_cst(src.clone(), HclLimits::default()) {
                 assert_eq!(t.render(), payload, "HCL corpus Law 1: {name}");
             }
-            if let Ok(t) = parse_ini_cst_with_options(src.clone(), ini_opts) {
+            if let Ok(t) = parse_ini_cst(src.clone(), ini_opts) {
                 assert_eq!(t.render(), payload, "INI corpus Law 1: {name}");
             }
-            if let Ok(t) = parse_dotenv_cst_with_options(src.clone(), dotenv_opts) {
+            if let Ok(t) = parse_dotenv_cst(src.clone(), dotenv_opts) {
                 assert_eq!(t.render(), payload, "Dotenv corpus Law 1: {name}");
             }
-            if let Ok(t) = parse_properties_cst_with_options(src.clone(), props_opts) {
+            if let Ok(t) = parse_properties_cst(src.clone(), props_opts) {
                 assert_eq!(t.render(), payload, "Properties corpus Law 1: {name}");
             }
-            if let Ok(t) = parse_lua_cst_with_options(src, lua_opts) {
+            if let Ok(t) = parse_lua_cst(src, lua_opts) {
                 assert_eq!(t.render(), payload, "Lua corpus Law 1: {name}");
             }
         }
@@ -1026,9 +1074,7 @@ fn replay_config_and_cst_edit_corpus() {
 #[cfg(feature = "fmt-html")]
 #[test]
 fn replay_html_corpus() {
-    use stury::formats::html::{
-        HtmlParseOptions, parse_html_fragment, parse_html_with_options, write_html,
-    };
+    use stury::formats::html::{HtmlParseOptions, parse_html, parse_html_fragment};
     use stury::model::write::WriteOptions;
 
     let embedded: &[&[u8]] = &[
@@ -1051,11 +1097,22 @@ fn replay_html_corpus() {
     let parse_opts = HtmlParseOptions::default();
     let write_opts = WriteOptions::default();
     for (name, html) in &inputs {
-        if let Ok(doc) = parse_html_with_options(html, &parse_opts) {
-            match write_html(&doc.tape, doc.facts.as_ref(), &write_opts) {
+        if let Ok(doc) = parse_html(html, &parse_opts) {
+            match (|| -> Result<Vec<u8>, stury::model::write::WriteError> {
+                let mut __out = Vec::new();
+                let mut __w = stury::formats::html::HtmlWriter::new(write_opts.clone())?;
+                stury::model::write::FormatWriter::write_tree(
+                    &mut __w,
+                    &doc.tape,
+                    doc.facts.as_ref(),
+                    &mut __out,
+                )?;
+                stury::model::write::FormatWriter::finish(&mut __w, &mut __out)?;
+                Ok(__out)
+            })() {
                 Ok(serialized) => {
                     assert!(
-                        parse_html_with_options(&serialized, &parse_opts).is_ok(),
+                        parse_html(&serialized, &parse_opts).is_ok(),
                         "write_html output failed re-parse on {name}"
                     );
                 }
@@ -1066,7 +1123,12 @@ fn replay_html_corpus() {
                 Err(e) => panic!("write_html failed on {name}: {e:?}"),
             }
         }
-        let _ = parse_html_fragment(html, "div", &parse_opts);
+        let _ = parse_html_fragment(
+            html,
+            stury::formats::html::Namespace::Html,
+            "div",
+            &parse_opts,
+        );
     }
 }
 
@@ -1094,21 +1156,38 @@ fn replay_xml_yaml_writers_and_cst_edit_corpus() {
         let src = SourceBuf::from_utf8(seed.to_vec()).unwrap();
         let mut out = Vec::new();
         if fmt == FormatId::Xml {
-            let tree = parse_xml_cst(src).unwrap();
+            let tree = parse_xml_cst(src, stury::formats::xml::MAX_XML_DEPTH).unwrap();
             assert_eq!(tree.render(), seed);
             let (tape, facts, _) = project_xml_tape(&tree).unwrap();
-            let mut w = XmlWriter::new(WriteOptions::default()).unwrap();
+            let mut w = XmlWriter::new(WriteOptions::default().into()).unwrap();
             w.write_tree(&tape, facts.as_ref(), &mut out).unwrap();
             w.finish(&mut out).unwrap();
-            assert!(parse_xml_cst(SourceBuf::from_utf8(out).unwrap()).is_ok());
+            assert!(
+                parse_xml_cst(
+                    SourceBuf::from_utf8(out).unwrap(),
+                    stury::formats::xml::MAX_XML_DEPTH
+                )
+                .is_ok()
+            );
         } else {
-            let tree = parse_yaml_cst(src).unwrap();
+            let tree = parse_yaml_cst(src, stury::formats::yaml::DEFAULT_YAML_MAX_DEPTH).unwrap();
             assert_eq!(tree.render(), seed);
-            let (tape, facts, _) = project_yaml_tape(&tree).unwrap();
-            let mut w = YamlWriter::new(WriteOptions::default()).unwrap();
+            let (tape, facts, _) = project_yaml_document_tape(
+                &tree,
+                0,
+                stury::formats::yaml::YamlReadOptions::for_source_len(tree.source().len()),
+            )
+            .unwrap();
+            let mut w = YamlWriter::new(WriteOptions::default().into()).unwrap();
             w.write_tree(&tape, facts.as_ref(), &mut out).unwrap();
             w.finish(&mut out).unwrap();
-            assert!(parse_yaml_cst(SourceBuf::from_utf8(out).unwrap()).is_ok());
+            assert!(
+                parse_yaml_cst(
+                    SourceBuf::from_utf8(out).unwrap(),
+                    stury::formats::yaml::DEFAULT_YAML_MAX_DEPTH
+                )
+                .is_ok()
+            );
         }
 
         let mut s = EditSession::parse(seed, fmt).unwrap();
@@ -1128,10 +1207,10 @@ fn replay_xml_yaml_writers_and_cst_edit_corpus() {
 
     for (name, bytes) in optional_fuzz_corpus_seeds("cst_roundtrip_and_edit", 64) {
         if let Ok(src) = SourceBuf::from_utf8(bytes.clone()) {
-            if let Ok(t) = parse_xml_cst(src.clone()) {
+            if let Ok(t) = parse_xml_cst(src.clone(), stury::formats::xml::MAX_XML_DEPTH) {
                 assert_eq!(t.render(), bytes, "XML corpus Law 1: {name}");
             }
-            if let Ok(t) = parse_yaml_cst(src) {
+            if let Ok(t) = parse_yaml_cst(src, stury::formats::yaml::DEFAULT_YAML_MAX_DEPTH) {
                 assert_eq!(t.render(), bytes, "YAML corpus Law 1: {name}");
             }
         }
@@ -1143,8 +1222,7 @@ fn replay_xml_yaml_writers_and_cst_edit_corpus() {
 fn replay_binary_and_arrow_corpus() {
     use crate::common::columnar::{col_f64, col_i64, col_utf8_opt};
     use stury::formats::arrow::{
-        ArrowReadOptions, ArrowWriteOptions, read_arrow_file, read_arrow_stream, write_arrow_file,
-        write_arrow_stream,
+        ArrowReadOptions, ArrowWriteOptions, read_arrow_file, read_arrow_stream,
     };
     use stury::formats::cbor::{self, CborWriteOptions, CborWriter};
     use stury::formats::msgpack::{self, MsgPackWriteOptions, MsgPackWriter};
@@ -1154,7 +1232,6 @@ fn replay_binary_and_arrow_corpus() {
     let encode_cbor_det = |doc: &cbor::CborDocument<'_>| -> Vec<u8> {
         let mut w = CborWriter::new(CborWriteOptions {
             deterministic: true,
-            legacy_length_first_keys: false,
             max_depth: 64,
         });
         let mut out = Vec::new();
@@ -1173,13 +1250,20 @@ fn replay_binary_and_arrow_corpus() {
         &[0xa2, 0x61, b'a'],
     ];
     for (idx, seed) in cbor_seeds.iter().enumerate() {
-        let v = cbor::validate(seed);
-        let p = cbor::parse(seed);
+        let v = cbor::validate(seed, stury::formats::cbor::CborOptions::default());
+        let p = cbor::parse(seed, stury::formats::cbor::CborOptions::default());
         assert_eq!(v.is_ok(), p.is_ok(), "CBOR validate/parse mismatch #{idx}");
         if let Ok(doc) = p {
-            assert_eq!(cbor::parse_stream(seed).unwrap().len(), 1);
+            assert_eq!(
+                cbor::parse_stream(seed, stury::formats::cbor::CborOptions::default())
+                    .unwrap()
+                    .len(),
+                1
+            );
             let out1 = encode_cbor_det(&doc);
-            let out2 = encode_cbor_det(&cbor::parse(&out1).unwrap());
+            let out2 = encode_cbor_det(
+                &cbor::parse(&out1, stury::formats::cbor::CborOptions::default()).unwrap(),
+            );
             assert_eq!(out1, out2, "CBOR deterministic idempotency failed #{idx}");
         }
     }
@@ -1194,20 +1278,27 @@ fn replay_binary_and_arrow_corpus() {
         &[0x82, 0xa1, b'a'],
     ];
     for (idx, seed) in mp_seeds.iter().enumerate() {
-        let v = msgpack::validate(seed);
-        let p = msgpack::parse(seed);
+        let v = msgpack::validate(seed, stury::formats::msgpack::MsgPackOptions::default());
+        let p = msgpack::parse(seed, stury::formats::msgpack::MsgPackOptions::default());
         assert_eq!(
             v.is_ok(),
             p.is_ok(),
             "MsgPack validate/parse mismatch #{idx}"
         );
         if let Ok(doc) = p {
-            assert_eq!(msgpack::parse_stream(seed).unwrap().len(), 1);
+            assert_eq!(
+                msgpack::parse_stream(seed, stury::formats::msgpack::MsgPackOptions::default())
+                    .unwrap()
+                    .len(),
+                1
+            );
             let mut w = MsgPackWriter::new(MsgPackWriteOptions::default());
             let mut out = Vec::new();
             w.write_tree(&doc.tape, Some(&doc.facts), &mut out).unwrap();
             w.finish(&mut out).unwrap();
-            assert!(msgpack::parse(&out).is_ok());
+            assert!(
+                msgpack::parse(&out, stury::formats::msgpack::MsgPackOptions::default()).is_ok()
+            );
         }
     }
 
@@ -1224,11 +1315,14 @@ fn replay_binary_and_arrow_corpus() {
         0,
     );
 
-    let arrow_file = write_arrow_file(
+    let arrow_file = stury::formats::arrow::write_arrow(
         &names,
         &schema,
         std::slice::from_ref(&batch),
-        ArrowWriteOptions::default(),
+        stury::formats::arrow::ArrowWriteOptions {
+            format: stury::formats::arrow::ArrowFormat::File,
+            ..(ArrowWriteOptions::default())
+        },
     )
     .unwrap();
     let (file_sch, file_batches) = read_arrow_file(
@@ -1251,8 +1345,16 @@ fn replay_binary_and_arrow_corpus() {
             Ok(n)
         }
     }
-    let arrow_stream =
-        write_arrow_stream(&names, &schema, &[batch], ArrowWriteOptions::default()).unwrap();
+    let arrow_stream = stury::formats::arrow::write_arrow(
+        &names,
+        &schema,
+        &[batch],
+        stury::formats::arrow::ArrowWriteOptions {
+            format: stury::formats::arrow::ArrowFormat::Stream,
+            ..(ArrowWriteOptions::default())
+        },
+    )
+    .unwrap();
     let (stream_sch, stream_batches) =
         read_arrow_stream(SliceByteRead(&arrow_stream), ArrowReadOptions::default()).unwrap();
     assert_eq!(stream_sch.fields.len(), 3);
@@ -1276,12 +1378,12 @@ fn replay_binary_and_arrow_corpus() {
     for (_, bytes) in optional_fuzz_corpus_seeds("binary_arrow", 64) {
         let payload = if bytes.len() > 2 { &bytes[2..] } else { &bytes };
         assert_eq!(
-            cbor::validate(payload).is_ok(),
-            cbor::parse(payload).is_ok()
+            cbor::validate(payload, stury::formats::cbor::CborOptions::default()).is_ok(),
+            cbor::parse(payload, stury::formats::cbor::CborOptions::default()).is_ok()
         );
         assert_eq!(
-            msgpack::validate(payload).is_ok(),
-            msgpack::parse(payload).is_ok()
+            msgpack::validate(payload, stury::formats::msgpack::MsgPackOptions::default()).is_ok(),
+            msgpack::parse(payload, stury::formats::msgpack::MsgPackOptions::default()).is_ok()
         );
         let _ = read_arrow_stream(SliceByteRead(payload), ArrowReadOptions::default());
     }
@@ -1324,12 +1426,20 @@ fn replay_sheet_xlsx_ods_xls_corpus() {
     let patch_opts = PatchOptions {
         recalculate: true,
         limits,
+        strip_signatures: false,
     };
 
     // XLSX & ODS round-trip + formula recalc + surgical patch.
     for fmt in [SheetFormat::Xlsx, SheetFormat::Ods] {
         let bytes = if fmt == SheetFormat::Xlsx {
-            write_xlsx_workbook(&make_wb(fmt)).unwrap()
+            write_xlsx_workbook(
+                &make_wb(fmt),
+                &stury::formats::sheet::SheetWriteOptions {
+                    shared_strings: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
         } else {
             write_ods_workbook(&make_wb(fmt)).unwrap()
         };
@@ -1417,11 +1527,15 @@ fn replay_diff_and_merge_corpus() {
             ..DiffOptions::default()
         };
         let ops = diff_values(&a, &b, &opts).unwrap();
-        let patched = apply_patch_value(&a, &ops).unwrap();
+        let patched =
+            apply_patch_value(&a, &ops, &stury::ops::diff::PatchOptions::default()).unwrap();
         assert_eq!(patched, b);
         let patch_json = diff_to_json_patch(&ops).unwrap();
         let reparsed = parse_json_patch(patch_json.as_bytes()).unwrap();
-        assert_eq!(apply_patch_value(&a, &reparsed).unwrap(), b);
+        assert_eq!(
+            apply_patch_value(&a, &reparsed, &stury::ops::diff::PatchOptions::default()).unwrap(),
+            b
+        );
     }
     assert!(parse_json_patch(br#"[{"op":"bogus","path":"/a"}]"#).is_err());
 

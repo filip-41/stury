@@ -6,8 +6,7 @@ use std::collections::BTreeMap;
 use libfuzzer_sys::fuzz_target;
 use serde::{Deserialize, Serialize};
 use stury::formats::json::{
-    FlatObject, JsonCursor, JsonKind, ParseOptions, build_with_options,
-    from_json_slice_with_options, to_json_vec, validate_with_options,
+    FlatObject, JsonCursor, JsonKind, ParseOptions, build, from_json_slice, to_json_vec, validate,
 };
 use stury::model::ParseError;
 use stury::model::columnar::ScalarValue;
@@ -130,16 +129,16 @@ fn walk_cursor(cur: &mut JsonCursor<'_>) -> Result<(), ParseError> {
 
 macro_rules! check_derive_type {
     ($ty:ty, $payload:expr, $opts:expr, $valid:expr) => {
-        if let Ok(val) = from_json_slice_with_options::<$ty>($payload, $opts) {
+        if let Ok(val) = from_json_slice::<$ty>($payload, $opts) {
             assert!(
                 $valid,
                 "SturyDecode accepted invalid RFC 8259 JSON (opts={:?})",
                 $opts
             );
             let encoded = to_json_vec(&val);
-            validate_with_options(&encoded, ParseOptions::default())
+            validate(&encoded, ParseOptions::default())
                 .expect("SturyEncode emitted invalid RFC 8259 JSON");
-            let redecoded: $ty = from_json_slice_with_options(
+            let redecoded: $ty = from_json_slice(
                 &encoded,
                 ParseOptions {
                     max_depth: FUZZ_MAX_DEPTH,
@@ -157,7 +156,7 @@ macro_rules! check_derive_type {
 
 macro_rules! check_serde_type {
     ($ty:ty, $payload:expr, $opts:expr, $valid:expr) => {
-        if let Ok(val) = serde_bridge::from_json_slice_with_options::<$ty>($payload, $opts) {
+        if let Ok(val) = serde_bridge::from_json_slice::<$ty>($payload, $opts) {
             assert!(
                 $valid,
                 "serde_bridge accepted invalid JSON for {}",
@@ -165,9 +164,9 @@ macro_rules! check_serde_type {
             );
             let enc = serde_bridge::to_json_vec(&val)
                 .unwrap_or_else(|e| panic!("to_json_vec({}) failed: {e:?}", stringify!($ty)));
-            validate_with_options(&enc, ParseOptions::default())
+            validate(&enc, ParseOptions::default())
                 .expect("serde_bridge::to_json_vec emitted invalid JSON");
-            let back: $ty = serde_bridge::from_json_slice_with_options(
+            let back: $ty = serde_bridge::from_json_slice(
                 &enc,
                 ParseOptions {
                     max_depth: FUZZ_MAX_DEPTH,
@@ -192,13 +191,14 @@ fuzz_target!(|data: &[u8]| {
         allow_bom,
         allow_trailing: false,
         max_depth: FUZZ_MAX_DEPTH,
+        ..ParseOptions::default()
     };
 
-    let valid = validate_with_options(payload, opts).is_ok();
+    let valid = validate(payload, opts).is_ok();
 
     // 1. JsonCursor::skip_value + finish parity against validate_with_options.
     let skip_ok = {
-        let mut cur = JsonCursor::with_options(payload, opts);
+        let mut cur = JsonCursor::new(payload, opts);
         !cur.is_eof() && cur.skip_value().and_then(|()| cur.finish()).is_ok()
     };
     assert_eq!(
@@ -208,7 +208,7 @@ fuzz_target!(|data: &[u8]| {
 
     // 2. Full pull-cursor walk parity against validate_with_options.
     let walk_ok = {
-        let mut cur = JsonCursor::with_options(payload, opts);
+        let mut cur = JsonCursor::new(payload, opts);
         !cur.is_eof() && walk_cursor(&mut cur).and_then(|()| cur.finish()).is_ok()
     };
     assert_eq!(
@@ -218,7 +218,7 @@ fuzz_target!(|data: &[u8]| {
 
     // 3. FlatObject collection + key operations when input begins with an object.
     {
-        let mut cur = JsonCursor::with_options(payload, opts);
+        let mut cur = JsonCursor::new(payload, opts);
         if cur.peek_kind() == Ok(JsonKind::Object) {
             let flat_res = FlatObject::collect(&mut cur).and_then(|mut flat| {
                 cur.finish()?;
@@ -246,31 +246,30 @@ fuzz_target!(|data: &[u8]| {
     check_derive_type!(AdjacentEnum, payload, opts, valid);
     check_derive_type!(UntaggedEnum, payload, opts, valid);
 
-    // 5. serde_bridge::from_json_slice_with_options parity for IgnoredAny and typed serde models.
-    let ignored_ok =
-        serde_bridge::from_json_slice_with_options::<serde::de::IgnoredAny>(payload, opts).is_ok();
+    // 5. serde_bridge::from_json_slice parity for IgnoredAny and typed serde models.
+    let ignored_ok = serde_bridge::from_json_slice::<serde::de::IgnoredAny>(payload, opts).is_ok();
     assert_eq!(
         ignored_ok, valid,
-        "serde_bridge::from_json_slice_with_options::<IgnoredAny> disagreed with validate_with_options"
+        "serde_bridge::from_json_slice::<IgnoredAny> disagreed with validate_with_options"
     );
 
     check_serde_type!(SerdeRecord<'_>, payload, opts, valid);
     check_serde_type!(SerdeEnum, payload, opts, valid);
 
-    // 6. serde_bridge::from_json_slice_with_options vs serde_bridge::from_tape parity on ScalarValue
+    // 6. serde_bridge::from_json_slice vs serde_bridge::from_tape parity on ScalarValue
     //    (tape built with explicit `max_depth = FUZZ_MAX_DEPTH` so recursion is always bounded).
-    let direct_sv = serde_bridge::from_json_slice_with_options::<ScalarValue>(payload, opts);
+    let direct_sv = serde_bridge::from_json_slice::<ScalarValue>(payload, opts);
     if direct_sv.is_ok() {
         assert!(valid, "serde_bridge accepted invalid JSON for ScalarValue");
     }
 
-    match build_with_options(payload, opts) {
+    match build(payload, opts) {
         Ok(tape) => {
             assert!(
                 valid,
                 "build_with_options disagreed with validate_with_options"
             );
-            let tape_sv = serde_bridge::from_tape::<ScalarValue>(&tape);
+            let tape_sv = serde_bridge::from_tape::<ScalarValue>(&tape, 0);
             assert_eq!(
                 direct_sv.is_ok(),
                 tape_sv.is_ok(),
@@ -282,11 +281,11 @@ fuzz_target!(|data: &[u8]| {
                     "JsonDeserializer and TapeDeserializer ScalarValue diverged"
                 );
                 let enc = serde_bridge::to_json_vec(&a).expect("to_json_vec(ScalarValue) failed");
-                validate_with_options(&enc, ParseOptions::default())
+                validate(&enc, ParseOptions::default())
                     .expect("serde_bridge::to_json_vec(ScalarValue) emitted invalid JSON");
             }
-            let _ = serde_bridge::from_tape::<SerdeRecord<'_>>(&tape);
-            let _ = serde_bridge::from_tape::<SerdeEnum>(&tape);
+            let _ = serde_bridge::from_tape::<SerdeRecord<'_>>(&tape, 0);
+            let _ = serde_bridge::from_tape::<SerdeEnum>(&tape, 0);
         }
         Err(_) => {
             assert!(

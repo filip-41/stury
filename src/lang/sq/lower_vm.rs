@@ -8,7 +8,7 @@ use alloc::string::{String, ToString};
 use alloc::{vec, vec::Vec};
 
 use crate::ir::{
-    EvalDialect, FACT_ATTR, Instr, JqBinOp, JqCodeBuilder, JqEmbedSpec, JqProgram, Op, STEP_OPT,
+    EmbedSpec, EvalDialect, FACT_ATTR, Instr, JqBinOp, JqCodeBuilder, JqProgram, Op, STEP_OPT,
     SqFastCheckSpec, SqFastMsgPart, SqGroupSpec, SqPatternKind, SqPatternSpec, SqSortDir, SqSpecs,
     SqStructPat, SqTypeSpec, SqWindowSpec,
 };
@@ -473,7 +473,7 @@ impl<'a> VmCompiler<'a> {
         self.iter_arr();
         let j_done = self.op(Op::Jump);
         self.patch(j_fast);
-        self.op(Op::Iter);
+        self.op_f(Op::JqIter, STEP_OPT, 0, 0);
         self.patch(j_done);
     }
 
@@ -528,7 +528,7 @@ impl<'a> VmCompiler<'a> {
 
     fn iter_rows(&mut self, rows_slot: u16, vars: &[String]) -> u16 {
         self.load(rows_slot);
-        self.op(Op::Iter);
+        self.op_f(Op::JqIter, STEP_OPT, 0, 0);
         let rs = self.store_temp();
         for v in vars {
             self.load(rs);
@@ -842,7 +842,7 @@ impl<'a> VmCompiler<'a> {
                     }
                 }
                 let eid = self.embeds.len() as u32;
-                self.embeds.push(JqEmbedSpec {
+                self.embeds.push(EmbedSpec {
                     lang: em.lang.clone(),
                     body: em.body.trim().to_string(),
                     mode: em.mode,
@@ -1004,7 +1004,7 @@ impl<'a> VmCompiler<'a> {
                     Self::fold_acc_load,
                 );
             }
-            "avg" | "mean" => {
+            "avg" => {
                 let cnt_acc = self.acc_init(ScalarValue::Int64(0));
                 self.compile_stream_fold(
                     a0,
@@ -1014,8 +1014,7 @@ impl<'a> VmCompiler<'a> {
                         let item = c.store_temp();
                         c.op_r(Op::AccLoad, sum_acc);
                         c.load(item);
-                        c.k_str(name);
-                        c.builtin("__sq_avg_step", 3);
+                        c.builtin("__sq_avg_step", 2);
                         let j_skip2 = c.j_if_absent();
                         c.op_r(Op::AccStep, sum_acc);
                         let _ = c.inc_acc(cnt_acc);

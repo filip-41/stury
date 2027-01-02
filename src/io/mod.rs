@@ -17,13 +17,12 @@ pub use bz2::{Bzip2Reader, decompress_bz2};
 #[cfg(feature = "std")]
 pub use compress::CompressWriter;
 pub use compress::{
-    Compression, OutputCodec, compress_bytes, decompress_auto, decompress_stream, decompress_with,
-    detect_compression,
+    Compression, compress_bytes, decompress_auto, decompress_with, detect_compression,
 };
 pub use stream::{
-    ChunkTranscoder, StreamEncoding, TranscodeError, TranscodePolicy, TranscodingReader,
+    ChunkTranscoder, TextEncoding, TranscodeError, TranscodePolicy, TranscodingReader,
 };
-pub use xz::{DEFAULT_XZ_MAX_DICT_BYTES, XzReader, decompress_xz, decompress_xz_with_limits};
+pub use xz::{XzReader, decompress_xz};
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -466,10 +465,7 @@ pub(crate) fn fetch_coalesced_spans(
                 return Err(err);
             }
         };
-        let tracked = match budget {
-            Some(acct) => TrackedBuf::with_budget(data, len, Arc::clone(acct)),
-            None => TrackedBuf::new(data),
-        };
+        let tracked = TrackedBuf::new(data, budget.map(|acct| (len, Arc::clone(acct))));
         spans.push(CoalescedSpan {
             start: s,
             data: tracked,

@@ -47,16 +47,45 @@ pub(crate) fn parse_frontmatter(text: &str, lang: Option<&str>) -> Vec<FmEntry> 
 
 /// Strips one matching pair of outer `'...'` or `"..."` quotes after trimming ASCII whitespace.
 /// Returns `(unquoted_slice, was_quoted)`.
+/// Leaves values with unmatched or interior closing quotes (such as `"a" "b"`) untouched.
 #[inline]
 pub(super) fn unquote_scalar(s: &str) -> (&str, bool) {
     let t = s.trim();
-    if t.len() >= 2
-        && ((t.starts_with('"') && t.ends_with('"')) || (t.starts_with('\'') && t.ends_with('\'')))
-    {
-        (&t[1..t.len() - 1], true)
-    } else {
-        (t, false)
+    let b = t.as_bytes();
+    if b.len() < 2 {
+        return (t, false);
     }
+    let q = b[0];
+    if !matches!(q, b'"' | b'\'') || b[b.len() - 1] != q {
+        return (t, false);
+    }
+    let mut i = 1usize;
+    while i < b.len() {
+        if q == b'"' && b[i] == b'\\' {
+            i += 2;
+            continue;
+        }
+        if b[i] == q {
+            if q == b'\'' && b.get(i + 1) == Some(&b'\'') {
+                i += 2;
+                continue;
+            }
+            return if i + 1 == b.len() {
+                (&t[1..b.len() - 1], true)
+            } else {
+                (t, false)
+            };
+        }
+        i += 1;
+    }
+    (t, false)
+}
+
+#[inline]
+fn try_decode_full_json_str(s: &str) -> Option<String> {
+    let mut p = 0usize;
+    let decoded = read_json_str(s, &mut p)?;
+    (p == s.len()).then_some(decoded)
 }
 
 /// Splits `s` on commas at nesting depth 0, ignoring commas inside `"..."`, `'...'`, `(...)`,
@@ -145,14 +174,7 @@ fn parse_inline_list(inner: &str, allow_single_quotes: bool) -> Vec<String> {
             continue;
         }
         if pt.starts_with('"') {
-            let mut p = 0usize;
-            if let Some(decoded) = read_json_str(pt, &mut p)
-                && p == pt.len()
-            {
-                items.push(decoded);
-                continue;
-            }
-            items.push(String::from(pt));
+            items.push(try_decode_full_json_str(pt).unwrap_or_else(|| String::from(pt)));
             continue;
         }
         if allow_single_quotes {
@@ -264,7 +286,7 @@ fn read_json_str(s: &str, p: &mut usize) -> Option<String> {
                     return Some(String::from(inner));
                 }
                 let mut buf = Vec::with_capacity(inner.len());
-                if crate::model::unescape_json_string(inner.as_bytes(), &mut buf).is_ok()
+                if crate::model::unescape_json_string_append(inner.as_bytes(), &mut buf).is_ok()
                     && let Ok(decoded) = String::from_utf8(buf)
                 {
                     return Some(decoded);
@@ -359,19 +381,9 @@ fn parse_json_frontmatter(s: &str) -> Vec<FmEntry> {
         if !seen_keys.contains(&key) {
             let val_s = s[vs..ve].trim();
             let value = if val_s.starts_with('"') {
-                let mut vp = 0usize;
-                if let Some(text) = read_json_str(val_s, &mut vp)
-                    && vp == val_s.len()
-                {
-                    FmValue::Scalar {
-                        text,
-                        raw_quoted: true,
-                    }
-                } else {
-                    FmValue::Scalar {
-                        text: String::from(val_s),
-                        raw_quoted: true,
-                    }
+                FmValue::Scalar {
+                    text: try_decode_full_json_str(val_s).unwrap_or_else(|| String::from(val_s)),
+                    raw_quoted: true,
                 }
             } else if let Some(inner) = val_s.strip_prefix('[').and_then(|x| x.strip_suffix(']')) {
                 FmValue::List(parse_inline_list(inner, false))
@@ -394,6 +406,17 @@ fn parse_json_frontmatter(s: &str) -> Vec<FmEntry> {
         }
     }
     entries
+}
+
+/// Returns `true` if any line in `body` (ignoring trailing `\r`, space, or tab) matches `close_a` or `close_b`.
+pub(super) fn fm_body_has_delim(body: &str, close_a: &str, close_b: &str) -> bool {
+    body.split('\n').any(|line| {
+        let trimmed = line
+            .strip_suffix('\r')
+            .unwrap_or(line)
+            .trim_end_matches([' ', '\t']);
+        trimmed == close_a || trimmed == close_b
+    })
 }
 
 /// Aggregated frontmatter metadata shared by table views and the BM25F structural chunker.

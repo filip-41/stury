@@ -452,7 +452,7 @@ Because XInclude can otherwise become an SSRF or file-read vector, `stury` sandb
 - URI schemes (`http://`, `https://`, `file://`, and so on), UNC paths, NUL bytes, and `xpointer` attributes are rejected.
 - Circular include chains are detected and rejected.
 - Only regular UTF-8 files are read, with hard caps of nesting depth `32`, `256` total includes, and `16 MiB` combined live/output bytes (or `--max-memory` if lower).
-- `--xinclude` works on query, `fmt`, `validate`/`check`, and `diff`, and is disallowed on `edit`, `patch`, `inspect`, and `config`.
+- `--xinclude` works on query, `fmt`, and `validate`/`check`, and is disallowed on `edit`, `patch`, `diff`, `merge`, `inspect`, `config`, `serve`, and `mcp`.
 
 ## Querying and converting Markdown
 

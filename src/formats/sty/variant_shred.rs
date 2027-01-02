@@ -1153,8 +1153,7 @@ pub(crate) fn reconstruct_variant_column(
         );
     }
     if !pack.is_empty() {
-        let _ = bufs
-            .push(BufferBacking::from_vec_with_budget(pack, budget).ok_or(StyError::OutOfMemory)?);
+        let _ = bufs.push(BufferBacking::from_vec(pack, budget).ok_or(StyError::OutOfMemory)?);
     }
     Ok(VariantColumn::from_parts(Arc::<[u8]>::from(mb), rows, bufs))
 }
@@ -1378,7 +1377,9 @@ mod tests {
         vc.metadata = crate::model::columnar::VariantMeta::from_shared(meta_bytes.as_slice());
         for r in rows {
             let sv = StringView::try_new_inline(&r).unwrap_or_else(|| {
-                let bidx = vc.buffers.push(BufferBacking::from_vec(r.clone()));
+                let bidx = vc
+                    .buffers
+                    .push(BufferBacking::from_vec(r.clone(), None).unwrap());
                 StringView::new_outline(&r, bidx, 0)
             });
             vc.values.push(sv);

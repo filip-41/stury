@@ -76,7 +76,7 @@ pub(crate) fn apply_filter_arena_cached(
     }
     apply_filter_arena_inner(batch, arena, expr, dialect, sel_scratch, re_cache)?;
     batch.compact_if_sparse(1, 4);
-    batch.compact_dead_buffers();
+    batch.compact_dead_buffers(None);
     Ok(())
 }
 

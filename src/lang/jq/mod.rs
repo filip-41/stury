@@ -19,8 +19,6 @@ use crate::ir::JqProgram;
 
 pub use crate::lang::ModuleLoader;
 #[doc(hidden)]
-pub use crate::lang::is_format_tag as is_format_embed_tag;
-#[doc(hidden)]
 pub use modules::inspect_module_meta;
 pub use split::{ColumnarPrefix, HybridSplit, PrefixOp};
 
@@ -43,7 +41,7 @@ pub enum JqErrorKind {
     Embed,
 }
 
-/// Compile error returned by [`compile_jq`] or [`compile_jq_with_options`].
+/// Compile error returned by [`compile_jq`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JqError {
     /// Zero-based byte offset in the source file where the error occurred.
@@ -146,16 +144,8 @@ pub struct CompiledJq {
     pub used_prelude: Vec<String>,
 }
 
-/// Compiles a jq 1.8.2 filter string with default options.
-pub fn compile_jq(src: &str) -> Result<CompiledJq, JqError> {
-    compile_jq_with_options(src, &JqCompileOptions::default())
-}
-
 /// Compiles a jq 1.8.2 filter string with explicit [`JqCompileOptions`].
-pub fn compile_jq_with_options(
-    src: &str,
-    opts: &JqCompileOptions<'_>,
-) -> Result<CompiledJq, JqError> {
+pub fn compile_jq(src: &str, opts: &JqCompileOptions<'_>) -> Result<CompiledJq, JqError> {
     let max_depth = opts.max_depth.max(8);
     let file = if opts.file_name.is_empty() {
         "<top-level>"
@@ -186,7 +176,7 @@ pub fn compile_jq_with_options(
 
 /// Valid semantic fact names for `.@fact` steps.
 const KNOWN_FACTS: &str = "\
-comment comment_head head_comment comment_inline inline_comment comment_foot foot_comment \
+comment comment_inline comment_foot \
 tag style anchor alias attrs name namespace content pi doctype cdata";
 
 pub(crate) fn is_known_fact(name: &str) -> bool {
@@ -210,13 +200,15 @@ mod tests {
             (r#""a" as $user | $usre"#, "did you mean $user?"),
             ("@jso", "did you mean @json?"),
         ] {
-            let e = compile_jq(q).unwrap_err();
+            let e = compile_jq(q, &JqCompileOptions::default()).unwrap_err();
             assert!(e.message.contains(want), "{q}: got {}", e.message);
         }
-        let emb = compile_jq("~sq(.x){ input + 1 }");
+        let emb = compile_jq("~sq(.x){ input + 1 }", &JqCompileOptions::default());
         assert!(emb.is_ok(), "expected ~sq(.x){{...}} to compile: {emb:?}");
         assert_eq!(
-            compile_jq("~sq(){.}").unwrap_err().kind,
+            compile_jq("~sq(){.}", &JqCompileOptions::default())
+                .unwrap_err()
+                .kind,
             JqErrorKind::Syntax
         );
     }
@@ -224,7 +216,7 @@ mod tests {
     #[test]
     fn jq_filter_only_select_qualifies_for_columnar_hybrid() {
         for q in ["select(.x > 10)", "select(.x > 10) | ."] {
-            let c = compile_jq(q).unwrap();
+            let c = compile_jq(q, &JqCompileOptions::default()).unwrap();
             let h = c.hybrid.as_ref().expect("expected hybrid split");
             assert!(h.prefix.is_filter_only());
             assert!(h.residual_tail.is_none());

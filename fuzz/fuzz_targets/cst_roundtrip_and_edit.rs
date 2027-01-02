@@ -6,11 +6,11 @@ use stury::formats::json::cst::{JsonDialect, parse_json_cst, project_json_tape};
 use stury::formats::xml::cst::{parse_xml_cst, project_xml_tape};
 use stury::formats::yaml::cst::{
     DuplicateKeyPolicy, YamlProjectionLimits, document_nodes, parse_yaml_cst,
-    project_yaml_document_tape_with_limits, project_yaml_tape,
+    project_yaml_document_tape,
 };
 use stury::model::cst::{
-    ChildId, CstTree, FormatId, NodeId, ScalarEdit, SourceBuf, SourceEncoding, SyntaxKind,
-    TapeProvenance, apply_edits,
+    ChildId, CstTree, FormatId, NodeId, SourceBuf, SourceEncoding, SyntaxKind, TapeProvenance,
+    apply_edits,
 };
 use stury::model::{NodeKind, TreeTape};
 use stury::ops::diff::DiffValue;
@@ -39,8 +39,8 @@ fn parse_for_format(buf: SourceBuf, fmt: FormatId) -> Result<CstTree, EditError>
         FormatId::Json => parse_json_cst(buf, JsonDialect::Json),
         FormatId::Jsonc => parse_json_cst(buf, JsonDialect::Jsonc),
         FormatId::Json5 => parse_json_cst(buf, JsonDialect::Json5),
-        FormatId::Yaml => parse_yaml_cst(buf),
-        FormatId::Xml => parse_xml_cst(buf),
+        FormatId::Yaml => parse_yaml_cst(buf, stury::formats::yaml::DEFAULT_YAML_MAX_DEPTH),
+        FormatId::Xml => parse_xml_cst(buf, stury::formats::xml::MAX_XML_DEPTH),
         _ => unreachable!(),
     }
 }
@@ -327,12 +327,11 @@ fn apply_single_op(
         9 => session.block_to_flow(target),
         10 => session.replace_raw(target, make_raw_fragment(fmt, b2)),
         11 => {
-            let edit = if (b2 & 1) == 0 {
-                ScalarEdit::Logical("scalar_val")
+            if (b2 & 1) == 0 {
+                session.set(target, ValueSpec::String(String::from("scalar_val")))
             } else {
-                ScalarEdit::RawToken(make_raw_fragment(fmt, b3))
-            };
-            session.set_scalar(target, edit)
+                session.replace_raw(target, make_raw_fragment(fmt, b3))
+            }
         }
         _ => Ok(()),
     }
@@ -357,7 +356,7 @@ fn check_fast_json_commit(input_bytes: &[u8], ops: &[BatchEditOp<'_>], opts: Edi
 
     assert_text_edits_reproduce(src_utf8, &res.edits, &res.bytes, "fast_json");
 
-    let fast_tape = json::build(&res.bytes)
+    let fast_tape = json::build(&res.bytes, stury::formats::json::ParseOptions::default())
         .expect("fast_json: committed bytes must be valid strict RFC 8259 JSON");
     assert_cst_reparse_roundtrip(&res.bytes, FormatId::Json, "fast_json");
     assert_encoding_roundtrip(&res, "fast_json");
@@ -368,8 +367,11 @@ fn check_fast_json_commit(input_bytes: &[u8], ops: &[BatchEditOp<'_>], opts: Edi
         && cst_session.apply_batch(ops).is_ok()
         && let Ok(cst_res) = cst_session.commit(opts)
     {
-        let cst_tape = json::build(&cst_res.bytes)
-            .expect("fast_json: CST commit bytes must be valid strict RFC 8259 JSON");
+        let cst_tape = json::build(
+            &cst_res.bytes,
+            stury::formats::json::ParseOptions::default(),
+        )
+        .expect("fast_json: CST commit bytes must be valid strict RFC 8259 JSON");
         assert_eq!(
             DiffValue::from_tape(&fast_tape, 0),
             DiffValue::from_tape(&cst_tape, 0),
@@ -555,9 +557,15 @@ fuzz_target!(|data: &[u8]| {
             ][usize::from(b3 & 3)];
             let docs = document_nodes(&tree);
             for doc_idx in 0..docs.len().min(4) {
-                if let Ok((t, _f, p)) =
-                    project_yaml_document_tape_with_limits(&tree, doc_idx, dup, FUZZ_YAML_LIMITS)
-                {
+                if let Ok((t, _f, p)) = project_yaml_document_tape(
+                    &tree,
+                    doc_idx,
+                    stury::formats::yaml::YamlReadOptions {
+                        dup_policy: dup,
+                        limits: FUZZ_YAML_LIMITS,
+                        ..stury::formats::yaml::YamlReadOptions::for_source_len(tree.source().len())
+                    },
+                ) {
                     assert_eq!(
                         t.nodes().len(),
                         p.len(),
@@ -566,29 +574,41 @@ fuzz_target!(|data: &[u8]| {
                 }
             }
             // Check default-policy projection with tight limits first to avoid stalling on bombs.
-            match project_yaml_document_tape_with_limits(
+            match project_yaml_document_tape(
                 &tree,
                 0,
-                DuplicateKeyPolicy::Last,
-                FUZZ_YAML_LIMITS,
+                stury::formats::yaml::YamlReadOptions {
+                    dup_policy: DuplicateKeyPolicy::Last,
+                    limits: FUZZ_YAML_LIMITS,
+                    ..stury::formats::yaml::YamlReadOptions::for_source_len(tree.source().len())
+                },
             ) {
                 Ok((tape, _facts, prov)) => {
                     assert_eq!(tape.nodes().len(), prov.len());
                     derived_path = derive_tape_path(&tape, b2);
                     initial_prov = prov;
                     // Tight limits succeeded, so default limits must also succeed cleanly.
-                    let (t_def, _, p_def) = project_yaml_tape(&tree)
-                        .expect("default YAML limits must succeed when tight limits succeeded");
+                    let (t_def, _, p_def) = project_yaml_document_tape(
+                        &tree,
+                        0,
+                        stury::formats::yaml::YamlReadOptions::for_source_len(tree.source().len()),
+                    )
+                    .expect("default YAML limits must succeed when tight limits succeeded");
                     assert_eq!(t_def.nodes().len(), p_def.len());
                     // Only treat initial input as fully valid for strict verify_commit assertion
                     // if every document in the stream projects cleanly (matching YamlCstAdapter::validate_bytes)
                     // and no shadowed duplicate entry hides an undefined alias or invalid tag.
                     (0..docs.len()).all(|di| {
-                        project_yaml_document_tape_with_limits(
+                        project_yaml_document_tape(
                             &tree,
                             di,
-                            DuplicateKeyPolicy::All,
-                            FUZZ_YAML_LIMITS,
+                            stury::formats::yaml::YamlReadOptions {
+                                dup_policy: DuplicateKeyPolicy::All,
+                                limits: FUZZ_YAML_LIMITS,
+                                ..stury::formats::yaml::YamlReadOptions::for_source_len(
+                                    tree.source().len(),
+                                )
+                            },
                         )
                         .is_ok()
                     })
@@ -786,7 +806,12 @@ fuzz_target!(|data: &[u8]| {
         let edited_proj = session.project_tape().map(|(t, _, _)| t.nodes().to_vec());
         let reparsed = parse_for_format(SourceBuf::from_utf8(rendered.clone()).unwrap(), eff_fmt);
         let reparsed_proj = reparsed.as_ref().map(|t| match eff_fmt {
-            FormatId::Yaml => project_yaml_tape(t).map(|(tp, _, _)| tp.nodes().to_vec()),
+            FormatId::Yaml => project_yaml_document_tape(
+                t,
+                0,
+                stury::formats::yaml::YamlReadOptions::for_source_len((t).source().len()),
+            )
+            .map(|(tp, _, _)| tp.nodes().to_vec()),
             FormatId::Xml => project_xml_tape(t).map(|(tp, _, _)| tp.nodes().to_vec()),
             _ => project_json_tape(t).map(|(tp, _, _)| tp.nodes().to_vec()),
         });

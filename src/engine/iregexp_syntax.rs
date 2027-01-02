@@ -8,7 +8,48 @@ use core::fmt::Write as _;
 
 const MAX_QUANT_EXPAND: u128 = 4096;
 const MAX_GROUP_DEPTH: usize = 64;
-const CATS: &str = "L Lu Ll Lt Lm Lo M Mn Mc Me N Nd Nl No P Pc Pd Ps Pe Pi Pf Po Z Zs Zl Zp S Sm Sc Sk So C Cc Cf Co Cn";
+
+#[inline]
+fn is_valid_category(cat: &str) -> bool {
+    matches!(
+        cat,
+        "L" | "Lu"
+            | "Ll"
+            | "Lt"
+            | "Lm"
+            | "Lo"
+            | "M"
+            | "Mn"
+            | "Mc"
+            | "Me"
+            | "N"
+            | "Nd"
+            | "Nl"
+            | "No"
+            | "P"
+            | "Pc"
+            | "Pd"
+            | "Ps"
+            | "Pe"
+            | "Pi"
+            | "Pf"
+            | "Po"
+            | "Z"
+            | "Zs"
+            | "Zl"
+            | "Zp"
+            | "S"
+            | "Sm"
+            | "Sc"
+            | "Sk"
+            | "So"
+            | "C"
+            | "Cc"
+            | "Cf"
+            | "Co"
+            | "Cn"
+    )
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum IRegexpSyntaxError {
@@ -53,6 +94,9 @@ impl Parser<'_> {
     }
     fn err(&self, m: &'static str) -> IRegexpSyntaxError {
         IRegexpSyntaxError::Invalid(self.pos, m)
+    }
+    fn is_prop_escape(&self) -> bool {
+        matches!(self.src[self.pos + 1..].chars().next(), Some('p' | 'P'))
     }
     fn esc(&mut self, c: char) {
         self.out.push('\\');
@@ -237,7 +281,7 @@ impl Parser<'_> {
                     return Err(self.err("invalid '-'"));
                 }
                 '[' => return Err(self.err("unescaped '['")),
-                '\\' if matches!(self.src[self.pos + 1..].chars().next(), Some('p' | 'P')) => {
+                '\\' if self.is_prop_escape() => {
                     self.parse_escape()?;
                     n += 1;
                 }
@@ -253,9 +297,7 @@ impl Parser<'_> {
                             return Ok(());
                         }
                         self.next_ch();
-                        if self.peek() == Some('\\')
-                            && matches!(self.src[self.pos + 1..].chars().next(), Some('p' | 'P'))
-                        {
+                        if self.peek() == Some('\\') && self.is_prop_escape() {
                             return Err(self.err("category escape in range"));
                         }
                         let hi = self.parse_cc_char()?;
@@ -284,7 +326,7 @@ impl Parser<'_> {
     }
 
     fn parse_escape(&mut self) -> Result<(), IRegexpSyntaxError> {
-        if matches!(self.src[self.pos + 1..].chars().next(), Some('p' | 'P')) {
+        if self.is_prop_escape() {
             self.next_ch();
             let p = self.next_ch().unwrap();
             if self.next_ch() != Some('{') {
@@ -295,7 +337,7 @@ impl Parser<'_> {
                 self.next_ch();
             }
             let cat = &self.src[s..self.pos];
-            if self.next_ch() != Some('}') || !CATS.split(' ').any(|x| x == cat) {
+            if self.next_ch() != Some('}') || !is_valid_category(cat) {
                 return Err(self.err("invalid Unicode category"));
             }
             let _ = write!(self.out, "\\{p}{{{cat}}}");

@@ -1,13 +1,10 @@
 //! Ergonomic top-level public facade (`stury::*`) (`no_std + alloc`, `#![forbid(unsafe_code)]`):
 //!
-//! - [`sniff`], [`validate`] / [`validate_with_options`] / [`validate_stream`]: format detection
-//!   and bounded-memory validation.
-//! - [`format()`] / [`format_stream`]: canonical reformatting within one format.
-//! - [`convert`] / [`convert_with_read_options`] / [`convert_stream`]: streaming cross-format
-//!   conversion, including native `.sty` columnar container read/write via [`FormatId::Sty`]
-//!   (`fmt-sty`).
+//! - [`sniff`], [`validate`] / [`validate_stream`]: format detection and bounded-memory validation.
+//! - [`convert`] / [`convert_stream`]: streaming cross-format conversion and formatting, including
+//!   native `.sty` columnar container read/write via [`FormatId::Sty`] (`fmt-sty`).
 //! - [`edit`] (`cst`): byte-preserving CST editing through [`EditSession`].
-//! - [`diff`] / [`diff_formats`], [`patch`], [`merge`] (`cst`): semantic diff, RFC 6902 patch
+//! - [`diff_formats`], [`patch`], [`merge`] (`cst`): semantic diff, RFC 6902 patch
 //!   application, and three-way merge.
 //!
 //! Every facade function returns [`Error`]; module errors (`.sty`, `.dbsty/`, schema, `serde`
@@ -22,16 +19,22 @@ use alloc::{borrow::Cow, boxed::Box, vec::Vec};
 use core::fmt;
 
 #[cfg(feature = "cst")]
-use crate::formats::dispatch::{self};
+use crate::formats::dispatch;
 use crate::formats::dispatch::{
-    StreamConvertError, StreamConvertOutcome, for_each_doc_tape, make_tree_writer_for_src,
-    try_convert_stream, validate_bytes, validate_stream_dyn, wrap_json_docs_array,
+    StreamConvertError, StreamConvertOutcome, effective_native_facts, for_each_doc_tape,
+    make_tree_writer_for_src, try_convert_stream, validate_bytes, validate_stream_dyn,
+    wrap_json_docs_array,
 };
 #[cfg(feature = "__columnar")]
 use crate::formats::dispatch::{
-    emit_batches_to, make_tree_writer, read_table_batches, write_batches_to_tree,
+    make_tree_writer, read_table_batches, serialize_batches, write_batches_to_tree,
 };
-use crate::host::{CancelToken, Executor, InlineExecutor, IoError, NeverCancel};
+#[cfg(any(
+    all(test, feature = "fmt-json", feature = "fmt-csv"),
+    all(feature = "cst", feature = "__columnar")
+))]
+use crate::host::NeverCancel;
+use crate::host::{CancelToken, Executor, InlineExecutor, IoError};
 use crate::model::facts::FactMask;
 use crate::model::{SourceError, SourceErrorKind as SK, write::WriteError};
 
@@ -69,18 +72,14 @@ pub use crate::ops::outline::{
 };
 #[cfg(feature = "query-core")]
 pub use crate::ops::query::{QueryEngine, TableSource};
-#[cfg(all(feature = "schema-validate", feature = "fmt-avro"))]
-pub use crate::ops::schema::load_avro_schema;
-#[cfg(all(feature = "schema-validate", feature = "fmt-protobuf"))]
-pub use crate::ops::schema::load_proto_schema;
+#[cfg(all(feature = "schema-validate", feature = "fmt-xml"))]
+pub use crate::ops::schema::validate_xml_bytes;
 #[cfg(feature = "schema-validate")]
 pub use crate::ops::schema::{
     EmptyResolver, MapResolver, SchemaDialect, SchemaDoc, SchemaError, SchemaLoadOptions,
     SchemaResolver, ValidateOptions, ValidateScratch, ValidationDetail, ValidationReport,
-    load_ddl_schema, load_json_schema, load_schema, validate_json_bytes, validate_tape,
+    load_schema, validate_json_bytes, validate_tape,
 };
-#[cfg(all(feature = "schema-validate", feature = "fmt-xml"))]
-pub use crate::ops::schema::{load_dtd_schema, load_xsd_schema, validate_xml_bytes};
 
 /// Coarse error classification returned by top-level [`crate`] facade functions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -405,7 +404,7 @@ err_from! {
     crate::serde_bridge::BridgeError => |e| if e.offset().is_some() { ErrorKind::Syntax } else { ErrorKind::TypeMismatch }, offset e.offset();
 }
 
-/// Semantic diff result returned by [`diff`].
+/// Semantic diff result returned by [`diff_formats`].
 #[cfg(feature = "cst")]
 #[derive(Debug, Clone, PartialEq)]
 pub struct DiffResult {
@@ -462,34 +461,20 @@ pub fn sniff(bytes: &[u8]) -> SniffResult {
     crate::formats::detect::sniff_bytes(bytes)
 }
 
-/// Strictly validates `bytes` as `format` using default options on the calling thread.
-pub fn validate(bytes: &[u8], format: FormatId) -> Result<(), Error> {
-    validate_with_options(bytes, format, &ReadOptions::default())
-}
-
-/// Strictly validates `bytes` as `format` using explicit [`ReadOptions`] on the calling thread.
-pub fn validate_with_options(
-    bytes: &[u8],
-    format: FormatId,
-    opts: &ReadOptions,
-) -> Result<(), Error> {
-    validate_with_exec_and_cancel(bytes, format, opts, &InlineExecutor, &NeverCancel)
-}
-
 /// Strictly validates `bytes` as `format` using explicit [`ReadOptions`], caller-owned [`Executor`],
 /// and cooperative [`CancelToken`].
-pub fn validate_with_exec_and_cancel(
+pub fn validate(
     bytes: &[u8],
     format: FormatId,
-    opts: &ReadOptions,
+    read_opts: &ReadOptions,
     exec: &dyn Executor,
     cancel: &dyn CancelToken,
 ) -> Result<(), Error> {
-    validate_bytes(bytes, format, opts, exec, cancel).map_err(Error::from)
+    validate_bytes(bytes, format, read_opts, exec, cancel).map_err(Error::from)
 }
 
-/// Strictly validates a [`ByteRead`] stream as `format` using default options, bounding buffered
-/// memory to `max_bytes`.
+/// Strictly validates a [`ByteRead`] stream as `format` using explicit [`ReadOptions`] and
+/// cooperative [`CancelToken`], bounding buffered memory to `max_bytes`.
 ///
 /// Streams record-by-record in `O(record)` memory for `Ndjson`, `Rfc7464`, `Csv`, `Tsv`, and
 /// Arrow IPC streams (transparently decompressing LZ4/Gzip/Zstd text streams within `max_bytes`),
@@ -497,124 +482,57 @@ pub fn validate_with_exec_and_cancel(
 pub fn validate_stream<R: ByteRead>(
     reader: &mut R,
     format: FormatId,
+    read_opts: &ReadOptions,
     max_bytes: usize,
-) -> Result<(), Error> {
-    validate_stream_with_options(reader, format, &ReadOptions::default(), max_bytes)
-}
-
-/// Strictly validates a [`ByteRead`] stream as `format` using explicit [`ReadOptions`], bounding
-/// buffered memory to `max_bytes`.
-pub fn validate_stream_with_options<R: ByteRead>(
-    reader: &mut R,
-    format: FormatId,
-    opts: &ReadOptions,
-    max_bytes: usize,
+    cancel: &dyn CancelToken,
 ) -> Result<(), Error> {
     validate_stream_dyn(
         reader,
         format,
-        opts,
+        read_opts,
         max_bytes,
         &InlineExecutor,
-        &NeverCancel,
+        cancel,
     )
     .map_err(Error::from)
-}
-
-/// Formats or pretty-prints `bytes` in `format` according to `opts`.
-pub fn format(bytes: &[u8], format: FormatId, opts: &WriteOptions) -> Result<Vec<u8>, Error> {
-    convert(bytes, format, format, opts)
-}
-
-/// Formats or pretty-prints a [`ByteRead`] stream in `format` according to `opts`, writing
-/// directly into `writer` while bounding buffered memory to `max_bytes`.
-pub fn format_stream<R: ByteRead, W: ByteWrite>(
-    reader: &mut R,
-    format: FormatId,
-    writer: &mut W,
-    opts: &WriteOptions,
-    max_bytes: usize,
-) -> Result<(), Error> {
-    convert_stream(reader, format, writer, format, opts, max_bytes)
-}
-
-/// Converts `bytes` from `from` into `to`, streaming multi-doc tree formats and columnar tables.
-pub fn convert(
-    bytes: &[u8],
-    from: FormatId,
-    to: FormatId,
-    opts: &WriteOptions,
-) -> Result<Vec<u8>, Error> {
-    let ro = default_convert_read_options(from, to, opts);
-    convert_with_read_options(bytes, from, to, &ro, opts)
-}
-
-/// Converts `bytes` from `from` into `to` with explicit [`ReadOptions`] (depth/node caps,
-/// semantic-fact preservation, spreadsheet sheet/formula options, and Dotenv expansion).
-pub fn convert_with_read_options(
-    bytes: &[u8],
-    from: FormatId,
-    to: FormatId,
-    ro: &ReadOptions,
-    opts: &WriteOptions,
-) -> Result<Vec<u8>, Error> {
-    convert_with_read_options_report(bytes, from, to, ro, opts).map(|(out, _)| out)
-}
-
-/// Converts `bytes` from `from` into `to` with explicit [`ReadOptions`], caller-owned [`Executor`],
-/// and cooperative [`CancelToken`].
-pub fn convert_with_exec_and_cancel(
-    bytes: &[u8],
-    from: FormatId,
-    to: FormatId,
-    ro: &ReadOptions,
-    opts: &WriteOptions,
-    exec: &dyn Executor,
-    cancel: &dyn CancelToken,
-) -> Result<Vec<u8>, Error> {
-    convert_with_read_options_report_inner(bytes, from, to, ro, opts, exec, cancel)
-        .map(|(out, _)| out)
 }
 
 /// Converts a [`ByteRead`] stream from `from` into `to`, writing directly to `writer` while
 /// bounding buffered memory to `max_bytes`.
 ///
+/// When `read_opts` is `None`, fact preservation is inferred automatically from `(from, to, write_opts)`.
 /// Streams record-by-record or batch-by-batch in bounded RAM for `Ndjson`, `Rfc7464`, `Csv`,
 /// `Tsv`, and Arrow IPC streams where the target format supports streaming output, and
 /// transparently handles single-document formats within `max_bytes`.
+#[allow(clippy::too_many_arguments)]
 pub fn convert_stream<R: ByteRead, W: ByteWrite>(
     reader: &mut R,
     from: FormatId,
     writer: &mut W,
     to: FormatId,
-    opts: &WriteOptions,
+    read_opts: Option<&ReadOptions>,
+    write_opts: &WriteOptions,
     max_bytes: usize,
+    cancel: &dyn CancelToken,
 ) -> Result<(), Error> {
-    let ro = default_convert_read_options(from, to, opts);
-    convert_stream_with_read_options(reader, from, writer, to, &ro, opts, max_bytes)
-}
-
-/// Converts a [`ByteRead`] stream from `from` into `to` with explicit [`ReadOptions`], writing
-/// directly to `writer` while bounding buffered memory to `max_bytes`.
-pub fn convert_stream_with_read_options<R: ByteRead, W: ByteWrite>(
-    reader: &mut R,
-    from: FormatId,
-    writer: &mut W,
-    to: FormatId,
-    ro: &ReadOptions,
-    opts: &WriteOptions,
-    max_bytes: usize,
-) -> Result<(), Error> {
+    let default_ro;
+    let ro = match read_opts {
+        Some(r) => r,
+        None => {
+            default_ro = default_convert_read_options(from, to, write_opts);
+            &default_ro
+        }
+    };
     match try_convert_stream(
         reader,
         from,
         writer,
         to,
         ro,
-        opts,
+        write_opts,
         max_bytes,
         &InlineExecutor,
-        &NeverCancel,
+        cancel,
     )? {
         #[cfg(any(
             feature = "fmt-json",
@@ -626,7 +544,15 @@ pub fn convert_stream_with_read_options<R: ByteRead, W: ByteWrite>(
         ))]
         StreamConvertOutcome::Done => Ok(()),
         StreamConvertOutcome::Buffered(bytes) => {
-            let out = convert_with_read_options(&bytes, from, to, ro, opts)?;
+            let (out, _) = convert(
+                &bytes,
+                from,
+                to,
+                Some(ro),
+                write_opts,
+                &InlineExecutor,
+                cancel,
+            )?;
             writer.write_all(&out)?;
             writer.flush()?;
             Ok(())
@@ -634,69 +560,39 @@ pub fn convert_stream_with_read_options<R: ByteRead, W: ByteWrite>(
     }
 }
 
-/// Convenience `std::io::Read` wrapper around [`validate_stream`].
-#[cfg(feature = "std")]
-pub fn validate_reader<R: std::io::Read + Send>(
-    reader: R,
-    format: FormatId,
-    max_bytes: usize,
-) -> Result<(), Error> {
-    let mut br = crate::host::StdRead::new(reader);
-    validate_stream(&mut br, format, max_bytes)
-}
-
-/// Convenience `std::io::Read` -> `std::io::Write` wrapper around [`convert_stream`].
-#[cfg(feature = "std")]
-pub fn convert_io<R: std::io::Read + Send, W: std::io::Write + Send>(
-    reader: R,
-    from: FormatId,
-    writer: W,
-    to: FormatId,
-    opts: &WriteOptions,
-    max_bytes: usize,
-) -> Result<(), Error> {
-    let (mut br, mut bw) = (
-        crate::host::StdRead::new(reader),
-        crate::host::StdWrite::new(writer),
-    );
-    convert_stream(&mut br, from, &mut bw, to, opts, max_bytes)
-}
-
-/// Convenience `std::io::Read` -> `std::io::Write` wrapper around [`format_stream`].
-#[cfg(feature = "std")]
-pub fn format_io<R: std::io::Read + Send, W: std::io::Write + Send>(
-    reader: R,
-    format: FormatId,
-    writer: W,
-    opts: &WriteOptions,
-    max_bytes: usize,
-) -> Result<(), Error> {
-    convert_io(reader, format, writer, format, opts, max_bytes)
-}
-
-/// Converts `bytes` from `from` into `to` with explicit [`ReadOptions`], also returning the
-/// aggregate [`FactMask`] of any semantic facts dropped during conversion (used by CLI
-/// `--facts-policy warn`).
-#[doc(hidden)]
-pub fn convert_with_read_options_report(
+/// Converts (or reformats when `from == to`) `bytes` from `from` into `to`, returning the encoded
+/// output bytes together with a [`WriteReport`] recording bytes written and any dropped semantic
+/// facts.
+///
+/// When `read_opts` is `None`, fact preservation is inferred automatically from `(from, to, write_opts)`.
+pub fn convert(
     bytes: &[u8],
     from: FormatId,
     to: FormatId,
-    ro: &ReadOptions,
-    opts: &WriteOptions,
-) -> Result<(Vec<u8>, FactMask), Error> {
-    convert_with_read_options_report_inner(bytes, from, to, ro, opts, &InlineExecutor, &NeverCancel)
-}
-
-fn convert_with_read_options_report_inner(
-    bytes: &[u8],
-    from: FormatId,
-    to: FormatId,
-    ro: &ReadOptions,
-    opts: &WriteOptions,
+    read_opts: Option<&ReadOptions>,
+    write_opts: &WriteOptions,
     #[cfg_attr(not(feature = "__columnar"), allow(unused_variables))] exec: &dyn Executor,
     cancel: &dyn CancelToken,
-) -> Result<(Vec<u8>, FactMask), Error> {
+) -> Result<(Vec<u8>, WriteReport), Error> {
+    let default_ro;
+    let ro = match read_opts {
+        Some(r) => r,
+        None => {
+            default_ro = default_convert_read_options(from, to, write_opts);
+            &default_ro
+        }
+    };
+    let opts = write_opts;
+    let mk_report = |out: Vec<u8>, dropped_facts: FactMask| {
+        let bytes_written = out.len() as u64;
+        (
+            out,
+            WriteReport {
+                bytes_written,
+                dropped_facts,
+            },
+        )
+    };
     if cancel.is_cancelled() {
         return Err(Error::msg(ErrorKind::Cancelled, Some(from), "cancelled"));
     }
@@ -713,7 +609,7 @@ fn convert_with_read_options_report_inner(
             dispatch::CstFormatError::Edit(fmt, ee) => Error::from(ee).tag(fmt),
         })?
     {
-        return Ok((formatted, FactMask::NONE));
+        return Ok(mk_report(formatted, FactMask::NONE));
     }
 
     if ff.contains(C::READ_TREE) && tf.contains(C::WRITE_TREE) {
@@ -733,20 +629,8 @@ fn convert_with_read_options_report_inner(
                     "target format does not support multiple documents",
                 ));
             }
-            let mut pre_drop = crate::model::write::present_facts(t, eff_fa) - tc.native_facts;
-            if opts.show_tags
-                && matches!(
-                    to,
-                    FormatId::Json
-                        | FormatId::Jsonc
-                        | FormatId::Json5
-                        | FormatId::Ndjson
-                        | FormatId::Rfc7464
-                )
-            {
-                pre_drop =
-                    pre_drop - (FactMask::YAML_TAG | FactMask::CBOR_TAG | FactMask::MSGPACK_EXT);
-            }
+            let pre_drop = crate::model::write::present_facts(t, eff_fa)
+                - effective_native_facts(to, opts.show_tags);
             record_dropped_facts(to, opts.facts_policy, pre_drop, &mut dropped_total)?;
             let rep = if wrap_json {
                 let mut doc_buf = Vec::new();
@@ -761,10 +645,10 @@ fn convert_with_read_options_report_inner(
         if wrap_json {
             let mut tail = Vec::new();
             w.finish(&mut tail).map_err(werr)?;
-            return Ok((wrap_json_docs_array(docs, opts), dropped_total));
+            return Ok(mk_report(wrap_json_docs_array(docs, opts), dropped_total));
         }
         w.finish(&mut out).map_err(werr)?;
-        return Ok((out, dropped_total));
+        return Ok(mk_report(out, dropped_total));
     }
 
     #[cfg(feature = "__columnar")]
@@ -772,9 +656,17 @@ fn convert_with_read_options_report_inner(
         match read_table_batches(bytes, from, ro, exec, cancel) {
             Ok(t) => {
                 let mut out = Vec::new();
-                emit_batches_to(to, opts, &t.names, &t.schema, &t.batches, &mut out)
-                    .map_err(werr)?;
-                return Ok((out, FactMask::NONE));
+                serialize_batches(
+                    &t.names,
+                    &t.schema,
+                    &t.batches,
+                    to,
+                    opts.clone(),
+                    t.timezones,
+                    &mut out,
+                )
+                .map_err(werr)?;
+                return Ok(mk_report(out, FactMask::NONE));
             }
             Err(e) if e.kind == SK::Unsupported && ff.contains(C::READ_TREE) => {}
             Err(e) => return Err(e.into()),
@@ -795,29 +687,30 @@ fn convert_with_read_options_report_inner(
         )
         .map_err(werr)?;
         w.finish(&mut out).map_err(werr)?;
-        return Ok((out, FactMask::NONE));
+        return Ok(mk_report(out, FactMask::NONE));
     }
 
     #[cfg(feature = "query-core")]
     if ff.contains(C::READ_TREE) && tf.contains(C::WRITE_BATCH) {
         use crate::ops::query::{BatchTableSource, QueryError, TableSource, UnionTableSource};
         use alloc::sync::Arc;
-        let mut sources: Vec<(alloc::string::String, Arc<dyn TableSource>)> = Vec::new();
+        let mut sources: Vec<Arc<dyn TableSource>> = Vec::new();
         for_each_doc_tape::<Error>(bytes, from, ro, |tape, fa| {
             if cancel.is_cancelled() {
                 return Err(Error::msg(ErrorKind::Cancelled, Some(from), "cancelled"));
             }
-            let dropped = crate::model::write::present_facts(tape, fa) - tc.native_facts;
+            let dropped = crate::model::write::present_facts(tape, fa)
+                - effective_native_facts(to, opts.show_tags);
             record_dropped_facts(to, opts.facts_policy, dropped, &mut dropped_total)?;
             let src = BatchTableSource::from_tree_tape(tape).map_err(QueryError::Engine)?;
-            sources.push((alloc::string::String::new(), Arc::new(src)));
+            sources.push(Arc::new(src));
             Ok(())
         })?;
         let unified: Option<Arc<dyn TableSource>> = match sources.len() {
             0 => None,
-            1 => Some(sources.pop().unwrap().1),
+            1 => Some(sources.pop().unwrap()),
             _ => Some(Arc::new(
-                UnionTableSource::new(sources, false, true).map_err(QueryError::Engine)?,
+                UnionTableSource::new_raw(sources, true).map_err(QueryError::Engine)?,
             )),
         };
         let (names, schema, batches) = match unified {
@@ -836,8 +729,9 @@ fn convert_with_read_options_report_inner(
             None => (Vec::new(), Vec::new(), Vec::new()),
         };
         let mut out = Vec::new();
-        emit_batches_to(to, opts, &names, &schema, &batches, &mut out).map_err(werr)?;
-        return Ok((out, dropped_total));
+        serialize_batches(&names, &schema, &batches, to, opts.clone(), None, &mut out)
+            .map_err(werr)?;
+        return Ok(mk_report(out, dropped_total));
     }
 
     let k = if (ff.contains(C::READ_TREE) || ff.contains(C::READ_TABLE))
@@ -943,17 +837,6 @@ pub fn diff_formats(
     })
 }
 
-/// Computes a semantic structural diff between `old` and `new` in `format`.
-#[cfg(feature = "cst")]
-pub fn diff(
-    old: &[u8],
-    new: &[u8],
-    format: FormatId,
-    opts: &DiffOptions<'_>,
-) -> Result<DiffResult, Error> {
-    diff_formats(old, format, new, format, opts)
-}
-
 /// Performs a 3-way semantic merge of `(base, ours, theirs)` in `format`, preserving comments and
 /// formatting losslessly for CST-backed formats.
 #[cfg(feature = "cst")]
@@ -1033,7 +916,13 @@ mod stream_facade_tests {
     }
 
     fn val_chunked(data: &[u8], step: usize, fmt: FormatId, max_bytes: usize) -> Result<(), Error> {
-        validate_stream(&mut ChunkedReader { data, step }, fmt, max_bytes)
+        validate_stream(
+            &mut ChunkedReader { data, step },
+            fmt,
+            &ReadOptions::default(),
+            max_bytes,
+            &NeverCancel,
+        )
     }
 
     fn conv_chunked(
@@ -1050,8 +939,10 @@ mod stream_facade_tests {
             from,
             &mut out,
             to,
+            None,
             wo,
             max_bytes,
+            &NeverCancel,
         )
         .unwrap();
         out
@@ -1064,16 +955,7 @@ mod stream_facade_tests {
         wo: &WriteOptions,
         max_bytes: usize,
     ) -> Vec<u8> {
-        let mut out = Vec::new();
-        format_stream(
-            &mut ChunkedReader { data, step },
-            fmt,
-            &mut out,
-            wo,
-            max_bytes,
-        )
-        .unwrap();
-        out
+        conv_chunked(data, step, fmt, fmt, wo, max_bytes)
     }
 
     #[test]
@@ -1121,7 +1003,7 @@ mod stream_facade_tests {
         );
 
         let mut lz4 = Vec::new();
-        crate::io::compress::compress_lz4_frame(&ndjson, &mut lz4).unwrap();
+        crate::io::compress::append_lz4_frame(&ndjson, &mut lz4).unwrap();
         val_chunked(&lz4, 17, FormatId::Ndjson, 128).unwrap();
     }
 
@@ -1183,26 +1065,38 @@ mod stream_facade_tests {
         #[cfg(feature = "std")]
         {
             let csv = b"x,y\n1,hi\n2,ok\n";
-            validate_reader(&csv[..], FormatId::Csv, 64).unwrap();
-            let mut nd = Vec::new();
-            convert_io(
-                &csv[..],
+            validate_stream(
+                &mut crate::host::StdRead::new(&csv[..]),
                 FormatId::Csv,
-                &mut nd,
+                &ReadOptions::default(),
+                64,
+                &NeverCancel,
+            )
+            .unwrap();
+            let mut nd = Vec::new();
+            convert_stream(
+                &mut crate::host::StdRead::new(&csv[..]),
+                FormatId::Csv,
+                &mut crate::host::StdWrite::new(&mut nd),
                 FormatId::Ndjson,
+                None,
                 &WriteOptions::default(),
                 64,
+                &NeverCancel,
             )
             .unwrap();
             assert_eq!(nd, b"{\"x\":1,\"y\":\"hi\"}\n{\"x\":2,\"y\":\"ok\"}\n");
 
             let mut formatted = Vec::new();
-            format_io(
-                &br#"{"z":9,"a":1}"#[..],
+            convert_stream(
+                &mut crate::host::StdRead::new(&br#"{"z":9,"a":1}"#[..]),
                 FormatId::Json,
-                &mut formatted,
+                &mut crate::host::StdWrite::new(&mut formatted),
+                FormatId::Json,
+                None,
                 &cs,
                 64,
+                &NeverCancel,
             )
             .unwrap();
             assert_eq!(formatted, b"{\"a\":1,\"z\":9}\n");
@@ -1227,24 +1121,43 @@ mod tests {
     use super::*;
     use alloc::vec;
 
+    fn val(data: &[u8], fmt: FormatId) -> Result<(), Error> {
+        validate(
+            data,
+            fmt,
+            &ReadOptions::default(),
+            &InlineExecutor,
+            &NeverCancel,
+        )
+    }
+
+    fn conv_opts(
+        data: &[u8],
+        from: FormatId,
+        to: FormatId,
+        wo: &WriteOptions,
+    ) -> Result<Vec<u8>, Error> {
+        convert(data, from, to, None, wo, &InlineExecutor, &NeverCancel).map(|(b, _)| b)
+    }
+
     fn conv(data: &[u8], from: FormatId, to: FormatId) -> Vec<u8> {
-        convert(data, from, to, &WriteOptions::default()).unwrap()
+        conv_opts(data, from, to, &WriteOptions::default()).unwrap()
     }
 
     #[test]
     fn facade_sniff_validate_convert_diff_edit() {
         let json = br#"{"name":"ada","score":42}"#;
         assert_eq!(sniff(json).format, Some(FormatId::Json));
-        validate(json, FormatId::Json).unwrap();
+        val(json, FormatId::Json).unwrap();
 
         let toml = conv(json, FormatId::Json, FormatId::Toml);
-        validate(&toml, FormatId::Toml).unwrap();
+        val(&toml, FormatId::Toml).unwrap();
         let mp = conv(
             &conv(&toml, FormatId::Toml, FormatId::Cbor),
             FormatId::Cbor,
             FormatId::MsgPack,
         );
-        let back = convert(
+        let back = conv_opts(
             &mp,
             FormatId::MsgPack,
             FormatId::Json,
@@ -1264,7 +1177,7 @@ mod tests {
             FormatId::MsgPack,
         );
         assert_eq!(conv(&mp_seq, FormatId::MsgPack, FormatId::Ndjson), ndjson);
-        validate(
+        val(
             &conv(ndjson, FormatId::Ndjson, FormatId::Parquet),
             FormatId::Parquet,
         )
@@ -1285,7 +1198,96 @@ mod tests {
             csv
         );
 
-        validate(
+        // Arrow -> Arrow convert & convert_stream must preserve named timestamp timezones.
+        {
+            use crate::formats::arrow::{
+                ArrowBatchWriter, ArrowFormat, ArrowType, ArrowWriteOptions, read_arrow_file,
+                read_arrow_stream,
+            };
+            use crate::model::columnar::{
+                ColumnData, ColumnVector, LogicalType, TimeUnit, TimezoneTable, VectorBatch,
+            };
+            use crate::model::write::FormatBatchWriter;
+
+            let mut tzs = TimezoneTable::new();
+            let ny_id = tzs.try_intern(Some("America/New_York")).unwrap();
+            let ts_ty = LogicalType::Timestamp64 {
+                unit: TimeUnit::Microsecond,
+                tz_id: ny_id,
+            };
+            let batch = VectorBatch::dense(
+                alloc::vec![ColumnVector::new(
+                    ts_ty.clone(),
+                    ColumnData::FlatI64(alloc::vec![1_700_000_000_000_000]),
+                )],
+                1,
+                0,
+            );
+            let mut file_bytes = Vec::new();
+            let mut fw = ArrowBatchWriter::new(ArrowWriteOptions {
+                format: ArrowFormat::File,
+                timezones: tzs.clone(),
+                ..ArrowWriteOptions::default()
+            });
+            fw.begin(&["ts"], core::slice::from_ref(&ts_ty), &mut file_bytes)
+                .unwrap();
+            fw.write_batch(&batch, &mut file_bytes).unwrap();
+            fw.finish(&mut file_bytes).unwrap();
+
+            let conv_file = conv(&file_bytes, FormatId::ArrowIpc, FormatId::ArrowIpc);
+            let (out_sh, _) = read_arrow_file(
+                alloc::sync::Arc::new(crate::host::OwnedReadAt::from_vec(conv_file)),
+                Default::default(),
+                &InlineExecutor,
+                &NeverCancel,
+            )
+            .unwrap();
+            assert_eq!(
+                out_sh.fields[0].data_type,
+                ArrowType::Timestamp {
+                    unit: TimeUnit::Microsecond,
+                    timezone: Some(alloc::string::String::from("America/New_York")),
+                }
+            );
+
+            let mut stream_bytes = Vec::new();
+            let mut sw = ArrowBatchWriter::new(ArrowWriteOptions {
+                format: ArrowFormat::Stream,
+                timezones: tzs,
+                ..ArrowWriteOptions::default()
+            });
+            sw.begin(&["ts"], core::slice::from_ref(&ts_ty), &mut stream_bytes)
+                .unwrap();
+            sw.write_batch(&batch, &mut stream_bytes).unwrap();
+            sw.finish(&mut stream_bytes).unwrap();
+
+            let mut stream_out = Vec::new();
+            convert_stream(
+                &mut stream_bytes.as_slice(),
+                FormatId::ArrowIpc,
+                &mut stream_out,
+                FormatId::ArrowIpc,
+                None,
+                &WriteOptions {
+                    framing: Some(RecordFraming::Newline),
+                    ..WriteOptions::default()
+                },
+                usize::MAX,
+                &NeverCancel,
+            )
+            .unwrap();
+            let (stream_sh, _) =
+                read_arrow_stream(stream_out.as_slice(), Default::default()).unwrap();
+            assert_eq!(
+                stream_sh.fields[0].data_type,
+                ArrowType::Timestamp {
+                    unit: TimeUnit::Microsecond,
+                    timezone: Some(alloc::string::String::from("America/New_York")),
+                }
+            );
+        }
+
+        val(
             &conv(
                 br#"[{"id":1,"name":"alice"},{"id":2,"name":"bob"}]"#,
                 FormatId::Json,
@@ -1303,8 +1305,9 @@ mod tests {
             b"{\"id\":1,\"name\":\"alice\"}\n{\"id\":2,\"name\":\"bob\"}\n"
         );
 
-        let d = diff(
+        let d = diff_formats(
             br#"{"a":1,"b":2}"#,
+            FormatId::Json,
             br#"{"a":1,"b":3}"#,
             FormatId::Json,
             &DiffOptions::default(),
@@ -1320,7 +1323,7 @@ mod tests {
             br#"{"a": 9}"#
         );
 
-        let err = validate(b"{bad", FormatId::Json).unwrap_err();
+        let err = val(b"{bad", FormatId::Json).unwrap_err();
         assert_eq!(
             (err.kind(), err.format()),
             (ErrorKind::Syntax, Some(FormatId::Json))
@@ -1411,7 +1414,7 @@ mod tests {
             ErrorKind::LimitExceeded
         );
 
-        let csv_err = validate(b"a,b\n\"unclosed,1\n", FormatId::Csv).unwrap_err();
+        let csv_err = val(b"a,b\n\"unclosed,1\n", FormatId::Csv).unwrap_err();
         assert_eq!(
             (csv_err.kind(), csv_err.format(), csv_err.offset()),
             (ErrorKind::Syntax, Some(FormatId::Csv), Some(4))
@@ -1442,11 +1445,11 @@ mod tests {
                 b"[{\"n\":1},{\"n\":2}]\n",
             ),
         ] {
-            assert_eq!(convert(src, fmt, FormatId::Json, &compact).unwrap(), want);
+            assert_eq!(conv_opts(src, fmt, FormatId::Json, &compact).unwrap(), want);
         }
 
         let pretty = conv(ndjson, FormatId::Ndjson, FormatId::Json);
-        validate(&pretty, FormatId::Json).unwrap();
+        val(&pretty, FormatId::Json).unwrap();
         assert!(pretty.starts_with(b"[\n  {\n"));
 
         let jc_fmt = conv(
@@ -1459,39 +1462,42 @@ mod tests {
             jc_s.contains("// header") && jc_s.contains("/* mid */"),
             "{jc_s}"
         );
-        validate(&jc_fmt, FormatId::Jsonc).unwrap();
+        val(&jc_fmt, FormatId::Jsonc).unwrap();
 
-        let j5_fmt = format(
+        let j5_fmt = conv(
             b"// cfg\n{a: 'hi', b: 0x10,}\n",
             FormatId::Json5,
-            &WriteOptions::default(),
-        )
-        .unwrap();
+            FormatId::Json5,
+        );
         let j5_s = core::str::from_utf8(&j5_fmt).unwrap();
         assert!(j5_s.contains("// cfg") && j5_s.contains("'hi'"), "{j5_s}");
-        validate(&j5_fmt, FormatId::Json5).unwrap();
+        val(&j5_fmt, FormatId::Json5).unwrap();
     }
 
     #[test]
     fn facade_symmetry_validate_options_edit_encoded_strict_facts_and_dotenv_expand() {
         let deep_yaml = b"a:\n  b:\n    c: 1\n";
-        validate_with_options(
+        validate(
             deep_yaml,
             FormatId::Yaml,
             &ReadOptions {
                 max_depth: Some(3),
                 ..Default::default()
             },
+            &InlineExecutor,
+            &NeverCancel,
         )
         .unwrap();
         assert!(
-            validate_with_options(
+            validate(
                 deep_yaml,
                 FormatId::Yaml,
                 &ReadOptions {
                     max_depth: Some(2),
                     ..Default::default()
-                }
+                },
+                &InlineExecutor,
+                &NeverCancel,
             )
             .is_err()
         );
@@ -1525,21 +1531,24 @@ mod tests {
             facts_policy: FactsPolicy::Refuse,
             ..Default::default()
         };
-        let err = convert(b"# hello\na: 1\n", FormatId::Yaml, FormatId::Json, &refuse).unwrap_err();
+        let err =
+            conv_opts(b"# hello\na: 1\n", FormatId::Yaml, FormatId::Json, &refuse).unwrap_err();
         assert!(err.message().contains("comment"), "{}", err.message());
 
-        let env_json = convert_with_read_options(
+        let (env_json, _) = convert(
             b"BASE=/opt\nDIR=$BASE/bin\n",
             FormatId::Dotenv,
             FormatId::Json,
-            &ReadOptions {
+            Some(&ReadOptions {
                 dotenv_expand: true,
                 ..Default::default()
-            },
+            }),
             &WriteOptions {
                 compact: true,
                 ..Default::default()
             },
+            &InlineExecutor,
+            &NeverCancel,
         )
         .unwrap();
         assert_eq!(env_json, b"{\"BASE\":\"/opt\",\"DIR\":\"/opt/bin\"}\n");
@@ -1660,7 +1669,7 @@ mod error_conversion_tests {
     #[test]
     fn derive_enum_validation_tuple_redact_bare_default_crate_path_and_flat_deny_unknown() {
         use crate::formats::json::{from_json_slice, to_json_vec};
-        use crate::model::typed_model::{DumpOptions, SturyModel, tape_to_compact_json};
+        use crate::model::typed_model::{DumpOptions, SturyModel, tape_node_to_compact_json};
         use stury_derive::{SturyDecode, SturyEncode, SturyModel};
 
         #[derive(Debug, PartialEq, SturyDecode, SturyEncode, SturyModel)]
@@ -1699,7 +1708,7 @@ mod error_conversion_tests {
         struct PairSecret(String, #[stury(redact)] String);
         let ps = PairSecret(String::from("pub"), String::from("topsecret"));
         assert_eq!(
-            tape_to_compact_json(&ps.to_dump_tape(&DumpOptions::default()).unwrap()),
+            tape_node_to_compact_json(&ps.to_dump_tape(&DumpOptions::default()).unwrap(), 0),
             r#"["pub","[REDACTED]"]"#
         );
 
@@ -1727,7 +1736,7 @@ mod error_conversion_tests {
             ..DumpOptions::default()
         };
         assert_eq!(
-            tape_to_compact_json(&cfg.to_dump_tape(&opts).unwrap()),
+            tape_node_to_compact_json(&cfg.to_dump_tape(&opts).unwrap(), 0),
             r#"{"name":"api"}"#
         );
 
@@ -1741,9 +1750,33 @@ mod error_conversion_tests {
         enum LooseOuter {
             A(StrictInner),
         }
-        assert!(from_json_slice::<LooseOuter>(br#"{"type":"A","x":1}"#).is_ok());
-        assert!(from_json_slice::<LooseOuter>(br#"{"x":1,"type":"A"}"#).is_ok());
-        assert!(from_json_slice::<LooseOuter>(br#"{"type":"A","x":1,"extra":2}"#).is_err());
-        assert!(from_json_slice::<LooseOuter>(br#"{"x":1,"type":"A","extra":2}"#).is_err());
+        assert!(
+            from_json_slice::<LooseOuter>(
+                br#"{"type":"A","x":1}"#,
+                crate::formats::json::ParseOptions::default()
+            )
+            .is_ok()
+        );
+        assert!(
+            from_json_slice::<LooseOuter>(
+                br#"{"x":1,"type":"A"}"#,
+                crate::formats::json::ParseOptions::default()
+            )
+            .is_ok()
+        );
+        assert!(
+            from_json_slice::<LooseOuter>(
+                br#"{"type":"A","x":1,"extra":2}"#,
+                crate::formats::json::ParseOptions::default()
+            )
+            .is_err()
+        );
+        assert!(
+            from_json_slice::<LooseOuter>(
+                br#"{"x":1,"type":"A","extra":2}"#,
+                crate::formats::json::ParseOptions::default()
+            )
+            .is_err()
+        );
     }
 }

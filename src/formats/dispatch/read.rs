@@ -82,11 +82,9 @@ fn frontmatter_format(lang: &str) -> Option<F> {
 }
 
 /// Parses optional leading YAML/TOML/JSON frontmatter from a scanned [`fmts::markdown::MarkdownIndex`]
-/// into compact JSON, forwarding `max_depth`, `max_nodes`, `yaml_schema`, `toml_spec`, and
-/// `duplicates` from `opts`.
+/// into compact JSON, forwarding `max_depth`, `max_nodes`, `yaml_schema`, and `duplicates` from `opts`.
 #[cfg(all(feature = "__columnar", feature = "fmt-markdown"))]
-#[doc(hidden)]
-pub fn parse_markdown_frontmatter_json(
+fn parse_markdown_frontmatter_json(
     reader: &dyn crate::host::ReadAt,
     index: &fmts::markdown::MarkdownIndex,
     opts: &ReadOptions,
@@ -103,19 +101,17 @@ pub fn parse_markdown_frontmatter_json(
         max_depth: opts.max_depth,
         max_nodes: opts.max_nodes,
         yaml_schema: opts.yaml_schema,
-        toml_spec: opts.toml_spec,
         duplicates: opts.duplicates,
         ..ReadOptions::default()
     };
     with_doc_tape::<String, SourceError>(&body, fm_fmt, &fm_ro, |tape, _| {
-        let mut s = String::new();
-        crate::model::write::format_scalar_json(&tape.to_scalar(0), &mut s);
-        Ok(s)
+        let mut out = Vec::new();
+        crate::model::write::write_tape_json_compact_at(tape, 0, &mut out);
+        String::from_utf8(out).map_err(|_| se(fm_fmt, K::Corrupt, "non-UTF-8 frontmatter JSON"))
     })
     .ok()
 }
 
-/// Scans and reads a Markdown [`crate::host::ReadAt`] source into columnar batches using
 /// Prepares the shared scan index and options for a Markdown relational table view.
 #[cfg(all(feature = "__columnar", feature = "fmt-markdown"))]
 #[doc(hidden)]
@@ -170,8 +166,7 @@ pub fn prepare_markdown_table_plan(
 /// [`ReadOptions`], automatically parsing YAML/TOML/JSON frontmatter into JSON for the
 /// `Sections` view.
 #[cfg(all(feature = "__columnar", feature = "fmt-markdown"))]
-#[doc(hidden)]
-pub fn read_markdown_table_read_at(
+fn read_markdown_table_read_at(
     reader: Arc<dyn crate::host::ReadAt>,
     opts: &ReadOptions,
     all_sheets: bool,
@@ -180,8 +175,13 @@ pub fn read_markdown_table_read_at(
 ) -> Result<fmts::markdown::MarkdownTableResult, SourceError> {
     let (index, md_opts, tbl_opts) =
         prepare_markdown_table_plan(reader.as_ref(), opts, all_sheets, cancel)?;
-    fmts::markdown::read_markdown_table_batches_with_index(
-        reader, index, &md_opts, &tbl_opts, exec, cancel,
+    fmts::markdown::read_markdown_table_batches(
+        reader,
+        Some(index),
+        &md_opts,
+        &tbl_opts,
+        exec,
+        cancel,
     )
 }
 
@@ -314,15 +314,9 @@ fn validate_yaml_bytes(
                     break;
                 }
                 let (s, e) = docs[idx];
-                if let Err(mut info) =
-                    fmts::yaml::cst::validate_yaml_with_depth_schema_dups_and_seed_offset(
-                        &bytes[s..e],
-                        depth,
-                        dups,
-                        schema,
-                        seed,
-                    )
-                {
+                let mut yopts = fmts::yaml::YamlReadOptions::with_depth(e - s, depth);
+                (yopts.dup_policy, yopts.schema, yopts.seed) = (dups, schema, seed);
+                if let Err(mut info) = fmts::yaml::cst::validate_offset(&bytes[s..e], yopts) {
                     info.offset = info.offset.saturating_add(s);
                     let err = yaml_err(fmt, info);
                     stop.fetch_min(idx, Ordering::Relaxed);
@@ -340,10 +334,9 @@ fn validate_yaml_bytes(
         }
         return Ok(());
     }
-    fmts::yaml::cst::validate_yaml_with_depth_schema_dups_and_seed_offset(
-        bytes, depth, dups, schema, seed,
-    )
-    .map_err(|e| yaml_err(fmt, e))
+    let mut yopts = fmts::yaml::YamlReadOptions::with_depth(bytes.len(), depth);
+    (yopts.dup_policy, yopts.schema, yopts.seed) = (dups, schema, seed);
+    fmts::yaml::cst::validate_offset(bytes, yopts).map_err(|e| yaml_err(fmt, e))
 }
 
 #[cfg(feature = "fmt-config")]
@@ -376,17 +369,17 @@ pub(super) fn logfmt_options(opts: &ReadOptions) -> fmts::logfmt::LogfmtOptions 
 }
 
 #[cfg(feature = "fmt-config")]
-fn toml_options(opts: &ReadOptions, max_nodes: usize) -> fmts::toml::TomlParseOptions {
+fn toml_options(
+    opts: &ReadOptions,
+    max_nodes: usize,
+    seed: Option<u64>,
+) -> fmts::toml::TomlParseOptions {
     fmts::toml::TomlParseOptions {
-        spec: if opts.toml_spec == Some(0) {
-            fmts::toml::TomlSpec::V1_0
-        } else {
-            fmts::toml::TomlSpec::V1_1
-        },
         limits: fmts::toml::TomlLimits {
             max_depth: opts.max_depth.unwrap_or(crate::model::DEFAULT_MAX_DEPTH),
             max_nodes,
         },
+        seed,
     }
 }
 
@@ -543,7 +536,7 @@ fn with_doc_tape_dyn(
                 bytes
             };
             let po = json_parse_options(opts, true);
-            let t = fmts::json::build_with_options(body, po).map_err(|e| retag_src(fmt, e))?;
+            let t = fmts::json::build(body, po).map_err(|e| retag_src(fmt, e))?;
             invoke(&t, None)
         }
         #[cfg(feature = "fmt-xml")]
@@ -555,14 +548,15 @@ fn with_doc_tape_dyn(
         }
         #[cfg(feature = "fmt-yaml")]
         F::Yaml if !opts.preserve_facts => {
-            let t = fmts::yaml::cst::parse_yaml_to_tape_with_schema_and_seed_offset(
-                bytes,
-                opts.max_depth.unwrap_or(128),
+            let mut yopts =
+                fmts::yaml::YamlReadOptions::with_depth(bytes.len(), opts.max_depth.unwrap_or(128));
+            (yopts.dup_policy, yopts.schema, yopts.seed) = (
                 yaml_dup_policy(opts),
                 yaml_schema(opts),
                 dispatch_hash_seed(bytes),
-            )
-            .map_err(|e| yaml_err(fmt, e))?;
+            );
+            let t = fmts::yaml::cst::parse_yaml_to_tape_offset(bytes, yopts)
+                .map_err(|e| yaml_err(fmt, e))?;
             invoke(&t, None)
         }
         #[cfg(all(feature = "fmt-yaml", feature = "cst"))]
@@ -579,7 +573,7 @@ fn with_doc_tape_dyn(
             if let Some(n) = opts.max_nodes {
                 ho.max_nodes = n;
             }
-            let doc = fmts::html::parse_html_with_options(bytes, &ho).map_err(|e| {
+            let doc = fmts::html::parse_html(bytes, &ho).map_err(|e| {
                 let k = match e {
                     fmts::html::HtmlError::DepthExceeded => K::Corrupt,
                     fmts::html::HtmlError::NodeLimitExceeded
@@ -594,20 +588,19 @@ fn with_doc_tape_dyn(
         #[cfg(feature = "fmt-markdown")]
         F::Markdown => {
             let mo = markdown_options(opts, opts.preserve_facts);
-            let (t, fa) =
-                fmts::markdown::parse_markdown_with_options(bytes, &mo, &crate::host::NeverCancel)
-                    .map_err(SourceError::from)?;
+            let (t, fa) = fmts::markdown::parse_markdown(bytes, &mo, &crate::host::NeverCancel)
+                .map_err(SourceError::from)?;
             invoke(&t, fa.as_ref())
         }
         #[cfg(feature = "fmt-config")]
         F::Toml if !opts.preserve_facts => {
-            let to = toml_options(opts, opts.max_nodes.unwrap_or(0));
-            let t = fmts::toml::parse_toml_tape_with_options_and_seed_offset(
-                bytes,
-                &to,
-                dispatch_hash_seed(bytes),
-            )
-            .map_err(|(e, off)| ed_at(fmt, e, off))?;
+            let to = toml_options(
+                opts,
+                opts.max_nodes.unwrap_or(0),
+                Some(dispatch_hash_seed(bytes)),
+            );
+            let t = fmts::toml::parse_toml_tape_offset(bytes, &to)
+                .map_err(|(e, off)| ed_at(fmt, e, off))?;
             invoke(&t, None)
         }
         #[cfg(feature = "fmt-config")]
@@ -664,8 +657,7 @@ fn with_doc_tape_dyn(
             {
                 let tree = fmts::lua::parse_lua_cst_with_options_offset(source_buf(fmt, bytes)?, o)
                     .map_err(|(e, off)| ed_at(fmt, e, off))?;
-                let (t, fa, _) =
-                    fmts::lua::project_lua_tape_with_options(&tree, o).map_err(|e| ed(fmt, e))?;
+                let (t, fa, _) = fmts::lua::project_lua_tape(&tree, o).map_err(|e| ed(fmt, e))?;
                 invoke(&t, fa.as_ref())
             }
             #[cfg(not(feature = "cst"))]
@@ -685,14 +677,9 @@ fn with_doc_tape_dyn(
             let max_depth = opts.max_depth.unwrap_or(crate::model::DEFAULT_MAX_DEPTH);
             match fmt {
                 F::Toml => {
-                    let to = toml_options(opts, max_nodes);
+                    let to = toml_options(opts, max_nodes, Some(dispatch_hash_seed(bytes)));
                     project_config_cst!(
-                        fmts::toml::parse_toml_cst_with_limits_and_seed_offset(
-                            sb,
-                            to.spec,
-                            to.limits,
-                            dispatch_hash_seed(bytes)
-                        ),
+                        fmts::toml::parse_toml_cst_offset(sb, &to),
                         fmts::toml::project_toml_tape
                     )
                 }
@@ -704,7 +691,7 @@ fn with_doc_tape_dyn(
                     };
                     project_config_cst!(
                         fmts::dotenv::parse_dotenv_cst_with_options_offset(sb, o),
-                        |t| fmts::dotenv::project_dotenv_tape_with_options(t, o)
+                        |t| fmts::dotenv::project_dotenv_tape(t, o)
                     )
                 }
                 F::Ini => {
@@ -713,7 +700,7 @@ fn with_doc_tape_dyn(
                         ..Default::default()
                     };
                     project_config_cst!(fmts::ini::parse_ini_cst_with_options_offset(sb, o), |t| {
-                        fmts::ini::project_ini_tape_with_options(t, o)
+                        fmts::ini::project_ini_tape(t, o)
                     })
                 }
                 F::Hcl => project_config_cst!(
@@ -727,7 +714,7 @@ fn with_doc_tape_dyn(
                     };
                     project_config_cst!(
                         fmts::properties::parse_properties_cst_with_options_offset(sb, o),
-                        |t| fmts::properties::project_properties_tape_with_options(t, o)
+                        |t| fmts::properties::project_properties_tape(t, o)
                     )
                 }
                 _ => {
@@ -737,7 +724,7 @@ fn with_doc_tape_dyn(
                         ..Default::default()
                     };
                     project_config_cst!(fmts::lua::parse_lua_cst_with_options_offset(sb, o), |t| {
-                        fmts::lua::project_lua_tape_with_options(t, o)
+                        fmts::lua::project_lua_tape(t, o)
                     })
                 }
             }
@@ -749,12 +736,12 @@ fn with_doc_tape_dyn(
         }
         #[cfg(feature = "fmt-binary")]
         F::Cbor => {
-            let d = fmts::cbor::parse_with_options(bytes, cbor_options(opts))?;
+            let d = fmts::cbor::parse(bytes, cbor_options(opts))?;
             invoke(&d.tape, (!d.facts.is_empty()).then_some(&d.facts))
         }
         #[cfg(feature = "fmt-binary")]
         F::MsgPack => {
-            let d = fmts::msgpack::parse_with_options(bytes, msgpack_options(opts))?;
+            let d = fmts::msgpack::parse(bytes, msgpack_options(opts))?;
             invoke(&d.tape, (!d.facts.is_empty()).then_some(&d.facts))
         }
         #[cfg(feature = "fmt-protobuf")]
@@ -769,9 +756,9 @@ fn with_doc_tape_dyn(
                         "--proto requires --proto-message <NAME>",
                     )
                 })?;
-                fmts::protobuf::parse_wire_typed_with_options(bytes, &schema, msg, po)?
+                fmts::protobuf::parse_wire_typed(bytes, &schema, msg, po)?
             } else {
-                fmts::protobuf::parse_wire_tape_with_options(bytes, po)?
+                fmts::protobuf::parse_wire(bytes, po)?
             };
             invoke(&t, None)
         }
@@ -780,17 +767,13 @@ fn with_doc_tape_dyn(
             let po = protobuf_options(opts);
             #[cfg(feature = "cst")]
             if opts.preserve_facts {
-                let tree = fmts::protobuf::cst::parse_textproto_cst_with_options_offset(
-                    source_buf(fmt, bytes)?,
-                    po,
-                )
-                .map_err(|(e, off)| ed_at(fmt, e, off))?;
+                let tree = fmts::protobuf::parse_textproto_cst_offset(source_buf(fmt, bytes)?, po)
+                    .map_err(|(e, off)| ed_at(fmt, e, off))?;
                 let (t, fa, _) =
-                    fmts::protobuf::cst::project_textproto_tape_with_options(&tree, po)
-                        .map_err(|e| ed(fmt, e))?;
+                    fmts::protobuf::project_textproto_tape(&tree, po).map_err(|e| ed(fmt, e))?;
                 return invoke(&t, fa.as_ref());
             }
-            let t = fmts::protobuf::parse_textproto_tape_with_options(bytes, po)?;
+            let t = fmts::protobuf::parse_textproto(bytes, po)?;
             invoke(&t, None)
         }
         #[cfg(feature = "fmt-sheet")]
@@ -1001,7 +984,7 @@ fn for_each_doc_tape_dyn(
                     .iter()
                     .all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
                 {
-                    let t = fmts::json::build_with_options(rec, po).map_err(|mut err| {
+                    let t = fmts::json::build(rec, po).map_err(|mut err| {
                         err.offset = err.offset.saturating_add((s + base_off) as u64);
                         retag_src(fmt, err)
                     })?;
@@ -1020,28 +1003,24 @@ fn for_each_doc_tape_dyn(
         }),
         #[cfg(feature = "fmt-binary")]
         F::Cbor => stream_tapes!(fmts::cbor::CborError, SourceError::from, |emit| {
-            fmts::cbor::parse_stream_each_with_options(bytes, cbor_options(opts), emit)
+            fmts::cbor::parse_stream_each(bytes, cbor_options(opts), emit)
         }),
         #[cfg(feature = "fmt-binary")]
         F::MsgPack => stream_tapes!(fmts::msgpack::MsgPackError, SourceError::from, |emit| {
-            fmts::msgpack::parse_stream_each_with_options(bytes, msgpack_options(opts), emit)
+            fmts::msgpack::parse_stream_each(bytes, msgpack_options(opts), emit)
         }),
         #[cfg(feature = "fmt-yaml")]
         F::Yaml if !opts.preserve_facts => {
             use fmts::yaml::cst as yc;
-            let md = opts.max_depth.unwrap_or(128);
-            let schema = yaml_schema(opts);
-            let dups = yaml_dup_policy(opts);
-            let seed = dispatch_hash_seed(bytes);
+            let mut yopts =
+                yc::YamlReadOptions::with_depth(bytes.len(), opts.max_depth.unwrap_or(128));
+            (yopts.dup_policy, yopts.schema, yopts.seed) = (
+                yaml_dup_policy(opts),
+                yaml_schema(opts),
+                dispatch_hash_seed(bytes),
+            );
             stream_tapes!(yc::YamlErrorInfo, |e| yaml_err(fmt, e), |emit| {
-                yc::for_each_yaml_doc_tape_with_schema_and_seed_offset(
-                    bytes,
-                    md,
-                    dups,
-                    schema,
-                    seed,
-                    |t| emit(t, None),
-                )
+                yc::for_each_yaml_doc_tape_offset(bytes, yopts, |t| emit(t, None))
             })
         }
         #[cfg(all(feature = "fmt-yaml", feature = "cst"))]
@@ -1077,16 +1056,17 @@ fn for_each_yaml_cst_doc(
         yc::document_nodes(&tree).len()
     };
     for i in 0..n_docs {
-        let (t, fa, _) = yc::project_yaml_document_tape_with_schema(&tree, i, dups, schema)
-            .map_err(|e| {
-                if dups == yc::DuplicateKeyPolicy::Refuse
-                    && e == crate::model::diag::EditError::SyntaxError
-                {
-                    se(fmt, K::Corrupt, "duplicate key in YAML mapping")
-                } else {
-                    ed(fmt, e)
-                }
-            })?;
+        let mut yopts = yc::YamlReadOptions::for_source_len(tree.source().len());
+        (yopts.dup_policy, yopts.schema) = (dups, schema);
+        let (t, fa, _) = yc::project_yaml_document_tape(&tree, i, yopts).map_err(|e| {
+            if dups == yc::DuplicateKeyPolicy::Refuse
+                && e == crate::model::diag::EditError::SyntaxError
+            {
+                se(fmt, K::Corrupt, "duplicate key in YAML mapping")
+            } else {
+                ed(fmt, e)
+            }
+        })?;
         if !on_doc(&t, fa.as_ref())? {
             break;
         }
@@ -1179,10 +1159,9 @@ pub fn validate_bytes(
                 .map_err(|e| retag_src(fmt, e))
         }
         #[cfg(feature = "fmt-config")]
-        F::Toml if !has_node_cap => fmts::toml::validate_with_options_and_seed_offset(
+        F::Toml if !has_node_cap => fmts::toml::validate_offset(
             bytes,
-            &toml_options(opts, 0),
-            dispatch_hash_seed(bytes),
+            &toml_options(opts, 0, Some(dispatch_hash_seed(bytes))),
         )
         .map_err(|(e, off)| ed_at(fmt, e, off)),
         #[cfg(feature = "fmt-config")]
@@ -1239,11 +1218,10 @@ pub fn validate_bytes(
         F::Hcl => fmts::hcl::validate_with_limits_offset(bytes, hcl_limits(opts))
             .map_err(|(e, off)| ed_at(fmt, e, off)),
         #[cfg(feature = "fmt-xml")]
-        F::Xml if !has_node_cap => fmts::xml::validate_xml_with_depth_offset(
-            bytes,
-            opts.max_depth.unwrap_or(fmts::xml::cst::MAX_XML_DEPTH),
-        )
-        .map_err(|(e, off)| ed_at(fmt, e, off)),
+        F::Xml if !has_node_cap => {
+            fmts::xml::validate_offset(bytes, opts.max_depth.unwrap_or(fmts::xml::MAX_XML_DEPTH))
+                .map_err(|(e, off)| ed_at(fmt, e, off))
+        }
         #[cfg(feature = "fmt-markdown")]
         F::Markdown if !has_node_cap => {
             fmts::markdown::validate_markdown(bytes, &markdown_options(opts, false), cancel)
@@ -1252,23 +1230,22 @@ pub fn validate_bytes(
         #[cfg(feature = "fmt-yaml")]
         F::Yaml if !has_node_cap => validate_yaml_bytes(bytes, fmt, opts, exec, cancel),
         #[cfg(feature = "fmt-logfmt")]
-        F::Logfmt => fmts::logfmt::validate_logfmt_with_options(bytes, logfmt_options(opts)),
+        F::Logfmt => fmts::logfmt::validate_logfmt(bytes, logfmt_options(opts)),
         #[cfg(feature = "fmt-binary")]
-        F::Cbor => fmts::cbor::validate_stream_with_options(bytes, cbor_options(opts))
-            .map_err(SourceError::from),
+        F::Cbor => {
+            fmts::cbor::validate_stream(bytes, cbor_options(opts)).map_err(SourceError::from)
+        }
         #[cfg(feature = "fmt-binary")]
-        F::MsgPack => fmts::msgpack::validate_stream_with_options(bytes, msgpack_options(opts))
-            .map_err(SourceError::from),
+        F::MsgPack => {
+            fmts::msgpack::validate_stream(bytes, msgpack_options(opts)).map_err(SourceError::from)
+        }
         #[cfg(feature = "fmt-protobuf")]
         F::Protobuf if opts.proto.is_none() => {
-            fmts::protobuf::validate_wire_with_options(bytes, protobuf_options(opts))
-                .map_err(SourceError::from)
+            fmts::protobuf::validate_wire(bytes, protobuf_options(opts)).map_err(SourceError::from)
         }
         #[cfg(feature = "fmt-protobuf")]
-        F::Textproto => {
-            fmts::protobuf::validate_textproto_with_options(bytes, protobuf_options(opts))
-                .map_err(|e| e.into_source_error(fmt.name()))
-        }
+        F::Textproto => fmts::protobuf::validate_textproto(bytes, protobuf_options(opts))
+            .map_err(|e| e.into_source_error(fmt.name())),
         #[cfg(feature = "fmt-sheet")]
         F::Xlsx | F::Ods => {
             let r = open_sheet(bytes, fmt)?;
@@ -1288,10 +1265,8 @@ pub fn validate_bytes(
         F::Sqlite => fmts::sqlite::validate_sqlite_bytes(bytes, opts.sheet.as_deref(), cancel)
             .map_err(|e| retag_src(fmt, e)),
         #[cfg(feature = "fmt-csv")]
-        F::Csv | F::Tsv => {
-            fmts::csv::validate_with_options(bytes, csv_options_for(fmt, opts), exec, cancel)
-                .map_err(|e| retag_src(fmt, e))
-        }
+        F::Csv | F::Tsv => fmts::csv::validate(bytes, csv_options_for(fmt, opts), exec, cancel)
+            .map_err(|e| retag_src(fmt, e)),
         #[cfg(feature = "__columnar")]
         f if f.caps().flags.contains(C::READ_TABLE) && !f.caps().flags.contains(C::READ_TREE) => {
             read_table_batches(bytes, fmt, opts, exec, cancel).map(|_| ())
@@ -1349,6 +1324,7 @@ pub(crate) fn read_table_batches(
                     names,
                     schema,
                     batches: Vec::new(),
+                    timezones: None,
                 });
             }
             let plan = compile_ndjson_plan(&names, &schema)?;
@@ -1357,6 +1333,7 @@ pub(crate) fn read_table_batches(
                 names,
                 schema,
                 batches,
+                timezones: None,
             })
         }
         #[cfg(feature = "fmt-logfmt")]
@@ -1365,6 +1342,7 @@ pub(crate) fn read_table_batches(
         F::Csv | F::Tsv => {
             let (sh, bs) = fmts::csv::read_csv_batches(
                 bytes,
+                None,
                 csv_options_for(fmt, opts),
                 None,
                 Vec::new(),
@@ -1380,14 +1358,19 @@ pub(crate) fn read_table_batches(
             Ok(TableBatches {
                 names,
                 schema,
-                batches: bs.into_iter().map(|b| b.into_owned()).collect(),
+                batches: bs
+                    .into_iter()
+                    .map(|b| b.into_owned(None).unwrap())
+                    .collect(),
+                timezones: None,
             })
         }
         #[cfg(feature = "fmt-parquet")]
         F::Parquet => {
             let r = rd();
-            let p = fmts::parquet::ParquetSource::with_options(
+            let p = fmts::parquet::ParquetSource::new(
                 r,
+                None,
                 fmts::parquet::ParquetReadOptions {
                     target_parallelism: exec.parallelism(),
                     ..Default::default()
@@ -1395,24 +1378,30 @@ pub(crate) fn read_table_batches(
             )?;
             let names = p.file_schema().iter().map(|m| m.name.clone()).collect();
             let schema = p.logical_schema();
-            let batches = fmts::parquet::read_parquet_source_batches(&p, exec, cancel)?;
+            let batches = fmts::parquet::read_parquet_batches(&p, exec, cancel)?;
             Ok(TableBatches {
                 names,
                 schema,
                 batches,
+                timezones: None,
             })
         }
         #[cfg(feature = "fmt-orc")]
         F::Orc => {
             let r = rd();
-            let p = fmts::orc::OrcSource::new(Arc::clone(&r), None, Vec::new(), None)?;
+            let p = fmts::orc::OrcSource::new(
+                Arc::clone(&r),
+                None,
+                fmts::orc::OrcReadOptions::default(),
+            )?;
             let names = p.file_schema().iter().map(|m| m.name.clone()).collect();
             let schema = p.logical_schema();
-            let batches = fmts::orc::read_orc_source_batches(&p, exec, cancel)?;
+            let batches = fmts::orc::read_orc_batches(&p, exec, cancel)?;
             Ok(TableBatches {
                 names,
                 schema,
                 batches,
+                timezones: None,
             })
         }
         #[cfg(feature = "fmt-arrow")]
@@ -1428,10 +1417,12 @@ pub(crate) fn read_table_batches(
             if cancel.is_cancelled() {
                 return Err(se(fmt, K::Cancelled, "cancelled"));
             }
+            let (schema, tzs) = sh.logical_types_with_tz();
             Ok(TableBatches {
                 names: sh.fields.iter().map(|f| f.name.clone()).collect(),
-                schema: sh.logical_types(),
+                schema,
                 batches,
+                timezones: (!tzs.is_empty()).then_some(tzs),
             })
         }
         #[cfg(feature = "fmt-avro")]
@@ -1444,6 +1435,7 @@ pub(crate) fn read_table_batches(
                 names: meta.schema.column_names(),
                 schema: meta.schema.logical_types(),
                 batches,
+                timezones: None,
             })
         }
         #[cfg(feature = "fmt-sty")]
@@ -1454,6 +1446,7 @@ pub(crate) fn read_table_batches(
                 names: meta.column_names(),
                 schema: meta.logical_types(),
                 batches,
+                timezones: None,
             })
         }
         #[cfg(feature = "fmt-sheet")]
@@ -1471,6 +1464,7 @@ pub(crate) fn read_table_batches(
                 names,
                 schema,
                 batches,
+                timezones: None,
             })
         }
         #[cfg(feature = "fmt-sqlite")]
@@ -1487,6 +1481,7 @@ pub(crate) fn read_table_batches(
                 names,
                 schema,
                 batches,
+                timezones: None,
             })
         }
         #[cfg(feature = "fmt-markdown")]
@@ -1496,6 +1491,7 @@ pub(crate) fn read_table_batches(
                 names: res.names,
                 schema: res.schema,
                 batches: res.batches,
+                timezones: None,
             })
         }
         _ => Err(se(fmt, K::Unsupported, "feature not enabled: table reader")),
@@ -1617,7 +1613,7 @@ pub(super) fn compile_ndjson_plan(
         .zip(schema)
         .map(|(p, t)| (p.as_slice(), col_spec_for_logical_type(t, false)))
         .collect();
-    ProjectionPlan::compile(&specs, Duplicates::Last, NumericDriftMode::Sql3vl)
+    ProjectionPlan::compile(&specs, Duplicates::Last, NumericDriftMode::Sql3vl, None)
 }
 
 #[cfg(all(feature = "fmt-json", feature = "__columnar"))]
@@ -1665,7 +1661,10 @@ pub(super) fn scan_json_stream_with_plan(
     )?;
     Ok((
         out_schema,
-        batches.into_iter().map(|b| b.into_owned()).collect(),
+        batches
+            .into_iter()
+            .map(|b| b.into_owned(None).unwrap())
+            .collect(),
     ))
 }
 
@@ -1676,9 +1675,10 @@ fn read_logfmt_table_batches(
     exec: &dyn Executor,
     cancel: &dyn CancelToken,
 ) -> Result<TableBatches, SourceError> {
-    let res = fmts::logfmt::table::read_logfmt_table_batches_parallel(
+    let res = fmts::logfmt::table::read_logfmt_table_batches(
         bytes,
         logfmt_options(opts),
+        None,
         exec,
         cancel,
     )?;
@@ -1686,5 +1686,6 @@ fn read_logfmt_table_batches(
         names: res.names,
         schema: res.schema,
         batches: res.batches,
+        timezones: None,
     })
 }

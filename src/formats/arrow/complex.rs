@@ -140,7 +140,11 @@ pub(crate) fn i256_format_decimal(le: &[u8; 32], scale: i8) -> String {
     for i in (0..n_chunks).rev() {
         let c = chunks[i];
         if i + 1 == n_chunks {
-            push_u32_unpadded(&mut digits, c);
+            let mut b20 = [0u8; 20];
+            digits.push_str(
+                core::str::from_utf8(crate::model::write::format_u64_buf(u64::from(c), &mut b20))
+                    .unwrap(),
+            );
         } else {
             push_u32_padded9(&mut digits, c);
         }
@@ -172,21 +176,6 @@ pub(crate) fn i256_format_decimal(le: &[u8; 32], scale: i8) -> String {
         }
     }
     out
-}
-
-#[inline]
-fn push_u32_unpadded(out: &mut String, mut v: u32) {
-    let mut buf = [0u8; 10];
-    let mut i = 10usize;
-    loop {
-        i -= 1;
-        buf[i] = b'0' + (v % 10) as u8;
-        v /= 10;
-        if v == 0 {
-            break;
-        }
-    }
-    out.push_str(core::str::from_utf8(&buf[i..]).unwrap());
 }
 
 #[inline]
@@ -492,8 +481,7 @@ pub(crate) fn decode_union_to_variant(
         vc.values.push(sv);
     }
     if !pack_buf.is_empty() {
-        let bk =
-            BufferBacking::from_vec_with_budget(pack_buf, budget).ok_or(ArrowError::OutOfMemory)?;
+        let bk = BufferBacking::from_vec(pack_buf, budget).ok_or(ArrowError::OutOfMemory)?;
         let _ = vc.buffers.push(bk);
     }
     Ok(ColumnVector::new(
@@ -1012,7 +1000,7 @@ pub(crate) fn encode_ree_column(
         ),
         _ => unreachable!(),
     };
-    let mut vals_col = col.clone().into_owned();
+    let mut vals_col = col.clone().into_owned(None).unwrap();
     vals_col.compact_by_sel(&value_rows);
     Ok((run_ends_col, vals_col))
 }

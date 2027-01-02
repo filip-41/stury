@@ -10,7 +10,7 @@ use crate::ir::auto::{
     is_valid_capture_name, split_grok_body,
 };
 use crate::lang::lex_common::{
-    is_ident_cont as is_idc, is_ident_start as is_id0, scan_slash_regex, scan_while,
+    is_ident_cont as is_idc, is_ident_start as is_id0, push_utf8_char, scan_slash_regex, scan_while,
 };
 use crate::lang::{
     CompileError, CompileErrorKind, looks_like_embed_start, scan_embed, scan_embed_compile_err,
@@ -140,10 +140,13 @@ fn is_peg_embed_start(bytes: &[u8], pos: usize) -> bool {
         return true;
     }
     if let Ok(tag) = core::str::from_utf8(header)
-        && matches!(
-            tag.to_ascii_lowercase().as_str(),
-            "sq" | "jq" | "sql" | "jsonpath" | "xpath" | "css" | "peg"
-        )
+        && (tag.eq_ignore_ascii_case("sq")
+            || tag.eq_ignore_ascii_case("jq")
+            || tag.eq_ignore_ascii_case("sql")
+            || tag.eq_ignore_ascii_case("jsonpath")
+            || tag.eq_ignore_ascii_case("xpath")
+            || tag.eq_ignore_ascii_case("css")
+            || tag.eq_ignore_ascii_case("peg"))
     {
         return true;
     }
@@ -299,9 +302,7 @@ impl<'a> Cursor<'a> {
             return None;
         }
         self.pos += 1;
-        while self.peek().is_some_and(is_idc) {
-            self.pos += 1;
-        }
+        scan_while(self.b, &mut self.pos, is_idc);
         Some(&self.src[s..self.pos])
     }
     fn scan_inline_embed(&mut self) -> Result<u32, CompileError> {
@@ -333,9 +334,7 @@ impl<'a> Cursor<'a> {
             return false;
         }
         let mut j = i + 1;
-        while self.b.get(j).copied().is_some_and(is_idc) {
-            j += 1;
-        }
+        scan_while(self.b, &mut j, is_idc);
         let j = self.ws_end(j);
         self.b[j..].starts_with(b"<-") || self.b[j..].starts_with(b":=")
     }
@@ -640,9 +639,7 @@ impl<'a> Cursor<'a> {
 
     fn read_u32(&mut self) -> Result<u32, CompileError> {
         let s = self.pos;
-        while self.peek().is_some_and(|c| c.is_ascii_digit()) {
-            self.pos += 1;
-        }
+        scan_while(self.b, &mut self.pos, |c| c.is_ascii_digit());
         self.src[s..self.pos]
             .parse::<u32>()
             .ok()
@@ -732,9 +729,7 @@ impl<'a> Cursor<'a> {
             None => syn(off, "unterminated regex"),
         })?;
         let mut fh = fl;
-        while self.b.get(fh).is_some_and(u8::is_ascii_alphabetic) {
-            fh += 1;
-        }
+        scan_while(self.b, &mut fh, |c| c.is_ascii_alphabetic());
         self.pos = fh;
         let mut sp = RegexSpec {
             pattern: pat,
@@ -768,9 +763,7 @@ impl<'a> Cursor<'a> {
                 self.pos = i + 1;
                 return Ok(out);
             } else {
-                let c = self.src[i..].chars().next().unwrap();
-                out.push(c);
-                i += c.len_utf8();
+                push_utf8_char(self.src, &mut i, &mut out);
             }
         }
         Err(syn(off, "unterminated string"))
@@ -877,8 +870,14 @@ fn decode_escape(raw: &str, i: usize) -> Result<(char, usize), &'static str> {
             ));
         }
         b'u' => {
-            let v = hex_n(i + 1, 4).ok_or("invalid \\uXXXX")?;
-            return Ok((char::from_u32(v).ok_or("invalid surrogate")?, i + 5));
+            let v = b
+                .get(i + 1..i + 5)
+                .and_then(|s| crate::model::decode_hex4_bytes(s[0], s[1], s[2], s[3]))
+                .ok_or("invalid \\uXXXX")?;
+            return Ok((
+                char::from_u32(u32::from(v)).ok_or("invalid surrogate")?,
+                i + 5,
+            ));
         }
         _ => return Err("invalid escape"),
     };

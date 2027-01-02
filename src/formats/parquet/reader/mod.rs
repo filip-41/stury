@@ -29,9 +29,10 @@ use super::prune::{
 };
 use super::thrift::{CompressionCodec, FileMetaData, OffsetIndex, PhysicalType};
 
+use crate::io::CoalescedSpan;
 use cursor::{ColumnCursor, SharedDictEntry};
 use metadata::{
-    FetchedSpan, MorselBytes, column_chunk_bounds, fetch_coalesced_ranges, for_each_offset_page,
+    MorselBytes, column_chunk_bounds, fetch_coalesced_ranges, for_each_offset_page,
     load_offset_index, load_page_indexes, pos_u64, read_footer,
 };
 use nested::NestedColState;
@@ -42,7 +43,7 @@ const SUB_MORSEL_ROWS_SMALL: u64 = 65_536;
 const SUB_MORSEL_ROWS_LARGE: u64 = 131_072;
 const MAX_SUB_MORSELS_PER_RG: u64 = 1024;
 
-/// Configuration options for [`ParquetSource::with_options`].
+/// Configuration options for [`ParquetSource::new`].
 #[derive(Clone)]
 pub struct ParquetReadOptions {
     /// Optional list of zero-based file leaf column indices to project (`None` = all columns).
@@ -152,7 +153,6 @@ fn extract_col_stats(
 
 fn filter_stat_prunable_preds(
     predicates: &[ScanPredicate],
-    _projected_schema: &[ColumnMeta],
     is_flat_proj: &[bool],
 ) -> Vec<ScanPredicate> {
     predicates
@@ -244,7 +244,7 @@ pub struct ParquetMorsel {
     cur_row: u64,
     local_batch_idx: u32,
     initialized: bool,
-    fetched: Vec<FetchedSpan>,
+    fetched: Vec<CoalescedSpan>,
     cursors: Vec<ColumnCursor>,
     mixed_cursors: Vec<Option<ColumnCursor>>,
     nested_cols: Vec<Option<NestedColState>>,
@@ -390,46 +390,25 @@ const _: () = {
 };
 
 impl ParquetSource {
-    /// Opens a Parquet file via a single 64 KiB tail footer read and plans parallel morsels.
+    /// Opens a Parquet file with [`ParquetReadOptions`], optionally reusing pre-parsed
+    /// [`ParquetFileMeta`] without re-reading the footer when `meta` covers all requested
+    /// projected columns.
     pub fn new(
         reader: Arc<dyn ReadAt>,
-        projection: Option<&[usize]>,
-        predicates: Vec<ScanPredicate>,
-        budget: Option<Arc<dyn BudgetAccount>>,
-    ) -> Result<Self, ParquetError> {
-        Self::with_options(
-            reader,
-            ParquetReadOptions {
-                projection: projection.map(<[usize]>::to_vec),
-                predicates,
-                budget,
-                ..Default::default()
-            },
-        )
-    }
-
-    /// Opens a Parquet file with full [`ParquetReadOptions`].
-    pub fn with_options(
-        reader: Arc<dyn ReadAt>,
+        meta: Option<Arc<ParquetFileMeta>>,
         options: ParquetReadOptions,
     ) -> Result<Self, ParquetError> {
         const SAFE_FOOTER_PROJ_LIMIT: usize = 65_536;
-        let footer_proj = options
-            .projection
-            .as_deref()
-            .filter(|p| p.iter().all(|&c| c < SAFE_FOOTER_PROJ_LIMIT));
-        let meta = Arc::new(ParquetFileMeta::read(&*reader, footer_proj)?);
-        Self::with_file_meta(reader, meta, options)
-    }
-
-    /// Opens a Parquet file reusing pre-parsed [`ParquetFileMeta`] without re-reading the footer
-    /// when `meta` covers all requested projected columns (automatically re-reading the full
-    /// footer if `options.projection` requests columns omitted from a projection-filtered `meta`).
-    pub fn with_file_meta(
-        reader: Arc<dyn ReadAt>,
-        meta: Arc<ParquetFileMeta>,
-        options: ParquetReadOptions,
-    ) -> Result<Self, ParquetError> {
+        let meta = match meta {
+            Some(m) => m,
+            None => {
+                let footer_proj = options
+                    .projection
+                    .as_deref()
+                    .filter(|p| p.iter().all(|&c| c < SAFE_FOOTER_PROJ_LIMIT));
+                Arc::new(ParquetFileMeta::read(&*reader, footer_proj)?)
+            }
+        };
         let projection: Vec<usize> = options
             .projection
             .unwrap_or_else(|| (0..meta.schema_tree.top_schema.len()).collect());
@@ -486,8 +465,7 @@ impl ParquetSource {
             row_groups_total: file_meta.row_groups.len() as u64,
             ..Default::default()
         };
-        let prunable_preds =
-            filter_stat_prunable_preds(&options.predicates, &projected_schema, &is_flat_proj);
+        let prunable_preds = filter_stat_prunable_preds(&options.predicates, &is_flat_proj);
         let mut surviving_rgs = Vec::new();
         for (rg_idx, rg) in file_meta.row_groups.iter().enumerate() {
             if rg.num_rows <= 0
@@ -772,8 +750,7 @@ impl ParquetSource {
         let Some(rg) = self.meta.file_meta.row_groups.get(rg_idx) else {
             return false;
         };
-        let prunable =
-            filter_stat_prunable_preds(predicates, &self.projected_schema, &self.is_flat_proj);
+        let prunable = filter_stat_prunable_preds(predicates, &self.is_flat_proj);
         if prunable.is_empty() {
             rg.num_rows > 0
         } else {
@@ -1585,31 +1562,8 @@ fn prune_rg_page_indexes(
     Ok(())
 }
 
-/// Convenience helper that reads all surviving batches from `reader` in parallel using `exec`.
+/// Drains an opened [`ParquetSource`] in parallel using `exec` without re-parsing the footer.
 pub fn read_parquet_batches(
-    reader: Arc<dyn ReadAt>,
-    projection: Option<&[usize]>,
-    predicates: Vec<ScanPredicate>,
-    exec: &dyn Executor,
-    cancel: &dyn CancelToken,
-) -> Result<Vec<OwnedBatch>, ParquetError> {
-    if cancel.is_cancelled() {
-        return Err(ParquetError::Cancelled);
-    }
-    let source = ParquetSource::with_options(
-        reader,
-        ParquetReadOptions {
-            projection: projection.map(<[usize]>::to_vec),
-            predicates,
-            target_parallelism: exec.parallelism(),
-            ..Default::default()
-        },
-    )?;
-    read_parquet_source_batches(&source, exec, cancel)
-}
-
-/// Drains an already-opened [`ParquetSource`] in parallel without re-parsing the Parquet footer.
-pub fn read_parquet_source_batches(
     source: &ParquetSource,
     exec: &dyn Executor,
     cancel: &dyn CancelToken,
@@ -1677,15 +1631,25 @@ mod tests {
         let reader: Arc<dyn ReadAt> = Arc::new(OwnedReadAt::from_vec(bytes));
 
         // Open projecting only column 0; its cached `file_meta()` only parsed col 0 metadata.
-        let src0 = ParquetSource::new(Arc::clone(&reader), Some(&[0]), Vec::new(), None).unwrap();
+        let src0 = ParquetSource::new(
+            Arc::clone(&reader),
+            None,
+            crate::formats::parquet::ParquetReadOptions {
+                projection: Some(vec![0]),
+                predicates: Vec::new(),
+                budget: None,
+                ..Default::default()
+            },
+        )
+        .unwrap();
         let meta0 = src0.file_meta();
         assert_eq!(meta0.projected_cols.as_deref(), Some(&[0usize][..]));
 
-        // Re-open with `with_file_meta` projecting column 1: must auto-reread footer instead of
+        // Re-open with cached `file_meta` projecting column 1: must auto-reread footer instead of
         // failing with `Corrupt("ColumnChunk missing meta_data")`.
-        let src1 = ParquetSource::with_file_meta(
+        let src1 = ParquetSource::new(
             Arc::clone(&reader),
-            Arc::clone(&meta0),
+            Some(Arc::clone(&meta0)),
             ParquetReadOptions {
                 projection: Some(vec![1]),
                 ..Default::default()
@@ -1703,9 +1667,9 @@ mod tests {
         ));
 
         // Re-open with `projection: None` (all columns) also works cleanly.
-        let src_all = ParquetSource::with_file_meta(
+        let src_all = ParquetSource::new(
             reader,
-            meta0,
+            Some(meta0),
             ParquetReadOptions {
                 projection: None,
                 ..Default::default()
@@ -1776,7 +1740,17 @@ mod tests {
         );
 
         let reader: Arc<dyn ReadAt> = Arc::new(OwnedReadAt::from_vec(file));
-        let src = ParquetSource::new(reader, None, Vec::new(), None).unwrap();
+        let src = ParquetSource::new(
+            reader,
+            None,
+            crate::formats::parquet::ParquetReadOptions {
+                projection: None,
+                predicates: Vec::new(),
+                budget: None,
+                ..Default::default()
+            },
+        )
+        .unwrap();
         assert_eq!(src.logical_schema(), vec![LogicalType::Utf8]);
         let mut st = src.new_worker_state();
         let mut m = src.claim_morsel().unwrap();
@@ -1814,7 +1788,7 @@ mod tests {
             opts.page_rows = pr;
         }
         let mut buf = Vec::new();
-        let mut writer = ParquetBatchWriter::with_options(opts).unwrap();
+        let mut writer = ParquetBatchWriter::new(opts).unwrap();
         if with_i64 {
             writer
                 .begin(
@@ -1865,7 +1839,17 @@ mod tests {
         });
 
         let reader: Arc<dyn ReadAt> = Arc::new(OwnedReadAt::from_vec(buf));
-        let src = ParquetSource::new(reader, None, Vec::new(), None).unwrap();
+        let src = ParquetSource::new(
+            reader,
+            None,
+            crate::formats::parquet::ParquetReadOptions {
+                projection: None,
+                predicates: Vec::new(),
+                budget: None,
+                ..Default::default()
+            },
+        )
+        .unwrap();
         let mut st = src.new_worker_state();
         let mut batch = VectorBatch::new_with_schema(&src.logical_schema(), BATCH_SIZE);
         let mut seen_tags = Vec::new();
@@ -1934,7 +1918,7 @@ mod tests {
             budget: Some(budget_acct.as_account()),
             ..ParquetReadOptions::default()
         };
-        let src = ParquetSource::with_options(reader, opts).unwrap();
+        let src = ParquetSource::new(reader, None, opts).unwrap();
         let mut st = src.new_worker_state();
         let mut batch = VectorBatch::new_with_schema(&src.logical_schema(), BATCH_SIZE);
         let mut morsel_count = 0usize;
@@ -1990,7 +1974,17 @@ mod tests {
         });
 
         let r2: Arc<dyn ReadAt> = Arc::new(OwnedReadAt::from_vec(buf2));
-        let src2 = ParquetSource::new(r2, None, Vec::new(), None).unwrap();
+        let src2 = ParquetSource::new(
+            r2,
+            None,
+            crate::formats::parquet::ParquetReadOptions {
+                projection: None,
+                predicates: Vec::new(),
+                budget: None,
+                ..Default::default()
+            },
+        )
+        .unwrap();
         let mut st2 = src2.new_worker_state();
         let mut b2 = VectorBatch::new_with_schema(&src2.logical_schema(), BATCH_SIZE);
         let mut got_rows = 0usize;

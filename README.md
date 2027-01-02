@@ -43,7 +43,7 @@ core,ada
 data,grace
 $ cat service.schema.json
 {"properties": {"services": {"items": {"properties": {"replicas": {"type": "integer"}}}}}}
-$ stury check --schema service.schema.json services.yaml
+$ stury validate --schema service.schema.json services.yaml
 services.yaml: /services/2/replicas: [type] type mismatch
 $ stury edit '.services[2].replicas = 4' services.yaml > fixed.yaml
 $ diff -U 1 services.yaml fixed.yaml
@@ -53,7 +53,7 @@ $ diff -U 1 services.yaml fixed.yaml
      team: data
 -    replicas: "4"      # scaled by hand
 +    replicas: 4      # scaled by hand
-$ stury --jq -c '.services[]' fixed.yaml | stury --from ndjson --sql --with owners=owners.csv --to table "SELECT o.owner, COUNT(*) AS services, SUM(s.replicas) AS replicas FROM input AS s JOIN owners AS o ON o.team = s.team GROUP BY o.owner ORDER BY replicas DESC"
+$ stury --jq -c '.services[]' fixed.yaml | stury --from ndjson --sql --with owners=owners.csv --to table "SELECT o.owner, COUNT(*) AS services, SUM(s.replicas) AS replicas FROM _ AS s JOIN owners AS o ON o.team = s.team GROUP BY o.owner ORDER BY replicas DESC"
 ┌───────┬──────────┬──────────┐
 │ owner │ services │ replicas │
 ├───────┼──────────┼──────────┤
@@ -104,7 +104,7 @@ Guides: [Tabular & SQL analytics](docs/guides/tabular-and-analytics.md) · [HTML
 <summary>Examples: SQL over CSV, CSS on HTML, <code>sq</code> on YAML, and inline <code>~peg</code></summary>
 
 ```console
-$ stury --sql --to table "SELECT country, SUM(population) AS pop FROM input GROUP BY country ORDER BY pop DESC" cities.csv
+$ stury --sql --to table "SELECT country, SUM(population) AS pop FROM _ GROUP BY country ORDER BY pop DESC" cities.csv
 ┌─────────┬────────┐
 │ country │ pop    │
 ├─────────┼────────┤
@@ -146,8 +146,8 @@ host = "a.example" # primary
 port = 9090
 tls = true
 started = 2026-11-12T09:00:00Z
-$ stury diff --emit-patch old.json new.json | stury patch - old.json
-$ stury merge --key id --strategy strict base.yaml ours.yaml theirs.yaml
+$ stury diff --emit-patch old.json new.json | stury edit - old.json
+$ stury merge --key id --strategy fail base.yaml ours.yaml theirs.yaml
 ```
 
 Pass `-i` for atomic in-place writes, `--diff` to preview a unified diff, `--atomic --verify-schema schema.json` or `--verify-query` to verify staged edits before renaming, or `--check` in CI.
@@ -166,7 +166,7 @@ Guides: [CI & validation](docs/guides/ci-and-validation.md) · [Schemas & evolut
 <summary>Examples: <code>sq</code> assertions, schema evolution, <code>stury.toml</code>, and SARIF</summary>
 
 ```console
-$ stury check --sq '
+$ stury validate --sq '
     assert on input.server.port: input.server.port < 1024 else "privileged port expected"
     warn on input.server.host: not ends_with(input.server.host, ".example") else "placeholder host"
   ' server.toml
@@ -174,11 +174,11 @@ $ stury schema impact v1.schema.json v2.schema.json
 $ stury schema migrate v1.schema.json v2.schema.json
 $ stury schema infer data.ndjson
 $ stury schema codegen --target rust user.schema.json
-$ stury check --update-baseline .stury-baseline.json deploy/   # snapshot existing findings once
+$ stury validate --update-baseline .stury-baseline.json deploy/   # snapshot existing findings once
 ```
 
 ```toml
-# stury.toml (then run `stury check .` in CI)
+# stury.toml (then run `stury validate .` in CI)
 [check]
 baseline = ".stury-baseline.json"
 report = "sarif"
@@ -212,7 +212,7 @@ $ stury inspect access.sty
 
 Keep batch jobs running past broken rows with `--skip-bad`, `--quarantine`, `--max-bad-rows`, and `--max-bad-ratio`. `stury` decompresses `.gz`, `.zst`, `.lz4`, `.bz2`, and `.xz` files automatically, writes compressed output with `--compress`, transcodes non-UTF-8 inputs via `--encoding`, and scales across cores within `--max-memory`.
 
-For interactive or long-running workflows, `stury` ships with `outline` for budget-bounded structural summaries, `anonymize` for keyed deterministic pseudonymization, `synth` for deterministic synthetic data generation, `--repl` for exploring files, `--follow` with `--every`/`--window` for live windowed aggregation, `stury serve` for a warm RPC daemon, `stury mcp` (workspace-jailed tools for AI assistants; see [agent skill](docs/agent-skill.md)), `stury lsp` for editor diagnostics and formatting, and `stury db` for experimental `.dbsty/` local analytical and full-text search databases.
+For interactive or long-running workflows, `stury` ships with `outline` for budget-bounded structural summaries, `anonymize` for keyed deterministic pseudonymization, `synth` for deterministic synthetic data generation, `stury repl` for exploring files, `--follow` with `--every`/`--window` for live windowed aggregation, `stury serve` for a warm RPC daemon, `stury mcp` (workspace-jailed tools for AI assistants; see [agent skill](docs/agent-skill.md)), `stury lsp` for editor diagnostics and formatting, and `stury db` for experimental `.dbsty/` local analytical and full-text search databases.
 
 Guides: [Logs & streams](docs/guides/logs-and-streams.md) · [MCP server](docs/guides/mcp.md) · [REPL & `serve` daemon](docs/guides/repl-and-daemon.md) · [Local `.dbsty/` database](docs/guides/local-database.md) · [Anonymize & synth](docs/guides/anonymize-and-synth.md)
 
@@ -221,17 +221,17 @@ Guides: [Logs & streams](docs/guides/logs-and-streams.md) · [MCP server](docs/g
 
 ```console
 $ stury --skip-bad --quarantine bad.ndjson --max-bad-ratio 0.05 --jq '.id' events.ndjson
-$ stury outline --budget 512 config.yaml
+$ stury outline --budget-bytes 512 config.yaml
 $ stury -F --every 10s --window 1m --sql 'SELECT status, COUNT(*) FROM _ GROUP BY status' app.ndjson
 $ stury anonymize --key-env STURY_ANON_KEY --rule email=email users.ndjson
 $ stury synth --schema user.schema.json --rows 1000 --seed 42 -o users.ndjson
-$ stury --repl data.json                       # interactive REPL (:lang, :to, :load, :schema)
+$ stury repl data.json                         # interactive REPL (:lang, :to, :load, :schema)
 $ stury serve --socket /tmp/stury.sock         # warm RPC daemon (or --stdio)
 $ stury mcp                                    # MCP stdio server (or --http 127.0.0.1:PORT)
 $ stury lsp --stdio                            # offline schema diagnostics & CST formatting
 $ stury db init store.dbsty && stury db import store.dbsty events events.parquet
 $ stury db index create store.dbsty events idx_msg --search --cols message
-$ stury db search store.dbsty events idx_msg 'timeout' --limit 10 --table
+$ stury db search store.dbsty events idx_msg 'timeout' --limit 10 --to table
 ```
 
 </details>
@@ -247,25 +247,25 @@ All built-in formats support validation, parsing, writing, inspection, and cross
 
 | Format family | `--from` / `--to` IDs | Lossless edit | Notes |
 | --- | --- | --- | --- |
-| JSON | `json`, `jsonc`, `json5`, `ndjson`, `json-seq` | JSON, JSONC, JSON5 | Parallel JSON/NDJSON scans, RFC 8785 JCS (`json:jcs`) |
-| Logfmt / CLF | `logfmt` (`clf`, `combined-log`) | Rewrite | Streaming zero-DOM `DemandSink`, Apache/Nginx CLF/Combined access logs |
+| JSON | `json`, `jsonc`, `json5`, `ndjson`, `json-seq` | JSON, JSONC, JSON5 | Parallel JSON/NDJSON scans, RFC 8785 JCS (`--canonical-jcs`) |
+| Logfmt / CLF | `logfmt`, `logfmt:clf` | Rewrite | Streaming zero-DOM `DemandSink`, Apache/Nginx CLF/Combined access logs |
 | Native `.sty` *(Experimental)* | `sty` | Optional CST slab | Columnar container with stripe pruning and VARIANT auto-shredding |
 | DSV | `csv`, `tsv` | Rewrite | Multi-offset delimiter sniffing and parallel scan |
 | Parquet | `parquet` | Rewrite | Nested `Struct`/`List`/`Map`, `DataPageV2`, Page Index, Bloom filters, parallel RowGroups |
 | ORC | `orc` | Rewrite | Apache ORC v0.12 with stripe zone maps, RLEv1/RLEv2, `DICTIONARY_V2` |
 | Avro OCF | `avro` | Rewrite | Apache Avro 1.11.1 OCF (`null`, `deflate`, `snappy`, `zstandard` codecs) |
 | Arrow IPC | `arrow`, `arrow:stream` | Rewrite | Full Arrow IPC types, zero-copy `StringView` and `arrow.parquet.variant` |
-| SQLite 3 | `sqlite` (`sqlite3`, `db`) | Read-only | Pure-Rust `ReadAt` B-tree reader (`--sheet NAME` selects table) |
+| SQLite 3 | `sqlite` | Read-only | Pure-Rust `ReadAt` B-tree reader (`--sheet NAME` selects table) |
 | YAML | `yaml` (1.2) | Lossless | YAML 1.2 Core/JSON/Failsafe/1.1 schemas, anchors/aliases, expansion budgets, multi-doc |
-| TOML | `toml` (1.1), `toml:1.0` | Lossless | Native date, time, and timestamp types |
+| TOML | `toml` (1.1) | Lossless | Native date, time, and timestamp types |
 | HCL | `hcl` | Lossless | HCL2 blocks, attributes, heredocs, templates |
 | XML | `xml` (1.0) | Lossless | Iterative stack-safe parser, namespaces, `--dtd`, sandboxed `--xinclude` |
 | HTML | `html` (HTML5) | Lossless + streaming | CSS/XPath queries, `stury edit`, and streaming `stury rewrite --html` |
-| Markdown | `markdown` (`md`) | Lossless | CommonMark / GFM markup tree, raw frontmatter, lossless CST editing, style facts, GFM table output |
-| Spreadsheets | `xlsx`, `ods` | Cell writeback | CLI `stury edit`/`patch` and Rust `patch_workbook`, formula evaluation |
+| Markdown | `markdown` | Lossless | CommonMark / GFM markup tree, raw frontmatter, lossless CST editing, style facts, GFM table output |
+| Spreadsheets | `xlsx`, `ods` | Cell writeback | CLI `stury edit` and Rust `patch_workbook`, formula evaluation |
 | CBOR | `cbor` | Rewrite | Deterministic writer, semantic tags, multi-doc |
 | MessagePack | `msgpack` | Rewrite | Ext and timestamp types, multi-doc |
-| Protobuf / Textproto | `protobuf` (`pb`), `textproto` | Lossless (textproto) | `.proto` proto2/proto3 schema, schemaless wire fallback, lossless TextFormat CST |
+| Protobuf / Textproto | `protobuf`, `textproto` | Lossless (textproto) | `.proto` proto2/proto3 schema, schemaless wire fallback, lossless TextFormat CST |
 | INI / Dotenv / Properties / Lua | `ini`, `dotenv`, `properties`, `lua` | Lossless | `--expand-env` for dotenv |
 
 </details>
@@ -317,10 +317,14 @@ All public Rust handles (`QueryEngine`, `EditSession`, `CstTree`, `SchemaDoc`, `
 <details>
 <summary><b>Rust (<code>stury</code> + zero-<code>syn</code> <code>#[derive(SturyDecode, SturyEncode, SturyModel)]</code>)</b></summary>
 
-Enable `features = ["derive"]` in `Cargo.toml` for single-pass JSON decoding (`SturyDecode`/`SturyEncode`) and cross-format `SturyModel` / `TapeDecode` / `TapeEncode`. Streaming `validate_stream`/`convert_stream`/`format_stream`, `HtmlRewriter`, `HtmlEditor`, `PartialJsonParser`, `jcs`, and `parse_dtd` are included in the library API:
+Enable `features = ["derive"]` in `Cargo.toml` for single-pass JSON decoding (`SturyDecode`/`SturyEncode`) and cross-format `SturyModel` / `TapeDecode` / `TapeEncode`. Streaming `validate_stream`/`convert_stream`, `HtmlRewriter`, `HtmlEditor`, `PartialJsonParser`, `jcs`, and `parse_dtd` are included in the library API:
 
 ```rust
-use stury::{from_json_slice, to_json_vec, validate, FormatId, SturyDecode, SturyEncode};
+use stury::formats::json::ParseOptions;
+use stury::host::{InlineExecutor, NeverCancel};
+use stury::{
+    FormatId, ReadOptions, SturyDecode, SturyEncode, from_json_slice, to_json_vec, validate,
+};
 
 #[derive(SturyDecode, SturyEncode)]
 struct Service {
@@ -330,8 +334,8 @@ struct Service {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let raw = br#"{"name":"api","replicas":3}"#;
-    validate(raw, FormatId::Json)?;                     // streaming, no DOM
-    let mut svc: Service = from_json_slice(raw)?;       // single-pass typed decode
+    validate(raw, FormatId::Json, &ReadOptions::default(), &InlineExecutor, &NeverCancel)?; // streaming, no DOM
+    let mut svc: Service = from_json_slice(raw, ParseOptions::default())?;                  // single-pass typed decode
     svc.replicas += 1;
     println!("{}", String::from_utf8(to_json_vec(&svc))?);
     Ok(())
@@ -352,7 +356,7 @@ import duckdb
 
 # Zero-copy Arrow PyCapsule stream directly into Polars, DuckDB, PyArrow, or Pandas:
 csv = b"a,b\n1,10\n2,20\n"
-sql = "SELECT a, b * 2 AS b2 FROM input"
+sql = "SELECT a, b * 2 AS b2 FROM _"
 df = pl.from_arrow(stury.query_arrow(csv, sql, lang="sql", format="csv"))
 rel = duckdb.from_arrow(stury.query_arrow(csv, sql, lang="sql", format="csv"))
 
@@ -369,7 +373,7 @@ See [docs/guides/python-and-arrow.md](docs/guides/python-and-arrow.md) for full 
 <details>
 <summary><b>C99 / C++11 (<code>bindings/c/include/stury.h</code>) and WebAssembly</b></summary>
 
-`bindings/c/` exposes a versioned C99/C11/C++11 ABI (`STURY_ABI_VERSION == 1`) with panic-catching FFI guards, an opaque cursor (`StuCursorV1`), reusable compiled queries (`stury_query_compile`), lossless editing, range formatting, surgical spreadsheet patching (`stury_sheet_patch_json`), streaming HTML5 rewriting, partial JSON parsing, compression, schemas, `.dbsty/`, and zero-copy Apache Arrow C Data (`ArrowSchema`/`ArrowArray`) and C Stream (`ArrowArrayStream`) interfaces. See [docs/capi.md](docs/capi.md).
+`bindings/c/` exposes a C99/C11/C++11 ABI with panic-catching FFI guards, an opaque cursor (`stury_cursor_t`), reusable compiled queries (`stury_query_compile`), lossless editing, range formatting, surgical spreadsheet patching (`stury_sheet_patch_json`), streaming HTML5 rewriting, partial JSON parsing, compression, schemas, `.dbsty/`, and zero-copy Apache Arrow C Data (`ArrowSchema`/`ArrowArray`) and C Stream (`ArrowArrayStream`) interfaces. See [docs/capi.md](docs/capi.md).
 
 ```sh
 cargo build -p stury-c --release
@@ -429,7 +433,7 @@ With `--jq`, `stury` follows jq 1.8.2 answers, messages, and exit codes (`0`–`
 | [docs/native.md](docs/native.md) | Native `.sty` (`STYF v1.0`) container and `.dbsty/` storage specification |
 | [docs/schema-conformance.md](docs/schema-conformance.md) | Schema engine internals, 5-draft JSON Schema conformance matrix, XSD 1.0, subsumption, and codegen |
 | [docs/guide.md](docs/guide.md) | Rust library APIs, `#[derive(SturyDecode, SturyEncode, SturyModel)]`, streaming APIs, and `no_std` |
-| [docs/capi.md](docs/capi.md) | `stury-c` C99/C++11 ABI (`STURY_ABI_VERSION == 1`) and Arrow C Data/Stream |
+| [docs/capi.md](docs/capi.md) | `stury-c` C99/C++11 ABI and Arrow C Data/Stream |
 | [docs/agent-skill.md](docs/agent-skill.md) | Recommended AI-agent workflow using CLI and MCP tools |
 | [docs/architecture.md](docs/architecture.md) | Layered architecture, SIMD tiers, columnar engine, and module DAG |
 | [docs/benchmarks.md](docs/benchmarks.md) | CLI and library peer scorecards and reproduction steps |

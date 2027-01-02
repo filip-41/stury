@@ -38,26 +38,25 @@ const KIND_FREE_BITMAP: u8 = 3;
 const KIND_HEADER: u8 = 4;
 const DOMAIN_META: u8 = 0;
 
-#[allow(dead_code)] // Reserved on-disk PageDomain discriminants for wire compatibility.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub(crate) enum PageDomain {
-    Catalog = 1,
-    Pk = 2,
-    SecIdx = 3,
-    PendingFree = 4,
+    Pk = 1,
+    SecIdx = 2,
+    PendingFree = 3,
 }
+
+const FREE_BITMAP_ROOT_IDX: usize = 3;
 
 impl PageDomain {
     pub(crate) const fn root_index(self) -> usize {
-        [0, 1, 2, 4][(self as usize) - 1]
+        (self as usize) - 1
     }
     const fn from_root_index(idx: usize) -> Option<Self> {
         match idx {
-            0 => Some(Self::Catalog),
-            1 => Some(Self::Pk),
-            2 => Some(Self::SecIdx),
-            4 => Some(Self::PendingFree),
+            0 => Some(Self::Pk),
+            1 => Some(Self::SecIdx),
+            2 => Some(Self::PendingFree),
             _ => None,
         }
     }
@@ -65,8 +64,8 @@ impl PageDomain {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct CowRoots {
-    pub pages: [PageId; 5],
-    pub crcs: [u32; 5],
+    pub pages: [PageId; 4],
+    pub crcs: [u32; 4],
 }
 
 impl CowRoots {
@@ -525,6 +524,18 @@ fn lower_bound_slots_interp(
 }
 
 #[inline]
+fn cmp_common_prefix(pfx: &[u8], target: &[u8]) -> Ordering {
+    if pfx.is_empty() {
+        return Ordering::Equal;
+    }
+    let cl = target.len().min(pfx.len());
+    match cmp_bytes_fast(&target[..cl], &pfx[..cl]) {
+        Ordering::Equal if target.len() < pfx.len() => Ordering::Less,
+        ord => ord,
+    }
+}
+
+#[inline]
 fn lower_bound_branch_child(
     hdr: &PageHeader,
     page: &[u8],
@@ -536,16 +547,10 @@ fn lower_bound_branch_child(
         return Ok(hdr.right_most);
     }
     let pfx = hdr.common_prefix(page)?;
-    if !pfx.is_empty() {
-        let cl = target.len().min(pfx.len());
-        match cmp_bytes_fast(&target[..cl], &pfx[..cl]) {
-            Ordering::Less => return branch_child_from_slot(page, &slots[0]),
-            Ordering::Greater => return Ok(hdr.right_most),
-            Ordering::Equal if target.len() < pfx.len() => {
-                return branch_child_from_slot(page, &slots[0]);
-            }
-            Ordering::Equal => {}
-        }
+    match cmp_common_prefix(pfx, target) {
+        Ordering::Less => return branch_child_from_slot(page, &slots[0]),
+        Ordering::Greater => return Ok(hdr.right_most),
+        Ordering::Equal => {}
     }
     let idx = lower_bound_slots_interp(page, slots, &target[pfx.len()..], interp, true)?;
     if idx < slots.len() {
@@ -562,14 +567,10 @@ fn lower_bound_slot(hdr: &PageHeader, page: &[u8], target: &[u8]) -> Result<usiz
         return Ok(0);
     }
     let pfx = hdr.common_prefix(page)?;
-    if !pfx.is_empty() {
-        let cl = target.len().min(pfx.len());
-        match cmp_bytes_fast(&target[..cl], &pfx[..cl]) {
-            Ordering::Less => return Ok(0),
-            Ordering::Greater => return Ok(n),
-            Ordering::Equal if target.len() < pfx.len() => return Ok(0),
-            Ordering::Equal => {}
-        }
+    match cmp_common_prefix(pfx, target) {
+        Ordering::Less => return Ok(0),
+        Ordering::Greater => return Ok(n),
+        Ordering::Equal => {}
     }
     let tsuf = &target[pfx.len()..];
     lower_bound_slots_binary(
@@ -1100,7 +1101,6 @@ struct BTreeRangeState {
     leaf_count: usize,
     leaf_prev: Vec<u8>,
     has_leaf_prev: bool,
-    branch_prev: Vec<u8>,
 }
 
 impl BTreeRangeState {
@@ -1133,7 +1133,6 @@ impl BTreeRangeState {
             leaf_count: 0,
             leaf_prev: Vec::new(),
             has_leaf_prev: false,
-            branch_prev: Vec::new(),
         }
     }
 
@@ -1191,21 +1190,14 @@ impl BTreeRangeState {
                         lower_bound_slot(&hdr, &self.buf, e).map(|v| v.min(n))
                     })?;
                     ensure_idx(first <= last, "branch bound order")?;
-                    self.branch_prev.clear();
-                    let mut has_prev = false;
+                    let mut prev_ks: Option<&[u8]> = None;
                     let mut ch = Vec::with_capacity(last - first + 1);
                     let slots = page_slots(&hdr, &self.buf)?;
                     for slot in slots.iter().take(last + 1).skip(first) {
                         let (p, c) = branch_child_from_slot(&self.buf, slot)?;
                         let ks = branch_key_suffix(&self.buf, slot)?;
-                        let sep = join_bytes(pfx, ks)?;
-                        ensure_idx(
-                            !has_prev || sep.as_slice() > self.branch_prev.as_slice(),
-                            "branch sep order",
-                        )?;
-                        self.branch_prev.clear();
-                        self.branch_prev.extend_from_slice(&sep);
-                        has_prev = true;
+                        ensure_idx(prev_ks.is_none_or(|prev| ks > prev), "branch sep order")?;
+                        prev_ks = Some(ks);
                         ch.push((p, c));
                     }
                     if last >= n {
@@ -1591,25 +1583,26 @@ fn merge_leaf_ops(
 ) -> Result<Vec<KvEntry>, DbError> {
     let mut merged = Vec::new();
     try_reserve_exact_checked(&mut merged, existing.len().saturating_add(ops.len()))?;
-    let (mut i, mut j) = (0usize, 0usize);
-    while i < existing.len() && j < ops.len() {
-        match existing[i].0.as_slice().cmp(ops[j].0) {
-            Ordering::Less => {
-                merged.push(existing[i].clone());
-                i += 1;
-            }
+    let mut existing = existing.into_iter().peekable();
+    let mut j = 0usize;
+    while let Some(cur) = existing.peek() {
+        if j >= ops.len() {
+            break;
+        }
+        match cur.0.as_slice().cmp(ops[j].0) {
+            Ordering::Less => merged.push(existing.next().unwrap()),
             ord => {
                 if let Some(v) = ops[j].1 {
                     merged.push((ops[j].0.to_vec(), v.to_vec()));
                 }
                 if ord == Ordering::Equal {
-                    i += 1;
+                    let _ = existing.next();
                 }
                 j += 1;
             }
         }
     }
-    merged.extend(existing.into_iter().skip(i));
+    merged.extend(existing);
     merged.extend(
         ops[j..]
             .iter()
@@ -1835,7 +1828,7 @@ impl IdxPageCache {
     fn max_pages(&self) -> u64 {
         self.file_len.load(AtomicOrdering::Acquire) >> self.exp
     }
-    pub(crate) fn note_write_end(&self, end: u64) {
+    fn note_write_end(&self, end: u64) {
         self.file_len.fetch_max(end, AtomicOrdering::Release);
     }
     fn invalidate(&self, pid: PageId) {
@@ -1975,7 +1968,7 @@ impl CowBTreeStore {
             file.sync_data()?;
         }
         let mut roots = CowRoots::default();
-        roots.set_root(3, (1, crc1));
+        roots.set_root(FREE_BITMAP_ROOT_IDX, (1, crc1));
         Ok((
             Self {
                 reader: Arc::new(IdxPageCache::new(
@@ -2025,9 +2018,6 @@ impl CowBTreeStore {
         })
     }
 
-    pub(crate) fn reader_arc(&self) -> Arc<dyn ReadAt> {
-        Arc::clone(&self.reader) as Arc<dyn ReadAt>
-    }
     pub(crate) fn page_cache(&self) -> Arc<IdxPageCache> {
         Arc::clone(&self.reader)
     }
@@ -2065,9 +2055,17 @@ impl CowBTreeStore {
         self.hot_epoch = Arc::new(IdxHotEpoch::new(self.page_size));
         let writer = self.writer.as_ref().ok_or(DbError::ReadOnly)?;
         let r = self.reader.as_ref();
-        let (free_bits, old_fb) = load_free_bitmap(r, self.page_size, roots.root(3), alloc_pages)?;
-        let (old_pf_pages, old_pf_entries) =
-            collect_pending_free(r, self.page_size, roots.root(4))?;
+        let (free_bits, old_fb) = load_free_bitmap(
+            r,
+            self.page_size,
+            roots.root(FREE_BITMAP_ROOT_IDX),
+            alloc_pages,
+        )?;
+        let (old_pf_pages, old_pf_entries) = collect_pending_free(
+            r,
+            self.page_size,
+            roots.root(PageDomain::PendingFree.root_index()),
+        )?;
         let mut alloc = PageAllocator {
             file: writer.as_ref(),
             cache: &self.reader,
@@ -2142,12 +2140,12 @@ impl CowBTreeStore {
             .map(|(s, p)| (encode_pf_key(s, p), Vec::new()))
             .collect();
         new_roots.set_root(
-            4,
+            PageDomain::PendingFree.root_index(),
             build_tree(&mut alloc, (PageDomain::PendingFree, commit_seq), pf_kv)?,
         );
         let fb_freed: &[u64] = if gc_horizon == 0 { &[] } else { &free_after };
         let fb_root = write_free_bitmap_chain(&mut alloc, commit_seq, fb_freed)?;
-        new_roots.set_root(3, fb_root);
+        new_roots.set_root(FREE_BITMAP_ROOT_IDX, fb_root);
         let new_alloc = alloc.allocated_pages;
         if gc_horizon != 0 {
             self.protected_pages.extend(free_after);
@@ -2172,8 +2170,11 @@ fn verify_roots_header(
         read_verified_page(reader, ps, 0, None, &mut buf)?.kind == KIND_HEADER,
         "Page 0",
     )?;
-    ensure_idx(roots.pages[3] != 0, "missing FreeBitmap root")?;
-    for i in 0..5 {
+    ensure_idx(
+        roots.pages[FREE_BITMAP_ROOT_IDX] != 0,
+        "missing FreeBitmap root",
+    )?;
+    for i in 0..4 {
         let (pid, crc) = roots.root(i);
         if pid != 0 {
             ensure_idx(pid < alloc, "CoW root OOB")?;
@@ -2200,7 +2201,8 @@ pub(crate) fn verify_index_file(
 ) -> Result<(u64, u64, u64), DbError> {
     let ps = page_size_from_exp(exp)?;
     let _ = verify_roots_header(reader, ps, alloc, roots)?;
-    let (free_bits, fb_pages) = load_free_bitmap(reader, ps, roots.root(3), alloc)?;
+    let (free_bits, fb_pages) =
+        load_free_bitmap(reader, ps, roots.root(FREE_BITMAP_ROOT_IDX), alloc)?;
     let mut v = (reader, ps, alloc, BTreeSet::from([0u64]), BTreeSet::new());
     for pid in fb_pages {
         ensure_idx(
@@ -2208,11 +2210,13 @@ pub(crate) fn verify_index_file(
             "bad FreeBitmap page",
         )?;
     }
-    for idx in [0usize, 1, 2, 4] {
+    let mut buf = Vec::new();
+    for idx in 0..3 {
         let root = roots.root(idx);
         if root.0 != 0 {
             verify_subtree(
                 &mut v,
+                &mut buf,
                 PageDomain::from_root_index(idx).unwrap(),
                 root,
                 (None, None),
@@ -2240,6 +2244,7 @@ pub(crate) fn verify_index_file(
 
 fn verify_subtree(
     v: &mut (&dyn ReadAt, usize, u64, BTreeSet<PageId>, BTreeSet<PageId>),
+    buf: &mut Vec<u8>,
     domain: PageDomain,
     node: PagePtr,
     (lo, hi): (Option<&[u8]>, Option<&[u8]>),
@@ -2250,17 +2255,16 @@ fn verify_subtree(
         depth <= MAX_TREE_LEVEL && node.0 > 0 && node.0 < v.2 && v.3.insert(node.0),
         "invalid/cyclic page",
     )?;
-    let mut buf = Vec::new();
-    let hdr = read_verified_page(v.0, v.1, node.0, Some(node.1), &mut buf)?;
+    let hdr = read_verified_page(v.0, v.1, node.0, Some(node.1), buf)?;
     check_tree_node(&hdr, domain, exp_lvl)?;
-    let pfx = hdr.common_prefix(&buf)?.to_vec();
+    let pfx = hdr.common_prefix(buf)?;
     match hdr.kind {
         KIND_LEAF => {
             let mut prev: Option<Vec<u8>> = None;
-            for (k, _) in decode_leaf_all(&hdr, &buf)? {
+            for (k, _) in decode_leaf_all(&hdr, buf)? {
                 let ks = k.as_slice();
                 ensure_idx(
-                    k.starts_with(&pfx)
+                    k.starts_with(pfx)
                         && prev.as_deref().is_none_or(|p| ks > p)
                         && lo.is_none_or(|l| ks > l)
                         && hi.is_none_or(|h| ks <= h),
@@ -2275,18 +2279,24 @@ fn verify_subtree(
             Ok(())
         }
         KIND_BRANCH => {
-            let (seps, right) = decode_branch_all(&hdr, &buf)?;
-            let (mut prev_s, child_lvl) = (lo, Some(hdr.level - 1));
-            for (cp, cc, sep) in &seps {
+            let (seps, right) = decode_branch_all(&hdr, buf)?;
+            let mut prev_s = lo;
+            for (_, _, sep) in &seps {
                 let ss = sep.as_slice();
                 ensure_idx(
-                    sep.starts_with(&pfx)
+                    sep.starts_with(pfx)
                         && prev_s.is_none_or(|p| ss > p)
                         && hi.is_none_or(|h| ss <= h),
                     "branch separator ordering violation",
                 )?;
+                prev_s = Some(ss);
+            }
+            let (mut prev_s, child_lvl) = (lo, Some(hdr.level - 1));
+            for (cp, cc, sep) in &seps {
+                let ss = sep.as_slice();
                 verify_subtree(
                     v,
+                    buf,
                     domain,
                     (*cp, *cc),
                     (prev_s, Some(ss)),
@@ -2295,7 +2305,7 @@ fn verify_subtree(
                 )?;
                 prev_s = Some(ss);
             }
-            verify_subtree(v, domain, right, (prev_s, hi), depth + 1, child_lvl)
+            verify_subtree(v, buf, domain, right, (prev_s, hi), depth + 1, child_lvl)
         }
         _ => Err(DbError::CorruptIndex("unexpected page kind")),
     }
@@ -2450,7 +2460,7 @@ mod tests {
             get_exact_from(
                 store.reader.as_ref(),
                 12,
-                roots.root(1),
+                roots.root(PageDomain::Pk.root_index()),
                 &mvcc_key(&uk_mid, 1).unwrap()
             )
             .unwrap(),
@@ -2461,7 +2471,7 @@ mod tests {
                 store.reader.as_ref(),
                 12,
                 PageDomain::Pk,
-                roots.root(1),
+                roots.root(PageDomain::Pk.root_index()),
                 &uk_mid,
                 1
             )
@@ -2483,7 +2493,7 @@ mod tests {
         for (mk, _) in scan_range_raw_from(
             store.reader.as_ref(),
             12,
-            roots.root(1),
+            roots.root(PageDomain::Pk.root_index()),
             &enc_bound(10),
             Some(&enc_bound(25)),
         )
@@ -2525,10 +2535,16 @@ mod tests {
         let (br_pg, br_crc) = encode_branch(ps, 3, ctx, 1, &seps, (2, leaf_crc)).unwrap();
         f.write_all_at(3 * ps as u64, &br_pg).unwrap();
         store.reader.note_write_end(4 * ps as u64);
-        roots.set_root(1, (3, br_crc));
+        roots.set_root(PageDomain::Pk.root_index(), (3, br_crc));
 
         assert!(matches!(
-            scan_range_raw_from(store.reader.as_ref(), 12, roots.root(1), &[], None),
+            scan_range_raw_from(
+                store.reader.as_ref(),
+                12,
+                roots.root(PageDomain::Pk.root_index()),
+                &[],
+                None,
+            ),
             Err(DbError::CorruptIndex(_))
         ));
     }
@@ -2562,25 +2578,42 @@ mod tests {
         store.sync_data().unwrap();
         store.on_superblock_synced();
 
-        assert!(r1.pages[1] != 0 && r1.pages[2] != 0);
+        let pk_idx = PageDomain::Pk.root_index();
+        let sec_idx = PageDomain::SecIdx.root_index();
+        assert!(r1.pages[pk_idx] != 0 && r1.pages[sec_idx] != 0);
         let (reach, pend, free) = verify_index_file(store.reader.as_ref(), 12, r1, a1).unwrap();
         assert_eq!(reach + pend + free, a1);
 
         let r = store.reader.as_ref();
         assert_eq!(
-            seek_mvcc_in(r, 12, PageDomain::Pk, r1.root(1), b"\0\0\0\x01k1", 1).unwrap(),
+            seek_mvcc_in(r, 12, PageDomain::Pk, r1.root(pk_idx), b"\0\0\0\x01k1", 1).unwrap(),
             Some((1, b"pk1".to_vec()))
         );
         assert_eq!(
-            seek_mvcc_in(r, 12, PageDomain::SecIdx, r1.root(2), b"\0\0\0\x07s2", 1).unwrap(),
+            seek_mvcc_in(
+                r,
+                12,
+                PageDomain::SecIdx,
+                r1.root(sec_idx),
+                b"\0\0\0\x07s2",
+                1
+            )
+            .unwrap(),
             Some((1, b"\x01pk2".to_vec()))
         );
         assert!(matches!(
-            seek_mvcc_in(r, 12, PageDomain::SecIdx, r1.root(1), b"\0\0\0\x01k1", 1),
+            seek_mvcc_in(
+                r,
+                12,
+                PageDomain::SecIdx,
+                r1.root(pk_idx),
+                b"\0\0\0\x01k1",
+                1
+            ),
             Err(DbError::CorruptIndex(_))
         ));
         assert!(matches!(
-            scan_prefix_in(r, 12, PageDomain::Pk, r1.root(2), b"\0\0\0\x07"),
+            scan_prefix_in(r, 12, PageDomain::Pk, r1.root(sec_idx), b"\0\0\0\x07"),
             Err(DbError::CorruptIndex(_))
         ));
     }
@@ -2599,12 +2632,13 @@ mod tests {
             .collect();
         let (roots, alloc, _) = commit_batch(&mut store, roots, alloc, 1, &batch, 2);
 
+        let pk_idx = PageDomain::Pk.root_index();
         let mut buf = Vec::new();
         let root_hdr = read_verified_page(
             store.reader.as_ref(),
             4096,
-            roots.pages[1],
-            Some(roots.crcs[1]),
+            roots.pages[pk_idx],
+            Some(roots.crcs[pk_idx]),
             &mut buf,
         )
         .unwrap();
@@ -2621,18 +2655,18 @@ mod tests {
             verify_index_file(store.reader.as_ref(), 12, roots, alloc).unwrap();
         assert_eq!(reach + pend + free, alloc);
         let scan2 =
-            scan_range_raw_from(store.reader.as_ref(), 12, roots.root(1), &[], None).unwrap();
+            scan_range_raw_from(store.reader.as_ref(), 12, roots.root(pk_idx), &[], None).unwrap();
         assert_eq!(
             (scan2.len(), &scan2[0].0, &scan2[1].0),
             (n - 119, &mk_key(0), &mk_key(120))
         );
         assert!(
-            get_exact_from(store.reader.as_ref(), 12, roots.root(1), &mk_key(0))
+            get_exact_from(store.reader.as_ref(), 12, roots.root(pk_idx), &mk_key(0))
                 .unwrap()
                 .is_some()
         );
         assert!(
-            get_exact_from(store.reader.as_ref(), 12, roots.root(1), &mk_key(50))
+            get_exact_from(store.reader.as_ref(), 12, roots.root(pk_idx), &mk_key(50))
                 .unwrap()
                 .is_none()
         );
@@ -2644,11 +2678,11 @@ mod tests {
         let (roots, alloc, _) = commit_batch(&mut store, roots, alloc, 3, &del2, 4);
         verify_index_file(store.reader.as_ref(), 12, roots, alloc).unwrap();
         let scan3 =
-            scan_range_raw_from(store.reader.as_ref(), 12, roots.root(1), &[], None).unwrap();
+            scan_range_raw_from(store.reader.as_ref(), 12, roots.root(pk_idx), &[], None).unwrap();
         assert_eq!((scan3.len(), &scan3[0].0), (1, &mk_key(120)));
 
         let (r4, a4, _) = commit_batch(&mut store, roots, alloc, 4, &[(mk_key(120), None)], 5);
-        assert_eq!(r4.pages[1], 0);
+        assert_eq!(r4.pages[pk_idx], 0);
         verify_index_file(store.reader.as_ref(), 12, r4, a4).unwrap();
     }
 
@@ -2701,12 +2735,13 @@ mod tests {
             len_calls.load(Ordering::Relaxed),
             42u32.to_be_bytes(),
         );
-        let first = seek_mvcc_cached(&cache, PageDomain::Pk, roots.root(1), &k, 1).unwrap();
+        let pk_idx = PageDomain::Pk.root_index();
+        let first = seek_mvcc_cached(&cache, PageDomain::Pk, roots.root(pk_idx), &k, 1).unwrap();
         assert_eq!(first, Some((1, vec![42u8; 16])));
         let after_first = reads.load(Ordering::Relaxed);
         assert!(after_first > before && len_calls.load(Ordering::Relaxed) == len_before);
         assert_eq!(
-            seek_mvcc_cached(&cache, PageDomain::Pk, roots.root(1), &k, 1).unwrap(),
+            seek_mvcc_cached(&cache, PageDomain::Pk, roots.root(pk_idx), &k, 1).unwrap(),
             first
         );
         assert_eq!(
@@ -2722,11 +2757,11 @@ mod tests {
             .apply_batches(roots, alloc, 2, &[(PageDomain::Pk, &upd)], 3)
             .unwrap();
         assert_eq!(
-            seek_mvcc_cached(&cache, PageDomain::Pk, roots2.root(1), &k, 2).unwrap(),
+            seek_mvcc_cached(&cache, PageDomain::Pk, roots2.root(pk_idx), &k, 2).unwrap(),
             Some((2, vec![99u8; 16]))
         );
 
-        let off = roots2.pages[1] * 4096 + 80;
+        let off = roots2.pages[pk_idx] * 4096 + 80;
         let mut b = [0u8; 1];
         raw_r.read_exact_at(off, &mut b).unwrap();
         f.write_all_at(off, &[b[0] ^ 0xFF]).unwrap();
@@ -2782,18 +2817,25 @@ mod tests {
 
         let (roots, _, _) = commit_batch(&mut store, roots, alloc, 40, &ops, 0);
         let (cache, epoch) = (store.page_cache(), store.hot_epoch());
+        let pk_idx = PageDomain::Pk.root_index();
         for _pass in 0..2 {
             for k in &probe_keys {
                 for seq in [0u64, 1, 20, 40, 100] {
-                    let expected =
-                        seek_mvcc_in(raw_r.as_ref(), 12, PageDomain::Pk, roots.root(1), k, seq)
-                            .unwrap()
-                            .map(|(s, v)| (s, LeafValue::decode(&v).unwrap()));
+                    let expected = seek_mvcc_in(
+                        raw_r.as_ref(),
+                        12,
+                        PageDomain::Pk,
+                        roots.root(pk_idx),
+                        k,
+                        seq,
+                    )
+                    .unwrap()
+                    .map(|(s, v)| (s, LeafValue::decode(&v).unwrap()));
                     let probe = mvcc_key(k, seq).unwrap();
                     let got = seek_mvcc_pk_cached_probe(
                         &cache,
                         Some(&epoch),
-                        roots.root(1),
+                        roots.root(pk_idx),
                         k,
                         &probe,
                         seq,

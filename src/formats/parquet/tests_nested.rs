@@ -1,5 +1,5 @@
 //! Comprehensive pure-Rust round-trip tests for nested Parquet (`Struct`, `List`, `Map`),
-//! `DataPageV2`, `DELTA_BINARY_PACKED`, `BYTE_STREAM_SPLIT`, and pure-Rust Zstd compression.
+//! `DELTA_BINARY_PACKED`, `BYTE_STREAM_SPLIT`, and pure-Rust Zstd compression.
 
 use alloc::boxed::Box;
 use alloc::format;
@@ -15,9 +15,7 @@ use crate::model::columnar::{
 use crate::model::write::{FormatBatchWriter, WriteError};
 
 use super::thrift::{CompactReader, Encoding, PageType, ParquetLogicalType, RepetitionType};
-use super::{
-    CompressionCodec, ParquetBatchWriter, ParquetSource, ParquetWriteOptions, read_parquet_batches,
-};
+use super::{CompressionCodec, ParquetBatchWriter, ParquetSource, ParquetWriteOptions};
 
 fn make_flat_col<T: Copy, U: Copy>(
     lt: LogicalType,
@@ -121,7 +119,7 @@ pub(super) fn write_batches(
         .map(|c| c.logical_type.clone())
         .collect();
     let mut out = Vec::new();
-    let mut w = ParquetBatchWriter::with_options(opts).unwrap();
+    let mut w = ParquetBatchWriter::new(opts).unwrap();
     w.begin(names, &schema, &mut out).unwrap();
     for b in batches {
         w.write_batch(b, &mut out).unwrap();
@@ -139,10 +137,32 @@ pub(super) fn read_all_rows(
     } else {
         Arc::new(OwnedReadAt::from_vec(bytes))
     };
-    let src = ParquetSource::new(Arc::clone(&reader), None, Vec::new(), None).unwrap();
+    let src = ParquetSource::new(
+        Arc::clone(&reader),
+        None,
+        crate::formats::parquet::ParquetReadOptions {
+            projection: None,
+            predicates: Vec::new(),
+            budget: None,
+            ..Default::default()
+        },
+    )
+    .unwrap();
     let schema = src.logical_schema();
-    let batches =
-        read_parquet_batches(reader, None, Vec::new(), &InlineExecutor, &NeverCancel).unwrap();
+    let batches = crate::formats::parquet::ParquetSource::new(
+        reader,
+        None,
+        crate::formats::parquet::ParquetReadOptions {
+            projection: None,
+            predicates: Vec::new(),
+            target_parallelism: crate::host::Executor::parallelism(&InlineExecutor),
+            ..Default::default()
+        },
+    )
+    .and_then(|__s| {
+        crate::formats::parquet::read_parquet_batches(&__s, &InlineExecutor, &NeverCancel)
+    })
+    .unwrap();
     let mut rows = Vec::new();
     for b in &batches {
         for r in 0..b.len() {
@@ -206,17 +226,11 @@ fn roundtrip_nested_structs_nullable_and_struct_in_struct() {
     let batch = VectorBatch::dense(vec![outer], 5, 0);
     let expected = batch_to_rows(core::slice::from_ref(&batch));
 
-    for (v2, dict, non_slice) in [
-        (false, false, false),
-        (false, true, true),
-        (true, false, false),
-        (true, true, true),
-    ] {
+    for (dict, non_slice) in [(false, false), (true, true)] {
         let bytes = write_batches(
             &["rec"],
             core::slice::from_ref(&batch),
             ParquetWriteOptions {
-                data_page_v2: v2,
                 dictionary_encoding: dict,
                 page_rows: 2,
                 row_group_rows: 3,
@@ -225,7 +239,7 @@ fn roundtrip_nested_structs_nullable_and_struct_in_struct() {
         );
         let (schema, got) = read_all_rows(bytes, non_slice);
         assert_eq!(schema, vec![batch.columns[0].logical_type.clone()]);
-        assert_eq!(got, expected, "v2={v2} dict={dict} non_slice={non_slice}");
+        assert_eq!(got, expected, "dict={dict} non_slice={non_slice}");
     }
 }
 
@@ -296,7 +310,7 @@ fn roundtrip_lists_primitives_strings_structs_and_list_of_list() {
     let batch = VectorBatch::dense(vec![list_i64, list_str, list_struct, list_of_list], 5, 0);
     let expected = batch_to_rows(core::slice::from_ref(&batch));
 
-    for (codec, v2, dict) in [
+    for (codec, non_slice, dict) in [
         (CompressionCodec::Uncompressed, false, false),
         (CompressionCodec::Snappy, false, true),
         (CompressionCodec::Gzip, true, false),
@@ -307,14 +321,13 @@ fn roundtrip_lists_primitives_strings_structs_and_list_of_list() {
             core::slice::from_ref(&batch),
             ParquetWriteOptions {
                 compression: codec,
-                data_page_v2: v2,
                 dictionary_encoding: dict,
                 page_rows: 2,
                 row_group_rows: 3,
                 ..ParquetWriteOptions::default()
             },
         );
-        let (schema, got) = read_all_rows(bytes, v2);
+        let (schema, got) = read_all_rows(bytes, non_slice);
         assert_eq!(
             schema,
             batch
@@ -323,7 +336,7 @@ fn roundtrip_lists_primitives_strings_structs_and_list_of_list() {
                 .map(|c| c.logical_type.clone())
                 .collect::<Vec<_>>()
         );
-        assert_eq!(got, expected, "codec={codec:?} v2={v2} dict={dict}");
+        assert_eq!(got, expected, "codec={codec:?} dict={dict}");
     }
 }
 
@@ -371,13 +384,12 @@ fn roundtrip_maps_primitive_and_nested_list_values() {
     let batch = VectorBatch::dense(vec![mp1, mp2], 4, 0);
     let expected = batch_to_rows(core::slice::from_ref(&batch));
 
-    for v2 in [false, true] {
+    for non_slice in [false, true] {
         let bytes = write_batches(
             &["m_i64", "m_list"],
             core::slice::from_ref(&batch),
             ParquetWriteOptions {
                 map_columns: vec![0, 1],
-                data_page_v2: v2,
                 page_rows: 2,
                 row_group_rows: 2,
                 ..ParquetWriteOptions::default()
@@ -403,8 +415,8 @@ fn roundtrip_maps_primitive_and_nested_list_values() {
                 .all(|e| e.repetition_type == Some(RepetitionType::Required))
         );
 
-        let (_, got) = read_all_rows(bytes, v2);
-        assert_eq!(got, expected, "v2={v2}");
+        let (_, got) = read_all_rows(bytes, non_slice);
+        assert_eq!(got, expected, "non_slice={non_slice}");
     }
 
     // Null MAP key must be cleanly rejected on write.
@@ -418,7 +430,7 @@ fn roundtrip_maps_primitive_and_nested_list_values() {
     let bad_map = make_list_col(vec![0, 1], bad_entries, &[]);
     let bad_batch = VectorBatch::dense(vec![bad_map], 1, 0);
     let mut out = Vec::new();
-    let mut w = ParquetBatchWriter::with_options(ParquetWriteOptions {
+    let mut w = ParquetBatchWriter::new(ParquetWriteOptions {
         map_columns: vec![0],
         ..ParquetWriteOptions::default()
     })
@@ -484,7 +496,7 @@ fn mixed_flat_and_nested_multibatch_projection_predicates_and_parallel_chunks() 
     // Exercise parallel `new_chunk_builder` + `commit_chunk` alongside `write_batch`.
     let schema: Vec<LogicalType> = b0.columns.iter().map(|c| c.logical_type.clone()).collect();
     let mut out = Vec::new();
-    let mut writer = ParquetBatchWriter::with_options(ParquetWriteOptions {
+    let mut writer = ParquetBatchWriter::new(ParquetWriteOptions {
         row_group_rows: 20,
         page_rows: 9,
         compression: CompressionCodec::Snappy,
@@ -517,13 +529,19 @@ fn mixed_flat_and_nested_multibatch_projection_predicates_and_parallel_chunks() 
         col: 1,
         op: PredicateOp::Cmp(CmpOp::Ge, ScalarValue::Int64(80)),
     }];
-    let filtered = read_parquet_batches(
+    let filtered = crate::formats::parquet::ParquetSource::new(
         Arc::clone(&reader),
-        Some(&[2, 0]),
-        preds,
-        &InlineExecutor,
-        &NeverCancel,
+        None,
+        crate::formats::parquet::ParquetReadOptions {
+            projection: Some(vec![2, 0]),
+            predicates: preds,
+            target_parallelism: crate::host::Executor::parallelism(&InlineExecutor),
+            ..Default::default()
+        },
     )
+    .and_then(|__s| {
+        crate::formats::parquet::read_parquet_batches(&__s, &InlineExecutor, &NeverCancel)
+    })
     .unwrap();
     let filtered_rows = batch_to_rows(&filtered);
     let expected_filtered: Vec<Vec<ScalarValue>> = expected
@@ -534,19 +552,25 @@ fn mixed_flat_and_nested_multibatch_projection_predicates_and_parallel_chunks() 
     assert_eq!(filtered_rows, expected_filtered);
 
     // 3. Flat-only projection `[0]` from a nested file takes the flat fast path cleanly.
-    let flat_only = read_parquet_batches(
+    let flat_only = crate::formats::parquet::ParquetSource::new(
         reader,
-        Some(&[0]),
-        Vec::new(),
-        &InlineExecutor,
-        &NeverCancel,
+        None,
+        crate::formats::parquet::ParquetReadOptions {
+            projection: Some(vec![0]),
+            predicates: Vec::new(),
+            target_parallelism: crate::host::Executor::parallelism(&InlineExecutor),
+            ..Default::default()
+        },
     )
+    .and_then(|__s| {
+        crate::formats::parquet::read_parquet_batches(&__s, &InlineExecutor, &NeverCancel)
+    })
     .unwrap();
     assert_eq!(flat_only.iter().map(|b| b.len()).sum::<usize>(), 100);
 }
 
 #[test]
-fn delta_binary_packed_byte_stream_split_and_data_page_v2_roundtrips() {
+fn delta_binary_packed_and_byte_stream_split_roundtrips() {
     let n = 300usize;
     let i32_vals: Vec<Option<i32>> = (0..n)
         .map(|i| {
@@ -616,19 +640,16 @@ fn delta_binary_packed_byte_stream_split_and_data_page_v2_roundtrips() {
     );
     let expected = batch_to_rows(core::slice::from_ref(&batch));
 
-    for (v2, codec) in [
-        (false, CompressionCodec::Uncompressed),
-        (false, CompressionCodec::Snappy),
-        (true, CompressionCodec::Uncompressed),
-        (true, CompressionCodec::Snappy),
-        (true, CompressionCodec::Zstd),
+    for codec in [
+        CompressionCodec::Uncompressed,
+        CompressionCodec::Snappy,
+        CompressionCodec::Zstd,
     ] {
         let bytes = write_batches(
             &["c_i32", "c_i64", "c_f32", "c_f64", "c_ts"],
             core::slice::from_ref(&batch),
             ParquetWriteOptions {
                 compression: codec,
-                data_page_v2: v2,
                 delta_binary_packed: true,
                 byte_stream_split: true,
                 float32_columns: vec![2],
@@ -659,17 +680,12 @@ fn delta_binary_packed_byte_stream_split_and_data_page_v2_roundtrips() {
             let hdr = CompactReader::new(&bytes[off..])
                 .read_page_header()
                 .unwrap();
-            if v2 {
-                assert_eq!(hdr.page_type, PageType::DataPageV2);
-                assert_eq!(hdr.data_page_header_v2.unwrap().encoding, want_enc);
-            } else {
-                assert_eq!(hdr.page_type, PageType::DataPage);
-                assert_eq!(hdr.data_page_header.unwrap().encoding, want_enc);
-            }
+            assert_eq!(hdr.page_type, PageType::DataPage);
+            assert_eq!(hdr.data_page_header.unwrap().encoding, want_enc);
         }
 
         let (_, got) = read_all_rows(bytes, false);
-        assert_eq!(got, expected, "v2={v2} codec={codec:?}");
+        assert_eq!(got, expected, "codec={codec:?}");
     }
 }
 
@@ -680,7 +696,7 @@ fn pure_rust_zstd_compresses_and_roundtrips() {
 
     // 1. Empty payload.
     super::write::compress_zstd_pure_rust_for_test(&[], &mut comp);
-    crate::io::compress::decompress_zstd(&comp, 0, &mut dec, 1024).unwrap();
+    crate::io::compress::decompress_zstd(&comp, 0, &mut dec, 1024, None).unwrap();
     assert!(dec.is_empty());
 
     // 2. Highly compressible repetitive payload must shrink dramatically (not raw uncompressed!).
@@ -696,7 +712,8 @@ fn pure_rust_zstd_compresses_and_roundtrips() {
         "expected pure-Rust Zstd to compress 32 KiB repetitive data tightly, got {} bytes",
         comp.len()
     );
-    crate::io::compress::decompress_zstd(&comp, repetitive.len(), &mut dec, 64 * 1024).unwrap();
+    crate::io::compress::decompress_zstd(&comp, repetitive.len(), &mut dec, 64 * 1024, None)
+        .unwrap();
     assert_eq!(dec, repetitive);
 
     // 3. Mixed small & pseudo-random payloads.
@@ -711,7 +728,8 @@ fn pure_rust_zstd_compresses_and_roundtrips() {
         .collect();
     for payload in [&b"a"[..], &b"hello world"[..], random.as_slice()] {
         super::write::compress_zstd_pure_rust_for_test(payload, &mut comp);
-        crate::io::compress::decompress_zstd(&comp, payload.len(), &mut dec, 64 * 1024).unwrap();
+        crate::io::compress::decompress_zstd(&comp, payload.len(), &mut dec, 64 * 1024, None)
+            .unwrap();
         assert_eq!(dec.as_slice(), payload);
     }
 }
@@ -793,7 +811,7 @@ fn legacy_two_level_parquet_list_reads_correctly() {
 }
 
 #[test]
-fn empty_and_all_null_pages_with_nested_v2_delta_and_bss() {
+fn empty_and_all_null_pages_with_nested_delta_and_bss() {
     let schema = vec![
         LogicalType::Int64,
         LogicalType::Float64,
@@ -810,9 +828,8 @@ fn empty_and_all_null_pages_with_nested_v2_delta_and_bss() {
 
     // 1. 0-row nested file.
     let mut empty_out = Vec::new();
-    let mut w0 = ParquetBatchWriter::with_options(ParquetWriteOptions {
+    let mut w0 = ParquetBatchWriter::new(ParquetWriteOptions {
         map_columns: vec![4],
-        data_page_v2: true,
         delta_binary_packed: true,
         byte_stream_split: true,
         ..ParquetWriteOptions::default()
@@ -825,7 +842,7 @@ fn empty_and_all_null_pages_with_nested_v2_delta_and_bss() {
     assert_eq!(got_schema, schema);
     assert!(got_rows.is_empty());
 
-    // 2. All-null rows across multiple V2 pages with DELTA_BINARY_PACKED + BYTE_STREAM_SPLIT.
+    // 2. All-null rows across multiple pages with DELTA_BINARY_PACKED + BYTE_STREAM_SPLIT.
     let st_null = make_struct_col(
         vec![
             ("a", make_i32_col(&[None, None, None, None])),
@@ -856,7 +873,6 @@ fn empty_and_all_null_pages_with_nested_v2_delta_and_bss() {
         core::slice::from_ref(&batch),
         ParquetWriteOptions {
             map_columns: vec![4],
-            data_page_v2: true,
             delta_binary_packed: true,
             byte_stream_split: true,
             page_rows: 2,

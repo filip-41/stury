@@ -1,4 +1,4 @@
-//! CLI integration for `stury check --schema` and `stury schema <infer|impact|migrate|codegen>`.
+//! CLI integration for `stury validate --schema` and `stury schema <infer|impact|migrate|codegen|convert>`.
 
 #![forbid(unsafe_code)]
 
@@ -7,13 +7,14 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::io::{self, IsTerminal, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use stury::engine::EngineError;
 use stury::formats::dispatch::{ReadOptions, for_each_doc_tape};
 use stury::formats::json::{
-    ParseOptions as JsonParseOptions, jcs::canonicalize_json,
-    parse_with_options as parse_json_sink_opts,
+    ParseOptions as JsonParseOptions,
+    jcs::{JcsOptions, canonicalize_json},
+    parse as parse_json_sink_opts,
 };
 use stury::host::ByteWrite;
 use stury::model::columnar::{ColumnVector, OwnedBatch, ScalarValue as SV, VariantRef};
@@ -30,9 +31,8 @@ use stury::ops::schema::{
     CompatMode, CompatVerdict, Decimal128, EmptyResolver, ExecTier, InferOptions, SchemaDialect,
     SchemaDoc, SchemaError, SchemaInferrer, SchemaLoadOptions, SchemaResolver, SubsumptionOptions,
     ValidateOptions, ValidateScratch, ValidationDetail, ValidationReport, ValidationStats,
-    analyze_impact, analyze_json_schema_impact, sniff_schema_dialect, validate_batch_named,
-    validate_batch_named_with_cancel, validate_json_bytes, validate_json_bytes_with_cancel,
-    validate_tape, validate_tape_with_cancel, validate_xml_internal_dtd_with_options_and_cancel,
+    analyze_impact, sniff_schema_dialect, validate_batch_named, validate_json_bytes, validate_tape,
+    validate_xml_internal_dtd_with_options_and_cancel,
 };
 
 use super::RunExit;
@@ -70,7 +70,7 @@ enum KeyAtom {
 }
 
 fn canonicalize_json_str(raw: &[u8]) -> String {
-    canonicalize_json(raw)
+    canonicalize_json(raw, JsonParseOptions::default(), JcsOptions::default())
         .ok()
         .and_then(|b| String::from_utf8(b).ok())
         .unwrap_or_else(|| String::from_utf8_lossy(raw).into_owned())
@@ -728,7 +728,7 @@ fn validate_sql_json_array_rows(
     max_key_mem: Option<usize>,
 ) -> Result<ValidationReport, String> {
     if cancel.is_some_and(stury::host::CancelToken::is_cancelled) {
-        return Ok(cancelled_validation_report());
+        return Ok(cancelled_report(ExecTier::Tier2TapeVec));
     }
     let (eff_max_depth, eff_max_nodes) = effective_limits(opts, ro);
     let po = JsonParseOptions {
@@ -747,7 +747,7 @@ fn validate_sql_json_array_rows(
     };
     if let Err(pe) = parse_json_sink_opts(bytes, &mut sink, po) {
         if sink.cancelled || cancel.is_some_and(stury::host::CancelToken::is_cancelled) {
-            return Ok(cancelled_validation_report());
+            return Ok(cancelled_report(ExecTier::Tier2TapeVec));
         }
         let (rule_id, message, truncated) = if sink.hit_max_nodes {
             (
@@ -807,7 +807,7 @@ fn validate_sql_json_array_rows(
 
     for (idx, &(lo, hi)) in sink.elems.iter().enumerate() {
         if cancel.is_some_and(stury::host::CancelToken::is_cancelled) {
-            return Ok(cancelled_validation_report());
+            return Ok(cancelled_report(ExecTier::Tier2TapeVec));
         }
         if out.details.len() >= err_cap {
             out.truncated = true;
@@ -817,9 +817,9 @@ fn validate_sql_json_array_rows(
             continue;
         };
         row_vo.max_errors = err_cap.saturating_sub(out.details.len()).max(1);
-        let rep = validate_json_bytes_with_cancel(schema, row_bytes, &row_vo, scratch, cancel);
+        let rep = validate_json_bytes(schema, row_bytes, &row_vo, scratch, cancel);
         if rep.cancelled {
-            return Ok(cancelled_validation_report());
+            return Ok(cancelled_report(ExecTier::Tier2TapeVec));
         }
         out.stats.rows_validated += 1;
         out.max_tier_used = out.max_tier_used.max(rep.max_tier_used);
@@ -923,49 +923,9 @@ pub(crate) fn detect_schema_dialect(
 
 pub(crate) use stury::ops::schema::load_schema as load_schema_bytes;
 
-fn classify_source_error(
-    fmt: F,
-    e: &SourceError,
-    eff_max_nodes: Option<usize>,
-) -> (&'static str, String, bool) {
-    let is_depth = matches!(
-        e.kind,
-        SourceErrorKind::Corrupt | SourceErrorKind::OutOfMemory
-    ) && (e.message.contains("depth exceeded")
-        || e.message.contains("depth limit")
-        || e.message.contains("nesting depth")
-        || e.message.contains("exceeds max_depth")
-        || e.message.contains("exceeds --max-depth"));
-    let is_node_limit = e.message.contains("node count")
-        || e.message.contains("node limit")
-        || e.message.contains("node or scalar")
-        || e.message.contains("exceeds max_nodes")
-        || e.message.contains("exceeds --max-nodes")
-        || (matches!(fmt, F::Cbor | F::MsgPack) && e.message.contains("limit exceeded"));
-    if is_depth {
-        ("max-depth", format!("{} {}", fmt.name(), e.message), true)
-    } else if e.kind == SourceErrorKind::OutOfMemory && eff_max_nodes.is_some() && is_node_limit {
-        ("max-nodes", format!("{} {}", fmt.name(), e.message), true)
-    } else {
-        (
-            "syntax",
-            format!("{} syntax error: {}", fmt.name(), e.message),
-            false,
-        )
-    }
-}
-
-fn cancelled_validation_report() -> ValidationReport {
-    ValidationReport {
-        valid: false,
-        result: SqCheckResult::default(),
-        details: Vec::new(),
-        max_tier_used: ExecTier::Tier2TapeVec,
-        truncated: true,
-        cancelled: true,
-        stats: ValidationStats::default(),
-    }
-}
+#[cfg(test)]
+use stury::ops::schema::driver::source_error_report;
+use stury::ops::schema::driver::{cancelled_report, classify_source_error};
 
 fn single_error_report(
     rule_id: &'static str,
@@ -993,39 +953,6 @@ fn single_error_report(
         cancelled: false,
         stats: ValidationStats::default(),
     }
-}
-
-#[cfg(test)]
-fn source_error_report(
-    fmt: F,
-    e: &SourceError,
-    eff_max_nodes: Option<usize>,
-    opts: &ValidateOptions,
-    cancel: Option<&dyn stury::host::CancelToken>,
-) -> ValidationReport {
-    if cancel::is_source_cancelled(e) || cancel.is_some_and(stury::host::CancelToken::is_cancelled)
-    {
-        return cancelled_validation_report();
-    }
-    let (rule_id, message, limit_truncated) = classify_source_error(fmt, e, eff_max_nodes);
-    let loc = e
-        .offset
-        .and_then(|o| usize::try_from(o).ok())
-        .map(|offset| SqLoc {
-            offset,
-            length: 1,
-            line: None,
-            column: None,
-            format: Some(fmt.name().to_owned()),
-            file: None,
-        });
-    single_error_report(
-        rule_id,
-        message,
-        loc,
-        ExecTier::Tier2TapeVec,
-        limit_truncated || opts.fail_fast,
-    )
 }
 
 fn effective_limits(vo: &ValidateOptions, ro: &ReadOptions) -> (usize, Option<usize>) {
@@ -1090,20 +1017,13 @@ pub(crate) fn load_offline_schema_bytes(
     load_schema_auto(bytes, dialect_name, path_hint, &opts, &EmptyResolver).map(|(doc, _)| doc)
 }
 
-struct LoadedRaw {
-    doc: SchemaDoc,
-    raw: Vec<u8>,
-    base_dir: Option<PathBuf>,
-    opts: SchemaLoadOptions,
-}
-
-fn load_schema_raw(path: &str, o: &CliOptions) -> Result<LoadedRaw, E> {
+fn load_schema_doc(path: &str, o: &CliOptions) -> Result<SchemaDoc, E> {
     let raw = read_file_bounded(path, o.max_memory)?;
     let dir = Path::new(path)
         .parent()
         .filter(|d| !d.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let resolver = FsResolver::new(dir, o.max_memory, o.schema_file_refs.unwrap_or(true));
+    let resolver = FsResolver::new(dir, o.max_memory, !o.no_file_refs);
     let mut opts = schema_load_opts(o);
     opts.base_uri = Some(String::from(FS_BASE_URI));
     opts.root_name = o.schema_table.clone().or_else(|| o.proto_message.clone());
@@ -1112,16 +1032,7 @@ fn load_schema_raw(path: &str, o: &CliOptions) -> Result<LoadedRaw, E> {
     }
     let me = |e: SchemaError| E::usage(format!("stury: {path}: {e}"));
     let (doc, _) = load_schema_auto(&raw, None, Some(path), &opts, &resolver).map_err(me)?;
-    Ok(LoadedRaw {
-        doc,
-        raw,
-        base_dir: resolver.jail.map(|j| j.canon_root().to_path_buf()),
-        opts,
-    })
-}
-
-fn load_schema_doc(path: &str, o: &CliOptions) -> Result<SchemaDoc, E> {
-    load_schema_raw(path, o).map(|r| r.doc)
+    Ok(doc)
 }
 
 fn ddl_tracker_for_cli(
@@ -1171,8 +1082,7 @@ pub(crate) fn validate_opts(o: &CliOptions) -> ValidateOptions {
 }
 
 fn json_mode(o: &CliOptions) -> bool {
-    o.schema_json
-        .unwrap_or(matches!(o.to, Some(OutputFormat::Format(F::Json))))
+    matches!(o.to, Some(OutputFormat::Format(F::Json)))
 }
 fn is_col(f: F) -> bool {
     matches!(
@@ -1205,7 +1115,7 @@ fn write_json(o: &CliOptions, val: &SV) -> Res {
 fn emit_cg(o: &CliOptions, doc: &SchemaDoc, target: CodegenTarget) -> Res {
     let mut cg = CodegenOptions::default();
     cg.sql_table_name = o.schema_table.clone();
-    cg.rust_serde = o.schema_serde.unwrap_or(false);
+    cg.rust_serde = o.schema_serde;
     cg.python_style = o.schema_python_style.unwrap_or(PythonStyle::Dataclass);
     if let Some(ref name) = o.schema_name {
         cg.root_name = name.clone();
@@ -1430,9 +1340,10 @@ fn run_check_schema_with_cancel(
         return Ok(ex);
     }
     if o.files.is_empty() && io::stdin().is_terminal() {
-        let mut err = E::usage("stury: check --schema requires input file(s) or piped stdin");
+        let mut err = E::usage("stury: validate --schema requires input file(s) or piped stdin");
         if cfg.is_some() {
-            err = err.with_hint("pass '.' to check the current directory using stury.toml rules");
+            err =
+                err.with_hint("pass '.' to validate the current directory using stury.toml rules");
         }
         return Err(err);
     }
@@ -1586,7 +1497,7 @@ fn run_check_schema_with_cancel(
                         }
                         return Ok(None);
                     }
-                    let r = validate_json_bytes_with_cancel(doc, line, &vo, &mut sc, Some(cancel));
+                    let r = validate_json_bytes(doc, line, &vo, &mut sc, Some(cancel));
                     if r.cancelled {
                         return Err(cancel::cancelled_error());
                     }
@@ -1634,7 +1545,7 @@ fn run_check_schema_with_cancel(
                                     check_cancel()?;
                                     rec_no += 1;
                                     let json = compact_json_scalar(&batch_row_struct(b, r, &names));
-                                    let rep = validate_json_bytes_with_cancel(
+                                    let rep = validate_json_bytes(
                                         doc,
                                         json.as_bytes(),
                                         &vo,
@@ -1673,14 +1584,8 @@ fn run_check_schema_with_cancel(
                             let mut batch_key_viols = Vec::new();
                             for (bi, b) in bs.iter().enumerate() {
                                 check_cancel()?;
-                                let rep = validate_batch_named_with_cancel(
-                                    doc,
-                                    b,
-                                    &refs,
-                                    &vo,
-                                    &mut sc,
-                                    Some(cancel),
-                                );
+                                let rep =
+                                    validate_batch_named(doc, b, &refs, &vo, &mut sc, Some(cancel));
                                 if rep.cancelled {
                                     return Err(cancel::cancelled_error());
                                 }
@@ -1737,7 +1642,7 @@ fn run_check_schema_with_cancel(
                 let mut idx = 0u64;
                 if let Err(e) = for_each_doc_tape::<SourceError>(&raw, other, &ro_eff, |t, _| {
                     idx += 1;
-                    let r = validate_tape_with_cancel(doc, t, &vo, &mut sc, Some(cancel));
+                    let r = validate_tape(doc, t, &vo, &mut sc, Some(cancel));
                     if r.cancelled {
                         return Err(SourceError::new(
                             other.name(),
@@ -1874,11 +1779,11 @@ fn add_fail_paths(r: &ValidationReport, fails: &mut BTreeSet<String>) {
 }
 
 fn parse_schema_output_target(raw: &str) -> Option<CodegenTarget> {
-    match CodegenTarget::from_name(raw)? {
-        t @ (CodegenTarget::JsonSchema202012
-        | CodegenTarget::SqlDdl
-        | CodegenTarget::Proto
-        | CodegenTarget::Avro) => Some(t),
+    match SchemaDialect::from_name(raw)? {
+        SchemaDialect::JsonDraft202012 => Some(CodegenTarget::JsonSchema202012),
+        SchemaDialect::SqlDdl => Some(CodegenTarget::SqlDdl),
+        SchemaDialect::Proto => Some(CodegenTarget::Proto),
+        SchemaDialect::Avro => Some(CodegenTarget::Avro),
         _ => None,
     }
 }
@@ -1999,17 +1904,20 @@ fn run_infer(o: &CliOptions) -> Res {
         inf.finish_two_pass_with(|d| -> Result<Vec<String>, SchemaError> {
             let mut f = BTreeSet::new();
             for r in &js {
-                add_fail_paths(&validate_json_bytes(d, r, &vo, &mut sc), &mut f);
+                add_fail_paths(&validate_json_bytes(d, r, &vo, &mut sc, None), &mut f);
             }
             for (n, bs) in &bs {
                 let refs: Vec<&str> = n.iter().map(String::as_str).collect();
                 for b in bs {
-                    add_fail_paths(&validate_batch_named(d, b, &refs, &vo, &mut sc), &mut f);
+                    add_fail_paths(
+                        &validate_batch_named(d, b, &refs, &vo, &mut sc, None),
+                        &mut f,
+                    );
                 }
             }
             for (fmt, raw) in &ts {
                 for_each_doc_tape::<SourceError>(raw, *fmt, &ro, |t, _| {
-                    add_fail_paths(&validate_tape(d, t, &vo, &mut sc), &mut f);
+                    add_fail_paths(&validate_tape(d, t, &vo, &mut sc, None), &mut f);
                     Ok(())
                 })
                 .map_err(|e| SchemaError::InvalidSchema {
@@ -2044,19 +1952,8 @@ fn run_impact(o: &CliOptions) -> Res {
             ))
         })?,
     };
-    let (old_s, new_s) = (load_schema_raw(old_p, o)?, load_schema_raw(new_p, o)?);
-    let sub = SubsumptionOptions::default();
-    let rep = if let Some(dir) = old_s.base_dir.as_deref()
-        && old_s.base_dir == new_s.base_dir
-        && old_s.doc.dialect.is_json()
-        && new_s.doc.dialect.is_json()
-    {
-        let resolver = FsResolver::new(dir, o.max_memory, o.schema_file_refs.unwrap_or(true));
-        analyze_json_schema_impact(&old_s.raw, &new_s.raw, mode, &old_s.opts, &resolver, &sub)
-            .map_err(|e| E::usage(format!("stury: schema impact: {e}")))?
-    } else {
-        analyze_impact(&old_s.doc, &new_s.doc, mode, &sub)
-    };
+    let (old_doc, new_doc) = (load_schema_doc(old_p, o)?, load_schema_doc(new_p, o)?);
+    let rep = analyze_impact(&old_doc, &new_doc, mode, &SubsumptionOptions::default());
     let res = if json_mode(o) {
         write_out(o, &format!("{}\n", rep.to_json_string(None)))?
     } else {
@@ -2183,8 +2080,6 @@ fn run_convert(o: &CliOptions) -> Res {
         })?
     } else if let Some(to_fmt) = o.to {
         match to_fmt {
-            OutputFormat::Format(F::Json) => CodegenTarget::JsonSchema202012,
-            OutputFormat::Format(F::Protobuf) => CodegenTarget::Proto,
             OutputFormat::Format(F::Avro) => CodegenTarget::Avro,
             other => {
                 let name = match other {
@@ -2298,7 +2193,7 @@ mod tests {
         }
         let mut vo = ValidateOptions::default();
         vo.max_nodes = Some(3);
-        let rep_line = validate_json_bytes(&arr_doc, br#"[1,2,3,4]"#, &vo, &mut sc);
+        let rep_line = validate_json_bytes(&arr_doc, br#"[1,2,3,4]"#, &vo, &mut sc, None);
         assert!(
             !rep_line.valid && rep_line.details.first().map(|d| d.rule_id) == Some("max-nodes")
         );
@@ -2437,7 +2332,7 @@ mod tests {
         ];
         for &(file, extra, needles) in cases {
             let mut argv = vec![
-                "check", "--schema", &schema_s, "--format", "json", "-o", &out_s,
+                "validate", "--schema", &schema_s, "--to", "json", "-o", &out_s,
             ];
             argv.extend_from_slice(extra);
             argv.push(file);
@@ -2578,16 +2473,23 @@ mod tests {
         let q_s = dir.path_str("bad.ndjson");
 
         let cancel_cases: &[(&[&str], usize)] = &[
-            (&["check", "--dtd", &dtd_s], 1),
-            (&["check", "--dtd", &dtd_s], 2),
+            (&["validate", "--dtd", &dtd_s], 1),
+            (&["validate", "--dtd", &dtd_s], 2),
             (
-                &["check", "--schema", &schema_s, "--quarantine", &q_s, &csv_s],
+                &[
+                    "validate",
+                    "--schema",
+                    &schema_s,
+                    "--quarantine",
+                    &q_s,
+                    &csv_s,
+                ],
                 2,
             ),
-            (&["check", "--schema", &schema_s, &csv_s], 1),
-            (&["check", "--schema", &pat_s, &csv_s], 6),
-            (&["check", "--schema", &schema_s, &empty_csv_s], 1),
-            (&["check", "--schema", &schema_s, &toml_s], 1),
+            (&["validate", "--schema", &schema_s, &csv_s], 1),
+            (&["validate", "--schema", &pat_s, &csv_s], 6),
+            (&["validate", "--schema", &schema_s, &empty_csv_s], 1),
+            (&["validate", "--schema", &schema_s, &toml_s], 1),
         ];
         for &(argv, after) in cancel_cases {
             let err =
@@ -2642,9 +2544,7 @@ mod tests {
         ];
         for &(sp, name, bytes, want_code, needles) in cases {
             let f = dir.write(name, bytes).to_string_lossy().into_owned();
-            let o = parse_cli(&[
-                "check", "--schema", sp, "--format", "json", "-o", &out_s, &f,
-            ]);
+            let o = parse_cli(&["validate", "--schema", sp, "--to", "json", "-o", &out_s, &f]);
             assert_eq!(
                 exit_code(run_check_schema(&o, None).unwrap()),
                 want_code,
@@ -2667,7 +2567,7 @@ mod tests {
             .into_owned();
         let mem_err = run_check_schema(
             &parse_cli(&[
-                "check",
+                "validate",
                 "--schema",
                 &schema_s,
                 "--max-memory",
@@ -2684,8 +2584,8 @@ mod tests {
         );
 
         // validate_doc_bytes directly handles JSON arrays + limits + composite UNIQUE.
-        let doc = load_schema_doc(&schema_s, &parse_cli(&["check"])).unwrap();
-        let comp_doc = load_schema_doc(&comp_s, &parse_cli(&["check"])).unwrap();
+        let doc = load_schema_doc(&schema_s, &parse_cli(&["validate"])).unwrap();
+        let comp_doc = load_schema_doc(&comp_s, &parse_cli(&["validate"])).unwrap();
         let mut sc = ValidateScratch::new();
         let mut ro_lim = ReadOptions::default();
         ro_lim.max_nodes = Some(4);
@@ -2760,7 +2660,7 @@ mod tests {
             let q = dir.join(format!("q_{name}.ndjson"));
             run_check_schema(
                 &parse_cli(&[
-                    "check",
+                    "validate",
                     "--schema",
                     &schema_s,
                     "--quarantine",
@@ -2781,7 +2681,7 @@ mod tests {
             let c = exit_code(
                 run_check_schema(
                     &parse_cli(&[
-                        "check", "--schema", &schema_s, "--format", "json", "-o", &out_s, &f,
+                        "validate", "--schema", &schema_s, "--to", "json", "-o", &out_s, &f,
                     ]),
                     None,
                 )
@@ -2841,7 +2741,7 @@ mod tests {
         ];
         for &(name, args, bytes, want) in num_cases {
             let f = dir.write(name, bytes).to_string_lossy().into_owned();
-            let mut argv = vec!["check", "--schema", &nums_s];
+            let mut argv = vec!["validate", "--schema", &nums_s];
             argv.extend_from_slice(args);
             argv.push(&f);
             assert_eq!(

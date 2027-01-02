@@ -8,7 +8,7 @@ use alloc::vec::Vec;
 
 use crate::model::columnar::ScalarValue;
 use crate::model::{
-    DemandSink, Node, NodeKind, NodeRole, SinkAction, node_flags, unescape_json_string,
+    DemandSink, Node, NodeKind, NodeRole, SinkAction, node_flags, unescape_json_string_append,
 };
 
 /// Single path element emitted in `--stream` events.
@@ -199,7 +199,8 @@ fn decode_json_str_bytes(raw: &[u8], flags: u16, unesc_buf: &mut Vec<u8>) -> Str
     if (flags & node_flags::NEEDS_DECODE) == 0 {
         String::from_utf8_lossy(raw).into_owned()
     } else {
-        let _ = unescape_json_string(raw, unesc_buf);
+        unesc_buf.clear();
+        let _ = unescape_json_string_append(raw, unesc_buf);
         String::from_utf8_lossy(unesc_buf).into_owned()
     }
 }

@@ -60,7 +60,6 @@ pub(super) const fn builtin_propagates_null(builtin: BuiltinId) -> bool {
     !matches!(
         builtin,
         BuiltinId::Coalesce
-            | BuiltinId::IfNull
             | BuiltinId::Concat
             | BuiltinId::ConcatWs
             | BuiltinId::ConcatStrict

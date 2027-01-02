@@ -29,8 +29,7 @@ use stury::ops::schema::{InferOptions, SchemaInferrer};
 use super::args::{CliOptions, QueryLang};
 use super::cancel;
 use super::input::{
-    StrErr, is_table, jopts, make_query_options, read_opts_from_cli, scan_table_to_scalar_rows,
-    table_source_from_input,
+    StrErr, is_table, jopts, read_opts_from_cli, scan_table_to_scalar_rows, table_source_from_input,
 };
 use super::io::InputSource;
 use super::out::compact_json_scalar;
@@ -102,8 +101,8 @@ fn check_cap(cur: usize, cap: Option<usize>, kind: &str) -> Result<(), String> {
 }
 
 pub(crate) fn parse_json_tape<'a>(raw: &'a [u8], o: &CliOptions) -> Result<TreeTape<'a>, String> {
-    let tape = fjson::build_with_options(raw, jopts(o.max_depth, false))
-        .map_err(|e| format!("parse error: {e}"))?;
+    let tape =
+        fjson::build(raw, jopts(o.max_depth, false)).map_err(|e| format!("parse error: {e}"))?;
     check_cap(tape.nodes().len(), o.max_nodes, "node count (--max-nodes)")?;
     Ok(tape)
 }
@@ -220,15 +219,21 @@ pub(crate) fn compile_nav_plan(
 ) -> Result<NavPlan, CompileError> {
     let md = o.max_depth.unwrap_or(stury::lang::DEFAULT_MAX_QUERY_DEPTH);
     match lang {
-        QueryLang::JsonPath => stury::lang::jsonpath::compile_with_depth(expr, md),
-        QueryLang::XPath => stury::lang::xpath::compile_with_options(
+        QueryLang::JsonPath => stury::lang::jsonpath::compile(
+            expr,
+            &stury::lang::jsonpath::JsonPathOptions {
+                max_depth: md,
+                ..Default::default()
+            },
+        ),
+        QueryLang::XPath => stury::lang::xpath::compile(
             expr,
             &stury::lang::xpath::XPathOptions {
                 namespaces: o.xpath_ns.clone(),
                 max_depth: md,
             },
         ),
-        QueryLang::Css => stury::lang::css::compile_with_options(
+        QueryLang::Css => stury::lang::css::compile(
             expr,
             &stury::lang::css::CssOptions {
                 namespaces: o.xpath_ns.clone(),
@@ -249,7 +254,6 @@ pub(crate) fn compile_query(
     copts.xpath_ns = o.xpath_ns.clone();
     copts.max_depth = o.max_depth;
     copts.strict_json = true;
-    copts.sq_shadowing = o.sq_shadowing;
     copts.validate_sql_syntax = false;
     CompiledQuery::compile(to_facade_lang(lang), expr, &copts).map_err(|e| match e {
         QueryError::Sql(se) => EvalError::Compile(se.to_string(), Some(se.offset)),
@@ -307,7 +311,6 @@ pub(crate) fn eval_compiled_with_cancel(
         }
     };
 
-    let se = eng.clone().with_options(make_query_options(o));
     let mut eval_limits = QueryEvalLimits::default();
     eval_limits.max_steps = o.max_steps;
     eval_limits.max_mem_bytes = o.max_memory;
@@ -316,7 +319,8 @@ pub(crate) fn eval_compiled_with_cancel(
     eval_opts.eval_limits = eval_limits;
     eval_opts.max_nodes = o.max_nodes;
     eval_opts.max_depth = o.max_depth;
-    eval_opts.engine = Some(&se);
+    eval_opts.max_output_bytes = o.max_memory;
+    eval_opts.engine = Some(eng);
     eval_opts.clock = Some(clock);
     eval_opts.uuid_seed = os_seed();
 

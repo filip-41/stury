@@ -10,8 +10,6 @@ pub mod cst;
 #[doc(hidden)]
 pub mod write;
 
-use crate::model::diag::EditError;
-
 /// YAML tag-resolution schema dialect for reader/writer configuration (`--yaml-schema`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[non_exhaustive]
@@ -49,17 +47,9 @@ impl YamlSchema {
     }
 }
 
-pub use cst::{
-    YamlReadOptions, parse_yaml_to_tape, parse_yaml_to_tape_with_opts,
-    parse_yaml_to_tape_with_schema, validate_yaml_with_opts,
-};
+pub use cst::{DEFAULT_YAML_MAX_DEPTH, YamlReadOptions, parse_yaml_to_tape, validate};
 #[cfg(feature = "cst")]
-pub use cst::{parse_yaml_cst, project_yaml_tape};
+pub use cst::{parse_yaml_cst, project_yaml_document_tape};
 #[cfg(feature = "__columnar")]
 pub use write::YamlBatchWriter;
 pub use write::{YamlWriteOptions, YamlWriter};
-
-/// Validates raw UTF-8 bytes as YAML 1.2 without allocating a CST.
-pub fn validate(src: &[u8]) -> Result<(), EditError> {
-    cst::validate_yaml(src)
-}

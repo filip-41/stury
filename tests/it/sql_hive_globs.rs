@@ -6,7 +6,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use stury::formats::arrow::{ArrowBatchWriter, ArrowWriteOptions};
-use stury::formats::parquet::{ParquetBatchWriter, ParquetWriteOptions};
 use stury::model::columnar::{LogicalType, ScalarValue, VectorBatch};
 use stury::model::write::FormatBatchWriter;
 use stury::ops::query::{BatchTableSource, QueryEngine, TableSource, UnionTableSource};
@@ -16,45 +15,16 @@ use crate::common::cli::{
 };
 use crate::common::columnar::{col_i64, col_utf8};
 use crate::common::mocks::TempDir;
+use crate::common::parquet_fixture::write_parquet_batch as write_parquet;
 
-fn write_batch_file(
-    path: &Path,
-    mut w: impl FormatBatchWriter,
-    names: &[&str],
-    schema: &[LogicalType],
-    batch: &VectorBatch<'static>,
-) {
+fn write_arrow(path: &Path, names: &[&str], schema: &[LogicalType], batch: &VectorBatch<'static>) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut w = ArrowBatchWriter::new(ArrowWriteOptions::default());
     let mut buf = Vec::new();
     w.begin(names, schema, &mut buf).unwrap();
     w.write_batch(batch, &mut buf).unwrap();
     w.finish(&mut buf).unwrap();
     fs::write(path, buf).unwrap();
-}
-
-fn write_parquet(
-    path: &Path,
-    names: &[&str],
-    schema: &[LogicalType],
-    batch: &VectorBatch<'static>,
-) {
-    write_batch_file(
-        path,
-        ParquetBatchWriter::with_options(ParquetWriteOptions::default()).unwrap(),
-        names,
-        schema,
-        batch,
-    );
-}
-
-fn write_arrow(path: &Path, names: &[&str], schema: &[LogicalType], batch: &VectorBatch<'static>) {
-    write_batch_file(
-        path,
-        ArrowBatchWriter::new(ArrowWriteOptions::default()),
-        names,
-        schema,
-        batch,
-    );
 }
 
 #[test]
@@ -116,18 +86,18 @@ fn hive_glob_pruning_skips_corrupt_pruned_file_and_handles_null_and_empty() {
     cli_err(&["--sql", &sql_mixed_or], None);
 
     // 5. Empty after pruning succeeds even when the FIRST matched file (year=2023/bad.parquet)
-    // is corrupt — schema probe advances to year=2024/p.parquet — and appends `_filename` when
-    // `--with-filename` is enabled.
+    // is corrupt — schema probe advances to year=2024/p.parquet — and exposes `_file` both
+    // explicitly and via `--with-filename`.
     let sql_empty = format!("SELECT id, amount, year, region FROM '{pat}' WHERE year = 9999");
     let stdout = cli_ok(&["--sql", &sql_empty, "--to", "csv"], None);
     assert_eq!(stdout.trim(), "id,amount,year,region", "got: {stdout}");
 
-    let sql_empty_fn = format!("SELECT id, _filename, year FROM '{pat}' WHERE year = 9999");
+    let sql_empty_fn = format!("SELECT id, _file, year FROM '{pat}' WHERE year = 9999");
     let stdout_fn = cli_ok(
         &["--sql", &sql_empty_fn, "--with-filename", "--to", "csv"],
         None,
     );
-    assert_eq!(stdout_fn.trim(), "id,_filename,year", "got: {stdout_fn}");
+    assert_eq!(stdout_fn.trim(), "id,_file,year", "got: {stdout_fn}");
 }
 
 #[test]
@@ -180,7 +150,7 @@ fn hive_precedence_and_union_table_source_constant_cols() {
         vec![vec![ScalarValue::Int64(7), ScalarValue::Int64(2025)]]
     );
 
-    // Hive column named `_filename` overrides synthetic `_filename` without creating duplicates.
+    // Hive column named `_file` overrides synthetic `_file` without creating duplicates.
     let child2 = Arc::new(BatchTableSource::new(
         stury::lang::sql::TableSchema::from_pairs([("id", LogicalType::Int64)]),
         vec![VectorBatch::dense(vec![col_i64(vec![11])], 1, 0)],
@@ -188,7 +158,7 @@ fn hive_precedence_and_union_table_source_constant_cols() {
     let union_fn = UnionTableSource::new(vec![(String::from("file.parquet"), child2)], true, false)
         .unwrap()
         .with_hive_columns(vec![(
-            String::from("_filename"),
+            String::from("_file"),
             LogicalType::Int64,
             vec![ScalarValue::Int64(99)],
         )])
@@ -197,14 +167,12 @@ fn hive_precedence_and_union_table_source_constant_cols() {
     let fn_cols: Vec<_> = fn_schema
         .columns
         .iter()
-        .filter(|c| c.name.eq_ignore_ascii_case("_filename"))
+        .filter(|c| c.name.eq_ignore_ascii_case("_file"))
         .collect();
-    assert_eq!(fn_cols.len(), 1, "must not duplicate _filename column");
+    assert_eq!(fn_cols.len(), 1, "must not duplicate _file column");
     assert_eq!(fn_cols[0].logical_type, LogicalType::Int64);
     let eng_fn = QueryEngine::new().with_table("u", Arc::new(union_fn));
-    let res_fn = eng_fn
-        .query_sql_serial("SELECT id, _filename FROM u")
-        .unwrap();
+    let res_fn = eng_fn.query_sql_serial("SELECT id, _file FROM u").unwrap();
     assert_eq!(
         res_fn.rows(),
         vec![vec![ScalarValue::Int64(11), ScalarValue::Int64(99)]]
@@ -544,13 +512,13 @@ fn serve_and_mcp_sql_globs_work_and_enforce_jail_and_sensitive_dir_blocks() {
     let outside_name = outside.root().file_name().unwrap().to_string_lossy();
     let serve_reqs = format!(
         concat!(
-            r#"{{"id":1,"op":"query","lang":"sql","filter":"SELECT SUM(v) AS total, year FROM 'data/**/*.csv' GROUP BY year"}}"#,
+            r#"{{"jsonrpc":"2.0","id":1,"method":"query","params":{{"lang":"sql","filter":"SELECT SUM(v) AS total, year FROM 'data/**/*.csv' GROUP BY year"}}}}"#,
             "\n",
-            r#"{{"id":2,"op":"query","lang":"sql","filter":"SELECT * FROM '.git/*.csv'"}}"#,
+            r#"{{"jsonrpc":"2.0","id":2,"method":"query","params":{{"lang":"sql","filter":"SELECT * FROM '.git/*.csv'"}}}}"#,
             "\n",
-            r#"{{"id":3,"op":"query","lang":"sql","filter":"SELECT * FROM '.g?t/*.csv'"}}"#,
+            r#"{{"jsonrpc":"2.0","id":3,"method":"query","params":{{"lang":"sql","filter":"SELECT * FROM '.g?t/*.csv'"}}}}"#,
             "\n",
-            r#"{{"id":4,"op":"query","lang":"sql","filter":"SELECT * FROM '../{out}/*.csv'"}}"#,
+            r#"{{"jsonrpc":"2.0","id":4,"method":"query","params":{{"lang":"sql","filter":"SELECT * FROM '../{out}/*.csv'"}}}}"#,
             "\n",
         ),
         out = outside_name
@@ -562,12 +530,12 @@ fn serve_and_mcp_sql_globs_work_and_enforce_jail_and_sensitive_dir_blocks() {
     );
     let lines: Vec<&str> = stdout.lines().collect();
     assert_eq!(lines.len(), 4, "stdout:\n{stdout}");
-    assert!(lines[0].contains("\"ok\":true"), "line0: {}", lines[0]);
+    assert!(lines[0].contains("\"result\":"), "line0: {}", lines[0]);
     assert!(lines[0].contains("\"total\":30"), "line0: {}", lines[0]);
     assert!(lines[0].contains("\"year\":2024"), "line0: {}", lines[0]);
     for (idx, line) in lines[1..].iter().enumerate() {
         assert!(
-            line.contains("\"ok\":false"),
+            line.contains("\"error\":"),
             "expected rejection on req {}: {line}",
             idx + 2
         );

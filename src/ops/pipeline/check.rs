@@ -12,7 +12,7 @@ use crate::engine::{BudgetPool, MemoryReservation};
 use crate::host::CancelToken;
 use crate::model::columnar::OwnedBatch;
 use crate::ops::schema::{
-    SchemaDoc, ValidateOptions, ValidateScratch, ValidationReport, validate_batch_named_with_cancel,
+    SchemaDoc, ValidateOptions, ValidateScratch, ValidationReport, validate_batch_named,
 };
 
 use super::PipelineError;
@@ -76,7 +76,7 @@ pub(crate) fn check_batch_in_process(
     }
 
     let report: ValidationReport =
-        validate_batch_named_with_cancel(doc, &batch, &col_refs, &opts, scratch, Some(cancel));
+        validate_batch_named(doc, &batch, &col_refs, &opts, scratch, Some(cancel));
     if report.cancelled {
         return Err(PipelineError::Cancelled);
     }

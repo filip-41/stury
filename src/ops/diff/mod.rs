@@ -20,29 +20,21 @@ use crate::model::columnar::hash::{
 };
 use crate::model::cst::{driver::ValueSpec, helpers::canonical_decimal, layout::EditError};
 use crate::model::write::{
-    format_decimal128, write_f64_display_bytes, write_f64_json_bytes, write_i64_bytes,
-    write_quoted_escaped_str_sink, write_u64_bytes,
+    encode_hex_lower_sink, format_u64_buf, write_decimal128_bytes, write_f64_display_bytes,
+    write_f64_json_bytes, write_i64_bytes, write_u64_bytes,
 };
 use crate::model::{DocElemRoots, Node, NodeKind, NodeRole, TreeTape};
-use crate::ops::{TreeStep, map_tree_iter};
+use crate::ops::{TreeStep, map_tree_iter, push_json_str};
 
 #[cfg(feature = "__columnar")]
-pub use columnar::{
-    ColumnarDiffOptions, ColumnarDiffResult, ColumnarRowChange, diff_batches,
-    diff_batches_with_options,
-};
+pub use columnar::{ColumnarDiffOptions, ColumnarDiffResult, ColumnarRowChange, diff_batches};
 pub use merge::{
-    ConflictKind, ConflictStrategy, MergeConflict, MergeFavor, MergeOptions, MergeResult,
-    merge_cst, merge_values,
+    ConflictKind, ConflictStrategy, MergeConflict, MergeOptions, MergeResult, merge_cst,
+    merge_values,
 };
 #[cfg(feature = "__columnar")]
 pub use patch::apply_patch_scalar;
-pub use patch::{
-    PatchOptions, apply_patch_cst, apply_patch_to_session, apply_patch_to_session_with_options,
-    apply_patch_value, apply_patch_value_with_options,
-};
-#[cfg(feature = "__columnar")]
-pub use semantic::diff_scalars;
+pub use patch::{PatchOptions, apply_patch_cst, apply_patch_to_session, apply_patch_value};
 pub use semantic::{diff_tapes, diff_to_json_patch, diff_values, parse_json_patch};
 
 /// Default maximum container nesting depth for diff, patch, and merge traversals.
@@ -254,7 +246,7 @@ impl DiffValue {
                 Self::Object(_) => cur
                     .get_field(seg)
                     .ok_or_else(|| PatchError::NotFound { path: path.into() })?,
-                Self::Array(xs) => parse_rfc6901_index(seg)
+                Self::Array(xs) => crate::model::pointer::parse_array_index(seg)
                     .and_then(|i| xs.get(i))
                     .ok_or_else(|| PatchError::IndexOutOfBounds { path: path.into() })?,
                 _ => return Err(PatchError::NotFound { path: path.into() }),
@@ -659,15 +651,13 @@ impl<K: Copy> KeyedIndex<K> {
 
 // RFC 6901 JSON Pointer utilities
 
-use crate::model::pointer::{encode as encode_pointer, join as join_pointer};
+use crate::model::pointer::{encode as encode_pointer, join as join_pointer, parse_array_index};
 
 fn decode_pointer(pointer: &str) -> Result<Vec<String>, PatchError> {
     crate::model::pointer::parse_segments(pointer).ok_or_else(|| PatchError::InvalidPointer {
         pointer: pointer.into(),
     })
 }
-
-pub(crate) use crate::model::pointer::parse_array_index as parse_rfc6901_index;
 
 // Canonical numeric equality, iterative semantic equality, and content hashing
 
@@ -796,19 +786,30 @@ fn eq_decimal_decimal(a: &str, b: &str) -> bool {
 }
 
 fn eq_decimal_i64(a: &str, b: i64) -> bool {
-    let mut out = Vec::with_capacity(24);
-    write_i64_bytes(b, &mut out);
+    let mut buf = [0u8; 21];
+    let raw = if b < 0 {
+        buf[0] = b'-';
+        let mut mag = [0u8; 20];
+        let s = format_u64_buf(b.unsigned_abs(), &mut mag);
+        buf[1..1 + s.len()].copy_from_slice(s);
+        &buf[..1 + s.len()]
+    } else {
+        let mut mag = [0u8; 20];
+        let s = format_u64_buf(b as u64, &mut mag);
+        buf[..s.len()].copy_from_slice(s);
+        &buf[..s.len()]
+    };
     matches!(
-        (canonical_decimal(a.as_bytes()), canonical_decimal(&out)),
+        (canonical_decimal(a.as_bytes()), canonical_decimal(raw)),
         (Some(ca), Some(cb)) if ca == cb
     )
 }
 
 fn eq_decimal_u64(a: &str, b: u64) -> bool {
-    let mut out = Vec::with_capacity(24);
-    write_u64_bytes(b, &mut out);
+    let mut buf = [0u8; 20];
+    let raw = format_u64_buf(b, &mut buf);
     matches!(
-        (canonical_decimal(a.as_bytes()), canonical_decimal(&out)),
+        (canonical_decimal(a.as_bytes()), canonical_decimal(raw)),
         (Some(ca), Some(cb)) if ca == cb
     )
 }
@@ -1116,6 +1117,40 @@ fn elem_tag(tape: &TreeTape<'_>, idx: usize) -> String {
         .unwrap_or_default()
 }
 
+/// Parses a canonical decimal `(neg, digits, exp)` into an exact `i64` (`Ok`) or `u64` (`Err`)
+/// when it represents an integer fitting within 20 decimal digits.
+pub(crate) fn decimal_to_i64_or_u64(
+    neg: bool,
+    digits: &[u8],
+    exp: i128,
+) -> Option<Result<i64, u64>> {
+    if digits.is_empty() {
+        return Some(Ok(0));
+    }
+    if exp >= 0
+        && (digits.len() as i128).saturating_add(exp) <= 20
+        && let Some(acc) = 10u128.checked_pow(exp as u32).and_then(|p| {
+            digits
+                .iter()
+                .fold(0u128, |a, &d| a * 10 + u128::from(d - b'0'))
+                .checked_mul(p)
+        })
+    {
+        let sv = if neg {
+            (acc as i128).wrapping_neg()
+        } else {
+            acc as i128
+        };
+        if let Ok(i) = i64::try_from(sv) {
+            return Some(Ok(i));
+        }
+        if !neg && let Ok(u) = u64::try_from(acc) {
+            return Some(Err(u));
+        }
+    }
+    None
+}
+
 fn parse_tape_number(raw: &[u8]) -> Option<DiffValue> {
     let s = core::str::from_utf8(raw).ok()?;
     if let Ok(i) = s.parse::<i64>() {
@@ -1125,29 +1160,11 @@ fn parse_tape_number(raw: &[u8]) -> Option<DiffValue> {
         return Some(DiffValue::UInt(u));
     }
     if let Some((neg, digits, exp)) = canonical_decimal(raw) {
-        if digits.is_empty() {
-            return Some(DiffValue::Int(0));
-        }
-        if exp >= 0
-            && (digits.len() as i128).saturating_add(exp) <= 20
-            && let Some(acc) = 10u128.checked_pow(exp as u32).and_then(|p| {
-                digits
-                    .iter()
-                    .fold(0u128, |a, &d| a * 10 + u128::from(d - b'0'))
-                    .checked_mul(p)
-            })
-        {
-            let sv = if neg {
-                (acc as i128).wrapping_neg()
-            } else {
-                acc as i128
-            };
-            if let Ok(i) = i64::try_from(sv) {
-                return Some(DiffValue::Int(i));
-            }
-            if !neg && let Ok(u) = u64::try_from(acc) {
-                return Some(DiffValue::UInt(u));
-            }
+        if let Some(iv) = decimal_to_i64_or_u64(neg, &digits, exp) {
+            return Some(match iv {
+                Ok(i) => DiffValue::Int(i),
+                Err(u) => DiffValue::UInt(u),
+            });
         }
         // Keep ordinary shortest round-trip floats as Float; reserve Decimal for precision loss,
         // overflow, exact integer literals outside i64/u64, and `exp > 22` (`1e23+` cannot be
@@ -1570,7 +1587,7 @@ fn decimal_to_diff_value(value: i128, scale: i8) -> DiffValue {
         }
     }
     let mut s = String::new();
-    format_decimal128(value, scale, &mut s);
+    write_decimal128_bytes(value, scale, &mut s);
     DiffValue::Decimal(s)
 }
 
@@ -1589,11 +1606,13 @@ pub(crate) fn to_value_spec_depth(
                 DiffValue::Null => TreeStep::Scalar(ValueSpec::Null),
                 DiffValue::Bool(b) => TreeStep::Scalar(ValueSpec::Bool(*b)),
                 DiffValue::Int(i) => TreeStep::Scalar(ValueSpec::Int(*i)),
-                DiffValue::UInt(u) => TreeStep::Scalar(
-                    i64::try_from(*u)
-                        .map(ValueSpec::Int)
-                        .unwrap_or_else(|_| ValueSpec::Raw(format!("{u}"))),
-                ),
+                DiffValue::UInt(u) => {
+                    TreeStep::Scalar(i64::try_from(*u).map(ValueSpec::Int).unwrap_or_else(|_| {
+                        let mut buf = [0u8; 20];
+                        let s = core::str::from_utf8(format_u64_buf(*u, &mut buf)).unwrap_or("0");
+                        ValueSpec::Raw(String::from(s))
+                    }))
+                }
                 DiffValue::Float(f) => TreeStep::Scalar(ValueSpec::Float(*f)),
                 DiffValue::Decimal(d) => {
                     let Some((neg, digits, exp)) = canonical_decimal(d.as_bytes()) else {
@@ -1672,7 +1691,7 @@ fn from_scalar_depth(
 }
 
 #[cfg(feature = "__columnar")]
-pub(crate) fn from_scalar_depth_checked(
+fn from_scalar_depth_checked(
     val: &crate::model::columnar::ScalarValue,
     depth: usize,
     max_depth: usize,
@@ -1766,11 +1785,6 @@ fn to_scalar_depth(
 
 // JSON serialization & strict RFC 8259 JSON parser (delegating scalar formatting to model::write)
 
-#[inline]
-pub(crate) fn write_json_str(s: &str, out: &mut Vec<u8>) {
-    write_quoted_escaped_str_sink(s.as_bytes(), b'"', false, out);
-}
-
 pub(crate) fn write_diff_value_fmt(
     val: &DiffValue,
     out: &mut Vec<u8>,
@@ -1824,7 +1838,7 @@ pub(crate) fn write_diff_value_fmt(
                             "invalid decimal literal cannot be serialized to strict JSON",
                         ));
                     } else {
-                        write_json_str(d, out);
+                        push_json_str(out, d);
                     }
                 }
                 DiffValue::Date32(d) => {
@@ -1851,21 +1865,15 @@ pub(crate) fn write_diff_value_fmt(
                     write_u64_bytes(u64::from(*tz_id), out);
                     out.extend_from_slice(b")\"");
                 }
-                DiffValue::String(s) => write_json_str(s, out),
+                DiffValue::String(s) => push_json_str(out, s),
                 DiffValue::Bytes(b) => {
                     if strict {
                         return Err(DiffError::UnspellableValue(
                             "raw binary bytes cannot be serialized to strict JSON",
                         ));
                     }
-                    const HEX: &[u8; 16] = b"0123456789abcdef";
                     out.extend_from_slice(b"\"0x");
-                    for &byte in b {
-                        out.extend_from_slice(&[
-                            HEX[(byte >> 4) as usize],
-                            HEX[(byte & 15) as usize],
-                        ]);
-                    }
+                    encode_hex_lower_sink(b, out);
                     out.push(b'"');
                 }
                 DiffValue::Array(xs) => {
@@ -1891,7 +1899,7 @@ pub(crate) fn write_diff_value_fmt(
                 if *i > 0 {
                     out.extend_from_slice(sep);
                 }
-                write_json_str(&es[*i].0, out);
+                push_json_str(out, &es[*i].0);
                 out.extend_from_slice(colon);
                 (next, *i) = (Some(&es[*i].1), *i + 1);
             }
@@ -1909,7 +1917,7 @@ pub(crate) fn write_diff_value_fmt(
 
 #[cfg(feature = "fmt-json")]
 pub(crate) fn parse_json_value(input: &[u8]) -> Result<DiffValue, PatchError> {
-    let tape = crate::formats::json::build_with_options(
+    let tape = crate::formats::json::build(
         input,
         crate::formats::json::ParseOptions {
             max_depth: DEFAULT_MAX_DEPTH,
@@ -1967,7 +1975,7 @@ mod tests {
     fn assert_cst_patch(src: &[u8], fmt: crate::FormatId, patch: &[u8], want: &[u8]) {
         let mut s = crate::ops::edit::EditSession::parse(src, fmt).unwrap();
         let ops = parse_json_patch(patch).unwrap();
-        apply_patch_to_session(&mut s, &ops).unwrap();
+        apply_patch_to_session(&mut s, &ops, &PatchOptions::default()).unwrap();
         assert_eq!(
             s.commit(crate::ops::edit::EditOptions::default())
                 .unwrap()
@@ -2076,10 +2084,17 @@ mod tests {
         );
         #[cfg(feature = "fmt-binary")]
         {
-            let jt = crate::formats::json::build(b"0.1").unwrap();
+            let jt =
+                crate::formats::json::build(b"0.1", crate::formats::json::ParseOptions::default())
+                    .unwrap();
             let mut cbor_bytes = vec![0xFB];
             cbor_bytes.extend_from_slice(&0.1f64.to_be_bytes());
-            let ct = crate::formats::cbor::parse(&cbor_bytes).unwrap().tape;
+            let ct = crate::formats::cbor::parse(
+                &cbor_bytes,
+                crate::formats::cbor::CborOptions::default(),
+            )
+            .unwrap()
+            .tape;
             assert!(
                 diff_tapes(&jt, &ct, &DiffOptions::default())
                     .unwrap()
@@ -2264,7 +2279,11 @@ mod tests {
     #[cfg(feature = "fmt-json")]
     #[test]
     fn try_from_tape_and_try_from_scalar_enforce_max_depth() {
-        let tape = crate::formats::json::build(br#"{"a":{"b":1}}"#).unwrap();
+        let tape = crate::formats::json::build(
+            br#"{"a":{"b":1}}"#,
+            crate::formats::json::ParseOptions::default(),
+        )
+        .unwrap();
         let ok = DiffValue::try_from_tape(&tape, 0, 2).unwrap();
         assert_eq!(
             ok.get_field("a").and_then(|a| a.get_field("b")),

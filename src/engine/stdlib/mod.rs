@@ -8,7 +8,7 @@ mod math;
 pub(crate) mod net;
 /// Shared `no_std + alloc` statistical and time-series kernels (`std/stats`).
 pub(crate) mod stats;
-mod string;
+pub(crate) mod string;
 
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -91,7 +91,7 @@ const BUILTIN_ARITY: [(u8, u8); BuiltinId::COUNT] = [
     (1, 1), (2, 2), (1, 1), (1, 1), (2, 2), (1, 1), (1, 1), (2, 2), (2, 2), (2, 2),
     (2, 2), (2, 3), (3, 3), (1, 1), (3, 3), (6, 6), (2, 2), (2, 2), (1, 1), (1, 1),
     (1, 1), (1, 1), (1, 1), (1, 1), (1, 1), (1, 1), (1, 1), (1, 1), (1, 1), (1, 1),
-    (2, 2), (2, 2), (1, 1), (1, 255), (1, 255), (0, 255), (2, 2),
+    (2, 2), (1, 1), (1, 255), (1, 255), (0, 255), (2, 2),
     (2, 3), (3, 4), (2, 4), (2, 3), (2, 3), (4, 4),
     (1, 1), (0, 255), (2, 2), (2, 2), (1, 1), (1, 3), (2, 2), (2, 2), (1, 1), (1, 1),
     (0, 0), (0, 0), (0, 0),
@@ -660,7 +660,7 @@ pub(crate) fn eval_scalar_builtin_view(
     use BuiltinId as B;
     check_arity(builtin, args.len())?;
     match builtin {
-        B::Coalesce | B::IfNull => return Ok(fold_views(args, dialect, true, false)),
+        B::Coalesce => return Ok(fold_views(args, dialect, true, false)),
         B::Greatest | B::Least => {
             return Ok(fold_views(args, dialect, false, builtin == B::Greatest));
         }
@@ -704,7 +704,7 @@ pub(crate) fn dispatch_builtin(
         return math::eval_binary_f64(args, ctx, policy, f);
     }
     match builtin {
-        B::Coalesce | B::IfNull => eval_variadic_fold(args, ctx, policy, true, false),
+        B::Coalesce => eval_variadic_fold(args, ctx, policy, true, false),
         B::Greatest => eval_variadic_fold(args, ctx, policy, false, true),
         B::Least => eval_variadic_fold(args, ctx, policy, false, false),
         B::NullIf => eval_nullif(args, ctx, policy),
@@ -930,7 +930,7 @@ pub(crate) fn infer_builtin_type(
     Ok(
         if matches!(
             builtin,
-            BuiltinId::Coalesce | BuiltinId::IfNull | BuiltinId::Greatest | BuiltinId::Least
+            BuiltinId::Coalesce | BuiltinId::Greatest | BuiltinId::Least
         ) {
             common_type(arg_types)
         } else {
@@ -1240,7 +1240,7 @@ fn eval_view_bytes_rows<'a, B: AsRef<[u8]>>(
         ty,
         ColumnData::StringView {
             views,
-            buffers: buffers.into_owned(),
+            buffers: buffers.into_owned(None).unwrap(),
         },
         val_bm,
         abs_bm,
@@ -1910,7 +1910,7 @@ mod tests {
             (B::Md5, &[s("abc")], &[]),
             (B::Fnv1a64, &[s("abc")], &[]),
             (B::Coalesce, &[S::Null, S::Absent, s("ok"), s("later")], &[]),
-            (B::IfNull, &[S::Null, S::Int64(9)], &[]),
+            (B::Coalesce, &[S::Null, S::Int64(9)], &[]),
             (B::NullIf, &[S::Int64(5), S::Int64(5)], &[]),
             (B::NullIf, &[S::Int64(5), S::Int64(6)], &[]),
             (

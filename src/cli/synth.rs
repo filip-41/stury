@@ -57,22 +57,17 @@ fn infer_profile_from_sample(
 
 /// Executes `stury synth`.
 pub(crate) fn run_synth(o: &CliOptions) -> Res {
-    // Handle `--emit-sketch` mode (infer from --sample or single positional file).
+    // Handle `--emit-sketch` mode (requires `--sample FILE`).
     if let Some(ref emit_path) = o.synth_emit_sketch {
-        if o.synth_sample.is_some() && !o.files.is_empty() {
+        if !o.files.is_empty() {
             return Err(CliError::usage(
-                "stury: synth --emit-sketch does not accept positional input files when --sample is set",
-            ));
-        }
-        if o.synth_sample.is_none() && o.files.len() > 1 {
-            return Err(CliError::usage(
-                "stury: synth --emit-sketch accepts at most one input file",
+                "stury: synth --emit-sketch does not accept positional input files (use --sample FILE)",
             ));
         }
         let sample_path = o
             .synth_sample
             .as_deref()
-            .or_else(|| o.files.first().map(String::as_str));
+            .ok_or_else(|| CliError::usage("stury: synth --emit-sketch requires --sample FILE"))?;
         let seed = o.seed.unwrap_or(0x57_55_52_59);
         if o.synth_include_kll {
             let _ = writeln!(
@@ -88,7 +83,7 @@ pub(crate) fn run_synth(o: &CliOptions) -> Res {
         }
         let prof = infer_profile_from_sample(
             o,
-            sample_path,
+            Some(sample_path),
             seed,
             o.synth_include_categories,
             o.synth_include_kll,
@@ -417,8 +412,9 @@ impl CsvRowScratch {
     }
 
     fn format_row(&mut self, row_bytes: &[u8], delim: u8) -> Result<(), CliError> {
-        let tape = stury::formats::json::build(row_bytes)
-            .map_err(|e| CliError::runtime(format!("stury: synth internal JSON error: {e}")))?;
+        let tape =
+            stury::formats::json::build(row_bytes, stury::formats::json::ParseOptions::default())
+                .map_err(|e| CliError::runtime(format!("stury: synth internal JSON error: {e}")))?;
         let mut json_opts = WriteOptions::default();
         json_opts.compact = true;
         json_opts.join_output = true;

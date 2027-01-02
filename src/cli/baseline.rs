@@ -1,5 +1,5 @@
-//! Baseline drift tracking (`--baseline FILE`, `--update-baseline` / `--write-baseline FILE`)
-//! and shared [`CiSession`] lifecycle across `check`, `check --schema`, `check --sq`, and `fmt --check`.
+//! Baseline drift tracking (`--baseline FILE`, `--update-baseline FILE`)
+//! and shared [`CiSession`] lifecycle across `validate`, `validate --schema`, `validate --sq`, and `fmt --check`.
 
 #![forbid(unsafe_code)]
 
@@ -31,12 +31,12 @@ pub(crate) struct Baseline {
 }
 
 impl Baseline {
-    pub(crate) fn total_occurrences(&self) -> usize {
+    fn total_occurrences(&self) -> usize {
         self.counts.values().map(|&c| c as usize).sum()
     }
 }
 
-/// Shared CI reporter + baseline session helper for `check`, `check --schema`, `check --sq`,
+/// Shared CI reporter + baseline session helper for `validate`, `validate --schema`, `validate --sq`,
 /// and `fmt --check` (including empty directory walks).
 pub(crate) struct CiSession {
     pub(crate) report: CiReport,
@@ -109,7 +109,7 @@ pub(crate) fn load_baseline(
     let invalid =
         |msg: &str| E::usage(format!("stury: error: invalid baseline file {path}: {msg}"));
     let raw = read_stream_bounded(&mut StdRead::new(file), path, cap)?;
-    let tape = fjson::build_with_options(&raw, fjson::ParseOptions::default())
+    let tape = fjson::build(&raw, fjson::ParseOptions::default())
         .map_err(|_| invalid("malformed JSON"))?;
     let SV::Struct(fields) = tape.to_scalar(0) else {
         return Err(invalid("root must be a JSON object"));
@@ -158,7 +158,7 @@ pub(crate) fn load_baseline(
 }
 
 /// Resolves the report root `base_dir` (`--baseline-root` > config root > baseline file parent).
-pub(crate) fn resolve_report_base_dir(
+fn resolve_report_base_dir(
     o: &CliOptions,
     cfg: Option<&ProjectConfig>,
     bl_path: Option<&str>,
@@ -186,7 +186,7 @@ pub(crate) fn resolve_report_base_dir(
 }
 
 /// Applies count-aware baseline suppression to `report`, returning `(baselined, active, resolved)`.
-pub(crate) fn apply_baseline(report: &mut CiReport, bl: &Baseline) -> (usize, usize, usize) {
+fn apply_baseline(report: &mut CiReport, bl: &Baseline) -> (usize, usize, usize) {
     let mut rem = bl.counts.clone();
     let (mut baselined, mut active) = (0usize, 0usize);
     for f in &mut report.findings {
@@ -208,7 +208,7 @@ pub(crate) fn apply_baseline(report: &mut CiReport, bl: &Baseline) -> (usize, us
 }
 
 /// Writes deterministic sorted JSON baseline to `path` atomically.
-pub(crate) fn write_baseline(
+fn write_baseline(
     path: &str,
     report: &CiReport,
     prev: Option<&Baseline>,
@@ -273,12 +273,8 @@ pub(crate) fn write_baseline(
     Ok((unique_written, idxs.len(), total_prev.saturating_sub(kept)))
 }
 
-/// Finishes a CI-reported or baselined check/fmt invocation.
-pub(crate) fn finish_ci_report(
-    o: &CliOptions,
-    report: &mut CiReport,
-    bl: Option<(&Baseline, bool)>,
-) -> Res {
+/// Finishes a CI-reported or baselined validate/fmt invocation.
+fn finish_ci_report(o: &CliOptions, report: &mut CiReport, bl: Option<(&Baseline, bool)>) -> Res {
     if let Some(ref update_path) = o.update_baseline {
         let prev = bl.filter(|(_, existed)| *existed).map(|(b, _)| b);
         let (written, total, pruned) = write_baseline(update_path, report, prev)?;

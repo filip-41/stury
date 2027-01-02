@@ -11,7 +11,7 @@ inputs:
     required: false
     default: ""
   command:
-    description: 'stury subcommand to run (check, fmt, edit, patch, diff, schema; leave empty to only install stury on PATH)'
+    description: 'stury subcommand to run (validate, fmt, edit, diff, schema; leave empty to only install stury on PATH)'
     required: false
     default: ""
   args:
@@ -23,7 +23,7 @@ inputs:
     required: false
     default: "github"
   baseline:
-    description: 'Optional path to a stury check baseline file passed via --baseline'
+    description: 'Optional path to a stury validate baseline file passed via --baseline'
     required: false
     default: ""
   config:
@@ -348,17 +348,17 @@ runs:
         done
 
         # Detect whether the target subcommand + flags accept `--report` so default `report: github`
-        # does not break commands like `fmt`/`edit`/`patch` without `--check`, `diff`,
+        # does not break commands like `fmt`/`edit` without `--check`, `diff`,
         # `schema infer|migrate|codegen`, or `--update-baseline`.
         cmd0="${cmd_tokens[0]:-}"
         supports_report=0
         case "$cmd0" in
-          check|validate)
+          validate)
             if [ "$has_update_baseline" -eq 0 ] && [ "$has_quarantine" -eq 0 ]; then
               supports_report=1
             fi
             ;;
-          fmt|edit|patch)
+          fmt|edit)
             if [ "$has_check_flag" -eq 1 ] && [ "$has_diff_flag" -eq 0 ] && [ "$has_update_baseline" -eq 0 ]; then
               supports_report=1
             fi

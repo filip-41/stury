@@ -435,12 +435,6 @@ impl SyntheticArena {
         Ok(span)
     }
 
-    /// Appends a UTF-8 `&str` and returns its synthetic [`SpanRef`].
-    #[inline]
-    pub(crate) fn push_str(&mut self, s: &str) -> Result<SpanRef, CstLimitError> {
-        self.push(s.as_bytes())
-    }
-
     /// Resolves a synthetic [`SpanRef`].
     #[inline]
     #[must_use]
@@ -451,12 +445,9 @@ impl SyntheticArena {
     }
 
     crate::model::ref_getters!(
-        /// Backing byte slice.
-        fn as_bytes -> &[u8] = |s| &s.bytes;
+        pub(crate);
         /// Total bytes accumulated.
         fn len -> usize = |s| s.bytes.len();
-        /// Returns `true` when empty.
-        fn is_empty -> bool = |s| s.bytes.is_empty();
     );
 }
 

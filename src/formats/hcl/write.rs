@@ -15,9 +15,9 @@ use crate::model::cst::helpers::{
 use crate::model::facts::{FactMask, FactStyle, TreeFacts};
 use crate::model::format::FormatId;
 use crate::model::write::{
-    WriteError as WE, WriteOptions, WriteReport, collect_tape_member_vals, emit_comments_with,
-    for_each_obj_pair, present_facts, write_f64_display_bytes, write_single_doc,
-    write_tape_num_bool, write_tape_temporal,
+    WriteError as WE, WriteOptions, WriteReport, emit_comments_with, for_each_obj_pair,
+    present_facts, write_f64_display_bytes, write_tape_num_bool, write_tape_temporal,
+    write_tape_to_writer,
 };
 use crate::model::{NodeKind as NK, TreeTape};
 
@@ -58,7 +58,7 @@ pub fn write_hcl(
     opts: WriteOptions,
     out: &mut dyn ByteWrite,
 ) -> Result<WriteReport, WE> {
-    write_single_doc(HclWriter::new(opts)?, tape, facts, out)
+    write_tape_to_writer(tape, facts, &mut HclWriter::new(opts)?, out)
 }
 
 fn emit_obj_key(k: &str, ascii: bool, out: &mut Vec<u8>) {
@@ -74,7 +74,7 @@ enum WFrame {
     Blk(String, Vec<String>, usize, usize),
     Expr(usize, usize, bool),
     Arr(usize, usize, bool, usize, bool),
-    Obj(Vec<(String, usize)>, usize, usize, bool, bool),
+    Obj(Vec<(String, usize, usize)>, usize, usize, bool, bool),
 }
 
 struct HclEmitCtx<'a> {
@@ -307,7 +307,7 @@ impl<'a> HclEmitCtx<'a> {
                                 continue;
                             }
                             Some(NK::Object) => {
-                                let ms = collect_tape_member_vals(
+                                let ms = collect_tape_members(
                                     self.tape,
                                     idx,
                                     self.opts.sort_keys,
@@ -347,7 +347,8 @@ impl<'a> HclEmitCtx<'a> {
                     }
                 }
                 WFrame::Obj(ms, n, d, cmp, _) if *n < ms.len() => {
-                    let ((k, vi), i, d, cmp) = (ms[*n].clone(), *n, *d, *cmp);
+                    let (i, d, cmp) = (*n, *d, *cmp);
+                    let (ref k, _, vi) = ms[i];
                     *n += 1;
                     if cmp {
                         if i > 0 {
@@ -356,7 +357,7 @@ impl<'a> HclEmitCtx<'a> {
                     } else {
                         push_write_indent(self.out, d + 1, self.opts, 2);
                     }
-                    emit_obj_key(&k, self.opts.ascii, self.out);
+                    emit_obj_key(k, self.opts.ascii, self.out);
                     self.out.extend_from_slice(b" = ");
                     st.push(WFrame::Expr(vi, d + 1, !cmp));
                 }

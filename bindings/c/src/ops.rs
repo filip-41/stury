@@ -4,17 +4,14 @@ use std::ffi::c_char;
 use std::sync::{Arc, atomic::AtomicBool};
 
 use stury::formats::dispatch::{ReadOptions, make_tree_writer, serialize_batches};
-use stury::host::{AtomicCancelToken, CancelToken, InlineExecutor, NeverCancel};
+use stury::host::{AtomicCancelToken, InlineExecutor, NeverCancel};
 use stury::model::columnar::{LogicalType, OwnedBatch, ScalarValue, TimezoneTable};
 use stury::model::write::{FactsPolicy, WriteOptions};
 use stury::ops::query::facade::{
     BatchStreamPlan, CompiledQuery as CoreCompiledQuery, QueryCompileOptions, QueryEvalOptions,
-    QueryLang, is_tabular_format as core_is_tabular_format, prepare_bytes_stream,
-    prepare_table_batches_stream, query_scalars, scalars_to_single_col_batches,
+    QueryLang, prepare_bytes_stream, query_scalars,
 };
-use stury::ops::query::{
-    QueryError, SqRunOptions, TableSource, table_source_from_bytes as query_table_source_from_bytes,
-};
+use stury::ops::query::{QueryError, SqRunOptions};
 use stury::{DiffOptions, FormatId};
 
 use crate::arrow::ArrowArrayStream;
@@ -61,17 +58,6 @@ fn lang_from_c(lang: SturyLang) -> Result<QueryLang, FfiError> {
         .ok_or_else(|| FfiError::invalid_arg(format!("unknown query language id {lang}")))
 }
 
-/// Parses a human-readable query language name into its [`SturyLang`] id.
-pub fn parse_lang_name(name: &str) -> Result<SturyLang, FfiError> {
-    let ql = QueryLang::from_name(name).ok_or_else(|| {
-        FfiError::invalid_arg(format!(
-            "unknown query language `{}`",
-            name.to_ascii_lowercase()
-        ))
-    })?;
-    Ok(LANGS.iter().position(|&l| l == ql).unwrap() as SturyLang)
-}
-
 pub(crate) fn write_options_from_flags(flags: u32) -> WriteOptions {
     let mut wo = WriteOptions::default();
     wo.compact = (flags & STURY_WRITE_COMPACT) != 0;
@@ -86,27 +72,18 @@ pub(crate) fn write_options_from_flags(flags: u32) -> WriteOptions {
     wo
 }
 
-pub(crate) fn resolve_opt_format(fmt: u32) -> Result<Option<FormatId>, FfiError> {
-    if fmt == STURY_FORMAT_UNKNOWN {
-        Ok(None)
-    } else {
-        format_from_c(fmt)
-            .map(Some)
-            .ok_or_else(|| FfiError::invalid_arg(format!("unknown format id {fmt}")))
-    }
-}
-
 pub(crate) fn resolve_format(bytes: &[u8], fmt: u32) -> Result<FormatId, FfiError> {
-    match resolve_opt_format(fmt)? {
-        Some(f) => Ok(f),
-        None => stury::sniff(bytes)
+    if fmt == STURY_FORMAT_UNKNOWN {
+        stury::sniff(bytes)
             .format
-            .ok_or_else(|| FfiError::unsupported("could not detect input format")),
+            .ok_or_else(|| FfiError::unsupported("could not detect input format"))
+    } else {
+        format_from_c(fmt).ok_or_else(|| FfiError::invalid_arg(format!("unknown format id {fmt}")))
     }
 }
 
 /// Serializes a single [`ScalarValue`] as compact UTF-8 JSON bytes.
-pub fn scalar_to_json_bytes(val: &ScalarValue) -> Result<Vec<u8>, FfiError> {
+pub(crate) fn scalar_to_json_bytes(val: &ScalarValue) -> Result<Vec<u8>, FfiError> {
     let mut wo = WriteOptions::default();
     wo.compact = true;
     let (mut writer, mut out) = (make_tree_writer(FormatId::Json, wo)?, Vec::new());
@@ -137,73 +114,23 @@ fn query_err_to_ffi(e: QueryError) -> FfiError {
     }
 }
 
-/// Builds a [`TableSource`] for any format supported by stury, forwarding [`ReadOptions`].
-pub fn table_source_from_bytes_with_options(
-    bytes: &[u8],
-    fmt: FormatId,
-    ro: &ReadOptions,
-) -> Result<Arc<dyn TableSource>, FfiError> {
-    query_table_source_from_bytes(bytes.to_vec(), fmt, ro).map_err(engine_err_to_ffi)
-}
-
-/// Builds a [`TableSource`] for any format supported by stury.
-pub fn table_source_from_bytes(
-    bytes: &[u8],
-    fmt: FormatId,
-) -> Result<Arc<dyn TableSource>, FfiError> {
-    table_source_from_bytes_with_options(bytes, fmt, &ReadOptions::default())
-}
-
-/// Returns `true` for natively columnar/tabular formats.
-pub fn is_tabular_format(fmt: FormatId) -> bool {
-    core_is_tabular_format(fmt)
-}
-
-/// Evaluates JSONPath, XPath, or CSS selectors against `bytes` in `fmt`.
-pub fn eval_nav_scalars(
-    bytes: &[u8],
-    fmt: FormatId,
-    lang: SturyLang,
-    expr: &str,
-) -> Result<Vec<ScalarValue>, FfiError> {
-    let q_lang = lang_from_c(lang)?;
-    if !q_lang.is_nav() {
-        return Err(FfiError::invalid_arg("not a navigation language"));
-    }
-    query_scalars(
-        q_lang,
-        expr,
-        bytes,
-        fmt,
-        &QueryCompileOptions::default(),
-        &QueryEvalOptions::default(),
-        &InlineExecutor,
-        &NeverCancel,
-    )
-    .map_err(query_err_to_ffi)
-}
-
 fn plan_to_arrow_stream(
     plan: BatchStreamPlan,
     tz_table: TimezoneTable,
-) -> Result<(ArrowArrayStream, Option<Arc<AtomicCancelToken>>), FfiError> {
+) -> Result<ArrowArrayStream, FfiError> {
     match plan {
         BatchStreamPlan::Sql(engine, plan) => {
             let cancel = Arc::new(AtomicCancelToken::new());
-            let stream = stream_from_query_plan_with_cancel_with_tz(
-                engine,
-                plan,
-                Arc::clone(&cancel),
-                tz_table,
-            )?;
-            Ok((stream, Some(cancel)))
+            Ok(stream_from_query_plan_with_cancel_with_tz(
+                engine, plan, cancel, tz_table,
+            )?)
         }
         BatchStreamPlan::SqStream(engine, query) => {
             let cancel = Arc::new(AtomicCancelToken::new());
-            let stream = stream_from_sink_producer_with_cancel_with_tz(
+            Ok(stream_from_sink_producer_with_cancel_with_tz(
                 Vec::new(),
                 Vec::new(),
-                Arc::clone(&cancel),
+                cancel,
                 tz_table,
                 move |sink, tok| {
                     engine
@@ -218,134 +145,16 @@ fn plan_to_arrow_stream(
                         .map(|_| ())
                         .map_err(|e| e.to_string())
                 },
-            )?;
-            Ok((stream, Some(cancel)))
+            )?)
         }
         BatchStreamPlan::Batches(names, schema, batches) => {
-            Ok((stream_from_batches(names, schema, batches)?, None))
+            Ok(stream_from_batches(names, schema, batches)?)
         }
     }
 }
 
-/// Evaluates a jq filter against `bytes` in `format` with cooperative cancellation.
-pub fn eval_jq_scalars_cancel(
-    bytes: &[u8],
-    format: FormatId,
-    query_str: &str,
-    cancel: &dyn CancelToken,
-) -> Result<Vec<ScalarValue>, FfiError> {
-    query_scalars(
-        QueryLang::Jq,
-        query_str,
-        bytes,
-        format,
-        &QueryCompileOptions::default(),
-        &QueryEvalOptions::default(),
-        &InlineExecutor,
-        cancel,
-    )
-    .map_err(query_err_to_ffi)
-}
-
-/// Converts [`ScalarValue`]s into a single-column [`ArrowArrayStream`], falling back to JSON UTF-8.
-pub fn scalars_to_single_col_stream(
-    col_name: &str,
-    vals: Vec<ScalarValue>,
-) -> Result<ArrowArrayStream, FfiError> {
-    let (names, schema, batches) =
-        scalars_to_single_col_batches(col_name, vals).map_err(query_err_to_ffi)?;
-    stream_from_batches(names, schema, batches).map_err(FfiError::from)
-}
-
-/// Evaluates any supported query language over `bytes` with cooperative cancellation.
-pub fn query_scalars_cancel(
-    bytes: &[u8],
-    format: Option<FormatId>,
-    lang: SturyLang,
-    query_str: &str,
-    cancel: &dyn CancelToken,
-) -> Result<Vec<ScalarValue>, FfiError> {
-    let q_lang = lang_from_c(lang)?;
-    let fmt = if q_lang == QueryLang::Peg {
-        FormatId::Json
-    } else {
-        format.map_or_else(|| resolve_format(bytes, STURY_FORMAT_UNKNOWN), Ok)?
-    };
-    let mut eval_opts = QueryEvalOptions::default();
-    eval_opts.peg_allow_partial = false;
-    query_scalars(
-        q_lang,
-        query_str,
-        bytes,
-        fmt,
-        &QueryCompileOptions::default(),
-        &eval_opts,
-        &InlineExecutor,
-        cancel,
-    )
-    .map_err(query_err_to_ffi)
-}
-
-/// Evaluates any supported query language over `bytes` into an [`ArrowArrayStream`].
-pub fn query_stream_with_cancel(
-    bytes: &[u8],
-    format: Option<FormatId>,
-    lang: SturyLang,
-    query_str: &str,
-) -> Result<(ArrowArrayStream, Option<Arc<AtomicCancelToken>>), FfiError> {
-    let q_lang = lang_from_c(lang)?;
-    let fmt = if q_lang == QueryLang::Peg {
-        FormatId::Json
-    } else {
-        format.map_or_else(|| resolve_format(bytes, STURY_FORMAT_UNKNOWN), Ok)?
-    };
-    let plan = prepare_bytes_stream(
-        bytes.to_vec(),
-        fmt,
-        q_lang,
-        query_str,
-        &ReadOptions::default(),
-        &QueryEvalOptions::default(),
-        &InlineExecutor,
-        &NeverCancel,
-    )
-    .map_err(query_err_to_ffi)?;
-    plan_to_arrow_stream(plan, TimezoneTable::new())
-}
-
-/// Evaluates `sql`, `sq`, or `jq` over an in-memory batch table into an [`ArrowArrayStream`].
-pub fn query_table_batches_stream_with_tz(
-    names: &[String],
-    schema: &[LogicalType],
-    batches: &[OwnedBatch],
-    expr: &str,
-    lang: &str,
-    tz_table: TimezoneTable,
-) -> Result<(ArrowArrayStream, Option<Arc<AtomicCancelToken>>), FfiError> {
-    let q_lang = match QueryLang::from_name(lang) {
-        Some(l @ (QueryLang::Sql | QueryLang::Sq | QueryLang::Jq)) => l,
-        _ => {
-            return Err(FfiError::invalid_arg(format!(
-                "table query supports `sql`, `sq`, or `jq`, got `{}`",
-                lang.to_ascii_lowercase()
-            )));
-        }
-    };
-    let plan = prepare_table_batches_stream(
-        names,
-        schema,
-        batches,
-        q_lang,
-        expr,
-        &InlineExecutor,
-        &NeverCancel,
-    )
-    .map_err(query_err_to_ffi)?;
-    plan_to_arrow_stream(plan, tz_table)
-}
-
 /// Serializes `(names, schema, batches)` into any supported stury output format.
-pub fn serialize_batches_to_format(
+pub(crate) fn serialize_batches_to_format(
     names: &[String],
     schema: &[LogicalType],
     batches: &[OwnedBatch],
@@ -367,7 +176,13 @@ pub unsafe extern "C" fn stury_validate(data: *const u8, len: usize, fmt: u32) -
     ffi_guard!({
         // SAFETY: Caller guarantees `data` is readable for `len` bytes.
         let bytes = unsafe { req_bytes(data, len, "data")? };
-        stury::validate(bytes, resolve_format(bytes, fmt)?)?;
+        stury::validate(
+            bytes,
+            resolve_format(bytes, fmt)?,
+            &stury::ReadOptions::default(),
+            &stury::host::InlineExecutor,
+            &stury::host::NeverCancel,
+        )?;
         Ok(())
     })
 }
@@ -392,7 +207,15 @@ pub unsafe extern "C" fn stury_convert(
         let from = resolve_format(bytes, from_fmt)?;
         let to = format_from_c(to_fmt)
             .ok_or_else(|| FfiError::invalid_arg(format!("unknown target format id {to_fmt}")))?;
-        let result = stury::convert(bytes, from, to, &write_options_from_flags(flags))?;
+        let (result, _) = stury::convert(
+            bytes,
+            from,
+            to,
+            None,
+            &write_options_from_flags(flags),
+            &stury::host::InlineExecutor,
+            &stury::host::NeverCancel,
+        )?;
         // SAFETY: `out` was validated non-NULL above.
         unsafe { write_out(out, SturyBytes::from_vec(result), "out") }
     })
@@ -459,13 +282,25 @@ pub unsafe extern "C" fn stury_query(
                 req_bytes(data, len, "data")?,
             )
         };
-        let values = query_scalars_cancel(
-            bytes,
-            resolve_opt_format(fmt)?,
-            lang,
+        let q_lang = lang_from_c(lang)?;
+        let format = if q_lang == QueryLang::Peg {
+            FormatId::Json
+        } else {
+            resolve_format(bytes, fmt)?
+        };
+        let mut eval_opts = QueryEvalOptions::default();
+        eval_opts.peg_allow_partial = false;
+        let values = query_scalars(
+            q_lang,
             query_str,
+            bytes,
+            format,
+            &QueryCompileOptions::default(),
+            &eval_opts,
+            &InlineExecutor,
             &NeverCancel,
-        )?;
+        )
+        .map_err(query_err_to_ffi)?;
         let json_bytes = scalar_to_json_bytes(&ScalarValue::List(values))?;
         // SAFETY: `out_json` was validated non-NULL above.
         unsafe { write_out(out_json, SturyBytes::from_vec(json_bytes), "out_json") }
@@ -495,11 +330,55 @@ pub unsafe extern "C" fn stury_query_stream(
                 req_bytes(data, len, "data")?,
             )
         };
-        let (stream, _cancel) =
-            query_stream_with_cancel(bytes, resolve_opt_format(fmt)?, lang, query_str)?;
+        let q_lang = lang_from_c(lang)?;
+        let format = if q_lang == QueryLang::Peg {
+            FormatId::Json
+        } else {
+            resolve_format(bytes, fmt)?
+        };
+        let plan = prepare_bytes_stream(
+            bytes.to_vec(),
+            format,
+            q_lang,
+            query_str,
+            &ReadOptions::default(),
+            &QueryEvalOptions::default(),
+            &InlineExecutor,
+            &NeverCancel,
+        )
+        .map_err(query_err_to_ffi)?;
+        let stream = plan_to_arrow_stream(plan, TimezoneTable::new())?;
         // SAFETY: `out_stream` was validated non-NULL above.
         unsafe { write_out(out_stream, stream, "out_stream") }
     })
+}
+
+/// Imports an Arrow C Data `ArrowSchema` + `ArrowArray` (non-consuming) and serializes to `to`.
+///
+/// # Safety
+/// `schema` and `array` must be valid non-NULL pointers conforming to the Arrow C Data spec.
+pub(crate) unsafe fn serialize_arrow_to_format(
+    schema: *const crate::arrow::ArrowSchema,
+    array: *const crate::arrow::ArrowArray,
+    to: FormatId,
+    opts: WriteOptions,
+) -> Result<Vec<u8>, FfiError> {
+    let mut tz_table = TimezoneTable::new();
+    // SAFETY: Caller guarantees non-NULL `schema` and `array` conform to Arrow C Data spec.
+    let (names, batch) = unsafe { import_batch_with_tz(&*schema, &*array, &mut tz_table)? };
+    let types: Vec<LogicalType> = batch
+        .columns
+        .iter()
+        .map(|c| c.logical_type.clone())
+        .collect();
+    serialize_batches_to_format(
+        &names,
+        &types,
+        std::slice::from_ref(&batch),
+        to,
+        opts,
+        Some(tz_table),
+    )
 }
 
 /// Imports an Arrow C Data `ArrowSchema` + `ArrowArray` (non-consuming) and serializes to `to_fmt`.
@@ -521,22 +400,10 @@ pub unsafe extern "C" fn stury_arrow_to_format(
         }
         let to = format_from_c(to_fmt)
             .ok_or_else(|| FfiError::invalid_arg(format!("unknown target format id {to_fmt}")))?;
-        let mut tz_table = TimezoneTable::new();
-        // SAFETY: Caller guarantees non-NULL `schema` and `array` conform to Arrow C Data spec.
-        let (names, batch) = unsafe { import_batch_with_tz(&*schema, &*array, &mut tz_table)? };
-        let types: Vec<LogicalType> = batch
-            .columns
-            .iter()
-            .map(|c| c.logical_type.clone())
-            .collect();
-        let bytes = serialize_batches_to_format(
-            &names,
-            &types,
-            std::slice::from_ref(&batch),
-            to,
-            write_options_from_flags(flags),
-            Some(tz_table),
-        )?;
+        // SAFETY: `schema` and `array` checked non-NULL above.
+        let bytes = unsafe {
+            serialize_arrow_to_format(schema, array, to, write_options_from_flags(flags))?
+        };
         // SAFETY: `out` was validated non-NULL above.
         unsafe { write_out(out, SturyBytes::from_vec(bytes), "out") }
     })

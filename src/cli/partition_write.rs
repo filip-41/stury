@@ -31,7 +31,7 @@ use super::io::AtomicFileWriter;
 use super::out::{build_write_options_for, make_cli_batch_writer};
 
 /// Maximum simultaneously open partition file writers before LRU flush/commit.
-pub(crate) const MAX_OPEN_PART_WRITERS: usize = 64;
+const MAX_OPEN_PART_WRITERS: usize = 64;
 /// Approximate buffered bytes charged per open partition writer.
 const EST_WRITER_BUF_BYTES: usize = 256 * 1024;
 const DEFAULT_BUDGET_BYTES: usize = 256 * 1024 * 1024;
@@ -476,18 +476,28 @@ impl BatchSink for PartitionBatchSink {
             groups.entry(key).or_default().push(phys_r as u32);
         }
 
-        let data_cols: Vec<_> = self
-            .data_col_indices
-            .iter()
-            .map(|&ci| batch.columns[ci].clone())
-            .collect();
-        for (key, sel_rows) in groups {
+        let mut data_cols: Option<Vec<_>> = Some(
+            self.data_col_indices
+                .iter()
+                .map(|&ci| batch.columns[ci].clone())
+                .collect(),
+        );
+        let group_count = groups.len();
+        for (gi, (key, sel_rows)) in groups.into_iter().enumerate() {
             if cancel::token().is_cancelled() {
                 return Err(EngineError::Cancelled);
             }
             let n = sel_rows.len() as u64;
+            let cols = if gi + 1 == group_count {
+                data_cols.take().expect("data_cols present for last group")
+            } else {
+                data_cols
+                    .as_ref()
+                    .expect("data_cols present for group")
+                    .clone()
+            };
             let sub = VectorBatch {
-                columns: data_cols.clone(),
+                columns: cols,
                 sel: Some(sel_rows),
                 raw_len: batch.raw_len,
                 batch_seq: batch.batch_seq,

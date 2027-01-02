@@ -101,7 +101,7 @@ pub struct AbVerdict {
     pub word: String,
     /// Relative speedup: `(base_ns / cand_ns) - 1.0` (positive = faster, negative = slower).
     pub speedup: f64,
-    /// Relative instruction delta: `(cand_insns / base_ns) - 1.0` when native counters exist.
+    /// Relative instruction delta: `(cand_insns / base_insns) - 1.0` when native counters exist.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub insns_delta: Option<f64>,
     /// Secondary flag: `"insn+"`, `"insn-"`, or `""`.

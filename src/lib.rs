@@ -2,7 +2,7 @@
 //!
 //! `stury` provides:
 //! - **Unified top-level facade** (`stury::*`): `sniff`, `validate`,
-//!   `convert`, `edit`, and `diff` across all enabled formats.
+//!   `convert`, `edit`, and `diff_formats` across all enabled formats.
 //! - **Core data formats (30 total)**: **JSON / NDJSON / JSONC / JSON5 / RFC 7464**
 //!   (`formats::json`), **logfmt / CLF / Combined logs** (`formats::logfmt`), **CSV / TSV**
 //!   (`formats::csv`), **Apache Parquet** (`formats::parquet`, with Page Index, Bloom-filter
@@ -16,7 +16,7 @@
 //! - **Markup, config & spreadsheet formats**: **YAML** (`formats::yaml`), **XML**
 //!   (`formats::xml`), **HTML5** (`formats::html`, with streaming serializer and `ops::html_rewrite`),
 //!   **Markdown** (`formats::markdown`, CommonMark/GFM SIMD core with relational SQL views),
-//!   **TOML 1.0/1.1** (`formats::toml`), **HCL** (`formats::hcl`), **INI** (`formats::ini`),
+//!   **TOML 1.1** (`formats::toml`), **HCL** (`formats::hcl`), **INI** (`formats::ini`),
 //!   **Dotenv** (`formats::dotenv`), **Java `.properties`** (`formats::properties`), **Lua tables**
 //!   (`formats::lua`), and **Excel/ODS workbooks** (`formats::sheet`, streaming reader, formula
 //!   engine, and surgical OOXML/ODS writeback).
@@ -34,7 +34,7 @@
 //!   0%-FP subsumption, structural impact/migration planning, 2-pass MDL inference, and multi-target
 //!   codegen).
 //! - **Typed Rust codecs** (opt-in `derive` & `serde` features): zero-`syn`
-//!   `#[derive(SturyDecode, SturyEncode, SturyModel)]` over [`formats::json::cursor::JsonCursor`]
+//!   `#[derive(SturyDecode, SturyEncode, SturyModel)]` over `formats::json::cursor::JsonCursor`
 //!   and cross-format [`TapeDecode`]/[`TapeEncode`], plus an opt-in zero-DOM `serde` bridge
 //!   (`serde_bridge`, zero `serde` dependency in default builds).
 //! - **Unified Query & Execution Engine** (`ir`, `engine`, `lang`, `ops::query`): SQL (including
@@ -54,12 +54,12 @@
 //! ```
 //! # #[cfg(feature = "fmt-json")]
 //! # {
-//! use stury::formats::json;
+//! use stury::formats::json::{self, ParseOptions};
 //!
 //! let src = br#"{"name": "stury", "values": [1, 2, 3]}"#;
-//! json::validate(src).expect("valid JSON");
+//! json::validate(src, ParseOptions::default()).expect("valid JSON");
 //!
-//! let tape = json::build(src).expect("build tape");
+//! let tape = json::build(src, ParseOptions::default()).expect("build tape");
 //! assert_eq!(tape.container_len(0), Some(2));
 //! assert_eq!(tape.src_bytes(tape.nodes()[1]), Some(b"name".as_slice()));
 //! # }
@@ -75,7 +75,7 @@
 //!
 //! let data = b"name,score\nalice,95\nbob,80\n";
 //! let (schema, batches) =
-//!     read_csv_batches(data, CsvOptions::default(), None, Vec::new(), &InlineExecutor, &NeverCancel)
+//!     read_csv_batches(data, None, CsvOptions::default(), None, Vec::new(), &InlineExecutor, &NeverCancel)
 //!         .expect("scan CSV");
 //! assert_eq!(schema.columns.len(), 2);
 //! assert_eq!(batches.iter().map(|b| b.len()).sum::<usize>(), 2);
@@ -94,7 +94,7 @@
 //! let src = CsvTableSource::from_bytes(b"team,pts\na,10\nb,25\na,15\n".to_vec()).unwrap();
 //! let res = QueryEngine::new()
 //!     .with_primary(Arc::new(src))
-//!     .query_sql_serial("SELECT team, MAX(pts) FROM input GROUP BY team ORDER BY team")
+//!     .query_sql_serial("SELECT team, MAX(pts) FROM _ GROUP BY team ORDER BY team")
 //!     .expect("SQL query");
 //! assert_eq!(
 //!     res.rows(),
@@ -154,7 +154,8 @@
 #[cfg(not(target_endian = "little"))]
 compile_error!("stury requires a little-endian target");
 
-extern crate alloc;
+#[doc(hidden)]
+pub extern crate alloc;
 
 mod api;
 #[cfg(any(
@@ -188,9 +189,7 @@ pub mod serde_bridge;
 
 pub use api::*;
 #[cfg(feature = "fmt-json")]
-pub use formats::json::{
-    SturyDecode, SturyEncode, from_json_slice, from_json_slice_with_options, to_json_vec,
-};
+pub use formats::json::{SturyDecode, SturyEncode, from_json_slice, to_json_vec};
 pub use model::typed_model::{DumpOptions, ProblemReport, SturyModel, TapeDecode, TapeEncode};
 #[cfg(feature = "derive")]
 pub use stury_derive::{SturyDecode, SturyEncode, SturyModel};

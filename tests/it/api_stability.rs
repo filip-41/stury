@@ -13,13 +13,14 @@ use stury::formats::sty::StyError;
 use stury::formats::yaml::YamlSchema;
 use stury::model::cst::{CstLimitError, CstTree};
 use stury::model::write::BinaryFormat;
+use stury::ops::query::{DocTableSource, FileMetaMode, FileMetaTableSource};
 use stury::ops::store::{
     DbEngine, Durability, EngineState, IndexKind, OptimisticTx, ReadTx, WriteTx,
 };
 use stury::{
     EditError, EditSession, Error, ErrorKind, FactsPolicy, FormatId, MergeResult, OutlineReport,
     PathStyle, ProtoReadOptions, QueryEngine, ReadOptions, SchemaDialect, SchemaDoc, WriteOptions,
-    convert, diff, edit, format, merge, parse_a1, patch, sniff, validate,
+    convert, diff_formats, edit, merge, parse_a1, patch, sniff, validate,
 };
 
 fn assert_handle_bounds<T: 'static + Send + Sync>() {}
@@ -47,25 +48,45 @@ fn public_handles_are_static_send_sync() {
     assert_handle_bounds::<AvroError>();
     assert_handle_bounds::<SheetError>();
     assert_handle_bounds::<StyError>();
+    assert_handle_bounds::<FileMetaMode>();
+    assert_handle_bounds::<FileMetaTableSource>();
+    assert_handle_bounds::<DocTableSource>();
 }
 
 #[test]
 fn crate_root_facade_contract_smoke() {
     let input = br#"{"a":1,"b":2}"#;
     assert_eq!(sniff(input).format, Some(FormatId::Json));
-    validate(input, FormatId::Json).expect("validate");
+    validate(
+        input,
+        FormatId::Json,
+        &ReadOptions::default(),
+        &stury::host::InlineExecutor,
+        &stury::host::NeverCancel,
+    )
+    .expect("validate");
 
-    let mut wo = WriteOptions::default();
-    wo.compact = true;
-    wo.sort_keys = true;
-    let formatted = format(input, FormatId::Json, &wo).expect("format");
-    assert_eq!(formatted, b"{\"a\":1,\"b\":2}\n");
-
-    let converted = convert(
+    let wo = crate::common::sorted_compact_write_opts();
+    let (formatted, _) = convert(
         input,
         FormatId::Json,
         FormatId::Json,
+        None,
+        &wo,
+        &stury::host::InlineExecutor,
+        &stury::host::NeverCancel,
+    )
+    .expect("format");
+    assert_eq!(formatted, b"{\"a\":1,\"b\":2}\n");
+
+    let (converted, _) = convert(
+        input,
+        FormatId::Json,
+        FormatId::Json,
+        None,
         &WriteOptions::default(),
+        &stury::host::InlineExecutor,
+        &stury::host::NeverCancel,
     )
     .expect("convert");
     assert!(converted.contains(&b'1'));
@@ -79,8 +100,9 @@ fn crate_root_facade_contract_smoke() {
     let edited = sess.commit(stury::EditOptions::default()).expect("commit");
     assert!(String::from_utf8(edited.bytes).unwrap().contains("10"));
 
-    let d = diff(
+    let d = diff_formats(
         input,
+        FormatId::Json,
         br#"{"a":1,"b":3}"#,
         FormatId::Json,
         &stury::DiffOptions::default(),
@@ -125,6 +147,7 @@ fn non_exhaustive_and_proto_read_options_contract() {
         du: Durability,
         es: EngineState,
         ik: IndexKind,
+        fmm: FileMetaMode,
     ) {
         match cl {
             CstLimitError::SourceTooLarge
@@ -204,6 +227,16 @@ fn non_exhaustive_and_proto_read_options_contract() {
             IndexKind::Unique | IndexKind::Secondary | IndexKind::Search => {}
             _ => {}
         }
+        match fmm {
+            FileMetaMode::None
+            | FileMetaMode::Attach {
+                show_file: _,
+                show_format: _,
+                meta_first: _,
+                ..
+            } => {}
+            _ => {}
+        }
     }
 
     check_non_exhaustive(
@@ -218,12 +251,13 @@ fn non_exhaustive_and_proto_read_options_contract() {
         Durability::Immediate,
         EngineState::Ready,
         IndexKind::Secondary,
+        FileMetaMode::attach(true, false, true),
     );
 
     // ProtoReadOptions attaches a pre-parsed ProtoSchema via public method without leaking
     // hidden CachedProtoSchema.
     let schema_src = "syntax = \"proto3\"; message Ping { string msg = 1; }";
-    let parsed = Arc::new(parse_proto(schema_src).expect("parse proto"));
+    let parsed = Arc::new(parse_proto(schema_src, None).expect("parse proto"));
     let mut po = ProtoReadOptions::default();
     po.schema = schema_src.to_string();
     po.message = Some("Ping".to_string());

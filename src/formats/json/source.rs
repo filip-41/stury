@@ -367,9 +367,9 @@ impl<'a> SlabGuard<'a> {
                 if total > len {
                     a.release(total - len);
                 }
-                Arc::new(TrackedBuf::with_budget(buf, len, Arc::clone(a)))
+                Arc::new(TrackedBuf::new(buf, Some((len, Arc::clone(a)))))
             }
-            None => Arc::new(TrackedBuf::new(buf)),
+            None => Arc::new(TrackedBuf::new(buf, None)),
         }
     }
 }
@@ -429,7 +429,7 @@ impl NdjsonReadAtSource {
         let shared_buf = if budget.is_none() {
             shared_bytes
                 .as_ref()
-                .map(|arc| Arc::new(TrackedBuf::from_shared(Arc::clone(arc))))
+                .map(|arc| Arc::new(TrackedBuf::from_shared(Arc::clone(arc), None)))
         } else {
             None
         };
@@ -635,10 +635,9 @@ impl NdjsonReadAtSource {
                             "NDJSON chunk OOM",
                         ));
                     }
-                    Arc::new(TrackedBuf::from_shared_with_budget(
+                    Arc::new(TrackedBuf::from_shared(
                         Arc::clone(full_arc),
-                        len,
-                        Arc::clone(acct),
+                        Some((len, Arc::clone(acct))),
                     ))
                 } else {
                     Arc::clone(
@@ -788,7 +787,7 @@ mod tests {
     }
 
     fn plan_last(cols: &[(&[&str], ColSpec)]) -> ProjectionPlan {
-        ProjectionPlan::compile(cols, Duplicates::Last, NumericDriftMode::Sql3vl).unwrap()
+        ProjectionPlan::compile(cols, Duplicates::Last, NumericDriftMode::Sql3vl, None).unwrap()
     }
 
     fn drain_morsels<M>(
@@ -915,17 +914,17 @@ mod tests {
     }
 
     fn run_ndjson_plan(plan: &ProjectionPlan, rows: &[&[u8]]) -> VectorBatch<'static> {
-        use crate::formats::json::{ParseOptions, parse_with_options};
+        use crate::formats::json::{ParseOptions, parse};
         use crate::model::columnar::ColumnarProjectSink;
         let mut batch = VectorBatch::new_with_schema(plan.schema(), rows.len());
         let mut state = ColumnarProjectState::new(plan);
         for &rec in rows {
             let mut sink =
                 ColumnarProjectSink::new(plan, &mut batch, &mut state, rec, None, None, 0);
-            parse_with_options(rec, &mut sink, ParseOptions::default()).expect("valid json row");
+            parse(rec, &mut sink, ParseOptions::default()).expect("valid json row");
         }
         state.finish_batch(&mut batch, None).expect("finish batch");
-        batch.into_owned()
+        batch.into_owned(None).unwrap()
     }
 
     #[test]
@@ -1002,6 +1001,7 @@ mod tests {
             &[(&["meta"], ColSpec::Dynamic)],
             Duplicates::First,
             NumericDriftMode::StrictExact,
+            None,
         )
         .unwrap();
         let uniform_batch = run_ndjson_plan(

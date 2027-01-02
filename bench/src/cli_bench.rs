@@ -259,13 +259,8 @@ fn suite_scale(s: &mut Suite<'_>, dir: &Path) -> Result<(), String> {
             ));
         }
     }
-    let (csv2m_s, pq10m_s, d500i_s, d500s_s, d6s_s) = (
-        p(&csv2m),
-        p(&pq10m),
-        p(&d500i),
-        p(&d500s),
-        p(&d6s),
-    );
+    let (csv2m_s, pq10m_s, d500i_s, d500s_s, d6s_s) =
+        (p(&csv2m), p(&pq10m), p(&d500i), p(&d500s), p(&d6s));
     let (csv2m_len, pq10m_len) = (file_len(&csv2m)?, file_len(&pq10m)?);
 
     s.run(
@@ -454,7 +449,7 @@ fn suite_json(s: &mut Suite<'_>, dir: &Path) -> Result<(), String> {
 
     let jq_sum = "reduce inputs as $r (0; if $r.status == 503 then . + $r.bytes else . end)";
     s.run("ndjson_filter_sum", "NDJSON filtered SUM(bytes) WHERE status=503 over 20k records", ndjson_len, FirstInt, |c| {
-        c.sql("SELECT SUM(bytes) FROM input WHERE status = 503", &ndjson_s)
+        c.sql("SELECT SUM(bytes) FROM _ WHERE status = 503", &ndjson_s)
             .stury("stury-jq", &["--jq", "-n", jq_sum, &ndjson_s])
             .peer("jq", &["-n", jq_sum, &ndjson_s])
             .peer("jaq", &["-n", jq_sum, &ndjson_s])
@@ -478,7 +473,7 @@ fn suite_tabular(s: &mut Suite<'_>, dir: &Path) -> Result<(), String> {
         csv_len,
         FirstInt,
         |c| {
-            c.sql_both("SELECT COUNT(*) FROM input", &csv_s)
+            c.sql_both("SELECT COUNT(*) FROM _", &csv_s)
                 .duckdb(
                     true,
                     format!("SELECT COUNT(*) FROM read_csv_auto('{}')", sql_esc(&csv_p)),
@@ -488,7 +483,7 @@ fn suite_tabular(s: &mut Suite<'_>, dir: &Path) -> Result<(), String> {
         },
     )?;
 
-    let q_score = "SELECT dept, SUM(score) AS s FROM input GROUP BY dept ORDER BY dept";
+    let q_score = "SELECT dept, SUM(score) AS s FROM _ GROUP BY dept ORDER BY dept";
     s.run("csv_groupby_sum_50k", "CSV GROUP BY dept SUM(score) over 50,000 rows", csv_len, SortedTableHash, |c| {
         c.sql_both(q_score, &csv_s)
             .duckdb(false, format!("SELECT dept, CAST(SUM(score) AS BIGINT) AS s FROM read_csv_auto('{}') GROUP BY dept ORDER BY dept", sql_esc(&csv_p)))
@@ -502,12 +497,12 @@ fn suite_tabular(s: &mut Suite<'_>, dir: &Path) -> Result<(), String> {
 
     let dim_arg = format!("dim={dim_s}");
     s.run("parquet_join_dim", "Parquet x CSV Hash Join + GROUP BY (50k x 8)", pq_len, SortedTableHash, |c| {
-        c.sql_with(&dim_arg, "SELECT i.dept, SUM(i.score) AS s, MAX(d.budget) AS b FROM input i JOIN dim d ON i.dept = d.dept GROUP BY i.dept ORDER BY i.dept", &pq_s)
+        c.sql_with(&dim_arg, "SELECT i.dept, SUM(i.score) AS s, MAX(d.budget) AS b FROM _ i JOIN dim d ON i.dept = d.dept GROUP BY i.dept ORDER BY i.dept", &pq_s)
             .duckdb(false, format!("SELECT i.dept, CAST(SUM(i.score) AS BIGINT) AS s, MAX(d.budget) AS b FROM read_parquet('{}') i JOIN read_csv_auto('{}') d ON i.dept = d.dept GROUP BY i.dept ORDER BY i.dept", sql_esc(&pq_p), sql_esc(&dim_p)))
     })?;
 
     s.run("parquet_window_top10", "Parquet Window ROW_NUMBER() top-10 per dept", pq_len, FirstInt, |c| {
-        c.sql("SELECT COUNT(*) FROM (SELECT id, ROW_NUMBER() OVER (PARTITION BY dept ORDER BY score DESC, id ASC) AS rn FROM input WHERE score > 900) t WHERE rn <= 10", &pq_s)
+        c.sql("SELECT COUNT(*) FROM (SELECT id, ROW_NUMBER() OVER (PARTITION BY dept ORDER BY score DESC, id ASC) AS rn FROM _ WHERE score > 900) t WHERE rn <= 10", &pq_s)
             .duckdb(true, format!("SELECT COUNT(*) FROM (SELECT id, ROW_NUMBER() OVER (PARTITION BY dept ORDER BY score DESC, id ASC) AS rn FROM read_parquet('{}') WHERE score > 900) t WHERE rn <= 10", sql_esc(&pq_p)))
     })?;
 
@@ -517,7 +512,7 @@ fn suite_tabular(s: &mut Suite<'_>, dir: &Path) -> Result<(), String> {
         tsv_len,
         FirstInt,
         |c| {
-            c.sql("SELECT COUNT(*) FROM input WHERE score > 900", &tsv_s)
+            c.sql("SELECT COUNT(*) FROM _ WHERE score > 900", &tsv_s)
                 .duckdb(
                     true,
                     format!(
@@ -539,7 +534,7 @@ fn suite_tabular(s: &mut Suite<'_>, dir: &Path) -> Result<(), String> {
     let dim_pq_p = dir.join("dim_dept.parquet");
     let (csv_500k_s, pq_500k_s, dim_pq_s) = (p(&csv_500k_p), p(&pq_500k_p), p(&dim_pq_p));
     let (csv_500k_len, pq_500k_len) = (file_len(&csv_500k_p)?, file_len(&pq_500k_p)?);
-    let q_amt = "SELECT dept, SUM(amount) AS s FROM input GROUP BY dept ORDER BY dept";
+    let q_amt = "SELECT dept, SUM(amount) AS s FROM _ GROUP BY dept ORDER BY dept";
 
     s.run("csv_groupby_sum_500k", "CSV GROUP BY dept SUM(amount) over 500,000 rows (~36 MiB)", csv_500k_len, SortedTableRoundedHash, |c| {
         c.sql_both(q_amt, &csv_500k_s)
@@ -554,7 +549,7 @@ fn suite_tabular(s: &mut Suite<'_>, dir: &Path) -> Result<(), String> {
 
     let dim_pq_arg = format!("dim={dim_pq_s}");
     s.run("parquet_join_500k", "Parquet x Parquet Hash Join + GROUP BY SUM(amount) (500k x 8)", pq_500k_len, SortedTableRoundedHash, |c| {
-        c.sql_with(&dim_pq_arg, "SELECT i.dept, SUM(i.amount) AS s, MAX(d.budget) AS b FROM input i JOIN dim d ON i.dept = d.dept GROUP BY i.dept ORDER BY i.dept", &pq_500k_s)
+        c.sql_with(&dim_pq_arg, "SELECT i.dept, SUM(i.amount) AS s, MAX(d.budget) AS b FROM _ i JOIN dim d ON i.dept = d.dept GROUP BY i.dept ORDER BY i.dept", &pq_500k_s)
             .duckdb(false, format!("SELECT i.dept, SUM(i.amount) AS s, MAX(d.budget) AS b FROM read_parquet('{}') i JOIN read_parquet('{}') d ON i.dept = d.dept GROUP BY i.dept ORDER BY i.dept", sql_esc(&pq_500k_p), sql_esc(&dim_pq_p)))
     })?;
 
@@ -567,7 +562,7 @@ fn suite_tabular(s: &mut Suite<'_>, dir: &Path) -> Result<(), String> {
         FirstInt,
         |c| {
             c.sql(
-                "SELECT COUNT(*) FROM input WHERE meta.score >= 500",
+                "SELECT COUNT(*) FROM _ WHERE meta.score >= 500",
                 &nested_pq_s,
             )
             .duckdb(
@@ -580,7 +575,7 @@ fn suite_tabular(s: &mut Suite<'_>, dir: &Path) -> Result<(), String> {
         },
     )?;
 
-    let q_plain = "SELECT dept, SUM(score) FROM input GROUP BY dept ORDER BY dept";
+    let q_plain = "SELECT dept, SUM(score) FROM _ GROUP BY dept ORDER BY dept";
     for (id, file, desc) in [
         (
             "orc_groupby_50k",
@@ -638,7 +633,7 @@ fn suite_tabular(s: &mut Suite<'_>, dir: &Path) -> Result<(), String> {
                     "--from",
                     "logfmt",
                     "--sql",
-                    "SELECT COUNT(*) FROM input WHERE status >= 500",
+                    "SELECT COUNT(*) FROM _ WHERE status >= 500",
                     &lf_s,
                 ],
             )

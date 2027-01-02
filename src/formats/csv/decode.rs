@@ -104,9 +104,9 @@ impl WorkerChunkSlab {
         let data = core::mem::take(buf);
         let tracked = match (total_res > 0, budget) {
             (true, Some(acct)) => {
-                Arc::new(TrackedBuf::with_budget(data, total_res, Arc::clone(acct)))
+                Arc::new(TrackedBuf::new(data, Some((total_res, Arc::clone(acct)))))
             }
-            _ => Arc::new(TrackedBuf::new(data)),
+            _ => Arc::new(TrackedBuf::new(data, None)),
         };
         *self = Self::Shared(tracked);
         Ok(true)
@@ -780,36 +780,33 @@ impl CsvScanPlan {
         state: &mut CsvWorkerState,
         out: &mut VectorBatch<'_>,
     ) -> bool {
-        if !deferred_dyn_indices.is_empty()
-            && let Some(dfs) = state
-                .dyn_cache
-                .filters()
-                .map(<[Arc<DynamicFilter>]>::to_vec)
-        {
-            let gates = state.dyn_cache.gates_mut();
-            if gates.len() != dfs.len() {
-                gates.resize(dfs.len(), SelectivityGate::new());
-            }
-            for &di in deferred_dyn_indices {
-                let df = &dfs[di];
-                if df.is_always_false() {
-                    return false;
+        if !deferred_dyn_indices.is_empty() {
+            let (dfs_opt, gates) = state.dyn_cache.filters_and_gates_mut();
+            if let Some(dfs) = dfs_opt {
+                if gates.len() != dfs.len() {
+                    gates.resize(dfs.len(), SelectivityGate::new());
                 }
-                if let Some(col) = out.columns.get(df.col()) {
-                    df.eval_column(
-                        col,
-                        out.sel.as_deref(),
-                        out.raw_len,
-                        &mut state.sel_b,
-                        Some(&mut gates[di]),
-                    );
-                    if state.sel_b.is_empty() {
+                for &di in deferred_dyn_indices {
+                    let df = &dfs[di];
+                    if df.is_always_false() {
                         return false;
                     }
-                    out.sel = Some(state.sel_b.clone());
+                    if let Some(col) = out.columns.get(df.col()) {
+                        df.eval_column(
+                            col,
+                            out.sel.as_deref(),
+                            out.raw_len,
+                            &mut state.sel_b,
+                            Some(&mut gates[di]),
+                        );
+                        if state.sel_b.is_empty() {
+                            return false;
+                        }
+                        out.sel = Some(state.sel_b.clone());
+                    }
                 }
+                out.compact();
             }
-            out.compact();
         }
         if let Some(pred) = state.dyn_cache.predicate() {
             pred.apply_to_batch(out, &mut state.sel_b);
@@ -1486,13 +1483,13 @@ fn finalize_string_buffers<'out>(
     if !col_unescape.is_empty() {
         let owned = core::mem::take(col_unescape);
         let reserved = unescape_budget.take_reserved();
-        let bk =
-            match (reserved > 0, col_src.budget) {
-                (true, Some(acct)) => BufferBacking::from_tracked(Arc::new(
-                    TrackedBuf::with_budget(owned, reserved, Arc::clone(acct)),
-                )),
-                _ => BufferBacking::from_vec(owned),
-            };
+        let bk = match (reserved > 0, col_src.budget) {
+            (true, Some(acct)) => BufferBacking::from_tracked(Arc::new(TrackedBuf::new(
+                owned,
+                Some((reserved, Arc::clone(acct))),
+            ))),
+            _ => BufferBacking::from_vec(owned, None).unwrap(),
+        };
         let bidx = buffers.push(bk);
         let slice = buffers.as_slice()[bidx as usize].as_slice();
         for &(dst_idx, off, len) in owned_cells {

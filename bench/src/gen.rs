@@ -134,7 +134,9 @@ pub fn materialize_scale_fixtures(fixtures_dir: &Path, force: bool) -> Result<()
     let scale_dir = fixtures_dir.join("scale");
     fs::create_dir_all(&scale_dir).map_err(|e| format!("mkdir {}: {e}", scale_dir.display()))?;
     const REGIONS: &[&str] = &["na", "eu", "apac", "latam", "mea", "anz"];
-    const CATS: &[&str] = &["books", "tech", "home", "food", "wear", "toys", "sport", "auto"];
+    const CATS: &[&str] = &[
+        "books", "tech", "home", "food", "wear", "toys", "sport", "auto",
+    ];
 
     let write_pq = |path: &Path,
                     names: &[&str],
@@ -142,7 +144,7 @@ pub fn materialize_scale_fixtures(fixtures_dir: &Path, force: bool) -> Result<()
                     batches: &[VectorBatch<'static>]|
      -> Result<(), String> {
         let mut out = Vec::new();
-        let mut pw = ParquetBatchWriter::with_options(ParquetWriteOptions {
+        let mut pw = ParquetBatchWriter::new(ParquetWriteOptions {
             compression: CompressionCodec::Snappy,
             ..ParquetWriteOptions::default()
         })
@@ -175,7 +177,7 @@ pub fn materialize_scale_fixtures(fixtures_dir: &Path, force: bool) -> Result<()
         }
         let mut buffers = BufferBackingList::new();
         if has_outline {
-            let _ = buffers.push(BufferBacking::from_vec(backing));
+            let _ = buffers.push(BufferBacking::from_vec(backing, None).unwrap());
         }
         ColumnVector::new(LogicalType::Utf8, ColumnData::StringView { views, buffers })
     };
@@ -183,7 +185,10 @@ pub fn materialize_scale_fixtures(fixtures_dir: &Path, force: bool) -> Result<()
     // 1. table_2m.csv
     let csv_path = scale_dir.join("table_2m.csv");
     if force || !csv_path.exists() {
-        eprintln!("[scale] generating {} (2,000,000 rows)...", csv_path.display());
+        eprintln!(
+            "[scale] generating {} (2,000,000 rows)...",
+            csv_path.display()
+        );
         let f = fs::File::create(&csv_path).map_err(|e| format!("create csv: {e}"))?;
         let mut w = BufWriter::with_capacity(1 << 20, f);
         writeln!(w, "id,region,cat,amount").map_err(|e| e.to_string())?;
@@ -267,9 +272,12 @@ pub fn materialize_scale_fixtures(fixtures_dir: &Path, force: bool) -> Result<()
     // 4. table_10m.parquet (streamed row-group batches of 100k rows)
     let pq10_path = scale_dir.join("table_10m.parquet");
     if force || !pq10_path.exists() {
-        eprintln!("[scale] generating {} (10,000,000 rows)...", pq10_path.display());
+        eprintln!(
+            "[scale] generating {} (10,000,000 rows)...",
+            pq10_path.display()
+        );
         let mut out = Vec::new();
-        let mut pw = ParquetBatchWriter::with_options(ParquetWriteOptions {
+        let mut pw = ParquetBatchWriter::new(ParquetWriteOptions {
             compression: CompressionCodec::Snappy,
             ..ParquetWriteOptions::default()
         })
@@ -525,11 +533,23 @@ fn build_all_generated() -> Result<BTreeMap<String, Vec<u8>>, String> {
 
     // 2. Binary formats: CBOR & MessagePack derived deterministically from compact structured JSON
     let bin_json = gen_logs_json(4_000);
-    let bin_tape = json::build(&bin_json).map_err(|e| format!("json build for binary: {e}"))?;
-    let logs_cbor =
-        cbor::to_bytes(&bin_tape, None, true).map_err(|e| format!("cbor encode: {e}"))?;
-    let logs_msgpack =
-        msgpack::to_bytes(&bin_tape, None).map_err(|e| format!("msgpack encode: {e}"))?;
+    let bin_tape = json::build(&bin_json, stury::formats::json::ParseOptions::default())
+        .map_err(|e| format!("json build for binary: {e}"))?;
+    let logs_cbor = cbor::to_bytes(
+        &bin_tape,
+        None,
+        stury::formats::cbor::CborWriteOptions {
+            deterministic: true,
+            ..Default::default()
+        },
+    )
+    .map_err(|e| format!("cbor encode: {e}"))?;
+    let logs_msgpack = msgpack::to_bytes(
+        &bin_tape,
+        None,
+        stury::formats::msgpack::MsgPackWriteOptions::default(),
+    )
+    .map_err(|e| format!("msgpack encode: {e}"))?;
 
     files.insert("logs.json".into(), logs_json);
     files.insert("logs.ndjson".into(), logs_ndjson);
@@ -547,6 +567,7 @@ fn build_all_generated() -> Result<BTreeMap<String, Vec<u8>>, String> {
 
     let (csv_schema, csv_batches) = read_csv_batches(
         &table_csv,
+        None,
         CsvOptions::default(),
         None,
         Vec::new(),
@@ -598,8 +619,17 @@ fn build_all_generated() -> Result<BTreeMap<String, Vec<u8>>, String> {
     ] {
         files.insert(
             name.into(),
-            stury::convert(&sheet_csv, FormatId::Csv, to, &WriteOptions::default())
-                .map_err(|e| format!("{label} write: {e}"))?,
+            stury::convert(
+                &sheet_csv,
+                FormatId::Csv,
+                to,
+                None,
+                &WriteOptions::default(),
+                &InlineExecutor,
+                &NeverCancel,
+            )
+            .map(|(b, _)| b)
+            .map_err(|e| format!("{label} write: {e}"))?,
         );
     }
 
@@ -673,18 +703,24 @@ fn build_all_generated() -> Result<BTreeMap<String, Vec<u8>>, String> {
     let service_proto = gen_service_proto();
     let logs_pb = gen_logs_pb(&service_proto, 4_000)?;
     let table_csv_ref = files.get("table.csv").expect("table.csv");
-    let table_avro = stury::convert(
+    let (table_avro, _) = stury::convert(
         table_csv_ref,
         FormatId::Csv,
         FormatId::Avro,
+        None,
         &WriteOptions::default(),
+        &InlineExecutor,
+        &NeverCancel,
     )
     .map_err(|e| format!("avro write: {e}"))?;
-    let table_orc = stury::convert(
+    let (table_orc, _) = stury::convert(
         table_csv_ref,
         FormatId::Csv,
         FormatId::Orc,
+        None,
         &WriteOptions::default(),
+        &InlineExecutor,
+        &NeverCancel,
     )
     .map_err(|e| format!("orc write: {e}"))?;
     let table_sqlite = gen_table_sqlite(table_csv_ref)?;
@@ -713,8 +749,7 @@ fn write_parquet_with_opts<'a>(
     label: &str,
 ) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
-    let mut w =
-        ParquetBatchWriter::with_options(opts).map_err(|e| format!("{label} writer: {e}"))?;
+    let mut w = ParquetBatchWriter::new(opts).map_err(|e| format!("{label} writer: {e}"))?;
     w.begin(col_names, logical_types, &mut out)
         .map_err(|e| format!("{label} begin: {e}"))?;
     for b in batches {
@@ -750,10 +785,7 @@ fn write_arrow_ipc<'a>(
     label: &str,
 ) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
-    let mut w = ArrowBatchWriter::new(ArrowWriteOptions {
-        use_string_view: false,
-        ..ArrowWriteOptions::default()
-    });
+    let mut w = ArrowBatchWriter::new(ArrowWriteOptions::default());
     w.begin(names, types, &mut out)
         .map_err(|e| format!("arrow begin {label}: {e}"))?;
     for b in batches {
@@ -768,6 +800,7 @@ fn write_arrow_ipc<'a>(
 fn csv_to_parquet_snappy(csv_bytes: &[u8]) -> Result<Vec<u8>, String> {
     let (schema, batches) = read_csv_batches(
         csv_bytes,
+        None,
         CsvOptions::default(),
         None,
         Vec::new(),
@@ -913,12 +946,18 @@ fn gen_config_textproto(count: usize) -> Vec<u8> {
 fn gen_logs_pb(proto_src: &[u8], count: usize) -> Result<Vec<u8>, String> {
     let proto_str =
         std::str::from_utf8(proto_src).map_err(|e| format!("service.proto utf8: {e}"))?;
-    let schema = stury::formats::protobuf::parse_proto(proto_str)
+    let schema = stury::formats::protobuf::parse_proto(proto_str, None)
         .map_err(|e| format!("parse service.proto: {e}"))?;
     let json_bytes = gen_logs_json(count);
-    let tape = json::build(&json_bytes).map_err(|e| format!("parse logs json for pb: {e}"))?;
-    stury::formats::protobuf::encode_wire_typed(&tape, &schema, "bench.LogBatch")
-        .map_err(|e| format!("encode logs.pb: {e}"))
+    let tape = json::build(&json_bytes, stury::formats::json::ParseOptions::default())
+        .map_err(|e| format!("parse logs json for pb: {e}"))?;
+    stury::formats::protobuf::encode_wire_typed(
+        &tape,
+        &schema,
+        "bench.LogBatch",
+        stury::formats::protobuf::ProtobufOptions::default(),
+    )
+    .map_err(|e| format!("encode logs.pb: {e}"))
 }
 
 fn gen_table_sqlite(csv_bytes: &[u8]) -> Result<Vec<u8>, String> {
@@ -1435,7 +1474,7 @@ pub(crate) fn make_utf8_col(vals: &[&str]) -> ColumnVector<'static> {
     let buffers = if raw.is_empty() {
         BufferBackingList::Empty
     } else {
-        BufferBackingList::One(BufferBacking::from_vec(raw))
+        BufferBackingList::One(BufferBacking::from_vec(raw, None).unwrap())
     };
     ColumnVector::new(LogicalType::Utf8, ColumnData::StringView { views, buffers })
 }

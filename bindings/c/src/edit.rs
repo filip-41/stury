@@ -4,16 +4,17 @@ use std::ffi::c_char;
 use std::sync::atomic::AtomicBool;
 
 use stury::engine::vm::JqRunConfig;
-use stury::ops::diff::{apply_patch_to_session, diff_scalars};
-pub use stury::ops::edit::{OwnedStep, as_edit_steps};
+use stury::ops::diff::{DiffValue, PatchOptions, apply_patch_to_session, diff_values};
 use stury::ops::query::{QueryEngine, SqRunOptions};
 use stury::{
     DiffOptions, EditOptions, EditSession, EditStep, EditTarget, InsertSpec, Position, ValueSpec,
 };
 
 use crate::bytes::{SturyBytes, check_out_ptr, opt_str, req_bytes, req_str, write_out};
-use crate::error::{FfiError, STURY_ERR_EDIT, STURY_ERR_SYNTAX, SturyErr};
-use crate::ops::{resolve_format, write_options_from_flags};
+use crate::error::{FfiError, STURY_ERR_EDIT, SturyErr};
+use crate::ops::{
+    STURY_LANG_JQ, STURY_LANG_SQ, SturyLang, resolve_format, write_options_from_flags,
+};
 use crate::{STURY_FORMAT_UNKNOWN, ffi_free_fn, ffi_guard, format_from_c, impl_poisonable};
 
 /// Commit flags for [`stury_edit_commit`].
@@ -29,35 +30,22 @@ pub struct SturyEdit {
 
 impl_poisonable!(SturyEdit);
 
-pub fn parse_json_pointer(ptr_str: &str) -> Result<Vec<OwnedStep>, FfiError> {
-    stury::ops::edit::parse_json_pointer(ptr_str)
-        .map_err(|_| FfiError::invalid_arg(format!("invalid RFC 6901 JSON Pointer `{ptr_str}`")))
-}
-
 /// Parses a single RFC 8259 JSON value byte slice into a [`ValueSpec`].
 fn parse_json_value_spec(json_bytes: &[u8]) -> Result<ValueSpec, FfiError> {
-    let tape = stury::formats::json::build(json_bytes)
-        .map_err(|e| FfiError::new(STURY_ERR_SYNTAX, format!("invalid JSON value: {e}")))?;
-    Ok(ValueSpec::from_scalar(&tape.to_scalar(0)))
-}
-
-/// Runs an edit operation along already-parsed RFC 6901 JSON Pointer steps, retrying with numeric
-/// segments treated as string object keys (e.g. `{"0": {}}` via `"/0"`) if the index-typed path fails.
-pub fn with_owned_pointer_retry<T>(
-    owned: &[OwnedStep],
-    op: impl FnMut(&[EditStep<'_>]) -> Result<T, stury::EditError>,
-) -> Result<T, FfiError> {
-    stury::ops::edit::with_owned_pointer_retry(owned, op).map_err(FfiError::from)
+    Ok(ValueSpec::from_scalar(&crate::db::parse_json_scalar(
+        json_bytes,
+    )?))
 }
 
 /// Runs an edit operation along an RFC 6901 JSON Pointer, retrying with numeric segments treated
 /// as string object keys (e.g. `{"0": {}}` via `"/0"`) if the index-typed path fails.
-pub fn with_pointer_retry<T>(
+fn with_pointer_retry<T>(
     ptr_str: &str,
     op: impl FnMut(&[EditStep<'_>]) -> Result<T, stury::EditError>,
 ) -> Result<T, FfiError> {
-    let owned = parse_json_pointer(ptr_str)?;
-    with_owned_pointer_retry(&owned, op)
+    let owned = stury::ops::edit::parse_json_pointer(ptr_str)
+        .map_err(|_| FfiError::invalid_arg(format!("invalid RFC 6901 JSON Pointer `{ptr_str}`")))?;
+    stury::ops::edit::with_owned_pointer_retry(&owned, op).map_err(FfiError::from)
 }
 
 /// Opens a lossless byte-preserving CST edit session over `data[..len]` in `fmt`.
@@ -224,42 +212,70 @@ ffi_free_fn!(
     SturyEdit
 );
 
-macro_rules! edit_expr_fns {
-    ($($f:ident => |$e:ident, $s:ident| $b:expr;)*) => {$(
-        /// # Safety
-        /// `edit` and `expr[..expr_len]` must be valid pointers.
-        #[unsafe(no_mangle)]
-        pub unsafe extern "C" fn $f(edit: *mut SturyEdit, expr: *const c_char, expr_len: usize) -> SturyErr {
-            ffi_guard!(mut edit, |$e| {
-                // SAFETY: Caller guarantees `expr[..expr_len]` is readable.
-                let $s = unsafe { req_str(expr, expr_len, "expr")? };
-                $b
-            })
+/// Applies a `jq` (`STURY_LANG_JQ`) or `sq` (`STURY_LANG_SQ`) update expression to `edit`.
+///
+/// # Safety
+/// `edit` and `expr[..expr_len]` must be valid pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn stury_edit_apply(
+    edit: *mut SturyEdit,
+    lang: SturyLang,
+    expr: *const c_char,
+    expr_len: usize,
+) -> SturyErr {
+    ffi_guard!(mut edit, |e| {
+        // SAFETY: Caller guarantees `expr[..expr_len]` is readable.
+        let expr_str = unsafe { req_str(expr, expr_len, "expr")? };
+        match lang {
+            STURY_LANG_JQ => {
+                let old_val = {
+                    let (tape, _, _) = e.session.project_tape()?;
+                    tape.to_scalar(0)
+                };
+                let eng = QueryEngine::new();
+                let c = eng
+                    .compile_jq(expr_str, &stury::lang::jq::JqCompileOptions::default())
+                    .map_err(|er| FfiError::syntax(er.to_string()))?;
+                let res = eng.eval_jq_scalar(&c, &old_val, JqRunConfig::default(), None, None);
+                if let Some(err) = res.error {
+                    return Err(FfiError::query(err.to_string()));
+                }
+                if res.values.len() != 1 {
+                    return Err(FfiError::new(
+                        STURY_ERR_EDIT,
+                        format!("jq edit must emit 1 value, got {}", res.values.len()),
+                    ));
+                }
+                let dopts = DiffOptions::default();
+                let lhs = DiffValue::try_from_scalar(&old_val, dopts.max_depth)
+                    .map_err(|er| FfiError::new(STURY_ERR_EDIT, er.to_string()))?;
+                let rhs = DiffValue::try_from_scalar(&res.values[0], dopts.max_depth)
+                    .map_err(|er| FfiError::new(STURY_ERR_EDIT, er.to_string()))?;
+                let ops = diff_values(&lhs, &rhs, &dopts)
+                    .map_err(|er| FfiError::new(STURY_ERR_EDIT, er.to_string()))?;
+                apply_patch_to_session(&mut e.session, &ops, &PatchOptions::default())
+                    .map_err(|er| FfiError::new(STURY_ERR_EDIT, er.to_string()))
+            }
+            STURY_LANG_SQ => {
+                let fmt = e.session.format();
+                let cur = e.session.commit(EditOptions::default())?;
+                let up = QueryEngine::new()
+                    .update_doc_sq(
+                        expr_str,
+                        &cur.bytes,
+                        fmt,
+                        EditOptions::default(),
+                        &SqRunOptions::default(),
+                    )
+                    .map_err(|er| FfiError::query(er.to_string()))?;
+                e.session = stury::edit(&up.bytes, fmt)?;
+                Ok(())
+            }
+            other => Err(FfiError::invalid_arg(format!(
+                "unsupported edit lang {other}"
+            ))),
         }
-    )*};
-}
-edit_expr_fns! {
-    stury_edit_apply_jq => |e, expr_str| {
-        let old_val = { let (tape, _, _) = e.session.project_tape()?; tape.to_scalar(0) };
-        let eng = QueryEngine::new();
-        let c = eng.compile_jq(expr_str).map_err(|er| FfiError::syntax(er.to_string()))?;
-        let res = eng.eval_jq_scalar(&c, &old_val, JqRunConfig::default());
-        if let Some(err) = res.error { return Err(FfiError::query(err.to_string())); }
-        if res.values.len() != 1 {
-            return Err(FfiError::new(STURY_ERR_EDIT, format!("jq edit must emit 1 value, got {}", res.values.len())));
-        }
-        let ops = diff_scalars(&old_val, &res.values[0], &DiffOptions::default()).map_err(|er| FfiError::new(STURY_ERR_EDIT, er.to_string()))?;
-        apply_patch_to_session(&mut e.session, &ops).map_err(|er| FfiError::new(STURY_ERR_EDIT, er.to_string()))
-    };
-    stury_edit_apply_sq => |e, expr_str| {
-        let fmt = e.session.format();
-        let cur = e.session.commit(EditOptions::default())?;
-        let up = QueryEngine::new()
-            .update_doc_sq(expr_str, &cur.bytes, fmt, EditOptions::default(), &SqRunOptions::default())
-            .map_err(|er| FfiError::query(er.to_string()))?;
-        e.session = stury::edit(&up.bytes, fmt)?;
-        Ok(())
-    };
+    })
 }
 
 /// # Safety
@@ -284,25 +300,28 @@ pub unsafe extern "C" fn stury_fmt_range(
         let (format, opts) = (resolve_format(bytes, fmt)?, write_options_from_flags(flags));
         let result =
             stury::ops::edit::format_byte_range(bytes, format, start_byte, end_byte, |slice| {
-                stury::format(slice, format, &opts).map_err(FfiError::from)
+                stury::convert(
+                    slice,
+                    format,
+                    format,
+                    None,
+                    &opts,
+                    &stury::host::InlineExecutor,
+                    &stury::host::NeverCancel,
+                )
+                .map(|(b, _)| b)
+                .map_err(FfiError::from)
             })?;
         // SAFETY: `out` validated non-NULL above.
         unsafe { write_out(out, SturyBytes::from_vec(result), "out") }
     })
 }
 
-/// Parses a list of structured cell edit objects (`ScalarValue::Struct`) into [`stury::CellEdit`]s.
-pub fn parse_sheet_edits_scalars(
-    items: Vec<stury::model::columnar::ScalarValue>,
-) -> Result<Vec<stury::CellEdit>, FfiError> {
-    stury::formats::sheet::parse_cell_edits_scalars(items).map_err(FfiError::invalid_arg)
-}
-
 fn parse_sheet_edits_json(raw: &[u8]) -> Result<Vec<stury::CellEdit>, FfiError> {
     use stury::model::columnar::ScalarValue as SV;
     use stury::model::{NodeKind, node_flags};
 
-    let tape = stury::formats::json::build(raw)
+    let tape = stury::formats::json::build(raw, stury::formats::json::ParseOptions::default())
         .map_err(|e| FfiError::invalid_arg(format!("invalid edits JSON: {e}")))?;
     for &n in tape.nodes() {
         if n.kind() == Some(NodeKind::Number)
@@ -318,7 +337,7 @@ fn parse_sheet_edits_json(raw: &[u8]) -> Result<Vec<stury::CellEdit>, FfiError> 
     let SV::List(items) = tape.to_scalar(0) else {
         return Err(FfiError::invalid_arg("edits JSON must be an array"));
     };
-    parse_sheet_edits_scalars(items)
+    stury::formats::sheet::parse_cell_edits_scalars(items).map_err(FfiError::invalid_arg)
 }
 
 /// # Safety

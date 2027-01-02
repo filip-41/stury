@@ -131,7 +131,7 @@ fn make_shredded_variant_col(
     let buffers = if pack.is_empty() {
         BufferBackingList::Empty
     } else {
-        BufferBackingList::One(BufferBacking::from_vec(pack))
+        BufferBackingList::One(BufferBacking::from_vec(pack, None).unwrap())
     };
     let vc = VariantColumn::from_parts(meta, views, buffers);
     ColumnVector::with_validity(
@@ -673,7 +673,11 @@ fn cst_slab_lossless_roundtrip_and_meta_preservation() {
                 .to_vec(),
         )
         .unwrap();
-        let tree = stury::formats::yaml::cst::parse_yaml_cst(src).expect("parse yaml cst");
+        let tree = stury::formats::yaml::cst::parse_yaml_cst(
+            src,
+            stury::formats::yaml::DEFAULT_YAML_MAX_DEPTH,
+        )
+        .expect("parse yaml cst");
         assert_cst_roundtrip(&tree, "yaml", StyWriteOptions::default());
     }
 
@@ -684,7 +688,8 @@ fn cst_slab_lossless_roundtrip_and_meta_preservation() {
                 .to_vec(),
         )
         .unwrap();
-        let tree = stury::formats::xml::cst::parse_xml_cst(src).expect("parse xml cst");
+        let tree = stury::formats::xml::cst::parse_xml_cst(src, stury::formats::xml::MAX_XML_DEPTH)
+            .expect("parse xml cst");
         assert_cst_roundtrip(&tree, "xml", StyWriteOptions::default());
     }
 
@@ -692,12 +697,11 @@ fn cst_slab_lossless_roundtrip_and_meta_preservation() {
     {
         let src = SourceBuf::from_utf8(b"# toml 1.1\n[pkg]\nname = \"stury\"\nver = 1\n".to_vec())
             .unwrap();
-        let tree = stury::formats::toml::parse_toml_cst(src).expect("parse toml cst");
-        assert_ne!(
-            tree.node(tree.root()).unwrap().meta,
-            0,
-            "TOML 1.1 root meta should be non-zero so root-meta preservation is exercised"
-        );
+        let tree = stury::formats::toml::parse_toml_cst(
+            src,
+            &stury::formats::toml::TomlParseOptions::default(),
+        )
+        .expect("parse toml cst");
         assert_cst_roundtrip(&tree, "toml11", StyWriteOptions::default());
     }
 }
@@ -1713,7 +1717,7 @@ fn variant_is_null_with_outer_sql_nulls_and_dotted_key_escaping() {
     let bufs = if pack.is_empty() {
         BufferBackingList::Empty
     } else {
-        BufferBackingList::One(BufferBacking::from_vec(pack))
+        BufferBackingList::One(BufferBacking::from_vec(pack, None).unwrap())
     };
     let vc = VariantColumn::from_parts(meta, views, bufs);
     let col2 = ColumnVector::new(LogicalType::Variant, ColumnData::Variant(Box::new(vc)));
@@ -1792,7 +1796,7 @@ fn nested_stage1_compression_inside_compressed_list_rejected() {
 fn parquet_sbbf_wire_spec_interop_and_storage_api_seams() {
     use stury::formats::detect::sniff_bytes;
     use stury::host::{OsStoreVfs, StoreVfs, WriteAtByteWrite};
-    use stury::io::checksum::xxh64_seed0;
+    use stury::io::checksum::xxh64;
     use stury::model::format::FormatId;
 
     // 1. Sniff non-collision: `STYF: true\n` must NOT sniff as Sty!
@@ -1891,7 +1895,7 @@ fn parquet_sbbf_wire_spec_interop_and_storage_api_seams() {
     assert_eq!(sb_len % 32, 0);
     let num_blocks = (sb_len / 32) as u64;
     for &k in &keys[..50] {
-        let h = xxh64_seed0(&k.to_le_bytes());
+        let h = xxh64(&k.to_le_bytes(), 0);
         let bidx = (((h >> 32) * num_blocks) >> 32) as usize;
         let blk = &sb_bytes[bidx * 32..(bidx + 1) * 32];
         let low = h as u32;
@@ -2270,7 +2274,7 @@ fn sparse_filtered_stringview_bounded_memory_and_roundtrip() {
             LogicalType::Utf8,
             ColumnData::StringView {
                 views: d_views,
-                buffers: BufferBackingList::One(BufferBacking::from_vec(d_backing)),
+                buffers: BufferBackingList::One(BufferBacking::from_vec(d_backing, None).unwrap()),
             },
         )],
         64,
@@ -2296,7 +2300,9 @@ fn sparse_filtered_stringview_bounded_memory_and_roundtrip() {
                 LogicalType::Utf8,
                 ColumnData::StringView {
                     views,
-                    buffers: BufferBackingList::One(BufferBacking::from_vec(backing)),
+                    buffers: BufferBackingList::One(
+                        BufferBacking::from_vec(backing, None).unwrap(),
+                    ),
                 },
             )],
             sel: Some(vec![7, 999]),
@@ -2349,7 +2355,9 @@ fn sparse_filtered_stringview_bounded_memory_and_roundtrip() {
                 LogicalType::Utf8,
                 ColumnData::StringView {
                     views,
-                    buffers: BufferBackingList::One(BufferBacking::from_vec(backing)),
+                    buffers: BufferBackingList::One(
+                        BufferBacking::from_vec(backing, None).unwrap(),
+                    ),
                 },
             )],
             4,

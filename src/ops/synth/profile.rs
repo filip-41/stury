@@ -12,7 +12,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::model::sketches::{DdSketch, UltraLogLog};
-use crate::ops::schema::{PathStatsSnapshot, SchemaInferrer, StringFormat};
+use crate::ops::schema::{SchemaInferrer, StringFormat};
 
 const MAGIC: &[u8; 4] = b"STSP";
 const VERSION: u16 = 1;
@@ -76,7 +76,20 @@ impl SynthProfile {
         let snaps = inferrer.snapshot(include_categories, include_kll);
         let paths = snaps
             .into_iter()
-            .map(|(path, s)| path_profile_from_snapshot(path, s))
+            .map(|(path, s)| PathProfile {
+                path,
+                total_count: s.total_count,
+                type_counts: s.type_counts,
+                int_bounds: s.int_bounds,
+                num_bounds: s.num_bounds,
+                str_len_bounds: s.str_len_bounds,
+                str_ull_bytes: s.str_ull_bytes,
+                dd_sketch_bytes: s.dd_sketch_bytes,
+                kll_samples: s.kll_samples,
+                categories: s.str_top_k,
+                detected_formats: s.detected_formats,
+                prop_presence: s.prop_presence,
+            })
             .collect();
         Self {
             includes_kll: include_kll,
@@ -180,7 +193,7 @@ impl SynthProfile {
                 Ok((lo, hi))
             })?;
             let num_bounds = read_opt(&mut r, "invalid num_bounds tag", |r| {
-                let (lo, hi) = (f64::from_bits(r.u64(TRUNC)?), f64::from_bits(r.u64(TRUNC)?));
+                let (lo, hi) = (r.f64(TRUNC)?, r.f64(TRUNC)?);
                 if !lo.is_finite() || !hi.is_finite() || lo > hi {
                     return Err(String::from("invalid num_bounds in sketch"));
                 }
@@ -224,7 +237,7 @@ impl SynthProfile {
                     }
                     let mut lvl = Vec::with_capacity(n_items.min(256));
                     for _ in 0..n_items {
-                        let v = f64::from_bits(r.u64(TRUNC)?);
+                        let v = r.f64(TRUNC)?;
                         if !v.is_finite() {
                             return Err(String::from("non-finite KLL sample in sketch"));
                         }
@@ -249,6 +262,7 @@ impl SynthProfile {
             let mut detected_formats = Vec::with_capacity(n_fmts);
             for _ in 0..n_fmts {
                 let raw = r.u16(TRUNC)?;
+                // Silently ignore unknown StringFormat tags for forward compatibility.
                 if let Some(fmt) = StringFormat::from_u16(raw) {
                     detected_formats.push(fmt);
                 }
@@ -278,23 +292,6 @@ impl SynthProfile {
             includes_categories,
             paths,
         })
-    }
-}
-
-fn path_profile_from_snapshot(path: String, s: PathStatsSnapshot) -> PathProfile {
-    PathProfile {
-        path,
-        total_count: s.total_count,
-        type_counts: s.type_counts,
-        int_bounds: s.int_bounds,
-        num_bounds: s.num_bounds,
-        str_len_bounds: s.str_len_bounds,
-        str_ull_bytes: s.str_ull_bytes,
-        dd_sketch_bytes: s.dd_sketch_bytes,
-        kll_samples: s.kll_samples,
-        categories: s.str_top_k,
-        detected_formats: s.detected_formats,
-        prop_presence: s.prop_presence,
     }
 }
 

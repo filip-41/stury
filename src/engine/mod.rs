@@ -348,7 +348,6 @@ pub(crate) mod test_util {
 
     use super::{BatchSink, EngineError};
 
-    #[allow(dead_code)]
     pub(crate) struct FlagCancel(pub(crate) Arc<AtomicBool>);
 
     impl CancelToken for FlagCancel {
@@ -357,14 +356,12 @@ pub(crate) mod test_util {
         }
     }
 
-    #[allow(dead_code)]
     pub(crate) struct CancelAfterN {
         pub(crate) calls: AtomicUsize,
         pub(crate) limit: usize,
     }
 
     impl CancelAfterN {
-        #[allow(dead_code)]
         pub(crate) const fn new(limit: usize) -> Self {
             Self {
                 calls: AtomicUsize::new(0),
@@ -379,14 +376,12 @@ pub(crate) mod test_util {
         }
     }
 
-    #[allow(dead_code)]
     pub(crate) struct OneShotCancel {
         pub(crate) calls: AtomicUsize,
         pub(crate) trigger_at: usize,
     }
 
     impl OneShotCancel {
-        #[allow(dead_code)]
         pub(crate) const fn new(trigger_at: usize) -> Self {
             Self {
                 calls: AtomicUsize::new(0),
@@ -401,14 +396,12 @@ pub(crate) mod test_util {
         }
     }
 
-    #[allow(dead_code)]
     pub(crate) struct SeqSink {
         pub(crate) next: u64,
         pub(crate) batches: Vec<OwnedBatch>,
     }
 
     impl SeqSink {
-        #[allow(dead_code)]
         pub(crate) const fn new() -> Self {
             Self {
                 next: 0,
@@ -429,54 +422,44 @@ pub(crate) mod test_util {
         }
     }
 
-    #[allow(dead_code)]
     pub(crate) fn col_i64(v: Vec<i64>) -> ColumnVector<'static> {
         ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(v))
     }
 
-    #[allow(dead_code)]
     pub(crate) fn col_i32(v: Vec<i32>) -> ColumnVector<'static> {
         ColumnVector::new(LogicalType::Int32, ColumnData::FlatI32(v))
     }
 
-    #[allow(dead_code)]
     pub(crate) fn col_f64(v: Vec<f64>) -> ColumnVector<'static> {
         ColumnVector::new(LogicalType::Float64, ColumnData::FlatF64(v))
     }
 
-    #[allow(dead_code)]
     pub(crate) fn col_u64(v: Vec<u64>) -> ColumnVector<'static> {
         ColumnVector::new(LogicalType::UInt64, ColumnData::FlatU64(v))
     }
 
-    #[allow(dead_code)]
     pub(crate) fn col_bool(v: Vec<u8>) -> ColumnVector<'static> {
         ColumnVector::new(LogicalType::Bool, ColumnData::FlatBool(v))
     }
 
-    #[allow(dead_code)]
     pub(crate) fn batch_of(cols: Vec<ColumnVector<'static>>, n: usize) -> OwnedBatch {
         VectorBatch::dense(cols, n, 0)
     }
 
-    #[allow(dead_code)]
     pub(crate) fn i64_batch(v: Vec<i64>) -> OwnedBatch {
         i64_batch_seq(v, 0)
     }
 
-    #[allow(dead_code)]
     pub(crate) fn i64_batch_seq(v: Vec<i64>, seq: u64) -> OwnedBatch {
         let len = v.len();
         VectorBatch::dense(alloc::vec![col_i64(v)], len, seq)
     }
 
-    #[allow(dead_code)]
     pub(crate) fn i64_pair_batch(a: Vec<i64>, b: Vec<i64>) -> OwnedBatch {
         let len = a.len();
         VectorBatch::dense(alloc::vec![col_i64(a), col_i64(b)], len, 0)
     }
 
-    #[allow(dead_code)]
     pub(crate) fn wide_i64_batch(ncols: usize, keys: &[i64], mult: i64) -> OwnedBatch {
         let cols = (0..ncols)
             .map(|c| {
@@ -490,73 +473,16 @@ pub(crate) mod test_util {
         VectorBatch::dense(cols, keys.len(), 0)
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn xorshift64(seed: &mut u64) -> u64 {
-        *seed ^= *seed << 13;
-        *seed ^= *seed >> 7;
-        *seed ^= *seed << 17;
-        *seed
-    }
-
-    #[allow(dead_code)]
     pub(crate) fn total_rows(batches: &[OwnedBatch]) -> usize {
         batches.iter().map(VectorBatch::len).sum()
     }
 
-    #[allow(dead_code)]
-    pub(crate) struct CancelAfterSink {
-        pub(crate) batches: Vec<OwnedBatch>,
-        pub(crate) chunks: usize,
-        pub(crate) cancel_after: usize,
-        pub(crate) flag: Arc<AtomicBool>,
-        pub(crate) retain: bool,
-    }
-
-    impl CancelAfterSink {
-        #[allow(dead_code)]
-        pub(crate) fn collecting(cancel_after: usize, flag: Arc<AtomicBool>) -> Self {
-            Self {
-                batches: Vec::new(),
-                chunks: 0,
-                cancel_after,
-                flag,
-                retain: true,
-            }
-        }
-
-        #[allow(dead_code)]
-        pub(crate) fn counting(cancel_after: usize, flag: Arc<AtomicBool>) -> Self {
-            Self {
-                batches: Vec::new(),
-                chunks: 0,
-                cancel_after,
-                flag,
-                retain: false,
-            }
-        }
-    }
-
-    impl BatchSink for CancelAfterSink {
-        fn push_batch(&mut self, batch: OwnedBatch) -> Result<(), EngineError> {
-            self.chunks += 1;
-            if self.retain {
-                self.batches.push(batch);
-            }
-            if self.chunks >= self.cancel_after {
-                self.flag.store(true, Ordering::Release);
-            }
-            Ok(())
-        }
-    }
-
-    #[allow(dead_code)]
     pub(crate) struct CountingSpillIo {
         pub(crate) inner: MemSpillIo,
         pub(crate) created: AtomicUsize,
     }
 
     impl CountingSpillIo {
-        #[allow(dead_code)]
         pub(crate) fn new(max_bytes: u64) -> Arc<Self> {
             Arc::new(Self {
                 inner: MemSpillIo::new(max_bytes),
@@ -576,7 +502,6 @@ pub(crate) mod test_util {
         }
     }
 
-    #[allow(dead_code)]
     pub(crate) fn make_outline_utf8_col<I, B>(items: I) -> ColumnVector<'static>
     where
         I: IntoIterator<Item = B>,
@@ -585,7 +510,6 @@ pub(crate) mod test_util {
         make_outline_utf8_col_val(items, None)
     }
 
-    #[allow(dead_code)]
     pub(crate) fn make_outline_utf8_col_val<I, B>(
         items: I,
         validity: Option<ValidityBitmap>,
@@ -613,14 +537,13 @@ pub(crate) mod test_util {
                 buffers: if arena.is_empty() {
                     BufferBackingList::Empty
                 } else {
-                    BufferBackingList::One(BufferBacking::from_vec(arena))
+                    BufferBackingList::One(BufferBacking::from_vec(arena, None).unwrap())
                 },
             },
             validity,
         )
     }
 
-    #[allow(dead_code)]
     pub(crate) fn variant_col_from_scalars(vals: &[ScalarValue]) -> ColumnVector<'static> {
         let mut vc = VariantColumn::with_capacity(vals.len());
         let mut raw = Vec::new();
@@ -637,51 +560,13 @@ pub(crate) mod test_util {
             }
         }
         if !arena.is_empty() {
-            let _ = vc.buffers.push(BufferBacking::from_vec(arena));
+            let _ = vc
+                .buffers
+                .push(BufferBacking::from_vec(arena, None).unwrap());
         }
         ColumnVector::new(LogicalType::Variant, ColumnData::Variant(Box::new(vc)))
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn make_opt_bytes_col(
-        ty: LogicalType,
-        vals: &[Option<&[u8]>],
-    ) -> ColumnVector<'static> {
-        let mut arena = Vec::new();
-        let mut views = Vec::with_capacity(vals.len());
-        let mut bm = ValidityBitmap::all_valid(vals.len());
-        let mut any_null = false;
-        for (i, opt) in vals.iter().enumerate() {
-            match opt {
-                Some(b) => {
-                    if let Some(sv) = StringView::try_new_inline(b) {
-                        views.push(sv);
-                    } else {
-                        let off = arena.len() as u32;
-                        arena.extend_from_slice(b);
-                        views.push(StringView::new_outline(b, 0, off));
-                    }
-                }
-                None => {
-                    views.push(StringView::EMPTY);
-                    bm.set_null(i);
-                    any_null = true;
-                }
-            }
-        }
-        let buffers = if arena.is_empty() {
-            BufferBackingList::Empty
-        } else {
-            BufferBackingList::One(BufferBacking::from_vec(arena))
-        };
-        ColumnVector::with_validity(
-            ty,
-            ColumnData::StringView { views, buffers },
-            any_null.then_some(bm),
-        )
-    }
-
-    #[allow(dead_code)]
     pub(crate) fn mk_dict_col(
         ty: LogicalType,
         keys: DictKeys,
@@ -691,7 +576,6 @@ pub(crate) mod test_util {
         ColumnVector::with_validity(ty, ColumnData::Dictionary { keys, values }, val)
     }
 
-    #[allow(dead_code)]
     pub(crate) fn bm_with_nulls(
         len: usize,
         nulls: impl IntoIterator<Item = usize>,
@@ -703,7 +587,6 @@ pub(crate) mod test_util {
         bm
     }
 
-    #[allow(dead_code)]
     pub(crate) fn col_scalars(batches: &[OwnedBatch], col: usize) -> Vec<ScalarValue> {
         batches
             .iter()
@@ -711,7 +594,6 @@ pub(crate) mod test_util {
             .collect()
     }
 
-    #[allow(dead_code)]
     pub(crate) fn col_i64s(batches: &[OwnedBatch], col: usize) -> Vec<i64> {
         col_scalars(batches, col)
             .into_iter()

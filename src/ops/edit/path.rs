@@ -8,7 +8,7 @@ use alloc::vec::Vec;
 use crate::model::cst::driver::{CstEditDriver, UnshareEvent};
 use crate::model::cst::editor::TapeProvenance;
 use crate::model::cst::layout::EditError;
-use crate::model::cst::tree::{ChildId, CstTree, NodeId};
+use crate::model::cst::tree::{ChildId, CstTree};
 
 pub use crate::model::cst::driver::EditStep;
 
@@ -94,22 +94,6 @@ pub fn with_owned_pointer_retry<T>(
         }
         Err(err) => Err(err),
     }
-}
-
-/// Parses an RFC 6901 JSON Pointer and runs `op` via [`with_owned_pointer_retry`].
-pub fn with_pointer_retry<T>(
-    ptr_str: &str,
-    op: impl FnMut(&[EditStep<'_>]) -> Result<T, EditError>,
-) -> Result<T, EditError> {
-    let owned = parse_json_pointer(ptr_str)?;
-    with_owned_pointer_retry(&owned, op)
-}
-
-/// Returns `true` if `nid` is live and reachable from `tree.root()`.
-#[inline]
-#[must_use]
-pub fn is_node_reachable_from_root(tree: &CstTree, nid: NodeId) -> bool {
-    tree.is_node_reachable_from_root(nid)
 }
 
 pub(crate) enum ResolveMode<'a> {

@@ -12,7 +12,7 @@ use stury::formats::sheet::{SheetBatchWriter, SheetWriteOptions};
 use stury::formats::yaml::{YamlBatchWriter, YamlWriteOptions, YamlWriter};
 use stury::formats::{make_batch_writer, make_tree_writer};
 use stury::host::{ByteWrite, IoError, StdWrite};
-use stury::io::{CompressWriter, OutputCodec};
+use stury::io::{CompressWriter, Compression};
 use stury::model::columnar::{LogicalType, ScalarValue, VectorBatch};
 use stury::model::format::{CapFlags, FormatId, RecordFraming};
 use stury::model::write::{
@@ -285,7 +285,7 @@ impl OutWriter {
                 )
             }
         };
-        let dest = match o.compress.filter(|&c| c != OutputCodec::None) {
+        let dest = match o.compress.filter(|&c| c != Compression::None) {
             Some(codec) if !o.writes_in_place() && !o.check && !o.diff_preview => {
                 OutDest::Compressed(
                     CompressWriter::new(sink, codec, o.compress_level)
@@ -394,7 +394,7 @@ pub(crate) fn build_write_options_for(o: &CliOptions, fmt: FormatId) -> WriteOpt
     wo.jq_colors = color.then(|| env::var("JQ_COLORS").ok()).flatten();
     wo.framing = framing;
     wo.delimiter = o.out_delimiter.or(o.delimiter);
-    wo.write_header = !o.out_no_header && !o.no_header;
+    wo.write_header = !o.out_no_header && !o.no_header();
     wo.facts_policy = match o.facts_policy {
         CliFactsPolicy::Strict => FactsPolicy::Refuse,
         CliFactsPolicy::Preserve | CliFactsPolicy::Drop | CliFactsPolicy::Warn => FactsPolicy::Drop,
@@ -508,12 +508,11 @@ fn make_cli_tree_writer_with_ro_inner(
         && let Some(schema) = o.out_yaml_schema.or(o.yaml_schema)
     {
         let yopts = YamlWriteOptions {
-            facts_policy: wo.facts_policy,
             base: wo,
             schema,
             ..Default::default()
         };
-        return YamlWriter::with_options(yopts)
+        return YamlWriter::new(yopts)
             .map(|w| Box::new(w) as Box<dyn FormatWriter>)
             .map_err(|err| E::usage(format!("stury: {err}")));
     }
@@ -525,7 +524,7 @@ fn make_cli_tree_writer_with_ro_inner(
             preserve_styles: true,
             max_width: Some(max_width),
         };
-        return stury::formats::markdown::MarkdownWriter::with_options(mopts)
+        return stury::formats::markdown::MarkdownWriter::new(mopts)
             .map(|w| Box::new(w) as Box<dyn FormatWriter>)
             .map_err(|err| E::usage(format!("stury: {err}")));
     }
@@ -537,7 +536,7 @@ fn make_cli_tree_writer_with_ro_inner(
             root_tag: root.clone(),
             ..Default::default()
         };
-        return stury::formats::xml::XmlWriter::with_options(xopts)
+        return stury::formats::xml::XmlWriter::new(xopts)
             .map(|w| Box::new(w) as Box<dyn FormatWriter>)
             .map_err(|err| E::usage(format!("stury: {err}")));
     }
@@ -659,17 +658,16 @@ pub(crate) fn make_cli_batch_writer(
             root_tag: root.clone(),
             ..Default::default()
         };
-        Box::new(stury::formats::xml::XmlBatchWriter::with_options(xopts)?)
+        Box::new(stury::formats::xml::XmlBatchWriter::new(xopts)?)
     } else if fmt == FormatId::Yaml
         && let Some(schema) = o.out_yaml_schema.or(o.yaml_schema)
     {
         let yopts = YamlWriteOptions {
-            facts_policy: wo.facts_policy,
             base: wo,
             schema,
             ..Default::default()
         };
-        Box::new(YamlBatchWriter::with_options(yopts)?)
+        Box::new(YamlBatchWriter::new(yopts)?)
     } else if matches!(fmt, FormatId::Xlsx | FormatId::Ods) && has_sheet_write_opts(o) {
         let sopts = SheetWriteOptions {
             sheet_name: o.out_sheet.clone(),

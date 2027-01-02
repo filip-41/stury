@@ -145,17 +145,10 @@ const fn confidence_name(conf: SniffConfidence) -> &'static str {
 }
 
 /// Canonical lowercase name for a [`CompressionKind`].
+#[inline]
 #[must_use]
 pub const fn compression_name(comp: CompressionKind) -> &'static str {
-    match comp {
-        CompressionKind::None => "none",
-        CompressionKind::Gzip => "gzip",
-        CompressionKind::Zstd => "zstd",
-        CompressionKind::Lz4 => "lz4",
-        CompressionKind::Bzip2 => "bzip2",
-        CompressionKind::Xz => "xz",
-        CompressionKind::Brotli => "brotli",
-    }
+    comp.canonical_name()
 }
 
 /// Output schema style for [`inspect_read_at`] and [`inspect_bytes`].
@@ -170,13 +163,6 @@ pub enum InspectScalarStyle {
     Compact,
 }
 
-/// Formats a [`LogicalType`] into a human-readable inspect label with bounded recursion depth.
-#[cfg(feature = "__columnar")]
-#[must_use]
-pub fn format_logical_type_inspect(ty: &LogicalType) -> String {
-    crate::ops::format_logical_type(ty, false, true)
-}
-
 #[cfg(feature = "__columnar")]
 #[allow(dead_code)]
 fn col_meta_scalar(
@@ -186,7 +172,7 @@ fn col_meta_scalar(
     full: bool,
 ) -> ScalarValue {
     let ty_str = if full {
-        format_logical_type_inspect(ty)
+        crate::ops::format_logical_type(ty, false, true)
     } else {
         format!("{ty:?}")
     };
@@ -452,6 +438,9 @@ pub fn inspect_read_at(
 }
 
 /// Inspects raw in-memory `bytes` for `format`, returning a structured [`ScalarValue::Struct`].
+///
+/// Pass an optional `make_read_at` factory so bindings owning a reference-counted buffer avoid
+/// copying `bytes` for random-access containers.
 #[cfg(feature = "__columnar")]
 pub fn inspect_bytes(
     bytes: &[u8],
@@ -459,24 +448,20 @@ pub fn inspect_bytes(
     opts: &InspectOptions,
     style: InspectScalarStyle,
     cancel: &dyn CancelToken,
+    make_read_at: Option<&mut dyn FnMut() -> Arc<dyn ReadAt>>,
 ) -> Result<ScalarValue, InspectError> {
-    inspect_bytes_with_read_at(bytes, format, opts, style, cancel, || {
-        Arc::new(OwnedReadAt::from_vec(bytes.to_vec()))
-    })
-}
-
-/// Inspects raw in-memory `bytes` using a caller-supplied [`ReadAt`] factory so bindings owning
-/// a reference-counted buffer avoid copying `bytes` for random-access containers.
-#[cfg(feature = "__columnar")]
-pub fn inspect_bytes_with_read_at(
-    bytes: &[u8],
-    format: FormatId,
-    opts: &InspectOptions,
-    style: InspectScalarStyle,
-    cancel: &dyn CancelToken,
-    make_read_at: impl FnOnce() -> Arc<dyn ReadAt>,
-) -> Result<ScalarValue, InspectError> {
-    inspect_common(Some(bytes), None, make_read_at, format, opts, style, cancel)
+    inspect_common(
+        Some(bytes),
+        None,
+        move || match make_read_at {
+            Some(f) => f(),
+            None => Arc::new(OwnedReadAt::from_vec(bytes.to_vec())),
+        },
+        format,
+        opts,
+        style,
+        cancel,
+    )
 }
 
 /// Inspects raw in-memory `bytes` in [`InspectScalarStyle::Compact`] mode using a caller-supplied
@@ -495,13 +480,15 @@ pub fn inspect_bytes_compact_with_read_at(
         sniff: Some(sn),
         ..Default::default()
     };
-    inspect_bytes_with_read_at(
+    let mut make = Some(make_read_at);
+    let mut factory = || make.take().expect("make_read_at called once")();
+    inspect_bytes(
         bytes,
         format,
         &opts,
         InspectScalarStyle::Compact,
         &crate::host::NeverCancel,
-        make_read_at,
+        Some(&mut factory),
     )
     .unwrap_or_else(|_| {
         inspect_header(
@@ -826,8 +813,12 @@ fn append_detail(
     match format {
         #[cfg(feature = "fmt-orc")]
         FormatId::Orc => {
-            let orc = crate::formats::orc::OrcSource::new(owned_ra!(), None, Vec::new(), None)
-                .map_err(|e| map_fmt_err(format, e))?;
+            let orc = crate::formats::orc::OrcSource::new(
+                owned_ra!(),
+                None,
+                crate::formats::orc::OrcReadOptions::default(),
+            )
+            .map_err(|e| map_fmt_err(format, e))?;
             let meta = orc.file_meta();
             if full {
                 let ver = meta
@@ -902,9 +893,12 @@ fn append_detail(
         }
         #[cfg(feature = "fmt-parquet")]
         FormatId::Parquet => {
-            let pq =
-                crate::formats::parquet::ParquetSource::new(owned_ra!(), None, Vec::new(), None)
-                    .map_err(|e| map_fmt_err(format, e))?;
+            let pq = crate::formats::parquet::ParquetSource::new(
+                owned_ra!(),
+                None,
+                crate::formats::parquet::ParquetReadOptions::default(),
+            )
+            .map_err(|e| map_fmt_err(format, e))?;
             let cols = pq
                 .file_schema()
                 .iter()
@@ -961,12 +955,18 @@ fn append_detail(
             let is_file =
                 ra.len() >= 6 && ra.read_exact_at(0, &mut head).is_ok() && &head == b"ARROW1";
             let cols_for = |schema: &crate::formats::arrow::ArrowSchema| {
+                let mut tzs = crate::model::columnar::TimezoneTable::new();
                 ScalarValue::List(
                     schema
                         .fields
                         .iter()
                         .map(|f| {
-                            col_meta_scalar(&f.name, &f.logical_type(), Some(f.nullable), full)
+                            col_meta_scalar(
+                                &f.name,
+                                &f.logical_type_with_tz(&mut tzs),
+                                Some(f.nullable),
+                                full,
+                            )
                         })
                         .collect(),
                 )

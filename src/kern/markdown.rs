@@ -530,7 +530,7 @@ mod x86 {
 #[allow(dead_code)]
 #[inline]
 #[must_use]
-pub(crate) fn scan_line_end_with_tier(haystack: &[u8], tier: ClampedTier) -> LineScan {
+fn scan_line_end_with_tier(haystack: &[u8], tier: ClampedTier) -> LineScan {
     match tier.get() {
         #[cfg(all(target_arch = "aarch64", not(miri)))]
         IsaTier::Arm64Neon => {
@@ -571,11 +571,7 @@ pub(crate) fn scan_line_end(haystack: &[u8]) -> LineScan {
 #[allow(dead_code)]
 #[inline]
 #[must_use]
-pub(crate) fn scan_ascii_class_64_with_tier(
-    haystack: &[u8],
-    lut: &AsciiClassLut,
-    tier: ClampedTier,
-) -> u64 {
+fn scan_ascii_class_64_with_tier(haystack: &[u8], lut: &AsciiClassLut, tier: ClampedTier) -> u64 {
     match tier.get() {
         #[cfg(all(target_arch = "aarch64", not(miri)))]
         IsaTier::Arm64Neon => {

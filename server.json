@@ -32,7 +32,6 @@
       "stury_diff",
       "stury_edit",
       "stury_edit_batch",
-      "stury_patch",
       "stury_merge",
       "stury_inspect",
       "stury_outline",

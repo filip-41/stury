@@ -8,21 +8,14 @@ use core::cmp::Ordering;
 
 /// Sorts a copy of finite numeric values ascending using total IEEE-754 order.
 #[must_use]
-pub(crate) fn sorted_f64(vals: &[f64]) -> Vec<f64> {
+fn sorted_f64(vals: &[f64]) -> Vec<f64> {
     let mut v: Vec<f64> = vals.iter().copied().filter(|x| !x.is_nan()).collect();
     v.sort_by(f64::total_cmp);
     v
 }
 
-/// Computes linear-interpolated quantile `p` in `[0.0, 1.0]` over `vals`, returning `None` if empty
-/// or `p` is outside `[0.0, 1.0]`.
-#[must_use]
-pub(crate) fn percentile(vals: &[f64], p: f64) -> Option<f64> {
-    if vals.is_empty() || !(0.0..=1.0).contains(&p) || p.is_nan() {
-        return None;
-    }
-    let s = sorted_f64(vals);
-    if s.is_empty() {
+fn percentile_sorted(s: &[f64], p: f64) -> Option<f64> {
+    if s.is_empty() || !(0.0..=1.0).contains(&p) || p.is_nan() {
         return None;
     }
     if s.len() == 1 {
@@ -33,6 +26,17 @@ pub(crate) fn percentile(vals: &[f64], p: f64) -> Option<f64> {
     let hi = libm::ceil(idx) as usize;
     let frac = idx - lo as f64;
     Some(s[lo] + (s[hi] - s[lo]) * frac)
+}
+
+/// Computes linear-interpolated quantile `p` in `[0.0, 1.0]` over `vals`, returning `None` if empty
+/// or `p` is outside `[0.0, 1.0]`.
+#[must_use]
+pub(crate) fn percentile(vals: &[f64], p: f64) -> Option<f64> {
+    if vals.is_empty() || !(0.0..=1.0).contains(&p) || p.is_nan() {
+        return None;
+    }
+    let s = sorted_f64(vals);
+    percentile_sorted(&s, p)
 }
 
 /// Computes the median (`percentile(vals, 0.5)`).
@@ -87,7 +91,8 @@ pub(crate) fn stddev(vals: &[f64], sample: bool) -> Option<f64> {
 /// Computes interquartile range (`Q3 - Q1`).
 #[must_use]
 pub(crate) fn iqr(vals: &[f64]) -> Option<f64> {
-    Some(percentile(vals, 0.75)? - percentile(vals, 0.25)?)
+    let s = sorted_f64(vals);
+    Some(percentile_sorted(&s, 0.75)? - percentile_sorted(&s, 0.25)?)
 }
 
 /// Computes median absolute deviation (`median(|x - median(x)|)`).
@@ -313,10 +318,10 @@ pub(crate) fn summary(vals: &[f64]) -> Option<SummaryStats> {
         min: s[0],
         max: *s.last().unwrap(),
         mean: mean(&s)?,
-        median: percentile(&s, 0.5)?,
+        median: percentile_sorted(&s, 0.5)?,
         stddev: stddev(&s, false)?,
-        q1: percentile(&s, 0.25)?,
-        q3: percentile(&s, 0.75)?,
+        q1: percentile_sorted(&s, 0.25)?,
+        q3: percentile_sorted(&s, 0.75)?,
     })
 }
 

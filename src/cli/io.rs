@@ -15,23 +15,71 @@ use stury::formats::detect::{
     sniff_bytes_with_eof,
 };
 use stury::host::{
-    ByteRead, Executor, FileReadAt, InlineExecutor, IoError, OwnedReadAt, ReadAt, ReadAtByteRead,
-    StdRead, ThreadPoolExecutor,
+    ByteRead, CancelToken, Executor, FileReadAt, InlineExecutor, IoError, OwnedReadAt, ReadAt,
+    ReadAtByteRead, StdRead, ThreadPoolExecutor,
 };
 use stury::io::compress::{DEFAULT_MAX_DECOMPRESSED_BYTES, Lz4FrameReader};
-use stury::io::stream::{StreamEncoding, TranscodingReader};
-use stury::io::{Bzip2Reader, Compression, XzReader, decompress_auto, detect_compression};
+use stury::io::stream::{TextEncoding, TranscodingReader};
+use stury::io::{Bzip2Reader, Compression, XzReader, decompress_with, detect_compression};
 use stury::lang::jq::ModuleLoader;
 use stury::model::format::FormatId;
+use stury::ops::query::table_func::CompressionOpt;
 
-use super::args::CliOptions;
+/// Explicit input decompression policy for CLI / SQL table-function file opens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum InputCompression {
+    #[default]
+    Auto,
+    None,
+    Gzip,
+    Zstd,
+    Lz4,
+    Bzip2,
+    Xz,
+}
+
+impl InputCompression {
+    #[inline]
+    pub(crate) const fn strip_comp_ext(self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    #[inline]
+    const fn expected_codec(self) -> Option<Compression> {
+        match self {
+            Self::Auto | Self::None => None,
+            Self::Gzip => Some(Compression::Gzip),
+            Self::Zstd => Some(Compression::Zstd),
+            Self::Lz4 => Some(Compression::Lz4),
+            Self::Bzip2 => Some(Compression::Bzip2),
+            Self::Xz => Some(Compression::Xz),
+        }
+    }
+}
+
+impl From<CompressionOpt> for InputCompression {
+    #[inline]
+    fn from(opt: CompressionOpt) -> Self {
+        match opt {
+            CompressionOpt::Auto => Self::Auto,
+            CompressionOpt::None => Self::None,
+            CompressionOpt::Gzip => Self::Gzip,
+            CompressionOpt::Zstd => Self::Zstd,
+            CompressionOpt::Lz4 => Self::Lz4,
+            CompressionOpt::Bzip2 => Self::Bzip2,
+            CompressionOpt::Xz => Self::Xz,
+            _ => Self::Auto,
+        }
+    }
+}
+
+use super::args::{CliOptions, Subcommand};
 use super::diag::CliError as E;
 
 /// Inputs smaller than 256 KiB run inline with zero thread-pool spinup.
 pub(crate) const INLINE_THRESHOLD_BYTES: u64 = 256 * 1024;
 /// Sensitive directory components refused inside workspace-jailed `serve`/`mcp` paths and SQL globs.
-pub(crate) const SENSITIVE_DIR_COMPONENTS: &[&str] = &[".ssh", ".gnupg", ".aws", ".kube", ".git"];
-const OLE2_MAGIC: &[u8; 8] = b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1";
+const SENSITIVE_DIR_COMPONENTS: &[&str] = &[".ssh", ".gnupg", ".aws", ".kube", ".git"];
 
 #[inline]
 pub(crate) fn is_sensitive_dir_component(name: &str) -> bool {
@@ -64,18 +112,6 @@ pub(crate) fn is_binary_format(fmt: FormatId) -> bool {
     )
 }
 
-pub(crate) fn compression_name(c: CompressionKind) -> &'static str {
-    match c {
-        CompressionKind::None => "none",
-        CompressionKind::Gzip => "gzip",
-        CompressionKind::Zstd => "zstd",
-        CompressionKind::Lz4 => "lz4",
-        CompressionKind::Bzip2 => "bzip2",
-        CompressionKind::Xz => "xz",
-        CompressionKind::Brotli => "brotli",
-    }
-}
-
 fn io_use(ctx: &str, e: impl Display) -> E {
     E::usage(format!("stury: {ctx}: {e}"))
 }
@@ -93,12 +129,12 @@ pub(crate) fn map_stream_err(ctx: &str, e: IoError) -> E {
     }
 }
 
-fn map_tx_enc(enc: DetectEncoding) -> Option<StreamEncoding> {
+fn map_tx_enc(enc: DetectEncoding) -> Option<TextEncoding> {
     match enc {
-        DetectEncoding::Utf16Le => Some(StreamEncoding::Utf16Le),
-        DetectEncoding::Utf16Be => Some(StreamEncoding::Utf16Be),
-        DetectEncoding::Utf32Le => Some(StreamEncoding::Utf32Le),
-        DetectEncoding::Utf32Be => Some(StreamEncoding::Utf32Be),
+        DetectEncoding::Utf16Le => Some(TextEncoding::Utf16Le),
+        DetectEncoding::Utf16Be => Some(TextEncoding::Utf16Be),
+        DetectEncoding::Utf32Le => Some(TextEncoding::Utf32Le),
+        DetectEncoding::Utf32Be => Some(TextEncoding::Utf32Be),
         _ => None,
     }
 }
@@ -263,36 +299,195 @@ impl<R: Read> Read for GzipReader<R> {
     }
 }
 
-#[cfg(all(
-    feature = "io-zstd",
-    not(all(feature = "io-zstd-c", not(target_family = "wasm")))
+#[cfg(any(
+    all(feature = "io-zstd-c", not(target_family = "wasm")),
+    feature = "io-zstd"
 ))]
-struct RuzstdAdapter<R>(R);
-#[cfg(all(
-    feature = "io-zstd",
-    not(all(feature = "io-zstd-c", not(target_family = "wasm")))
-))]
-impl<R: Read> ruzstd::io::Read for RuzstdAdapter<R> {
-    fn read(&mut self, b: &mut [u8]) -> Result<usize, ruzstd::io::Error> {
-        self.0
-            .read(b)
-            .map_err(|_| ruzstd::io::Error::from(ruzstd::io::ErrorKind::Other))
+fn zstd_window_log(window_cap: Option<usize>) -> u32 {
+    let max_log = stury::io::compress::DEFAULT_ZSTD_WINDOW_LOG_MAX;
+    match window_cap {
+        Some(cap) => {
+            let clog2 = if cap <= 1 {
+                0u32
+            } else {
+                usize::BITS - (cap - 1).leading_zeros()
+            };
+            clog2.clamp(10, max_log)
+        }
+        None => max_log,
     }
+}
+
+#[cfg(all(
+    feature = "io-zstd",
+    not(all(feature = "io-zstd-c", not(target_family = "wasm")))
+))]
+struct RuzstdReadRef<'a, R>(&'a mut R);
+#[cfg(all(
+    feature = "io-zstd",
+    not(all(feature = "io-zstd-c", not(target_family = "wasm")))
+))]
+impl<R: Read> ruzstd::io::Read for RuzstdReadRef<'_, R> {
+    fn read(&mut self, b: &mut [u8]) -> Result<usize, ruzstd::io::Error> {
+        read_retry(self.0, b).map_err(|_| ruzstd::io::Error::from(ruzstd::io::ErrorKind::Other))
+    }
+}
+
+#[cfg(all(
+    feature = "io-zstd",
+    not(all(feature = "io-zstd-c", not(target_family = "wasm")))
+))]
+struct RuzstdOneByteChain<'a, R> {
+    first: Option<u8>,
+    inner: &'a mut R,
 }
 #[cfg(all(
     feature = "io-zstd",
     not(all(feature = "io-zstd-c", not(target_family = "wasm")))
 ))]
-impl<R: Read> Read
-    for RuzstdAdapter<
-        ruzstd::decoding::StreamingDecoder<RuzstdAdapter<R>, ruzstd::decoding::FrameDecoder>,
-    >
-{
+impl<R: Read> ruzstd::io::Read for RuzstdOneByteChain<'_, R> {
+    fn read(&mut self, b: &mut [u8]) -> Result<usize, ruzstd::io::Error> {
+        if b.is_empty() {
+            return Ok(0);
+        }
+        if let Some(byte) = self.first.take() {
+            b[0] = byte;
+            return Ok(1);
+        }
+        read_retry(self.inner, b).map_err(|_| ruzstd::io::Error::from(ruzstd::io::ErrorKind::Other))
+    }
+}
+
+#[cfg(all(
+    feature = "io-zstd",
+    not(all(feature = "io-zstd-c", not(target_family = "wasm")))
+))]
+struct RuzstdStreamReader<R> {
+    inner: R,
+    dec: ruzstd::decoding::FrameDecoder,
+    in_frame: bool,
+    eof: bool,
+    saw_frame: bool,
+}
+
+#[cfg(all(
+    feature = "io-zstd",
+    not(all(feature = "io-zstd-c", not(target_family = "wasm")))
+))]
+impl<R: Read> RuzstdStreamReader<R> {
+    fn new(inner: R, win_log: u32) -> Self {
+        let mut dec = ruzstd::decoding::FrameDecoder::new();
+        dec.set_max_window_size(1u64 << win_log);
+        Self {
+            inner,
+            dec,
+            in_frame: false,
+            eof: false,
+            saw_frame: false,
+        }
+    }
+
+    fn discard_exact(&mut self, mut rem: u64) -> io::Result<()> {
+        let mut scratch = [0u8; 4096];
+        while rem > 0 {
+            let want = rem.min(scratch.len() as u64) as usize;
+            match read_retry(&mut self.inner, &mut scratch[..want])? {
+                0 => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "truncated zstd skippable frame",
+                    ));
+                }
+                n => rem -= n as u64,
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(all(
+    feature = "io-zstd",
+    not(all(feature = "io-zstd-c", not(target_family = "wasm")))
+))]
+impl<R: Read> Read for RuzstdStreamReader<R> {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        use ruzstd::decoding::BlockDecodingStrategy;
+        use ruzstd::decoding::errors::{FrameDecoderError, ReadFrameHeaderError};
         use ruzstd::io::Read as _;
-        self.0
-            .read(out)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "corrupt zstd"))
+
+        if out.is_empty() || self.eof {
+            return Ok(0);
+        }
+        loop {
+            if !self.in_frame {
+                let mut first = [0u8; 1];
+                match read_retry(&mut self.inner, &mut first)? {
+                    0 => {
+                        self.eof = true;
+                        if !self.saw_frame {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "truncated zstd",
+                            ));
+                        }
+                        return Ok(0);
+                    }
+                    _ => {
+                        let mut src = RuzstdOneByteChain {
+                            first: Some(first[0]),
+                            inner: &mut self.inner,
+                        };
+                        match self.dec.init(&mut src) {
+                            Ok(()) => {
+                                self.in_frame = true;
+                                self.saw_frame = true;
+                            }
+                            Err(FrameDecoderError::ReadFrameHeaderError(
+                                ReadFrameHeaderError::SkipFrame { length, .. },
+                            )) => {
+                                self.saw_frame = true;
+                                self.discard_exact(u64::from(length))?;
+                                continue;
+                            }
+                            Err(FrameDecoderError::WindowSizeTooBig { .. }) => {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::OutOfMemory,
+                                    "zstd window size exceeds limit",
+                                ));
+                            }
+                            Err(_) => {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    "corrupt zstd",
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            if self.dec.can_collect() == 0 {
+                if self.dec.is_finished() {
+                    self.in_frame = false;
+                    continue;
+                }
+                let mut src = RuzstdReadRef(&mut self.inner);
+                self.dec
+                    .decode_blocks(&mut src, BlockDecodingStrategy::UptoBytes(65_536))
+                    .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "corrupt zstd"))?;
+            }
+            if self.dec.can_collect() > 0 {
+                let n = self
+                    .dec
+                    .read(out)
+                    .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "corrupt zstd"))?;
+                if n > 0 {
+                    return Ok(n);
+                }
+            }
+            if self.dec.is_finished() && self.dec.can_collect() == 0 {
+                self.in_frame = false;
+            }
+        }
     }
 }
 
@@ -303,14 +498,17 @@ fn check_unsupported_container(
     path: Option<&str>,
     explicit_fmt: Option<FormatId>,
     full_peek: bool,
+    strip_comp_ext: bool,
 ) -> Result<(), E> {
-    let path_fmt = explicit_fmt.or_else(|| detect_format_from_path(path));
+    let path_fmt = explicit_fmt.or_else(|| detect_format_from_path_with_comp(path, strip_comp_ext));
     let is_br = path.is_some_and(|p| {
         let l = p.to_ascii_lowercase();
         l.ends_with(".br") || l.ends_with(".brotli")
     });
     let unsup = match sn.compression {
-        CompressionKind::Brotli if path_fmt.is_none() && (is_br || head.len() >= 16) => {
+        CompressionKind::Brotli
+            if strip_comp_ext && path_fmt.is_none() && (is_br || head.len() >= 16) =>
+        {
             Some(("brotli", "brotli -dc"))
         }
         _ => None,
@@ -327,11 +525,6 @@ fn check_unsupported_container(
     {
         return Err(E::runtime(format!(
             "stury: {name}: generic ZIP archive is not a supported document format (extract an entry or pass an .xlsx/.ods spreadsheet)"
-        )));
-    }
-    if head.starts_with(OLE2_MAGIC) && path_fmt.is_none() {
-        return Err(E::runtime(format!(
-            "stury: {name}: legacy binary .xls (OLE2) format is not supported (convert to .xlsx or .csv first)"
         )));
     }
     Ok(())
@@ -357,7 +550,10 @@ fn probe_head(
         let needs_more = head.len() < 16
             && (matches!(
                 head.first(),
-                Some(0x1F | 0x28 | 0x04 | 0x02 | 0x42 | 0xFD | 0x50 | 0xD0 | 0xFF | 0xFE | 0x00)
+                Some(
+                    0x1F | 0x28 | 0x04 | 0x02 | 0x42 | 0xFD | 0x50
+                        ..=0x5F | 0xD0 | 0xFF | 0xFE | 0x00
+                )
             ) || (head.len() >= 2 && (head[0] == 0 || head[1] == 0)));
         if !needs_more {
             break;
@@ -377,29 +573,76 @@ fn comp_to_kind(c: Compression) -> CompressionKind {
     }
 }
 
+#[inline]
+fn is_skippable_frame_magic(head: &[u8]) -> bool {
+    head.len() >= 4
+        && (u32::from_le_bytes([head[0], head[1], head[2], head[3]]) & 0xFFFF_FFF0) == 0x184D_2A50
+}
+
+fn check_expected_compression(
+    name: &str,
+    comp: InputCompression,
+    head: &[u8],
+    detected: Compression,
+) -> Result<(), E> {
+    if let Some(expected) = comp.expected_codec()
+        && detected != expected
+    {
+        if matches!(comp, InputCompression::Zstd | InputCompression::Lz4)
+            && is_skippable_frame_magic(head)
+        {
+            return Ok(());
+        }
+        return Err(E::runtime(format!(
+            "stury: {name}: expected {} compressed input (magic header mismatch, detected '{}')",
+            comp_to_kind(expected).canonical_name(),
+            comp_to_kind(detected).canonical_name(),
+        )));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn wrap_stream_pipeline(
     inner: Box<dyn Read + Send>,
     name: &str,
     path: Option<&str>,
     explicit_fmt: Option<FormatId>,
     max_memory: Option<usize>,
-    transcode: (bool, Option<StreamEncoding>, bool),
-    allow_decomp: bool,
+    zstd_window_cap: Option<usize>,
+    transcode: (bool, Option<TextEncoding>, bool),
+    comp: InputCompression,
 ) -> Result<(PeekByteRead, CompressionKind, SniffResult), E> {
     let (transcode_text, explicit_enc, lossy) = transcode;
+    let strip_comp_ext = comp.strip_comp_ext();
     let (mut head, mut eof, mut rest) =
         probe_head(inner).map_err(|e| map_stream_err(name, IoError::from(e)))?;
     let mut sniffed = sniff_bytes_with_eof(&head, eof);
-    check_unsupported_container(&head, &sniffed, name, path, explicit_fmt, eof)?;
     let outer_c = detect_compression(&head);
-    let outer_comp = if outer_c == Compression::None {
+    check_expected_compression(name, comp, &head, outer_c)?;
+    if comp.expected_codec().is_none() {
+        check_unsupported_container(
+            &head,
+            &sniffed,
+            name,
+            path,
+            explicit_fmt,
+            eof,
+            strip_comp_ext,
+        )?;
+    }
+    let effective_codec = comp.expected_codec().unwrap_or(outer_c);
+    let outer_comp = if comp == InputCompression::None {
+        CompressionKind::None
+    } else if effective_codec == Compression::None {
         sniffed.compression
     } else {
-        comp_to_kind(outer_c)
+        comp_to_kind(effective_codec)
     };
     let mut cur: Box<dyn Read + Send> = Box::new(Cursor::new(head.clone()).chain(rest));
-    if allow_decomp && outer_c != Compression::None {
-        let mut decomp: Box<dyn Read + Send> = match outer_c {
+    let do_decomp = comp != InputCompression::None && effective_codec != Compression::None;
+    if do_decomp {
+        let mut decomp: Box<dyn Read + Send> = match effective_codec {
             #[cfg(all(feature = "io-gzip", not(target_family = "wasm")))]
             Compression::Gzip => Box::new(GzipReader {
                 inner: cur,
@@ -414,17 +657,18 @@ fn wrap_stream_pipeline(
             Compression::Zstd => {
                 let mut dec =
                     zstd::stream::read::Decoder::new(cur).map_err(|e| E::rt_at(name, e))?;
-                dec.window_log_max(25).map_err(|e| E::rt_at(name, e))?;
+                let win_log = zstd_window_log(zstd_window_cap);
+                dec.window_log_max(win_log).map_err(|e| E::rt_at(name, e))?;
                 Box::new(ZstdErrMap(dec))
             }
             #[cfg(all(
                 feature = "io-zstd",
                 not(all(feature = "io-zstd-c", not(target_family = "wasm")))
             ))]
-            Compression::Zstd => Box::new(RuzstdAdapter(
-                ruzstd::decoding::StreamingDecoder::new(RuzstdAdapter(cur))
-                    .map_err(|_| E::rt_at(name, "corrupt zstd"))?,
-            )),
+            Compression::Zstd => {
+                let win_log = zstd_window_log(zstd_window_cap);
+                Box::new(RuzstdStreamReader::new(cur, win_log))
+            }
             Compression::Lz4 => {
                 let r = Lz4FrameReader::new(StdRead::new(cur));
                 Box::new(ByteReadToStd(match max_memory {
@@ -449,25 +693,32 @@ fn wrap_stream_pipeline(
             c => {
                 return Err(E::runtime(format!(
                     "stury: {name}: compression '{}' is not supported in this build",
-                    compression_name(comp_to_kind(c))
+                    c.canonical_name()
                 )));
             }
         };
-        if let Some(lim) = max_memory {
-            decomp = Box::new(LimitedRead(decomp, lim as u64));
-        }
+        let decomp_cap = max_memory.unwrap_or(DEFAULT_MAX_DECOMPRESSED_BYTES) as u64;
+        decomp = Box::new(LimitedRead(decomp, decomp_cap));
         (head, eof, rest) =
             probe_head(decomp).map_err(|e| map_stream_err(name, IoError::from(e)))?;
         sniffed = sniff_bytes_with_eof(&head, eof);
-        check_unsupported_container(&head, &sniffed, name, path, explicit_fmt, eof)?;
+        check_unsupported_container(
+            &head,
+            &sniffed,
+            name,
+            path,
+            explicit_fmt,
+            eof,
+            strip_comp_ext,
+        )?;
         cur = Box::new(Cursor::new(head).chain(rest));
     }
     let bin_hint = explicit_fmt
-        .or_else(|| detect_format_from_path(path))
+        .or_else(|| detect_format_from_path_with_comp(path, strip_comp_ext))
         .is_some_and(is_binary_format);
     let eff_enc = match explicit_enc {
-        Some(enc) if enc != StreamEncoding::Auto || lossy => Some(enc),
-        _ if lossy => Some(StreamEncoding::Auto),
+        Some(enc) if enc != TextEncoding::Auto || lossy => Some(enc),
+        _ if lossy => Some(TextEncoding::Auto),
         _ => map_tx_enc(sniffed.encoding),
     };
     let final_r: Box<dyn Read + Send> = if transcode_text
@@ -475,7 +726,11 @@ fn wrap_stream_pipeline(
         && let Some(enc) = eff_enc
     {
         Box::new(ByteReadToStd(
-            TranscodingReader::new(PeekByteRead::new(cur), enc).with_lossy(lossy),
+            TranscodingReader::new(PeekByteRead::new(cur), enc).with_policy(if lossy {
+                stury::io::TranscodePolicy::Lossy
+            } else {
+                stury::io::TranscodePolicy::Strict
+            }),
         ))
     } else {
         cur
@@ -531,7 +786,7 @@ impl PeekByteRead {
     pub(crate) fn new<R: Read + Send + 'static>(inner: R) -> Self {
         Self(PeekReader::new(Box::new(inner)))
     }
-    pub(crate) fn sniff_result(&mut self) -> Option<SniffResult> {
+    fn sniff_result(&mut self) -> Option<SniffResult> {
         self.0.sniff().ok()
     }
     pub(crate) fn is_empty(&mut self) -> io::Result<bool> {
@@ -629,13 +884,16 @@ impl InputSource {
             Self::Stream { reader, name, .. } => reader.is_empty().map_err(|e| E::rt_at(name, e)),
         }
     }
-    pub(crate) fn detect_format(
+    pub(crate) fn try_detect_format(
         &mut self,
         explicit: Option<FormatId>,
         path: Option<&str>,
-    ) -> FormatId {
-        if let Some(f) = explicit.or_else(|| detect_format_from_path(path)) {
-            return f;
+        strip_comp_ext: bool,
+    ) -> Option<FormatId> {
+        if let Some(f) =
+            explicit.or_else(|| detect_format_from_path_with_comp(path, strip_comp_ext))
+        {
+            return Some(f);
         }
         let sn = match self {
             Self::Random {
@@ -651,9 +909,25 @@ impl InputSource {
                 sniff.as_ref()
             }
         };
-        sn.and_then(|s| s.format).unwrap_or(FormatId::Json)
+        sn.and_then(|s| s.format)
+    }
+    pub(crate) fn detect_format(
+        &mut self,
+        explicit: Option<FormatId>,
+        path: Option<&str>,
+    ) -> FormatId {
+        self.try_detect_format(explicit, path, true)
+            .unwrap_or(FormatId::Json)
     }
     pub(crate) fn read_all_bounded(self, max_memory: Option<usize>) -> Result<Vec<u8>, E> {
+        self.read_all_bounded_with_cancel(max_memory, super::cancel::token())
+    }
+    pub(crate) fn read_all_bounded_with_cancel(
+        self,
+        max_memory: Option<usize>,
+        cancel_tok: &dyn CancelToken,
+    ) -> Result<Vec<u8>, E> {
+        super::cancel::check_cancel_tok(cancel_tok)?;
         let cap = match (max_memory, self.compression()) {
             (Some(m), _) => m,
             (None, CompressionKind::None) => usize::MAX,
@@ -680,7 +954,7 @@ impl InputSource {
             }
             Self::Stream {
                 mut reader, name, ..
-            } => read_stream_bounded(&mut reader, &name, cap),
+            } => read_stream_bounded_with_cancel(&mut reader, &name, cap, cancel_tok),
         }
     }
 }
@@ -709,13 +983,15 @@ pub(crate) fn refuse_compressed_in_place(src: &InputSource, o: &CliOptions) -> R
     Ok(())
 }
 
-pub(crate) fn read_stream_bounded(
+fn read_stream_bounded_with_cancel(
     r: &mut dyn ByteRead,
     name: &str,
     max_mem: usize,
+    cancel_tok: &dyn CancelToken,
 ) -> Result<Vec<u8>, E> {
     let (mut out, mut chunk) = (Vec::new(), [0u8; 64 * 1024]);
     loop {
+        super::cancel::check_cancel_tok(cancel_tok)?;
         let n = r.read(&mut chunk).map_err(|e| map_stream_err(name, e))?;
         if n == 0 {
             return Ok(out);
@@ -729,6 +1005,14 @@ pub(crate) fn read_stream_bounded(
     }
 }
 
+pub(crate) fn read_stream_bounded(
+    r: &mut dyn ByteRead,
+    name: &str,
+    max_mem: usize,
+) -> Result<Vec<u8>, E> {
+    read_stream_bounded_with_cancel(r, name, max_mem, super::cancel::token())
+}
+
 pub(crate) fn open_input_bounded(
     path: Option<&str>,
     max_memory: Option<usize>,
@@ -737,27 +1021,64 @@ pub(crate) fn open_input_bounded(
     open_input_with_opts(
         path,
         max_memory,
+        max_memory,
         explicit_fmt,
         true,
         None,
         false,
-        true,
+        InputCompression::Auto,
         true,
     )
 }
 
 pub(crate) fn open_input_cli(path: Option<&str>, o: &CliOptions) -> Result<InputSource, E> {
-    let emit_warnings =
-        !(o.mcp || o.serve_stdio || o.serve_socket.is_some() || o.serve_http.is_some());
+    open_input_with_compression_and_window(path, o, InputCompression::Auto, o.max_memory)
+}
+
+pub(crate) fn open_input_with_compression_and_window(
+    path: Option<&str>,
+    o: &CliOptions,
+    comp: InputCompression,
+    zstd_window_cap: Option<usize>,
+) -> Result<InputSource, E> {
+    let emit_warnings = !(matches!(o.subcommand, Subcommand::Mcp | Subcommand::Serve)
+        || o.serve_stdio
+        || o.serve_socket.is_some()
+        || o.serve_http.is_some());
     open_input_with_opts(
         path,
         o.max_memory,
+        zstd_window_cap,
         o.from,
         true,
         o.encoding,
         o.encoding_lossy,
-        true,
+        comp,
         emit_warnings,
+    )
+}
+
+/// Wraps an already-opened, TOCTOU-verified regular `(File, Metadata)` (e.g. from
+/// `JailedWorkspace::open_resolved_regular`) directly into an [`InputSource`] using
+/// `display_name` for provenance/diagnostics, without re-opening by path or probing `{p}-wal`.
+pub(crate) fn open_input_from_file(
+    file: File,
+    display_name: String,
+    o: &CliOptions,
+    comp: InputCompression,
+    zstd_window_cap: Option<usize>,
+) -> Result<InputSource, E> {
+    open_regular_file_source(
+        file,
+        display_name,
+        o.max_memory,
+        zstd_window_cap,
+        o.from,
+        true,
+        o.encoding,
+        o.encoding_lossy,
+        comp,
+        false,
     )
 }
 
@@ -769,27 +1090,166 @@ pub(crate) fn open_input_raw(
     open_input_with_opts(
         path,
         max_memory,
+        max_memory,
         explicit_fmt,
         false,
         None,
         false,
-        false,
+        InputCompression::None,
         false,
     )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn open_regular_file_source(
+    file: File,
+    display_name: String,
+    max_memory: Option<usize>,
+    zstd_window_cap: Option<usize>,
+    explicit_fmt: Option<FormatId>,
+    transcode_text: bool,
+    explicit_enc: Option<TextEncoding>,
+    lossy: bool,
+    comp: InputCompression,
+    check_wal: bool,
+) -> Result<InputSource, E> {
+    let force_tx = explicit_enc.is_some_and(|e| e != TextEncoding::Auto) || lossy;
+    let strip_comp_ext = comp.strip_comp_ext();
+    let ra: Arc<dyn ReadAt> =
+        Arc::new(FileReadAt::from_file(file).map_err(|e| io_use(&display_name, e))?);
+    let len = ra.len();
+    let mut hb = [0u8; 256];
+    let head = if let Some(s) = ra.as_slice() {
+        &s[..s.len().min(256)]
+    } else {
+        let n = len.min(256) as usize;
+        if n > 0 {
+            ra.read_exact_at(0, &mut hb[..n])
+                .map_err(|e| io_use(&display_name, e))?;
+        }
+        &hb[..n]
+    };
+    let sn = sniff_bytes_with_eof(head, (head.len() as u64) >= len);
+    let full_sn = if (sn.is_zip || sn.format.is_none()) && (head.len() as u64) < len {
+        sniff_read_at(
+            ra.as_ref(),
+            len,
+            if sn.is_zip {
+                DEFAULT_PEEK_BYTES
+            } else {
+                head.len()
+            },
+        )
+    } else {
+        sn
+    };
+    let det_c = detect_compression(head);
+    check_expected_compression(&display_name, comp, head, det_c)?;
+    if comp.expected_codec().is_none() {
+        check_unsupported_container(
+            head,
+            &full_sn,
+            &display_name,
+            Some(&display_name),
+            explicit_fmt,
+            true,
+            strip_comp_ext,
+        )?;
+    }
+    if check_wal
+        && (full_sn.format == Some(FormatId::Sqlite) || explicit_fmt == Some(FormatId::Sqlite))
+    {
+        let wal_path = PathBuf::from(format!("{display_name}-wal"));
+        if wal_path
+            .metadata()
+            .is_ok_and(|m| m.is_file() && m.len() > 0)
+        {
+            let _ = writeln!(
+                io::stderr().lock(),
+                "{}",
+                stury::formats::sqlite::wal_companion_warning(&display_name)
+            );
+        }
+    }
+    let bin = explicit_fmt
+        .or_else(|| detect_format_from_path_with_comp(Some(&display_name), strip_comp_ext))
+        .is_some_and(is_binary_format);
+    let effective_codec = comp.expected_codec().unwrap_or(det_c);
+    let do_decomp = comp != InputCompression::None && effective_codec != Compression::None;
+    if do_decomp
+        && !force_tx
+        && !(transcode_text && !bin && map_tx_enc(full_sn.encoding).is_some())
+        && let Some(raw_slice) = ra.as_slice()
+        && raw_slice.len() <= 256 * 1024
+    {
+        let mut out = Vec::new();
+        let cap = max_memory.unwrap_or(DEFAULT_MAX_DECOMPRESSED_BYTES);
+        decompress_with(effective_codec, raw_slice, &mut out, cap)
+            .map_err(|e| E::rt_at(&display_name, e))?;
+        let inner_head = &out[..out.len().min(DEFAULT_PEEK_BYTES)];
+        let inner_sn = sniff_bytes_with_eof(inner_head, true);
+        check_unsupported_container(
+            inner_head,
+            &inner_sn,
+            &display_name,
+            Some(&display_name),
+            explicit_fmt,
+            true,
+            strip_comp_ext,
+        )?;
+        if !transcode_text || bin || map_tx_enc(inner_sn.encoding).is_none() {
+            let out_len = out.len() as u64;
+            return Ok(InputSource::Random {
+                reader: Arc::new(OwnedReadAt::from_vec(out)),
+                name: display_name,
+                len: out_len,
+                compression: comp_to_kind(effective_codec),
+                sniff: Some(inner_sn),
+            });
+        }
+    }
+    if !do_decomp
+        && !(transcode_text && !bin && (force_tx || map_tx_enc(full_sn.encoding).is_some()))
+    {
+        return Ok(InputSource::Random {
+            reader: ra,
+            name: display_name,
+            len,
+            compression: CompressionKind::None,
+            sniff: Some(full_sn),
+        });
+    }
+    let std_r: Box<dyn Read + Send> = Box::new(ByteReadToStd(ReadAtByteRead::new(ra)));
+    let (reader, compression, sniff) = wrap_stream_pipeline(
+        std_r,
+        &display_name,
+        Some(&display_name),
+        explicit_fmt,
+        max_memory,
+        zstd_window_cap,
+        (transcode_text, explicit_enc, lossy),
+        comp,
+    )?;
+    Ok(InputSource::Stream {
+        reader,
+        name: display_name,
+        compression,
+        sniff: Some(sniff),
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
 fn open_input_with_opts(
     path: Option<&str>,
     max_memory: Option<usize>,
+    zstd_window_cap: Option<usize>,
     explicit_fmt: Option<FormatId>,
     transcode_text: bool,
-    explicit_enc: Option<StreamEncoding>,
+    explicit_enc: Option<TextEncoding>,
     lossy: bool,
-    allow_decomp: bool,
+    comp: InputCompression,
     emit_warnings: bool,
 ) -> Result<InputSource, E> {
-    let force_tx = explicit_enc.is_some_and(|e| e != StreamEncoding::Auto) || lossy;
     let (std_r, name, p_opt): (Box<dyn Read + Send>, String, Option<&str>) =
         match path.filter(|&p| p != "-") {
             None => (Box::new(io::stdin()), "<stdin>".into(), None),
@@ -799,103 +1259,18 @@ fn open_input_with_opts(
                 if !meta.is_file() {
                     (Box::new(file), p.into(), Some(p))
                 } else {
-                    let len = meta.len();
-                    let ra: Arc<dyn ReadAt> =
-                        Arc::new(FileReadAt::from_file(file).map_err(|e| io_use(p, e))?);
-                    let mut hb = [0u8; 256];
-                    let head = if let Some(s) = ra.as_slice() {
-                        &s[..s.len().min(256)]
-                    } else {
-                        let n = (len as usize).min(256);
-                        if n > 0 {
-                            ra.read_exact_at(0, &mut hb[..n])
-                                .map_err(|e| io_use(p, e))?;
-                        }
-                        &hb[..n]
-                    };
-                    let sn = sniff_bytes_with_eof(head, (head.len() as u64) >= len);
-                    let full_sn = if sn.is_zip && (head.len() as u64) < len {
-                        sniff_read_at(ra.as_ref(), len, DEFAULT_PEEK_BYTES)
-                    } else if sn.format.is_none()
-                        && (head.len() as u64) < len
-                        && probe_orc_tail(ra.as_ref(), len, head)
-                    {
-                        SniffResult {
-                            format: Some(FormatId::Orc),
-                            confidence: stury::formats::detect::SniffConfidence::Definite,
-                            compression: CompressionKind::None,
-                            encoding: stury::formats::detect::TextEncoding::Binary,
-                            is_zip: false,
-                            ambiguous: false,
-                            score: 100,
-                            alternatives: Vec::new(),
-                        }
-                    } else {
-                        sn
-                    };
-                    check_unsupported_container(head, &full_sn, p, Some(p), explicit_fmt, true)?;
-                    if emit_warnings
-                        && (full_sn.format == Some(FormatId::Sqlite)
-                            || explicit_fmt == Some(FormatId::Sqlite))
-                    {
-                        let wal_path = PathBuf::from(format!("{p}-wal"));
-                        if wal_path
-                            .metadata()
-                            .is_ok_and(|m| m.is_file() && m.len() > 0)
-                        {
-                            let _ = writeln!(
-                                io::stderr().lock(),
-                                "{}",
-                                stury::formats::sqlite::wal_companion_warning(p)
-                            );
-                        }
-                    }
-                    let bin = explicit_fmt
-                        .or_else(|| detect_format_from_path(Some(p)))
-                        .is_some_and(is_binary_format);
-                    let det_c = detect_compression(head);
-                    let comp = allow_decomp && det_c != Compression::None;
-                    if comp
-                        && !force_tx
-                        && !(transcode_text && !bin && map_tx_enc(full_sn.encoding).is_some())
-                        && let Some(raw_slice) = ra.as_slice()
-                        && raw_slice.len() <= 256 * 1024
-                    {
-                        let mut out = Vec::new();
-                        let cap = max_memory.unwrap_or(DEFAULT_MAX_DECOMPRESSED_BYTES);
-                        let used = decompress_auto(raw_slice, &mut out, cap)
-                            .map_err(|e| E::rt_at(p, e))?;
-                        let inner_sn =
-                            sniff_bytes_with_eof(&out[..out.len().min(DEFAULT_PEEK_BYTES)], true);
-                        if !transcode_text || bin || map_tx_enc(inner_sn.encoding).is_none() {
-                            let out_len = out.len() as u64;
-                            return Ok(InputSource::Random {
-                                reader: Arc::new(OwnedReadAt::from_vec(out)),
-                                name: p.into(),
-                                len: out_len,
-                                compression: comp_to_kind(used),
-                                sniff: Some(inner_sn),
-                            });
-                        }
-                    }
-                    if !comp
-                        && !(transcode_text
-                            && !bin
-                            && (force_tx || map_tx_enc(full_sn.encoding).is_some()))
-                    {
-                        return Ok(InputSource::Random {
-                            reader: ra,
-                            name: p.into(),
-                            len,
-                            compression: CompressionKind::None,
-                            sniff: Some(full_sn),
-                        });
-                    }
-                    (
-                        Box::new(ByteReadToStd(ReadAtByteRead::new(ra))),
+                    return open_regular_file_source(
+                        file,
                         p.into(),
-                        Some(p),
-                    )
+                        max_memory,
+                        zstd_window_cap,
+                        explicit_fmt,
+                        transcode_text,
+                        explicit_enc,
+                        lossy,
+                        comp,
+                        emit_warnings,
+                    );
                 }
             }
         };
@@ -905,8 +1280,9 @@ fn open_input_with_opts(
         p_opt,
         explicit_fmt,
         max_memory,
+        zstd_window_cap,
         (transcode_text, explicit_enc, lossy),
-        allow_decomp,
+        comp,
     )?;
     Ok(InputSource::Stream {
         reader,
@@ -916,26 +1292,43 @@ fn open_input_with_opts(
     })
 }
 
-pub(crate) fn detect_format_from_path(path: Option<&str>) -> Option<FormatId> {
+fn is_comp_ext(ext: &str) -> bool {
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "gz" | "gzip" | "zst" | "zstd" | "lz4" | "bz2" | "bzip2" | "xz" | "lzma2"
+    )
+}
+
+pub(crate) fn detect_format_from_path_with_comp(
+    path: Option<&str>,
+    strip_comp_ext: bool,
+) -> Option<FormatId> {
     let s = path.filter(|&p| p != "-")?;
     let raw = s.rsplit(['/', '\\']).next().unwrap_or(s);
-    let fname = raw
-        .rsplit_once('.')
-        .filter(|(stem, ext)| {
-            !stem.is_empty()
-                && matches!(
-                    ext.to_ascii_lowercase().as_str(),
-                    "gz" | "gzip" | "zst" | "zstd" | "lz4" | "bz2" | "bzip2" | "xz" | "lzma2"
-                )
-        })
-        .map_or(raw, |(stem, _)| stem);
-    if fname == ".env" || fname.starts_with(".env.") {
+    let fname = if strip_comp_ext {
+        raw.rsplit_once('.')
+            .filter(|(stem, ext)| !stem.is_empty() && is_comp_ext(ext))
+            .map_or(raw, |(stem, _)| stem)
+    } else {
+        raw
+    };
+    if fname == ".env"
+        || (fname.starts_with(".env.")
+            && (strip_comp_ext
+                || !fname
+                    .rsplit_once('.')
+                    .is_some_and(|(_, ext)| is_comp_ext(ext))))
+    {
         return Some(FormatId::Dotenv);
     }
     let (stem, ext) = fname.rsplit_once('.')?;
     (!stem.is_empty())
         .then(|| FormatId::from_extension(ext))
         .flatten()
+}
+
+pub(crate) fn detect_format_from_path(path: Option<&str>) -> Option<FormatId> {
+    detect_format_from_path_with_comp(path, true)
 }
 
 pub(crate) fn peek_read_at(reader: &dyn ReadAt, max_bytes: usize) -> Result<Vec<u8>, IoError> {
@@ -1001,49 +1394,21 @@ pub(crate) fn canonicalize_no_verbatim_or_self(p: &Path) -> PathBuf {
     canonicalize_no_verbatim(p).unwrap_or_else(|_| strip_win_verbatim_path(p))
 }
 
-fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
-
 /// Percent-decodes `raw` into bytes. When `strict`, rejects malformed `%` escapes;
 /// when `reject_nul`, rejects literal or decoded NUL (`0x00`) bytes.
-pub(crate) fn percent_decode_bytes(
+fn percent_decode_bytes(
     raw: &str,
     strict: bool,
     reject_nul: bool,
 ) -> Result<Vec<u8>, &'static str> {
-    let bytes = raw.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if reject_nul && bytes[i] == 0 {
-            return Err("file URI contains NUL byte");
-        }
-        if bytes[i] == b'%' {
-            if i + 2 < bytes.len()
-                && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
-            {
-                let b = (hi << 4) | lo;
-                if reject_nul && b == 0 {
-                    return Err("file URI contains NUL byte (%00)");
-                }
-                out.push(b);
-                i += 3;
-                continue;
-            }
-            if strict {
-                return Err("invalid percent-encoding in file URI");
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    Ok(out)
+    use stury::model::format_validate::PercentDecodeError;
+    stury::model::format_validate::percent_decode_bytes(raw.as_bytes(), strict, reject_nul).map_err(
+        |e| match e {
+            PercentDecodeError::RawNul => "file URI contains NUL byte",
+            PercentDecodeError::EncodedNul => "file URI contains NUL byte (%00)",
+            PercentDecodeError::InvalidEscape => "invalid percent-encoding in file URI",
+        },
+    )
 }
 
 pub(crate) fn percent_decode_utf8(raw: &str, strict: bool) -> Result<String, &'static str> {
@@ -1061,7 +1426,7 @@ pub(crate) fn percent_decode_lossy(raw: &str) -> String {
 
 pub(crate) fn json_quote(s: &str) -> String {
     let mut buf = Vec::with_capacity(s.len() + 2);
-    stury::model::write::write_json_escaped_str(s.as_bytes(), false, &mut buf);
+    stury::model::write::write_quoted_escaped_str_sink(s.as_bytes(), b'"', false, &mut buf);
     String::from_utf8(buf).unwrap_or_else(|_| String::from("\"\""))
 }
 
@@ -1308,5 +1673,127 @@ mod tests {
             Some(FormatId::Csv)
         );
         assert_eq!(detect_format_from_path(Some("archive.gz")), None);
+        // `.env.gz` with `strip_comp_ext = false` (`compression = 'none'`) must NOT detect Dotenv.
+        assert_eq!(
+            detect_format_from_path_with_comp(Some(".env.gz"), true),
+            Some(FormatId::Dotenv)
+        );
+        assert_eq!(
+            detect_format_from_path_with_comp(Some(".env.gz"), false),
+            None
+        );
+        assert_eq!(
+            detect_format_from_path_with_comp(Some(".env.local"), false),
+            Some(FormatId::Dotenv)
+        );
+    }
+
+    #[test]
+    fn probe_head_reads_past_1_byte_for_all_skippable_magics() {
+        struct OneByteReader(Vec<u8>, usize);
+        impl Read for OneByteReader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.1 >= self.0.len() || buf.is_empty() {
+                    return Ok(0);
+                }
+                buf[0] = self.0[self.1];
+                self.1 += 1;
+                Ok(1)
+            }
+        }
+        // Skippable magic 0x184D_2A51 (LE bytes: 0x51, 0x2A, 0x4D, 0x18) + length 0 + payload.
+        let data = vec![0x51, 0x2A, 0x4D, 0x18, 0, 0, 0, 0, b'{', b'}'];
+        let (head, eof, _rest) = probe_head(Box::new(OneByteReader(data.clone(), 0))).unwrap();
+        assert_eq!(head, data);
+        assert!(eof);
+        assert!(is_skippable_frame_magic(&head));
+    }
+
+    #[test]
+    fn xz_8mib_dict_header_succeeds_through_stream_pipeline_under_1mib_max_memory() {
+        // Minimal valid XZ stream with LZMA2 8 MiB dictionary property (0x16) and uncompressed chunk.
+        let payload = b"id,v\n1,ok\n";
+        let crc32 = stury::io::checksum::crc32_ieee;
+        let mut xz = Vec::from([0xFDu8, 0x37, 0x7A, 0x58, 0x5A, 0x00, 0x00, 0x00]);
+        xz.extend_from_slice(&crc32(&[0x00, 0x00]).to_le_bytes());
+        // Block header: flags=0, filter=[0x21 (LZMA2), 0x01 (props len), 0x16 (8 MiB dict)].
+        let mut body = vec![0x00u8, 0x21, 0x01, 0x16];
+        while (body.len() + 5) % 4 != 0 {
+            body.push(0x00);
+        }
+        let mut bh = vec![((body.len() + 5) / 4 - 1) as u8];
+        bh.extend_from_slice(&body);
+        bh.extend_from_slice(&crc32(&bh).to_le_bytes());
+        let bh_len = bh.len();
+        xz.extend_from_slice(&bh);
+        // LZMA2 uncompressed chunk + end marker, padded to 4-byte boundary.
+        let mut blk = vec![0x01u8, 0x00, (payload.len() - 1) as u8];
+        blk.extend_from_slice(payload);
+        blk.push(0x00);
+        let unpadded = (bh_len + blk.len()) as u8;
+        while blk.len() % 4 != 0 {
+            blk.push(0x00);
+        }
+        xz.extend_from_slice(&blk);
+        // Index + Stream Footer (CheckType::None).
+        let mut idx = vec![0x00u8, 0x01, unpadded, payload.len() as u8];
+        while (idx.len() + 4) % 4 != 0 {
+            idx.push(0x00);
+        }
+        let bsize = ((idx.len() + 4) / 4 - 1) as u8;
+        xz.extend_from_slice(&idx);
+        xz.extend_from_slice(&crc32(&idx).to_le_bytes());
+        let ftr = [bsize, 0, 0, 0, 0, 0];
+        xz.extend_from_slice(&crc32(&ftr).to_le_bytes());
+        xz.extend_from_slice(&ftr);
+        xz.extend_from_slice(b"YZ");
+
+        let (mut pbr, comp, _) = wrap_stream_pipeline(
+            Box::new(Cursor::new(xz)),
+            "data.csv.xz",
+            Some("data.csv.xz"),
+            None,
+            Some(1024 * 1024),
+            Some(1024 * 1024),
+            (true, None, false),
+            InputCompression::Auto,
+        )
+        .expect("8 MiB dict xz should succeed under 1 MiB max_memory");
+        assert_eq!(comp, CompressionKind::Xz);
+        let out = read_stream_bounded(&mut pbr, "data.csv.xz", 1024 * 1024).unwrap();
+        assert_eq!(out, payload);
+    }
+
+    #[cfg(all(
+        feature = "io-zstd",
+        not(all(feature = "io-zstd-c", not(target_family = "wasm")))
+    ))]
+    #[test]
+    fn ruzstd_stream_reader_skips_frames_concatenates_and_blocks_window_bomb() {
+        let mut multi = Vec::new();
+        // Skippable frame (magic 0x184D_2A51, len 4, payload "SKIP").
+        multi.extend_from_slice(&0x184D_2A51u32.to_le_bytes());
+        multi.extend_from_slice(&4u32.to_le_bytes());
+        multi.extend_from_slice(b"SKIP");
+        ruzstd::encoding::compress(
+            b"hello ".as_slice(),
+            &mut multi,
+            ruzstd::encoding::CompressionLevel::Fastest,
+        );
+        ruzstd::encoding::compress(
+            b"world".as_slice(),
+            &mut multi,
+            ruzstd::encoding::CompressionLevel::Fastest,
+        );
+        let mut r = RuzstdStreamReader::new(Cursor::new(multi), 25);
+        let mut out = Vec::new();
+        r.read_to_end(&mut out).unwrap();
+        assert_eq!(out, b"hello world");
+
+        // Window bomb: Zstd magic + FHD=0x00 (not single segment) + Window_Descriptor=0x80 (2^26 = 64 MiB).
+        let bomb = vec![0x28, 0xB5, 0x2F, 0xFD, 0x00, 0x80, 0x01, 0x00, 0x00];
+        let mut r_bomb = RuzstdStreamReader::new(Cursor::new(bomb), 20);
+        let err = r_bomb.read_to_end(&mut Vec::new()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::OutOfMemory);
     }
 }

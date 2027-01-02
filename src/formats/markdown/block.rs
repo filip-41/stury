@@ -1523,7 +1523,7 @@ impl SlugDedupTable {
 }
 
 #[inline(always)]
-fn write_slug_bytes(title: &str, out: &mut Vec<u8>) {
+pub(super) fn write_slug_bytes(title: &str, out: &mut Vec<u8>) {
     out.reserve(title.len());
     if title.is_ascii() {
         for &b in title.as_bytes() {

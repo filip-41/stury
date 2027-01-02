@@ -6,7 +6,7 @@
 use alloc::{sync::Arc, vec, vec::Vec};
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::host::{ByteRead, CancelToken, NeverCancel, ReadAt};
+use crate::host::{ByteRead, CancelToken, ReadAt};
 use crate::model::SourceError;
 use crate::model::columnar::{
     BATCH_SIZE, LogicalType, MorselSource, OwnedBatch, VariantSubtreeEncoder, VectorBatch,
@@ -502,7 +502,7 @@ impl<R: ByteRead> AvroStreamReader<R> {
     }
 
     /// Reads the next batch of up to 2,048 rows, returning `Ok(None)` at clean EOF.
-    pub fn next_batch_with_cancel(
+    pub fn next_batch(
         &mut self,
         cancel: &dyn CancelToken,
     ) -> Result<Option<OwnedBatch>, AvroError> {
@@ -519,11 +519,6 @@ impl<R: ByteRead> AvroStreamReader<R> {
         } else {
             Ok(None)
         }
-    }
-
-    /// Reads the next batch with no cancellation token.
-    pub fn next_batch(&mut self) -> Result<Option<OwnedBatch>, AvroError> {
-        self.next_batch_with_cancel(&NeverCancel)
     }
 
     /// Counts blocks and total rows by scanning block headers and verifying sync markers without
@@ -643,18 +638,17 @@ pub struct AvroWorkerState {
 }
 
 impl AvroFileSource {
-    /// Opens an Avro OCF file from a [`ReadAt`] reader, parsing only the header up front.
-    pub fn new(reader: Arc<dyn ReadAt>, opts: AvroReadOptions) -> Result<Self, AvroError> {
-        let meta = Arc::new(read_avro_header(reader.as_ref(), &opts)?);
-        Self::from_meta(reader, meta, opts)
-    }
-
-    /// Constructs an [`AvroFileSource`] reusing an already-parsed [`AvroFileMeta`] header.
-    pub fn from_meta(
+    /// Opens an Avro OCF file from a [`ReadAt`] reader, optionally reusing an already-parsed
+    /// [`AvroFileMeta`] header.
+    pub fn new(
         reader: Arc<dyn ReadAt>,
-        meta: Arc<AvroFileMeta>,
+        meta: Option<Arc<AvroFileMeta>>,
         opts: AvroReadOptions,
     ) -> Result<Self, AvroError> {
+        let meta = match meta {
+            Some(m) => m,
+            None => Arc::new(read_avro_header(reader.as_ref(), &opts)?),
+        };
         let plan = ProjPlan::build(&meta, opts.projection.as_deref())?;
         let morsels = index_avro_morsels(reader.as_ref(), &meta);
         Ok(Self {

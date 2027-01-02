@@ -6,6 +6,8 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use super::*;
+#[cfg(feature = "cst")]
+use crate::model::cst::driver::CstEditDriver;
 use crate::model::typed_model::TapeBuilder;
 use crate::model::write::{FormatWriter, WriteOptions};
 use crate::model::{NodeKind, TreeTape};
@@ -136,7 +138,6 @@ impl CstHarness {
     }
 
     fn root(&self) -> crate::model::cst::tree::ChildId {
-        use crate::model::cst::driver::CstEditDriver;
         let n = self.drv.root_value_node(&self.tree).unwrap();
         crate::model::cst::tree::ChildId::node(n).unwrap()
     }
@@ -189,7 +190,7 @@ fn proto3_schema_full_features_and_imports() {
     "#;
     let mut resolver = MapProtoResolver::new();
     resolver.insert("common.proto", common);
-    let schema = parse_proto_with_resolver(main, &mut resolver).unwrap();
+    let schema = parse_proto(main, Some(("<root>", &mut resolver))).unwrap();
     assert_eq!(schema.syntax, ProtoSyntax::Proto3);
     assert_eq!(schema.package, "app");
     let u = &schema.messages[schema.find_message("User").unwrap()];
@@ -222,7 +223,7 @@ fn proto2_defaults_required_packed_and_malformed_rejection() {
             repeated uint32 nums = 4 [packed = true];
         }
     "#;
-    let schema = parse_proto(p2).unwrap();
+    let schema = parse_proto(p2, None).unwrap();
     assert_eq!(schema.syntax, ProtoSyntax::Proto2);
     let item = &schema.messages[schema.find_message("p2.Item").unwrap()];
     assert_eq!(
@@ -239,10 +240,10 @@ fn proto2_defaults_required_packed_and_malformed_rejection() {
         emit_defaults: true,
         ..Default::default()
     };
-    let tape = parse_wire_typed_with_options(&[0x08, 0x01], &schema, "Item", opts).unwrap();
+    let tape = parse_wire_typed(&[0x08, 0x01], &schema, "Item", opts).unwrap();
     assert_eq!(get_str(&tape, 0, "label"), "hello");
     assert!(val_bool(&tape, obj_get(&tape, 0, "flag").unwrap()));
-    assert!(parse_wire_typed_with_options(&[], &schema, "Item", opts).is_err());
+    assert!(parse_wire_typed(&[], &schema, "Item", opts).is_err());
 
     for bad in [
         "message M { reserved 5; int32 a = 5; }",
@@ -254,12 +255,12 @@ fn proto2_defaults_required_packed_and_malformed_rejection() {
         "import \"missing.proto\";",
         "syntax = \"proto3\"; message M { map<float, string> m = 1; }",
     ] {
-        assert!(parse_proto(bad).is_err(), "expected error for: {bad}");
+        assert!(parse_proto(bad, None).is_err(), "expected error for: {bad}");
     }
     let mut cyc = MapProtoResolver::new();
     cyc.insert("a.proto", "import \"b.proto\";");
     cyc.insert("b.proto", "import \"a.proto\";");
-    assert!(parse_proto_with_resolver("import \"a.proto\";", &mut cyc).is_err());
+    assert!(parse_proto("import \"a.proto\";", Some(("<root>", &mut cyc))).is_err());
 }
 
 #[test]
@@ -301,7 +302,7 @@ fn typed_wire_roundtrip_all_scalar_types_packed_oneof_map_and_unknown() {
             }
         }
     "#;
-    let schema = parse_proto(proto).unwrap();
+    let schema = parse_proto(proto, None).unwrap();
     let input_tape = tape_obj!(
         "i32" => i64(-42),
         "i64" => i64(-1_000_000_000_000),
@@ -325,11 +326,23 @@ fn typed_wire_roundtrip_all_scalar_types_packed_oneof_map_and_unknown() {
         "beta" => i64(55),
     );
 
-    let mut wire = encode_wire_typed(&input_tape, &schema, "AllTypes").unwrap();
+    let mut wire = encode_wire_typed(
+        &input_tape,
+        &schema,
+        "AllTypes",
+        crate::formats::protobuf::ProtobufOptions::default(),
+    )
+    .unwrap();
     wire.extend_from_slice(&[0x98, 0x06, 123]);
-    validate_wire(&wire).unwrap();
+    validate_wire(&wire, crate::formats::protobuf::ProtobufOptions::default()).unwrap();
 
-    let decoded = parse_wire_typed(&wire, &schema, "AllTypes").unwrap();
+    let decoded = parse_wire_typed(
+        &wire,
+        &schema,
+        "AllTypes",
+        crate::formats::protobuf::ProtobufOptions::default(),
+    )
+    .unwrap();
     assert_eq!(get_i64(&decoded, 0, "i32"), -42);
     assert_eq!(get_i64(&decoded, 0, "i64"), -1_000_000_000_000);
     assert_eq!(get_u64(&decoded, 0, "u32"), 42);
@@ -358,9 +371,29 @@ fn typed_wire_roundtrip_all_scalar_types_packed_oneof_map_and_unknown() {
     // Singular message merging: encode field 18 twice with {note:"a"} then {count:9}
     let t1 = tape_obj!("sub" => { "note" => str("a") });
     let t2 = tape_obj!("sub" => { "count" => i64(9) });
-    let mut merged_wire = encode_wire_typed(&t1, &schema, "AllTypes").unwrap();
-    merged_wire.extend_from_slice(&encode_wire_typed(&t2, &schema, "AllTypes").unwrap());
-    let merged = parse_wire_typed(&merged_wire, &schema, "AllTypes").unwrap();
+    let mut merged_wire = encode_wire_typed(
+        &t1,
+        &schema,
+        "AllTypes",
+        crate::formats::protobuf::ProtobufOptions::default(),
+    )
+    .unwrap();
+    merged_wire.extend_from_slice(
+        &encode_wire_typed(
+            &t2,
+            &schema,
+            "AllTypes",
+            crate::formats::protobuf::ProtobufOptions::default(),
+        )
+        .unwrap(),
+    );
+    let merged = parse_wire_typed(
+        &merged_wire,
+        &schema,
+        "AllTypes",
+        crate::formats::protobuf::ProtobufOptions::default(),
+    )
+    .unwrap();
     let msub = obj_get(&merged, 0, "sub").unwrap();
     assert_eq!(get_str(&merged, msub, "note"), "a");
     assert_eq!(get_i64(&merged, msub, "count"), 9);
@@ -374,9 +407,10 @@ fn schemaless_wire_roundtrip_and_adversarial_dos_guards() {
         "3" => { "1" => i64(7) },
         "4" => [i64(10), i64(20)],
     );
-    let wire = encode_wire_schemaless(&input).unwrap();
-    validate_wire(&wire).unwrap();
-    let back = parse_wire(&wire).unwrap();
+    let wire = encode_wire_schemaless(&input, crate::formats::protobuf::ProtobufOptions::default())
+        .unwrap();
+    validate_wire(&wire, crate::formats::protobuf::ProtobufOptions::default()).unwrap();
+    let back = parse_wire(&wire, crate::formats::protobuf::ProtobufOptions::default()).unwrap();
     assert_eq!(get_i64(&back, 0, "1"), 42);
     assert_eq!(get_str(&back, 0, "2"), "hello");
     assert_eq!(
@@ -405,13 +439,16 @@ fn schemaless_wire_roundtrip_and_adversarial_dos_guards() {
         &[0x0B, 0x08, 0x01], // unclosed group
     ];
     for case in bad_wire {
-        assert!(validate_wire(case).is_err(), "expected error for {case:x?}");
+        assert!(
+            validate_wire(case, crate::formats::protobuf::ProtobufOptions::default()).is_err(),
+            "expected error for {case:x?}"
+        );
     }
 
     let mut deep = vec![0x0B; 20];
     deep.resize(40, 0x0C);
     assert!(
-        validate_wire_with_options(
+        validate_wire(
             &deep,
             ProtobufOptions {
                 max_depth: 5,
@@ -421,7 +458,7 @@ fn schemaless_wire_roundtrip_and_adversarial_dos_guards() {
         .is_err()
     );
     assert!(
-        validate_wire_with_options(
+        validate_wire(
             &[0x08, 0x01, 0x10, 0x02, 0x18, 0x03],
             ProtobufOptions {
                 max_nodes: 2,
@@ -458,7 +495,11 @@ fn textproto_parse_write_sort_keys_and_syntax_features() {
           x: 20
         >
     "#;
-    let tape = parse_textproto(src.as_bytes()).unwrap();
+    let tape = parse_textproto(
+        src.as_bytes(),
+        crate::formats::protobuf::ProtobufOptions::default(),
+    )
+    .unwrap();
     assert_eq!(get_str(&tape, 0, "name"), "hello world\n\tABC😀");
     assert_eq!(get_str(&tape, 0, "single"), "it's ok");
     assert!(val_bool(&tape, obj_get(&tape, 0, "flag").unwrap()));
@@ -505,7 +546,11 @@ fn textproto_parse_write_sort_keys_and_syntax_features() {
     w.finish(&mut out).unwrap();
     let rendered = String::from_utf8(out).unwrap();
     assert_eq!(rendered, "a: \"hi\"\nm {\n  x: 2\n  y: true\n}\nz: 1\n");
-    validate_textproto(rendered.as_bytes()).unwrap();
+    validate_textproto(
+        rendered.as_bytes(),
+        crate::formats::protobuf::ProtobufOptions::default(),
+    )
+    .unwrap();
 }
 
 #[cfg(feature = "cst")]
@@ -572,7 +617,7 @@ fn proto_wire_textproto_and_cst_edge_guards() {
         deep_proto.push('}');
     }
     assert!(matches!(
-        parse_proto(&deep_proto),
+        parse_proto(&deep_proto, None),
         Err(ProtobufError::DepthExceeded(_))
     ));
 
@@ -587,11 +632,14 @@ fn proto_wire_textproto_and_cst_edge_guards() {
         "syntax = \"proto3\"; message M { int32 a = 1; int32 a = 2; }",
         "syntax = \"proto3\"; enum E { A = 0; } enum E { B = 0; }",
     ] {
-        assert!(parse_proto(bad).is_err(), "expected error for: {bad}");
+        assert!(parse_proto(bad, None).is_err(), "expected error for: {bad}");
     }
     assert!(
-        parse_proto("syntax = \"proto2\"; message M { optional float f = 1 [default = 1.5e-3]; }")
-            .is_ok()
+        parse_proto(
+            "syntax = \"proto2\"; message M { optional float f = 1 [default = 1.5e-3]; }",
+            None
+        )
+        .is_ok()
     );
 
     // 3. Recursive merge_typed_msg + oneof exclusivity.
@@ -604,13 +652,34 @@ fn proto_wire_textproto_and_cst_edge_guards() {
             oneof pick { string x = 2; int32 y = 3; }
         }
     "#,
+        None,
     )
     .unwrap();
     let b1 = tape_obj!("inner" => { "a" => str("one") }, "x" => str("first"));
     let b2 = tape_obj!("inner" => { "b" => str("two") }, "y" => i64(9));
-    let mut wire = encode_wire_typed(&b1, &ms, "Outer").unwrap();
-    wire.extend_from_slice(&encode_wire_typed(&b2, &ms, "Outer").unwrap());
-    let decoded = parse_wire_typed(&wire, &ms, "Outer").unwrap();
+    let mut wire = encode_wire_typed(
+        &b1,
+        &ms,
+        "Outer",
+        crate::formats::protobuf::ProtobufOptions::default(),
+    )
+    .unwrap();
+    wire.extend_from_slice(
+        &encode_wire_typed(
+            &b2,
+            &ms,
+            "Outer",
+            crate::formats::protobuf::ProtobufOptions::default(),
+        )
+        .unwrap(),
+    );
+    let decoded = parse_wire_typed(
+        &wire,
+        &ms,
+        "Outer",
+        crate::formats::protobuf::ProtobufOptions::default(),
+    )
+    .unwrap();
     let inner = obj_get(&decoded, 0, "inner").unwrap();
     assert_eq!(get_str(&decoded, inner, "a"), "one");
     assert_eq!(get_str(&decoded, inner, "b"), "two");
@@ -621,24 +690,38 @@ fn proto_wire_textproto_and_cst_edge_guards() {
     assert_eq!(get_i64(&decoded, 0, "y"), 9);
 
     // 4. Colliding WIRE_END_GROUP returns InvalidGroup, and WIRE_START_GROUP in map entry skips cleanly.
-    let coll_proto = parse_proto("syntax = \"proto3\"; message M { int32 f = 1; }").unwrap();
+    let coll_proto = parse_proto("syntax = \"proto3\"; message M { int32 f = 1; }", None).unwrap();
     assert!(matches!(
-        parse_wire_typed(&[0x0C], &coll_proto, "M"),
+        parse_wire_typed(
+            &[0x0C],
+            &coll_proto,
+            "M",
+            crate::formats::protobuf::ProtobufOptions::default()
+        ),
         Err(ProtobufError::InvalidGroup(_))
     ));
-    let map_proto =
-        parse_proto("syntax = \"proto3\"; message M { map<string, int32> m = 1; }").unwrap();
+    let map_proto = parse_proto(
+        "syntax = \"proto3\"; message M { map<string, int32> m = 1; }",
+        None,
+    )
+    .unwrap();
     let entry: &[u8] = &[0x0A, 1, b'k', 0x1B, 0x08, 0x01, 0x1C, 0x10, 7];
     let mut mwire = vec![0x0A, entry.len() as u8];
     mwire.extend_from_slice(entry);
-    let mt = parse_wire_typed(&mwire, &map_proto, "M").unwrap();
+    let mt = parse_wire_typed(
+        &mwire,
+        &map_proto,
+        "M",
+        crate::formats::protobuf::ProtobufOptions::default(),
+    )
+    .unwrap();
     let mm = obj_get(&mt, 0, "m").unwrap();
     assert_eq!(get_i64(&mt, mm, "k"), 7);
 
     // 5. Schemaless max_nodes propagates through nested WIRE_LEN payloads.
     let nested_wire = [0x12, 0x04, 0x08, 0x01, 0x10, 0x02];
     assert!(matches!(
-        parse_wire_with_options(
+        parse_wire(
             &nested_wire,
             ProtobufOptions {
                 max_nodes: 2,
@@ -649,15 +732,31 @@ fn proto_wire_textproto_and_cst_edge_guards() {
     ));
 
     // 6. Non-UTF-8 bytes roundtrip in textproto + nested list & bad octal rejection.
-    let bt = parse_textproto(br#"raw: "\xff\x00\xfe""#).unwrap();
+    let bt = parse_textproto(
+        br#"raw: "\xff\x00\xfe""#,
+        crate::formats::protobuf::ProtobufOptions::default(),
+    )
+    .unwrap();
     let rv = obj_get(&bt, 0, "raw").unwrap();
     assert_eq!(bt.nodes()[rv].kind(), Some(NodeKind::Bytes));
     assert_eq!(
         bt.raw_bytes(bt.nodes()[rv]),
         Some(&[0xFFu8, 0x00, 0xFE][..])
     );
-    assert!(parse_textproto(b"a: [[1, 2]]").is_err());
-    assert!(parse_textproto(b"a: 08").is_err());
+    assert!(
+        parse_textproto(
+            b"a: [[1, 2]]",
+            crate::formats::protobuf::ProtobufOptions::default()
+        )
+        .is_err()
+    );
+    assert!(
+        parse_textproto(
+            b"a: 08",
+            crate::formats::protobuf::ProtobufOptions::default()
+        )
+        .is_err()
+    );
 
     // 7. TextprotoWriter rejects injectable keys and null inside arrays.
     let mut w = TextprotoWriter::new(WriteOptions::default());
@@ -737,7 +836,11 @@ fn textproto_cst_facts_provenance_injection_and_structural_edits() {
     h.drv.reorder(&mut h.tree, nums, &[1, 0]).unwrap();
     let after_reord = h.render();
     assert!(after_reord.contains("[2, 1]"), "{after_reord}");
-    validate_textproto(after_reord.as_bytes()).unwrap();
+    validate_textproto(
+        after_reord.as_bytes(),
+        crate::formats::protobuf::ProtobufOptions::default(),
+    )
+    .unwrap();
 
     // move_node rejects cycle and mismatched container/item kind.
     let a_obj = h.resolve(&[EditStep::Key("a")]);
@@ -798,7 +901,11 @@ fn cst_move_node_same_array_forward_and_object_without_trailing_nl() {
         .unwrap();
     let rendered = arr.render();
     assert_eq!(rendered, "nums: [2, 3, 1]\n");
-    validate_textproto(rendered.as_bytes()).unwrap();
+    validate_textproto(
+        rendered.as_bytes(),
+        crate::formats::protobuf::ProtobufOptions::default(),
+    )
+    .unwrap();
 
     // Moving first object member after second member without trailing newline must insert '\n'.
     let mut obj = CstHarness::new("a: 1\nb: 2");
@@ -815,7 +922,11 @@ fn cst_move_node_same_array_forward_and_object_without_trailing_nl() {
         .unwrap();
     let rendered_obj = obj.render();
     assert_eq!(rendered_obj, "b: 2\na: 1\n");
-    validate_textproto(rendered_obj.as_bytes()).unwrap();
+    validate_textproto(
+        rendered_obj.as_bytes(),
+        crate::formats::protobuf::ProtobufOptions::default(),
+    )
+    .unwrap();
 }
 
 #[test]
@@ -826,6 +937,7 @@ fn proto2_required_split_nested_message_and_encode_check() {
         message Sub { required int32 x = 1; }
         message Outer { required Sub sub = 1; }
         "#,
+        None,
     )
     .unwrap();
 
@@ -833,14 +945,44 @@ fn proto2_required_split_nested_message_and_encode_check() {
         &[0x0A, 0x00, 0x0A, 0x02, 0x08, 0x01][..],
         &[0x0A, 0x02, 0x08, 0x01, 0x0A, 0x00][..],
     ] {
-        let tape = parse_wire_typed(bytes, &schema, "Outer").unwrap();
+        let tape = parse_wire_typed(
+            bytes,
+            &schema,
+            "Outer",
+            crate::formats::protobuf::ProtobufOptions::default(),
+        )
+        .unwrap();
         let sub = obj_get(&tape, 0, "sub").unwrap();
         assert_eq!(get_i64(&tape, sub, "x"), 1);
     }
 
-    assert!(parse_wire_typed(&[0x0A, 0x00], &schema, "Outer").is_err());
-    assert!(encode_wire_typed(&tape_obj!("sub" => {}), &schema, "Outer").is_err());
-    assert!(encode_wire_typed(&tape_obj!(), &schema, "Outer").is_err());
+    assert!(
+        parse_wire_typed(
+            &[0x0A, 0x00],
+            &schema,
+            "Outer",
+            crate::formats::protobuf::ProtobufOptions::default()
+        )
+        .is_err()
+    );
+    assert!(
+        encode_wire_typed(
+            &tape_obj!("sub" => {}),
+            &schema,
+            "Outer",
+            crate::formats::protobuf::ProtobufOptions::default()
+        )
+        .is_err()
+    );
+    assert!(
+        encode_wire_typed(
+            &tape_obj!(),
+            &schema,
+            "Outer",
+            crate::formats::protobuf::ProtobufOptions::default()
+        )
+        .is_err()
+    );
 }
 
 #[test]
@@ -883,6 +1025,7 @@ fn protobuf_editions_2023_and_2024_features_and_presence() {
             ClosedKind kind = 6;
         }
         "#,
+        None,
     )
     .unwrap();
     let msg = &ed2023.messages[ed2023.find_message("Item").unwrap()];
@@ -924,6 +1067,7 @@ fn protobuf_editions_2023_and_2024_features_and_presence() {
             Child sub = 3;
         }
         "#,
+        None,
     )
     .unwrap();
     let pmsg = &ed2024.messages[ed2024.find_message("PublicMsg").unwrap()];
@@ -937,11 +1081,15 @@ fn protobuf_editions_2023_and_2024_features_and_presence() {
     assert!(pmsg.field_by_name("sub").unwrap().is_group);
 
     // Invalid edition options and legacy keywords are rejected.
-    assert!(parse_proto(r#"edition = "2023"; message M { optional int32 x = 1; }"#).is_err());
     assert!(
         parse_proto(
-            r#"edition = "2023"; message M { int32 x = 1 [features.field_presence = IMPLICIT, default = 1]; }"#
+            r#"edition = "2023"; message M { optional int32 x = 1; }"#,
+            None
         )
+        .is_err()
+    );
+    assert!(
+        parse_proto(r#"edition = "2023"; message M { int32 x = 1 [features.field_presence = IMPLICIT, default = 1]; }"#, None)
         .is_err()
     );
 }

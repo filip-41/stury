@@ -23,9 +23,7 @@ use crate::ir::{
     WindowOp, WindowSpec,
 };
 use crate::lang::sq::update::{UpdateIntent, validate_and_order_intents};
-use crate::lang::sq::{
-    CompiledSq, SqCompileOptions, SqTableSchema, SqWarning, compile_sq_with_options,
-};
+use crate::lang::sq::{CompiledSq, SqCompileOptions, SqWarning, compile_sq};
 #[cfg(feature = "cst")]
 use crate::lang::sq::{SqProgramMode, SqWrapMode};
 #[cfg(feature = "cst")]
@@ -158,6 +156,18 @@ pub(super) fn batches_to_scalars(
         let single = !force_struct
             && b.columns.len() == 1
             && col_names.is_none_or(|ns| ns.first().map(String::as_str) == Some("value"));
+        let keys: Vec<alloc::boxed::Box<str>> = if single {
+            Vec::new()
+        } else {
+            (0..b.columns.len())
+                .map(|ci| {
+                    col_names.and_then(|ns| ns.get(ci)).map_or_else(
+                        || alloc::format!("col_{ci}").into_boxed_str(),
+                        |s| s.clone().into_boxed_str(),
+                    )
+                })
+                .collect()
+        };
         for r in 0..b.len() {
             let p = b.sel.as_ref().map_or(r, |s| s[r] as usize);
             if single {
@@ -173,13 +183,8 @@ pub(super) fn batches_to_scalars(
                     .enumerate()
                     .filter_map(|(ci, c)| {
                         let sv = c.slice_row_typed_scalar(p);
-                        (!(omit_absent && matches!(sv, ScalarValue::Absent))).then(|| {
-                            let k = col_names
-                                .and_then(|ns| ns.get(ci))
-                                .cloned()
-                                .unwrap_or_else(|| alloc::format!("col_{ci}"));
-                            (k.into_boxed_str(), sv)
-                        })
+                        (!(omit_absent && matches!(sv, ScalarValue::Absent)))
+                            .then(|| (keys[ci].clone(), sv))
                     })
                     .collect(),
             ));
@@ -274,29 +279,16 @@ fn stream_table_source_to_handle(
 // ---------------------------------------------------------------------------
 
 impl QueryEngine {
-    /// Compiles a `sq` program against the tables currently registered on this [`QueryEngine`].
-    pub fn compile_sq(&self, src: &str) -> Result<CompiledSq, QueryError> {
-        self.compile_sq_with_options(src, &SqCompileOptions::default())
-    }
-
     /// Compiles a `sq` program with explicit [`SqCompileOptions`], automatically populating
     /// relational `table_schemas` from this engine's registered sources.
-    pub fn compile_sq_with_options(
+    pub fn compile_sq(
         &self,
         src: &str,
         opts: &SqCompileOptions<'_>,
     ) -> Result<CompiledSq, QueryError> {
         let mut eff = opts.clone();
-        let to_sq = |tbl: &dyn TableSource| {
-            SqTableSchema::from_pairs(
-                tbl.table_schema()
-                    .columns
-                    .iter()
-                    .map(|c| (c.name.clone(), c.logical_type.clone())),
-            )
-        };
         if let Some(prim) = &self.primary {
-            let sc = to_sq(prim.as_ref());
+            let sc = prim.table_schema();
             for alias in ["input", "inputs"] {
                 eff.table_schemas
                     .entry(String::from(alias))
@@ -306,9 +298,9 @@ impl QueryEngine {
         for (name, tbl) in &self.tables {
             eff.table_schemas
                 .entry(name.clone())
-                .or_insert_with(|| to_sq(tbl.as_ref()));
+                .or_insert_with(|| tbl.table_schema());
         }
-        compile_sq_with_options(src, &eff).map_err(QueryError::Sq)
+        compile_sq(src, &eff).map_err(QueryError::Sq)
     }
 
     /// Optimizes a lowered `sq` relational [`crate::ir::PlanArena`] into a runnable [`QueryPlan`].
@@ -492,18 +484,13 @@ impl QueryEngine {
         }
     }
 
-    /// Compiles and executes a `sq` query over this [`QueryEngine`]'s registered sources.
-    pub fn query_sq(&self, src: &str) -> Result<SqQueryResult, QueryError> {
-        self.query_sq_with_options(src, &SqRunOptions::default())
-    }
-
     /// Compiles and executes a `sq` query with explicit [`SqRunOptions`].
-    pub fn query_sq_with_options(
+    pub fn query_sq(
         &self,
         src: &str,
         opts: &SqRunOptions<'_>,
     ) -> Result<SqQueryResult, QueryError> {
-        let compiled = self.compile_sq_with_options(src, &opts.compile)?;
+        let compiled = self.compile_sq(src, &opts.compile)?;
         if let Some(plan) = compiled.plan.clone()
             && (self.primary.is_some() || !self.tables.is_empty())
         {
@@ -540,7 +527,7 @@ impl QueryEngine {
         opts: &SqRunOptions<'_>,
         sink: &mut dyn BatchSink,
     ) -> Result<QueryStreamResult, QueryError> {
-        let compiled = self.compile_sq_with_options(src, &opts.compile)?;
+        let compiled = self.compile_sq(src, &opts.compile)?;
         let (exec, cancel, clock) = (
             opts.executor.unwrap_or(&InlineExecutor),
             opts.cancel.unwrap_or(&NeverCancel),
@@ -609,7 +596,7 @@ impl QueryEngine {
         input: ScalarValue,
         opts: &SqRunOptions<'_>,
     ) -> Result<SqQueryResult, QueryError> {
-        let compiled = self.compile_sq_with_options(src, &opts.compile)?;
+        let compiled = self.compile_sq(src, &opts.compile)?;
         self.eval_compiled_sq_value(&compiled, input, opts)
     }
 
@@ -634,7 +621,7 @@ impl QueryEngine {
         opts: &SqRunOptions<'_>,
     ) -> Result<SqQueryResult, QueryError> {
         let mut store = VmStore::new(src);
-        let tid = store.attach_tape(tape);
+        let tid = store.attach_tape(tape, None);
         let mut host = SqDocHost::with_edit(opts.max_steps);
         #[cfg(feature = "cst")]
         {
@@ -667,7 +654,7 @@ impl QueryEngine {
         doc_index: i64,
     ) -> Result<(SqQueryResult, Vec<SqFinding>, Vec<UpdateIntent>), QueryError> {
         let mut store = VmStore::new(bytes);
-        let tid = store.attach_tape_with_facts(tape, facts);
+        let tid = store.attach_tape(tape, facts);
         let file = (!opts.compile.file_name.is_empty()).then_some(opts.compile.file_name);
         let mut host = SqDocHost::with_edit(opts.max_steps).with_doc(bytes, format, file);
         if collect_findings {
@@ -717,8 +704,11 @@ impl QueryEngine {
         if format == FormatId::Json {
             let (src, _) =
                 decode_json_utf8(bytes).map_err(|e| sq_rt_err("document parse error", e))?;
-            let tape = crate::formats::json::build(src.as_ref())
-                .map_err(|e| sq_rt_err("document parse error", e))?;
+            let tape = crate::formats::json::build(
+                src.as_ref(),
+                crate::formats::json::ParseOptions::default(),
+            )
+            .map_err(|e| sq_rt_err("document parse error", e))?;
             return eval(src.as_ref(), &tape, None, 0);
         }
         #[cfg(feature = "fmt-markdown")]
@@ -756,7 +746,7 @@ impl QueryEngine {
                     let (tape, facts, _) = crate::formats::yaml::cst::project_yaml_document_tape(
                         tree,
                         doc_idx,
-                        crate::formats::yaml::cst::DuplicateKeyPolicy::Last,
+                        crate::formats::yaml::YamlReadOptions::for_source_len(src.len()),
                     )
                     .map_err(|e| sq_rt_err("tape projection error", e))?;
                     let (r, f) = eval(src, &tape, facts.as_ref(), doc_idx as i64)?;
@@ -789,7 +779,7 @@ impl QueryEngine {
         format: FormatId,
         opts: &SqRunOptions<'_>,
     ) -> Result<SqQueryResult, QueryError> {
-        let compiled = self.compile_sq_with_options(src, &opts.compile)?;
+        let compiled = self.compile_sq(src, &opts.compile)?;
         self.eval_compiled_sq_doc(&compiled, bytes, format, opts)
     }
 
@@ -819,7 +809,7 @@ impl QueryEngine {
     ) -> Result<SqCheckResult, QueryError> {
         let mut eff = opts.clone();
         eff.compile.wrap_mode = SqWrapMode::Check;
-        let compiled = self.compile_sq_with_options(src, &eff.compile)?;
+        let compiled = self.compile_sq(src, &eff.compile)?;
         self.check_compiled_sq_doc(&compiled, bytes, format, &eff)
     }
 
@@ -870,7 +860,7 @@ impl QueryEngine {
     ) -> Result<CommitResult, QueryError> {
         let mut eff = opts.clone();
         eff.compile.wrap_mode = SqWrapMode::Edit;
-        let compiled = self.compile_sq_with_options(src, &eff.compile)?;
+        let compiled = self.compile_sq(src, &eff.compile)?;
         self.update_compiled_doc_sq(&compiled, bytes, format, edit_opts, &eff)
     }
 
@@ -907,8 +897,9 @@ impl QueryEngine {
             let (src_utf8, enc) =
                 decode_json_utf8(bytes).map_err(|e| sq_rt_err("document parse error", e))?;
             let src = src_utf8.as_ref();
-            let tape = crate::formats::json::build(src)
-                .map_err(|e| sq_rt_err("document parse error", e))?;
+            let tape =
+                crate::formats::json::build(src, crate::formats::json::ParseOptions::default())
+                    .map_err(|e| sq_rt_err("document parse error", e))?;
             let ordered =
                 self.eval_and_order_update_intents(compiled, (src, format), &tape, None, opts)?;
             let edits: Option<Vec<_>> = ordered
@@ -1342,9 +1333,23 @@ impl SqHostHook for SqDocHost<'_> {
             let ordered = validate_and_order_intents(intents, &eks)?;
             apply_validated_intents(&mut session, &ordered, &prov, d.format).map_err(fmt_err)?;
             let commit = session.commit(EditOptions::default()).map_err(fmt_err)?;
-            let re = EditSession::parse(&commit.bytes, d.format).map_err(fmt_err)?;
-            let (ntape, _, _) = re.project_tape().map_err(fmt_err)?;
-            return Ok(store.from_scalar(&ntape.to_scalar(0)));
+            let ro = crate::formats::dispatch::ReadOptions::default();
+            let mut out = None;
+            crate::formats::dispatch::with_doc_tape::<(), crate::model::SourceError>(
+                &commit.bytes,
+                d.format,
+                &ro,
+                |ntape, _| {
+                    out = Some(if ntape.nodes().is_empty() {
+                        ValueHandle::NULL
+                    } else {
+                        store.from_scalar(&ntape.to_scalar(0))
+                    });
+                    Ok(())
+                },
+            )
+            .map_err(fmt_err)?;
+            return Ok(out.unwrap_or(ValueHandle::NULL));
         }
         let (mut root_sv, mut eks) = (handle_to_scalar(target, store), BTreeMap::new());
         collect_existing_keys_scalar(&root_sv, &mut Vec::new(), &mut eks);
@@ -1491,8 +1496,11 @@ fn eval_window_via_engine(
             }
         })
         .collect();
-    let orig_scs: Vec<_> = (0..n).map(|i| ScalarValue::Int64(i as i64)).collect();
-    let orig_col = push_win_col(&orig_scs, &mut cols)?;
+    let orig_col = cols.len();
+    cols.push(ColumnVector::new(
+        LogicalType::Int64,
+        crate::model::columnar::ColumnData::FlatI64((0..n as i64).collect()),
+    ));
     let arg0_col = if arg0_vals.is_empty() {
         None
     } else {
@@ -1523,7 +1531,7 @@ fn eval_window_via_engine(
         "cume_dist" => WindowOp::CumeDist,
         "count" => arg0_col.map_or(WindowOp::CountStar, WindowOp::Count),
         "sum" => WindowOp::Sum(col()?),
-        "avg" | "mean" => WindowOp::Avg(col()?),
+        "avg" => WindowOp::Avg(col()?),
         "min" => WindowOp::Min(col()?),
         "max" => WindowOp::Max(col()?),
         "lag" => WindowOp::Lag {
@@ -1573,6 +1581,7 @@ fn eval_window_via_engine(
         &[super::make_batch(cols, n)],
         &spec,
         CmpMode::Sql3vl,
+        None,
         &InlineExecutor,
         cancel.unwrap_or(&NeverCancel),
     )
@@ -1758,7 +1767,7 @@ mod tests {
         );
         let eng = QueryEngine::new();
         let compiled = eng
-            .compile_sq_with_options(
+            .compile_sq(
                 "update { set input.frontmatter.title = 'Updated'; drop input.frontmatter.draft }",
                 &SqCompileOptions::default(),
             )

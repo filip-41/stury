@@ -10,11 +10,19 @@ const DEFAULT_MAX_INPUT_BYTES = 16 * 1024 * 1024;
 const DEFAULT_MAX_OUTPUT_BYTES = 32 * 1024 * 1024;
 const DEFAULT_MAX_DEPTH = 128;
 
-const BINARY_FORMATS = new Set(
-  "cbor msgpack mp mpk msgpk parquet pq parq orc arrow arrow:stream arrow:file arrow-ipc arrows ipc feather avro avro-ocf sty styf sqlite sqlite3 sqlite-db db xlsx xlsm excel ods odf opendocument protobuf proto-wire binpb pb".split(
-    " ",
-  ),
-);
+const BINARY_FORMATS = new Set([
+  "cbor",
+  "msgpack",
+  "parquet",
+  "orc",
+  "arrow",
+  "avro",
+  "sty",
+  "sqlite",
+  "xlsx",
+  "ods",
+  "protobuf",
+]);
 
 export class SturyError extends Error {
   constructor(code, message) {
@@ -106,17 +114,16 @@ export function createSturyApi(wasmModuleUrl, loader) {
   let instanceEpoch = 0;
 
   async function resolveModule(input) {
-    const target = input && typeof input === "object" && "module" in input ? input.module : input;
-    if (target instanceof WebAssembly.Module) return target;
-    if (target instanceof Uint8Array || target instanceof ArrayBuffer || ArrayBuffer.isView(target)) {
-      return WebAssembly.compile(toBytes(target));
+    if (input instanceof WebAssembly.Module) return input;
+    if (input instanceof Uint8Array || input instanceof ArrayBuffer || ArrayBuffer.isView(input)) {
+      return WebAssembly.compile(toBytes(input));
     }
-    if (target && typeof target.arrayBuffer === "function") {
-      const buf = await target.arrayBuffer();
+    if (input && typeof input.arrayBuffer === "function") {
+      const buf = await input.arrayBuffer();
       return WebAssembly.compile(buf);
     }
     const base = typeof globalThis.location?.href === "string" ? globalThis.location.href : undefined;
-    const url = target ? new URL(String(target), base) : new URL(wasmModuleUrl);
+    const url = input ? new URL(String(input), base) : new URL(wasmModuleUrl);
     if (url.protocol === "file:" && typeof process !== "undefined" && process.versions?.node) {
       const { readFile } = await import("node:fs/promises");
       const bytes = await readFile(url);
@@ -285,23 +292,12 @@ export function createSturyApi(wasmModuleUrl, loader) {
       const maxIn = maxInLimit(maxInputBytes);
       return callGuarded((m) => m.validate(toBytes(input), format, maxIn));
     },
-    format: (input, fmt = "auto", opts = {}) => {
-      const isStr = typeof input === "string";
-      const limits = parseLimits(opts);
-      const indent = validateIndent(opts.indent, 2);
-      const out = callGuarded((m) =>
-        m.format_bytes(
-          toBytes(input), fmt, indent, Boolean(opts.compact), Boolean(opts.sortKeys), ...limits,
-        ),
-      );
-      return isStr && !isBinaryFormat(fmt) ? decoder.decode(out) : out;
-    },
     convert: (input, to, opts = {}) => {
       const limits = parseLimits(opts);
       const indent = validateIndent(opts.indent, 2);
       const out = callGuarded((m) =>
         m.convert_bytes(
-          toBytes(input), opts.from ?? "auto", to, indent, Boolean(opts.compact), Boolean(opts.sortKeys), ...limits,
+          toBytes(input), opts.from ?? "auto", to, indent, Boolean(opts.sortKeys), ...limits,
         ),
       );
       return decodeOutput(out, to);
@@ -326,7 +322,7 @@ export function createSturyApi(wasmModuleUrl, loader) {
       const limits = parseLimits(opts);
       return callJson((m) =>
         m.merge_bytes(
-          toBytes(base), toBytes(ours), toBytes(theirs), opts.format ?? "auto", opts.strategy ?? "strict", ...limits,
+          toBytes(base), toBytes(ours), toBytes(theirs), opts.format ?? "auto", opts.strategy ?? "fail", ...limits,
         ),
       );
     },

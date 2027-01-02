@@ -61,11 +61,44 @@ pub(super) fn eval_match_impl(
         .regex_cache
         .get_or_compile(translated.as_ref(), &opts)
         .map_err(|e| alloc::format!("regex compile error: {e}"))?;
-    if is_test && !ignore_empty {
-        return Ok(VH::from_bool(
-            regex.is_match(store.str_bytes(&input), env.regex_scratch),
-        ));
-    }
+    let first_match = {
+        let hb = store.str_bytes(&input);
+        if is_test && !ignore_empty {
+            return Ok(VH::from_bool(regex.is_match(hb, env.regex_scratch)));
+        }
+        let mut caps = Vec::new();
+        let mut pos = 0usize;
+        let mut work = 0usize;
+        let mut found = None;
+        while pos <= hb.len()
+            && regex.captures_at(hb, pos, false, env.regex_scratch, &mut caps)
+            && let Some(&Some((ms, me))) = caps.first()
+        {
+            env.limits
+                .check_work(&mut work, "match work budget exceeded")?;
+            let is_empty = ms == me;
+            if !(ignore_empty && is_empty) {
+                if is_test {
+                    return Ok(VH::from_bool(true));
+                }
+                found = Some((caps, pos, work));
+                break;
+            }
+            if !global || me >= hb.len() {
+                break;
+            }
+            let tail = core::str::from_utf8(&hb[me..]).unwrap_or("");
+            pos = me + tail.chars().next().map_or(1, char::len_utf8);
+        }
+        found
+    };
+    let Some((mut caps, mut pos, mut work)) = first_match else {
+        return Ok(if is_test {
+            VH::from_bool(false)
+        } else {
+            store.alloc_array(Vec::new())
+        });
+    };
     let hay = String::from(
         store
             .str_ref(&input)
@@ -92,18 +125,22 @@ pub(super) fn eval_match_impl(
     };
     let to_char = |bi: usize| if is_ascii { bi } else { b2c[bi] };
     let max_objs = limits.elem_limit(128);
-    let (mut matches, mut pos, mut caps) = (Vec::new(), 0usize, Vec::new());
-    let (mut work, mut objs) = (0usize, 0usize);
-    while pos <= hb.len()
-        && regex.captures_at(hb, pos, false, env.regex_scratch, &mut caps)
-        && let Some(&Some((ms, me))) = caps.first()
-    {
-        limits.check_work(&mut work, "match work budget exceeded")?;
+    let (mut matches, mut objs) = (Vec::new(), 0usize);
+    let mut first = true;
+    loop {
+        if !first {
+            if !(pos <= hb.len() && regex.captures_at(hb, pos, false, env.regex_scratch, &mut caps))
+            {
+                break;
+            }
+            limits.check_work(&mut work, "match work budget exceeded")?;
+        }
+        first = false;
+        let Some(&Some((ms, me))) = caps.first() else {
+            break;
+        };
         let is_empty = ms == me;
         if !(ignore_empty && is_empty) {
-            if is_test {
-                return Ok(VH::from_bool(true));
-            }
             objs = objs.saturating_add(caps.len().max(1));
             if objs > max_objs
                 || (limits.max_mem_bytes > 0
@@ -163,9 +200,5 @@ pub(super) fn eval_match_impl(
             me
         };
     }
-    Ok(if is_test {
-        VH::from_bool(false)
-    } else {
-        store.alloc_array(matches)
-    })
+    Ok(store.alloc_array(matches))
 }

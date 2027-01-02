@@ -13,8 +13,8 @@ use crate::model::format::FormatId;
 use crate::model::write::{
     BufferedWriteSink, FormatWriter, WriteError, WriteOptions, WriteReport,
     collect_obj_pairs_sorted, decode_tape_str_bytes, emit_writer_doc, escape_html, finish_report,
-    for_each_ns_decl, present_facts, validate_indent, write_f64_display_bytes, write_single_doc,
-    write_tape_num_bool, write_tape_temporal,
+    for_each_ns_decl, present_facts, validate_indent, write_f64_display_bytes, write_tape_num_bool,
+    write_tape_temporal,
 };
 use crate::model::{NodeKind, NodeRole, TreeTape, node_flags, node_ns};
 
@@ -81,17 +81,6 @@ impl HtmlWriter {
             bytes_written: 0,
         })
     }
-}
-
-/// Serializes `tape` (with optional [`TreeFacts`]) as HTML5 bytes into a newly allocated [`Vec`].
-pub fn write_html(
-    tape: &TreeTape<'_>,
-    facts: Option<&TreeFacts>,
-    opts: &WriteOptions,
-) -> Result<Vec<u8>, WriteError> {
-    let mut out = Vec::with_capacity(tape.src().len().max(64));
-    write_single_doc(HtmlWriter::new(opts.clone())?, tape, facts, &mut out)?;
-    Ok(out)
 }
 
 impl FormatWriter for HtmlWriter {
@@ -550,39 +539,24 @@ fn serialize_tape(
                 let fc = tape.first_content(idx as u32).min(elem_end);
                 let mut seen_xmlns: Vec<&[u8]> = Vec::new();
                 let mut acur = idx + 2;
-                if sort_keys {
-                    attrs_buf.clear();
-                    while acur + 1 < fc {
-                        if let Some(k) = tape.raw_bytes(nodes[acur]) {
-                            attrs_buf.push((k, acur + 1));
-                        }
-                        acur += 2;
+                attrs_buf.clear();
+                while acur + 1 < fc {
+                    if let Some(k) = tape.raw_bytes(nodes[acur]) {
+                        attrs_buf.push((k, acur + 1));
                     }
-                    if attrs_buf.len() > 1 {
-                        crate::model::sort_by_cold(&mut attrs_buf, &mut |a, b| a.0.cmp(b.0));
-                    }
-                    for &(k, vi) in &attrs_buf {
-                        emit_html_attr(
-                            sink,
-                            k,
-                            tape.raw_bytes(nodes[vi]).unwrap_or(&[]),
-                            child_in_noscript,
-                            &mut seen_xmlns,
-                        )?;
-                    }
-                } else {
-                    while acur + 1 < fc {
-                        if let Some(k) = tape.raw_bytes(nodes[acur]) {
-                            emit_html_attr(
-                                sink,
-                                k,
-                                tape.raw_bytes(nodes[acur + 1]).unwrap_or(&[]),
-                                child_in_noscript,
-                                &mut seen_xmlns,
-                            )?;
-                        }
-                        acur += 2;
-                    }
+                    acur += 2;
+                }
+                if sort_keys && attrs_buf.len() > 1 {
+                    crate::model::sort_by_cold(&mut attrs_buf, &mut |a, b| a.0.cmp(b.0));
+                }
+                for &(k, vi) in &attrs_buf {
+                    emit_html_attr(
+                        sink,
+                        k,
+                        tape.raw_bytes(nodes[vi]).unwrap_or(&[]),
+                        child_in_noscript,
+                        &mut seen_xmlns,
+                    )?;
                 }
                 emit_element_ns_decls(
                     tape,
@@ -1001,7 +975,7 @@ fn serialize_data_tape(
 
 /// Streaming columnar HTML `<table>` writer implementing [`FormatBatchWriter`].
 #[cfg(feature = "__columnar")]
-pub struct HtmlBatchWriter {
+pub(crate) struct HtmlBatchWriter {
     opts: WriteOptions,
     cols: BatchColLayout,
     started: bool,
@@ -1012,7 +986,7 @@ pub struct HtmlBatchWriter {
 #[cfg(feature = "__columnar")]
 impl HtmlBatchWriter {
     /// Creates a new [`HtmlBatchWriter`] from shared [`WriteOptions`].
-    pub fn new(opts: WriteOptions) -> Result<Self, WriteError> {
+    pub(crate) fn new(opts: WriteOptions) -> Result<Self, WriteError> {
         validate_indent(&opts)?;
         Ok(Self {
             opts,
@@ -1134,6 +1108,18 @@ mod tests {
     use super::*;
     use crate::model::{DemandSink as _, TapeSink};
 
+    fn html_bytes(
+        tape: &TreeTape<'_>,
+        facts: Option<&TreeFacts>,
+        opts: WriteOptions,
+    ) -> Result<Vec<u8>, WriteError> {
+        let mut out = Vec::new();
+        let mut w = HtmlWriter::new(opts)?;
+        w.write_tree(tape, facts, &mut out)?;
+        w.finish(&mut out)?;
+        Ok(out)
+    }
+
     fn write_chunks(
         outer: Option<&[u8]>,
         tag: &[u8],
@@ -1158,10 +1144,10 @@ mod tests {
         (regs, _) = sink.on_close(regs, 0, NodeKind::Document);
         sink.finish_regs(regs);
         let tape = sink.finish(0).expect("tape");
-        write_html(
+        html_bytes(
             &tape,
             None,
-            &WriteOptions {
+            WriteOptions {
                 compact: true,
                 ..WriteOptions::default()
             },
@@ -1203,12 +1189,16 @@ mod tests {
 
     #[test]
     fn html_writer_sort_keys_orders_attributes_and_object_keys() {
-        let (tape, facts) =
-            super::super::parse_html(br#"<div z="3" a="1" m="2">ok</div>"#).unwrap();
-        let out = write_html(
+        let (tape, facts) = super::super::parse_html(
+            br#"<div z="3" a="1" m="2">ok</div>"#,
+            &crate::formats::html::HtmlParseOptions::default(),
+        )
+        .map(|__d| (__d.tape, __d.facts))
+        .unwrap();
+        let out = html_bytes(
             &tape,
             facts.as_ref(),
-            &WriteOptions {
+            WriteOptions {
                 compact: true,
                 sort_keys: true,
                 ..WriteOptions::default()
@@ -1230,10 +1220,10 @@ mod tests {
         (regs, _) = sink.on_close(regs, 0, NodeKind::Object);
         sink.finish_regs(regs);
         let data_tape = sink.finish(0).expect("data tape");
-        let data_out = write_html(
+        let data_out = html_bytes(
             &data_tape,
             None,
-            &WriteOptions {
+            WriteOptions {
                 compact: true,
                 sort_keys: true,
                 ..WriteOptions::default()

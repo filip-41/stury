@@ -304,6 +304,41 @@ fn materialize_all_max_defs(
     Ok(())
 }
 
+fn decode_rle_levels_into<const COUNT_VALID: bool>(
+    rle: &mut RleDecoder<'_>,
+    max_level: u8,
+    count: usize,
+    out: &mut Vec<u8>,
+) -> Result<usize, ParquetError> {
+    let max_u32 = u32::from(max_level);
+    let start = out.len();
+    out.try_reserve(count)
+        .map_err(|_| ParquetError::OutOfMemory)?;
+    out.resize(start + count, 0);
+    let dst = &mut out[start..start + count];
+    let mut tmp = [0u32; 256];
+    let mut off = 0usize;
+    let mut max_seen = 0u32;
+    let mut valid = 0usize;
+    while off < count {
+        let take = (count - off).min(tmp.len());
+        rle.read_u32(&mut tmp[..take])?;
+        for (d, &v) in dst[off..off + take].iter_mut().zip(&tmp[..take]) {
+            max_seen = max_seen.max(v);
+            if COUNT_VALID {
+                valid += usize::from(v == max_u32);
+            }
+            *d = v as u8;
+        }
+        off += take;
+    }
+    if max_seen > max_u32 {
+        out.truncate(start);
+        return Err(ParquetError::Corrupt("Dremel level exceeds schema maximum"));
+    }
+    Ok(valid)
+}
+
 fn decode_levels_rle_into(
     bytes: &[u8],
     max_level: u8,
@@ -324,27 +359,7 @@ fn decode_levels_rle_into(
         out.resize(out.len() + count, c as u8);
         return Ok(());
     }
-    let start = out.len();
-    out.try_reserve(count)
-        .map_err(|_| ParquetError::OutOfMemory)?;
-    out.resize(start + count, 0);
-    let dst = &mut out[start..start + count];
-    let mut tmp = [0u32; 256];
-    let mut off = 0usize;
-    let mut max_seen = 0u32;
-    while off < count {
-        let take = (count - off).min(tmp.len());
-        rle.read_u32(&mut tmp[..take])?;
-        for (d, &v) in dst[off..off + take].iter_mut().zip(&tmp[..take]) {
-            max_seen = max_seen.max(v);
-            *d = v as u8;
-        }
-        off += take;
-    }
-    if max_seen > max_u32 {
-        out.truncate(start);
-        return Err(ParquetError::Corrupt("Dremel level exceeds schema maximum"));
-    }
+    decode_rle_levels_into::<false>(&mut rle, max_level, count, out)?;
     Ok(())
 }
 
@@ -381,30 +396,7 @@ fn decode_defs_rle_page(
         return Ok(0);
     }
     materialize_all_max_defs(defs, all_max_def, num_slots, num_values, max_def)?;
-    let start = defs.len();
-    defs.try_reserve(num_values)
-        .map_err(|_| ParquetError::OutOfMemory)?;
-    defs.resize(start + num_values, 0);
-    let dst = &mut defs[start..start + num_values];
-    let mut tmp = [0u32; 256];
-    let mut off = 0usize;
-    let mut max_seen = 0u32;
-    let mut valid = 0usize;
-    while off < num_values {
-        let take = (num_values - off).min(tmp.len());
-        rle.read_u32(&mut tmp[..take])?;
-        for (d, &v) in dst[off..off + take].iter_mut().zip(&tmp[..take]) {
-            max_seen = max_seen.max(v);
-            valid += usize::from(v == max_u32);
-            *d = v as u8;
-        }
-        off += take;
-    }
-    if max_seen > max_u32 {
-        defs.truncate(start);
-        return Err(ParquetError::Corrupt("Dremel level exceeds schema maximum"));
-    }
-    Ok(valid)
+    decode_rle_levels_into::<true>(&mut rle, max_def, num_values, defs)
 }
 
 fn decode_dict_codes_into(
@@ -750,19 +742,204 @@ fn resolve_single_buf_idx(
     }
 }
 
-#[inline]
-fn map_all_bufs(
+enum BufIdxRemap {
+    Single(u32),
+    Small { len: usize, vals: [u32; 8] },
+    Heap(Vec<u32>),
+}
+
+impl BufIdxRemap {
+    #[inline]
+    fn build(s_bufs: &BufferBackingList<'static>, d_bufs: &mut BufferBackingList<'static>) -> Self {
+        let (bi, single) = resolve_single_buf_idx(s_bufs, d_bufs);
+        if single {
+            return Self::Single(bi);
+        }
+        let src = s_bufs.as_slice();
+        if src.len() <= 8 {
+            let mut vals = [0u32; 8];
+            for (dst, b) in vals.iter_mut().zip(src) {
+                *dst = match b {
+                    BufferBacking::Owned { buf, .. } => d_bufs.ensure_tracked(buf),
+                    other => d_bufs.push(other.clone()),
+                };
+            }
+            Self::Small {
+                len: src.len(),
+                vals,
+            }
+        } else {
+            Self::Heap(
+                src.iter()
+                    .map(|b| match b {
+                        BufferBacking::Owned { buf, .. } => d_bufs.ensure_tracked(buf),
+                        other => d_bufs.push(other.clone()),
+                    })
+                    .collect(),
+            )
+        }
+    }
+
+    #[inline]
+    fn as_map_slice(&self) -> &[u32] {
+        match self {
+            Self::Single(_) => &[],
+            Self::Small { len, vals } => &vals[..*len],
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+}
+
+#[inline(always)]
+fn extend_sv_with_remap(
+    s_views: &[StringView],
     s_bufs: &BufferBackingList<'static>,
-    d_bufs: &mut BufferBackingList<'static>,
-) -> Vec<u32> {
-    s_bufs
-        .as_slice()
-        .iter()
-        .map(|b| match b {
-            BufferBacking::Owned { buf, .. } => d_bufs.ensure_tracked(buf),
-            other => d_bufs.push(other.clone()),
-        })
-        .collect()
+    dst: (&mut Vec<StringView>, &mut BufferBackingList<'static>),
+    codes: Option<&[u32]>,
+    mut vi: usize,
+    rows: usize,
+    bm: Option<&ValidityBitmap>,
+) {
+    let (d_views, d_bufs) = dst;
+    let remap = BufIdxRemap::build(s_bufs, d_bufs);
+    d_views.reserve(rows);
+    macro_rules! emit_with_map {
+        ($map:expr) => {
+            match (bm, codes) {
+                (None, None) => {
+                    d_views.extend(s_views[vi..vi + rows].iter().copied().map($map));
+                }
+                (None, Some(cs)) => {
+                    d_views.extend(cs.iter().map(|&c| $map(s_views[c as usize])));
+                }
+                (Some(bm), None) => {
+                    for r in 0..rows {
+                        if bm.is_valid(r) {
+                            let sv = s_views[vi];
+                            vi += 1;
+                            d_views.push($map(sv));
+                        } else {
+                            d_views.push(StringView::EMPTY);
+                        }
+                    }
+                }
+                (Some(bm), Some(cs)) => {
+                    for r in 0..rows {
+                        if bm.is_valid(r) {
+                            let sv = s_views[cs[vi] as usize];
+                            vi += 1;
+                            d_views.push($map(sv));
+                        } else {
+                            d_views.push(StringView::EMPTY);
+                        }
+                    }
+                }
+            }
+        };
+    }
+    match &remap {
+        BufIdxRemap::Single(0) => {
+            if bm.is_none() && codes.is_none() {
+                d_views.extend_from_slice(&s_views[vi..vi + rows]);
+            } else {
+                emit_with_map!(|sv: StringView| sv);
+            }
+        }
+        &BufIdxRemap::Single(bi) => emit_with_map!(|sv: StringView| {
+            if sv.is_inline() {
+                sv
+            } else {
+                sv.with_loc(bi, sv.offset().unwrap_or(0))
+            }
+        }),
+        other => {
+            let map = other.as_map_slice();
+            emit_with_map!(|sv: StringView| {
+                if sv.is_inline() {
+                    sv
+                } else {
+                    sv.with_loc(
+                        map[sv.buf_idx().unwrap_or(0) as usize],
+                        sv.offset().unwrap_or(0),
+                    )
+                }
+            });
+        }
+    }
+}
+
+macro_rules! dispatch_leaf_copy {
+    ($stream:expr, $vi:expr, $len:expr, $dst:expr, $bm:expr, $($var:ident => $z:expr),*) => {
+        match &$stream.data {
+            LeafData::Dict { dict, codes } => match (&dict.data, &mut $dst.data) {
+                $((ColumnData::$var(s), ColumnData::$var(d)) => {
+                    d.reserve($len);
+                    match $bm {
+                        None => d.extend(codes[$vi..$vi + $len].iter().map(|&c| s[c as usize])),
+                        Some(bm) => {
+                            let mut cur = $vi;
+                            for r in 0..$len {
+                                if bm.is_valid(r) {
+                                    d.push(s[codes[cur] as usize]);
+                                    cur += 1;
+                                } else {
+                                    d.push($z);
+                                }
+                            }
+                        }
+                    }
+                })*
+                (
+                    ColumnData::StringView { views: s_views, buffers: s_bufs },
+                    ColumnData::StringView { views: d_views, buffers: d_bufs },
+                ) => {
+                    let cs = match $bm {
+                        None => &codes[$vi..$vi + $len],
+                        Some(_) => &codes[..],
+                    };
+                    let sv_vi = if $bm.is_none() { 0 } else { $vi };
+                    extend_sv_with_remap(s_views, s_bufs, (d_views, d_bufs), Some(cs), sv_vi, $len, $bm);
+                }
+                (ColumnData::Constant { .. }, ColumnData::Constant { len, .. }) => {
+                    *len += $len;
+                }
+                _ => {
+                    return Err(ParquetError::Corrupt(
+                        "leaf stream / destination ColumnVector type mismatch",
+                    ));
+                }
+            },
+            LeafData::Values(src) => match (&src.data, &mut $dst.data) {
+                $((ColumnData::$var(s), ColumnData::$var(d)) => match $bm {
+                    None => d.extend_from_slice(&s[$vi..$vi + $len]),
+                    Some(bm) => {
+                        let mut cur = $vi;
+                        d.reserve($len);
+                        for r in 0..$len {
+                            if bm.is_valid(r) {
+                                d.push(s[cur]);
+                                cur += 1;
+                            } else {
+                                d.push($z);
+                            }
+                        }
+                    }
+                })*
+                (
+                    ColumnData::StringView { views: s_views, buffers: s_bufs },
+                    ColumnData::StringView { views: d_views, buffers: d_bufs },
+                ) => extend_sv_with_remap(s_views, s_bufs, (d_views, d_bufs), None, $vi, $len, $bm),
+                (ColumnData::Constant { .. }, ColumnData::Constant { len, .. }) => {
+                    *len += $len;
+                }
+                _ => {
+                    return Err(ParquetError::Corrupt(
+                        "leaf stream / destination ColumnVector type mismatch",
+                    ));
+                }
+            },
+        }
+    };
 }
 
 fn copy_leaf_range(
@@ -777,119 +954,17 @@ fn copy_leaf_range(
     if vi.checked_add(count).is_none_or(|e| e > stream.data.len()) {
         return Err(ParquetError::Corrupt("nested leaf values exhausted"));
     }
-    match &stream.data {
-        LeafData::Dict { dict, codes } => {
-            let codes = &codes[vi..vi + count];
-            macro_rules! gather_flat {
-                ($($var:ident),*) => {
-                    match (&dict.data, &mut dst.data) {
-                        $((ColumnData::$var(s), ColumnData::$var(d)) => {
-                            d.reserve(count);
-                            d.extend(codes.iter().map(|&c| s[c as usize]));
-                        })*
-                        (
-                            ColumnData::StringView { views: s_views, buffers: s_bufs },
-                            ColumnData::StringView { views: d_views, buffers: d_bufs },
-                        ) => {
-                            let (bi, single) = resolve_single_buf_idx(s_bufs, d_bufs);
-                            d_views.reserve(count);
-                            if single && bi == 0 {
-                                d_views.extend(codes.iter().map(|&c| s_views[c as usize]));
-                            } else if single {
-                                d_views.extend(codes.iter().map(|&c| {
-                                    let sv = s_views[c as usize];
-                                    if sv.is_inline() {
-                                        sv
-                                    } else {
-                                        sv.with_loc(bi, sv.offset().unwrap_or(0))
-                                    }
-                                }));
-                            } else {
-                                let map = map_all_bufs(s_bufs, d_bufs);
-                                d_views.extend(codes.iter().map(|&c| {
-                                    let sv = s_views[c as usize];
-                                    if sv.is_inline() {
-                                        sv
-                                    } else {
-                                        sv.with_loc(
-                                            map[sv.buf_idx().unwrap_or(0) as usize],
-                                            sv.offset().unwrap_or(0),
-                                        )
-                                    }
-                                }));
-                            }
-                        }
-                        (ColumnData::Constant { .. }, ColumnData::Constant { len, .. }) => {
-                            *len += count;
-                        }
-                        _ => {
-                            return Err(ParquetError::Corrupt(
-                                "leaf stream / destination ColumnVector type mismatch",
-                            ));
-                        }
-                    }
-                };
-            }
-            gather_flat!(FlatBool, FlatI32, FlatI64, FlatU64, FlatI128, FlatF64);
-        }
-        LeafData::Values(src) => {
-            macro_rules! copy_flat {
-                ($($var:ident),*) => {
-                    match (&src.data, &mut dst.data) {
-                        $((ColumnData::$var(s), ColumnData::$var(d)) => {
-                            d.extend_from_slice(&s[vi..vi + count]);
-                        })*
-                        (
-                            ColumnData::StringView { views: s_views, buffers: s_bufs },
-                            ColumnData::StringView { views: d_views, buffers: d_bufs },
-                        ) => {
-                            let sl = &s_views[vi..vi + count];
-                            let (bi, single) = resolve_single_buf_idx(s_bufs, d_bufs);
-                            d_views.reserve(count);
-                            if single && bi == 0 {
-                                d_views.extend_from_slice(sl);
-                            } else if single {
-                                d_views.extend(sl.iter().map(|&sv| {
-                                    if sv.is_inline() {
-                                        sv
-                                    } else {
-                                        sv.with_loc(bi, sv.offset().unwrap_or(0))
-                                    }
-                                }));
-                            } else {
-                                let map = map_all_bufs(s_bufs, d_bufs);
-                                d_views.extend(sl.iter().map(|&sv| {
-                                    if sv.is_inline() {
-                                        sv
-                                    } else {
-                                        sv.with_loc(
-                                            map[sv.buf_idx().unwrap_or(0) as usize],
-                                            sv.offset().unwrap_or(0),
-                                        )
-                                    }
-                                }));
-                            }
-                        }
-                        (ColumnData::Constant { .. }, ColumnData::Constant { len, .. }) => {
-                            *len += count;
-                        }
-                        _ => {
-                            return Err(ParquetError::Corrupt(
-                                "leaf stream / destination ColumnVector type mismatch",
-                            ));
-                        }
-                    }
-                };
-            }
-            copy_flat!(FlatBool, FlatI32, FlatI64, FlatU64, FlatI128, FlatF64);
-        }
-    }
+    let bm: Option<&ValidityBitmap> = None;
+    dispatch_leaf_copy!(
+        stream, vi, count, dst, bm,
+        FlatBool => 0, FlatI32 => 0, FlatI64 => 0, FlatU64 => 0, FlatI128 => 0, FlatF64 => 0.0
+    );
     Ok(())
 }
 
 fn scatter_leaf_with_bm(
     stream: &LeafStream,
-    mut vi: usize,
+    vi: usize,
     rows: usize,
     bm: &ValidityBitmap,
     valid_count: usize,
@@ -901,166 +976,11 @@ fn scatter_leaf_with_bm(
     {
         return Err(ParquetError::Corrupt("nested leaf values exhausted"));
     }
-    match &stream.data {
-        LeafData::Dict { dict, codes } => {
-            macro_rules! scatter_dict_flat {
-                ($($var:ident => $z:expr),*) => {
-                    match (&dict.data, &mut dst.data) {
-                        $((ColumnData::$var(s), ColumnData::$var(d)) => {
-                            d.reserve(rows);
-                            for r in 0..rows {
-                                if bm.is_valid(r) {
-                                    d.push(s[codes[vi] as usize]);
-                                    vi += 1;
-                                } else {
-                                    d.push($z);
-                                }
-                            }
-                        })*
-                        (
-                            ColumnData::StringView { views: s_views, buffers: s_bufs },
-                            ColumnData::StringView { views: d_views, buffers: d_bufs },
-                        ) => {
-                            let (bi, single) = resolve_single_buf_idx(s_bufs, d_bufs);
-                            d_views.reserve(rows);
-                            if single && bi == 0 {
-                                for r in 0..rows {
-                                    if bm.is_valid(r) {
-                                        d_views.push(s_views[codes[vi] as usize]);
-                                        vi += 1;
-                                    } else {
-                                        d_views.push(StringView::EMPTY);
-                                    }
-                                }
-                            } else if single {
-                                for r in 0..rows {
-                                    if bm.is_valid(r) {
-                                        let sv = s_views[codes[vi] as usize];
-                                        vi += 1;
-                                        d_views.push(if sv.is_inline() {
-                                            sv
-                                        } else {
-                                            sv.with_loc(bi, sv.offset().unwrap_or(0))
-                                        });
-                                    } else {
-                                        d_views.push(StringView::EMPTY);
-                                    }
-                                }
-                            } else {
-                                let map = map_all_bufs(s_bufs, d_bufs);
-                                for r in 0..rows {
-                                    if bm.is_valid(r) {
-                                        let sv = s_views[codes[vi] as usize];
-                                        vi += 1;
-                                        d_views.push(if sv.is_inline() {
-                                            sv
-                                        } else {
-                                            sv.with_loc(
-                                                map[sv.buf_idx().unwrap_or(0) as usize],
-                                                sv.offset().unwrap_or(0),
-                                            )
-                                        });
-                                    } else {
-                                        d_views.push(StringView::EMPTY);
-                                    }
-                                }
-                            }
-                        }
-                        (ColumnData::Constant { .. }, ColumnData::Constant { len, .. }) => {
-                            *len += rows;
-                        }
-                        _ => {
-                            return Err(ParquetError::Corrupt(
-                                "leaf stream / destination ColumnVector type mismatch",
-                            ));
-                        }
-                    }
-                };
-            }
-            scatter_dict_flat!(
-                FlatBool => 0, FlatI32 => 0, FlatI64 => 0, FlatU64 => 0, FlatI128 => 0, FlatF64 => 0.0
-            );
-        }
-        LeafData::Values(src) => {
-            macro_rules! scatter_val_flat {
-                ($($var:ident => $z:expr),*) => {
-                    match (&src.data, &mut dst.data) {
-                        $((ColumnData::$var(s), ColumnData::$var(d)) => {
-                            d.reserve(rows);
-                            for r in 0..rows {
-                                if bm.is_valid(r) {
-                                    d.push(s[vi]);
-                                    vi += 1;
-                                } else {
-                                    d.push($z);
-                                }
-                            }
-                        })*
-                        (
-                            ColumnData::StringView { views: s_views, buffers: s_bufs },
-                            ColumnData::StringView { views: d_views, buffers: d_bufs },
-                        ) => {
-                            let (bi, single) = resolve_single_buf_idx(s_bufs, d_bufs);
-                            d_views.reserve(rows);
-                            if single && bi == 0 {
-                                for r in 0..rows {
-                                    if bm.is_valid(r) {
-                                        d_views.push(s_views[vi]);
-                                        vi += 1;
-                                    } else {
-                                        d_views.push(StringView::EMPTY);
-                                    }
-                                }
-                            } else if single {
-                                for r in 0..rows {
-                                    if bm.is_valid(r) {
-                                        let sv = s_views[vi];
-                                        vi += 1;
-                                        d_views.push(if sv.is_inline() {
-                                            sv
-                                        } else {
-                                            sv.with_loc(bi, sv.offset().unwrap_or(0))
-                                        });
-                                    } else {
-                                        d_views.push(StringView::EMPTY);
-                                    }
-                                }
-                            } else {
-                                let map = map_all_bufs(s_bufs, d_bufs);
-                                for r in 0..rows {
-                                    if bm.is_valid(r) {
-                                        let sv = s_views[vi];
-                                        vi += 1;
-                                        d_views.push(if sv.is_inline() {
-                                            sv
-                                        } else {
-                                            sv.with_loc(
-                                                map[sv.buf_idx().unwrap_or(0) as usize],
-                                                sv.offset().unwrap_or(0),
-                                            )
-                                        });
-                                    } else {
-                                        d_views.push(StringView::EMPTY);
-                                    }
-                                }
-                            }
-                        }
-                        (ColumnData::Constant { .. }, ColumnData::Constant { len, .. }) => {
-                            *len += rows;
-                        }
-                        _ => {
-                            return Err(ParquetError::Corrupt(
-                                "leaf stream / destination ColumnVector type mismatch",
-                            ));
-                        }
-                    }
-                };
-            }
-            scatter_val_flat!(
-                FlatBool => 0, FlatI32 => 0, FlatI64 => 0, FlatU64 => 0, FlatI128 => 0, FlatF64 => 0.0
-            );
-        }
-    }
+    let bm_opt = Some(bm);
+    dispatch_leaf_copy!(
+        stream, vi, rows, dst, bm_opt,
+        FlatBool => 0, FlatI32 => 0, FlatI64 => 0, FlatU64 => 0, FlatI128 => 0, FlatF64 => 0.0
+    );
     dst.set_arrow_validity(Some(bm.clone()));
     Ok(())
 }

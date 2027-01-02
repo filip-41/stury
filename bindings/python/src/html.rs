@@ -218,7 +218,7 @@ fn parse_declarative_ops(spec: &Bound<'_, PyDict>) -> PyResult<Vec<DeclarativeOp
     for (k_any, v) in spec.iter() {
         let key: String = k_any.extract()?;
         match key.as_str() {
-            "set_tag" | "tag_name" => {
+            "set_tag" => {
                 let tag: String = v.extract()?;
                 if tag.is_empty() {
                     return Err(PyValueError::new_err("tag name must not be empty"));

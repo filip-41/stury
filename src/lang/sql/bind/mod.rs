@@ -74,10 +74,12 @@ pub(super) fn bind_statement(
     stmt: &Stmt,
     catalog: &SqlCatalog,
     options: &SqlOptions,
+    params: &BTreeMap<String, ScalarValue>,
 ) -> Result<CompiledSql, SqlError> {
     let mut b = Binder {
         catalog,
         options,
+        params,
         plan: PlanArena::new(),
         plan_depths: Vec::new(),
         next_cte_id: 0,
@@ -103,6 +105,7 @@ pub(super) struct BoundCol {
     pub(super) extra_tables: Vec<String>,
     pub(super) name: String,
     pub(super) ty: LogicalType,
+    pub(super) hidden: bool,
 }
 
 impl BoundCol {
@@ -110,11 +113,20 @@ impl BoundCol {
         Self::new(None, name, ty)
     }
     pub(super) fn new(table: Option<String>, name: impl Into<String>, ty: LogicalType) -> Self {
+        Self::new_with_hidden(table, name, ty, false)
+    }
+    pub(super) fn new_with_hidden(
+        table: Option<String>,
+        name: impl Into<String>,
+        ty: LogicalType,
+        hidden: bool,
+    ) -> Self {
         Self {
             table,
             extra_tables: Vec::new(),
             name: name.into(),
             ty,
+            hidden,
         }
     }
     pub(super) fn matches_table(&self, t: &str) -> bool {
@@ -166,11 +178,14 @@ impl Scope {
     pub(super) fn schema(&self) -> Vec<LogicalType> {
         self.cols.iter().map(|c| c.ty.clone()).collect()
     }
-    pub(super) fn has_col(&self, name: &str) -> bool {
-        self.find_col(None, name, false, 0).ok().flatten().is_some()
+    pub(super) fn has_visible_col(&self, name: &str) -> bool {
+        self.cols
+            .iter()
+            .any(|c| !c.hidden && c.name.eq_ignore_ascii_case(name))
     }
     pub(super) fn find_expr_col(&self, e: &SqlExpr) -> Option<usize> {
         match &e.kind {
+            ExprKind::BoundColIdx(idx) => (*idx < self.cols.len()).then_some(*idx),
             ExprKind::Ident(name, quoted) => {
                 self.find_col(None, name, *quoted, e.offset).ok().flatten()
             }
@@ -181,15 +196,19 @@ impl Scope {
             _ => None,
         }
     }
-    pub(super) fn find_col(
+    fn find_col_in_tier(
         &self,
         table: Option<&str>,
         name: &str,
         quoted: bool,
         offset: usize,
+        only_hidden: bool,
     ) -> Result<Option<usize>, SqlError> {
         let mut found = None;
         for (i, c) in self.cols.iter().enumerate() {
+            if c.hidden != only_hidden {
+                continue;
+            }
             let name_ok = if quoted {
                 c.name == name
             } else {
@@ -207,6 +226,27 @@ impl Scope {
         }
         Ok(found)
     }
+    pub(super) fn find_visible_col(
+        &self,
+        table: Option<&str>,
+        name: &str,
+        quoted: bool,
+        offset: usize,
+    ) -> Result<Option<usize>, SqlError> {
+        self.find_col_in_tier(table, name, quoted, offset, false)
+    }
+    pub(super) fn find_col(
+        &self,
+        table: Option<&str>,
+        name: &str,
+        quoted: bool,
+        offset: usize,
+    ) -> Result<Option<usize>, SqlError> {
+        if let Some(idx) = self.find_col_in_tier(table, name, quoted, offset, false)? {
+            return Ok(Some(idx));
+        }
+        self.find_col_in_tier(table, name, quoted, offset, true)
+    }
 }
 
 #[derive(Clone)]
@@ -223,6 +263,7 @@ const MAX_PLAN_NODES: usize = 4096;
 pub(super) struct Binder<'a> {
     pub(super) catalog: &'a SqlCatalog,
     pub(super) options: &'a SqlOptions,
+    pub(super) params: &'a BTreeMap<String, ScalarValue>,
     pub(super) plan: PlanArena,
     plan_depths: Vec<usize>,
     next_cte_id: u32,
@@ -847,8 +888,18 @@ impl<'a> Binder<'a> {
                 // `c1 -> c2 -> c3` resolve before `c2`/`c3` are copied or wrapped.
                 for (i, cte) in bound_ctes.iter().enumerate() {
                     if live_counts[i] == 1
-                        && let (Some(scan_id), Some(def_node)) =
-                            (live_first_scan[i], self.plan.node(cte.plan_id).cloned())
+                        && let Some(scan_id) = live_first_scan[i]
+                        && let Some(def_node) = self.plan.node_mut(cte.plan_id).map(|dn| {
+                            core::mem::replace(
+                                dn,
+                                crate::ir::PlanNode {
+                                    dialect: dn.dialect,
+                                    op: PlanOp::Values { rows: Vec::new() },
+                                    output_schema: Vec::new(),
+                                    output_names: Vec::new(),
+                                },
+                            )
+                        })
                     {
                         if let Some(sn) = self.plan.node_mut(scan_id) {
                             sn.dialect = def_node.dialect;
@@ -1092,7 +1143,10 @@ impl<'a> Binder<'a> {
         }
         let mut group_by = Vec::new();
         if piv.group_by.is_empty() {
-            group_by.extend((0..in_scope.cols.len()).filter(|i| !used.contains(i)));
+            group_by.extend(
+                (0..in_scope.cols.len())
+                    .filter(|&i| !in_scope.cols[i].hidden && !used.contains(&i)),
+            );
         } else {
             for ge in &piv.group_by {
                 let (eid, _) = self.bind_expr(ge, &in_scope)?;
@@ -1151,36 +1205,36 @@ impl<'a> Binder<'a> {
                         let val_lit = self.plan.exprs_mut().lit_expr(val.clone());
                         self.plan.exprs_mut().binary(BinaryOp::Eq, on_ref, val_lit)
                     };
-                    let (then_expr, col_ty, next_op_kind) = match *op {
+                    let (then_expr, col_ty, make_op): (_, _, fn(usize) -> AggOp) = match *op {
                         AggOp::CountStar => (
                             self.plan.exprs_mut().lit_expr(ScalarValue::Int64(1)),
                             LogicalType::Int64,
-                            0u8, // Count
+                            AggOp::Count,
                         ),
                         AggOp::Count(c) => (
                             self.plan.exprs_mut().col(ColId(c as u32)),
                             in_scope.cols[c].ty.clone(),
-                            0u8,
+                            AggOp::Count,
                         ),
                         AggOp::Sum(c) => (
                             self.plan.exprs_mut().col(ColId(c as u32)),
                             in_scope.cols[c].ty.clone(),
-                            1u8,
+                            AggOp::Sum,
                         ),
                         AggOp::Avg(c) => (
                             self.plan.exprs_mut().col(ColId(c as u32)),
                             in_scope.cols[c].ty.clone(),
-                            2u8,
+                            AggOp::Avg,
                         ),
                         AggOp::Min(c) => (
                             self.plan.exprs_mut().col(ColId(c as u32)),
                             in_scope.cols[c].ty.clone(),
-                            3u8,
+                            AggOp::Min,
                         ),
                         AggOp::Max(c) => (
                             self.plan.exprs_mut().col(ColId(c as u32)),
                             in_scope.cols[c].ty.clone(),
-                            4u8,
+                            AggOp::Max,
                         ),
                         _ => unreachable!(),
                     };
@@ -1199,13 +1253,7 @@ impl<'a> Binder<'a> {
                             col_ty
                         },
                     ));
-                    pipe_aggs.push(match next_op_kind {
-                        0 => AggOp::Count(p_idx),
-                        1 => AggOp::Sum(p_idx),
-                        2 => AggOp::Avg(p_idx),
-                        3 => AggOp::Min(p_idx),
-                        _ => AggOp::Max(p_idx),
-                    });
+                    pipe_aggs.push(make_op(p_idx));
                 }
             }
             let proj_scope = Scope { cols: proj_cols };
@@ -1245,7 +1293,7 @@ impl<'a> Binder<'a> {
     }
 
     pub(super) fn bind_unpivot(&mut self, unp: &UnpivotStmt) -> Result<(PlanId, Scope), SqlError> {
-        let (in_id, in_scope) = self.bind_table_ref(&unp.input)?;
+        let (mut in_id, mut in_scope) = self.bind_table_ref(&unp.input)?;
         let (mut value_cols, mut value_col_names, mut val_ty) =
             (Vec::new(), Vec::new(), LogicalType::Null);
         for name in &unp.on_cols {
@@ -1255,6 +1303,33 @@ impl<'a> Binder<'a> {
             value_cols.push(idx);
             value_col_names.push(in_scope.cols[idx].name.clone());
             val_ty = unify_types(&val_ty, &in_scope.cols[idx].ty);
+        }
+        // `PlanOp::Unpivot` is `ChildDemand::Opaque` and keeps all non-`value_cols` input
+        // columns at runtime. If `in_scope` contains any hidden column not in `value_cols`,
+        // project out those hidden columns first and remap `value_cols` so runtime output
+        // matches `Scope` and `prune_unused_scan_columns` prunes unused hidden columns.
+        let has_unused_hidden = in_scope
+            .cols
+            .iter()
+            .enumerate()
+            .any(|(i, c)| c.hidden && !value_cols.contains(&i));
+        if has_unused_hidden {
+            let mut keep_indices = Vec::with_capacity(in_scope.cols.len());
+            let mut keep_cols = Vec::with_capacity(in_scope.cols.len());
+            let mut old_to_new: Vec<Option<usize>> = vec![None; in_scope.cols.len()];
+            for (i, c) in in_scope.cols.iter().enumerate() {
+                if !c.hidden || value_cols.contains(&i) {
+                    old_to_new[i] = Some(keep_indices.len());
+                    keep_indices.push(i);
+                    keep_cols.push(c.clone());
+                }
+            }
+            let proj_scope = Scope { cols: keep_cols };
+            in_id = self.add_col_project(in_id, keep_indices, &proj_scope);
+            in_scope = proj_scope;
+            for vc in &mut value_cols {
+                *vc = old_to_new[*vc].expect("UNPIVOT value column was preserved in projection");
+            }
         }
         let mut out_cols: Vec<BoundCol> = in_scope
             .cols

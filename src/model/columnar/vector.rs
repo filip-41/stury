@@ -517,13 +517,12 @@ pub(crate) fn compact_views_and_buffers<'src>(
         let bk = if let Some(acct) = eff_budget {
             let len = flushed.len();
             *rem = rem.saturating_sub(len);
-            BufferBacking::from_tracked(Arc::new(TrackedBuf::with_budget(
+            BufferBacking::from_tracked(Arc::new(TrackedBuf::new(
                 flushed,
-                len,
-                Arc::clone(acct),
+                Some((len, Arc::clone(acct))),
             )))
         } else {
-            BufferBacking::from_vec(flushed)
+            BufferBacking::from_vec(flushed, None).expect("unbounded from_vec")
         };
         let _ = bufs.push(bk);
     };
@@ -652,7 +651,7 @@ impl<'src> ColumnVector<'src> {
             return arc;
         }
         let token = self.dict_tag.token.clone();
-        let mut owned = self.clone().into_owned();
+        let mut owned = self.clone().into_owned(None).expect("unbounded into_owned");
         Arc::new_cyclic(|weak| {
             owned.dict_tag = DictTag {
                 token,
@@ -1187,7 +1186,7 @@ impl<'src> ColumnVector<'src> {
 
     /// Rewrites live out-of-line payloads into fresh owned buffer(s) when `< 25%` of this column's
     /// backing buffers are referenced by live rows.
-    pub(crate) fn compact_dead_buffers_with_budget(
+    pub(crate) fn compact_dead_buffers(
         &mut self,
         sel: Option<&[u32]>,
         raw_len: usize,
@@ -1215,14 +1214,14 @@ impl<'src> ColumnVector<'src> {
             ),
             ColumnData::Dictionary { values, .. } => Arc::get_mut(values).is_some_and(|v| {
                 let vlen = v.len();
-                v.compact_dead_buffers_with_budget(None, vlen, budget)
+                v.compact_dead_buffers(None, vlen, budget)
             }),
             ColumnData::Struct { fields, .. } => fields.iter_mut().fold(false, |any, (_, f)| {
-                any | f.compact_dead_buffers_with_budget(sel, raw_len, budget)
+                any | f.compact_dead_buffers(sel, raw_len, budget)
             }),
             ColumnData::List { values, .. } => {
                 let vlen = values.len();
-                values.compact_dead_buffers_with_budget(None, vlen, budget)
+                values.compact_dead_buffers(None, vlen, budget)
             }
             _ => false,
         }
@@ -1231,7 +1230,7 @@ impl<'src> ColumnVector<'src> {
     /// Converts all borrowed per-column backing buffers into owned `'static` buffers, reserving
     /// against `budget` when provided.
     #[must_use]
-    pub(crate) fn into_owned_with_budget(
+    pub fn into_owned(
         self,
         budget: Option<&Arc<dyn BudgetAccount>>,
     ) -> Option<ColumnVector<'static>> {
@@ -1240,7 +1239,7 @@ impl<'src> ColumnVector<'src> {
             other => match other {
                 ColumnData::StringView { views, buffers } => ColumnData::StringView {
                     views,
-                    buffers: buffers.into_owned_with_budget(budget)?,
+                    buffers: buffers.into_owned(budget)?,
                 },
                 ColumnData::Dictionary { keys, values } => {
                     if let Some(static_arc) = values.upgrade_static_dict_arc() {
@@ -1251,7 +1250,7 @@ impl<'src> ColumnVector<'src> {
                     } else {
                         let token = values.dict_tag.token.clone();
                         let inner = Arc::try_unwrap(values).unwrap_or_else(|arc| (*arc).clone());
-                        let mut owned = inner.into_owned_with_budget(budget)?;
+                        let mut owned = inner.into_owned(budget)?;
                         owned.dict_tag = DictTag {
                             token,
                             static_self: None,
@@ -1264,18 +1263,18 @@ impl<'src> ColumnVector<'src> {
                 }
                 ColumnData::Constant { value, len } => ColumnData::Constant { value, len },
                 ColumnData::Variant(vc) => {
-                    ColumnData::Variant(Box::new((*vc).into_owned_with_budget(budget)?))
+                    ColumnData::Variant(Box::new((*vc).into_owned(budget)?))
                 }
                 ColumnData::Struct { fields, len } => ColumnData::Struct {
                     fields: fields
                         .into_iter()
-                        .map(|(n, f)| Some((n, f.into_owned_with_budget(budget)?)))
+                        .map(|(n, f)| Some((n, f.into_owned(budget)?)))
                         .collect::<Option<Vec<_>>>()?,
                     len,
                 },
                 ColumnData::List { offsets, values } => ColumnData::List {
                     offsets,
-                    values: Box::new((*values).into_owned_with_budget(budget)?),
+                    values: Box::new((*values).into_owned(budget)?),
                 },
                 _ => unreachable!(),
             }
@@ -1287,13 +1286,6 @@ impl<'src> ColumnVector<'src> {
             absent: self.absent,
             dict_tag: DictTag::default(),
         })
-    }
-
-    /// Converts all borrowed per-column backing buffers into owned `'static` buffers.
-    #[must_use]
-    pub fn into_owned(self) -> ColumnVector<'static> {
-        self.into_owned_with_budget(None)
-            .expect("unbounded into_owned cannot fail")
     }
 
     /// Estimates untracked heap bytes held by this column's arrays, bitmaps, and untracked buffers.
@@ -1337,7 +1329,10 @@ impl<'src> ColumnVector<'src> {
     pub(crate) fn tracked_buffer_bytes(&self) -> usize {
         match &self.data {
             ColumnData::StringView { buffers, .. } => buffers.tracked_bytes(),
-            ColumnData::Variant(vc) => vc.buffers.tracked_bytes(),
+            ColumnData::Variant(vc) => vc
+                .buffers
+                .tracked_bytes()
+                .saturating_add(vc.metadata.tracked_bytes()),
             ColumnData::Dictionary { values, .. } => values.tracked_buffer_bytes(),
             ColumnData::Struct { fields, .. } => fields
                 .iter()

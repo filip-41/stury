@@ -2,9 +2,8 @@
 
 use libfuzzer_sys::fuzz_target;
 use stury::formats::json::{
-    ParseOptions, build_parallel_with_tier_and_chunk, build_with_tier,
+    ParseOptions, build, build_parallel_with_tier_and_chunk, validate,
     validate_parallel_with_tier_and_chunk, validate_parallel_with_tier_chunk_and_wave,
-    validate_with_tier,
 };
 use stury::host::{InlineExecutor, NeverCancel};
 use stury::kern::{IsaTier, detect_tier};
@@ -59,6 +58,7 @@ fuzz_target!(|data: &[u8]| {
         max_depth,
         allow_bom: (b0 & 0x20) != 0,
         allow_trailing: (b0 & 0x40) != 0,
+        ..ParseOptions::default()
     };
     let active = detect_tier();
     let par_tier = if (b1 & 1) == 0 {
@@ -68,12 +68,12 @@ fuzz_target!(|data: &[u8]| {
     };
 
     // 1. Single-thread Portable vs active SIMD exact parity.
-    let ref_v = validate_with_tier(src, IsaTier::Portable, opts);
-    let simd_v = validate_with_tier(src, active, opts);
+    let ref_v = validate(src, (opts).with_tier(IsaTier::Portable));
+    let simd_v = validate(src, (opts).with_tier(active));
     assert_eq!(simd_v, ref_v, "SIMD vs Portable validate mismatch");
 
-    let ref_b = build_with_tier(src, IsaTier::Portable, opts);
-    let simd_b = build_with_tier(src, active, opts);
+    let ref_b = build(src, (opts).with_tier(IsaTier::Portable));
+    let simd_b = build(src, (opts).with_tier(active));
     assert_eq!(
         ref_v.is_ok(),
         ref_b.is_ok(),

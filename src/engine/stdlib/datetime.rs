@@ -342,8 +342,9 @@ pub(super) fn try_eval_view(
                 view_req_us(args[1])?,
                 view_req_us(args[2])?,
             );
-            let lower = unit.to_ascii_lowercase();
-            let u = lower.strip_suffix('s').unwrap_or(&lower);
+            let mut ubuf = [0u8; 16];
+            let lower = normalize_unit(unit, &mut ubuf);
+            let u = lower.strip_suffix('s').unwrap_or(lower);
             if let Some(scale) = subday_unit_us(u) {
                 return Ok(Some(ScalarValue::Int64(
                     ub.div_euclid(scale).saturating_sub(ua.div_euclid(scale)),
@@ -379,16 +380,17 @@ pub(super) fn try_eval_view(
         }
         B::DateTrunc => {
             let (part, us) = (view_req_str(args[0])?, view_req_us(args[1])?);
-            let u = part.to_ascii_lowercase();
+            let mut ubuf = [0u8; 16];
+            let u = normalize_unit(part, &mut ubuf);
             let trunc_us = if let Some(scale) =
-                subday_unit_us(&u).or_else(|| (u == "day").then_some(MICROS_PER_DAY))
+                subday_unit_us(u).or_else(|| (u == "day").then_some(MICROS_PER_DAY))
             {
                 us.checked_sub(us.rem_euclid(scale))
                     .ok_or(EvalErrorCode::Overflow)?
             } else {
                 let days = us.div_euclid(MICROS_PER_DAY) as i32;
                 let (y, mo, _) = civil_from_days(days);
-                let trunc_days = match u.as_str() {
+                let trunc_days = match u {
                     "year" => days_from_civil_i64(y, 1, 1),
                     "quarter" => days_from_civil_i64(y, i64::from(((mo - 1) / 3) * 3 + 1), 1),
                     "month" => days_from_civil_i64(y, i64::from(mo), 1),
@@ -576,7 +578,7 @@ pub(crate) fn format_strftime_tm(tm: &CivilTm, fmt: &str, jq_mode: bool) -> Stri
             continue;
         }
         let spec = spec_ch as u8;
-        let mut piece = String::new();
+        let piece_start = out.len();
         let pad_num = |buf: &mut String, val: i64, def_w: usize, def_pad: char| {
             let w = width.unwrap_or(def_w);
             let pad = if zero_pad {
@@ -625,7 +627,7 @@ pub(crate) fn format_strftime_tm(tm: &CivilTm, fmt: &str, jq_mode: bool) -> Stri
             b'g' => Some((iso_week_i64(days).0.rem_euclid(100), 2, '0')),
             _ => None,
         } {
-            pad_num(&mut piece, val, w, pad);
+            pad_num(&mut out, val, w, pad);
         } else if let Some(lit) = match spec {
             b'a' => Some(&LONG_DAY[wd][..3]),
             b'A' => Some(LONG_DAY[wd]),
@@ -640,33 +642,33 @@ pub(crate) fn format_strftime_tm(tm: &CivilTm, fmt: &str, jq_mode: bool) -> Stri
             b'%' => Some("%"),
             _ => None,
         } {
-            piece.push_str(lit);
+            out.push_str(lit);
         } else {
             let _ = match spec {
                 b'F' => {
-                    write_year4(&mut piece, tm.year);
-                    write!(piece, "-{:02}-{:02}", m0 + 1, tm.mday)
+                    write_year4(&mut out, tm.year);
+                    write!(out, "-{:02}-{:02}", m0 + 1, tm.mday)
                 }
                 b'D' | b'x' => write!(
-                    piece,
+                    out,
                     "{:02}/{:02}/{:02}",
                     m0 + 1,
                     tm.mday,
                     tm.year.rem_euclid(100)
                 ),
-                b'T' | b'X' => write!(piece, "{h:02}:{:02}:{sec_i:02}", tm.min),
-                b'R' => write!(piece, "{h:02}:{:02}", tm.min),
-                b'r' => write!(piece, "{h12:02}:{:02}:{sec_i:02} {ampm_u}", tm.min),
+                b'T' | b'X' => write!(out, "{h:02}:{:02}:{sec_i:02}", tm.min),
+                b'R' => write!(out, "{h:02}:{:02}", tm.min),
+                b'r' => write!(out, "{h12:02}:{:02}:{sec_i:02} {ampm_u}", tm.min),
                 b'c' => {
                     let _ = write!(
-                        piece,
+                        out,
                         "{} {} {:2} {h:02}:{:02}:{sec_i:02} ",
                         &LONG_DAY[wd][..3],
                         &LONG_MON[m0][..3],
                         tm.mday,
                         tm.min
                     );
-                    write_year4(&mut piece, tm.year);
+                    write_year4(&mut out, tm.year);
                     Ok(())
                 }
                 b's' => {
@@ -675,7 +677,7 @@ pub(crate) fn format_strftime_tm(tm: &CivilTm, fmt: &str, jq_mode: bool) -> Stri
                         + i128::from(h) * 3600
                         + i128::from(tm.min) * 60
                         + i128::from(sec_i);
-                    write!(piece, "{epoch}")
+                    write!(out, "{epoch}")
                 }
                 _ => {
                     out.push_str(&fmt[pct_start..i]);
@@ -684,15 +686,14 @@ pub(crate) fn format_strftime_tm(tm: &CivilTm, fmt: &str, jq_mode: bool) -> Stri
             };
         }
         if upper {
-            piece = piece.to_ascii_uppercase();
+            out[piece_start..].make_ascii_uppercase();
         } else if swap_case {
-            piece = if matches!(spec, b'p' | b'Z') {
-                piece.to_ascii_lowercase()
+            if matches!(spec, b'p' | b'Z') {
+                out[piece_start..].make_ascii_lowercase();
             } else {
-                piece.to_ascii_uppercase()
-            };
+                out[piece_start..].make_ascii_uppercase();
+            }
         }
-        out.push_str(&piece);
     }
     out
 }
@@ -979,6 +980,19 @@ pub(crate) fn extract_date_part(us: i64, unit: &str) -> Option<i64> {
 
 /// Extracts a calendar or epoch component from pre-split Unix days and time-of-day parts without
 /// multiplying days into microseconds (avoiding overflow across the full `Date32` range).
+#[inline]
+fn normalize_unit<'a>(unit: &str, buf: &'a mut [u8; 16]) -> &'a str {
+    let bytes = unit.as_bytes();
+    if bytes.len() > buf.len() || !bytes.is_ascii() {
+        return "";
+    }
+    for (dst, &b) in buf[..bytes.len()].iter_mut().zip(bytes) {
+        *dst = b.to_ascii_lowercase();
+    }
+    // Safe: verified `bytes.is_ascii()` and `to_ascii_lowercase()` preserves ASCII.
+    core::str::from_utf8(&buf[..bytes.len()]).unwrap_or("")
+}
+
 pub(crate) fn extract_date_part_from_parts(
     days: i32,
     h: u32,
@@ -988,7 +1002,8 @@ pub(crate) fn extract_date_part_from_parts(
     unit: &str,
 ) -> Option<i64> {
     let (dow, (y, mo, d)) = (weekday_from_days(days), civil_from_days(days));
-    Some(match unit.to_ascii_lowercase().as_str() {
+    let mut ubuf = [0u8; 16];
+    Some(match normalize_unit(unit, &mut ubuf) {
         "year" | "years" => y,
         "month" | "months" => i64::from(mo),
         "day" | "days" => i64::from(d),
@@ -1062,8 +1077,9 @@ fn subday_unit_us(unit: &str) -> Option<i64> {
 }
 
 fn interval_from_unit(unit: &str, cnt: i64) -> Option<FrameInterval> {
-    let lower = unit.to_ascii_lowercase();
-    let u = lower.strip_suffix('s').unwrap_or(&lower);
+    let mut ubuf = [0u8; 16];
+    let lower = normalize_unit(unit, &mut ubuf);
+    let u = lower.strip_suffix('s').unwrap_or(lower);
     if let Some(scale) = subday_unit_us(u) {
         return Some(FrameInterval::from_nanos(cnt.saturating_mul(scale * 1_000)));
     }

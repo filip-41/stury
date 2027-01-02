@@ -21,26 +21,13 @@ use crate::model::columnar::LogicalType;
 
 #[doc(hidden)]
 pub use reader::{CsvMorsel, CsvReadAtMorsel, CsvReadAtWorkerState, CsvWorkerState};
-pub use reader::{
-    CsvReadAtSource, CsvSource, read_csv_batches, read_csv_batches_with_schema,
-    read_csv_read_at_batches,
-};
+pub use reader::{CsvReadAtSource, CsvSource, read_csv_batches, read_csv_read_at_batches};
 pub use sniffer::{sniff_csv, sniff_csv_read_at};
 pub use write::CsvBatchWriter;
 
-/// Validates raw CSV/TSV bytes using default [`CsvOptions`].
-pub fn validate(src: &[u8]) -> Result<(), CsvError> {
-    validate_with_options(
-        src,
-        CsvOptions::default(),
-        &crate::host::InlineExecutor,
-        &crate::host::NeverCancel,
-    )
-}
-
 /// Validates RFC 4180 CSV/TSV bytes (UTF-8, dialect, quoting, and strict column-count check)
 /// without allocating or decoding `VectorBatch` columns.
-pub fn validate_with_options(
+pub fn validate(
     src: &[u8],
     opts: CsvOptions,
     exec: &dyn crate::host::Executor,
@@ -78,8 +65,16 @@ pub fn validate_with_options(
             cancel,
         );
     }
-    read_csv_batches_with_schema(src, schema, sniff_opts, Some(&[]), Vec::new(), exec, cancel)
-        .map(|_| ())
+    read_csv_batches(
+        src,
+        Some(schema),
+        sniff_opts,
+        Some(&[]),
+        Vec::new(),
+        exec,
+        cancel,
+    )
+    .map(|_| ())
 }
 
 fn validate_quote_free_rows(
@@ -511,7 +506,15 @@ mod tests {
         src: &'a [u8],
         opts: CsvOptions,
     ) -> Result<(CsvSchema, Vec<VectorBatch<'a>>), CsvError> {
-        read_csv_batches(src, opts, None, Vec::new(), &InlineExecutor, &NeverCancel)
+        read_csv_batches(
+            src,
+            None,
+            opts,
+            None,
+            Vec::new(),
+            &InlineExecutor,
+            &NeverCancel,
+        )
     }
 
     fn simple_schema(cols: impl IntoIterator<Item = (String, LogicalType)>) -> CsvSchema {
@@ -532,9 +535,9 @@ mod tests {
         schema: CsvSchema,
         reject_errors: bool,
     ) -> Result<Vec<VectorBatch<'a>>, CsvError> {
-        read_csv_batches_with_schema(
+        read_csv_batches(
             src,
-            schema,
+            Some(schema),
             CsvOptions {
                 reject_errors,
                 ..CsvOptions::default()
@@ -544,6 +547,7 @@ mod tests {
             &InlineExecutor,
             &NeverCancel,
         )
+        .map(|(_, __bs)| __bs)
     }
 
     fn open_ra_src(
@@ -714,6 +718,7 @@ mod tests {
 
         let (_, filtered) = read_csv_batches(
             bytes,
+            None,
             CsvOptions::default(),
             Some(&proj),
             preds,
@@ -723,6 +728,7 @@ mod tests {
         .unwrap();
         let (_, full) = read_csv_batches(
             bytes,
+            None,
             CsvOptions::default(),
             Some(&proj),
             Vec::new(),
@@ -742,6 +748,7 @@ mod tests {
 
         let (_, count_batches) = read_csv_batches(
             bytes,
+            None,
             CsvOptions::default(),
             Some(&[]),
             Vec::new(),
@@ -800,6 +807,7 @@ mod tests {
         cancel.cancel();
         let err = read_csv_batches(
             b"a,b\n1,2\n",
+            None,
             CsvOptions::default(),
             None,
             Vec::new(),

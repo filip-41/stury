@@ -8,7 +8,7 @@ export const EXAMPLES = [
     title: 'Validate YAML, fix losslessly, join with CSV',
     files: ['services.yaml', 'owners.csv', 'service.schema.json'],
     script: `# 1. Catch a schema bug in YAML with exact file:line:col and a snippet.
-stury check --schema service.schema.json services.yaml
+stury validate --schema service.schema.json services.yaml
 
 # 2. Fix it losslessly via CST edit: comments and layout stay untouched.
 stury edit '.services[2].replicas = 4' services.yaml > fixed.yaml
@@ -18,7 +18,7 @@ stury diff services.yaml fixed.yaml
 
 # 4. Join the fixed YAML to a CSV table with SQL and render an aligned table.
 stury --jq -c '.services[]' fixed.yaml | stury --from ndjson --sql --with owners=owners.csv --to table "SELECT o.owner, COUNT(*) AS services, SUM(s.replicas) AS replicas
-    FROM input AS s JOIN owners AS o ON o.team = s.team
+    FROM _ AS s JOIN owners AS o ON o.team = s.team
     GROUP BY o.owner ORDER BY replicas DESC"`,
   },
 
@@ -38,7 +38,7 @@ stury --sq --with owners=owners.csv --to table '
 stury edit --sq 'set input.server.port = 9090; insert tls = true after input.server.port' server.toml
 
 # Declarative assertions and warnings with exact file:line:col provenance.
-stury check --sq '
+stury validate --sq '
   assert on input.server.port: input.server.port < 1024 else "privileged port expected"
   warn on input.server.host: not ends_with(input.server.host, ".example") else "placeholder host"
 ' server.toml
@@ -65,17 +65,17 @@ stury --jq -c 'select(.population > 500000) | {city, population}' cities.csv`,
     group: 'Query',
     title: 'SQL, JSONPath and composed queries',
     files: ['cities.csv', 'countries.json', 'page.html'],
-    script: `# Stateless --sql over CSV; input is the file on the command line.
+    script: `# Stateless --sql over CSV; _ is the file on the command line.
 stury --sql --to table "SELECT country, COUNT(*) AS cities, SUM(population) AS population
-    FROM input GROUP BY country ORDER BY population DESC" cities.csv
+    FROM _ GROUP BY country ORDER BY population DESC" cities.csv
 
 # Compose jq and SQL: project nested JSON rows and join with a CSV table.
 stury --jq -c '.countries[]' countries.json | stury --from ndjson --sql --with cities=cities.csv --to table "SELECT n.name, SUM(c.population) AS population
-    FROM input AS n JOIN cities AS c ON c.country = n.code
+    FROM _ AS n JOIN cities AS c ON c.country = n.code
     GROUP BY n.name ORDER BY population DESC"
 
 # Embed ~sql{...} inside a jq pipeline.
-stury --jq -s -r '~sql{SELECT country, SUM(population) AS pop FROM input GROUP BY country ORDER BY pop DESC} | .[] | "\\(.country): \\(.pop)"' cities.csv
+stury --jq -s -r '~sql{SELECT country, SUM(population) AS pop FROM _ GROUP BY country ORDER BY pop DESC} | .[] | "\\(.country): \\(.pop)"' cities.csv
 
 # RFC 9535 JSONPath is another built-in query language.
 stury --jsonpath '$.countries[?@.code == "NO"].name' countries.json`,
@@ -151,7 +151,7 @@ stury fmt --to yaml feed.xml`,
     title: 'Query plans and jq statistics',
     files: ['services.yaml', 'cities.csv'],
     script: `# Inspect the vectorized query plan with --explain.
-stury --explain --sql "SELECT country, SUM(population) AS pop FROM input GROUP BY country ORDER BY pop DESC" cities.csv
+stury --explain --sql "SELECT country, SUM(population) AS pop FROM _ GROUP BY country ORDER BY pop DESC" cities.csv
 
 # Built-in jq statistics over YAML values.
 stury --jq -c '[.services[].replicas | tonumber] | {count: length, sum: add, min: min, max: max}' services.yaml`,
@@ -188,7 +188,7 @@ stury fmt --to json --facts-policy warn server.toml`,
     title: 'CSV, Apache Parquet and Arrow IPC',
     files: ['cities.csv'],
     script: `# Convert CSV to Apache Parquet and query the Parquet bytes with SQL.
-stury fmt --to parquet cities.csv | stury --from parquet --sql --to table "SELECT country, SUM(population) AS population FROM input GROUP BY country ORDER BY population DESC"
+stury fmt --to parquet cities.csv | stury --from parquet --sql --to table "SELECT country, SUM(population) AS population FROM _ GROUP BY country ORDER BY population DESC"
 
 # Round-trip through Apache Arrow IPC stream framing.
 stury fmt --to arrow cities.csv | stury --from arrow --jq -c .`,
@@ -200,7 +200,7 @@ stury fmt --to arrow cities.csv | stury --from arrow --jq -c .`,
     files: ['cities.csv'],
     script: `# Write an Excel .xlsx workbook, then query it directly with SQL.
 stury fmt --to xlsx cities.csv > cities.xlsx
-stury --sql --to table "SELECT country, SUM(population) AS population FROM input GROUP BY country ORDER BY population DESC" cities.xlsx
+stury --sql --to table "SELECT country, SUM(population) AS population FROM _ GROUP BY country ORDER BY population DESC" cities.xlsx
 
 # Round-trip through OpenDocument Spreadsheet (.ods).
 stury fmt --to ods cities.csv | stury --from ods --jq -c .`,
@@ -232,7 +232,7 @@ stury inspect server.sty
 
 # Pack tabular CSV into columnar .sty and query it directly with SQL.
 stury fmt --to sty cities.csv > cities.sty
-stury --sql --to table "SELECT country, SUM(population) AS population FROM input GROUP BY country ORDER BY population DESC" cities.sty`,
+stury --sql --to table "SELECT country, SUM(population) AS population FROM _ GROUP BY country ORDER BY population DESC" cities.sty`,
   },
 
   {
@@ -258,7 +258,7 @@ stury edit '.image = "web:1.5"' deploy.yaml > deploy-next.yaml`,
 stury edit '.port = 9090 | add(.hosts[2]; "c")' config.jsonc
 
 # Apply an inline RFC 6902 JSON Patch losslessly via CST.
-stury patch '[{"op":"replace","path":"/port","value":9090},{"op":"remove","path":"/debug"}]' old.json`,
+stury edit '[{"op":"replace","path":"/port","value":9090},{"op":"remove","path":"/debug"}]' old.json`,
   },
   {
     id: 'config-formats',
@@ -292,13 +292,13 @@ stury fmt -S --diff old.json`,
     title: 'JSON Schema and CI reports',
     files: ['users.ndjson', 'user.schema.json'],
     script: `# Validate every NDJSON record against JSON Schema with exact line and column.
-stury check --schema user.schema.json users.ndjson
+stury validate --schema user.schema.json users.ndjson
 
 # Emit GitHub Actions annotations.
-stury check --report github --schema user.schema.json users.ndjson
+stury validate --report github --schema user.schema.json users.ndjson
 
 # Emit a structured JSON report.
-stury check --schema user.schema.json --report json users.ndjson`,
+stury validate --schema user.schema.json --report json users.ndjson`,
   },
   {
     id: 'ddl-xsd',
@@ -306,10 +306,10 @@ stury check --schema user.schema.json --report json users.ndjson`,
     title: 'SQL DDL and XML XSD schemas',
     files: ['users.ndjson', 'users.sql', 'order.xml', 'order.xsd'],
     script: `# Validate JSON/NDJSON records directly against a SQL CREATE TABLE DDL.
-stury check --schema users.sql users.ndjson
+stury validate --schema users.sql users.ndjson
 
 # Validate XML elements and attributes against an XML Schema (XSD).
-stury check --schema order.xsd order.xml`,
+stury validate --schema order.xsd order.xml`,
   },
   {
     id: 'project-ci',
@@ -318,16 +318,16 @@ stury check --schema order.xsd order.xml`,
     base: 'project/',
     files: ['stury.toml', 'deploy/web.yaml', 'deploy/worker.yaml', 'schemas/deploy.schema.json'],
     script: `# Validate stury.toml, then check the project tree using its [[rules]].
-stury config --check
-stury check .
+stury config validate
+stury validate .
 
 # Snapshot existing findings into a line-independent baseline so CI only fails on new issues.
-stury check --update-baseline .stury-baseline.json .
-stury check --baseline .stury-baseline.json .
+stury validate --update-baseline .stury-baseline.json .
+stury validate --baseline .stury-baseline.json .
 
 # Emit GitHub Actions annotations and a SARIF v2.1.0 report across the project.
-stury check --report github .
-stury check --report sarif .`,
+stury validate --report github .
+stury validate --report sarif .`,
   },
   {
     id: 'infer-codegen',
@@ -341,7 +341,7 @@ stury schema infer --two-pass users.ndjson
 stury schema codegen --target rust --name User user.schema.json
 
 # Generate TypeScript interfaces or Python dataclasses from the same schema.
-stury schema codegen --target ts --name User user.schema.json`,
+stury schema codegen --target typescript --name User user.schema.json`,
   },
   {
     id: 'bad-records',
@@ -380,7 +380,7 @@ stury diff --emit-patch old.json new.json
 stury diff --emit-patch old.json new.json > change.patch
 
 # Apply the patch back to old.json to produce new.json.
-stury patch change.patch old.json`,
+stury edit change.patch old.json`,
   },
   {
     id: 'schema-evolution',
@@ -400,13 +400,13 @@ stury schema migrate v1.schema.json v2.schema.json`,
     title: 'Markdown SQL views and budgeted outline',
     files: ['guide.md'],
     script: `# Query Markdown headings and frontmatter as a structured SQL table.
-stury --from markdown --sql --to table "SELECT level, heading, task_open, task_done, link_count FROM input" guide.md
+stury --from markdown --sql --to table "SELECT level, heading, task_open, task_done, link_count FROM _" guide.md
 
 # Query the first GFM pipe table inside the Markdown document with --sheet 0.
-stury --from markdown --sheet 0 --sql --to table "SELECT Tier, Team, SLA FROM input" guide.md
+stury --from markdown --sheet 0 --sql --to table "SELECT Tier, Team, SLA FROM _" guide.md
 
 # Generate a byte-budgeted structural outline for agents and quick inspection.
-stury outline --budget 512 guide.md`,
+stury outline --budget-bytes 512 guide.md`,
   },
   {
     id: 'logfmt-textproto',
@@ -414,7 +414,7 @@ stury outline --budget 512 guide.md`,
     title: 'Structured logfmt and lossless Textproto edit',
     files: ['app.logfmt', 'service.textproto'],
     script: `# Filter and aggregate logfmt rows directly with SQL.
-stury --from logfmt --sql --to table "SELECT service, COUNT(*) AS errs, AVG(latency_ms) AS avg_ms FROM input WHERE status >= 500 GROUP BY service" app.logfmt
+stury --from logfmt --sql --to table "SELECT service, COUNT(*) AS errs, AVG(latency_ms) AS avg_ms FROM _ WHERE status >= 500 GROUP BY service" app.logfmt
 
 # Losslessly edit a TextFormat (.textproto) file while keeping comments.
 stury edit '.replicas = 5' service.textproto`,
@@ -425,7 +425,7 @@ stury edit '.replicas = 5' service.textproto`,
     title: 'Analytical SQL: ASOF JOIN across CSV tables',
     files: ['trades.csv', 'quotes.csv'],
     script: `# Match each trade with the most recent quote at or before the trade timestamp.
-stury --sql --with quotes=quotes.csv --to table "SELECT t.symbol, t.ts, t.qty, q.ts AS quote_ts, q.bid FROM input AS t ASOF LEFT JOIN quotes AS q ON t.symbol = q.symbol AND t.ts >= q.ts ORDER BY t.symbol, t.ts" trades.csv`,
+stury --sql --with quotes=quotes.csv --to table "SELECT t.symbol, t.ts, t.qty, q.ts AS quote_ts, q.bid FROM _ AS t ASOF LEFT JOIN quotes AS q ON t.symbol = q.symbol AND t.ts >= q.ts ORDER BY t.symbol, t.ts" trades.csv`,
   },
   {
     id: 'anonymize-synth',

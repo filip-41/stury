@@ -40,23 +40,18 @@ pub enum CodegenTarget {
 }
 
 impl CodegenTarget {
-    /// Parses a case-insensitive target name or alias (`rust`/`rs`, `typescript`/`ts`,
-    /// `python`/`py`, `sql`/`sql-ddl`/`ddl`, `json-schema`/`jsonschema`/`json`,
-    /// `proto`/`protobuf`, `avro`/`avsc`).
+    /// Parses a canonical case-insensitive target name (`rust`, `typescript`, `python`, `sql`,
+    /// `json-schema`, `proto`, `avro`).
     #[must_use]
     pub fn from_name(name: &str) -> Option<Self> {
         match name.trim().to_ascii_lowercase().as_str() {
-            "rust" | "rs" => Some(Self::Rust),
-            "typescript" | "ts" => Some(Self::TypeScript),
-            "python" | "py" => Some(Self::Python),
-            "sql" | "sql-ddl" | "ddl" => Some(Self::SqlDdl),
-            "json-schema"
-            | "jsonschema"
-            | "json"
-            | "json-schema-2020-12"
-            | "json-draft-2020-12" => Some(Self::JsonSchema202012),
-            "proto" | "protobuf" => Some(Self::Proto),
-            "avro" | "avsc" => Some(Self::Avro),
+            "rust" => Some(Self::Rust),
+            "typescript" => Some(Self::TypeScript),
+            "python" => Some(Self::Python),
+            "sql" => Some(Self::SqlDdl),
+            "json-schema" => Some(Self::JsonSchema202012),
+            "proto" => Some(Self::Proto),
+            "avro" => Some(Self::Avro),
             _ => None,
         }
     }
@@ -1082,6 +1077,21 @@ fn rs_rename(out: &mut String, ind: &str, sr: bool, wire: &str, ident: &str) {
         let _ = writeln!(out, "{ind}#[serde(rename = \"{}\")]", escape_str(wire));
     }
 }
+#[derive(Default, Clone, Copy)]
+struct RustImports {
+    uses_box: bool,
+    uses_map: bool,
+    uses_str: bool,
+    uses_vec: bool,
+}
+impl RustImports {
+    fn merge(&mut self, other: Self) {
+        self.uses_box |= other.uses_box;
+        self.uses_map |= other.uses_map;
+        self.uses_str |= other.uses_str;
+        self.uses_vec |= other.uses_vec;
+    }
+}
 fn emit_rust(ir: &CodegenIr, opts: &CodegenOptions) -> String {
     let (ind, sr) = (&opts.indent, opts.rust_serde);
     let drv = if sr {
@@ -1094,6 +1104,7 @@ fn emit_rust(ir: &CodegenIr, opts: &CodegenOptions) -> String {
         let _ = writeln!(body, "\n{drv}pub enum Never {{}}");
     }
     let mut needs_req_nullable = false;
+    let mut imports = RustImports::default();
     let cyclic_aliases = find_cyclic_aliases(ir);
     for decl in &ir.decls {
         body.push('\n');
@@ -1123,7 +1134,7 @@ fn emit_rust(ir: &CodegenIr, opts: &CodegenOptions) -> String {
                             "{ind}#[serde(deserialize_with = \"deserialize_required_nullable\")]"
                         );
                     }
-                    let base = rust_type(&f.ty, sr);
+                    let base = rust_type(&f.ty, sr, &mut imports);
                     let ty = if f.required || matches!(f.ty, T::Nullable(_)) {
                         base
                     } else {
@@ -1136,7 +1147,9 @@ fn emit_rust(ir: &CodegenIr, opts: &CodegenOptions) -> String {
                         let _ = writeln!(body, "{ind}#[serde(flatten)]");
                     }
                     let eid = unique_name("extra", &mut used_fields);
-                    let at = rust_type(a, sr);
+                    imports.uses_map = true;
+                    imports.uses_str = true;
+                    let at = rust_type(a, sr, &mut imports);
                     let _ = writeln!(body, "{ind}pub {eid}: BTreeMap<String, {at}>,");
                 }
                 body.push_str("}\n");
@@ -1155,7 +1168,12 @@ fn emit_rust(ir: &CodegenIr, opts: &CodegenOptions) -> String {
                     if let Some(tv) = &v.tag_value {
                         rs_rename(&mut body, ind, sr, tv, &v.name);
                     }
-                    let _ = writeln!(body, "{ind}{}({}),", v.name, rust_type(&v.payload, sr));
+                    let _ = writeln!(
+                        body,
+                        "{ind}{}({}),",
+                        v.name,
+                        rust_type(&v.payload, sr, &mut imports)
+                    );
                 }
                 body.push_str("}\n");
             }
@@ -1170,22 +1188,25 @@ fn emit_rust(ir: &CodegenIr, opts: &CodegenOptions) -> String {
                 body.push_str("}\n");
             }
             D::Alias { name, target, .. } => {
+                let target_ty = rust_type(target, sr, &mut imports);
                 if cyclic_aliases.contains(name) {
                     body.push_str(drv);
                     if sr {
                         body.push_str("#[serde(transparent)]\n");
                     }
-                    let _ = writeln!(body, "pub struct {name}(pub {});", rust_type(target, sr));
+                    let _ = writeln!(body, "pub struct {name}(pub {target_ty});");
                 } else {
-                    let _ = writeln!(body, "pub type {name} = {};", rust_type(target, sr));
+                    let _ = writeln!(body, "pub type {name} = {target_ty};");
                 }
             }
         }
     }
-    let uses_box = body.contains("Box<");
-    let uses_map = body.contains("BTreeMap<");
-    let uses_str = body.contains("String");
-    let uses_vec = body.contains("Vec<");
+    let RustImports {
+        uses_box,
+        uses_map,
+        uses_str,
+        uses_vec,
+    } = imports;
     let mut out = String::new();
     if opts.rust_no_std {
         if uses_box || uses_map || uses_str || uses_vec {
@@ -1221,29 +1242,48 @@ fn emit_rust(ir: &CodegenIr, opts: &CodegenOptions) -> String {
         out
     }
 }
-fn rust_type(ty: &CodegenType, sr: bool) -> String {
+fn rust_type(ty: &CodegenType, sr: bool, imports: &mut RustImports) -> String {
     let dt = if sr { "serde_json::Value" } else { "String" };
     match ty {
-        T::Nullable(i) => format!("Option<{}>", rust_type(i, sr)),
-        T::Array(i) => format!("Vec<{}>", rust_type(i, sr)),
-        T::Map(v) => format!("BTreeMap<String, {}>", rust_type(v, sr)),
+        T::Nullable(i) => format!("Option<{}>", rust_type(i, sr, imports)),
+        T::Array(i) => {
+            imports.uses_vec = true;
+            format!("Vec<{}>", rust_type(i, sr, imports))
+        }
+        T::Map(v) => {
+            imports.uses_map = true;
+            imports.uses_str = true;
+            format!("BTreeMap<String, {}>", rust_type(v, sr, imports))
+        }
         T::Named { name, boxed } => {
             if *boxed {
+                imports.uses_box = true;
                 format!("Box<{name}>")
             } else {
                 name.clone()
             }
         }
-        T::Tuple(es) if es.len() == 1 => format!("({},)", rust_type(&es[0], sr)),
+        T::Tuple(es) if es.len() == 1 => format!("({},)", rust_type(&es[0], sr, imports)),
         T::Tuple(es) if es.len() > 12 => {
-            let first = rust_type(&es[0], sr);
-            if es.iter().skip(1).all(|e| rust_type(e, sr) == first) {
+            imports.uses_vec = true;
+            let mut first_imp = RustImports::default();
+            let first = rust_type(&es[0], sr, &mut first_imp);
+            let mut scratch_imp = RustImports::default();
+            if es
+                .iter()
+                .skip(1)
+                .all(|e| rust_type(e, sr, &mut scratch_imp) == first)
+            {
+                imports.merge(first_imp);
                 format!("Vec<{first}>")
             } else {
+                if !sr {
+                    imports.uses_str = true;
+                }
                 format!("Vec<{dt}>")
             }
         }
-        T::Tuple(es) => format!("({})", join_map(es, ", ", |e| rust_type(e, sr))),
+        T::Tuple(es) => format!("({})", join_map(es, ", ", |e| rust_type(e, sr, imports))),
         _ => String::from(match ty {
             T::Never => {
                 if sr {
@@ -1256,11 +1296,22 @@ fn rust_type(ty: &CodegenType, sr: bool) -> String {
             T::Bool | T::Literal(SchemaLiteral::Bool(_)) => "bool",
             T::Int => "i64",
             T::Float | T::Decimal { .. } => "f64",
-            T::String { .. } | T::Literal(SchemaLiteral::String(_)) => "String",
-            T::Bytes | T::Literal(SchemaLiteral::Binary(_)) => "Vec<u8>",
+            T::String { .. } | T::Literal(SchemaLiteral::String(_)) => {
+                imports.uses_str = true;
+                "String"
+            }
+            T::Bytes | T::Literal(SchemaLiteral::Binary(_)) => {
+                imports.uses_vec = true;
+                "Vec<u8>"
+            }
             T::Literal(SchemaLiteral::Number(d)) if d.is_integer() => "i64",
             T::Literal(SchemaLiteral::Number(_)) => "f64",
-            _ => dt,
+            _ => {
+                if !sr {
+                    imports.uses_str = true;
+                }
+                dt
+            }
         }),
     }
 }
@@ -2355,7 +2406,7 @@ fn insert_type_kw(obj: &mut JMap, mask: ST, ind: &str, lvl: usize) {
     }
 }
 // Identifier sanitization, keyword escaping, and format helpers.
-fn join_map<X>(xs: &[X], sep: &str, f: impl Fn(&X) -> String) -> String {
+fn join_map<X>(xs: &[X], sep: &str, f: impl FnMut(&X) -> String) -> String {
     xs.iter().map(f).collect::<Vec<_>>().join(sep)
 }
 fn emit_doc(out: &mut String, pfx: &str, desc: Option<&str>, ind: &str) {
@@ -3783,5 +3834,38 @@ mod tests {
             proto_tuple.find("message Beta {").unwrap(),
         );
         assert!(p_root < p_alpha && p_root < p_beta, "{proto_tuple}");
+    }
+
+    #[test]
+    fn rust_imports_ignore_field_names_and_docs() {
+        let ir = CodegenIr {
+            proto_package: None,
+            root: named("OnlyInts".into()),
+            decls: vec![D::Struct {
+                name: "OnlyInts".into(),
+                description: Some("Mentions String, Box<T>, Vec<T>, and BTreeMap<K, V>".into()),
+                fields: vec![CodegenField {
+                    wire_name: "String".into(),
+                    ty: T::Int,
+                    required: true,
+                    description: Some("Not actually a String or Box<i64>".into()),
+                    field_num: None,
+                }],
+                additional: None,
+            }],
+        };
+        let rs = emit_rust(
+            &ir,
+            &CodegenOptions {
+                rust_no_std: true,
+                rust_serde: false,
+                ..CodegenOptions::default()
+            },
+        );
+        assert!(!rs.contains("extern crate alloc;"), "{rs}");
+        assert!(!rs.contains("use alloc::string::String;"), "{rs}");
+        assert!(!rs.contains("use alloc::boxed::Box;"), "{rs}");
+        assert!(!rs.contains("use alloc::vec::Vec;"), "{rs}");
+        assert!(!rs.contains("use alloc::collections::BTreeMap;"), "{rs}");
     }
 }

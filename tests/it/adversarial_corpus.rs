@@ -11,23 +11,20 @@ use stury::formats::cbor::{self, CborOptions};
 use stury::formats::csv::{CsvOptions, read_csv_batches};
 use stury::formats::dotenv::{parse_dotenv_cst, project_dotenv_tape};
 use stury::formats::hcl::{parse_hcl_cst, project_hcl_tape};
-use stury::formats::html::{HtmlParseOptions, parse_html, parse_html_with_options, write_html};
+use stury::formats::html::{HtmlParseOptions, parse_html};
 use stury::formats::ini::{parse_ini_cst, project_ini_tape};
 use stury::formats::json::cst::{JsonDialect, parse_json_cst, project_json_tape};
 use stury::formats::json::write::JsonWriter;
-use stury::formats::json::{
-    self, Framing, ParseOptions, StreamOptions, build_with_options, validate_stream,
-};
+use stury::formats::json::{self, Framing, ParseOptions, StreamOptions, build, validate_stream};
 use stury::formats::msgpack::{self, MsgPackOptions};
 use stury::formats::properties::{parse_properties_cst, project_properties_tape};
 use stury::formats::sheet::{SheetReadOptions, SheetReader};
 use stury::formats::sty::{StyReadOptions, StyWriteOptions, read_sty_batches, write_sty_batches};
 use stury::formats::toml::{
-    TomlParseOptions, TomlSpec, parse_toml_cst_with_spec, parse_toml_tape_with_options,
-    project_toml_tape, validate_with_options as validate_toml_with_options,
+    TomlParseOptions, parse_toml_cst, parse_toml_tape, project_toml_tape, validate as validate_toml,
 };
-use stury::formats::xml::parse_xml_to_tape;
-use stury::formats::yaml::cst::{parse_yaml_cst, project_yaml_tape};
+use stury::formats::xml::parse_xml_tape;
+use stury::formats::yaml::cst::{parse_yaml_cst, project_yaml_document_tape};
 use stury::formats::yaml::write::YamlWriter;
 use stury::host::{InlineExecutor, NeverCancel, OwnedReadAt, ThreadPoolExecutor};
 use stury::lang::css;
@@ -38,7 +35,7 @@ use stury::model::write::{FormatWriter, WriteOptions};
 use stury::ops::diff::{DiffOptions, MergeOptions, MergeResult, diff_tapes, diff_to_json_patch};
 use stury::ops::edit::{EditOptions, EditSession, EditStep, EditTarget, ValueSpec};
 use stury::ops::schema::{
-    EmptyResolver, SchemaLoadOptions, ValidateOptions, ValidateScratch, load_json_schema,
+    EmptyResolver, SchemaDialect, SchemaLoadOptions, ValidateOptions, ValidateScratch, load_schema,
     validate_json_bytes,
 };
 
@@ -57,6 +54,7 @@ fn csv_sty_underflow_float_roundtrip() {
     ] {
         if let Ok((schema, batches)) = read_csv_batches(
             payload,
+            None,
             CsvOptions::default(),
             None,
             Vec::new(),
@@ -99,10 +97,13 @@ fn css_html_same_attrs_no_uaf() {
     let raw: &[u8] = b"\x01u\x00<ul>la><<i f=\"\x13\x00\x00\x00/a\"li\x0e\x00\x00\x00\x00\x00\x00\x00><<i f=\"/a\"li><h<ul><li><i f=\"/a\"li'<h<ul><u\x00<ul>la><<i f=\"\x13\x00\x00\x00/a\"lili><a hr\x0e\x00\x00:last\xfechild\x00\x00\x00\x9a\x99\xc2\xdf\xc1\xcd\xc3/nt";
     let html_payload = &raw[3..];
     for src in [raw, html_payload] {
-        let (tape, _facts) = parse_html(src).expect("HTML5 parser is total on arbitrary bytes");
+        let (tape, _facts) = parse_html(src, &stury::formats::html::HtmlParseOptions::default())
+            .map(|__d| (__d.tape, __d.facts))
+            .expect("HTML5 parser is total on arbitrary bytes");
+        let idx = stury::engine::nav::TapeIndex::new(&tape);
         for sel in ["i[f]", "li:last-child", "ul > li", "a, i, ul"] {
-            let plan = css::compile(sel).expect("valid css selector");
-            let res = eval_plan(&tape, &plan, &NavOptions::default()).expect("css eval");
+            let plan = css::compile(sel, &Default::default()).expect("valid css selector");
+            let res = eval_plan(&idx, &plan, &NavOptions::default()).expect("css eval");
             let nodes = res.value.as_nodes().unwrap_or(&[]);
             // Must be strictly sorted, in-bounds, and duplicate-free.
             for w in nodes.windows(2) {
@@ -114,7 +115,7 @@ fn css_html_same_attrs_no_uaf() {
         }
     }
     // Also check malformed selector suffix directly (must cleanly error, never panic).
-    let _ = css::compile(":last\u{fffd}child");
+    let _ = css::compile(":last\u{fffd}child", &Default::default());
 }
 
 // ================================================================================================
@@ -128,15 +129,27 @@ fn diff_patch_cbor_mixed_key_rfc7396() {
     //                   doc B = a2 61 65 03 61 43 f5 (`{"e": 3, "C": true}`).
     let doc_a = b"\xa2a1\x02\x01aj";
     let doc_b = b"\xa2ae\x03aC\xf5";
-    let parsed_a = cbor::parse(doc_a).expect("parse mixed-key CBOR A");
-    let parsed_b = cbor::parse(doc_b).expect("parse CBOR B");
+    let parsed_a = cbor::parse(doc_a, stury::formats::cbor::CborOptions::default())
+        .expect("parse mixed-key CBOR A");
+    let parsed_b =
+        cbor::parse(doc_b, stury::formats::cbor::CborOptions::default()).expect("parse CBOR B");
     if let Ok(ops) = diff_tapes(&parsed_a.tape, &parsed_b.tape, &DiffOptions::default())
         && let Ok(patch_json) = diff_to_json_patch(&ops)
     {
-        json::validate(patch_json.as_bytes()).expect("emitted JSON patch must be valid JSON");
+        json::validate(
+            patch_json.as_bytes(),
+            stury::formats::json::ParseOptions::default(),
+        )
+        .expect("emitted JSON patch must be valid JSON");
     }
-    // Also exercise top-level `stury::diff` across the two CBOR buffers.
-    let _ = stury::diff(doc_a, doc_b, FormatId::Cbor, &DiffOptions::default());
+    // Also exercise top-level `stury::diff_formats` across the two CBOR buffers.
+    let _ = stury::diff_formats(
+        doc_a,
+        FormatId::Cbor,
+        doc_b,
+        FormatId::Cbor,
+        &DiffOptions::default(),
+    );
 }
 
 // ================================================================================================
@@ -147,16 +160,31 @@ fn diff_patch_cbor_mixed_key_rfc7396() {
 fn dsv_fit_widths_bounded_runtime() {
     let raw = b"5\x1f\x00\x00\x00,1,,,ny\x08";
     for src in [raw.as_slice(), &raw[1..], &raw[2..]] {
-        let _ = stury::validate(src, FormatId::Csv);
+        let _ = stury::validate(
+            src,
+            FormatId::Csv,
+            &stury::ReadOptions::default(),
+            &InlineExecutor,
+            &NeverCancel,
+        );
         let _ = read_csv_batches(
             src,
+            None,
             CsvOptions::default(),
             None,
             Vec::new(),
             &InlineExecutor,
             &NeverCancel,
         );
-        let _ = stury::convert(src, FormatId::Csv, FormatId::Json, &WriteOptions::default());
+        let _ = stury::convert(
+            src,
+            FormatId::Csv,
+            FormatId::Json,
+            None,
+            &WriteOptions::default(),
+            &InlineExecutor,
+            &NeverCancel,
+        );
     }
 }
 
@@ -183,10 +211,10 @@ fn edit_ini_trailing_backslash_splice() {
     let raw = b"\xe1\\uBBBBBBBBBBBB:BBBBBBBBBBBBBBBBBBBBB\\";
     for src in [raw.as_slice(), &raw[1..]] {
         if let Ok(sb) = SourceBuf::from_utf8(src.to_vec())
-            && let Ok(tree) = parse_ini_cst(sb)
+            && let Ok(tree) = parse_ini_cst(sb, stury::formats::ini::IniOptions::default())
         {
             assert_eq!(tree.render(), src);
-            let _ = project_ini_tape(&tree);
+            let _ = project_ini_tape(&tree, stury::formats::ini::IniOptions::default());
         }
         exercise_edit_session_smoke(src, FormatId::Ini);
     }
@@ -206,9 +234,13 @@ fn edit_properties_dup_rename_collision() {
     let raw = b"e\\uDC0022222\n- \x00\x00\x00\x00\x00\x00\x00\x00\x00\x0f\n:\n i-nnu0000u \x01\\n= 1 ulluou  x = 0 \x01fIitynli\x00ne\n+-\n:   \x19\x00\x00\x00\x00\x00\x00\x00\n- y\n.";
     for src in [raw.as_slice(), &raw[1..]] {
         if let Ok(sb) = SourceBuf::from_utf8(src.to_vec())
-            && let Ok(tree) = parse_properties_cst(sb)
+            && let Ok(tree) =
+                parse_properties_cst(sb, stury::formats::properties::PropertiesOptions::default())
         {
-            let _ = project_properties_tape(&tree);
+            let _ = project_properties_tape(
+                &tree,
+                stury::formats::properties::PropertiesOptions::default(),
+            );
         }
         exercise_edit_session_smoke(src, FormatId::Properties);
     }
@@ -224,10 +256,14 @@ fn edit_properties_rename_unmodified_key() {
     let raw = b";D\\Cu003u ,}}";
     for src in [raw.as_slice(), &raw[1..]] {
         if let Ok(sb) = SourceBuf::from_utf8(src.to_vec())
-            && let Ok(tree) = parse_properties_cst(sb)
+            && let Ok(tree) =
+                parse_properties_cst(sb, stury::formats::properties::PropertiesOptions::default())
         {
             assert_eq!(tree.render(), src);
-            let _ = project_properties_tape(&tree);
+            let _ = project_properties_tape(
+                &tree,
+                stury::formats::properties::PropertiesOptions::default(),
+            );
         }
         exercise_edit_session_smoke(src, FormatId::Properties);
     }
@@ -238,10 +274,14 @@ fn edit_properties_trailing_backslash_splice() {
     let raw = b"&^uD\x00\x00\x00\x00\x00\"b\x00\"b\":ost\":ost = \"a\"\x14\\";
     for src in [raw.as_slice(), &raw[1..], &raw[2..]] {
         if let Ok(sb) = SourceBuf::from_utf8(src.to_vec())
-            && let Ok(tree) = parse_properties_cst(sb)
+            && let Ok(tree) =
+                parse_properties_cst(sb, stury::formats::properties::PropertiesOptions::default())
         {
             assert_eq!(tree.render(), src);
-            let _ = project_properties_tape(&tree);
+            let _ = project_properties_tape(
+                &tree,
+                stury::formats::properties::PropertiesOptions::default(),
+            );
         }
         exercise_edit_session_smoke(src, FormatId::Properties);
     }
@@ -261,13 +301,23 @@ fn yaml_flow_implicit_null_format() {
         b"k: {x0=}\n".as_slice(),
     ] {
         if let Ok(sb) = SourceBuf::from_utf8(src.to_vec())
-            && let Ok(tree) = parse_yaml_cst(sb)
-            && let Ok((tape, facts, _)) = project_yaml_tape(&tree)
+            && let Ok(tree) = parse_yaml_cst(sb, stury::formats::yaml::DEFAULT_YAML_MAX_DEPTH)
+            && let Ok((tape, facts, _)) = project_yaml_document_tape(
+                &tree,
+                0,
+                stury::formats::yaml::YamlReadOptions::for_source_len(tree.source().len()),
+            )
         {
             let mut out = Vec::new();
-            let mut w = YamlWriter::new(WriteOptions::default()).expect("yaml writer");
+            let mut w = YamlWriter::new(WriteOptions::default().into()).expect("yaml writer");
             if w.write_tree(&tape, facts.as_ref(), &mut out).is_ok() && w.finish(&mut out).is_ok() {
-                let _ = stury::validate(&out, FormatId::Yaml);
+                let _ = stury::validate(
+                    &out,
+                    FormatId::Yaml,
+                    &stury::ReadOptions::default(),
+                    &InlineExecutor,
+                    &NeverCancel,
+                );
             }
         }
     }
@@ -282,7 +332,7 @@ fn hcl_jsonc_comment_control_bytes() {
     let raw = b"(#z(#\x00\x00\x00\x01\x00\x00\x00\x00";
     for src in [raw.as_slice(), &raw[1..], b"#\x00\x01\na = 1\n".as_slice()] {
         if let Ok(sb) = SourceBuf::from_utf8(src.to_vec())
-            && let Ok(tree) = parse_hcl_cst(sb)
+            && let Ok(tree) = parse_hcl_cst(sb, stury::formats::hcl::HclLimits::default())
         {
             let _ = project_hcl_tape(&tree);
         }
@@ -300,7 +350,8 @@ fn hcl_jsonc_comment_control_bytes() {
         let mut out = Vec::new();
         let mut w = JsonWriter::new(FormatId::Json, WriteOptions::default()).unwrap();
         w.write_tree(&tape, None, &mut out).unwrap();
-        json::validate(&out).expect("JSON output from JSONC must be valid RFC 8259");
+        json::validate(&out, stury::formats::json::ParseOptions::default())
+            .expect("JSON output from JSONC must be valid RFC 8259");
     }
 }
 
@@ -309,13 +360,13 @@ fn hcl_leading_zero_number_to_json() {
     // Exercise `a =08` with a leading `\x00` byte prefix.
     let hcl_src = b"a =08";
     let sb = SourceBuf::from_utf8(hcl_src.to_vec()).expect("utf8");
-    if let Ok(tree) = parse_hcl_cst(sb)
+    if let Ok(tree) = parse_hcl_cst(sb, stury::formats::hcl::HclLimits::default())
         && let Ok((tape, _, _)) = project_hcl_tape(&tree)
     {
         let mut out = Vec::new();
         let mut w = JsonWriter::new(FormatId::Json, WriteOptions::default()).unwrap();
         w.write_tree(&tape, None, &mut out).expect("write json");
-        json::validate(&out).unwrap_or_else(|e| {
+        json::validate(&out, stury::formats::json::ParseOptions::default()).unwrap_or_else(|e| {
             panic!(
                 "HCL `a =08` emitted invalid RFC 8259 JSON: {:?} ({e})",
                 String::from_utf8_lossy(&out)
@@ -323,13 +374,17 @@ fn hcl_leading_zero_number_to_json() {
         });
     }
     // Also exercise top-level convert API.
-    if let Ok(out) = stury::convert(
+    if let Ok((out, _)) = stury::convert(
         hcl_src,
         FormatId::Hcl,
         FormatId::Json,
+        None,
         &WriteOptions::default(),
+        &InlineExecutor,
+        &NeverCancel,
     ) {
-        json::validate(&out).expect("converted HCL->JSON must be valid JSON");
+        json::validate(&out, stury::formats::json::ParseOptions::default())
+            .expect("converted HCL->JSON must be valid JSON");
     }
 }
 
@@ -339,16 +394,27 @@ fn hcl_leading_zero_number_to_json() {
 
 fn exercise_html_input(raw: &[u8], html_offset: usize, selector: &str) {
     for src in [raw, &raw[html_offset..]] {
-        let (tape, _) = parse_html(src).expect("HTML5 parser must never fail on arbitrary input");
+        let (tape, _) = parse_html(src, &stury::formats::html::HtmlParseOptions::default())
+            .map(|__d| (__d.tape, __d.facts))
+            .expect("HTML5 parser must never fail on arbitrary input");
         assert!(!tape.nodes().is_empty());
         // `write_html` may cleanly reject exotic HTML5 tag names like `<scrip&t>` via
         // `WriteError::UnsupportedValue`; when it succeeds, re-parsing must also succeed.
-        if let Ok(out) = write_html(&tape, None, &WriteOptions::default()) {
-            let (tape2, _) = parse_html(&out).expect("re-parse serialized html");
+        if let Ok(out) = (|| -> Result<Vec<u8>, stury::model::write::WriteError> {
+            let mut __out = Vec::new();
+            let mut __w = stury::formats::html::HtmlWriter::new(WriteOptions::default().clone())?;
+            stury::model::write::FormatWriter::write_tree(&mut __w, &tape, None, &mut __out)?;
+            stury::model::write::FormatWriter::finish(&mut __w, &mut __out)?;
+            Ok(__out)
+        })() {
+            let (tape2, _) = parse_html(&out, &stury::formats::html::HtmlParseOptions::default())
+                .map(|__d| (__d.tape, __d.facts))
+                .expect("re-parse serialized html");
             assert!(!tape2.nodes().is_empty());
         }
-        if let Ok(plan) = css::compile(selector) {
-            let _ = eval_plan(&tape, &plan, &NavOptions::default());
+        if let Ok(plan) = css::compile(selector, &Default::default()) {
+            let idx = stury::engine::nav::TapeIndex::new(&tape);
+            let _ = eval_plan(&idx, &plan, &NavOptions::default());
         }
     }
 }
@@ -414,12 +480,22 @@ fn msgpack_ext0_to_cbor() {
     // Raw: b"\xfa\x83\xa0\xc0\x01\xd4\x00\x05\x00\x05"
     // Stripped 1-byte prefix -> 3-entry MsgPack fixmap containing ext type 0 (`d4 00 05`).
     let mp = b"\x83\xa0\xc0\x01\xd4\x00\x05\x00\x05";
-    let doc = msgpack::parse(mp).expect("parse msgpack ext0 map");
-    let cbor_bytes =
-        cbor::to_bytes(&doc.tape, Some(&doc.facts), true).expect("convert msgpack ext0 to cbor");
+    let doc = msgpack::parse(mp, stury::formats::msgpack::MsgPackOptions::default())
+        .expect("parse msgpack ext0 map");
+    let cbor_bytes = cbor::to_bytes(
+        &doc.tape,
+        Some(&doc.facts),
+        stury::formats::cbor::CborWriteOptions {
+            deterministic: true,
+            ..Default::default()
+        },
+    )
+    .expect("convert msgpack ext0 to cbor");
     // Emitted CBOR must validate & parse cleanly.
-    cbor::validate(&cbor_bytes).expect("CBOR emitted from MsgPack ext0 must be valid");
-    let rt = cbor::parse(&cbor_bytes).expect("re-parse emitted CBOR");
+    cbor::validate(&cbor_bytes, stury::formats::cbor::CborOptions::default())
+        .expect("CBOR emitted from MsgPack ext0 must be valid");
+    let rt = cbor::parse(&cbor_bytes, stury::formats::cbor::CborOptions::default())
+        .expect("re-parse emitted CBOR");
     assert!(!rt.tape.nodes().is_empty());
 }
 
@@ -435,6 +511,7 @@ fn parallel_csv_utf8_masked_quote_parity() {
     for src in [payload, raw.as_slice()] {
         let serial = read_csv_batches(
             src,
+            None,
             CsvOptions::default(),
             None,
             Vec::new(),
@@ -443,6 +520,7 @@ fn parallel_csv_utf8_masked_quote_parity() {
         );
         let parallel = read_csv_batches(
             src,
+            None,
             CsvOptions::default(),
             None,
             Vec::new(),
@@ -477,11 +555,17 @@ fn partial_scan_dotenv_truncated_surrogate_escape() {
         b"g=\"\\uD800".as_slice(),
     ] {
         if let Ok(sb) = SourceBuf::from_utf8(src.to_vec())
-            && let Ok(tree) = parse_dotenv_cst(sb)
+            && let Ok(tree) = parse_dotenv_cst(sb, stury::formats::dotenv::DotenvOptions::default())
         {
-            let _ = project_dotenv_tape(&tree);
+            let _ = project_dotenv_tape(&tree, stury::formats::dotenv::DotenvOptions::default());
         }
-        let _ = stury::validate(src, FormatId::Dotenv);
+        let _ = stury::validate(
+            src,
+            FormatId::Dotenv,
+            &stury::ReadOptions::default(),
+            &InlineExecutor,
+            &NeverCancel,
+        );
     }
 }
 
@@ -494,8 +578,8 @@ fn partial_scan_msgpack_dups_first_kept_subtree() {
     let raw: &[u8] = b"\x98\x98\x98\x98\x98\x98\x98\x98\x03*\x02\xff\x14\x00\x00\x00\x00\x00\x00\xff\xff\xff\xff\xff\xff\xff\x00\xff\xff\n \xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\x82\xff\xff\xff\xff\xff\xff \x15-\n";
     for start in [0usize, 1, 2, 3, 8, 9] {
         let slice = &raw[start..];
-        let v = msgpack::validate_with_options(slice, MsgPackOptions::default());
-        let p = msgpack::parse_with_options(slice, MsgPackOptions::default());
+        let v = msgpack::validate(slice, MsgPackOptions::default());
+        let p = msgpack::parse(slice, MsgPackOptions::default());
         assert_eq!(
             v.is_ok(),
             p.is_ok(),
@@ -505,7 +589,8 @@ fn partial_scan_msgpack_dups_first_kept_subtree() {
     // Explicit duplicate-key map with nested subtree in MessagePack:
     // fixmap(2): "a" -> [1, 2], "a" -> 3
     let dup_mp = b"\x82\xa1a\x92\x01\x02\xa1a\x03";
-    let doc = msgpack::parse(dup_mp).expect("parse dup msgpack");
+    let doc = msgpack::parse(dup_mp, stury::formats::msgpack::MsgPackOptions::default())
+        .expect("parse dup msgpack");
     assert!(!doc.tape.nodes().is_empty());
 }
 
@@ -563,14 +648,26 @@ fn schema_json_rules_value_decode_buf_no_uaf() {
     let nul = raw.iter().position(|&b| b == 0).unwrap();
     let schema_bytes = &raw[1..nul];
     let doc_bytes = &raw[nul + 1..];
-    if let Ok(doc) = load_json_schema(schema_bytes, &SchemaLoadOptions::default(), &EmptyResolver) {
+    if let Ok(doc) = load_schema(
+        schema_bytes,
+        SchemaDialect::JsonDraft202012,
+        &SchemaLoadOptions::default(),
+        &EmptyResolver,
+    ) {
         let mut sc = ValidateScratch::new();
-        let _ = validate_json_bytes(&doc, doc_bytes, &ValidateOptions::default(), &mut sc);
-        let _ = validate_json_bytes(&doc, br#"{"a":1}"#, &ValidateOptions::default(), &mut sc);
+        let _ = validate_json_bytes(&doc, doc_bytes, &ValidateOptions::default(), &mut sc, None);
+        let _ = validate_json_bytes(
+            &doc,
+            br#"{"a":1}"#,
+            &ValidateOptions::default(),
+            &mut sc,
+            None,
+        );
     }
     // Also exercise valid schema with escaped key decoding during validation:
-    let schema = load_json_schema(
+    let schema = load_schema(
         br#"{"type":"object","properties":{"a":{"type":"integer"}}}"#,
+        SchemaDialect::JsonDraft202012,
         &SchemaLoadOptions::default(),
         &EmptyResolver,
     )
@@ -581,7 +678,8 @@ fn schema_json_rules_value_decode_buf_no_uaf() {
             &schema,
             br#"{"\u0061": 42}"#,
             &ValidateOptions::default(),
-            &mut sc
+            &mut sc,
+            None,
         )
         .valid
     );
@@ -590,7 +688,8 @@ fn schema_json_rules_value_decode_buf_no_uaf() {
             &schema,
             br#"{"\u0061": "nope"}"#,
             &ValidateOptions::default(),
-            &mut sc
+            &mut sc,
+            None,
         )
         .valid
     );
@@ -604,11 +703,18 @@ fn schema_json_rules_value_decode_buf_no_uaf() {
 fn sheet_ods_wide_overflow_float() {
     let raw = b"\x06\x00[{\"tconcx.mnetlity\":\"Otable:table-rowslo\",\"potxl/worksheets/shexl/worksheets/sheet1.xmlet1.xmlpop\":312E922222222222222222222222222222222222222222222229}]";
     let json_payload = &raw[2..];
-    let _tape = json::build(json_payload).expect("valid JSON with huge exponent");
+    let _tape = json::build(json_payload, stury::formats::json::ParseOptions::default())
+        .expect("valid JSON with huge exponent");
     for fmt in [FormatId::Ods, FormatId::Xlsx] {
-        if let Ok(wb_bytes) =
-            stury::convert(json_payload, FormatId::Json, fmt, &WriteOptions::default())
-        {
+        if let Ok((wb_bytes, _)) = stury::convert(
+            json_payload,
+            FormatId::Json,
+            fmt,
+            None,
+            &WriteOptions::default(),
+            &InlineExecutor,
+            &NeverCancel,
+        ) {
             let reader = SheetReader::open(&wb_bytes).expect("open generated workbook");
             let wb = reader
                 .read_workbook(&SheetReadOptions::default())
@@ -626,7 +732,7 @@ fn sheet_ods_wide_overflow_float() {
 fn streaming_html_pieces_budget_terminates() {
     let raw = b"\x1a\x00\x1a\"a\"--:1}\n{badNaN\"a\":2}\n";
     for src in [raw.as_slice(), &raw[2..], &raw[3..]] {
-        let _ = parse_html_with_options(
+        let _ = parse_html(
             src,
             &HtmlParseOptions {
                 max_depth: 16,
@@ -653,8 +759,17 @@ fn streaming_xml_records_scan_no_demand() {
     let raw = b"\xd6\x7f\x06\xd0\xd0\xdd\xfa\xeba";
     for start in 0..3 {
         let slice = &raw[start..];
-        assert!(parse_xml_to_tape(slice).is_err());
-        assert!(stury::validate(slice, FormatId::Xml).is_err());
+        assert!(parse_xml_tape(slice, &stury::formats::xml::XmlReadOptions::default()).is_err());
+        assert!(
+            stury::validate(
+                slice,
+                FormatId::Xml,
+                &stury::ReadOptions::default(),
+                &InlineExecutor,
+                &NeverCancel
+            )
+            .is_err()
+        );
     }
 }
 
@@ -666,15 +781,12 @@ fn streaming_xml_records_scan_no_demand() {
 fn toml_underscored_float_rounding() {
     // Raw: b"2Z.b =2399399.99999999999_3333" -> stripped 1-byte `'2'`: `Z.b =2399399.99999999999_3333`
     let toml_src = b"Z.b =2399399.99999999999_3333";
-    let opts = TomlParseOptions {
-        spec: TomlSpec::V1_0,
-        ..TomlParseOptions::default()
-    };
-    let direct = parse_toml_tape_with_options(toml_src, &opts).expect("direct toml parse");
-    validate_toml_with_options(toml_src, &opts).expect("toml validate");
-    let tree = parse_toml_cst_with_spec(
+    let opts = TomlParseOptions::default();
+    let direct = parse_toml_tape(toml_src, &opts).expect("direct toml parse");
+    validate_toml(toml_src, &opts).expect("toml validate");
+    let tree = parse_toml_cst(
         SourceBuf::from_utf8(toml_src.to_vec()).unwrap(),
-        TomlSpec::V1_0,
+        &stury::formats::toml::TomlParseOptions::default(),
     )
     .expect("cst toml parse");
     let (cst_tape, _, _) = project_toml_tape(&tree).expect("project toml");
@@ -690,14 +802,17 @@ fn toml_underscored_float_rounding() {
         "direct vs CST TOML underscored float rounding must match"
     );
     // Round-trip through TOML writer -> re-parse must preserve value.
-    let rt_toml = stury::convert(
+    let (rt_toml, _) = stury::convert(
         toml_src,
         FormatId::Toml,
         FormatId::Toml,
+        None,
         &WriteOptions::default(),
+        &InlineExecutor,
+        &NeverCancel,
     )
     .expect("toml roundtrip");
-    validate_toml_with_options(&rt_toml, &opts).expect("validate roundtripped toml");
+    validate_toml(&rt_toml, &opts).expect("validate roundtripped toml");
 }
 
 // ================================================================================================
@@ -708,20 +823,17 @@ fn toml_underscored_float_rounding() {
 fn toml_wide_float_underscore_exp() {
     // Raw: b"\x01a.b =33e3_3333" -> stripped 1-byte `\x01`: `a.b =33e3_3333`
     let toml_src = b"a.b =33e3_3333";
-    let opts = TomlParseOptions {
-        spec: TomlSpec::V1_0,
-        ..TomlParseOptions::default()
-    };
-    let v = validate_toml_with_options(toml_src, &opts);
-    let p = parse_toml_tape_with_options(toml_src, &opts);
+    let opts = TomlParseOptions::default();
+    let v = validate_toml(toml_src, &opts);
+    let p = parse_toml_tape(toml_src, &opts);
     assert_eq!(
         v.is_ok(),
         p.is_ok(),
         "TOML validate vs parse parity on wide underscored exponent"
     );
-    let c = parse_toml_cst_with_spec(
+    let c = parse_toml_cst(
         SourceBuf::from_utf8(toml_src.to_vec()).unwrap(),
-        TomlSpec::V1_0,
+        &stury::formats::toml::TomlParseOptions::default(),
     )
     .and_then(|t| project_toml_tape(&t).map(|_| ()));
     assert_eq!(
@@ -730,13 +842,17 @@ fn toml_wide_float_underscore_exp() {
         "TOML direct vs CST parity on wide underscored exponent"
     );
     // Converting to JSON must never emit invalid JSON (e.g. `inf` token).
-    if let Ok(json_out) = stury::convert(
+    if let Ok((json_out, _)) = stury::convert(
         toml_src,
         FormatId::Toml,
         FormatId::Json,
+        None,
         &WriteOptions::default(),
+        &InlineExecutor,
+        &NeverCancel,
     ) {
-        json::validate(&json_out).expect("TOML->JSON output must be valid RFC 8259");
+        json::validate(&json_out, stury::formats::json::ParseOptions::default())
+            .expect("TOML->JSON output must be valid RFC 8259");
     }
 }
 
@@ -749,18 +865,31 @@ fn yaml_sort_keys_null_key() {
     // Raw: b"@:" -> stripped 1-byte `'@'`: `:` (YAML mapping with null key & null value).
     for src in [b":".as_slice(), b":\n", b"null: 1\n~: 2\n", b"@:"] {
         if let Ok(sb) = SourceBuf::from_utf8(src.to_vec())
-            && let Ok(tree) = parse_yaml_cst(sb)
-            && let Ok((tape, facts, _)) = project_yaml_tape(&tree)
+            && let Ok(tree) = parse_yaml_cst(sb, stury::formats::yaml::DEFAULT_YAML_MAX_DEPTH)
+            && let Ok((tape, facts, _)) = project_yaml_document_tape(
+                &tree,
+                0,
+                stury::formats::yaml::YamlReadOptions::for_source_len(tree.source().len()),
+            )
         {
             let mut out = Vec::new();
-            let mut w = YamlWriter::new({
-                let mut __o = WriteOptions::default();
-                __o.sort_keys = true;
-                __o
-            })
+            let mut w = YamlWriter::new(
+                {
+                    let mut __o = WriteOptions::default();
+                    __o.sort_keys = true;
+                    __o
+                }
+                .into(),
+            )
             .expect("yaml writer");
             if w.write_tree(&tape, facts.as_ref(), &mut out).is_ok() && w.finish(&mut out).is_ok() {
-                let _ = stury::validate(&out, FormatId::Yaml);
+                let _ = stury::validate(
+                    &out,
+                    FormatId::Yaml,
+                    &stury::ReadOptions::default(),
+                    &InlineExecutor,
+                    &NeverCancel,
+                );
             }
         }
     }
@@ -769,6 +898,6 @@ fn yaml_sort_keys_null_key() {
 // Sanity check: CBOR + JSON options used in smoke tests above compile cleanly.
 #[test]
 fn cbor_and_json_limits_smoke() {
-    cbor::validate_with_options(b"\x00", CborOptions::default()).unwrap();
-    let _ = build_with_options(b"[]", ParseOptions::default()).unwrap();
+    cbor::validate(b"\x00", CborOptions::default()).unwrap();
+    let _ = build(b"[]", ParseOptions::default()).unwrap();
 }

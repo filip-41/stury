@@ -192,7 +192,13 @@ fn flatten_col(r: &LogfmtTableResult, ci: usize) -> Vec<ScalarValue> {
         .collect()
 }
 fn tbl(src: &[u8]) -> Result<LogfmtTableResult, SourceError> {
-    read_logfmt_table_batches(src, LogfmtOptions::default(), &NeverCancel)
+    read_logfmt_table_batches(
+        src,
+        LogfmtOptions::default(),
+        None,
+        &crate::host::InlineExecutor,
+        &NeverCancel,
+    )
 }
 fn proj(data: &[u8], as_slice: bool, cols: &[(&str, LogicalType)]) -> LogfmtProjectedReader {
     mk_proj(
@@ -444,9 +450,8 @@ fn parallel_morsel_matches_single_thread_and_handles_drift() {
     assert!(build_morsel_ranges(&buf, 4).len() >= 3);
     let single = tbl(&buf).unwrap();
     let pool = crate::host::ThreadPoolExecutor::new(4);
-    let par =
-        read_logfmt_table_batches_parallel(&buf, LogfmtOptions::default(), &pool, &NeverCancel)
-            .unwrap();
+    let par = read_logfmt_table_batches(&buf, LogfmtOptions::default(), None, &pool, &NeverCancel)
+        .unwrap();
     let sum_rows = |r: &LogfmtTableResult| r.batches.iter().map(|b| b.raw_len).sum::<usize>();
     assert_eq!(
         (sum_rows(&single), sum_rows(&par)),
@@ -788,7 +793,7 @@ fn duplicates_null_overwrites_earlier_non_null_in_projected_reader() {
 fn budget_denial_returns_out_of_memory() {
     let input = b"msg=this_is_longer_than_twelve_bytes_for_pack\n";
     let budget = TestBudget::with_limit(0).as_account();
-    let err = read_logfmt_table_batches_parallel_with_budget(
+    let err = read_logfmt_table_batches(
         input,
         LogfmtOptions::default(),
         Some(Arc::clone(&budget)),
@@ -814,7 +819,7 @@ fn projected_reader_parses_gt_u64_max_integer_as_f64() {
 
 #[test]
 fn double_bom_sniff_consistent_across_slice_and_read_at() {
-    use crate::formats::logfmt::parse::stream_logfmt_zero_dom_with_bom;
+    use crate::formats::logfmt::parse::stream_logfmt_zero_dom;
     use crate::model::TapeSink;
 
     let double_bom =
@@ -826,11 +831,19 @@ fn double_bom_sniff_consistent_across_slice_and_read_at() {
             DetectedLogFormat::Logfmt
         );
     }
-    let tbl = read_logfmt_table_batches_parallel(double_bom, opts, &InlineExecutor, &NeverCancel)
-        .unwrap();
+    let tbl =
+        read_logfmt_table_batches(double_bom, opts, None, &InlineExecutor, &NeverCancel).unwrap();
     assert_eq!(tbl.names[0], "\u{FEFF}#k");
     let mut sink = TapeSink::new(double_bom);
-    stream_logfmt_zero_dom_with_bom(double_bom, opts, true, &mut sink).unwrap();
+    stream_logfmt_zero_dom(
+        double_bom,
+        crate::formats::logfmt::LogfmtOptions {
+            strip_bom: true,
+            ..(opts)
+        },
+        &mut sink,
+    )
+    .unwrap();
     let tape = sink.finish(double_bom.len() as u64).unwrap();
     assert_eq!(
         tape.raw_bytes(tape.nodes()[1]),
@@ -876,14 +889,20 @@ fn parallel_morsel_reports_earliest_error_deterministically() {
             }
         }
     }
-    let single_err =
-        read_logfmt_table_batches(&buf, LogfmtOptions::default(), &NeverCancel).unwrap_err();
+    let single_err = read_logfmt_table_batches(
+        &buf,
+        LogfmtOptions::default(),
+        None,
+        &crate::host::InlineExecutor,
+        &NeverCancel,
+    )
+    .unwrap_err();
     assert!(single_err.offset.unwrap() >= first_err_line_start as u64);
 
     let pool = crate::host::ThreadPoolExecutor::new(4);
     for _ in 0..8 {
         let par_err =
-            read_logfmt_table_batches_parallel(&buf, LogfmtOptions::default(), &pool, &NeverCancel)
+            read_logfmt_table_batches(&buf, LogfmtOptions::default(), None, &pool, &NeverCancel)
                 .unwrap_err();
         assert_eq!(
             (par_err.kind, par_err.offset),
@@ -1071,7 +1090,14 @@ fn mid_stream_cancel_across_blank_comment_and_data_lines() {
     }
     for (at, want_polls) in [(2, 3), (3, 4)] {
         let tok = CancelAfter::new(at);
-        let err = read_logfmt_table_batches(&input, LogfmtOptions::default(), &tok).unwrap_err();
+        let err = read_logfmt_table_batches(
+            &input,
+            LogfmtOptions::default(),
+            None,
+            &crate::host::InlineExecutor,
+            &tok,
+        )
+        .unwrap_err();
         assert_eq!(
             (err.kind, tok.count()),
             (SourceErrorKind::Cancelled, want_polls)
@@ -1213,9 +1239,14 @@ fn i64_u64_variant_reconciliation_matches_single_batch_across_batches() {
         let single_in = alloc::format!(
             "n=-5\nn=18446744073709551615\nn=null\nn=42\nn={tail_val}\nn=18446744073709551614\n"
         );
-        let single =
-            read_logfmt_table_batches(single_in.as_bytes(), LogfmtOptions::default(), &NeverCancel)
-                .unwrap();
+        let single = read_logfmt_table_batches(
+            single_in.as_bytes(),
+            LogfmtOptions::default(),
+            None,
+            &crate::host::InlineExecutor,
+            &NeverCancel,
+        )
+        .unwrap();
         assert_eq!(single.schema, vec![LogicalType::Variant]);
         assert_eq!(
             flatten_col(&single, 0),
@@ -1305,9 +1336,8 @@ fn parallel_morsel_degraded_executor_active_workers_one() {
     assert!(buf.len() >= MIN_MORSEL_BYTES * 2 && build_morsel_ranges(&buf, 4).len() >= 2);
     let single = tbl(&buf).unwrap();
     let exec = DegradedExecutor(AtomicUsize::new(0));
-    let par =
-        read_logfmt_table_batches_parallel(&buf, LogfmtOptions::default(), &exec, &NeverCancel)
-            .unwrap();
+    let par = read_logfmt_table_batches(&buf, LogfmtOptions::default(), None, &exec, &NeverCancel)
+        .unwrap();
     assert_eq!(exec.0.load(Ordering::Relaxed), 1);
     assert_tables_equal(&single, &par);
 }
@@ -1548,8 +1578,7 @@ fn parallel_multi_morsel_midstream_cancellation() {
     let pool = crate::host::ThreadPoolExecutor::new(4);
     for dup in [Duplicates::Last, Duplicates::First] {
         let cancel = CancelAfter::new(4);
-        let err =
-            read_logfmt_table_batches_parallel(&buf, opts_dup(dup), &pool, &cancel).unwrap_err();
+        let err = read_logfmt_table_batches(&buf, opts_dup(dup), None, &pool, &cancel).unwrap_err();
         assert_eq!(err.kind, SourceErrorKind::Cancelled, "dup={dup:?}");
         assert!(cancel.count() > 4, "dup={dup:?}");
     }
@@ -1859,7 +1888,7 @@ fn parallel_multi_morsel_budget_denial_returns_deterministic_oom() {
         for cap in [0usize, 32 * 1024, 96 * 1024] {
             for _ in 0..4 {
                 let budget = TestBudget::with_limit(cap);
-                let err = read_logfmt_table_batches_parallel_with_budget(
+                let err = read_logfmt_table_batches(
                     &buf,
                     opts_dup(dup),
                     Some(budget.as_account()),

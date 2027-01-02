@@ -3,12 +3,10 @@
 
 #![forbid(unsafe_code)]
 
-use alloc::vec::Vec;
-
 use super::StyError;
 use super::wire::{
-    BlockCodec, LeCursor, MAX_CST_SLAB_UNCOMPRESSED_BYTES, compute_masked_crc, push_le,
-    read_u32_le, verify_masked_crc, wire_len_to_usize,
+    BlockCodec, LeCursor, MAX_CST_SLAB_UNCOMPRESSED_BYTES, compute_masked_crc, read_u32_le,
+    verify_masked_crc, wire_len_to_usize,
 };
 
 pub(crate) const CST_SLAB_MAGIC: [u8; 4] = *b"STYC";
@@ -34,25 +32,22 @@ impl CstSlabHeader {
     #[allow(dead_code)]
     #[must_use]
     pub(crate) fn to_bytes(self) -> [u8; CST_SLAB_HEADER_LEN] {
-        let mut v = Vec::with_capacity(CST_SLAB_HEADER_LEN);
-        v.extend_from_slice(&CST_SLAB_MAGIC);
-        push_le!(
-            v,
-            CST_SLAB_VERSION,
-            self.slab_flags,
-            self.tree_count,
-            self.node_count,
-            self.token_count,
-            self.child_count,
-            self.trivia_count,
-            0u32,
-            self.source_utf8_byte_len,
-            self.uncompressed_total_len
-        );
-        v.extend_from_slice(&[self.block_codec as u8, 0, 0, 0, 0, 0, 0, 0]);
-        push_le!(v, self.payload_crc32c_masked);
-        push_le!(v, compute_masked_crc(&v));
-        v.as_chunks::<CST_SLAB_HEADER_LEN>().0[0]
+        let mut out = [0u8; CST_SLAB_HEADER_LEN];
+        out[0..4].copy_from_slice(&CST_SLAB_MAGIC);
+        out[4..6].copy_from_slice(&CST_SLAB_VERSION.to_le_bytes());
+        out[6..8].copy_from_slice(&self.slab_flags.to_le_bytes());
+        out[8..12].copy_from_slice(&self.tree_count.to_le_bytes());
+        out[12..16].copy_from_slice(&self.node_count.to_le_bytes());
+        out[16..20].copy_from_slice(&self.token_count.to_le_bytes());
+        out[20..24].copy_from_slice(&self.child_count.to_le_bytes());
+        out[24..28].copy_from_slice(&self.trivia_count.to_le_bytes());
+        out[32..40].copy_from_slice(&self.source_utf8_byte_len.to_le_bytes());
+        out[40..48].copy_from_slice(&self.uncompressed_total_len.to_le_bytes());
+        out[48] = self.block_codec as u8;
+        out[56..60].copy_from_slice(&self.payload_crc32c_masked.to_le_bytes());
+        let crc = compute_masked_crc(&out[..60]);
+        out[60..64].copy_from_slice(&crc.to_le_bytes());
+        out
     }
 
     pub(crate) fn parse_and_verify(src: &[u8]) -> Result<Self, StyError> {
@@ -411,6 +406,66 @@ mod cst_impl {
         Ok(out)
     }
 
+    fn validate_cst_sections(
+        source_str: &str,
+        nodes: &[[u8; NODE_POD_LEN]],
+        tokens: &[[u8; TOKEN_POD_LEN]],
+        children: &[[u8; CHILD_POD_LEN]],
+        trivia: &[[u8; TRIVIA_POD_LEN]],
+    ) -> Result<Vec<bool>, StyError> {
+        let (nc, tc, cc, vc) = (nodes.len(), tokens.len(), children.len(), trivia.len());
+        for t in tokens {
+            if le16(t, 0) > u16::from(u8::MAX)
+                || (le16(t, 2) & !u16::from(PERSISTED_TOKEN_FLAGS)) != 0
+            {
+                return Err(StyError::CorruptFormat("invalid CST token kind/flags"));
+            }
+            validate_utf8_span(source_str, le32(t, 4), le32(t, 8))?;
+            if (le32(t, 16) as usize)
+                .checked_add(le32(t, 20) as usize)
+                .and_then(|s| (le32(t, 12) as usize).checked_add(s))
+                .is_none_or(|e| e > vc)
+            {
+                return Err(StyError::CorruptFormat("CST token trivia OOB"));
+            }
+        }
+        for tr in trivia {
+            if trivia_from_wire(le16(tr, 0)).is_none() || le16(tr, 2) != 0 {
+                return Err(StyError::CorruptFormat("invalid CST trivia"));
+            }
+            validate_utf8_span(source_str, le32(tr, 4), le32(tr, 8))?;
+        }
+        let (mut node_claimed, mut tok_claimed) =
+            (try_alloc_vec(nc, false)?, try_alloc_vec(tc, false)?);
+        for (p, nd) in nodes.iter().enumerate() {
+            if (le16(nd, 2) & !PERSISTED_NODE_FLAGS) != 0 {
+                return Err(StyError::CorruptFormat("invalid CST node flags"));
+            }
+            let (s, cl) = (le32(nd, 4) as usize, le32(nd, 8) as usize);
+            let e = s
+                .checked_add(cl)
+                .ok_or(StyError::CorruptFormat("CST child overflow"))?;
+            if e > cc {
+                return Err(StyError::CorruptFormat("CST node child slice OOB"));
+            }
+            for ch in &children[s..e] {
+                let target = le32(ch, 0);
+                if (target & ChildId::IS_TOKEN) == 0 {
+                    let c = target as usize;
+                    if c <= p || c >= nc || core::mem::replace(&mut node_claimed[c], true) {
+                        return Err(StyError::CorruptFormat("CST cycle/shared node"));
+                    }
+                } else {
+                    let t = (target & !ChildId::IS_TOKEN) as usize;
+                    if t >= tc || core::mem::replace(&mut tok_claimed[t], true) {
+                        return Err(StyError::CorruptFormat("CST token OOB/shared"));
+                    }
+                }
+            }
+        }
+        Ok(node_claimed)
+    }
+
     pub(crate) fn decode_cst_slab(src: &[u8]) -> Result<(CstSlabHeader, Vec<CstTree>), StyError> {
         let hdr = CstSlabHeader::parse_and_verify(src)?;
         let expected_len = wire_len_to_usize(hdr.uncompressed_total_len)?;
@@ -438,61 +493,9 @@ mod cst_impl {
             children_b.as_chunks::<CHILD_POD_LEN>().0,
             trivia_b.as_chunks::<TRIVIA_POD_LEN>().0,
         );
-        let (nc, tc, cc, vc) = (nodes.len(), tokens.len(), children.len(), trivia.len());
-
-        for t in tokens {
-            if le16(t, 0) > u16::from(u8::MAX)
-                || (le16(t, 2) & !u16::from(PERSISTED_TOKEN_FLAGS)) != 0
-            {
-                return Err(StyError::CorruptFormat("invalid CST token kind/flags"));
-            }
-            validate_utf8_span(source_str, le32(t, 4), le32(t, 8))?;
-            if (le32(t, 16) as usize)
-                .checked_add(le32(t, 20) as usize)
-                .and_then(|s| (le32(t, 12) as usize).checked_add(s))
-                .is_none_or(|e| e > vc)
-            {
-                return Err(StyError::CorruptFormat("CST token trivia OOB"));
-            }
-        }
-        for tr in trivia {
-            if trivia_from_wire(le16(tr, 0)).is_none() || le16(tr, 2) != 0 {
-                return Err(StyError::CorruptFormat("invalid CST trivia"));
-            }
-            validate_utf8_span(source_str, le32(tr, 4), le32(tr, 8))?;
-        }
-
-        let (mut node_claimed, mut tok_claimed, mut triv_claimed) = (
-            try_alloc_vec(nc, false)?,
-            try_alloc_vec(tc, false)?,
-            try_alloc_vec(vc, false)?,
-        );
-        for (p, nd) in nodes.iter().enumerate() {
-            if (le16(nd, 2) & !PERSISTED_NODE_FLAGS) != 0 {
-                return Err(StyError::CorruptFormat("invalid CST node flags"));
-            }
-            let (s, cl) = (le32(nd, 4) as usize, le32(nd, 8) as usize);
-            let e = s
-                .checked_add(cl)
-                .ok_or(StyError::CorruptFormat("CST child overflow"))?;
-            if e > cc {
-                return Err(StyError::CorruptFormat("CST node child slice OOB"));
-            }
-            for ch in &children[s..e] {
-                let target = le32(ch, 0);
-                if (target & ChildId::IS_TOKEN) == 0 {
-                    let c = target as usize;
-                    if c <= p || c >= nc || core::mem::replace(&mut node_claimed[c], true) {
-                        return Err(StyError::CorruptFormat("CST cycle/shared node"));
-                    }
-                } else {
-                    let t = (target & !ChildId::IS_TOKEN) as usize;
-                    if t >= tc || core::mem::replace(&mut tok_claimed[t], true) {
-                        return Err(StyError::CorruptFormat("CST token OOB/shared"));
-                    }
-                }
-            }
-        }
+        let (nc, vc) = (nodes.len(), trivia.len());
+        let mut node_claimed = validate_cst_sections(source_str, nodes, tokens, children, trivia)?;
+        let mut triv_claimed = try_alloc_vec(vc, false)?;
 
         let (mut out_trees, mut stack, mut prev_tree_end) = (
             try_vec(hdr.tree_count as usize)?,
@@ -702,7 +705,6 @@ mod cst_impl {
 }
 
 #[cfg(feature = "cst")]
-#[allow(unused_imports)]
 pub(crate) use cst_impl::*;
 
 #[cfg(all(test, feature = "cst"))]

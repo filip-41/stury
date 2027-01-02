@@ -73,11 +73,6 @@ impl Default for CssOptions {
     }
 }
 
-/// Compiles a CSS Selectors Level 4 string (with optional `pup` display suffix) using default options.
-pub fn compile(src: &str) -> Result<NavPlan, CompileError> {
-    compile_with_options(src, &CssOptions::default())
-}
-
 fn css_plan(ops: Vec<NavOp>, opts: &CssOptions) -> NavPlan {
     let mut plan = NavPlan::with_ops(NavDialect::Css, ops);
     plan.html_mode = opts.html_mode;
@@ -159,7 +154,7 @@ fn split_css_trailing_embeds(
 }
 
 /// Compiles a CSS Selectors Level 4 string with explicit [`CssOptions`] into a [`NavPlan`].
-pub fn compile_with_options(src: &str, opts: &CssOptions) -> Result<NavPlan, CompileError> {
+pub fn compile(src: &str, opts: &CssOptions) -> Result<NavPlan, CompileError> {
     let (sel_part, post_embeds) = split_css_trailing_embeds(src, opts.max_depth)?;
     if sel_part.trim().is_empty() && !post_embeds.is_empty() {
         let mut plan = css_plan(vec![NavOp::Root], opts);
@@ -907,8 +902,9 @@ mod tests {
 
     #[test]
     fn css_comments_nth_of_strings_namespaces_and_balanced_lists() {
+        let c = |s: &str| compile(s, &CssOptions::default());
         // Comments must not act as descendant combinators.
-        let p = compile("a/*c*/.cls").unwrap();
+        let p = c("a/*c*/.cls").unwrap();
         assert_eq!(p.ops.len(), 3);
         assert!(matches!(
             p.ops[1],
@@ -918,31 +914,31 @@ mod tests {
             }
         ));
         assert!(matches!(&p.ops[2], NavOp::Filter(NavPred::Class(c)) if c == "cls"));
-        assert!(compile("div/*c*/span").is_err());
+        assert!(c("div/*c*/span").is_err());
 
         // `:nth-child(An+B of S)` requires whitespace or a comment separator before `of`.
-        assert!(compile(":nth-child(2n of .a)").is_ok());
-        assert!(compile(":nth-child(2nof .a)").is_err());
-        assert!(compile(":nth-child(2of .a)").is_err());
-        assert!(compile(":nth-child(2n+1of .a)").is_err());
-        assert!(compile(":nth-child(2n/*c*/of .a)").is_ok());
-        assert!(compile(":nth-child(2n /*c*/ of .a)").is_ok());
+        assert!(c(":nth-child(2n of .a)").is_ok());
+        assert!(c(":nth-child(2nof .a)").is_err());
+        assert!(c(":nth-child(2of .a)").is_err());
+        assert!(c(":nth-child(2n+1of .a)").is_err());
+        assert!(c(":nth-child(2n/*c*/of .a)").is_ok());
+        assert!(c(":nth-child(2n /*c*/ of .a)").is_ok());
 
         // Unescaped newlines in strings fail; backslash-newline is line continuation in strings
         // and a syntax error in escapes outside strings.
-        assert!(compile("[a=\"x\ny\"]").is_err());
-        assert!(compile("[a=\"x\ry\"]").is_err());
-        assert!(compile("[a=\"x\x0Cy\"]").is_err());
-        assert!(compile(".\\\na").is_err());
-        assert!(compile(".\\\ra").is_err());
-        assert!(compile(".\\\x0Ca").is_err());
+        assert!(c("[a=\"x\ny\"]").is_err());
+        assert!(c("[a=\"x\ry\"]").is_err());
+        assert!(c("[a=\"x\x0Cy\"]").is_err());
+        assert!(c(".\\\na").is_err());
+        assert!(c(".\\\ra").is_err());
+        assert!(c(".\\\x0Ca").is_err());
         for src in [
             "[a=\"x\\\ny\"]",
             "[a=\"x\\\r\ny\"]",
             "[a=\"x\\\ry\"]",
             "[a=\"x\\\x0Cy\"]",
         ] {
-            let cont = compile(src).unwrap();
+            let cont = c(src).unwrap();
             assert!(
                 matches!(
                     cont.ops.last(),
@@ -957,12 +953,12 @@ mod tests {
             namespaces: vec![(String::from("html"), String::from(HTML_NS_URI))],
             ..CssOptions::default()
         };
-        let html_div = compile_with_options("html|DIV", &opts).unwrap();
+        let html_div = compile("html|DIV", &opts).unwrap();
         assert!(matches!(
             &html_div.ops[1],
             NavOp::Step { test: NodeTest::Element(nt), .. } if nt.ascii_ci
         ));
-        let any_href = compile_with_options("[*|HREF]", &opts).unwrap();
+        let any_href = compile("[*|HREF]", &opts).unwrap();
         assert!(matches!(
             &any_href.ops[2],
             NavOp::Filter(NavPred::AttrMatch { name, .. }) if name.ns_any && name.ascii_ci
@@ -980,7 +976,7 @@ mod tests {
                 big.push_str(rep);
             }
             big.push(')');
-            assert!(!compile(&big).expect(label).ops.is_empty(), "{label}");
+            assert!(!c(&big).expect(label).ops.is_empty(), "{label}");
         }
     }
 

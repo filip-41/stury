@@ -42,14 +42,13 @@ use stury::formats::cbor;
 use stury::formats::json::cst::{JsonDialect, parse_json_cst};
 use stury::formats::json::stream::stream_json_zero_dom;
 use stury::formats::json::write::JsonWriter;
-use stury::formats::json::{
-    self, Framing, ParseOptions, StreamOptions, build_with_options, validate_stream,
-    validate_with_options,
-};
+use stury::formats::json::{self, Framing, ParseOptions, StreamOptions, validate_stream};
 use stury::formats::msgpack;
 use stury::formats::sty::{StyReadOptions, StyWriteOptions, read_sty_batches, write_sty_batches};
-use stury::formats::toml::{TomlSpec, parse_toml_cst_with_spec, project_toml_tape};
-use stury::formats::yaml::cst::{parse_yaml_cst, project_yaml_tape};
+use stury::formats::toml::{TomlParseOptions, parse_toml_cst, project_toml_tape};
+use stury::formats::yaml::cst::{
+    DEFAULT_YAML_MAX_DEPTH, YamlReadOptions, parse_yaml_cst, project_yaml_document_tape,
+};
 use stury::host::{InlineExecutor, NeverCancel, OwnedReadAt};
 use stury::lang::jsonpath;
 use stury::model::columnar::{LogicalType, ScalarValue};
@@ -60,12 +59,10 @@ use stury::ops::diff::{DiffError, DiffOp, DiffOptions, DiffValue, diff_tapes};
 use stury::ops::edit::{EditOptions, EditSession, EditStep, EditTarget, ValueSpec};
 use stury::ops::query::{QueryEngine, SqRunOptions};
 use stury::ops::schema::{
-    EmptyResolver, SchemaLoadOptions, ValidateOptions, ValidateScratch, load_json_schema,
+    EmptyResolver, SchemaDialect, SchemaLoadOptions, ValidateOptions, ValidateScratch, load_schema,
     validate_json_bytes,
 };
-use stury::{
-    FormatId, ReadOptions, convert, validate, validate_with_options as stury_validate_with_options,
-};
+use stury::{FormatId, ReadOptions, convert, validate};
 
 // ================================================================================================
 // Thread-safe peak-heap counting global allocator (isolated to the `gates` test binary)
@@ -194,7 +191,14 @@ fn gate_json_deep_nesting_100k_on_one_mib_stack() {
 
         // 1. Default depth limit (10,000) must reject 100k nesting cleanly without stack overflow.
         assert!(
-            validate(&deep, FormatId::Json).is_err(),
+            validate(
+                &deep,
+                FormatId::Json,
+                &ReadOptions::default(),
+                &InlineExecutor,
+                &NeverCancel
+            )
+            .is_err(),
             "default budget must reject {DEEP_NEST_100K}-deep JSON"
         );
 
@@ -203,9 +207,10 @@ fn gate_json_deep_nesting_100k_on_one_mib_stack() {
             max_depth: DEEP_NEST_100K + 16,
             allow_bom: true,
             allow_trailing: false,
+            ..Default::default()
         };
-        validate_with_options(&deep, opts).expect("100k JSON validate");
-        let tape = build_with_options(&deep, opts).expect("100k JSON build");
+        json::validate(&deep, opts).expect("100k JSON validate");
+        let tape = json::build(&deep, opts).expect("100k JSON build");
         assert!(tape.nodes().len() > DEEP_NEST_100K);
 
         let mut written = Vec::with_capacity(deep.len());
@@ -222,7 +227,7 @@ fn gate_json_deep_nesting_100k_on_one_mib_stack() {
         }
         // Also verify iterative write round-trip at 4,096 depth on the 1 MiB stack.
         let deep_4k = make_nested("[", "1", "]", 4_096);
-        let tape_4k = build_with_options(&deep_4k, opts).expect("4k JSON build");
+        let tape_4k = json::build(&deep_4k, opts).expect("4k JSON build");
         let mut out_4k = Vec::with_capacity(deep_4k.len());
         let mut writer_4k = JsonWriter::new(FormatId::Json, {
             let mut __o = WriteOptions::default();
@@ -238,7 +243,7 @@ fn gate_json_deep_nesting_100k_on_one_mib_stack() {
         // 3. Diff at 100k depth on strict 1 MiB stack (both default max_depth rejection and raised
         //    120k max_depth full iterative diff, proving zero call-stack recursion).
         let deep2 = make_nested("[", "2", "]", DEEP_NEST_100K);
-        let tape2 = build_with_options(&deep2, opts).expect("100k JSON build #2");
+        let tape2 = json::build(&deep2, opts).expect("100k JSON build #2");
         assert_eq!(
             diff_tapes(&tape, &tape2, &DiffOptions::default()),
             Err(DiffError::DepthExceeded),
@@ -265,7 +270,7 @@ fn gate_json_deep_nesting_100k_on_one_mib_stack() {
         }
         // Identical 100k-deep tapes across separate buffers must yield zero ops iteratively.
         let deep_eq = make_nested("[", "1", "]", DEEP_NEST_100K);
-        let tape_eq = build_with_options(&deep_eq, opts).expect("100k JSON build eq");
+        let tape_eq = json::build(&deep_eq, opts).expect("100k JSON build eq");
         assert!(
             diff_tapes(&tape, &tape_eq, &lifted_diff)
                 .expect("100k identical diff_tapes")
@@ -278,10 +283,10 @@ fn gate_json_deep_nesting_100k_on_one_mib_stack() {
 
         // 5. Nested objects at 100k depth (validate + iterative diff).
         let deep_obj = make_nested("{\"a\":", "0", "}", DEEP_NEST_100K);
-        validate_with_options(&deep_obj, opts).expect("100k JSON object validate");
+        json::validate(&deep_obj, opts).expect("100k JSON object validate");
         let deep_obj2 = make_nested("{\"a\":", "1", "}", DEEP_NEST_100K);
-        let obj_t1 = build_with_options(&deep_obj, opts).expect("100k JSON object build #1");
-        let obj_t2 = build_with_options(&deep_obj2, opts).expect("100k JSON object build #2");
+        let obj_t1 = json::build(&deep_obj, opts).expect("100k JSON object build #1");
+        let obj_t2 = json::build(&deep_obj2, opts).expect("100k JSON object build #2");
         let obj_ops = diff_tapes(&obj_t1, &obj_t2, &lifted_diff)
             .expect("iterative 100k object diff_tapes with raised max_depth=120_000");
         assert_eq!(obj_ops.len(), 1);
@@ -303,9 +308,16 @@ fn gate_multiformat_deep_nesting_100k_on_one_mib_stack() {
         // without stack overflow (either cleanly enforcing its depth cap or parsing iteratively).
         let depth = DEEP_NEST_100K;
 
+        let def_ro = ReadOptions::default();
         // YAML flow arrays (100k)
         let yaml = make_nested("[", "1", "]", depth);
-        let _ = validate(&yaml, FormatId::Yaml);
+        let _ = validate(
+            &yaml,
+            FormatId::Yaml,
+            &def_ro,
+            &InlineExecutor,
+            &NeverCancel,
+        );
         let lifted_yaml = {
             let mut __o = ReadOptions::default();
             __o.max_depth = Some(4_096);
@@ -313,48 +325,109 @@ fn gate_multiformat_deep_nesting_100k_on_one_mib_stack() {
         };
         let yaml_4k = make_nested("[", "1", "]", 2_048);
         assert!(
-            stury_validate_with_options(&yaml_4k, FormatId::Yaml, &lifted_yaml).is_ok(),
+            validate(
+                &yaml_4k,
+                FormatId::Yaml,
+                &lifted_yaml,
+                &InlineExecutor,
+                &NeverCancel
+            )
+            .is_ok(),
             "lifted-budget YAML validate failed"
         );
 
         // XML nested elements (100k default rejection + lifted iterative validate)
         let xml = make_nested("<a>", "x", "</a>", depth);
-        assert!(validate(&xml, FormatId::Xml).is_err());
+        assert!(validate(&xml, FormatId::Xml, &def_ro, &InlineExecutor, &NeverCancel).is_err());
         let lifted_xml = {
             let mut __o = ReadOptions::default();
             __o.max_depth = Some(depth + 64);
             __o
         };
         assert!(
-            stury_validate_with_options(&xml, FormatId::Xml, &lifted_xml).is_ok(),
+            validate(
+                &xml,
+                FormatId::Xml,
+                &lifted_xml,
+                &InlineExecutor,
+                &NeverCancel
+            )
+            .is_ok(),
             "100k lifted-budget XML validate failed"
         );
 
         // HTML nested divs (100k)
         let html = make_nested("<div>", "x", "</div>", depth);
-        let _ = validate(&html, FormatId::Html);
+        let _ = validate(
+            &html,
+            FormatId::Html,
+            &def_ro,
+            &InlineExecutor,
+            &NeverCancel,
+        );
 
         // TOML nested inline arrays (100k)
         let mut toml = b"x = ".to_vec();
         toml.extend_from_slice(&make_nested("[", "1", "]", depth));
         toml.push(b'\n');
-        assert!(validate(&toml, FormatId::Toml).is_err());
+        assert!(
+            validate(
+                &toml,
+                FormatId::Toml,
+                &def_ro,
+                &InlineExecutor,
+                &NeverCancel
+            )
+            .is_err()
+        );
 
         // CBOR nested 1-element arrays (100k default rejection + lifted iterative validate)
         let mut cbor = vec![0x81u8; depth];
         cbor.push(0x01);
-        assert!(validate(&cbor, FormatId::Cbor).is_err());
         assert!(
-            stury_validate_with_options(&cbor, FormatId::Cbor, &lifted_xml).is_ok(),
+            validate(
+                &cbor,
+                FormatId::Cbor,
+                &def_ro,
+                &InlineExecutor,
+                &NeverCancel
+            )
+            .is_err()
+        );
+        assert!(
+            validate(
+                &cbor,
+                FormatId::Cbor,
+                &lifted_xml,
+                &InlineExecutor,
+                &NeverCancel
+            )
+            .is_ok(),
             "100k lifted-budget CBOR validate failed"
         );
 
         // MessagePack nested 1-element fixarrays (100k default rejection + lifted iterative validate)
         let mut msgpack = vec![0x91u8; depth];
         msgpack.push(0x01);
-        assert!(validate(&msgpack, FormatId::MsgPack).is_err());
         assert!(
-            stury_validate_with_options(&msgpack, FormatId::MsgPack, &lifted_xml).is_ok(),
+            validate(
+                &msgpack,
+                FormatId::MsgPack,
+                &def_ro,
+                &InlineExecutor,
+                &NeverCancel
+            )
+            .is_err()
+        );
+        assert!(
+            validate(
+                &msgpack,
+                FormatId::MsgPack,
+                &lifted_xml,
+                &InlineExecutor,
+                &NeverCancel
+            )
+            .is_ok(),
             "100k lifted-budget MsgPack validate failed"
         );
     });
@@ -369,7 +442,7 @@ fn gate_jsonpath_and_recursive_schema_deep_nesting_100k_on_one_mib_stack() {
         for _ in 0..DEEP_NEST_100K {
             deep_expr.push_str(".a");
         }
-        let _ = jsonpath::compile(&deep_expr);
+        let _ = jsonpath::compile(&deep_expr, &Default::default());
 
         let mut deep_parens = String::with_capacity(DEEP_NEST_100K * 2 + 16);
         deep_parens.push_str("$[?");
@@ -382,7 +455,7 @@ fn gate_jsonpath_and_recursive_schema_deep_nesting_100k_on_one_mib_stack() {
         }
         deep_parens.push(']');
         assert!(
-            jsonpath::compile(&deep_parens).is_err(),
+            jsonpath::compile(&deep_parens, &Default::default()).is_err(),
             "100k nested JSONPath filter must cleanly reject without stack overflow"
         );
 
@@ -392,10 +465,12 @@ fn gate_jsonpath_and_recursive_schema_deep_nesting_100k_on_one_mib_stack() {
             max_depth: DEEP_NEST_100K + 16,
             allow_bom: true,
             allow_trailing: false,
+            ..Default::default()
         };
-        let tape = build_with_options(&deep_json, opts).expect("build 100k JSON");
-        let plan = jsonpath::compile("$..a").expect("compile $..a");
-        let _ = eval_plan(&tape, &plan, &NavOptions::default());
+        let tape = json::build(&deep_json, opts).expect("build 100k JSON");
+        let plan = jsonpath::compile("$..a", &Default::default()).expect("compile $..a");
+        let idx = stury::engine::nav::TapeIndex::new(&tape);
+        let _ = eval_plan(&idx, &plan, &NavOptions::default());
 
         // 2. Recursive `$ref` JSON Schema validating a 100k-deep recursive JSON document!
         let rec_schema = br##"{
@@ -411,9 +486,13 @@ fn gate_jsonpath_and_recursive_schema_deep_nesting_100k_on_one_mib_stack() {
             },
             "$ref": "#/$defs/node"
         }"##;
-        let schema_doc =
-            load_json_schema(rec_schema, &SchemaLoadOptions::default(), &EmptyResolver)
-                .expect("compile recursive $ref schema");
+        let schema_doc = load_schema(
+            rec_schema,
+            SchemaDialect::JsonDraft202012,
+            &SchemaLoadOptions::default(),
+            &EmptyResolver,
+        )
+        .expect("compile recursive $ref schema");
         let deep_linked = make_nested("{\"next\":", "null", "}", DEEP_NEST_100K);
         let mut sc = ValidateScratch::new();
         // Must terminate cleanly (enforcing depth limit or validating iteratively) with zero stack overflow!
@@ -422,12 +501,19 @@ fn gate_jsonpath_and_recursive_schema_deep_nesting_100k_on_one_mib_stack() {
             &deep_linked,
             &ValidateOptions::default(),
             &mut sc,
+            None,
         );
 
         // Also test a 100k-deep schema document itself (must reject cleanly via `max_depth`).
         let deep_schema = make_nested("{\"allOf\":[", "true", "]}", DEEP_NEST_100K);
         assert!(
-            load_json_schema(&deep_schema, &SchemaLoadOptions::default(), &EmptyResolver).is_err(),
+            load_schema(
+                &deep_schema,
+                SchemaDialect::JsonDraft202012,
+                &SchemaLoadOptions::default(),
+                &EmptyResolver,
+            )
+            .is_err(),
             "100k-deep schema must reject cleanly without stack overflow"
         );
     });
@@ -572,10 +658,16 @@ fn gate_bounded_memory_jq_reduce_and_foreach_inputs_streaming() {
 
     let eng = QueryEngine::new();
     let reduce_prog = eng
-        .compile_jq("reduce inputs as $x (0; . + $x.n)")
+        .compile_jq(
+            "reduce inputs as $x (0; . + $x.n)",
+            &stury::lang::jq::JqCompileOptions::default(),
+        )
         .expect("compile reduce inputs");
     let foreach_prog = eng
-        .compile_jq("foreach inputs as $x (0; . + $x.n; .)")
+        .compile_jq(
+            "foreach inputs as $x (0; . + $x.n; .)",
+            &stury::lang::jq::JqCompileOptions::default(),
+        )
         .expect("compile foreach inputs");
 
     let mut reduce_acc = 0i64;
@@ -722,9 +814,17 @@ fn gate_bounded_memory_sq_inputs_streaming() {
     }
 
     let eng = QueryEngine::new();
-    let count_prog = eng.compile_sq("count(inputs)").expect("compile sq count");
+    let count_prog = eng
+        .compile_sq(
+            "count(inputs)",
+            &stury::lang::sq::SqCompileOptions::default(),
+        )
+        .expect("compile sq count");
     let sum_prog = eng
-        .compile_sq("sum(for r in inputs { yield r.n })")
+        .compile_sq(
+            "sum(for r in inputs { yield r.n })",
+            &stury::lang::sq::SqCompileOptions::default(),
+        )
         .expect("compile sq sum");
     let count_bc = count_prog.bytecode.as_ref().expect("count bytecode");
     let sum_bc = sum_prog.bytecode.as_ref().expect("sum bytecode");
@@ -821,21 +921,32 @@ fn gate_bounded_memory_sq_inputs_streaming() {
 
 fn scalar_from_format(bytes: &[u8], fmt: FormatId) -> ScalarValue {
     match fmt {
-        FormatId::Json => json::build(bytes).expect("json build").to_scalar(0),
-        FormatId::Cbor => cbor::parse(bytes).expect("cbor parse").tape.to_scalar(0),
-        FormatId::MsgPack => msgpack::parse(bytes)
+        FormatId::Json => json::build(bytes, ParseOptions::default())
+            .expect("json build")
+            .to_scalar(0),
+        FormatId::Cbor => cbor::parse(bytes, cbor::CborOptions::default())
+            .expect("cbor parse")
+            .tape
+            .to_scalar(0),
+        FormatId::MsgPack => msgpack::parse(bytes, msgpack::MsgPackOptions::default())
             .expect("msgpack parse")
             .tape
             .to_scalar(0),
         FormatId::Yaml => {
-            let tree = parse_yaml_cst(SourceBuf::from_utf8(bytes.to_vec()).unwrap()).expect("yaml");
-            let (tape, _, _) = project_yaml_tape(&tree).expect("project yaml");
+            let tree = parse_yaml_cst(
+                SourceBuf::from_utf8(bytes.to_vec()).unwrap(),
+                DEFAULT_YAML_MAX_DEPTH,
+            )
+            .expect("yaml");
+            let (tape, _, _) =
+                project_yaml_document_tape(&tree, 0, YamlReadOptions::for_source_len(bytes.len()))
+                    .expect("project yaml");
             tape.to_scalar(0)
         }
         FormatId::Toml => {
-            let tree = parse_toml_cst_with_spec(
+            let tree = parse_toml_cst(
                 SourceBuf::from_utf8(bytes.to_vec()).unwrap(),
-                TomlSpec::V1_1,
+                &TomlParseOptions::default(),
             )
             .expect("toml");
             let (tape, _, _) = project_toml_tape(&tree).expect("project toml");
@@ -885,19 +996,48 @@ fn gate_cross_format_invariants() {
         FormatId::Cbor,
         FormatId::MsgPack,
     ] {
-        let converted = convert(canonical_json, FormatId::Json, target, &wopts)
-            .unwrap_or_else(|e| panic!("JSON -> {target:?} failed: {e}"));
-        validate(&converted, target)
-            .unwrap_or_else(|e| panic!("validate {target:?} output failed: {e}"));
+        let (converted, _) = convert(
+            canonical_json,
+            FormatId::Json,
+            target,
+            None,
+            &wopts,
+            &InlineExecutor,
+            &NeverCancel,
+        )
+        .unwrap_or_else(|e| panic!("JSON -> {target:?} failed: {e}"));
+        validate(
+            &converted,
+            target,
+            &ReadOptions::default(),
+            &InlineExecutor,
+            &NeverCancel,
+        )
+        .unwrap_or_else(|e| panic!("validate {target:?} output failed: {e}"));
         let roundtrip_scalar = canonicalize_scalar(scalar_from_format(&converted, target));
         assert_eq!(
             roundtrip_scalar, baseline,
             "JSON -> {target:?} semantic value mismatch"
         );
 
-        let back_to_json = convert(&converted, target, FormatId::Json, &wopts)
-            .unwrap_or_else(|e| panic!("{target:?} -> JSON failed: {e}"));
-        validate(&back_to_json, FormatId::Json).expect("validate round-tripped JSON");
+        let (back_to_json, _) = convert(
+            &converted,
+            target,
+            FormatId::Json,
+            None,
+            &wopts,
+            &InlineExecutor,
+            &NeverCancel,
+        )
+        .unwrap_or_else(|e| panic!("{target:?} -> JSON failed: {e}"));
+        validate(
+            &back_to_json,
+            FormatId::Json,
+            &ReadOptions::default(),
+            &InlineExecutor,
+            &NeverCancel,
+        )
+        .expect("validate round-tripped JSON");
         assert_eq!(
             canonicalize_scalar(scalar_from_format(&back_to_json, FormatId::Json)),
             baseline,
@@ -909,6 +1049,7 @@ fn gate_cross_format_invariants() {
     let csv = b"id,name,score\n1,alice,98.5\n2,bob,75.25\n3,\"carol, jr\",100.0\n";
     let (csv_schema, csv_batches) = stury::formats::csv::read_csv_batches(
         csv,
+        None,
         stury::formats::csv::CsvOptions::default(),
         None,
         Vec::new(),
@@ -1080,16 +1221,37 @@ fn gate_oracle_roundtrip_and_noop_edit() {
         let json_bytes = json_str.as_bytes();
 
         // Validate + build parity
-        validate(json_bytes, FormatId::Json).expect("oracle json validate");
+        validate(
+            json_bytes,
+            FormatId::Json,
+            &ReadOptions::default(),
+            &InlineExecutor,
+            &NeverCancel,
+        )
+        .expect("oracle json validate");
         let parsed = scalar_from_format(json_bytes, FormatId::Json);
         assert_eq!(parsed, doc_val, "case {case}: JSON parse mismatch");
 
         // Binary & YAML round-trips
         for fmt in [FormatId::Cbor, FormatId::MsgPack, FormatId::Yaml] {
-            let enc = convert(json_bytes, FormatId::Json, fmt, &wopts)
-                .unwrap_or_else(|e| panic!("case {case}: JSON -> {fmt:?} failed: {e}"));
-            validate(&enc, fmt)
-                .unwrap_or_else(|e| panic!("case {case}: {fmt:?} validate failed: {e}"));
+            let (enc, _) = convert(
+                json_bytes,
+                FormatId::Json,
+                fmt,
+                None,
+                &wopts,
+                &InlineExecutor,
+                &NeverCancel,
+            )
+            .unwrap_or_else(|e| panic!("case {case}: JSON -> {fmt:?} failed: {e}"));
+            validate(
+                &enc,
+                fmt,
+                &ReadOptions::default(),
+                &InlineExecutor,
+                &NeverCancel,
+            )
+            .unwrap_or_else(|e| panic!("case {case}: {fmt:?} validate failed: {e}"));
             let rt = scalar_from_format(&enc, fmt);
             assert_eq!(rt, doc_val, "case {case}: {fmt:?} round-trip mismatch");
 

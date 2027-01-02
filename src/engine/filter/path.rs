@@ -199,7 +199,7 @@ pub(super) fn eval_path_get_names<'src>(
                 }
             }
             flush_arena_chunk(&mut owned, &mut buffers, None)?;
-            out_vc.buffers = buffers.into_owned();
+            out_vc.buffers = buffers.into_owned(None).unwrap();
             Ok(ColumnVector::with_validity_and_absent(
                 LogicalType::Variant,
                 ColumnData::Variant(Box::new(out_vc)),

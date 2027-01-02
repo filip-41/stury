@@ -18,7 +18,7 @@ use std::collections::{HashMap, HashSet};
 
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyFrozenSet, PyInt, PyList, PySet, PyString, PyTuple};
-use stury::formats::json::{ParseOptions, parse_with_options};
+use stury::formats::json::{ParseOptions, parse};
 use stury::model::{
     DemandSink, NodeKind, NodeRole, ParseErrorKind, SinkAction, node_flags,
     unescape_json_string_append,
@@ -1186,6 +1186,7 @@ impl<'a, 'py> PyModelSink<'a, 'py> {
                         );
                         Ok(dec.unbind())
                     }
+                    Err(err) if super::validators::is_fatal_py_err(py, &err) => Err(err),
                     Err(_) => {
                         local_ec.push("decimal_parsing", "Input should be a valid decimal", txt);
                         Ok(py.None())
@@ -1979,7 +1980,7 @@ pub fn validate_json_bytes(
     let plan = compiled.get().plan();
     let mut sink = PyModelSink::new(src, py, compiled, plan, dup_override);
     let opts = ParseOptions::default();
-    let parse_res = parse_with_options(src, &mut sink, opts);
+    let parse_res = parse(src, &mut sink, opts);
     // Check `pending_py_err` STRICTLY BEFORE mapping `SinkAborted` to `SturySyntaxError`!
     if let Some(py_err) = sink.pending_py_err.take() {
         return Err(py_err);
@@ -2048,7 +2049,7 @@ pub fn validate_json_stream(
             continue;
         }
         sink.reset_for_record(rec);
-        let parse_res = parse_with_options(rec, &mut sink, opts);
+        let parse_res = parse(rec, &mut sink, opts);
         if let Some(py_err) = sink.pending_py_err.take() {
             return Err(py_err);
         }

@@ -31,8 +31,8 @@ def _stury_to_json(env: Env, fmt: str, raw: bytes, extra: Optional[list[str]] = 
 
 
 def _check_matches_fmt(env: Env, fmt: str, raw: bytes, fmt_ok: bool, cid: str, repro: ReproRecorder, res: SuiteResult, extra: Optional[list[str]] = None) -> bool:
-    """Verify `stury check --from <fmt>` agrees with `stury fmt --from <fmt> --to json`."""
-    crc, _, cerr = run_cli(env.stury_bin, ["check", "--from", fmt, *(extra or [])], input_bytes=raw, timeout=8.0)
+    """Verify `stury validate --from <fmt>` agrees with `stury fmt --from <fmt> --to json`."""
+    crc, _, cerr = run_cli(env.stury_bin, ["validate", "--from", fmt, *(extra or [])], input_bytes=raw, timeout=8.0)
     chk_ok = (crc == 0)
     if chk_ok != fmt_ok:
         rp = repro.save("parsers", f"check_{fmt}:{cid}", "check_fmt_mismatch", f"check_rc={crc} fmt_ok={fmt_ok} cerr={cerr.decode('utf-8','replace').strip()}", artifacts={f"input.{fmt}": raw})
@@ -164,9 +164,9 @@ def _run_json_diff(env: Env, cases: int, rng: random.Random, repro: ReproRecorde
     for cid, raw in test_cases:
         py_ok, py_val = strict_json_loads(raw)
         st_ok, st_val = _stury_to_json(env, "json", raw)
-        # Compare `check` exit code against `fmt` exit code directly (for single-value JSON
+        # Compare `validate` exit code against `fmt` exit code directly (for single-value JSON
         # validity we still check `py_ok` / `simdjson` / `yyjson` right below).
-        crc, _, cerr = run_cli(env.stury_bin, ["check", "--from", "json"], input_bytes=raw, timeout=8.0)
+        crc, _, cerr = run_cli(env.stury_bin, ["validate", "--from", "json"], input_bytes=raw, timeout=8.0)
         frc, _, ferr = run_cli(env.stury_bin, ["fmt", "--from", "json", "--to", "json", "-c"], input_bytes=raw, timeout=8.0)
         if (crc == 0) != (frc == 0):
             rp = repro.save("parsers", f"check_json:{cid}", "check_fmt_mismatch", f"check_rc={crc} fmt_rc={frc} cerr={cerr.decode('utf-8','replace').strip()} ferr={ferr.decode('utf-8','replace').strip()}", artifacts={"input.json": raw})
@@ -407,7 +407,7 @@ def _run_cbor_diff(env: Env, rng: random.Random, repro: ReproRecorder, res: Suit
         _verify_parser_oracle(env, repro, res, "cbor", cid, "cbor", "cbor2", "cbor", "input.cbor", raw, py_ok, py_val)
 
     for cid, raw, want_out in [("seq_empty", b"", b""), ("seq_two_ints", b"\x01\x02", b"1\n2\n")]:
-        crc, _, _ = run_cli(env.stury_bin, ["check", "--from", "cbor"], input_bytes=raw, timeout=8.0)
+        crc, _, _ = run_cli(env.stury_bin, ["validate", "--from", "cbor"], input_bytes=raw, timeout=8.0)
         frc, fout, _ = run_cli(env.stury_bin, ["fmt", "--from", "cbor", "--to", "json", "-c"], input_bytes=raw, timeout=8.0)
         if crc != 0 or frc != 0 or fout != want_out:
             rp = repro.save("parsers", f"cbor:{cid}", "cbor_seq_mismatch", f"check_rc={crc} fmt_rc={frc} got={fout!r} want={want_out!r}", artifacts={"input.cbor": raw})

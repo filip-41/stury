@@ -301,6 +301,27 @@ impl BigIntVal {
         }
     }
 
+    fn mul_add_small(
+        limbs: &mut Vec<u64>,
+        factor: u64,
+        add: u64,
+        max_limbs: Option<usize>,
+    ) -> bool {
+        let mut carry = u128::from(add);
+        let factor = u128::from(factor);
+        for limb in limbs.iter_mut() {
+            let p = u128::from(*limb) * factor + carry;
+            (*limb, carry) = (p as u64, p >> 64);
+        }
+        if carry != 0 {
+            if max_limbs.is_some_and(|cap| limbs.len() >= cap) {
+                return false;
+            }
+            limbs.push(carry as u64);
+        }
+        true
+    }
+
     /// Parses an arbitrary-length signed base-10 ASCII integer (`-?[0-9]+`), rejecting inputs
     /// that exceed `MAX_BIGINT_LIMBS`.
     #[must_use]
@@ -328,17 +349,13 @@ impl BigIntVal {
             for &b in chunk {
                 val = val * 10 + u64::from(b - b'0');
             }
-            let factor = u128::from(10u64.pow(chunk.len() as u32));
-            let mut carry = u128::from(val);
-            for limb in &mut limbs {
-                let p = u128::from(*limb) * factor + carry;
-                (*limb, carry) = (p as u64, p >> 64);
-            }
-            if carry != 0 {
-                if limbs.len() >= MAX_BIGINT_LIMBS {
-                    return None;
-                }
-                limbs.push(carry as u64);
+            if !Self::mul_add_small(
+                &mut limbs,
+                10u64.pow(chunk.len() as u32),
+                val,
+                Some(MAX_BIGINT_LIMBS),
+            ) {
+                return None;
             }
         }
         while limbs.last() == Some(&0) {
@@ -417,9 +434,7 @@ impl BigIntVal {
         out
     }
 
-    /// Exact arbitrary-precision signed addition.
-    #[must_use]
-    pub fn add_exact(&self, other: &Self) -> Self {
+    fn add_exact(&self, other: &Self) -> Self {
         if self.limbs.is_empty() {
             return other.clone();
         }
@@ -493,9 +508,7 @@ impl BigIntVal {
         Ok(self.rem_exact(other))
     }
 
-    /// Exact arbitrary-precision signed multiplication (`self * other`).
-    #[must_use]
-    pub fn mul_exact(&self, other: &Self) -> Self {
+    fn mul_exact(&self, other: &Self) -> Self {
         if self.limbs.is_empty() || other.limbs.is_empty() {
             return Self {
                 neg: false,
@@ -521,9 +534,7 @@ impl BigIntVal {
         }
     }
 
-    /// Exact truncated remainder (`self % other`), returning `None` if `other` is zero.
-    #[must_use]
-    pub fn rem_exact(&self, other: &Self) -> Option<Self> {
+    fn rem_exact(&self, other: &Self) -> Option<Self> {
         if other.limbs.is_empty() {
             return None;
         }
@@ -598,15 +609,7 @@ impl BigIntVal {
         let mut limbs = self.limbs.clone();
         while exp > 0 {
             let step = exp.min(9);
-            let factor = u128::from(10u64.pow(step));
-            let mut carry = 0u128;
-            for limb in &mut limbs {
-                let p = u128::from(*limb) * factor + carry;
-                (*limb, carry) = (p as u64, p >> 64);
-            }
-            if carry != 0 {
-                limbs.push(carry as u64);
-            }
+            Self::mul_add_small(&mut limbs, 10u64.pow(step), 0, None);
             exp -= step;
         }
         Self {
@@ -986,8 +989,7 @@ impl ValueArena {
     pub fn seed_from_rng(&mut self, rng: &mut impl Rng) {
         self.set_hash_seed(rng.next_u64());
     }
-    /// Sets an explicit object-index hash `seed`, invalidating any cached indices.
-    pub fn set_hash_seed(&mut self, seed: u64) {
+    fn set_hash_seed(&mut self, seed: u64) {
         self.hash_seed = seed;
         self.slots.iter_mut().for_each(|s| {
             if let ArenaSlotKind::Object(o) = &mut s.kind {

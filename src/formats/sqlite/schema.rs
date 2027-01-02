@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+use alloc::borrow::Cow;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -137,15 +138,31 @@ fn is_sqlite_internal(name: &str) -> bool {
         .is_some_and(|p| p.eq_ignore_ascii_case("sqlite_"))
 }
 
+impl SqliteTableInfo {
+    fn empty(name: String, root_page: u32, is_internal: bool, is_virtual: bool) -> Self {
+        Self {
+            name,
+            root_page,
+            columns: Vec::new(),
+            without_rowid: false,
+            strict: false,
+            is_internal,
+            is_virtual,
+            rowid_alias_col: None,
+            storage_to_ddl: Vec::new(),
+        }
+    }
+}
+
 fn is_create_virtual_table(ddl: &str) -> bool {
-    let toks = Lexer::tokenize_with_spans(ddl);
-    toks.first().is_some_and(|t| is_kw(&t.0, "CREATE"))
-        && toks.get(1).is_some_and(|t| is_kw(&t.0, "VIRTUAL"))
-        && toks.get(2).is_some_and(|t| is_kw(&t.0, "TABLE"))
+    let mut lx = Lexer::new(ddl);
+    lx.next_unquoted_kw_eq("CREATE")
+        && lx.next_unquoted_kw_eq("VIRTUAL")
+        && lx.next_unquoted_kw_eq("TABLE")
 }
 
 /// Reads and parses `sqlite_schema` from page 1 of a SQLite 3 database.
-pub fn read_catalog<R: ReadAt + ?Sized>(
+pub(crate) fn read_catalog<R: ReadAt + ?Sized>(
     reader: &R,
     header: &SqliteHeader,
     max_pages: u32,
@@ -206,32 +223,12 @@ pub fn read_catalog<R: ReadAt + ?Sized>(
                 }
                 let mut info = if let Some(ref ddl) = sql {
                     if is_virtual_tbl {
-                        SqliteTableInfo {
-                            name: tbl_name,
-                            root_page,
-                            columns: Vec::new(),
-                            without_rowid: false,
-                            strict: false,
-                            is_internal,
-                            is_virtual: true,
-                            rowid_alias_col: None,
-                            storage_to_ddl: Vec::new(),
-                        }
+                        SqliteTableInfo::empty(tbl_name, root_page, is_internal, true)
                     } else {
                         parse_create_table_ddl(&tbl_name, root_page, ddl)?
                     }
                 } else {
-                    SqliteTableInfo {
-                        name: tbl_name,
-                        root_page,
-                        columns: Vec::new(),
-                        without_rowid: false,
-                        strict: false,
-                        is_internal,
-                        is_virtual: false,
-                        rowid_alias_col: None,
-                        storage_to_ddl: Vec::new(),
-                    }
+                    SqliteTableInfo::empty(tbl_name, root_page, is_internal, false)
                 };
                 info.is_internal = is_internal;
                 info.is_virtual = is_virtual_tbl;
@@ -257,8 +254,6 @@ enum Tok {
     LParen,
     RParen,
     Comma,
-    Dot,
-    Semicolon,
     Other(String),
 }
 
@@ -301,7 +296,28 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    fn read_quoted(&mut self, close: u8) -> (String, usize) {
+    fn next_unquoted_kw_eq(&mut self, kw: &str) -> bool {
+        self.skip_ws_and_comments();
+        let start = self.pos;
+        if self.pos >= self.b.len() {
+            return false;
+        }
+        let c = self.b[self.pos];
+        if !(c.is_ascii_alphabetic() || c == b'_' || c == b'$' || c >= 0x80) {
+            return false;
+        }
+        while self.pos < self.b.len() {
+            let b = self.b[self.pos];
+            if b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || b >= 0x80 {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        self.src[start..self.pos].eq_ignore_ascii_case(kw)
+    }
+
+    fn read_quoted(&mut self, close: u8) -> (String, bool) {
         self.pos += 1; // opening delimiter
         let mut s = String::new();
         while self.pos < self.b.len() {
@@ -313,7 +329,7 @@ impl<'a> Lexer<'a> {
                     continue;
                 }
                 self.pos += 1;
-                break;
+                return (s, true);
             }
             if let Some(ch_char) = self.src[self.pos..].chars().next() {
                 self.pos += ch_char.len_utf8();
@@ -322,7 +338,7 @@ impl<'a> Lexer<'a> {
                 break;
             }
         }
-        (s, self.pos)
+        (s, false)
     }
 
     fn tokenize_with_spans(src: &'a str) -> Vec<(Tok, usize, usize)> {
@@ -347,14 +363,6 @@ impl<'a> Lexer<'a> {
                 b',' => {
                     lx.pos += 1;
                     Tok::Comma
-                }
-                b'.' => {
-                    lx.pos += 1;
-                    Tok::Dot
-                }
-                b';' => {
-                    lx.pos += 1;
-                    Tok::Semicolon
                 }
                 b'"' => Tok::Ident {
                     text: lx.read_quoted(b'"').0,
@@ -452,26 +460,12 @@ fn split_top_level_commas(tokens: &[(Tok, usize, usize)]) -> Vec<&[(Tok, usize, 
 /// Parses a single SQL single-quoted string literal (`'...'` with `''` escapes), succeeding
 /// only when the closing quote is the exact last byte of `t`.
 fn parse_single_sql_string(t: &str) -> Option<String> {
-    let b = t.as_bytes();
-    if b.first() != Some(&b'\'') {
+    if !t.starts_with('\'') {
         return None;
     }
-    let mut i = 1usize;
-    let mut out = String::new();
-    while i < b.len() {
-        if b[i] == b'\'' {
-            if b.get(i + 1) == Some(&b'\'') {
-                out.push('\'');
-                i += 2;
-                continue;
-            }
-            return (i + 1 == b.len()).then_some(out);
-        }
-        let ch = t[i..].chars().next()?;
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    None
+    let mut lx = Lexer::new(t);
+    let (out, closed) = lx.read_quoted(b'\'');
+    (closed && lx.pos == lx.b.len()).then_some(out)
 }
 
 fn parse_simple_default_literal(raw: &str) -> SqliteValue {
@@ -567,10 +561,10 @@ fn parse_simple_default_literal(raw: &str) -> SqliteValue {
         };
         return SqliteValue::Integer(signed);
     }
-    let normalized = if neg {
-        alloc::format!("-{body}")
+    let normalized: Cow<'_, str> = if neg {
+        Cow::Owned(alloc::format!("-{body}"))
     } else {
-        String::from(body)
+        Cow::Borrowed(body)
     };
     if let Ok(i) = normalized.parse::<i64>() {
         return SqliteValue::Integer(i);
@@ -628,29 +622,26 @@ fn skip_balanced_parens(slice: &[(Tok, usize, usize)], start: usize) -> Result<u
 }
 
 /// Parses a SQLite `CREATE TABLE` DDL statement into [`SqliteTableInfo`].
-pub fn parse_create_table_ddl(
+pub(crate) fn parse_create_table_ddl(
     fallback_name: &str,
     root_page: u32,
     ddl: &str,
 ) -> Result<SqliteTableInfo, SqliteError> {
-    let tokens = Lexer::tokenize_with_spans(ddl);
-    let is_virtual = tokens.first().is_some_and(|t| is_kw(&t.0, "CREATE"))
-        && tokens.get(1).is_some_and(|t| is_kw(&t.0, "VIRTUAL"))
-        && tokens.get(2).is_some_and(|t| is_kw(&t.0, "TABLE"));
-    let mut info = SqliteTableInfo {
-        name: String::from(fallback_name),
-        root_page,
-        columns: Vec::new(),
-        without_rowid: false,
-        strict: false,
-        is_internal: is_sqlite_internal(fallback_name),
-        is_virtual,
-        rowid_alias_col: None,
-        storage_to_ddl: Vec::new(),
-    };
-    if is_virtual {
-        return Ok(info);
+    if is_create_virtual_table(ddl) {
+        return Ok(SqliteTableInfo::empty(
+            String::from(fallback_name),
+            root_page,
+            is_sqlite_internal(fallback_name),
+            true,
+        ));
     }
+    let tokens = Lexer::tokenize_with_spans(ddl);
+    let mut info = SqliteTableInfo::empty(
+        String::from(fallback_name),
+        root_page,
+        is_sqlite_internal(fallback_name),
+        false,
+    );
 
     // Find the opening '(' of the column/constraint list.
     let Some(open_idx) = tokens.iter().position(|(t, _, _)| *t == Tok::LParen) else {

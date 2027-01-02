@@ -107,22 +107,23 @@ impl<'a> VariantObjectRef<'a> {
         Some((fid, raw))
     }
 
-    /// Returns the UTF-8 key bytes of field `idx` without decoding its value.
     #[inline]
-    #[must_use]
-    pub fn get_key_at(&self, idx: usize) -> Option<&'a [u8]> {
+    fn parsed_meta(&self) -> Option<VariantMetadata<'a>> {
+        VariantMetadata::parse(self.metadata)
+    }
+
+    #[inline]
+    fn get_key_with_meta(&self, meta: VariantMetadata<'a>, idx: usize) -> Option<&'a [u8]> {
         let fid = read_le_uint(
             self.data,
             idx.checked_mul(self.id_size as usize)?,
             self.id_size,
         )?;
-        VariantMetadata::parse(self.metadata)?.get_key(fid)
+        meta.get_key(fid)
     }
 
-    /// Looks up the raw VARIANT value bytes for `key` without decoding the child value.
-    #[must_use]
-    pub fn get_raw_by_key(&self, key: &[u8]) -> Option<&'a [u8]> {
-        let meta = VariantMetadata::parse(self.metadata)?;
+    #[inline]
+    fn get_raw_by_key_with_meta(&self, meta: VariantMetadata<'a>, key: &[u8]) -> Option<&'a [u8]> {
         if meta.is_sorted() {
             let (mut lo, mut hi) = (0usize, self.len);
             while lo < hi {
@@ -143,13 +144,34 @@ impl<'a> VariantObjectRef<'a> {
         }
     }
 
+    #[inline]
+    fn get_at_with_meta(
+        &self,
+        meta: VariantMetadata<'a>,
+        idx: usize,
+    ) -> Option<(&'a [u8], VariantRef<'a>)> {
+        let (fid, raw) = self.get_raw_at(idx)?;
+        Some((meta.get_key(fid)?, VariantRef::decode(self.metadata, raw)?))
+    }
+
+    /// Returns the UTF-8 key bytes of field `idx` without decoding its value.
+    #[inline]
+    #[must_use]
+    pub fn get_key_at(&self, idx: usize) -> Option<&'a [u8]> {
+        self.get_key_with_meta(self.parsed_meta()?, idx)
+    }
+
+    /// Looks up the raw VARIANT value bytes for `key` without decoding the child value.
+    #[must_use]
+    pub fn get_raw_by_key(&self, key: &[u8]) -> Option<&'a [u8]> {
+        self.get_raw_by_key_with_meta(self.parsed_meta()?, key)
+    }
+
     /// Decodes field `idx` as `(key_bytes, VariantRef)` without allocating.
     #[inline]
     #[must_use]
     pub fn get_at(&self, idx: usize) -> Option<(&'a [u8], VariantRef<'a>)> {
-        let meta = VariantMetadata::parse(self.metadata)?;
-        let (fid, raw) = self.get_raw_at(idx)?;
-        Some((meta.get_key(fid)?, VariantRef::decode(self.metadata, raw)?))
+        self.get_at_with_meta(self.parsed_meta()?, idx)
     }
 
     /// Looks up `key` in this object without allocating (binary search when metadata is sorted).
@@ -413,9 +435,11 @@ impl<'a> VariantRef<'a> {
             }
             Self::Object(obj) => {
                 let mut acc = hash_object_init(obj.len(), seed);
-                for i in 0..obj.len() {
-                    if let Some((k, v)) = obj.get_at(i) {
-                        acc = hash_object_step(acc, k, v.hash_depth(seed, depth + 1), seed);
+                if let Some(meta) = obj.parsed_meta() {
+                    for i in 0..obj.len() {
+                        if let Some((k, v)) = obj.get_at_with_meta(meta, i) {
+                            acc = hash_object_step(acc, k, v.hash_depth(seed, depth + 1), seed);
+                        }
                     }
                 }
                 acc
@@ -525,21 +549,41 @@ impl<'a> VariantRef<'a> {
                 a.len().cmp(&b.len())
             }
             (Self::Object(a), VariantRef::Object(b)) => {
-                let sorted_a = VariantMetadata::parse(a.metadata).is_some_and(|m| m.is_sorted());
-                let sorted_b = VariantMetadata::parse(b.metadata).is_some_and(|m| m.is_sorted());
+                let (meta_a, meta_b) = (a.parsed_meta(), b.parsed_meta());
+                let sorted_a = meta_a.is_some_and(|m| m.is_sorted());
+                let sorted_b = meta_b.is_some_and(|m| m.is_sorted());
                 if sorted_a && sorted_b {
+                    let (ma, mb) = (meta_a.unwrap(), meta_b.unwrap());
                     cmp_obj_entries(
                         a.len(),
                         b.len(),
-                        |i| a.get_key_at(i).unwrap_or(&[]),
-                        |i| b.get_key_at(i).unwrap_or(&[]),
-                        |i| a.get_at(i).map_or(VariantRef::Null, |(_, v)| v),
-                        |i| b.get_at(i).map_or(VariantRef::Null, |(_, v)| v),
+                        |i| a.get_key_with_meta(ma, i).unwrap_or(&[]),
+                        |i| b.get_key_with_meta(mb, i).unwrap_or(&[]),
+                        |i| {
+                            a.get_at_with_meta(ma, i)
+                                .map_or(VariantRef::Null, |(_, v)| v)
+                        },
+                        |i| {
+                            b.get_at_with_meta(mb, i)
+                                .map_or(VariantRef::Null, |(_, v)| v)
+                        },
                         depth,
                     )
                 } else {
-                    let mut ea: Vec<_> = (0..a.len()).filter_map(|i| a.get_at(i)).collect();
-                    let mut eb: Vec<_> = (0..b.len()).filter_map(|i| b.get_at(i)).collect();
+                    let mut ea: Vec<_> = meta_a
+                        .map(|ma| {
+                            (0..a.len())
+                                .filter_map(|i| a.get_at_with_meta(ma, i))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let mut eb: Vec<_> = meta_b
+                        .map(|mb| {
+                            (0..b.len())
+                                .filter_map(|i| b.get_at_with_meta(mb, i))
+                                .collect()
+                        })
+                        .unwrap_or_default();
                     ea.sort_unstable_by(|x, y| x.0.cmp(y.0));
                     eb.sort_unstable_by(|x, y| x.0.cmp(y.0));
                     cmp_obj_entries(
@@ -596,12 +640,19 @@ impl<'a> VariantRef<'a> {
                     })
             }
             (Self::Object(a), VariantRef::Object(b)) => {
-                a.len() == b.len()
-                    && (0..a.len()).all(|i| {
-                        a.get_at(i).is_some_and(|(ka, va)| {
-                            b.get(ka).is_some_and(|vb| va.eq_jq_depth(&vb, depth + 1))
-                        })
+                if a.len() != b.len() {
+                    return false;
+                }
+                let (Some(ma), Some(mb)) = (a.parsed_meta(), b.parsed_meta()) else {
+                    return false;
+                };
+                (0..a.len()).all(|i| {
+                    a.get_at_with_meta(ma, i).is_some_and(|(ka, va)| {
+                        b.get_raw_by_key_with_meta(mb, ka)
+                            .and_then(|raw| VariantRef::decode(b.metadata, raw))
+                            .is_some_and(|vb| va.eq_jq_depth(&vb, depth + 1))
                     })
+                })
             }
             _ => self.cmp_strict(other) == Ok(Some(Ordering::Equal)),
         }

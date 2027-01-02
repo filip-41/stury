@@ -1124,6 +1124,21 @@ fn join_key_types_compatible(lt: Option<&LogicalType>, rt: Option<&LogicalType>)
     lt == rt && !matches!(lt, LogicalType::Variant | LogicalType::Null)
 }
 
+fn push_join_key(spec: &mut JoinSpec, lk: usize, rk: usize, dialect: EvalDialect) {
+    let prev_len = spec.left_keys.len();
+    spec.left_keys.push(lk);
+    spec.right_keys.push(rk);
+    if dialect == EvalDialect::Jq2vl {
+        if spec.null_eq.len() < prev_len {
+            spec.null_eq.resize(prev_len, false);
+        }
+        spec.null_eq.push(true);
+    } else if !spec.null_eq.is_empty() {
+        spec.null_eq.resize(prev_len, false);
+        spec.null_eq.push(false);
+    }
+}
+
 fn push_join_conjuncts(
     plan: &mut PlanArena,
     target: PlanId,
@@ -1236,18 +1251,7 @@ fn push_join_conjuncts(
             } else {
                 (b, a - l_len)
             };
-            let prev_len = spec.left_keys.len();
-            spec.left_keys.push(lk);
-            spec.right_keys.push(rk);
-            if dialect == EvalDialect::Jq2vl {
-                if spec.null_eq.len() < prev_len {
-                    spec.null_eq.resize(prev_len, false);
-                }
-                spec.null_eq.push(true);
-            } else if !spec.null_eq.is_empty() {
-                spec.null_eq.resize(prev_len, false);
-                spec.null_eq.push(false);
-            }
+            push_join_key(&mut spec, lk, rk, dialect);
             stats.predicates_pushed += 1;
         } else {
             stay.push(c);
@@ -1293,7 +1297,7 @@ fn remap_union_branch_expr(
         }
     }
     if !needs_cast {
-        return Some(exprs.remap_cols(pred, |c| c));
+        return Some(pred);
     }
     Some(exprs.rewrite_expr(pred, &mut |arena, _, node| match node {
         ExprNode::Col(ColId(c)) => {
@@ -1386,13 +1390,15 @@ impl ColUnionFind {
         }
         x
     }
-    fn union(&mut self, a: usize, b: usize) {
+    fn union(&mut self, a: usize, b: usize) -> bool {
         if a < self.parent.len() && b < self.parent.len() {
             let (ra, rb) = (self.find(a), self.find(b));
             if ra != rb {
                 self.parent[rb] = ra;
+                return true;
             }
         }
+        false
     }
 }
 
@@ -1429,9 +1435,12 @@ fn wrap_filter(
 
 fn lookup_source_map<'a, V>(source: &ScanSourceId, map: &'a BTreeMap<String, V>) -> Option<&'a V> {
     match source {
-        ScanSourceId::Named(s) => map
-            .get(s.as_str())
-            .or_else(|| map.get(s.to_ascii_lowercase().as_str())),
+        ScanSourceId::Named(s) => map.get(s.as_str()).or_else(|| {
+            s.bytes()
+                .any(|b| b.is_ascii_uppercase())
+                .then(|| map.get(s.to_ascii_lowercase().as_str()))
+                .flatten()
+        }),
         ScanSourceId::Input(_) => map.get("input"),
     }
 }
@@ -1456,6 +1465,59 @@ fn scan_orig_col(projection: Option<&[usize]>, col: usize) -> usize {
     projection.and_then(|p| p.get(col).copied()).unwrap_or(col)
 }
 
+struct TracedScan<'a> {
+    source: &'a ScanSourceId,
+    projection: Option<&'a [usize]>,
+    pushed_predicates: &'a [ScanPredicate],
+    end_node_schema: &'a [LogicalType],
+}
+
+fn trace_cols_to_scan<'a>(
+    plan: &'a PlanArena,
+    mut id: PlanId,
+    col_map: &mut [Option<usize>],
+    allow_transparent_filters: bool,
+) -> Option<TracedScan<'a>> {
+    for _ in 0..16 {
+        let node = plan.node(id)?;
+        match &node.op {
+            PlanOp::Scan {
+                source,
+                projection,
+                pushed_predicates,
+                ..
+            } => {
+                return Some(TracedScan {
+                    source,
+                    projection: projection.as_deref(),
+                    pushed_predicates,
+                    end_node_schema: &node.output_schema,
+                });
+            }
+            PlanOp::Limit { input, .. } => id = *input,
+            PlanOp::Filter { input, .. }
+            | PlanOp::Sort { input, .. }
+            | PlanOp::TopK { input, .. }
+            | PlanOp::Distinct { input, .. }
+                if allow_transparent_filters =>
+            {
+                id = *input
+            }
+            PlanOp::Project { input, exprs } => {
+                for mc in col_map.iter_mut() {
+                    *mc = mc.and_then(|c| col_ref(plan.exprs(), *exprs.get(c)?));
+                    if !allow_transparent_filters && mc.is_none() {
+                        return None;
+                    }
+                }
+                id = *input;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
 /// Returns `true` when `id` emits rows guaranteed to satisfy `keys` in exact ascending order.
 ///
 /// Sources advertising `TableStats::sorted_prefix` must emit rows in strict monotonic order
@@ -1463,69 +1525,48 @@ fn scan_orig_col(projection: Option<&[usize]>, col: usize) -> usize {
 /// non-`Variant`), with nulls sorted first when nullable.
 fn is_input_sorted_by(
     plan: &PlanArena,
-    mut id: PlanId,
+    id: PlanId,
     keys: &[crate::ir::SortKey],
     cfg: &OptimizerConfig,
 ) -> bool {
     if keys.is_empty() || keys.iter().any(|k| k.descending) {
         return false;
     }
-    let mut col_map: Vec<usize> = keys.iter().map(|k| k.col).collect();
-    for _ in 0..16 {
-        let Some(node) = plan.node(id) else {
-            return false;
-        };
-        match &node.op {
-            PlanOp::Limit { input, .. } => id = *input,
-            PlanOp::Project { input, exprs } => {
-                for mc in &mut col_map {
-                    let Some(c) = exprs.get(*mc).and_then(|&e| col_ref(plan.exprs(), e)) else {
-                        return false;
-                    };
-                    *mc = c;
-                }
-                id = *input;
-            }
-            PlanOp::Scan {
-                source,
-                projection,
-                pushed_predicates,
-                ..
-            } => {
-                let Some(tstats) = lookup_source_map(source, &cfg.table_stats) else {
-                    return false;
-                };
-                if col_map.len() > tstats.sorted_prefix.len() {
-                    return false;
-                }
-                // Guard against pushed predicates switching to a secondary index or unordered
-                // batch `InList` probe whose emission order differs from `sorted_prefix`.
-                let may_reorder = pushed_predicates.iter().any(|sp| {
-                    let orig = scan_orig_col(projection.as_deref(), sp.col);
-                    matches!(sp.op, PredicateOp::InList(_))
-                        || tstats.indexes.iter().any(|idx| idx.cols.contains(&orig))
-                });
-                if may_reorder {
-                    return false;
-                }
-                return col_map.iter().zip(keys).enumerate().all(|(i, (&mc, key))| {
-                    let orig = scan_orig_col(projection.as_deref(), mc);
-                    if orig != tstats.sorted_prefix[i] {
-                        return false;
-                    }
-                    if node.output_schema.get(mc).is_some_and(|t| {
-                        matches!(t.unwrap_dict(), LogicalType::Float64 | LogicalType::Variant)
-                    }) {
-                        return false;
-                    }
-                    key.nulls_first
-                        || tstats.columns.get(orig).and_then(|c| c.null_count) == Some(0)
-                });
-            }
-            _ => return false,
-        }
+    let mut col_map: Vec<Option<usize>> = keys.iter().map(|k| Some(k.col)).collect();
+    let Some(scan) = trace_cols_to_scan(plan, id, &mut col_map, false) else {
+        return false;
+    };
+    let Some(tstats) = lookup_source_map(scan.source, &cfg.table_stats) else {
+        return false;
+    };
+    if col_map.len() > tstats.sorted_prefix.len() {
+        return false;
     }
-    false
+    // Guard against pushed predicates switching to a secondary index or unordered
+    // batch `InList` probe whose emission order differs from `sorted_prefix`.
+    let may_reorder = scan.pushed_predicates.iter().any(|sp| {
+        let orig = scan_orig_col(scan.projection, sp.col);
+        matches!(sp.op, PredicateOp::InList(_))
+            || tstats.indexes.iter().any(|idx| idx.cols.contains(&orig))
+    });
+    if may_reorder {
+        return false;
+    }
+    col_map.iter().zip(keys).enumerate().all(|(i, (mc, key))| {
+        let Some(mc) = *mc else { return false };
+        let orig = scan_orig_col(scan.projection, mc);
+        if orig != tstats.sorted_prefix[i] {
+            return false;
+        }
+        if scan
+            .end_node_schema
+            .get(mc)
+            .is_some_and(|t| matches!(t.unwrap_dict(), LogicalType::Float64 | LogicalType::Variant))
+        {
+            return false;
+        }
+        key.nulls_first || tstats.columns.get(orig).and_then(|c| c.null_count) == Some(0)
+    })
 }
 
 fn eliminate_redundant_sorts(
@@ -1771,38 +1812,18 @@ fn extract_leaf_stats(
     id: PlanId,
     cfg: &OptimizerConfig,
 ) -> (f64, Vec<Option<f64>>) {
-    let mut cur = id;
     let out_len = plan.node(id).map_or(0, |n| n.output_schema.len());
     let mut col_map: Vec<Option<usize>> = (0..out_len).map(Some).collect();
-    for _ in 0..16 {
-        let Some(n) = plan.node(cur) else { break };
-        match &n.op {
-            PlanOp::Scan {
-                source, projection, ..
-            } => {
-                let (tstats, base) = scan_base_rows(source, cfg);
-                let ndvs = col_map
-                    .into_iter()
-                    .map(|mc| {
-                        let orig = scan_orig_col(projection.as_deref(), mc?);
-                        tstats?.columns.get(orig)?.ndv.map(|v| v.max(1) as f64)
-                    })
-                    .collect();
-                return (base.max(1.0), ndvs);
-            }
-            PlanOp::Filter { input, .. }
-            | PlanOp::Sort { input, .. }
-            | PlanOp::TopK { input, .. }
-            | PlanOp::Limit { input, .. }
-            | PlanOp::Distinct { input, .. } => cur = *input,
-            PlanOp::Project { input, exprs } => {
-                for mc in &mut col_map {
-                    *mc = mc.and_then(|c| col_ref(plan.exprs(), *exprs.get(c)?));
-                }
-                cur = *input;
-            }
-            _ => break,
-        }
+    if let Some(scan) = trace_cols_to_scan(plan, id, &mut col_map, true) {
+        let (tstats, base) = scan_base_rows(scan.source, cfg);
+        let ndvs = col_map
+            .into_iter()
+            .map(|mc| {
+                let orig = scan_orig_col(scan.projection, mc?);
+                tstats?.columns.get(orig)?.ndv.map(|v| v.max(1) as f64)
+            })
+            .collect();
+        return (base.max(1.0), ndvs);
     }
     (
         estimate_cardinality(plan, id, cfg).max(1.0),
@@ -1949,27 +1970,14 @@ fn is_graph_connected(n: usize, edges: &[JoinGraphEdge]) -> bool {
     if n <= 1 {
         return true;
     }
-    let mut seen = alloc::vec![false; n];
-    let mut stack = alloc::vec![0usize];
-    seen[0] = true;
-    let mut count = 1usize;
-    while let Some(u) = stack.pop() {
-        for e in edges {
-            let v = if e.a_rel == u {
-                e.b_rel
-            } else if e.b_rel == u {
-                e.a_rel
-            } else {
-                continue;
-            };
-            if !seen[v] {
-                seen[v] = true;
-                count += 1;
-                stack.push(v);
-            }
+    let mut uf = ColUnionFind::new(n);
+    let mut merged = 0usize;
+    for e in edges {
+        if uf.union(e.a_rel, e.b_rel) {
+            merged += 1;
         }
     }
-    count == n
+    merged == n - 1
 }
 
 fn eval_tree_cost(
@@ -1983,20 +1991,29 @@ fn eval_tree_cost(
         edges: &[JoinGraphEdge],
         marks: &mut [u32],
         epoch: &mut u32,
-    ) -> (Vec<usize>, f64, f64) {
+        out_rels: &mut Vec<usize>,
+    ) -> (usize, usize, f64, f64) {
         match tree {
-            JoinTree::Leaf(i) => (alloc::vec![*i], leaves[*i].card, 0.0),
+            JoinTree::Leaf(i) => {
+                let s = out_rels.len();
+                out_rels.push(*i);
+                (s, s + 1, leaves[*i].card, 0.0)
+            }
             JoinTree::Join { left, right } => {
-                let (mut ls, lc, lcost) = rec(left, leaves, edges, marks, epoch);
-                let (rs, rc, rcost) = rec(right, leaves, edges, marks, epoch);
+                let (ls, le, lc, lcost) = rec(left, leaves, edges, marks, epoch, out_rels);
+                let (rs, re, rc, rcost) = rec(right, leaves, edges, marks, epoch, out_rels);
                 *epoch = epoch.wrapping_add(2);
                 if *epoch < 2 {
                     marks.fill(0);
                     *epoch = 2;
                 }
                 let (l_tag, r_tag) = (*epoch - 1, *epoch);
-                ls.iter().for_each(|&r| marks[r] = l_tag);
-                rs.iter().for_each(|&r| marks[r] = r_tag);
+                for &r in &out_rels[ls..le] {
+                    marks[r] = l_tag;
+                }
+                for &r in &out_rels[rs..re] {
+                    marks[r] = r_tag;
+                }
                 let out_card = estimate_subset_join_card(
                     leaves,
                     edges,
@@ -2007,14 +2024,15 @@ fn eval_tree_cost(
                 )
                 .unwrap_or_else(|| (lc * rc).max(1.0));
                 let cost = lcost + rcost + join_step_cost(lc, rc, out_card);
-                ls.extend(rs);
-                (ls, out_card, cost)
+                (ls, re, out_card, cost)
             }
         }
     }
     let mut marks = alloc::vec![0u32; leaves.len()];
     let mut epoch = 0u32;
-    rec(tree, leaves, edges, &mut marks, &mut epoch)
+    let mut out_rels = Vec::with_capacity(leaves.len());
+    let (_, _, card, cost) = rec(tree, leaves, edges, &mut marks, &mut epoch, &mut out_rels);
+    (out_rels, card, cost)
 }
 
 struct DpHypSolver<'a> {
@@ -2296,65 +2314,88 @@ fn materialize_join_tree(
     edges: &[JoinGraphEdge],
     dialect: EvalDialect,
 ) -> (PlanId, Vec<(usize, usize)>) {
-    match tree {
-        JoinTree::Leaf(idx) => {
-            let l = &leaves[*idx];
-            (l.plan_id, (0..l.n_cols).map(|c| (*idx, c)).collect())
-        }
-        JoinTree::Join { left, right } => {
-            let (l_id, mut l_map) = materialize_join_tree(plan, left, leaves, edges, dialect);
-            let (r_id, r_map) = materialize_join_tree(plan, right, leaves, edges, dialect);
-            let l_rels: BTreeSet<usize> = l_map.iter().map(|&(r, _)| r).collect();
-            let r_rels: BTreeSet<usize> = r_map.iter().map(|&(r, _)| r).collect();
-            let (mut lk_vec, mut rk_vec, mut neq_vec) = (Vec::new(), Vec::new(), Vec::new());
-            for e in edges {
-                let (lp, rp) = if l_rels.contains(&e.a_rel) && r_rels.contains(&e.b_rel) {
-                    ((e.a_rel, e.a_col), (e.b_rel, e.b_col))
-                } else if l_rels.contains(&e.b_rel) && r_rels.contains(&e.a_rel) {
-                    ((e.b_rel, e.b_col), (e.a_rel, e.a_col))
-                } else {
-                    continue;
-                };
-                if let (Some(lk), Some(rk)) = (
-                    l_map.iter().position(|&p| p == lp),
-                    r_map.iter().position(|&p| p == rp),
-                ) && !lk_vec
-                    .iter()
-                    .zip(&rk_vec)
-                    .any(|(&a, &b)| a == lk && b == rk)
-                {
-                    lk_vec.push(lk);
-                    rk_vec.push(rk);
-                    neq_vec.push(e.null_eq);
+    fn rec(
+        plan: &mut PlanArena,
+        tree: &JoinTree,
+        leaves: &[JoinGraphLeaf],
+        edges: &[JoinGraphEdge],
+        dialect: EvalDialect,
+        marks: &mut [u32],
+        epoch: &mut u32,
+    ) -> (PlanId, Vec<(usize, usize)>) {
+        match tree {
+            JoinTree::Leaf(idx) => {
+                let l = &leaves[*idx];
+                (l.plan_id, (0..l.n_cols).map(|c| (*idx, c)).collect())
+            }
+            JoinTree::Join { left, right } => {
+                let (l_id, mut l_map) = rec(plan, left, leaves, edges, dialect, marks, epoch);
+                let (r_id, r_map) = rec(plan, right, leaves, edges, dialect, marks, epoch);
+                *epoch = epoch.wrapping_add(2);
+                if *epoch < 2 {
+                    marks.fill(0);
+                    *epoch = 2;
                 }
+                let (l_tag, r_tag) = (*epoch - 1, *epoch);
+                for &(r, _) in &l_map {
+                    marks[r] = l_tag;
+                }
+                for &(r, _) in &r_map {
+                    marks[r] = r_tag;
+                }
+                let (mut lk_vec, mut rk_vec, mut neq_vec) = (Vec::new(), Vec::new(), Vec::new());
+                for e in edges {
+                    let (lp, rp) = if marks[e.a_rel] == l_tag && marks[e.b_rel] == r_tag {
+                        ((e.a_rel, e.a_col), (e.b_rel, e.b_col))
+                    } else if marks[e.b_rel] == l_tag && marks[e.a_rel] == r_tag {
+                        ((e.b_rel, e.b_col), (e.a_rel, e.a_col))
+                    } else {
+                        continue;
+                    };
+                    if let (Some(lk), Some(rk)) = (
+                        l_map.iter().position(|&p| p == lp),
+                        r_map.iter().position(|&p| p == rp),
+                    ) && !lk_vec
+                        .iter()
+                        .zip(&rk_vec)
+                        .any(|(&a, &b)| a == lk && b == rk)
+                    {
+                        lk_vec.push(lk);
+                        rk_vec.push(rk);
+                        neq_vec.push(e.null_eq);
+                    }
+                }
+                let mut spec = JoinSpec::new(JoinKind::Inner, lk_vec, rk_vec).with_dialect(dialect);
+                if neq_vec.iter().any(|&b| b) {
+                    spec = spec.with_null_eq(neq_vec);
+                }
+                let ln = plan.node(l_id).cloned().unwrap();
+                let rn = plan.node(r_id).cloned().unwrap();
+                let (s, nm) = PlanArena::join_output_meta(
+                    JoinKind::Inner,
+                    &ln.output_schema,
+                    &ln.output_names,
+                    &rn.output_schema,
+                    &rn.output_names,
+                );
+                let jid = plan.add_named_node(
+                    dialect,
+                    PlanOp::HashJoin {
+                        left: l_id,
+                        right: r_id,
+                        spec,
+                    },
+                    s,
+                    nm,
+                );
+                l_map.extend(r_map);
+                (jid, l_map)
             }
-            let mut spec = JoinSpec::new(JoinKind::Inner, lk_vec, rk_vec).with_dialect(dialect);
-            if neq_vec.iter().any(|&b| b) {
-                spec = spec.with_null_eq(neq_vec);
-            }
-            let ln = plan.node(l_id).cloned().unwrap();
-            let rn = plan.node(r_id).cloned().unwrap();
-            let (s, nm) = PlanArena::join_output_meta(
-                JoinKind::Inner,
-                &ln.output_schema,
-                &ln.output_names,
-                &rn.output_schema,
-                &rn.output_names,
-            );
-            let jid = plan.add_named_node(
-                dialect,
-                PlanOp::HashJoin {
-                    left: l_id,
-                    right: r_id,
-                    spec,
-                },
-                s,
-                nm,
-            );
-            l_map.extend(r_map);
-            (jid, l_map)
         }
     }
+    let mut marks = alloc::vec![0u32; leaves.len()];
+    let mut epoch = 0u32;
+    rec(plan, tree, leaves, edges, dialect, &mut marks, &mut epoch)
 }
 
 fn reorder_joins_dphyp(
@@ -3242,6 +3283,43 @@ fn embed_pred_op_safe(op: &PredicateOp) -> bool {
     }
 }
 
+fn resolve_embed_source_path(
+    ek: &EmbedKind,
+    out_names: &[String],
+    unpacked: bool,
+    ec: usize,
+    ep: &[String],
+) -> Option<EmbedPath> {
+    let join_path = |prefix: &[String], tail: &[String]| {
+        let mut v = Vec::with_capacity(prefix.len() + tail.len());
+        v.extend_from_slice(prefix);
+        v.extend_from_slice(tail);
+        v
+    };
+    match ek {
+        EmbedKind::Id if unpacked => {
+            let k = out_names.get(ec).filter(|n| !n.is_empty())?;
+            let mut v = Vec::with_capacity(1 + ep.len());
+            v.push(k.clone());
+            v.extend_from_slice(ep);
+            Some(v)
+        }
+        EmbedKind::Id if !ep.is_empty() => Some(ep.to_vec()),
+        EmbedKind::Field(p) if ec == 0 => Some(join_path(p, ep)),
+        EmbedKind::Obj(fs) if unpacked => {
+            let k = out_names.get(ec).filter(|n| !n.is_empty())?;
+            let (_, src) = fs.iter().find(|(a, _)| a == k)?;
+            Some(join_path(src, ep))
+        }
+        EmbedKind::Obj(fs) if ec == 0 => {
+            let k = ep.first()?;
+            let (_, src) = fs.iter().find(|(a, _)| a == k)?;
+            Some(join_path(src, &ep[1..]))
+        }
+        _ => None,
+    }
+}
+
 fn optimize_embed(
     plan: &mut PlanArena,
     eid: PlanId,
@@ -3339,37 +3417,9 @@ fn optimize_embed(
     whole |= pmap.is_none();
 
     for (ec, ep, op) in preds {
-        let mut full = match &ek {
-            EmbedKind::Id if unpacked => {
-                let Some(k) = en.output_names.get(ec).filter(|n| !n.is_empty()) else {
-                    continue;
-                };
-                let mut v = Vec::with_capacity(1 + ep.len());
-                v.push(k.clone());
-                v.extend(ep);
-                v
-            }
-            EmbedKind::Id if !ep.is_empty() => ep,
-            EmbedKind::Field(p) if ec == 0 => [p.as_slice(), &ep].concat(),
-            EmbedKind::Obj(fs) if unpacked => {
-                let Some(k) = en.output_names.get(ec).filter(|n| !n.is_empty()) else {
-                    continue;
-                };
-                let Some((_, src)) = fs.iter().find(|(a, _)| a == k) else {
-                    continue;
-                };
-                [src.as_slice(), ep.as_slice()].concat()
-            }
-            EmbedKind::Obj(fs) if ec == 0 => {
-                let Some(k) = ep.first() else {
-                    continue;
-                };
-                let Some((_, src)) = fs.iter().find(|(a, _)| a == k) else {
-                    continue;
-                };
-                [src.as_slice(), &ep[1..]].concat()
-            }
-            _ => continue,
+        let Some(mut full) = resolve_embed_source_path(&ek, &en.output_names, unpacked, ec, &ep)
+        else {
+            continue;
         };
         let (sc, rem) = if jp {
             (0, full)

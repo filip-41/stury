@@ -79,7 +79,7 @@ pub(crate) enum RunExit {
     BrokenPipe,
 }
 
-pub(crate) fn write_stdout_str(s: &str) -> RunExit {
+fn write_stdout_str(s: &str) -> RunExit {
     let mut out = stdio::stdout().lock();
     match out.write_all(s.as_bytes()).and_then(|()| out.flush()) {
         Ok(()) => RunExit::Code(EXIT_OK),
@@ -109,9 +109,6 @@ fn run_query(o: &CliOptions, cfg: Option<&config::ProjectConfig>) -> input::Res 
         return follow::run_follow(o);
         #[cfg(target_family = "wasm")]
         return Err(wasm_unsupported("--follow / --every"));
-    }
-    if o.in_place || o.check {
-        return run_edit_dispatch(o, cfg);
     }
     if o.each && !o.files.is_empty() {
         let mut worst = EXIT_OK;
@@ -235,7 +232,6 @@ pub(crate) fn run() -> RunExit {
             }
         }
         Subcommand::Edit => run_edit_dispatch(&opts, cfg.as_ref()),
-        Subcommand::Patch => edit::run_patch(&opts, cfg.as_ref()),
         Subcommand::Rewrite => rewrite::run_rewrite(&opts),
         Subcommand::Fmt => subcmd::run_fmt(&opts, cfg.as_ref()),
         Subcommand::Diff => subcmd::run_diff(&opts),

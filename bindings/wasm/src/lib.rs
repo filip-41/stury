@@ -1,6 +1,6 @@
 //! Zero-WASI `wasm32-unknown-unknown` bindings for `stury` (`no_std + alloc`).
 //!
-//! Exposes core operations (`sniff`, `validate`, `format`, `convert`, `query`, `diff`, `merge`,
+//! Exposes core operations (`sniff`, `validate`, `convert`, `query`, `diff`, `merge`,
 //! `outline`, `schema`) and compiled handles (`CompiledQuery`, `CompiledSchema`) with explicit
 //! buffer caps and JSON-string responses (no `serde` or `serde-wasm-bindgen`).
 
@@ -20,7 +20,7 @@ use stury::host::{InlineExecutor, NeverCancel};
 use stury::lang::jq::DEFAULT_MAX_JQ_DEPTH;
 use stury::model::columnar::ScalarValue;
 use stury::model::format::{CapFlags, FormatId};
-use stury::model::write::{WriteOptions, format_scalar_json, push_json_escaped_str};
+use stury::model::write::{WriteOptions, format_scalar_json, write_quoted_escaped_str_sink};
 use stury::ops::diff::{ConflictStrategy, MergeOptions, MergeResult, merge_cst};
 use stury::ops::outline::{OutlineOptions, PathStyle, outline_bytes};
 use stury::ops::query::QueryError;
@@ -28,12 +28,10 @@ use stury::ops::query::facade::{
     CompiledQuery as CoreCompiledQuery, QueryCompileOptions, QueryEvalOptions, QueryLang,
 };
 use stury::ops::schema::codegen::{CodegenOptions, CodegenTarget, emit as codegen_emit};
-use stury::ops::schema::driver::{
-    analyze_impact_with_subsumption, infer_bytes, load_schema_auto, validate_bytes,
-};
+use stury::ops::schema::driver::{infer_bytes, load_schema_auto, validate_bytes};
 use stury::ops::schema::{
     CompatMode, EmptyResolver, InferOptions, SchemaDoc, SchemaError, SchemaLoadOptions,
-    SubsumptionOptions, ValidateOptions, ValidateScratch,
+    SubsumptionOptions, ValidateOptions, ValidateScratch, analyze_impact,
 };
 use wasm_bindgen::prelude::*;
 
@@ -47,7 +45,7 @@ pub const MAX_CAP_BYTES: usize = 128 * 1024 * 1024;
 pub const DEFAULT_MAX_DEPTH: usize = 128;
 
 fn push_escaped_str(out: &mut String, s: &str) {
-    push_json_escaped_str(s, out);
+    write_quoted_escaped_str_sink(s.as_bytes(), b'"', false, out);
 }
 
 fn err_json(code: &str, msg: &str) -> JsValue {
@@ -111,19 +109,19 @@ fn parse_format(name: &str) -> Result<FormatId, JsValue> {
 }
 
 fn resolve_format_or_sniff(input: &[u8], format: &str) -> Result<FormatId, JsValue> {
-    if format.is_empty() || format.eq_ignore_ascii_case("auto") {
+    if format.eq_ignore_ascii_case("auto") {
         Ok(stury::sniff(input).format.unwrap_or(FormatId::Json))
     } else {
         parse_format(format)
     }
 }
 
-fn build_write_opts(indent: i8, compact: bool, sort_keys: bool) -> WriteOptions {
+fn build_write_opts(indent: u8, sort_keys: bool) -> WriteOptions {
     let mut opts = WriteOptions::default();
-    if compact || indent == 0 {
+    if indent == 0 {
         opts.compact = true;
-    } else if indent > 0 {
-        opts.indent = indent.clamp(1, 8) as u8;
+    } else {
+        opts.indent = indent.clamp(1, 8);
     }
     opts.sort_keys = sort_keys;
     opts
@@ -178,8 +176,16 @@ fn encode_scalars(
     }
     if to_fmt == FormatId::Json {
         if !wo.compact && values.len() == 1 {
-            let formatted =
-                stury::format(&buf, FormatId::Json, &wo).map_err(|e| map_stury_err(&e))?;
+            let (formatted, _) = stury::convert(
+                &buf,
+                FormatId::Json,
+                FormatId::Json,
+                None,
+                &wo,
+                &InlineExecutor,
+                &NeverCancel,
+            )
+            .map_err(|e| map_stury_err(&e))?;
             check_output_cap(&formatted, max_output)?;
             return Ok(formatted);
         }
@@ -197,7 +203,16 @@ fn encode_scalars(
         buf.push(b'\n');
         FormatId::Ndjson
     };
-    let encoded = stury::convert(&buf, src_fmt, to_fmt, &wo).map_err(|e| map_stury_err(&e))?;
+    let (encoded, _) = stury::convert(
+        &buf,
+        src_fmt,
+        to_fmt,
+        None,
+        &wo,
+        &InlineExecutor,
+        &NeverCancel,
+    )
+    .map_err(|e| map_stury_err(&e))?;
     check_output_cap(&encoded, max_output)?;
     Ok(encoded)
 }
@@ -249,11 +264,7 @@ impl CompiledQuery {
     ) -> Result<Vec<u8>, JsValue> {
         check_input_cap(input, max_input_bytes)?;
         let from_fmt = resolve_format_or_sniff(input, from)?;
-        let to_fmt = if to.is_empty() {
-            FormatId::Json
-        } else {
-            parse_format(to)?
-        };
+        let to_fmt = parse_format(to)?;
         let mut eval_opts = QueryEvalOptions::default();
         eval_opts.max_depth = Some(resolve_depth(max_depth));
         eval_opts.max_output_bytes = Some(resolve_cap(max_output_bytes, DEFAULT_MAX_OUTPUT_BYTES));
@@ -275,10 +286,9 @@ pub struct CompiledSchema {
 }
 
 fn load_schema_doc(schema: &[u8], dialect: &str) -> Result<(SchemaDoc, bool), JsValue> {
-    let dialect_opt = (!dialect.trim().is_empty()).then_some(dialect);
     let (doc, resolved) = load_schema_auto(
         schema,
-        dialect_opt,
+        Some(dialect),
         None,
         &SchemaLoadOptions::default(),
         &EmptyResolver,
@@ -300,7 +310,7 @@ fn load_schema_doc(schema: &[u8], dialect: &str) -> Result<(SchemaDoc, bool), Js
 
 #[wasm_bindgen]
 impl CompiledSchema {
-    /// Compiles a schema document (`json`, `ddl`, `xsd`, or `dtd`).
+    /// Compiles a schema document (`auto`, `json-schema`, `sql-ddl`, `xsd`, or `dtd`).
     #[wasm_bindgen(constructor)]
     pub fn new(schema: &[u8], dialect: &str, max_input_bytes: usize) -> Result<Self, JsValue> {
         check_input_cap(schema, max_input_bytes)?;
@@ -361,75 +371,47 @@ pub fn sniff_json(input: &[u8]) -> String {
 pub fn validate(input: &[u8], format: &str, max_input_bytes: usize) -> Result<(), JsValue> {
     check_input_cap(input, max_input_bytes)?;
     let fmt = resolve_format_or_sniff(input, format)?;
-    stury::validate(input, fmt).map_err(|e| map_stury_err(&e))
-}
-
-fn transcode_bytes(
-    input: &[u8],
-    from: &str,
-    to: Option<&str>,
-    wo: WriteOptions,
-    caps: (usize, usize, usize),
-) -> Result<Vec<u8>, JsValue> {
-    check_input_cap(input, caps.0)?;
-    let from_fmt = resolve_format_or_sniff(input, from)?;
-    let to_fmt = match to {
-        Some(t) => parse_format(t)?,
-        None => from_fmt,
-    };
-    let mut ro = stury::ReadOptions::default();
-    ro.max_depth = Some(resolve_depth(caps.2));
-    let out = stury::convert_with_read_options(input, from_fmt, to_fmt, &ro, &wo)
-        .map_err(|e| map_stury_err(&e))?;
-    check_output_cap(&out, caps.1)?;
-    Ok(out)
-}
-
-/// Formats or pretty-prints `input` within `format` (`"auto"` to sniff).
-#[wasm_bindgen]
-#[allow(clippy::too_many_arguments)]
-pub fn format_bytes(
-    input: &[u8],
-    format: &str,
-    indent: i8,
-    compact: bool,
-    sort_keys: bool,
-    max_input_bytes: usize,
-    max_output_bytes: usize,
-    max_depth: usize,
-) -> Result<Vec<u8>, JsValue> {
-    let wo = build_write_opts(indent, compact, sort_keys);
-    transcode_bytes(
+    stury::validate(
         input,
-        format,
-        None,
-        wo,
-        (max_input_bytes, max_output_bytes, max_depth),
+        fmt,
+        &ReadOptions::default(),
+        &InlineExecutor,
+        &NeverCancel,
     )
+    .map_err(|e| map_stury_err(&e))
 }
 
-/// Converts `input` from `from` (`"auto"` to sniff) into `to`.
+/// Converts (or formats when `from == to`) `input` from `from` (`"auto"` to sniff) into `to`.
 #[wasm_bindgen]
 #[allow(clippy::too_many_arguments)]
 pub fn convert_bytes(
     input: &[u8],
     from: &str,
     to: &str,
-    indent: i8,
-    compact: bool,
+    indent: u8,
     sort_keys: bool,
     max_input_bytes: usize,
     max_output_bytes: usize,
     max_depth: usize,
 ) -> Result<Vec<u8>, JsValue> {
-    let wo = build_write_opts(indent, compact, sort_keys);
-    transcode_bytes(
+    check_input_cap(input, max_input_bytes)?;
+    let from_fmt = resolve_format_or_sniff(input, from)?;
+    let to_fmt = parse_format(to)?;
+    let mut ro = stury::ReadOptions::default();
+    ro.max_depth = Some(resolve_depth(max_depth));
+    let wo = build_write_opts(indent, sort_keys);
+    let (out, _) = stury::convert(
         input,
-        from,
-        Some(to),
-        wo,
-        (max_input_bytes, max_output_bytes, max_depth),
+        from_fmt,
+        to_fmt,
+        Some(&ro),
+        &wo,
+        &InlineExecutor,
+        &NeverCancel,
     )
+    .map_err(|e| map_stury_err(&e))?;
+    check_output_cap(&out, max_output_bytes)?;
+    Ok(out)
 }
 
 /// Runs a one-shot query (`jq`, `sq`, or `sql`) against `input`.
@@ -500,16 +482,12 @@ pub fn merge_bytes(
     check_input_cap(ours, max_input_bytes)?;
     check_input_cap(theirs, max_input_bytes)?;
     let fmt = resolve_format_or_sniff(ours, format)?;
-    let strat = if strategy.is_empty() {
-        ConflictStrategy::Fail
-    } else {
-        ConflictStrategy::from_name(strategy).ok_or_else(|| {
-            err_json(
-                "usage",
-                &format!("unknown merge strategy '{}'", strategy.to_ascii_lowercase()),
-            )
-        })?
-    };
+    let strat = ConflictStrategy::from_name(strategy).ok_or_else(|| {
+        err_json(
+            "usage",
+            &format!("unknown merge strategy '{}'", strategy.to_ascii_lowercase()),
+        )
+    })?;
     let opts = MergeOptions {
         strategy: strat,
         max_depth: resolve_depth(max_depth),
@@ -559,11 +537,8 @@ pub fn outline_bytes_json(
 ) -> Result<String, JsValue> {
     check_input_cap(input, max_input_bytes)?;
     let fmt = resolve_format_or_sniff(input, format)?;
-    let ps = match path_style {
-        "" => PathStyle::Jq,
-        other => PathStyle::from_name(other)
-            .ok_or_else(|| err_json("usage", &format!("unknown path style '{other}'")))?,
-    };
+    let ps = PathStyle::from_name(path_style)
+        .ok_or_else(|| err_json("usage", &format!("unknown path style '{path_style}'")))?;
     let eff_depth = resolve_depth(max_depth);
     let mut opts = OutlineOptions {
         path_style: ps,
@@ -578,7 +553,7 @@ pub fn outline_bytes_json(
     ro.max_depth = Some(eff_depth);
     let rep =
         outline_bytes(input, fmt, &ro, &opts).map_err(|e| err_json("runtime", &e.to_string()))?;
-    let rendered = rep.render(&opts);
+    let rendered = rep.render_with_meta(&opts).0;
     check_output_cap(rendered.as_bytes(), max_output_bytes)?;
     Ok(rendered)
 }
@@ -665,22 +640,17 @@ pub fn schema_diff_json(
     check_input_cap(new_schema, max_input_bytes)?;
     let (old_doc, _) = load_schema_doc(old_schema, dialect)?;
     let (new_doc, _) = load_schema_doc(new_schema, dialect)?;
-    let compat = if mode.is_empty() {
-        CompatMode::Backward
-    } else {
-        CompatMode::from_name(mode).ok_or_else(|| {
-            err_json(
-                "usage",
-                &format!(
-                    "unknown compat mode '{}' (expected backward, forward, or full)",
-                    mode.to_ascii_lowercase()
-                ),
-            )
-        })?
-    };
-    let rep =
-        analyze_impact_with_subsumption(&old_doc, &new_doc, compat, &SubsumptionOptions::default());
-    Ok(rep.report.to_json_string(None))
+    let compat = CompatMode::from_name(mode).ok_or_else(|| {
+        err_json(
+            "usage",
+            &format!(
+                "unknown compat mode '{}' (expected backward, forward, or full)",
+                mode.to_ascii_lowercase()
+            ),
+        )
+    })?;
+    let rep = analyze_impact(&old_doc, &new_doc, compat, &SubsumptionOptions::default());
+    Ok(rep.to_json_string(None))
 }
 
 #[cfg(test)]
@@ -741,16 +711,17 @@ mod tests {
     #[test]
     fn load_schema_doc_accepts_bom_prefixed_json_and_ddl() {
         assert!(load_schema_doc(b"\xEF\xBB\xBF{\"type\":\"object\"}", "auto").is_ok());
-        assert!(load_schema_doc(b"\xEF\xBB\xBF{\"type\":\"object\"}", "json").is_ok());
+        assert!(load_schema_doc(b"\xEF\xBB\xBF{\"type\":\"object\"}", "json-schema").is_ok());
         assert!(load_schema_doc(b"\xEF\xBB\xBFCREATE TABLE t (a INT);", "auto").is_ok());
-        assert!(load_schema_doc(b"\xEF\xBB\xBFCREATE TABLE t (a INT);", "ddl").is_ok());
+        assert!(load_schema_doc(b"\xEF\xBB\xBFCREATE TABLE t (a INT);", "sql-ddl").is_ok());
     }
 
     #[test]
     fn schema_diff_json_emits_canonical_snake_case_and_witness() {
         let old_s = br#"{"type":"object","properties":{"id":{"type":"integer"}}}"#;
         let new_s = br#"{"type":"object","required":["id"],"properties":{"id":{"type":"string"}}}"#;
-        let json = super::schema_diff_json(old_s, new_s, "backward", "json", 1024 * 1024).unwrap();
+        let json =
+            super::schema_diff_json(old_s, new_s, "backward", "json-schema", 1024 * 1024).unwrap();
         assert!(json.contains(r#""mode":"backward""#), "{json}");
         assert!(json.contains(r#""verdict":"breaking""#), "{json}");
         assert!(json.contains(r#""requires_data_scan":"#), "{json}");

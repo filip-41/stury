@@ -352,16 +352,21 @@ fn regex_for_each_matching_line_differential_parity_and_early_break() {
 #[test]
 fn peg_static_safety_rejects_left_recursion_and_nullable_loops() {
     // Direct left recursion.
-    let err = peg::compile("expr <- expr '+' '1' / '1'").unwrap_err();
+    let err =
+        peg::compile("expr <- expr '+' '1' / '1'", &PegCompileOptions::default()).unwrap_err();
     assert_eq!(err.kind, CompileErrorKind::Semantic);
     assert!(err.message.contains("left-recursive"));
 
     // Mutual left recursion.
-    let err = peg::compile("a <- b 'x'; b <- a 'y' / 'z'").unwrap_err();
+    let err = peg::compile(
+        "a <- b 'x'; b <- a 'y' / 'z'",
+        &PegCompileOptions::default(),
+    )
+    .unwrap_err();
     assert_eq!(err.kind, CompileErrorKind::Semantic);
 
     // Hidden left recursion behind nullable prefix.
-    let err = peg::compile("a <- 'x'? a 'y' / 'z'").unwrap_err();
+    let err = peg::compile("a <- 'x'? a 'y' / 'z'", &PegCompileOptions::default()).unwrap_err();
     assert_eq!(err.kind, CompileErrorKind::Semantic);
 
     // Nullable repetition bodies: `('x'?)*`, `('a'*)+`, `('x'?){2,}`, `(opt)+`.
@@ -373,7 +378,7 @@ fn peg_static_safety_rejects_left_recursion_and_nullable_loops() {
         "a <- (&'x')*",
         "a <- (!'x')+",
     ] {
-        let err = peg::compile(bad).unwrap_err();
+        let err = peg::compile(bad, &PegCompileOptions::default()).unwrap_err();
         assert_eq!(
             err.kind,
             CompileErrorKind::Semantic,
@@ -383,14 +388,23 @@ fn peg_static_safety_rejects_left_recursion_and_nullable_loops() {
 
     // Undefined rule, duplicate rule, empty grammar.
     assert_eq!(
-        peg::compile("a <- missing_rule").unwrap_err().kind,
+        peg::compile("a <- missing_rule", &PegCompileOptions::default())
+            .unwrap_err()
+            .kind,
         CompileErrorKind::Semantic
     );
     assert_eq!(
-        peg::compile("a <- 'x'; a <- 'y'").unwrap_err().kind,
+        peg::compile("a <- 'x'; a <- 'y'", &PegCompileOptions::default())
+            .unwrap_err()
+            .kind,
         CompileErrorKind::Semantic
     );
-    assert_eq!(peg::compile("").unwrap_err().kind, CompileErrorKind::Syntax);
+    assert_eq!(
+        peg::compile("", &PegCompileOptions::default())
+            .unwrap_err()
+            .kind,
+        CompileErrorKind::Syntax
+    );
 }
 
 #[test]
@@ -401,6 +415,7 @@ fn peg_syntax_typed_captures_partial_and_rule_override() {
         ident := [a-z_][a-z0-9_]*
         num := [0-9]+ :int
     "#,
+        &PegCompileOptions::default(),
     )
     .expect("compile pair grammar");
     let eng = PegEngine::new(prog).unwrap();
@@ -408,7 +423,13 @@ fn peg_syntax_typed_captures_partial_and_rule_override() {
 
     // Full match -> TreeTape with exact spans + typed Int node!
     let res = eng
-        .parse_to_tape(b"port=8080", false, &PegLimits::default(), &mut scratch)
+        .parse_to_tape(
+            b"port=8080",
+            None,
+            false,
+            &PegLimits::default(),
+            &mut scratch,
+        )
         .expect("parse pair");
     assert_eq!(res.end_pos, 9);
     let nodes = res.tape.nodes();
@@ -443,6 +464,7 @@ fn peg_syntax_typed_captures_partial_and_rule_override() {
     let partial = eng
         .parse_to_tape(
             b"port=9000 trailing",
+            None,
             true,
             &PegLimits::default(),
             &mut scratch,
@@ -453,7 +475,13 @@ fn peg_syntax_typed_captures_partial_and_rule_override() {
 
     // Rule override (`rule: 'num'`).
     let m = eng
-        .parse_with_rule(b"42", "num", false, &PegLimits::default(), &mut scratch)
+        .parse(
+            b"42",
+            Some("num"),
+            false,
+            &PegLimits::default(),
+            &mut scratch,
+        )
         .expect("parse num rule");
     assert_eq!(m.end_pos, 2);
 
@@ -476,12 +504,13 @@ fn peg_nginx_block_provenance_spans_line_col() {
         ident     := [a-zA-Z_][a-zA-Z0-9_-]*
         arg       := [^\s;{}#"]+
     "#,
+        &PegCompileOptions::default(),
     )
     .expect("compile nginx grammar");
     let eng = PegEngine::new(prog).unwrap();
     let mut scratch = PegScratch::new();
     let res = eng
-        .parse_to_tape(conf, false, &PegLimits::default(), &mut scratch)
+        .parse_to_tape(conf, None, false, &PegLimits::default(), &mut scratch)
         .expect("parse nginx config");
 
     // Verify `proxy_pass` and `http://insecure` appear with exact line/col/byte offsets.
@@ -541,6 +570,7 @@ fn peg_auto_ll1_cuts_explicit_cuts_and_2phase_diagnostics() {
         stmt <- 'GET' ' ' path / 'POST' ' ' path / 'DELETE' ' ' path
         path := '/' [a-z0-9/]+
     "#,
+        &PegCompileOptions::default(),
     )
     .unwrap();
     assert!(
@@ -558,7 +588,13 @@ fn peg_auto_ll1_cuts_explicit_cuts_and_2phase_diagnostics() {
 
     // Failure after committed prefix reports exact offset/line/col/rule/expected tokens.
     let err = eng
-        .parse(b"POST bad", false, &PegLimits::default(), &mut scratch)
+        .parse(
+            b"POST bad",
+            None,
+            false,
+            &PegLimits::default(),
+            &mut scratch,
+        )
         .unwrap_err();
     let PegError::NoMatch(fail) = err else {
         panic!("expected NoMatch, got {err:?}");
@@ -574,12 +610,16 @@ fn peg_auto_ll1_cuts_explicit_cuts_and_2phase_diagnostics() {
     );
 
     // 2. Explicit local cut `^` prevents backtracking to fallback alternative.
-    let cut_prog = peg::compile("r <- 'let' ^ ' ' [a-z]+ / 'let' [0-9]+").unwrap();
+    let cut_prog = peg::compile(
+        "r <- 'let' ^ ' ' [a-z]+ / 'let' [0-9]+",
+        &PegCompileOptions::default(),
+    )
+    .unwrap();
     let cut_eng = PegEngine::new(cut_prog).unwrap();
     assert!(cut_eng.matches(b"let foo", &mut scratch));
     // Because `^` committed after `'let'`, input `"let123"` MUST fail rather than backtracking!
     let err = cut_eng
-        .parse(b"let123", false, &PegLimits::default(), &mut scratch)
+        .parse(b"let123", None, false, &PegLimits::default(), &mut scratch)
         .unwrap_err();
     let PegError::NoMatch(fail) = err else {
         panic!("expected NoMatch after cut");
@@ -594,11 +634,18 @@ fn peg_auto_ll1_cuts_explicit_cuts_and_2phase_diagnostics() {
         line <- [a-z]+ '=' num
         num := [0-9]+ :int
     "#,
+        &PegCompileOptions::default(),
     )
     .unwrap();
     let ml_eng = PegEngine::new(ml_prog).unwrap();
     let err = ml_eng
-        .parse(b"a=1\nb=xyz", false, &PegLimits::default(), &mut scratch)
+        .parse(
+            b"a=1\nb=xyz",
+            None,
+            false,
+            &PegLimits::default(),
+            &mut scratch,
+        )
         .unwrap_err();
     let PegError::NoMatch(fail) = err else {
         panic!("expected NoMatch");
@@ -618,6 +665,7 @@ fn peg_packrat_sliding_window_linear_time_and_fixed_256kib_cap() {
         s <- a '!' / a '?'
         a <- '(' a ')' / 'x' a 'x' / 'x'
     "#,
+        &PegCompileOptions::default(),
     )
     .unwrap();
     assert!(prog.memo_count >= 1, "shared choice rule must be memoized");
@@ -636,7 +684,13 @@ fn peg_packrat_sliding_window_linear_time_and_fixed_256kib_cap() {
 
     let start = Instant::now();
     let m = eng
-        .parse(input.as_bytes(), false, &PegLimits::default(), &mut scratch)
+        .parse(
+            input.as_bytes(),
+            None,
+            false,
+            &PegLimits::default(),
+            &mut scratch,
+        )
         .expect("Packrat must parse pathological grammar in linear time");
     assert_eq!(m.end_pos, input.len());
     assert!(
@@ -655,6 +709,7 @@ fn peg_packrat_sliding_window_linear_time_and_fixed_256kib_cap() {
         s <- (tok '!')+ / (tok '?')+
         tok := [a-z]+
     "#,
+        &PegCompileOptions::default(),
     )
     .unwrap();
     let big_eng = PegEngine::new(big_prog).unwrap();
@@ -664,7 +719,7 @@ fn peg_packrat_sliding_window_linear_time_and_fixed_256kib_cap() {
     }
     assert!(big_in.len() > 16_384);
     let m2 = big_eng
-        .parse(&big_in, false, &PegLimits::default(), &mut scratch)
+        .parse(&big_in, None, false, &PegLimits::default(), &mut scratch)
         .expect("parse >16 KiB with ring-window Packrat");
     assert_eq!(m2.end_pos, big_in.len());
     assert_eq!(scratch.packrat_allocated_bytes(), PACKRAT_TABLE_BYTES);
@@ -678,6 +733,7 @@ fn peg_grok_and_typed_captures_into_vector_batch_and_morsel_source() {
         r#"
         log <- %{TIMESTAMP_ISO8601:ts:timestamp} ' ' (?<ok:bool> 'true' / 'false') ' ' %{IPV4:ip} ' ' %{INT:status:int} ' ' (?<lat:float> /[0-9]+\.[0-9]+/) ' ' (?<day:date> /[0-9]{4}-[0-9]{2}-[0-9]{2}/) ' ' (?<msg> [^\n]+)
     "#,
+        &PegCompileOptions::default(),
     )
     .expect("compile structured log PEG");
     let eng = Arc::new(PegEngine::new(prog).unwrap());
@@ -784,7 +840,7 @@ fn peg_grok_and_typed_captures_into_vector_batch_and_morsel_source() {
     copts
         .custom_grok
         .insert(String::from("TAG"), String::from(r"[A-Z]{3}[0-9]{2}"));
-    let cp = peg::compile_with_options("r <- %{TAG:code}", &copts).unwrap();
+    let cp = peg::compile("r <- %{TAG:code}", &copts).unwrap();
     let ce = PegEngine::new(cp).unwrap();
     assert!(ce.matches(b"ABC42", &mut scratch));
     assert!(!ce.matches(b"abc42", &mut scratch));
@@ -799,6 +855,7 @@ fn peg_optional_nulls_predicates_unicode_and_repeats() {
         r#"
         row <- { tag = 'v1', key: [a-z]{2,4}, ('=' val: [0-9]+ :int)?, &[;!] ';' }
     "#,
+        &PegCompileOptions::default(),
     )
     .unwrap();
     let eng = PegEngine::new(prog).unwrap();
@@ -824,12 +881,14 @@ fn peg_optional_nulls_predicates_unicode_and_repeats() {
         r#"
         r <- 'hi' ~ ' ' word: [\u{00C0}-\u{00FF}a-z]+ ' ' ~r/ok/i
     "#,
+        &PegCompileOptions::default(),
     )
     .unwrap();
     let ueng = PegEngine::new(uprog).unwrap();
     let res = ueng
         .parse_to_tape(
             "hi café OK".as_bytes(),
+            None,
             false,
             &PegLimits::default(),
             &mut scratch,
@@ -941,7 +1000,9 @@ fn peg_cut_commit_choice_stack_balance() {
             None,
         ),
     ] {
-        let eng = PegEngine::new(peg::compile(grammar).expect(grammar)).unwrap();
+        let eng =
+            PegEngine::new(peg::compile(grammar, &PegCompileOptions::default()).expect(grammar))
+                .unwrap();
         assert!(
             eng.matches(good, &mut sc),
             "expected {grammar:?} to match {:?}",
@@ -974,9 +1035,14 @@ fn regex_scratch_owner_tracking_hybrid_and_captures() {
     assert_eq!(re2.find(&h2, &mut rs), Some((0, 20)));
     assert_eq!(re1.find(&h1, &mut rs), Some((0, 20)));
 
-    let peg_eng =
-        PegEngine::new(peg::compile(r"r <- ~r/[01]*1[01]{14}/ ' ' ~r/[ab]*b[ab]{14}/").unwrap())
-            .unwrap();
+    let peg_eng = PegEngine::new(
+        peg::compile(
+            r"r <- ~r/[01]*1[01]{14}/ ' ' ~r/[ab]*b[ab]{14}/",
+            &PegCompileOptions::default(),
+        )
+        .unwrap(),
+    )
+    .unwrap();
     let mut combined = Vec::new();
     combined.extend_from_slice(&h1[..20]);
     combined.push(b' ');
@@ -1038,17 +1104,25 @@ fn peg_caps_to_tape_well_formed_structures() {
         ("r <- { a: '' b: '' }", b"".as_slice()),
         ("r <- @[ a: '1' b: '2' ]", b"12".as_slice()),
     ] {
-        let eng = PegEngine::new(peg::compile(grammar).unwrap()).unwrap();
+        let eng =
+            PegEngine::new(peg::compile(grammar, &PegCompileOptions::default()).unwrap()).unwrap();
         let res = eng
-            .parse_to_tape(inp, false, &PegLimits::default(), &mut sc)
+            .parse_to_tape(inp, None, false, &PegLimits::default(), &mut sc)
             .unwrap_or_else(|e| panic!("failed {grammar:?}: {e}"));
         assert_tape_well_formed(&res.tape);
     }
 
     // Specifically verify nested captures inside a named capture do not leak as siblings.
-    let eng = PegEngine::new(peg::compile("r <- { a: (b: '1' ' ' c: '2') }").unwrap()).unwrap();
+    let eng = PegEngine::new(
+        peg::compile(
+            "r <- { a: (b: '1' ' ' c: '2') }",
+            &PegCompileOptions::default(),
+        )
+        .unwrap(),
+    )
+    .unwrap();
     let res = eng
-        .parse_to_tape(b"1 2", false, &PegLimits::default(), &mut sc)
+        .parse_to_tape(b"1 2", None, false, &PegLimits::default(), &mut sc)
         .unwrap();
     assert_eq!(res.tape.nodes()[0].kind(), Some(NodeKind::Object));
     assert_eq!(res.tape.container_len(0), Some(1));
@@ -1068,9 +1142,11 @@ fn peg_caps_to_tape_well_formed_structures() {
     );
 
     // Verify `a: { x: '1' }` wraps in Object, never Array.
-    let eng2 = PegEngine::new(peg::compile("r <- a: { x: '1' }").unwrap()).unwrap();
+    let eng2 =
+        PegEngine::new(peg::compile("r <- a: { x: '1' }", &PegCompileOptions::default()).unwrap())
+            .unwrap();
     let res2 = eng2
-        .parse_to_tape(b"1", false, &PegLimits::default(), &mut sc)
+        .parse_to_tape(b"1", None, false, &PegLimits::default(), &mut sc)
         .unwrap();
     assert_eq!(res2.tape.nodes()[0].kind(), Some(NodeKind::Object));
     assert_eq!(res2.tape.container_len(0), Some(1));
@@ -1079,7 +1155,7 @@ fn peg_caps_to_tape_well_formed_structures() {
 #[test]
 fn peg_deep_regex_nesting_returns_depth_error_without_overflow() {
     let deep = format!("r <- /{}/", "(".repeat(100_000));
-    let err = peg::compile(&deep).unwrap_err();
+    let err = peg::compile(&deep, &PegCompileOptions::default()).unwrap_err();
     assert_eq!(err.kind, CompileErrorKind::Depth);
 }
 
@@ -1122,7 +1198,7 @@ fn peg_regex_may_be_empty_and_skip_left_rec_accuracy() {
         r"r <- /\b{start}/+",
         r"r <- /\p{Lu}*/+",
     ] {
-        let err = peg::compile(bad).unwrap_err();
+        let err = peg::compile(bad, &PegCompileOptions::default()).unwrap_err();
         assert_eq!(
             err.kind,
             CompileErrorKind::Semantic,
@@ -1131,16 +1207,25 @@ fn peg_regex_may_be_empty_and_skip_left_rec_accuracy() {
     }
     let mut sc = PegScratch::new();
     for ok in ["r <- /(?<x>a)/+", "r <- /(?i:a)/+", "r <- /a{01}/+"] {
-        let eng = PegEngine::new(peg::compile(ok).expect(ok)).unwrap();
+        let eng =
+            PegEngine::new(peg::compile(ok, &PegCompileOptions::default()).expect(ok)).unwrap();
         assert!(eng.matches(b"aa", &mut sc));
     }
 
     // Indirect left recursion through `%skip`.
-    let err = peg::compile("%skip := ws; ws <- ' '? 'a'; r <- 'a' 'b'").unwrap_err();
+    let err = peg::compile(
+        "%skip := ws; ws <- ' '? 'a'; r <- 'a' 'b'",
+        &PegCompileOptions::default(),
+    )
+    .unwrap_err();
     assert_eq!(err.kind, CompileErrorKind::Semantic);
     assert!(err.message.contains("left-recursive"));
 
-    let err2 = peg::compile("%skip := ws; ws <- (' '?){2}; r <- 'a'").unwrap_err();
+    let err2 = peg::compile(
+        "%skip := ws; ws <- (' '?){2}; r <- 'a'",
+        &PegCompileOptions::default(),
+    )
+    .unwrap_err();
     assert_eq!(err2.kind, CompileErrorKind::Semantic);
 }
 
@@ -1148,9 +1233,16 @@ fn peg_regex_may_be_empty_and_skip_left_rec_accuracy() {
 fn peg_phase2_diagnostics_consistency_and_packrat_mismatch_linear_time() {
     let mut sc = PegScratch::new();
     // Phase-1 memo hit must not diverge from Phase-2 cut tracking.
-    let eng =
-        PegEngine::new(peg::compile("s <- a '!' / a '?'; a <- 'x' 'y' / 'z'").unwrap()).unwrap();
-    let Err(PegError::NoMatch(fail)) = eng.parse(b"xy.", false, &PegLimits::default(), &mut sc)
+    let eng = PegEngine::new(
+        peg::compile(
+            "s <- a '!' / a '?'; a <- 'x' 'y' / 'z'",
+            &PegCompileOptions::default(),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let Err(PegError::NoMatch(fail)) =
+        eng.parse(b"xy.", None, false, &PegLimits::default(), &mut sc)
     else {
         panic!("expected NoMatch");
     };
@@ -1163,15 +1255,23 @@ fn peg_phase2_diagnostics_consistency_and_packrat_mismatch_linear_time() {
 
     // 30-paren Packrat mismatch must stay linear in BOTH `matches()` and `parse()` (Phase-2 replay).
     let p_eng = PegEngine::new(
-        peg::compile("s <- a '!' / a '?'; a <- '(' a ')' / 'x' a 'x' / 'x'").unwrap(),
+        peg::compile(
+            "s <- a '!' / a '?'; a <- '(' a ')' / 'x' a 'x' / 'x'",
+            &PegCompileOptions::default(),
+        )
+        .unwrap(),
     )
     .unwrap();
     let bad_in = format!("{}x{}.", "(".repeat(30), ")".repeat(30));
     let start = Instant::now();
     assert!(!p_eng.matches(bad_in.as_bytes(), &mut sc));
-    let Err(PegError::NoMatch(pfail)) =
-        p_eng.parse(bad_in.as_bytes(), false, &PegLimits::default(), &mut sc)
-    else {
+    let Err(PegError::NoMatch(pfail)) = p_eng.parse(
+        bad_in.as_bytes(),
+        None,
+        false,
+        &PegLimits::default(),
+        &mut sc,
+    ) else {
         panic!("expected NoMatch");
     };
     assert!(
@@ -1190,44 +1290,62 @@ fn peg_phase2_diagnostics_consistency_and_packrat_mismatch_linear_time() {
 fn grok_capture_validation_in_lex_regex_escapes_and_phase2_limits() {
     // 1. Grok capture name validation blocks regex injection in `~peg`.
     for bad in ["%{INT:bad-name}", "%{INT:1abc}", "%{INT:a>.*(?P<x}"] {
-        assert!(peg::compile(&format!("r <- {bad}")).is_err());
+        assert!(peg::compile(&format!("r <- {bad}"), &PegCompileOptions::default()).is_err());
     }
 
     // 2. Named captures forbidden inside lexical `:=` rules (Grok and `(?<name>...)`).
     assert_eq!(
-        peg::compile("tok := %{INT:n}").unwrap_err().kind,
+        peg::compile("tok := %{INT:n}", &PegCompileOptions::default())
+            .unwrap_err()
+            .kind,
         CompileErrorKind::Semantic
     );
     assert_eq!(
-        peg::compile("tok := (?<n> [0-9]+)").unwrap_err().kind,
+        peg::compile("tok := (?<n> [0-9]+)", &PegCompileOptions::default())
+            .unwrap_err()
+            .kind,
         CompileErrorKind::Semantic
     );
-    assert!(peg::compile("tok := %{INT}").is_ok());
+    assert!(peg::compile("tok := %{INT}", &PegCompileOptions::default()).is_ok());
 
     // 3. `read_slash_regex` backslash handling: `/[a\\/]/` preserves literal `\` and `/`.
     let mut sc = PegScratch::new();
-    let re_eng = PegEngine::new(peg::compile(r"r <- /[a\\/]+/").unwrap()).unwrap();
+    let re_eng =
+        PegEngine::new(peg::compile(r"r <- /[a\\/]+/", &PegCompileOptions::default()).unwrap())
+            .unwrap();
     assert!(re_eng.matches(br"a\/", &mut sc));
-    let re_eng2 = PegEngine::new(peg::compile(r"r <- /a\/b/ ' ' ~r/c\\/").unwrap()).unwrap();
+    let re_eng2 = PegEngine::new(
+        peg::compile(r"r <- /a\/b/ ' ' ~r/c\\/", &PegCompileOptions::default()).unwrap(),
+    )
+    .unwrap();
     assert!(re_eng2.matches(br"a/b c\", &mut sc));
 
     // 4. `CloseContainer` enforces `max_captures`.
-    let obj_eng = PegEngine::new(peg::compile("r <- { a: '1' }").unwrap()).unwrap();
+    let obj_eng =
+        PegEngine::new(peg::compile("r <- { a: '1' }", &PegCompileOptions::default()).unwrap())
+            .unwrap();
     let tight = PegLimits {
         max_captures: 2,
         ..PegLimits::default()
     };
     assert!(matches!(
-        obj_eng.parse(b"1", false, &tight, &mut sc),
+        obj_eng.parse(b"1", None, false, &tight, &mut sc),
         Err(PegError::LimitExceeded(_))
     ));
 
     // 5. `#` comment between rule name and `<-` in `at_seq_end`.
-    let c_eng = PegEngine::new(peg::compile("a <- 'x'\nb # comment\n<- 'y'").unwrap()).unwrap();
+    let c_eng = PegEngine::new(
+        peg::compile(
+            "a <- 'x'\nb # comment\n<- 'y'",
+            &PegCompileOptions::default(),
+        )
+        .unwrap(),
+    )
+    .unwrap();
     assert!(c_eng.matches(b"x", &mut sc));
     assert!(
         c_eng
-            .parse_with_rule(b"y", "b", false, &PegLimits::default(), &mut sc)
+            .parse(b"y", Some("b"), false, &PegLimits::default(), &mut sc)
             .is_ok()
     );
 }
@@ -1266,14 +1384,20 @@ fn peg_shufti_skip_to_byte_and_linear_plan_edge_cases() {
     let mut sc = PegScratch::new();
 
     // 1. SIMD Shufti SimdSpan across short (<16B), 16B, 32B, 64B+, and non-ASCII stop boundaries.
-    let shufti_eng = PegEngine::new(peg::compile("r <- tok: [0-9a-zA-Z._/-]+ '!'").unwrap())
-        .expect("compile shufti grammar");
+    let shufti_eng = PegEngine::new(
+        peg::compile(
+            "r <- tok: [0-9a-zA-Z._/-]+ '!'",
+            &PegCompileOptions::default(),
+        )
+        .unwrap(),
+    )
+    .expect("compile shufti grammar");
     for len in [1usize, 7, 15, 16, 17, 31, 32, 33, 64, 95] {
         let mut s = "a0._/-Z9".repeat((len / 8) + 1);
         s.truncate(len);
         s.push('!');
         let m = shufti_eng
-            .parse(s.as_bytes(), false, &PegLimits::default(), &mut sc)
+            .parse(s.as_bytes(), None, false, &PegLimits::default(), &mut sc)
             .expect("shufti match");
         assert_eq!(m.end_pos, len + 1);
         assert_eq!(sc.captures()[0].lo, 0);
@@ -1287,13 +1411,14 @@ fn peg_shufti_skip_to_byte_and_linear_plan_edge_cases() {
     let skip_eng = PegEngine::new(
         peg::compile(
             "r <- a: [^ ]+ ' ' b: [^ \t]+ '\t' c: [^ \t\r]+ '\r' d: (!';' .)* ';' e: (![|!] .)* '|'",
+            &PegCompileOptions::default(),
         )
         .unwrap(),
     )
     .expect("compile skip grammar");
     let ascii_in = b"/api/v2/orders/12345678901234567890 mid_token_with_length\tcol3_tail\rloop_payload_exceeding_16_bytes;after_semi_long_payload|";
     let m = skip_eng
-        .parse(ascii_in, false, &PegLimits::default(), &mut sc)
+        .parse(ascii_in, None, false, &PegLimits::default(), &mut sc)
         .expect("ascii skip match");
     assert_eq!(m.end_pos, ascii_in.len());
     assert_eq!(sc.captures().len(), 5);
@@ -1313,7 +1438,8 @@ fn peg_shufti_skip_to_byte_and_linear_plan_edge_cases() {
     let log_gram = r#"
         line <- ip: [0-9.]+ ' [' ts: [0-9TZ:-]+ :timestamp '] ' path: [^ ]+ ' ' st: [0-9]+ :int ' ' lat: [0-9.]+ :float
     "#;
-    let log_eng = PegEngine::new(peg::compile(log_gram).unwrap()).unwrap();
+    let log_eng =
+        PegEngine::new(peg::compile(log_gram, &PegCompileOptions::default()).unwrap()).unwrap();
     let src = b"10.0.0.1 [2026-12-24T12:00:01Z] /ok/path 200 12.5\n\
                 malformed line\n\
                 10.0.0.2 [2026-12-24T12:00:02Z] /err/path 503 99.25\n";
@@ -1357,8 +1483,11 @@ fn peg_field_and_post_embeds_and_cut_regex_safety() {
 
     // 1. Field-level embed inside `{ ... }`
     let p_field = PegEngine::new(
-        peg::compile(r#"line <- { ts: [0-9-]+, ' ', user: [^\n]+ ~jq{ fromjson | .user.name } }"#)
-            .unwrap(),
+        peg::compile(
+            r#"line <- { ts: [0-9-]+, ' ', user: [^\n]+ ~jq{ fromjson | .user.name } }"#,
+            &PegCompileOptions::default(),
+        )
+        .unwrap(),
     )
     .unwrap();
     let out = eng
@@ -1384,6 +1513,7 @@ fn peg_field_and_post_embeds_and_cut_regex_safety() {
     let p_post = PegEngine::new(
         peg::compile(
             r#"line <- { ip: [0-9.]+, ' ', status: [0-9]+ :int } ~jq{ select(.status >= 500) }"#,
+            &PegCompileOptions::default(),
         )
         .unwrap(),
     )
@@ -1401,7 +1531,9 @@ fn peg_field_and_post_embeds_and_cut_regex_safety() {
     assert_eq!(err_row.len(), 1);
 
     // 3. Standalone ~jq{...} embed under PEG
-    let p_only = PegEngine::new(peg::compile("~jq{ ascii_upcase }").unwrap()).unwrap();
+    let p_only =
+        PegEngine::new(peg::compile("~jq{ ascii_upcase }", &PegCompileOptions::default()).unwrap())
+            .unwrap();
     assert_eq!(
         eng.eval_peg_bytes(&p_only, b"hello", &lim, &mut sc, true, None, None)
             .unwrap()
@@ -1410,16 +1542,25 @@ fn peg_field_and_post_embeds_and_cut_regex_safety() {
     );
 
     // 4. Format-tag guardrail rejected inside PEG
-    assert!(peg::compile("line <- [a-z]+ ~json{.}").is_err());
+    assert!(peg::compile("line <- [a-z]+ ~json{.}", &PegCompileOptions::default()).is_err());
 
     // 5. Local cut `~` (including before quantified rule `~b{1,3}`) and regex `~r/.../` still work
-    let p_cut = PegEngine::new(peg::compile(r"r <- 'hi' ~ ' ' ~r/ok/i").unwrap()).unwrap();
+    let p_cut = PegEngine::new(
+        peg::compile(r"r <- 'hi' ~ ' ' ~r/ok/i", &PegCompileOptions::default()).unwrap(),
+    )
+    .unwrap();
     assert!(p_cut.matches(b"hi OK", &mut sc));
-    let p_cut_rep = PegEngine::new(peg::compile("r <- 'a' ~b{1,3}\nb := 'x'").unwrap()).unwrap();
+    let p_cut_rep = PegEngine::new(
+        peg::compile("r <- 'a' ~b{1,3}\nb := 'x'", &PegCompileOptions::default()).unwrap(),
+    )
+    .unwrap();
     assert!(p_cut_rep.matches(b"axx", &mut sc));
 
     // 6. Constant-integer embeds `~jq{1}` / `~jq:scalar{1}` / `~jq#{1}#` are not misparsed as cuts
-    let p_const = PegEngine::new(peg::compile("r <- { v: [a-z]+ ~jq{1} }").unwrap()).unwrap();
+    let p_const = PegEngine::new(
+        peg::compile("r <- { v: [a-z]+ ~jq{1} }", &PegCompileOptions::default()).unwrap(),
+    )
+    .unwrap();
     let const_out = eng
         .eval_peg_bytes(&p_const, b"abc", &lim, &mut sc, true, None, None)
         .unwrap()
@@ -1427,9 +1568,18 @@ fn peg_field_and_post_embeds_and_cut_regex_safety() {
     assert_eq!(const_out.len(), 1);
 
     // 7. Identical embeds on the same field name in different alternatives are allowed
-    assert!(peg::compile("r <- { a: [0-9]+ ~jq{tonumber} } / { a: 'x' ~jq{tonumber} }").is_ok());
+    assert!(
+        peg::compile(
+            "r <- { a: [0-9]+ ~jq{tonumber} } / { a: 'x' ~jq{tonumber} }",
+            &PegCompileOptions::default()
+        )
+        .is_ok()
+    );
 
     // 8. Conflicting field-level embeds on the same field name fail at compile time
-    let conflict = peg::compile("r <- { x: [0-9]+ ~sq{ input }, ' ', x: [a-z]+ } / { x: [a-z]+ }");
+    let conflict = peg::compile(
+        "r <- { x: [0-9]+ ~sq{ input }, ' ', x: [a-z]+ } / { x: [a-z]+ }",
+        &PegCompileOptions::default(),
+    );
     assert!(conflict.is_err(), "conflicting field embeds must error");
 }

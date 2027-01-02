@@ -35,8 +35,8 @@ use stury::formats::json::{
 use stury::host::{InlineExecutor, NeverCancel, NoopClock, OwnedReadAt, ReadAt};
 use stury::ir::{
     ACC_STEP_BACKTRACK, AggOp, AggregateSpec, BinaryOp, BuiltinId, CmpMode, ColId, DialectConfig,
-    EvalDialect, ExprArena, Instr, JqProgram, LogicMode, LogicPlanes, Op, PlanArena, PlanOp,
-    ScanSourceId, SortKey, UnaryOp,
+    EvalDialect, ExprArena, Instr, JqBinOp, JqProgram, LogicMode, LogicPlanes, Op, PlanArena,
+    PlanOp, STEP_OPT, ScanSourceId, SortKey, UnaryOp,
 };
 use stury::model::SourceErrorKind;
 use stury::model::columnar::hash::{hash_col_row, hash_scalar};
@@ -105,7 +105,7 @@ fn pack_variant_col(
     let buffers = if pack.is_empty() {
         BufferBackingList::Empty
     } else {
-        BufferBackingList::One(BufferBacking::from_vec(pack))
+        BufferBackingList::One(BufferBacking::from_vec(pack, None).unwrap())
     };
     ColumnVector::new(
         LogicalType::Variant,
@@ -122,7 +122,7 @@ fn run_vm_one<'a>(
 ) -> Result<VectorBatch<'a>, EngineError> {
     let mut vm = VectorVmOperator::from_program(prog, store);
     vm.push_input(one_row_batch(vec![col_i64_valid(0)]), vec![input]);
-    Ok(vm.get_output()?.unwrap())
+    Ok(vm.get_output(None, None)?.unwrap())
 }
 
 fn run_vm_tape<'a>(
@@ -131,13 +131,13 @@ fn run_vm_tape<'a>(
     tape: &'a stury::model::TreeTape<'a>,
 ) -> (VectorBatch<'a>, bool) {
     let mut store = VmStore::new(src);
-    let tid = store.attach_tape(tape);
+    let tid = store.attach_tape(tape, None);
     let mut vm = VectorVmOperator::from_program(prog, store);
     vm.push_input(
         one_row_batch(vec![col_i64_valid(0)]),
         vec![ValueHandle::from_tree_node(tid, 0)],
     );
-    let out = vm.get_output().unwrap().unwrap();
+    let out = vm.get_output(None, None).unwrap().unwrap();
     (out, vm.store.arena.is_empty())
 }
 
@@ -153,7 +153,7 @@ fn run_vm_pipeline(
         .with_operator_factory(Arc::new(move || Box::new(VmPushOp::new(&p, input_col))))
         .with_sink(sink)
         .execute(
-            &BatchSliceSource::from_batches(batches),
+            &BatchSliceSource::new(batches, None),
             &InlineExecutor,
             &NeverCancel,
             &NoopClock,
@@ -616,6 +616,7 @@ fn parquet_variant_v1_round_trip_predicate_sort_hash_and_dead_buffer_compaction(
         std::slice::from_ref(&batch),
         &[SortKey::asc(0)],
         CmpMode::JqTotalOrder,
+        None,
         &InlineExecutor,
         &NeverCancel,
     )
@@ -647,7 +648,7 @@ fn parquet_variant_v1_round_trip_predicate_sort_hash_and_dead_buffer_compaction(
     )
     .unwrap();
     topk.push_batch(&batch).unwrap();
-    let top = topk.finish().unwrap();
+    let top = topk.finish(None).unwrap();
     assert_eq!(top[0].len(), 2);
     let ColumnData::Variant(top_vc) = &top[0].columns[0].data else {
         panic!("expected VariantColumn from TopK");
@@ -667,7 +668,7 @@ fn parquet_variant_v1_round_trip_predicate_sort_hash_and_dead_buffer_compaction(
     compacted.compact();
     assert_eq!(compacted.raw_len(), 2);
     assert!(
-        compacted.compact_dead_buffers(),
+        compacted.compact_dead_buffers(None),
         "dead padding + dropped rows must compact out of column buffers"
     );
     assert_eq!(
@@ -836,7 +837,7 @@ fn arc_dictionary_composition_and_lossless_vm_variant_output() {
     let mut vm_op = VectorVmOperator::from_program(&prog_id, store);
     let in_batch = VectorBatch::dense(vec![col_i64(vec![0, 1, 2, 3, 4, 5])], 6, 0);
     vm_op.push_input(in_batch, vec![h_date, h_ts, h_dec128, h_big, h_arr, h_obj]);
-    let out = vm_op.get_output().unwrap().unwrap();
+    let out = vm_op.get_output(None, None).unwrap().unwrap();
     let out_col = out.columns.last().unwrap();
     assert_eq!(
         out_col.slice_row_typed_scalar(0),
@@ -908,7 +909,8 @@ fn arc_dictionary_composition_and_lossless_vm_variant_output() {
     );
 
     // Zero-copy `VectorBatch <-> VmStore` string transfer via `register_batch_buffers` + `from_string_view`!
-    let backing = BufferBacking::from_vec(b"zero_copy_payload_longer_than_12_bytes".to_vec());
+    let backing =
+        BufferBacking::from_vec(b"zero_copy_payload_longer_than_12_bytes".to_vec(), None).unwrap();
     let sv_in = StringView::new_outline(backing.as_slice(), 0, 0);
     let mut st_zc = VmStore::new(b"");
     let remap = st_zc.register_batch_buffers(std::slice::from_ref(&backing));
@@ -927,7 +929,7 @@ fn arc_dictionary_composition_and_lossless_vm_variant_output() {
         0,
     );
     op_zc.push_input(zc_batch, vec![h_zc]);
-    let zc_out = op_zc.get_output().unwrap().unwrap();
+    let zc_out = op_zc.get_output(None, None).unwrap().unwrap();
     assert_eq!(
         zc_out.columns[1].slice_row_scalar(0),
         ScalarValue::Utf8(String::from("zero_copy_payload_longer_than_12_bytes"))
@@ -981,9 +983,9 @@ fn jqvm_multi_chunk_detach_including_consts_compaction_and_safety() {
     let prog_compact = JqProgram::new(
         vec![
             Instr::new(Op::LoadInput, 0),
-            Instr::new(Op::Iter, 0),
+            Instr::with_flags(Op::JqIter, STEP_OPT, 0, 0),
             Instr::new(Op::PushConst, 0),
-            Instr::new(Op::Add, 0),
+            Instr::with_flags(Op::BinOp, JqBinOp::Add as u8, 0, 0),
             Instr::new(Op::Ret, 0),
         ],
         vec![ScalarValue::Utf8(String::from(
@@ -1010,10 +1012,7 @@ fn jqvm_multi_chunk_detach_including_consts_compaction_and_safety() {
 
     let tight_pool = BudgetPool::new(256 * 1024, None);
     let mut res = tight_pool.register_default_reservation();
-    let b_first = op
-        .get_output_with_reservation(Some(&mut res))
-        .unwrap()
-        .unwrap();
+    let b_first = op.get_output(Some(&mut res), None).unwrap().unwrap();
     assert!(op.store.compactions_run >= 1);
     assert!(out_pool.used() > 0);
     assert_eq!(b_first.raw_len(), BATCH_SIZE);
@@ -1023,7 +1022,7 @@ fn jqvm_multi_chunk_detach_including_consts_compaction_and_safety() {
             "row0_payload_longer_than_12b_const_suffix_longer_than_12b"
         ))
     );
-    let b_second = op.get_output().unwrap().unwrap();
+    let b_second = op.get_output(None, None).unwrap().unwrap();
     assert_eq!(b_second.raw_len(), 3);
     assert_eq!(
         b_second.columns[1].slice_row_scalar(1),
@@ -1052,7 +1051,7 @@ fn jqvm_multi_chunk_detach_including_consts_compaction_and_safety() {
         vec![ValueHandle::NULL],
     );
     assert!(matches!(
-        op_inf.get_output(),
+        op_inf.get_output(None, None),
         Err(EngineError::InvalidPlan(_))
     ));
 
@@ -1077,7 +1076,7 @@ fn jqvm_multi_chunk_detach_including_consts_compaction_and_safety() {
             vec![
                 Instr::new(Op::LoadInput, 0),
                 Instr::new(Op::PushConst, 0),
-                Instr::new(Op::Gt, 0),
+                Instr::with_flags(Op::BinOp, JqBinOp::Gt as u8, 0, 0),
                 Instr::new(Op::Ret, 0),
             ],
             vec![ScalarValue::Float64(1.0)],
@@ -1106,7 +1105,7 @@ fn jqvm_multi_chunk_detach_including_consts_compaction_and_safety() {
         one_row_batch(vec![col_i64_valid(0)]),
         vec![ValueHandle::NULL],
     );
-    let res_b = op_b.get_output().unwrap().unwrap();
+    let res_b = op_b.get_output(None, None).unwrap().unwrap();
     assert_eq!(
         res_b.columns[1].slice_row_scalar(0),
         ScalarValue::Utf8(String::from("long_const_value_survives"))
@@ -1133,7 +1132,7 @@ fn columnar_project_outlier_capture_overflow_wide_trie_and_pending_decode() {
         vec![(&[][..], ColSpec::Int64)],
     ] {
         assert_eq!(
-            ProjectionPlan::compile(&bad_paths, Duplicates::Last, NumericDriftMode::Sql3vl)
+            ProjectionPlan::compile(&bad_paths, Duplicates::Last, NumericDriftMode::Sql3vl, None)
                 .unwrap_err()
                 .kind,
             SourceErrorKind::InvalidArgument
@@ -1143,7 +1142,8 @@ fn columnar_project_outlier_capture_overflow_wide_trie_and_pending_decode() {
         ProjectionPlan::compile(
             &[(&["a"], ColSpec::Int64)],
             Duplicates::Refuse,
-            NumericDriftMode::Sql3vl
+            NumericDriftMode::Sql3vl,
+            None,
         )
         .unwrap_err()
         .kind,
@@ -1155,6 +1155,7 @@ fn columnar_project_outlier_capture_overflow_wide_trie_and_pending_decode() {
         &[(&["n"], ColSpec::AdaptiveNumeric)],
         Duplicates::Last,
         NumericDriftMode::StrictExact,
+        None,
     )
     .unwrap();
     let chunk = concat!(
@@ -1206,6 +1207,7 @@ fn columnar_project_outlier_capture_overflow_wide_trie_and_pending_decode() {
         &[(&["n"], ColSpec::AdaptiveNumeric)],
         Duplicates::Last,
         NumericDriftMode::Sql3vl,
+        None,
     )
     .unwrap();
     let rec_huge = br#"{"n":1e500}"#;
@@ -1221,7 +1223,12 @@ fn columnar_project_outlier_capture_overflow_wide_trie_and_pending_decode() {
         Some(&chunk_huge),
         0,
     );
-    parse(rec_huge, &mut sink).unwrap();
+    parse(
+        rec_huge,
+        &mut sink,
+        stury::formats::json::ParseOptions::default(),
+    )
+    .unwrap();
     assert!(b_sql.is_outlier(0));
     assert_eq!(b_sql.outlier_raw_bytes(0), Some(rec_huge.as_slice()));
 
@@ -1239,7 +1246,12 @@ fn columnar_project_outlier_capture_overflow_wide_trie_and_pending_decode() {
         Some(&chunk_clean),
         0,
     );
-    parse(rec_clean, &mut sink_c).unwrap();
+    parse(
+        rec_clean,
+        &mut sink_c,
+        stury::formats::json::ParseOptions::default(),
+    )
+    .unwrap();
     assert!(b_clean.outlier_mask.is_none() && b_clean.outlier_rows.is_none());
 
     // `Duplicates::Last` escaped >12 B string overwritten by short/null/parent-reset.
@@ -1247,6 +1259,7 @@ fn columnar_project_outlier_capture_overflow_wide_trie_and_pending_decode() {
         &[(&["u", "s"], ColSpec::Utf8)],
         Duplicates::Last,
         NumericDriftMode::Sql3vl,
+        None,
     )
     .unwrap();
     let recs: &[&[u8]] = &[
@@ -1268,7 +1281,12 @@ fn columnar_project_outlier_capture_overflow_wide_trie_and_pending_decode() {
             Some(&chunk),
             0,
         );
-        parse(rec, &mut sink).unwrap();
+        parse(
+            rec,
+            &mut sink,
+            stury::formats::json::ParseOptions::default(),
+        )
+        .unwrap();
     }
     s_dec.finish_batch(&mut b_dec, None).unwrap();
     assert_eq!(
@@ -1290,7 +1308,7 @@ fn columnar_project_outlier_capture_overflow_wide_trie_and_pending_decode() {
         .map(|s| (s.as_slice(), ColSpec::Int64))
         .collect();
     let plan70 =
-        ProjectionPlan::compile(&paths, Duplicates::First, NumericDriftMode::Sql3vl).unwrap();
+        ProjectionPlan::compile(&paths, Duplicates::First, NumericDriftMode::Sql3vl, None).unwrap();
     let rec70 = br#"{"c0":10,"c33":330,"c69":690,"ignored":999}"#;
     let mut b70 = VectorBatch::new_with_schema(plan70.schema(), 1);
     let mut s70 = ColumnarProjectState::new(&plan70);
@@ -1304,7 +1322,12 @@ fn columnar_project_outlier_capture_overflow_wide_trie_and_pending_decode() {
         Some(&chunk70),
         0,
     );
-    parse(rec70, &mut sink70).unwrap();
+    parse(
+        rec70,
+        &mut sink70,
+        stury::formats::json::ParseOptions::default(),
+    )
+    .unwrap();
     assert_eq!(b70.columns[0].slice_row_scalar(0), ScalarValue::Int64(10));
     assert_eq!(b70.columns[33].slice_row_scalar(0), ScalarValue::Int64(330));
     assert_eq!(b70.columns[69].slice_row_scalar(0), ScalarValue::Int64(690));
@@ -1317,6 +1340,7 @@ fn ndjson_sources_reject_concatenated_and_preserve_streaming_invariants() {
         &[(&["a"], ColSpec::Int64)],
         Duplicates::First,
         NumericDriftMode::Sql3vl,
+        None,
     )
     .unwrap();
 
@@ -1395,6 +1419,7 @@ fn ndjson_sources_reject_concatenated_and_preserve_streaming_invariants() {
         &[(&["s"], ColSpec::Utf8)],
         Duplicates::First,
         NumericDriftMode::Sql3vl,
+        None,
     )
     .unwrap();
     let ra_tight = NdjsonReadAtSource::new(
@@ -1425,6 +1450,7 @@ fn ndjson_sources_reject_concatenated_and_preserve_streaming_invariants() {
         &[(&["a"], ColSpec::Utf8)],
         Duplicates::Last,
         NumericDriftMode::Sql3vl,
+        None,
     )
     .unwrap();
     let src_cnt = NdjsonReadAtSource::new(
@@ -1475,6 +1501,7 @@ fn ndjson_sources_reject_concatenated_and_preserve_streaming_invariants() {
         ],
         Duplicates::First,
         NumericDriftMode::Sql3vl,
+        None,
     )
     .unwrap();
     let opts = NdjsonScanOptions {
@@ -1727,6 +1754,7 @@ fn cross_batch_variant_object_metadata_merge_sort_topk_and_try_catch() {
         &[b1.clone(), b2.clone()],
         &[SortKey::asc(0)],
         CmpMode::JqTotalOrder,
+        None,
         &InlineExecutor,
         &NeverCancel,
     )
@@ -1764,7 +1792,7 @@ fn cross_batch_variant_object_metadata_merge_sort_topk_and_try_catch() {
     t1.push_batch(&b1).unwrap();
     t2.push_batch(&b2).unwrap();
     t1.merge(t2).unwrap();
-    let top = t1.finish().unwrap();
+    let top = t1.finish(None).unwrap();
     let ColumnData::Variant(tvc) = &top[0].columns[1].data else {
         panic!("expected VariantColumn from TopK");
     };
@@ -1820,7 +1848,7 @@ fn cross_batch_variant_object_metadata_merge_sort_topk_and_try_catch() {
         VectorBatch::dense(vec![col_i64(vec![1, 2])], 2, 0),
         vec![h1, h2],
     );
-    let vm_out = vm_id.get_output().unwrap().unwrap();
+    let vm_out = vm_id.get_output(None, None).unwrap().unwrap();
     let ColumnData::Variant(vm_vc) = &vm_out.columns[1].data else {
         panic!("expected VariantColumn from VM");
     };
@@ -1863,7 +1891,7 @@ fn cross_batch_variant_object_metadata_merge_sort_topk_and_try_catch() {
     let iter_prog = jq_prog(
         vec![
             Instr::new(Op::LoadInput, 0),
-            Instr::new(Op::Iter, 0),
+            Instr::with_flags(Op::JqIter, STEP_OPT, 0, 0),
             Instr::new(Op::Ret, 0),
         ],
         EvalDialect::Jq2vl,
@@ -1991,7 +2019,7 @@ fn jq_object_key_first_ordering_and_timestamp_unit_normalization() {
         vec![
             Instr::new(Op::LoadInput, 0),
             Instr::new(Op::PushConst, 0),
-            Instr::new(Op::Gt, 0),
+            Instr::with_flags(Op::BinOp, JqBinOp::Gt as u8, 0, 0),
             Instr::new(Op::Ret, 0),
         ],
         vec![ScalarValue::Timestamp64 {
@@ -2137,7 +2165,7 @@ fn bigint_over_128_bit_and_decimal64_overflow_materialization() {
         vec![
             Instr::new(Op::LoadInput, 0),
             Instr::new(Op::PushConst, 0),
-            Instr::new(Op::Add, 0),
+            Instr::with_flags(Op::BinOp, JqBinOp::Add as u8, 0, 0),
             Instr::new(Op::Ret, 0),
         ],
         vec![ScalarValue::Decimal128 {
@@ -2177,7 +2205,7 @@ fn topk_absent_preservation_and_ungrouped_variant_null_count() {
     )
     .unwrap();
     topk.push_batch(&batch).unwrap();
-    let res = topk.finish().unwrap();
+    let res = topk.finish(None).unwrap();
     assert_eq!(res[0].len(), 3);
     assert_eq!(
         res[0].columns[0].slice_row_scalar(0),
@@ -2249,7 +2277,7 @@ fn vm_push_input_selection_vector_and_mid_row_detach() {
         vec![
             Instr::new(Op::LoadInput, 0),
             Instr::new(Op::PushConst, 0),
-            Instr::new(Op::Add, 0),
+            Instr::with_flags(Op::BinOp, JqBinOp::Add as u8, 0, 0),
             Instr::new(Op::Ret, 0),
         ],
         vec![ScalarValue::Int64(100)],
@@ -2270,7 +2298,7 @@ fn vm_push_input_selection_vector_and_mid_row_detach() {
         batch.clone(),
         vec![ValueHandle::from_i64(20), ValueHandle::from_i64(40)],
     );
-    let out = vm.get_output().unwrap().unwrap();
+    let out = vm.get_output(None, None).unwrap().unwrap();
     assert_eq!(out.len(), 2);
     assert_eq!(out.columns[0].slice_row_scalar(0), ScalarValue::Int64(20));
     assert_eq!(out.columns[0].slice_row_scalar(1), ScalarValue::Int64(40));
@@ -2294,7 +2322,7 @@ fn vm_push_input_selection_vector_and_mid_row_detach() {
     );
     let mut vm2 = vm2.detach_and_rebind(b"chunk_two");
     let _ = chunk_ref;
-    let out2 = vm2.get_output().unwrap().unwrap();
+    let out2 = vm2.get_output(None, None).unwrap().unwrap();
     assert_eq!(out2.len(), 1);
     assert_eq!(out2.columns[0].slice_row_scalar(0), ScalarValue::Int64(40));
     assert_eq!(out2.columns[1].slice_row_scalar(0), ScalarValue::Int64(140));
@@ -2395,6 +2423,7 @@ fn sql3vl_short_circuit_jq_nan_parity_and_null_promotion() {
         &[(&["a", "b"], ColSpec::Int64)],
         Duplicates::Last,
         NumericDriftMode::StrictExact,
+        None,
     )
     .unwrap();
     let mut state = ColumnarProjectState::new(&plan);
@@ -2404,7 +2433,12 @@ fn sql3vl_short_circuit_jq_nan_parity_and_null_promotion() {
     for rec in [&rec1[..], &rec2[..]] {
         let mut sink =
             ColumnarProjectSink::new(&plan, &mut proj_batch, &mut state, rec, Some(rec), None, 0);
-        parse(rec, &mut sink).unwrap();
+        parse(
+            rec,
+            &mut sink,
+            stury::formats::json::ParseOptions::default(),
+        )
+        .unwrap();
     }
     state.finish_batch(&mut proj_batch, None).unwrap();
     assert!(proj_batch.columns[0].is_null(0));
@@ -2457,6 +2491,7 @@ fn columnar_uint64_struct_list_dict_keys_and_per_row_variant_meta() {
         std::slice::from_ref(&ubatch),
         &[SortKey::asc(0)],
         CmpMode::JqTotalOrder,
+        None,
         &InlineExecutor,
         &NeverCancel,
     )
@@ -2528,7 +2563,7 @@ fn columnar_uint64_struct_list_dict_keys_and_per_row_variant_meta() {
         compacted_nested.columns[1].slice_row_scalar(0),
         ScalarValue::List(vec![ScalarValue::UInt64(u64::MAX)])
     );
-    nested_batch.columns[0] = nested_batch.columns[0].clone().into_owned();
+    nested_batch.columns[0] = nested_batch.columns[0].clone().into_owned(None).unwrap();
     let rt = nested_batch;
 
     // VM unboxing of Struct -> Op::Field("id") emits FlatU64!
@@ -2547,7 +2582,7 @@ fn columnar_uint64_struct_list_dict_keys_and_per_row_variant_meta() {
     );
     let mut vm = VectorVmOperator::from_program(&prog, store);
     vm.push_input(rt, vec![h0, h1]);
-    let vm_out = vm.get_output().unwrap().unwrap();
+    let vm_out = vm.get_output(None, None).unwrap().unwrap();
     assert_eq!(vm_out.columns[2].logical_type, LogicalType::UInt64);
     assert_eq!(
         vm_out.columns[2].slice_row_scalar(1),
@@ -2583,12 +2618,12 @@ fn columnar_uint64_struct_list_dict_keys_and_per_row_variant_meta() {
     let vc1 = VariantColumn::from_parts(
         m1,
         vec![StringView::try_new_inline(&o1).unwrap_or_else(|| StringView::new_outline(&o1, 0, 0))],
-        BufferBackingList::One(BufferBacking::from_vec(o1)),
+        BufferBackingList::One(BufferBacking::from_vec(o1, None).unwrap()),
     );
     let vc2 = VariantColumn::from_parts(
         m2,
         vec![StringView::try_new_inline(&o2).unwrap_or_else(|| StringView::new_outline(&o2, 0, 0))],
-        BufferBackingList::One(BufferBacking::from_vec(o2)),
+        BufferBackingList::One(BufferBacking::from_vec(o2, None).unwrap()),
     );
     let mut combined = vc1;
     assert!(matches!(combined.metadata, VariantMeta::Shared(_)));
@@ -2838,11 +2873,11 @@ fn jqvm_reduce_foreach_path_locals_schema_drift_passthrough_cancel_and_tree_tape
             Instr::with_reg(Op::AccInit, 0, 0),                       // 1: acc[0] = 0
             Instr::new(Op::LoadInput, 0),                             // 2: push input array
             Instr::new(Op::Comma, 11),                                // 3: on exhaust -> PC 11
-            Instr::new(Op::Iter, 0),                                  // 4: emit elem
+            Instr::with_flags(Op::JqIter, STEP_OPT, 0, 0),            // 4: emit elem
             Instr::with_reg(Op::StoreLocal, 0, 0),                    // 5: $x = elem
             Instr::with_reg(Op::AccLoad, 0, 0),                       // 6: push acc[0]
             Instr::with_reg(Op::LoadLocal, 0, 0),                     // 7: push $x
-            Instr::new(Op::Add, 0),                                   // 8: acc[0] + $x
+            Instr::with_flags(Op::BinOp, JqBinOp::Add as u8, 0, 0),   // 8: acc[0] + $x
             Instr::with_flags(Op::AccStep, ACC_STEP_BACKTRACK, 0, 0), // 9: acc[0] = sum; backtrack!
             Instr::new(Op::Jump, 11),                                 // 10: unreachable
             Instr::with_reg(Op::AccLoad, 0, 0),                       // 11: push final acc[0]
@@ -2870,15 +2905,15 @@ fn jqvm_reduce_foreach_path_locals_schema_drift_passthrough_cancel_and_tree_tape
     // 2. Foreach running totals (`AccStep` without ACC_STEP_BACKTRACK yields every step!).
     let foreach_prog = JqProgram::new(
         vec![
-            Instr::new(Op::PushConst, 0),            // 0: 0
-            Instr::with_reg(Op::AccInit, 0, 0),      // 1: acc[0] = 0
-            Instr::new(Op::LoadInput, 0),            // 2: input array
-            Instr::new(Op::Iter, 0),                 // 3: elem
-            Instr::with_reg(Op::AccLoad, 0, 0),      // 4: acc[0]
-            Instr::new(Op::Add, 0),                  // 5: elem + acc[0]
-            Instr::with_flags(Op::AccStep, 0, 0, 0), // 6: store acc[0] (keep going)
-            Instr::with_reg(Op::AccLoad, 0, 0),      // 7: push updated acc[0]
-            Instr::new(Op::Ret, 0),                  // 8: yield running sum
+            Instr::new(Op::PushConst, 0),                           // 0: 0
+            Instr::with_reg(Op::AccInit, 0, 0),                     // 1: acc[0] = 0
+            Instr::new(Op::LoadInput, 0),                           // 2: input array
+            Instr::with_flags(Op::JqIter, STEP_OPT, 0, 0),          // 3: elem
+            Instr::with_reg(Op::AccLoad, 0, 0),                     // 4: acc[0]
+            Instr::with_flags(Op::BinOp, JqBinOp::Add as u8, 0, 0), // 5: elem + acc[0]
+            Instr::with_flags(Op::AccStep, 0, 0, 0),                // 6: store acc[0] (keep going)
+            Instr::with_reg(Op::AccLoad, 0, 0),                     // 7: push updated acc[0]
+            Instr::new(Op::Ret, 0),                                 // 8: yield running sum
         ],
         vec![ScalarValue::Int64(0)],
         vec![],
@@ -2906,14 +2941,14 @@ fn jqvm_reduce_foreach_path_locals_schema_drift_passthrough_cancel_and_tree_tape
 
     // 3. PathBegin / PathEnd across forks: `path(.items[] | .val)` over a zero-copy TreeTape!
     let json_src = br#"{"items":[{"val":10,"tag":"a"},{"val":25,"tag":"b"},{"val":5,"tag":"c"}]}"#;
-    let tape = json_build(json_src).unwrap();
+    let tape = json_build(json_src, stury::formats::json::ParseOptions::default()).unwrap();
     let path_prog = JqProgram::new(
         vec![
             Instr::new(Op::PathBegin, 0),
             Instr::new(Op::LoadInput, 0),
-            Instr::new(Op::Field, 0), // "items"
-            Instr::new(Op::Iter, 0),  // 0, 1, 2
-            Instr::new(Op::Field, 1), // "val"
+            Instr::new(Op::Field, 0),                      // "items"
+            Instr::with_flags(Op::JqIter, STEP_OPT, 0, 0), // 0, 1, 2
+            Instr::new(Op::Field, 1),                      // "val"
             Instr::new(Op::PathEnd, 0),
             Instr::new(Op::Ret, 0),
         ],
@@ -2941,15 +2976,15 @@ fn jqvm_reduce_foreach_path_locals_schema_drift_passthrough_cancel_and_tree_tape
     let tree_query = JqProgram::new(
         vec![
             Instr::new(Op::LoadInput, 0),
-            Instr::new(Op::Field, 0), // .items
-            Instr::new(Op::Iter, 0),  // .[]
-            Instr::new(Op::Field, 1), // .val
+            Instr::new(Op::Field, 0),                      // .items
+            Instr::with_flags(Op::JqIter, STEP_OPT, 0, 0), // .[]
+            Instr::new(Op::Field, 1),                      // .val
             Instr::new(Op::Dup, 0),
-            Instr::new(Op::PushConst, 0), // 7
-            Instr::new(Op::Gt, 0),        // .val > 7
+            Instr::new(Op::PushConst, 0),                          // 7
+            Instr::with_flags(Op::BinOp, JqBinOp::Gt as u8, 0, 0), // .val > 7
             Instr::new(Op::Select, 0),
             Instr::new(Op::PushConst, 1), // 100
-            Instr::new(Op::Add, 0),       // .val + 100
+            Instr::with_flags(Op::BinOp, JqBinOp::Add as u8, 0, 0), // .val + 100
             Instr::new(Op::Ret, 0),
         ],
         vec![ScalarValue::Int64(7), ScalarValue::Int64(100)],
@@ -2977,7 +3012,7 @@ fn jqvm_reduce_foreach_path_locals_schema_drift_passthrough_cancel_and_tree_tape
         vec![
             Instr::new(Op::LoadInput, 0),
             Instr::new(Op::Field, 0),
-            Instr::new(Op::Iter, 0),
+            Instr::with_flags(Op::JqIter, STEP_OPT, 0, 0),
             Instr::new(Op::Ret, 0),
         ],
         vec![],
@@ -3096,13 +3131,13 @@ fn jqvm_reduce_foreach_path_locals_schema_drift_passthrough_cancel_and_tree_tape
         vec![ValueHandle::from_i64(7)],
     );
     assert_eq!(
-        vm_drift.get_output().unwrap().unwrap().columns[1].logical_type,
+        vm_drift.get_output(None, None).unwrap().unwrap().columns[1].logical_type,
         LogicalType::Int64
     );
     let s_h = vm_drift.store.alloc_owned_str(b"drift");
     vm_drift.push_input(one_row_batch(vec![col_i64_valid(2)]), vec![s_h]);
     assert!(matches!(
-        vm_drift.get_output(),
+        vm_drift.get_output(None, None),
         Err(EngineError::TypeMismatch(_))
     ));
 
@@ -3123,7 +3158,7 @@ fn jqvm_reduce_foreach_path_locals_schema_drift_passthrough_cancel_and_tree_tape
         .with_operator_factory(Arc::new(move || Box::new(VmPushOp::new(&rw_arc, 0))))
         .with_sink(Sink::Collect)
         .execute(
-            &BatchSliceSource::from_batches(&one_b),
+            &BatchSliceSource::new(&one_b, None),
             &InlineExecutor,
             cancel.as_ref(),
             &NoopClock,

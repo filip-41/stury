@@ -3,7 +3,6 @@
 //! `COALESCE(SUM(x), 0)` over an empty correlated group produce their SQL defaults rather than
 //! `NULL`).
 
-use alloc::collections::BTreeSet;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -43,16 +42,16 @@ pub fn decorrelate_plan(plan: &mut PlanArena) -> Result<usize, EngineError> {
     plan.set_root(new_root);
 
     // Verify ZERO live Subquery/OuterCol/DependentJoin survive in the reachable plan.
-    let mut live_exprs = BTreeSet::new();
-    let mut visited_plans = BTreeSet::new();
+    let mut live_exprs = vec![false; plan.exprs().len()];
+    let mut visited_plans = vec![false; plan.len()];
     verify_decorrelated(plan, new_root, &mut visited_plans, &mut live_exprs)?;
 
     // Only clear dead unreachable Subquery/OuterCol slots left in the arena after rewriting.
     let null_id = plan.exprs_mut().lit_expr(ScalarValue::Null);
     let null_node = plan.exprs().node(null_id).unwrap();
-    for i in 0..plan.exprs().len() {
+    for (i, &is_live) in live_exprs.iter().enumerate() {
         let eid = ExprId(i as u32);
-        if !live_exprs.contains(&eid)
+        if !is_live
             && matches!(
                 plan.exprs().node(eid),
                 Some(ExprNode::Subquery(_) | ExprNode::OuterCol(..))
@@ -67,12 +66,15 @@ pub fn decorrelate_plan(plan: &mut PlanArena) -> Result<usize, EngineError> {
 fn verify_expr_clean(
     arena: &ExprArena,
     id: ExprId,
-    live_exprs: Option<&mut BTreeSet<ExprId>>,
+    mut live_exprs: Option<&mut [bool]>,
 ) -> Result<(), EngineError> {
     let mut bad = false;
-    let mut seen = Vec::new();
     arena.visit_expr(id, &mut |eid, node| {
-        seen.push(eid);
+        if let Some(live) = live_exprs.as_deref_mut()
+            && let Some(slot) = live.get_mut(eid.0 as usize)
+        {
+            *slot = true;
+        }
         if matches!(node, ExprNode::Subquery(_) | ExprNode::OuterCol(..)) {
             bad = true;
         }
@@ -82,37 +84,37 @@ fn verify_expr_clean(
             "unresolved correlated subquery or outer column after decorrelation",
         ));
     }
-    if let Some(live) = live_exprs {
-        live.extend(seen);
-    }
     Ok(())
 }
 
 fn verify_decorrelated(
     plan: &PlanArena,
-    id: PlanId,
-    visited: &mut BTreeSet<PlanId>,
-    live_exprs: &mut BTreeSet<ExprId>,
+    root: PlanId,
+    visited: &mut [bool],
+    live_exprs: &mut [bool],
 ) -> Result<(), EngineError> {
-    if !visited.insert(id) {
-        return Ok(());
-    }
-    let Some(node) = plan.node(id) else {
-        return Err(EngineError::InvalidPlan("PlanId out of bounds"));
-    };
-    if matches!(node.op, PlanOp::DependentJoin { .. }) {
-        return Err(EngineError::InvalidPlan(
-            "unresolved DependentJoin after decorrelation",
-        ));
-    }
-    node.op
-        .try_visit_exprs(plan.exprs(), &mut |a, e, in_plan| {
-            verify_expr_clean(a, e, in_plan.then_some(&mut *live_exprs))
-        })?;
-    let mut children = Vec::new();
-    node.op.for_each_child(|c| children.push(c));
-    for c in children {
-        verify_decorrelated(plan, c, visited, live_exprs)?;
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        let Some(slot) = visited.get_mut(id.0 as usize) else {
+            return Err(EngineError::InvalidPlan("PlanId out of bounds"));
+        };
+        if *slot {
+            continue;
+        }
+        *slot = true;
+        let Some(node) = plan.node(id) else {
+            return Err(EngineError::InvalidPlan("PlanId out of bounds"));
+        };
+        if matches!(node.op, PlanOp::DependentJoin { .. }) {
+            return Err(EngineError::InvalidPlan(
+                "unresolved DependentJoin after decorrelation",
+            ));
+        }
+        node.op
+            .try_visit_exprs(plan.exprs(), &mut |a, e, in_plan| {
+                verify_expr_clean(a, e, in_plan.then_some(&mut *live_exprs))
+            })?;
+        node.op.for_each_child(|c| stack.push(c));
     }
     Ok(())
 }
@@ -218,7 +220,7 @@ fn push_delim_for_corr(
 fn collect_top_subquery_cases(arena: &ExprArena, id: ExprId, out: &mut Vec<ExprId>) {
     let Some(node) = arena.node(id) else { return };
     if matches!(node, ExprNode::Case(..)) {
-        if !collect_subqueries(arena, id).is_empty() && !out.contains(&id) {
+        if expr_has_subquery(arena, id) && !out.contains(&id) {
             out.push(id);
         }
         return;
@@ -309,7 +311,7 @@ fn lift_join_side(
     ctx: &mut DecorrelateCtx,
     reps: &mut Vec<(ExprId, ExprId)>,
 ) -> Result<(), EngineError> {
-    if collect_subqueries(plan.exprs(), expr).is_empty() {
+    if !expr_has_subquery(plan.exprs(), expr) {
         return Ok(());
     }
     let (uses_l, uses_r) = expr_join_sides(plan.exprs(), expr, l_len);
@@ -421,6 +423,9 @@ fn lift_subqueries(
     dialect: EvalDialect,
     ctx: &mut DecorrelateCtx,
 ) -> Result<(PlanId, ExprId), EngineError> {
+    if !expr_has_subquery(plan.exprs(), expr) {
+        return Ok((cur, expr));
+    }
     let folded = fold_const_expr(plan.exprs_mut(), expr, dialect);
     lift_subqueries_guarded(plan, cur, folded, None, dialect, ctx)
 }
@@ -433,7 +438,7 @@ fn lift_subqueries_guarded(
     dialect: EvalDialect,
     ctx: &mut DecorrelateCtx,
 ) -> Result<(PlanId, ExprId), EngineError> {
-    if collect_subqueries(plan.exprs(), expr).is_empty() {
+    if !expr_has_subquery(plan.exprs(), expr) {
         return Ok((cur, expr));
     }
     let mut cases = Vec::new();
@@ -618,10 +623,9 @@ fn decorrelate_node(
             ))
         }
         PlanOp::Values { rows } => {
-            let has_sub = rows.iter().any(|r| {
-                r.iter()
-                    .any(|&e| !collect_subqueries(plan.exprs(), e).is_empty())
-            });
+            let has_sub = rows
+                .iter()
+                .any(|r| r.iter().any(|&e| expr_has_subquery(plan.exprs(), e)));
             if !has_sub {
                 return Ok(id);
             }
@@ -647,21 +651,14 @@ fn decorrelate_node(
                 );
                 row_plans.push(decorrelate_node(plan, proj, ctx)?);
             }
-            let mut acc = row_plans[0];
-            for next in row_plans.into_iter().skip(1) {
-                acc = plan.add_named_node(
-                    dialect,
-                    PlanOp::SetOp {
-                        kind: SetOpKind::Union,
-                        left: acc,
-                        right: next,
-                        all: true,
-                    },
-                    node.output_schema.clone(),
-                    node.output_names.clone(),
-                );
-            }
-            Ok(acc)
+            Ok(union_all_fold(
+                plan,
+                dialect,
+                row_plans,
+                &node.output_schema,
+                &node.output_names,
+            )
+            .expect("non-empty Values rows"))
         }
         PlanOp::HashJoin {
             left,
@@ -673,7 +670,7 @@ fn decorrelate_node(
             let has_res_sub = spec
                 .residual
                 .as_ref()
-                .is_some_and(|(ra, rid)| !collect_subqueries(ra, *rid).is_empty());
+                .is_some_and(|(ra, rid)| expr_has_subquery(ra, *rid));
             if !has_res_sub {
                 if (nl, nr) != (left, right)
                     && let Some(n) = plan.node_mut(id)
@@ -1179,6 +1176,47 @@ fn cross_with_delim(
     (cross, (orig_len..orig_len + ds.cols.len()).collect())
 }
 
+fn union_all_fold(
+    plan: &mut PlanArena,
+    dialect: EvalDialect,
+    plans: impl IntoIterator<Item = PlanId>,
+    schema: &[LogicalType],
+    names: &[String],
+) -> Option<PlanId> {
+    let mut it = plans.into_iter();
+    let mut acc = it.next()?;
+    for next in it {
+        acc = plan.add_named_node(
+            dialect,
+            PlanOp::SetOp {
+                kind: SetOpKind::Union,
+                left: acc,
+                right: next,
+                all: true,
+            },
+            schema.to_vec(),
+            names.to_vec(),
+        );
+    }
+    Some(acc)
+}
+
+fn remap_outer_col_node(
+    a: &mut ExprArena,
+    node: ExprNode,
+    corr_cols: &[usize],
+    delim_cols: &[usize],
+) -> Option<ExprId> {
+    match node {
+        ExprNode::OuterCol(0, ColId(c)) => corr_cols
+            .iter()
+            .position(|&cc| cc == c as usize)
+            .map(|p| a.col(ColId(delim_cols[p] as u32))),
+        ExprNode::OuterCol(d, col) if d > 0 => Some(a.outer_col(d - 1, col)),
+        _ => None,
+    }
+}
+
 fn remap_join_residual(
     spec: &mut JoinSpec,
     old_ll: usize,
@@ -1191,12 +1229,7 @@ fn remap_join_residual(
             ExprNode::Col(ColId(c)) if (c as usize) >= old_ll && left_shift > 0 => {
                 Some(a.col(ColId((c as usize + left_shift) as u32)))
             }
-            ExprNode::OuterCol(0, ColId(c)) => corr_cols
-                .iter()
-                .position(|&cc| cc == c as usize)
-                .map(|p| a.col(ColId(delim_cols_in_join[p] as u32))),
-            ExprNode::OuterCol(d, col) if d > 0 => Some(a.outer_col(d - 1, col)),
-            _ => None,
+            other => remap_outer_col_node(a, other, corr_cols, delim_cols_in_join),
         });
         *rid = shifted;
     }
@@ -1279,17 +1312,11 @@ fn push_delim_through_join(
     let old_ll = plan.node(left).map_or(0, |n| n.output_schema.len());
     let old_rl = plan.node(right).map_or(0, |n| n.output_schema.len());
     let lh = plan_needs_delim(plan, left, ds.delim_ctes);
-    let rh = plan_needs_delim(plan, right, ds.delim_ctes);
     let res_h = spec
         .residual
         .as_ref()
         .is_some_and(|(ra, rid)| expr_has_outer_col(ra, *rid));
 
-    if inner_delim.is_none() && spec.kind == JoinKind::Inner && rh && !lh && !res_h {
-        let (nr, rd) = push_delim_get(plan, right, ds)?;
-        let hj = add_join_node(plan, dialect, left, nr, spec, None);
-        return Ok((hj, rd.into_iter().map(|c| old_ll + c).collect()));
-    }
     if inner_delim.is_none() && spec.kind == JoinKind::Right {
         let (nr, rd) = push_delim_get(plan, right, ds)?;
         let (nl, left_shift) = if lh || res_h {
@@ -1308,6 +1335,13 @@ fn push_delim_through_join(
         let proj = col_exprs(plan, (0..old_ll).chain((0..old_rl).map(|c| old_ll + k + c)));
         let delim = col_exprs(plan, r_delim);
         return Ok(ds.project(plan, jid, proj, delim, meta, dialect));
+    }
+
+    let rh = plan_needs_delim(plan, right, ds.delim_ctes);
+    if inner_delim.is_none() && spec.kind == JoinKind::Inner && rh && !lh && !res_h {
+        let (nr, rd) = push_delim_get(plan, right, ds)?;
+        let hj = add_join_node(plan, dialect, left, nr, spec, None);
+        return Ok((hj, rd.into_iter().map(|c| old_ll + c).collect()));
     }
 
     let (nl, ld) = push_delim_get(plan, left, ds)?;
@@ -1492,38 +1526,29 @@ fn push_delim_get(
                 ));
             }
             let dcols: Vec<usize> = (0..k).collect();
-            let mut acc: Option<PlanId> = None;
-            for r in rows {
-                let mut pe: Vec<ExprId> = r
-                    .iter()
-                    .map(|&e| replace_outer_cols(plan.exprs_mut(), e, ds.cols, &dcols))
-                    .collect();
-                pe.extend(col_exprs(plan, 0..k));
-                let pid = plan.add_named_node(
-                    dialect,
-                    PlanOp::Project {
-                        input: dget,
-                        exprs: pe,
-                    },
-                    s.clone(),
-                    nm.clone(),
-                );
-                acc = Some(match acc {
-                    None => pid,
-                    Some(left) => plan.add_named_node(
+            let row_plans: Vec<PlanId> = rows
+                .into_iter()
+                .map(|r| {
+                    let mut pe: Vec<ExprId> = r
+                        .iter()
+                        .map(|&e| replace_outer_cols(plan.exprs_mut(), e, ds.cols, &dcols))
+                        .collect();
+                    pe.extend(col_exprs(plan, 0..k));
+                    plan.add_named_node(
                         dialect,
-                        PlanOp::SetOp {
-                            kind: SetOpKind::Union,
-                            left,
-                            right: pid,
-                            all: true,
+                        PlanOp::Project {
+                            input: dget,
+                            exprs: pe,
                         },
                         s.clone(),
                         nm.clone(),
-                    ),
-                });
-            }
-            Ok((acc.unwrap(), dc))
+                    )
+                })
+                .collect();
+            Ok((
+                union_all_fold(plan, dialect, row_plans, &s, &nm).unwrap(),
+                dc,
+            ))
         }
         PlanOp::HashAggregate { input, mut spec } => {
             // Lemma 4.2 Deliminator: append delim keys to GROUP BY, then project `[groups, aggs, delim]`.
@@ -1531,7 +1556,7 @@ fn push_delim_get(
             let (og, oa) = (spec.group_by.len(), spec.aggs.len());
             let has_empty_gset = spec.grouping_sets.iter().any(Vec::is_empty);
             let needs_empty_guard = (og == 0 && spec.grouping_sets.is_empty()) || has_empty_gset;
-            let orig_aggs = spec.aggs.clone();
+            let orig_aggs = needs_empty_guard.then(|| spec.aggs.clone());
             spec.group_by.extend_from_slice(&in_dc);
             for set in &mut spec.grouping_sets {
                 set.extend_from_slice(&in_dc);
@@ -1548,7 +1573,7 @@ fn push_delim_get(
                 agg_s,
                 agg_nm,
             );
-            if needs_empty_guard {
+            if let Some(orig_aggs) = orig_aggs {
                 // Ungrouped correlated aggregate or grouping sets containing `()` must emit
                 // 1 grand-total row per DelimGet key (with COUNT -> 0, GROUPING -> all-1s)
                 // BEFORE any post-agg Project / HAVING runs.
@@ -1873,6 +1898,16 @@ const fn invert_cmp(op: BinaryOp) -> BinaryOp {
     }
 }
 
+fn expr_has_subquery(arena: &ExprArena, id: ExprId) -> bool {
+    let mut hit = false;
+    arena.visit_expr(id, &mut |_, n| {
+        if matches!(n, ExprNode::Subquery(_)) {
+            hit = true;
+        }
+    });
+    hit
+}
+
 fn collect_subqueries(arena: &ExprArena, id: ExprId) -> Vec<(ExprId, SubqueryExpr)> {
     fn rec(arena: &ExprArena, id: ExprId, out: &mut Vec<(ExprId, SubqueryExpr)>) {
         if let Some(ExprNode::Subquery(idx)) = arena.node(id) {
@@ -1903,45 +1938,57 @@ fn plan_has_outer_col(plan: &PlanArena, id: PlanId) -> bool {
 }
 
 fn plan_needs_delim(plan: &PlanArena, id: PlanId, delim_ctes: &[DelimCteInfo]) -> bool {
-    let Some(node) = plan.node(id) else {
-        return false;
-    };
-    if let PlanOp::SharedCteScan { cte_id } = node.op
-        && delim_ctes.iter().any(|c| c.cte_id == cte_id)
-    {
-        return true;
-    }
-    if node
-        .op
-        .try_visit_exprs(plan.exprs(), &mut |a, e, _| {
-            if expr_has_outer_col(a, e) {
-                Err(())
+    fn rec(plan: &PlanArena, id: PlanId, delim_ctes: &[DelimCteInfo], memo: &mut [u8]) -> bool {
+        if let Some(&state) = memo.get(id.0 as usize)
+            && state != 0
+        {
+            return state == 2;
+        }
+        let Some(node) = plan.node(id) else {
+            return false;
+        };
+        let hit = if matches!(
+            node.op,
+            PlanOp::SharedCteScan { cte_id } if delim_ctes.iter().any(|c| c.cte_id == cte_id)
+        ) || node
+            .op
+            .try_visit_exprs(plan.exprs(), &mut |a, e, _| {
+                if expr_has_outer_col(a, e) {
+                    Err(())
+                } else {
+                    Ok(())
+                }
+            })
+            .is_err()
+        {
+            true
+        } else if let PlanOp::WithCte { cte_id, def, body } = node.op {
+            if rec(plan, def, delim_ctes, memo) {
+                true
+            } else if delim_ctes.iter().any(|c| c.cte_id == cte_id) {
+                let filtered: Vec<DelimCteInfo> = delim_ctes
+                    .iter()
+                    .filter(|c| c.cte_id != cte_id)
+                    .cloned()
+                    .collect();
+                let mut inner_memo = vec![0u8; plan.len()];
+                rec(plan, body, &filtered, &mut inner_memo)
             } else {
-                Ok(())
+                rec(plan, body, delim_ctes, memo)
             }
-        })
-        .is_err()
-    {
-        return true;
-    }
-    if let PlanOp::WithCte { cte_id, def, body } = node.op {
-        if plan_needs_delim(plan, def, delim_ctes) {
-            return true;
+        } else {
+            let mut child_hit = false;
+            node.op
+                .for_each_child(|c| child_hit |= rec(plan, c, delim_ctes, memo));
+            child_hit
+        };
+        if let Some(slot) = memo.get_mut(id.0 as usize) {
+            *slot = if hit { 2 } else { 1 };
         }
-        if delim_ctes.iter().any(|c| c.cte_id == cte_id) {
-            let filtered: Vec<DelimCteInfo> = delim_ctes
-                .iter()
-                .filter(|c| c.cte_id != cte_id)
-                .cloned()
-                .collect();
-            return plan_needs_delim(plan, body, &filtered);
-        }
-        return plan_needs_delim(plan, body, delim_ctes);
+        hit
     }
-    let mut child_hit = false;
-    node.op
-        .for_each_child(|c| child_hit |= plan_needs_delim(plan, c, delim_ctes));
-    child_hit
+    let mut memo = vec![0u8; plan.len()];
+    rec(plan, id, delim_ctes, &mut memo)
 }
 
 fn rewrite_plan_exprs(
@@ -1981,13 +2028,8 @@ fn replace_outer_cols(
     corr: &[usize],
     delim: &[usize],
 ) -> ExprId {
-    arena.rewrite_expr(id, &mut |a, _, node| match node {
-        ExprNode::OuterCol(0, ColId(c)) => corr
-            .iter()
-            .position(|&cc| cc == c as usize)
-            .map(|p| a.col(ColId(delim[p] as u32))),
-        ExprNode::OuterCol(d, col) if d > 0 => Some(a.outer_col(d - 1, col)),
-        _ => None,
+    arena.rewrite_expr(id, &mut |a, _, node| {
+        remap_outer_col_node(a, node, corr, delim)
     })
 }
 
@@ -2119,6 +2161,28 @@ mod tests {
             vec![&[(1, ScalarValue::Int64(0))][..]]
         );
 
+        let wrap_window = |p: &mut PlanArena, input: PlanId, op: WindowOp, col_name: &str| {
+            let win = p.add_named_node(
+                EvalDialect::Sql3vl,
+                PlanOp::Window {
+                    input,
+                    spec: WindowSpec::new(Vec::new(), Vec::new(), WindowFrame::default(), vec![op]),
+                },
+                vec![LogicalType::Int64, LogicalType::Int64],
+                vec![String::from("cnt"), String::from(col_name)],
+            );
+            let w_col = p.exprs_mut().col(ColId(1));
+            p.add_named_node(
+                EvalDialect::Sql3vl,
+                PlanOp::Project {
+                    input: win,
+                    exprs: vec![w_col],
+                },
+                vec![LogicalType::Int64],
+                vec![String::from(col_name)],
+            )
+        };
+
         // 2. Window-wrapped correlated scalar aggregate (DuckDB #27734) must NOT propagate
         //    `agg_null_defaults` onto the outer `DelimJoin`, so 0-row wrappers stay `NULL`.
         let mut win_plan = build_correlated_agg_plan(|p, agg| {
@@ -2132,61 +2196,14 @@ mod tests {
                 vec![LogicalType::Int64],
                 vec![String::from("cnt")],
             );
-            let win = p.add_named_node(
-                EvalDialect::Sql3vl,
-                PlanOp::Window {
-                    input: h,
-                    spec: WindowSpec::new(
-                        Vec::new(),
-                        Vec::new(),
-                        WindowFrame::default(),
-                        vec![WindowOp::Sum(0)],
-                    ),
-                },
-                vec![LogicalType::Int64, LogicalType::Int64],
-                vec![String::from("cnt"), String::from("w")],
-            );
-            let w_col = p.exprs_mut().col(ColId(1));
-            p.add_named_node(
-                EvalDialect::Sql3vl,
-                PlanOp::Project {
-                    input: win,
-                    exprs: vec![w_col],
-                },
-                vec![LogicalType::Int64],
-                vec![String::from("w")],
-            )
+            wrap_window(p, h, WindowOp::Sum(0), "w")
         });
         decorrelate_plan(&mut win_plan).unwrap();
         assert_eq!(delim_join_null_defaults(&win_plan), vec![&[][..]]);
 
         // 3. Direct Window wrapper without Filter also disables outer `propagate_null_values`.
-        let mut direct_win = build_correlated_agg_plan(|p, agg| {
-            let win = p.add_named_node(
-                EvalDialect::Sql3vl,
-                PlanOp::Window {
-                    input: agg,
-                    spec: WindowSpec::new(
-                        Vec::new(),
-                        Vec::new(),
-                        WindowFrame::default(),
-                        vec![WindowOp::RowNumber],
-                    ),
-                },
-                vec![LogicalType::Int64, LogicalType::Int64],
-                vec![String::from("cnt"), String::from("rn")],
-            );
-            let rn_col = p.exprs_mut().col(ColId(1));
-            p.add_named_node(
-                EvalDialect::Sql3vl,
-                PlanOp::Project {
-                    input: win,
-                    exprs: vec![rn_col],
-                },
-                vec![LogicalType::Int64],
-                vec![String::from("rn")],
-            )
-        });
+        let mut direct_win =
+            build_correlated_agg_plan(|p, agg| wrap_window(p, agg, WindowOp::RowNumber, "rn"));
         decorrelate_plan(&mut direct_win).unwrap();
         assert_eq!(delim_join_null_defaults(&direct_win), vec![&[][..]]);
 

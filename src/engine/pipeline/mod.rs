@@ -194,7 +194,7 @@ mod tests {
         );
 
         let batches = [b];
-        let src = BatchSliceSource::from_batches(&batches);
+        let src = BatchSliceSource::new(&batches, None);
         let mut arena = ExprArena::new();
         let (c0, c1) = (arena.col(ColId(0)), arena.col(ColId(1)));
         let l2 = arena.lit_expr(ScalarValue::Int64(2));
@@ -286,7 +286,7 @@ mod tests {
 
         let (out, prof) = graph
             .execute(
-                &BatchSliceSource::from_batches(&batches),
+                &BatchSliceSource::new(&batches, None),
                 &InlineExecutor,
                 &NeverCancel,
                 &NoopClock,
@@ -324,7 +324,7 @@ mod tests {
             );
 
         let batches = [b];
-        let src = BatchSliceSource::from_batches(&batches);
+        let src = BatchSliceSource::new(&batches, None);
         let (out, _) = graph
             .execute(&src, &InlineExecutor, &NeverCancel, &NoopClock)
             .unwrap();
@@ -373,7 +373,7 @@ mod tests {
         );
 
         let batches = [b];
-        let src = BatchSliceSource::from_batches(&batches);
+        let src = BatchSliceSource::new(&batches, None);
         let (out, _) = PipelineGraph::with_config(cfg)
             .with_sink(Sink::Window(spec))
             .execute(&src, &InlineExecutor, &NeverCancel, &NoopClock)
@@ -431,7 +431,7 @@ mod tests {
         let cutoff = Arc::new(AtomicU64::new(2));
         let graph = PipelineGraph::new()
             .with_pipeline_sink(Arc::new(LimitSink::with_cutoff_seq(100, cutoff)));
-        let src = BatchSliceSource::from_batches(&batches);
+        let src = BatchSliceSource::new(&batches, None);
         let (out, prof) = graph
             .execute(&src, &InlineExecutor, &NeverCancel, &NoopClock)
             .unwrap();
@@ -443,8 +443,8 @@ mod tests {
     fn dag_multi_input_union_custom_artifact_and_dynamic_filter_slot() {
         let b0 = [i64_batch(vec![10, 20], 0)];
         let b1 = [i64_batch(vec![5, 15, 25], 0)];
-        let src0 = BatchSliceSource::from_batches(&b0);
-        let src1 = BatchSliceSource::from_batches(&b1);
+        let src0 = BatchSliceSource::new(&b0, None);
+        let src1 = BatchSliceSource::new(&b1, None);
 
         let mut g = PipelineGraph::empty(EngineConfig::default());
         let s0 = g.add_source_stage(0, Vec::new(), PipelineStage::new());
@@ -473,7 +473,7 @@ mod tests {
         let batches: Vec<_> = (0..64u64)
             .map(|seq| i64_batch((0..16i64).map(|i| (seq as i64) * 16 + i).collect(), seq))
             .collect();
-        let src = BatchSliceSource::from_batches(&batches);
+        let src = BatchSliceSource::new(&batches, None);
         let (out, _prof) = PipelineGraph::new()
             .with_sink(Sink::Limit(10))
             .execute(&src, &exec, &NeverCancel, &NoopClock)
@@ -490,7 +490,7 @@ mod tests {
             .with_sink(Sink::Collect);
         let (par_out, _) = graph
             .execute(
-                &BatchSliceSource::from_batches(&vm_batches),
+                &BatchSliceSource::new(&vm_batches, None),
                 &exec,
                 &NeverCancel,
                 &NoopClock,
@@ -498,7 +498,7 @@ mod tests {
             .unwrap();
         let (seq_out, _) = graph
             .execute(
-                &BatchSliceSource::from_batches(&vm_batches),
+                &BatchSliceSource::new(&vm_batches, None),
                 &InlineExecutor,
                 &NeverCancel,
                 &NoopClock,
@@ -740,7 +740,7 @@ mod tests {
                 )
             })
             .collect();
-        let src = BatchSliceSource::from_batches(&batches);
+        let src = BatchSliceSource::new(&batches, None);
         let cfg = EngineConfig {
             budget_pool: Some(Arc::clone(&pool)),
             ..EngineConfig::default()
@@ -779,7 +779,7 @@ mod tests {
         let batches: Vec<_> = (0..4u64)
             .map(|seq| i64_batch(vec![(seq * 2) as i64, (seq * 2 + 1) as i64], seq))
             .collect();
-        let src = BatchSliceSource::from_batches(&batches);
+        let src = BatchSliceSource::new(&batches, None);
         let graph = PipelineGraph::new().with_sink(Sink::Custom(Arc::new(
             LimitSink::with_cutoff_seq(100, Arc::new(AtomicU64::new(2))),
         )));
@@ -790,7 +790,7 @@ mod tests {
 
         // LIMIT 0 cancels before scanning any morsel, and batch_seq == u64::MAX is preserved.
         let max_arr = [i64_batch(vec![7, 8], u64::MAX)];
-        let max_src = BatchSliceSource::from_batches(&max_arr);
+        let max_src = BatchSliceSource::new(&max_arr, None);
         let (kept_max, _) = PipelineGraph::new()
             .with_sink(Sink::Limit(1))
             .execute(&max_src, &InlineExecutor, &NeverCancel, &NoopClock)
@@ -820,9 +820,8 @@ mod tests {
         for _ in 0..5 {
             let mut bufs = crate::model::columnar::BufferBackingList::Empty;
             let payload = big.repeat(32);
-            let bk =
-                crate::model::columnar::BufferBacking::from_vec_with_budget(payload, Some(&acct))
-                    .expect("tracked buffer fits after spool flushes");
+            let bk = crate::model::columnar::BufferBacking::from_vec(payload, Some(&acct))
+                .expect("tracked buffer fits after spool flushes");
             let bi = bufs.push(bk);
             let views = (0..32)
                 .map(|i| StringView::new_outline(&big, bi, (i * big.len()) as u32))
@@ -850,7 +849,7 @@ mod tests {
         let (ncols, nrows, k) = (8usize, 96usize, 64usize);
         let keys: Vec<i64> = (0..nrows as i64).rev().collect();
         let batches = [wide_i64_batch(ncols, &keys, 10)];
-        let src = BatchSliceSource::from_batches(&batches);
+        let src = BatchSliceSource::new(&batches, None);
 
         let budget_limit = 6 * 1024usize;
         let expected_worker_bytes = k * (ncols * 8 + 4);
@@ -980,7 +979,7 @@ mod tests {
             if wid != 0 {
                 return;
             }
-            let src = BatchSliceSource::from_batches(&batches);
+            let src = BatchSliceSource::new(&batches, None);
             let (out, _) = PipelineGraph::new()
                 .with_sink(Sink::Collect)
                 .execute(&src, &pool, &NeverCancel, &NoopClock)

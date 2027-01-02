@@ -1883,14 +1883,21 @@ fn sort_dense_indices_parallel_with_threshold(
 #[cfg(test)]
 mod tests {
     use super::super::cmp_multi_keys;
-    use super::super::merge::{sort_batches, sort_batches_with_budget};
+    use super::super::merge::sort_batches;
     use super::*;
     #[cfg(feature = "std")]
     use crate::engine::test_util::make_outline_utf8_col_val;
     use crate::engine::test_util::{
         bm_with_nulls, col_f64, col_i64, col_u64, i64_batch, i64_batch_seq, make_outline_utf8_col,
-        mk_dict_col, total_rows, xorshift64,
+        mk_dict_col, total_rows,
     };
+
+    fn xorshift64(seed: &mut u64) -> u64 {
+        *seed ^= *seed << 13;
+        *seed ^= *seed >> 7;
+        *seed ^= *seed << 17;
+        *seed
+    }
     use crate::host::{MemSpillIo, NeverCancel};
     use crate::model::columnar::{
         BufferBacking, BufferBackingList, DictKeys, LogicalType, OwnedBatch, ScalarValue,
@@ -1983,7 +1990,7 @@ mod tests {
             LogicalType::Binary,
             ColumnData::StringView {
                 views,
-                buffers: BufferBackingList::One(BufferBacking::from_vec(arena)),
+                buffers: BufferBackingList::One(BufferBacking::from_vec(arena, None).unwrap()),
             },
             Some(bm),
         );
@@ -2158,6 +2165,7 @@ mod tests {
             &batches,
             &keys,
             CmpMode::Sql3vl,
+            None,
             &InlineExecutor,
             &NeverCancel,
         )
@@ -2201,6 +2209,7 @@ mod tests {
             &[b0, b1],
             &[SortKey::asc(0)],
             CmpMode::Sql3vl,
+            None,
             &InlineExecutor,
             &NeverCancel,
         )
@@ -2242,6 +2251,7 @@ mod tests {
             ],
             &[SortKey::asc(0)],
             CmpMode::Sql3vl,
+            None,
             &InlineExecutor,
             &NeverCancel,
         )
@@ -2306,6 +2316,7 @@ mod tests {
             &batches,
             &[SortKey::asc(0)],
             CmpMode::Sql3vl,
+            None,
             &InlineExecutor,
             &NeverCancel,
         )
@@ -2343,7 +2354,7 @@ mod tests {
         let big = i64_batch((0..512i64).rev().collect());
         let oom_pool = BudgetPool::new(512 * 8, None);
         assert!(matches!(
-            sort_batches_with_budget(
+            sort_batches(
                 core::slice::from_ref(&big),
                 &[SortKey::asc(0)],
                 CmpMode::Sql3vl,
@@ -2356,7 +2367,7 @@ mod tests {
         assert_eq!(oom_pool.used(), 0);
 
         let spill_pool = BudgetPool::new(512 * 8, Some(Arc::new(MemSpillIo::new(4 << 20))));
-        let ok = sort_batches_with_budget(
+        let ok = sort_batches(
             core::slice::from_ref(&big),
             &[SortKey::asc(0)],
             CmpMode::Sql3vl,
@@ -2529,14 +2540,22 @@ mod tests {
                         &batches,
                         &keys,
                         CmpMode::Sql3vl,
+                        None,
                         &InlineExecutor,
                         &NeverCancel,
                     )
                     .unwrap(),
                 ),
                 collect(
-                    &sort_batches(&batches, &keys, CmpMode::Sql3vl, &exec_par, &NeverCancel)
-                        .unwrap(),
+                    &sort_batches(
+                        &batches,
+                        &keys,
+                        CmpMode::Sql3vl,
+                        None,
+                        &exec_par,
+                        &NeverCancel,
+                    )
+                    .unwrap(),
                 ),
             );
             assert_eq!((r1.len(), &r1), (total, &rp));

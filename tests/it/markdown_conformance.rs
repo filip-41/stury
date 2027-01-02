@@ -13,6 +13,7 @@ fn csv_to_md_table(csv: &[u8], opts: WriteOptions, sel: Option<Vec<u32>>) -> Str
     use stury::model::write::FormatBatchWriter;
     let (schema, mut batches) = stury::formats::csv::read_csv_batches(
         csv,
+        None,
         stury::formats::csv::CsvOptions::default(),
         None,
         Vec::new(),
@@ -41,7 +42,8 @@ fn csv_to_md_table(csv: &[u8], opts: WriteOptions, sel: Option<Vec<u32>>) -> Str
 
 #[cfg(feature = "query-nav")]
 fn nav_count(tape: &stury::model::TreeTape<'_>, plan: &stury::ir::nav::NavPlan) -> usize {
-    let r = stury::engine::nav::eval_plan(tape, plan, &stury::engine::nav::NavOptions::default())
+    let idx = stury::engine::nav::TapeIndex::new(tape);
+    let r = stury::engine::nav::eval_plan(&idx, plan, &stury::engine::nav::NavOptions::default())
         .unwrap();
     match r.value {
         stury::engine::nav::NavValue::NodeSet(ns) => ns.len(),
@@ -55,8 +57,9 @@ fn render_nav_matches(
     facts: Option<&stury::model::facts::TreeFacts>,
     plan: &stury::ir::nav::NavPlan,
 ) -> (usize, String) {
+    let idx = stury::engine::nav::TapeIndex::new(tape);
     let stury::engine::nav::NavValue::NodeSet(handles) =
-        stury::engine::nav::eval_plan(tape, plan, &stury::engine::nav::NavOptions::default())
+        stury::engine::nav::eval_plan(&idx, plan, &stury::engine::nav::NavOptions::default())
             .unwrap()
             .value
     else {
@@ -80,10 +83,25 @@ fn markdown_to_html_and_html_to_markdown() {
     {
         let md =
             "# Hello\n\nA [link](https://example.com) and `code`.\n\n```rust\nfn f() {}\n```\n";
-        let (tape, facts) = parse_markdown(md.as_bytes()).unwrap();
-        let html =
-            stury::formats::html::write_html(&tape, facts.as_ref(), &WriteOptions::default())
-                .unwrap();
+        let (tape, facts) = parse_markdown(
+            md.as_bytes(),
+            &stury::formats::markdown::MarkdownOptions::default(),
+            &stury::host::NeverCancel,
+        )
+        .unwrap();
+        let html = (|| -> Result<Vec<u8>, stury::model::write::WriteError> {
+            let mut __out = Vec::new();
+            let mut __w = stury::formats::html::HtmlWriter::new(WriteOptions::default().clone())?;
+            stury::model::write::FormatWriter::write_tree(
+                &mut __w,
+                &tape,
+                facts.as_ref(),
+                &mut __out,
+            )?;
+            stury::model::write::FormatWriter::finish(&mut __w, &mut __out)?;
+            Ok(__out)
+        })()
+        .unwrap();
         let html_s = String::from_utf8(html).unwrap();
         assert_contains_all(
             &html_s,
@@ -96,27 +114,33 @@ fn markdown_to_html_and_html_to_markdown() {
             ],
         );
 
-        let (flat_tape, flat_facts) = stury::formats::markdown::parse_markdown_with_options(
+        let (flat_tape, flat_facts) = stury::formats::markdown::parse_markdown(
             md.as_bytes(),
             &stury::formats::markdown::MarkdownOptions::flat(),
             &stury::host::NeverCancel,
         )
         .unwrap();
         let flat_html = String::from_utf8(
-            stury::formats::html::write_html(
-                &flat_tape,
-                flat_facts.as_ref(),
-                &WriteOptions::default(),
-            )
+            (|| -> Result<Vec<u8>, stury::model::write::WriteError> {
+                let mut __out = Vec::new();
+                let mut __w =
+                    stury::formats::html::HtmlWriter::new(WriteOptions::default().clone())?;
+                stury::model::write::FormatWriter::write_tree(
+                    &mut __w,
+                    &flat_tape,
+                    flat_facts.as_ref(),
+                    &mut __out,
+                )?;
+                stury::model::write::FormatWriter::finish(&mut __w, &mut __out)?;
+                Ok(__out)
+            })()
             .unwrap(),
         )
         .unwrap();
         assert!(flat_html.contains("<h1>Hello</h1>"), "{flat_html}");
         assert!(!flat_html.contains("<section"), "{flat_html}");
 
-        let (htape, hfacts) = stury::formats::html::parse_html(
-            b"<html><body><h2>Sub</h2><p>Hi <strong>all</strong>!</p><ul><li>One</li><li>Two</li></ul></body></html>",
-        )
+        let (htape, hfacts) = stury::formats::html::parse_html(b"<html><body><h2>Sub</h2><p>Hi <strong>all</strong>!</p><ul><li>One</li><li>Two</li></ul></body></html>", &stury::formats::html::HtmlParseOptions::default()).map(|__d| (__d.tape, __d.facts))
         .unwrap();
         let md_out = write_markdown(&htape, hfacts.as_ref(), &WriteOptions::default()).unwrap();
         let md_s = String::from_utf8(md_out).unwrap();
@@ -129,7 +153,8 @@ fn structured_json_and_batch_writer_emit_gfm_tables() {
     #[cfg(feature = "fmt-json")]
     {
         let json = br#"[{"name":"a|b","note":"line1\nline2"},{"name":"c","note":"ok"}]"#;
-        let tape = stury::formats::json::build(json).unwrap();
+        let tape = stury::formats::json::build(json, stury::formats::json::ParseOptions::default())
+            .unwrap();
         let out = write_markdown(&tape, None, &WriteOptions::default()).unwrap();
         let s = String::from_utf8(out).unwrap();
         assert_contains_all(
@@ -144,7 +169,8 @@ fn structured_json_and_batch_writer_emit_gfm_tables() {
 
         // Object root renders as single-row GFM table (no magic key-name heuristics).
         let obj = br#"{"title":"fake","body":"still a table"}"#;
-        let otape = stury::formats::json::build(obj).unwrap();
+        let otape = stury::formats::json::build(obj, stury::formats::json::ParseOptions::default())
+            .unwrap();
         let oout =
             String::from_utf8(write_markdown(&otape, None, &WriteOptions::default()).unwrap())
                 .unwrap();
@@ -184,14 +210,19 @@ fn run() {}
 | --- | --- |
 | A | 42 |
 ";
-        let (tape, _) = parse_markdown(md.as_bytes()).unwrap();
+        let (tape, _) = parse_markdown(
+            md.as_bytes(),
+            &stury::formats::markdown::MarkdownOptions::default(),
+            &stury::host::NeverCancel,
+        )
+        .unwrap();
         for (css_sel, want) in [
             ("h2", 1),
             ("table tbody tr td", 2),
             ("pre > code.language-rust", 1),
             ("a[href]", 1),
         ] {
-            let plan = stury::lang::css::compile(css_sel).unwrap();
+            let plan = stury::lang::css::compile(css_sel, &Default::default()).unwrap();
             assert_eq!(nav_count(&tape, &plan), want, "css={css_sel}");
         }
         for (xp, want) in [
@@ -199,7 +230,7 @@ fn run() {}
             ("//a/@href", 1),
             ("//frontmatter[@lang='yaml']", 1),
         ] {
-            let plan = stury::lang::xpath::compile(xp).unwrap();
+            let plan = stury::lang::xpath::compile(xp, &Default::default()).unwrap();
             assert_eq!(nav_count(&tape, &plan), want, "xpath={xp}");
         }
 
@@ -230,7 +261,12 @@ fn run() {}
 #[test]
 fn facts_policy_strict_passes_markdown_to_markdown_and_rejects_lossy_json() {
     let md = "# Title\n\n*em* and [a](https://example.com) <!-- note -->\n";
-    let (tape, facts) = parse_markdown(md.as_bytes()).unwrap();
+    let (tape, facts) = parse_markdown(
+        md.as_bytes(),
+        &stury::formats::markdown::MarkdownOptions::default(),
+        &stury::host::NeverCancel,
+    )
+    .unwrap();
     let strict_opts = {
         let mut __o = WriteOptions::default();
         __o.facts_policy = FactsPolicy::Refuse;
@@ -305,7 +341,12 @@ fn html_headless_table_ol_u64_max_and_escaping_to_markdown() {
 <p><a href="https://example.com/a b" title='say "hi"'>link</a> <img src="x).png" alt="a]b" title='t"1'></p>
 <p><a href="https://example.com/a >b">gt</a> <a href="https://example.com/a&#10;b">nl</a></p>
 </body></html>"#;
-        let (ht, hf) = stury::formats::html::parse_html(html).unwrap();
+        let (ht, hf) = stury::formats::html::parse_html(
+            html,
+            &stury::formats::html::HtmlParseOptions::default(),
+        )
+        .map(|__d| (__d.tape, __d.facts))
+        .unwrap();
         let md =
             String::from_utf8(write_markdown(&ht, hf.as_ref(), &WriteOptions::default()).unwrap())
                 .unwrap();
@@ -324,7 +365,12 @@ fn html_headless_table_ol_u64_max_and_escaping_to_markdown() {
         );
 
         // Roundtrip `<a href="...a >b">` and `<a href="...a%0Ab">` back through `parse_markdown`.
-        let (rt, _) = parse_markdown(md.as_bytes()).unwrap();
+        let (rt, _) = parse_markdown(
+            md.as_bytes(),
+            &stury::formats::markdown::MarkdownOptions::default(),
+            &stury::host::NeverCancel,
+        )
+        .unwrap();
         assert!(
             rt.nodes()
                 .iter()
@@ -343,7 +389,8 @@ fn html_headless_table_ol_u64_max_and_escaping_to_markdown() {
     {
         // JSON cell `a\|b` emits `a\\\|b` so it re-parses without collapsing the backslash.
         let json = br#"[{"k":"a\\|b"}]"#;
-        let jt = stury::formats::json::build(json).unwrap();
+        let jt = stury::formats::json::build(json, stury::formats::json::ParseOptions::default())
+            .unwrap();
         let md = String::from_utf8(write_markdown(&jt, None, &WriteOptions::default()).unwrap())
             .unwrap();
         assert!(
@@ -434,7 +481,12 @@ fn hard_break_roundtrip_escapes_links_entities_refs_and_blocks() {
 
     // 1. Two-space `<br>` hard break preserved across parse and roundtrip.
     let hb = "line one  \nline two\n";
-    let (ht, hf) = parse_markdown(hb.as_bytes()).unwrap();
+    let (ht, hf) = parse_markdown(
+        hb.as_bytes(),
+        &stury::formats::markdown::MarkdownOptions::default(),
+        &stury::host::NeverCancel,
+    )
+    .unwrap();
     let has_br = ht.nodes().iter().enumerate().any(|(i, n)| {
         n.kind() == Some(NodeKind::Element)
             && ht.nodes().get(i + 1).and_then(|t| ht.raw_bytes(*t)) == Some(b"br")
@@ -449,7 +501,12 @@ fn hard_break_roundtrip_escapes_links_entities_refs_and_blocks() {
 
     // 2. Backslash escapes & metacharacter preservation on roundtrip.
     let esc = "\\*not em\\* and \\[not link\\]\n";
-    let (et, ef) = parse_markdown(esc.as_bytes()).unwrap();
+    let (et, ef) = parse_markdown(
+        esc.as_bytes(),
+        &stury::formats::markdown::MarkdownOptions::default(),
+        &stury::host::NeverCancel,
+    )
+    .unwrap();
     assert!(
         !et.nodes().iter().enumerate().any(|(i, n)| {
             n.kind() == Some(NodeKind::Element)
@@ -469,7 +526,12 @@ fn hard_break_roundtrip_escapes_links_entities_refs_and_blocks() {
         "[bad](/relative/x \"t1\" \"t2\")\n",
         "[bad2](https://example.com/x \"t1\" \"t2\")\n",
     );
-    let (lt, _) = parse_markdown(links.as_bytes()).unwrap();
+    let (lt, _) = parse_markdown(
+        links.as_bytes(),
+        &stury::formats::markdown::MarkdownOptions::default(),
+        &stury::host::NeverCancel,
+    )
+    .unwrap();
     let attrs: Vec<String> = lt
         .nodes()
         .iter()
@@ -500,7 +562,12 @@ fn hard_break_roundtrip_escapes_links_entities_refs_and_blocks() {
         "[Full][ref] [ref][] [ref] <https://auto.example> <a@b.example> &copy; &#x41; ~gone~\n\n",
         "[ref]: https://ref.example \"RefTitle\"\n",
     );
-    let (rt_tape, _) = parse_markdown(rich.as_bytes()).unwrap();
+    let (rt_tape, _) = parse_markdown(
+        rich.as_bytes(),
+        &stury::formats::markdown::MarkdownOptions::default(),
+        &stury::host::NeverCancel,
+    )
+    .unwrap();
     let r_attrs: Vec<String> = rt_tape
         .nodes()
         .iter()
@@ -566,7 +633,12 @@ fn hard_break_roundtrip_escapes_links_entities_refs_and_blocks() {
         "para before\n2. not a list\n\n",
         "| H |\n| --- |\n| r1 |\n    | r2 |\n\n    indented()\n",
     );
-    let (bt, _) = parse_markdown(blocks.as_bytes()).unwrap();
+    let (bt, _) = parse_markdown(
+        blocks.as_bytes(),
+        &stury::formats::markdown::MarkdownOptions::default(),
+        &stury::host::NeverCancel,
+    )
+    .unwrap();
     let tags: Vec<String> = bt
         .nodes()
         .iter()
@@ -623,7 +695,9 @@ fn hard_break_roundtrip_escapes_links_entities_refs_and_blocks() {
     {
         let (fm_tape, _) = stury::formats::html::parse_html(
             b"<frontmatter lang=\"yaml\">a: 1\n---\nb: 2</frontmatter>",
+            &stury::formats::html::HtmlParseOptions::default(),
         )
+        .map(|__d| (__d.tape, __d.facts))
         .unwrap();
         let out =
             String::from_utf8(write_markdown(&fm_tape, None, &WriteOptions::default()).unwrap())
@@ -652,16 +726,23 @@ fn multi_root_document_contract_across_all_formats_diff_serde_and_validation() {
     let md = b"---\ntitle: Multi\n---\n\n# First\n\nAlpha <kbd>K</kbd>.\n\n# Second\n\nBeta.\n";
 
     // 1. DocElemRoots classification.
-    let (tape, facts) = parse_markdown(md).unwrap();
+    let (tape, facts) = parse_markdown(
+        md,
+        &stury::formats::markdown::MarkdownOptions::default(),
+        &stury::host::NeverCancel,
+    )
+    .unwrap();
     assert_eq!(tape.doc_element_roots(0), stury::model::DocElemRoots::Multi);
 
     let wo = WriteOptions::default();
     let _ = (&facts, &wo);
 
     // 2. JSON conversion preserves frontmatter AND both sections.
+    let (ex, nc) = (&stury::host::InlineExecutor, &stury::host::NeverCancel);
     #[cfg(feature = "fmt-json")]
     {
-        let json = stury::convert(md, FormatId::Markdown, FormatId::Json, &wo).unwrap();
+        let (json, _) =
+            stury::convert(md, FormatId::Markdown, FormatId::Json, None, &wo, ex, nc).unwrap();
         let js = String::from_utf8(json).unwrap();
         assert_contains_all(&js, &["\"frontmatter\"", "\"section\"", "Alpha", "Beta"]);
     }
@@ -669,7 +750,8 @@ fn multi_root_document_contract_across_all_formats_diff_serde_and_validation() {
     // 3. YAML conversion preserves frontmatter AND both sections.
     #[cfg(feature = "fmt-yaml")]
     {
-        let yaml = stury::convert(md, FormatId::Markdown, FormatId::Yaml, &wo).unwrap();
+        let (yaml, _) =
+            stury::convert(md, FormatId::Markdown, FormatId::Yaml, None, &wo, ex, nc).unwrap();
         let ys = String::from_utf8(yaml).unwrap();
         assert_contains_all(&ys, &["frontmatter:", "section:", "Alpha", "Beta"]);
     }
@@ -678,8 +760,10 @@ fn multi_root_document_contract_across_all_formats_diff_serde_and_validation() {
     #[cfg(all(feature = "fmt-binary", feature = "fmt-json"))]
     {
         for bin_fmt in [FormatId::Cbor, FormatId::MsgPack] {
-            let bin = stury::convert(md, FormatId::Markdown, bin_fmt, &wo).unwrap();
-            let back = stury::convert(&bin, bin_fmt, FormatId::Json, &wo).unwrap();
+            let (bin, _) =
+                stury::convert(md, FormatId::Markdown, bin_fmt, None, &wo, ex, nc).unwrap();
+            let (back, _) =
+                stury::convert(&bin, bin_fmt, FormatId::Json, None, &wo, ex, nc).unwrap();
             let bs = String::from_utf8(back).unwrap();
             assert_contains_all(&bs, &["frontmatter", "Alpha", "Beta"]);
         }
@@ -688,12 +772,13 @@ fn multi_root_document_contract_across_all_formats_diff_serde_and_validation() {
     // 5. XML: Markdown -> XML auto-wraps in `<document>`, while direct XmlWriter default refuses.
     #[cfg(feature = "fmt-xml")]
     {
-        let xml = stury::convert(md, FormatId::Markdown, FormatId::Xml, &wo).unwrap();
+        let (xml, _) =
+            stury::convert(md, FormatId::Markdown, FormatId::Xml, None, &wo, ex, nc).unwrap();
         let xs = String::from_utf8(xml).unwrap();
         assert_contains_all(&xs, &["<document>", "</document>", "<frontmatter", "Beta"]);
 
         use stury::model::write::FormatWriter;
-        let mut xw = stury::formats::xml::XmlWriter::new(WriteOptions::default()).unwrap();
+        let mut xw = stury::formats::xml::XmlWriter::new(WriteOptions::default().into()).unwrap();
         let mut xout = Vec::new();
         assert!(xw.write_tree(&tape, facts.as_ref(), &mut xout).is_err());
     }
@@ -703,12 +788,14 @@ fn multi_root_document_contract_across_all_formats_diff_serde_and_validation() {
     #[cfg(feature = "fmt-html")]
     {
         let ro = stury::ReadOptions::default();
-        let (html, dropped) = stury::convert_with_read_options_report(
+        let (html, rep) = stury::convert(
             md,
             FormatId::Markdown,
             FormatId::Html,
-            &ro,
+            Some(&ro),
             &wo,
+            ex,
+            nc,
         )
         .unwrap();
         let hs = String::from_utf8(html).unwrap();
@@ -717,7 +804,10 @@ fn multi_root_document_contract_across_all_formats_diff_serde_and_validation() {
             hs.contains("<kbd>K</kbd>"),
             "raw HTML escaped in HTML output: {hs}"
         );
-        assert!(dropped.contains(stury::model::facts::FactMask::FRONTMATTER));
+        assert!(
+            rep.dropped_facts
+                .contains(stury::model::facts::FactMask::FRONTMATTER)
+        );
 
         // Strict facts policy refuses MD -> HTML with frontmatter.
         let strict = {
@@ -726,12 +816,14 @@ fn multi_root_document_contract_across_all_formats_diff_serde_and_validation() {
             __o
         };
         assert!(
-            stury::convert_with_read_options_report(
+            stury::convert(
                 md,
                 FormatId::Markdown,
                 FormatId::Html,
-                &ro,
+                Some(&ro),
                 &strict,
+                ex,
+                nc
             )
             .is_err()
         );
@@ -739,10 +831,25 @@ fn multi_root_document_contract_across_all_formats_diff_serde_and_validation() {
         // Real HTML5 `<frontmatter>` (parsed by `parse_html`, has `IS_HTML_NS`) is NOT stripped.
         let (ht, hf) = stury::formats::html::parse_html(
             b"<html><body><frontmatter>keep</frontmatter></body></html>",
+            &stury::formats::html::HtmlParseOptions::default(),
         )
+        .map(|__d| (__d.tape, __d.facts))
         .unwrap();
         let hout = String::from_utf8(
-            stury::formats::html::write_html(&ht, hf.as_ref(), &WriteOptions::default()).unwrap(),
+            (|| -> Result<Vec<u8>, stury::model::write::WriteError> {
+                let mut __out = Vec::new();
+                let mut __w =
+                    stury::formats::html::HtmlWriter::new(WriteOptions::default().clone())?;
+                stury::model::write::FormatWriter::write_tree(
+                    &mut __w,
+                    &ht,
+                    hf.as_ref(),
+                    &mut __out,
+                )?;
+                stury::model::write::FormatWriter::finish(&mut __w, &mut __out)?;
+                Ok(__out)
+            })()
+            .unwrap(),
         )
         .unwrap();
         assert!(hout.contains("<frontmatter>keep</frontmatter>"), "{hout}");
@@ -754,7 +861,8 @@ fn multi_root_document_contract_across_all_formats_diff_serde_and_validation() {
             (b"<!-->\n".as_slice(), "<!-->"),
             (b"<!--->\n".as_slice(), "<!--->"),
         ] {
-            let h_short = stury::convert(src, FormatId::Markdown, FormatId::Html, &wo).unwrap();
+            let (h_short, _) =
+                stury::convert(src, FormatId::Markdown, FormatId::Html, None, &wo, ex, nc).unwrap();
             let h_s = String::from_utf8(h_short).unwrap();
             assert!(
                 h_s.contains(expect) && !h_s.contains("<!---->"),
@@ -769,8 +877,9 @@ fn multi_root_document_contract_across_all_formats_diff_serde_and_validation() {
     {
         let md_b =
             b"---\ntitle: Multi\n---\n\n# First\n\nAlpha <kbd>K</kbd>.\n\n# Second\n\nGamma.\n";
-        let ops = stury::diff(
+        let ops = stury::diff_formats(
             md,
+            FormatId::Markdown,
             md_b,
             FormatId::Markdown,
             &stury::ops::diff::DiffOptions::default(),
@@ -820,14 +929,14 @@ fn multi_root_document_contract_across_all_formats_diff_serde_and_validation() {
                 d.deserialize_any(MultiDocVisitor)
             }
         }
-        let de = stury::serde_bridge::from_tape::<MultiDocSummary>(&tape).unwrap();
+        let de = stury::serde_bridge::from_tape::<MultiDocSummary>(&tape, 0).unwrap();
         assert!(de.has_frontmatter);
         assert_eq!(de.section_count, 2);
     }
 
-    // 8b. typed_model `tape_to_compact_json` walks multi-root Document preserving all sections.
+    // 8b. typed_model `tape_node_to_compact_json` walks multi-root Document preserving all sections.
     {
-        let compact = stury::model::typed_model::tape_to_compact_json(&tape);
+        let compact = stury::model::typed_model::tape_node_to_compact_json(&tape, 0);
         assert_contains_all(
             &compact,
             &["\"frontmatter\"", "\"section\":[", "Alpha", "Beta"],
@@ -840,12 +949,13 @@ fn multi_root_document_contract_across_all_formats_diff_serde_and_validation() {
         __o.max_nodes = Some(5);
         __o
     };
-    assert!(stury::validate_with_options(md, FormatId::Markdown, &capped).is_err());
+    assert!(stury::validate(md, FormatId::Markdown, &capped, ex, nc).is_err());
 
     // 10. Markdown -> CSV via streaming MarkdownTableSource (with parsed JSON frontmatter).
     #[cfg(all(feature = "fmt-csv", feature = "fmt-yaml"))]
     {
-        let csv = stury::convert(md, FormatId::Markdown, FormatId::Csv, &wo).unwrap();
+        let (csv, _) =
+            stury::convert(md, FormatId::Markdown, FormatId::Csv, None, &wo, ex, nc).unwrap();
         let cs = String::from_utf8(csv).unwrap();
         assert_contains_all(
             &cs,
@@ -863,8 +973,18 @@ fn multi_root_document_contract_across_all_formats_diff_serde_and_validation() {
 fn raw_html_only_markdown_doc_diff_and_conversions() {
     let md_a = b"<div>a</div>\n";
     let md_b = b"<div>b</div>\n";
-    let (tape_a, _) = parse_markdown(md_a).unwrap();
-    let (tape_b, _) = parse_markdown(md_b).unwrap();
+    let (tape_a, _) = parse_markdown(
+        md_a,
+        &stury::formats::markdown::MarkdownOptions::default(),
+        &stury::host::NeverCancel,
+    )
+    .unwrap();
+    let (tape_b, _) = parse_markdown(
+        md_b,
+        &stury::formats::markdown::MarkdownOptions::default(),
+        &stury::host::NeverCancel,
+    )
+    .unwrap();
     assert_eq!(
         tape_a.doc_element_roots(0),
         stury::model::DocElemRoots::Multi
@@ -876,15 +996,20 @@ fn raw_html_only_markdown_doc_diff_and_conversions() {
 
     let wo = WriteOptions::default();
     let _ = &wo;
+    let (ex, nc) = (&stury::host::InlineExecutor, &stury::host::NeverCancel);
 
     #[cfg(feature = "fmt-json")]
     {
         let ja = String::from_utf8(
-            stury::convert(md_a, FormatId::Markdown, FormatId::Json, &wo).unwrap(),
+            stury::convert(md_a, FormatId::Markdown, FormatId::Json, None, &wo, ex, nc)
+                .unwrap()
+                .0,
         )
         .unwrap();
         let jb = String::from_utf8(
-            stury::convert(md_b, FormatId::Markdown, FormatId::Json, &wo).unwrap(),
+            stury::convert(md_b, FormatId::Markdown, FormatId::Json, None, &wo, ex, nc)
+                .unwrap()
+                .0,
         )
         .unwrap();
         assert_eq!(ja, "\"<div>a</div>\"\n");
@@ -895,11 +1020,15 @@ fn raw_html_only_markdown_doc_diff_and_conversions() {
     #[cfg(feature = "fmt-yaml")]
     {
         let ya = String::from_utf8(
-            stury::convert(md_a, FormatId::Markdown, FormatId::Yaml, &wo).unwrap(),
+            stury::convert(md_a, FormatId::Markdown, FormatId::Yaml, None, &wo, ex, nc)
+                .unwrap()
+                .0,
         )
         .unwrap();
         let yb = String::from_utf8(
-            stury::convert(md_b, FormatId::Markdown, FormatId::Yaml, &wo).unwrap(),
+            stury::convert(md_b, FormatId::Markdown, FormatId::Yaml, None, &wo, ex, nc)
+                .unwrap()
+                .0,
         )
         .unwrap();
         assert!(ya.contains("<div>a</div>"), "{ya:?}");
@@ -910,20 +1039,26 @@ fn raw_html_only_markdown_doc_diff_and_conversions() {
     #[cfg(all(feature = "fmt-binary", feature = "fmt-json"))]
     {
         for bin_fmt in [FormatId::Cbor, FormatId::MsgPack] {
-            let ba = stury::convert(md_a, FormatId::Markdown, bin_fmt, &wo).unwrap();
-            let bb = stury::convert(md_b, FormatId::Markdown, bin_fmt, &wo).unwrap();
+            let (ba, _) =
+                stury::convert(md_a, FormatId::Markdown, bin_fmt, None, &wo, ex, nc).unwrap();
+            let (bb, _) =
+                stury::convert(md_b, FormatId::Markdown, bin_fmt, None, &wo, ex, nc).unwrap();
             assert_ne!(ba, bb, "{bin_fmt:?}");
-            let back =
-                String::from_utf8(stury::convert(&ba, bin_fmt, FormatId::Json, &wo).unwrap())
-                    .unwrap();
+            let back = String::from_utf8(
+                stury::convert(&ba, bin_fmt, FormatId::Json, None, &wo, ex, nc)
+                    .unwrap()
+                    .0,
+            )
+            .unwrap();
             assert_eq!(back, "\"<div>a</div>\"\n", "{bin_fmt:?}");
         }
     }
 
     #[cfg(feature = "query-core")]
     {
-        let ops = stury::diff(
+        let ops = stury::diff_formats(
             md_a,
+            FormatId::Markdown,
             md_b,
             FormatId::Markdown,
             &stury::ops::diff::DiffOptions::default(),
@@ -945,12 +1080,12 @@ fn raw_html_only_markdown_doc_diff_and_conversions() {
 
     #[cfg(feature = "serde")]
     {
-        let s: String = stury::serde_bridge::from_tape(&tape_a).unwrap();
+        let s: String = stury::serde_bridge::from_tape(&tape_a, 0).unwrap();
         assert_eq!(s, "<div>a</div>");
     }
 
     assert_eq!(
-        stury::model::typed_model::tape_to_compact_json(&tape_a),
+        stury::model::typed_model::tape_node_to_compact_json(&tape_a, 0),
         "\"<div>a</div>\""
     );
 }
@@ -958,7 +1093,12 @@ fn raw_html_only_markdown_doc_diff_and_conversions() {
 #[test]
 fn outline_tape_preserves_all_roots_of_multiroot_markdown_document() {
     let md = b"---\ntitle: Spec\n---\n\n# First\nPara 1\n\n# Second\nPara 2\n";
-    let (tape, _) = parse_markdown(md).unwrap();
+    let (tape, _) = parse_markdown(
+        md,
+        &stury::formats::markdown::MarkdownOptions::default(),
+        &stury::host::NeverCancel,
+    )
+    .unwrap();
     let opts = stury::ops::outline::OutlineOptions::default();
     let report = stury::ops::outline::outline_tape("markdown", &tape, &opts);
     assert_eq!(report.root_type.as_deref(), Some("document"));
@@ -991,6 +1131,7 @@ fn enriched_markdown_views_and_nested_set_intervals() {
 
     let sec = read_markdown_table_batches(
         ra.clone(),
+        None,
         &md_opts,
         &MarkdownTableOptions {
             view: MarkdownView::Sections,
@@ -1117,6 +1258,7 @@ fn enriched_markdown_views_and_nested_set_intervals() {
     // Code view carries `(pre, post)` and 64-hex `content_hash`.
     let code = read_markdown_table_batches(
         ra.clone(),
+        None,
         &md_opts,
         &MarkdownTableOptions {
             view: MarkdownView::Code,
@@ -1145,6 +1287,7 @@ fn enriched_markdown_views_and_nested_set_intervals() {
     // Links view carries `(pre, post)`.
     let links = read_markdown_table_batches(
         ra,
+        None,
         &md_opts,
         &MarkdownTableOptions {
             view: MarkdownView::Links,
@@ -1191,7 +1334,8 @@ fn markdown_outline_wide_changelog_budget_and_tiers() {
     let js = rep.render_json(&opts);
     assert!(js.len() <= 512, "json len {} > 512:\n{js}", js.len());
     #[cfg(feature = "fmt-json")]
-    stury::formats::json::validate(js.as_bytes()).expect("valid markdown outline json");
+    stury::formats::json::validate(js.as_bytes(), stury::formats::json::ParseOptions::default())
+        .expect("valid markdown outline json");
 
     // 2. Frontmatter digest + Tier 0-3 slack upgrades + token sizing.
     let rich_doc = b"---\ntitle: API Guide\ntags: [api, http]\n---\n\n# Overview\nShort summary.\n\n## Endpoints\nDescription here.\n\n- [ ] add retry\n- [x] add auth\n\n```rust\nfn get() {}\n```\n\n| Field | Type |\n| --- | --- |\n| id | i64 |\n| name | str |\n";
@@ -1250,10 +1394,19 @@ fn markdown_write_matches_dedups_subsumed_and_prepends_thead_for_tr() {
     use stury::lang::css;
 
     let md = b"# Alpha\nOuter text.\n\n## Child\nInner text.\n\n| Name | Role |\n| :--- | ---: |\n| Alice | Admin |\n| Bob | User |\n";
-    let (tape, facts) = parse_markdown(md).unwrap();
+    let (tape, facts) = parse_markdown(
+        md,
+        &stury::formats::markdown::MarkdownOptions::default(),
+        &stury::host::NeverCancel,
+    )
+    .unwrap();
 
     // Subsumption dedup: matching both outer <section> and nested <section> emits outer once.
-    let (cnt, s) = render_nav_matches(&tape, facts.as_ref(), &css::compile("section").unwrap());
+    let (cnt, s) = render_nav_matches(
+        &tape,
+        facts.as_ref(),
+        &css::compile("section", &Default::default()).unwrap(),
+    );
     assert_eq!(cnt, 2);
     assert_eq!(
         s.matches("## Child").count(),
@@ -1265,7 +1418,7 @@ fn markdown_write_matches_dedups_subsumed_and_prepends_thead_for_tr() {
     let (tr_cnt, ts) = render_nav_matches(
         &tape,
         facts.as_ref(),
-        &css::compile("tbody tr:contains(\"Bob\")").unwrap(),
+        &css::compile("tbody tr:contains(\"Bob\")", &Default::default()).unwrap(),
     );
     assert_eq!(tr_cnt, 1);
     assert_contains_all(
@@ -1280,7 +1433,7 @@ fn markdown_structural_chunker_leaf_isolation_and_table_split() {
     use stury::formats::markdown::{
         BM25F_FIELD_B, BM25F_FIELD_WEIGHTS, BM25F_K1, FIELD_CODE_IDENTIFIERS, FIELD_DOC_TITLE,
         FIELD_FRONTMATTER_TAGS, FIELD_HEADING_BREADCRUMB, FIELD_LINK_ANCHORS, FIELD_PROSE_BODY,
-        FIELD_SECTION_HEADING, FIELD_TABLE_HEADERS_CELLS, chunk_markdown_bytes_with_limit,
+        FIELD_SECTION_HEADING, FIELD_TABLE_HEADERS_CELLS, chunk_markdown_bytes,
     };
 
     assert_eq!(BM25F_K1, 1.25);
@@ -1303,7 +1456,7 @@ fn markdown_structural_chunker_leaf_isolation_and_table_split() {
         ));
     }
 
-    let chunks = chunk_markdown_bytes_with_limit(md.as_bytes(), 220).unwrap();
+    let chunks = chunk_markdown_bytes(md.as_bytes(), None, 220).unwrap();
     // Level-0 preamble chunk exists.
     assert_eq!(chunks[0].slug, "_preamble");
     assert_eq!(chunks[0].level, 0);
@@ -1369,7 +1522,6 @@ fn markdown_frontmatter_escapes_and_chunker_edge_cases() {
     use stury::formats::markdown::{
         BM25F_FIELD_NAMES, DEFAULT_MAX_CHUNK_BYTES, FIELD_DOC_TITLE, FIELD_FRONTMATTER_META,
         FIELD_FRONTMATTER_TAGS, FIELD_PROSE_BODY, chunk_markdown_bytes,
-        chunk_markdown_bytes_with_limit,
     };
     use stury::ops::outline::{OutlineOptions, outline_bytes};
 
@@ -1390,7 +1542,12 @@ Intro line.
 # First
 Body text.
 ";
-    let chunks = chunk_markdown_bytes(json_fm_md.as_bytes()).unwrap();
+    let chunks = chunk_markdown_bytes(
+        json_fm_md.as_bytes(),
+        None,
+        stury::formats::markdown::DEFAULT_MAX_CHUNK_BYTES,
+    )
+    .unwrap();
     assert_eq!(chunks[0].slug, "_preamble");
     assert_eq!(chunks[0].fields[FIELD_DOC_TITLE], "Café \"A, B\" é");
     assert!(
@@ -1439,6 +1596,7 @@ Body text.
 
         let res = read_markdown_table_batches(
             std::sync::Arc::new(SliceReadAt::new(json_fm_md.as_bytes())),
+            None,
             &MarkdownOptions::default(),
             &MarkdownTableOptions {
                 view: MarkdownView::Sections,
@@ -1457,7 +1615,12 @@ Body text.
 
     // BOM-prefixed headingless doc produces `_preamble` starting after the BOM.
     let bom_md = "\u{FEFF}Hello BOM document.\n";
-    let bom_chunks = chunk_markdown_bytes(bom_md.as_bytes()).unwrap();
+    let bom_chunks = chunk_markdown_bytes(
+        bom_md.as_bytes(),
+        None,
+        stury::formats::markdown::DEFAULT_MAX_CHUNK_BYTES,
+    )
+    .unwrap();
     assert_eq!(bom_chunks.len(), 1);
     assert_eq!(bom_chunks[0].slug, "_preamble");
     assert_eq!(bom_chunks[0].chunk_byte_start, 3);
@@ -1465,7 +1628,12 @@ Body text.
 
     // Backtick fence rule: ```lang`extra is NOT a code fence per CommonMark §4.5.
     let bt_md = "# Test\n```rust`inline\nnot code\n```\n";
-    let bt_chunks = chunk_markdown_bytes(bt_md.as_bytes()).unwrap();
+    let bt_chunks = chunk_markdown_bytes(
+        bt_md.as_bytes(),
+        None,
+        stury::formats::markdown::DEFAULT_MAX_CHUNK_BYTES,
+    )
+    .unwrap();
     assert!(
         bt_chunks[0].fields[FIELD_PROSE_BODY].contains("not code"),
         "expected prose, got {:?}",
@@ -1474,7 +1642,12 @@ Body text.
 
     // Setext multi-line heading sets body_line_start after heading underline.
     let setext_md = "Title Line 1\nTitle Line 2\n============\nBody paragraph.\n";
-    let sx_chunks = chunk_markdown_bytes(setext_md.as_bytes()).unwrap();
+    let sx_chunks = chunk_markdown_bytes(
+        setext_md.as_bytes(),
+        None,
+        stury::formats::markdown::DEFAULT_MAX_CHUNK_BYTES,
+    )
+    .unwrap();
     assert_eq!(sx_chunks[0].section_line_start, 1);
     assert_eq!(sx_chunks[0].chunk_line_start, 4);
 
@@ -1483,7 +1656,7 @@ Body text.
     for i in 0..8 {
         crlf_md.push_str(&format!("| k{i} | value_{i:02} |\r\n"));
     }
-    let crlf_chunks = chunk_markdown_bytes_with_limit(crlf_md.as_bytes(), 60).unwrap();
+    let crlf_chunks = chunk_markdown_bytes(crlf_md.as_bytes(), None, 60).unwrap();
     assert!(crlf_chunks.len() >= 2);
     for c in &crlf_chunks {
         let s = c.chunk_byte_start as usize;
@@ -1499,7 +1672,7 @@ Body text.
     for i in 0..20 {
         bomb_md.push_str(&format!("| r{i} |\n"));
     }
-    let bomb_chunks = chunk_markdown_bytes_with_limit(bomb_md.as_bytes(), 120).unwrap();
+    let bomb_chunks = chunk_markdown_bytes(bomb_md.as_bytes(), None, 120).unwrap();
     let total_out: usize = bomb_chunks.iter().map(|c| c.content.len()).sum();
     assert!(
         total_out <= bomb_md.len() + 64,
@@ -1596,32 +1769,57 @@ fn markdown_write_matches_header_dedup_inlines_and_scalars() {
     use stury::lang::css;
 
     let md = b"# Doc\n\nSee [link](https://example.com) and `code_tok`.\n\n| A | B |\n| --- | --- |\n| 1 |\n| 2 | 3 |\n";
-    let (tape, facts) = parse_markdown(md).unwrap();
+    let (tape, facts) = parse_markdown(
+        md,
+        &stury::formats::markdown::MarkdownOptions::default(),
+        &stury::host::NeverCancel,
+    )
+    .unwrap();
 
     // `thead tr` emits header + separator once, without duplicating header row as a body row.
-    let (_, th_s) = render_nav_matches(&tape, facts.as_ref(), &css::compile("thead tr").unwrap());
+    let (_, th_s) = render_nav_matches(
+        &tape,
+        facts.as_ref(),
+        &css::compile("thead tr", &Default::default()).unwrap(),
+    );
     assert_eq!(th_s.matches("| A | B |").count(), 1, "dup header:\n{th_s}");
 
     // `tr` emits header once and pads short body rows to header width.
-    let (_, tr_s) = render_nav_matches(&tape, facts.as_ref(), &css::compile("tr").unwrap());
+    let (_, tr_s) = render_nav_matches(
+        &tape,
+        facts.as_ref(),
+        &css::compile("tr", &Default::default()).unwrap(),
+    );
     assert_eq!(tr_s.matches("| A | B |").count(), 1, "dup header:\n{tr_s}");
     assert_contains_all(&tr_s, &["| 1 |  |", "| 2 | 3 |"]);
 
     // Inline matches `a` and `code` render Markdown syntax instead of empty output.
-    let (_, a_s) = render_nav_matches(&tape, facts.as_ref(), &css::compile("a").unwrap());
+    let (_, a_s) = render_nav_matches(
+        &tape,
+        facts.as_ref(),
+        &css::compile("a", &Default::default()).unwrap(),
+    );
     assert!(a_s.contains("[link](https://example.com)"), "{a_s}");
 
-    let (_, c_s) = render_nav_matches(&tape, facts.as_ref(), &css::compile("code").unwrap());
+    let (_, c_s) = render_nav_matches(
+        &tape,
+        facts.as_ref(),
+        &css::compile("code", &Default::default()).unwrap(),
+    );
     assert!(c_s.contains("`code_tok`"), "{c_s}");
 
     // JSON scalar/object node matches emit output instead of silently dropping to 0 bytes.
     #[cfg(feature = "fmt-json")]
     {
-        let jtape = stury::formats::json::build(br#"{"a": "hello", "b": {"x": 1}}"#).unwrap();
+        let jtape = stury::formats::json::build(
+            br#"{"a": "hello", "b": {"x": 1}}"#,
+            stury::formats::json::ParseOptions::default(),
+        )
+        .unwrap();
         let (_, js) = render_nav_matches(
             &jtape,
             None,
-            &stury::lang::jsonpath::compile("$.a").unwrap(),
+            &stury::lang::jsonpath::compile("$.a", &Default::default()).unwrap(),
         );
         assert_eq!(js, "hello\n");
     }
@@ -1636,18 +1834,33 @@ fn markdown_dos_guards_fence_space_and_outline_fm_quoting() {
 
     // 1. Pathological unclosed brackets must stay O(N) with empty link_anchors.
     let bomb_br = format!("# Links\n{}]\n", "[".repeat(50_000));
-    let br_chunks = chunk_markdown_bytes(bomb_br.as_bytes()).unwrap();
+    let br_chunks = chunk_markdown_bytes(
+        bomb_br.as_bytes(),
+        None,
+        stury::formats::markdown::DEFAULT_MAX_CHUNK_BYTES,
+    )
+    .unwrap();
     assert!(
         br_chunks[0].fields[FIELD_LINK_ANCHORS].is_empty(),
         "expected empty anchors for unclosed brackets"
     );
 
     let bomb_pa = format!("# Links\n{}] (\n", "[".repeat(50_000));
-    let pa_chunks = chunk_markdown_bytes(bomb_pa.as_bytes()).unwrap();
+    let pa_chunks = chunk_markdown_bytes(
+        bomb_pa.as_bytes(),
+        None,
+        stury::formats::markdown::DEFAULT_MAX_CHUNK_BYTES,
+    )
+    .unwrap();
     assert!(pa_chunks[0].fields[FIELD_LINK_ANCHORS].is_empty());
 
     let bomb_pa2 = format!("# Links\n{}](", "[".repeat(50_000));
-    let pa2_chunks = chunk_markdown_bytes(bomb_pa2.as_bytes()).unwrap();
+    let pa2_chunks = chunk_markdown_bytes(
+        bomb_pa2.as_bytes(),
+        None,
+        stury::formats::markdown::DEFAULT_MAX_CHUNK_BYTES,
+    )
+    .unwrap();
     assert!(
         pa2_chunks[0].fields[FIELD_LINK_ANCHORS].is_empty(),
         "expected empty anchors when no closing ')' exists"
@@ -1659,7 +1872,12 @@ fn markdown_dos_guards_fence_space_and_outline_fm_quoting() {
         deep_tag.push_str("/a");
     }
     let deep_md = format!("# Tags\n{deep_tag}\n");
-    let deep_chunks = chunk_markdown_bytes(deep_md.as_bytes()).unwrap();
+    let deep_chunks = chunk_markdown_bytes(
+        deep_md.as_bytes(),
+        None,
+        stury::formats::markdown::DEFAULT_MAX_CHUNK_BYTES,
+    )
+    .unwrap();
     let tag_count = deep_chunks[0].fields[FIELD_FRONTMATTER_TAGS]
         .split_whitespace()
         .count();
@@ -1670,7 +1888,12 @@ fn markdown_dos_guards_fence_space_and_outline_fm_quoting() {
         many_tags.push_str(&format!("#t{i:05} "));
     }
     many_tags.push('\n');
-    let many_chunks = chunk_markdown_bytes(many_tags.as_bytes()).unwrap();
+    let many_chunks = chunk_markdown_bytes(
+        many_tags.as_bytes(),
+        None,
+        stury::formats::markdown::DEFAULT_MAX_CHUNK_BYTES,
+    )
+    .unwrap();
     assert!(
         many_chunks[0].fields[FIELD_FRONTMATTER_TAGS].len() <= 4096,
         "inline tags exceeded MAX_FM_FIELD_BYTES: {}",
@@ -1679,7 +1902,12 @@ fn markdown_dos_guards_fence_space_and_outline_fm_quoting() {
 
     // 3. Leading whitespace before fenced code info string (` ``` rust `).
     let fence_md = "# Code\n``` rust\nfn helloWorld() {}\n```\n";
-    let fence_chunks = chunk_markdown_bytes(fence_md.as_bytes()).unwrap();
+    let fence_chunks = chunk_markdown_bytes(
+        fence_md.as_bytes(),
+        None,
+        stury::formats::markdown::DEFAULT_MAX_CHUNK_BYTES,
+    )
+    .unwrap();
     assert!(
         fence_chunks[0].fields[FIELD_CODE_IDENTIFIERS].starts_with("rust "),
         "code_ids={:?}",
@@ -1929,7 +2157,7 @@ SELECT 1;
     }
 
     // 6. Shell completions advertise `--md-view` and all 7 view values.
-    for shell in ["bash", "zsh", "fish", "powershell", "elvish"] {
+    for shell in ["bash", "zsh", "fish", "pwsh", "elvish"] {
         let flag_tok = if shell == "fish" {
             "-l md-view"
         } else {
@@ -2120,10 +2348,10 @@ fn cli_markdown_edit_patch_merge_atomic_verify_query_and_mcp() {
         assert!(after_atomic.contains(needle), "{after_atomic}");
     }
 
-    // 4. `stury patch` (RFC 6902 JSON Patch) on Markdown.
+    // 4. `stury edit` (RFC 6902 JSON Patch) on Markdown.
     cli_ok_contains(
         &[
-            "patch",
+            "edit",
             "--verify",
             r#"[{"op":"replace","path":"/frontmatter/title","value":"Gamma"},{"op":"replace","path":"/tables/0/tbody/tr/0/td/1","value":"99"}]"#,
             &toml_s,
@@ -2157,7 +2385,7 @@ fn cli_markdown_edit_patch_merge_atomic_verify_query_and_mcp() {
         "\n",
         r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"stury_edit","arguments":{"path":"mcp.md","filter":".frontmatter.title = \"MCP Updated\" | .tasks[0] = true","verify":true,"in_place":true}}}"#,
         "\n",
-        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"stury_patch","arguments":{"path":"mcp.md","patch":[{"op":"replace","path":"/links/0/href","value":"https://new.mcp"}],"verify":true,"in_place":true}}}"#,
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"stury_edit","arguments":{"path":"mcp.md","patch":[{"op":"replace","path":"/links/0/href","value":"https://new.mcp"}],"verify":true,"in_place":true}}}"#,
         "\n",
         r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"stury_edit_batch","arguments":{"files":["mcp.md"],"filter":".sections.guide.heading = \"MCP Guide\"","verify":true,"in_place":true}}}"#,
         "\n",
@@ -2423,7 +2651,7 @@ fn markdown_new_views_nested_tables_row_insert_and_cross_format_parity() {
         ],
     );
 
-    // RFC 7464 CLI SQL reads ALL records (previously silently read only record #1)
+    // RFC 7464 CLI SQL reads every record in the sequence.
     let rs_path = tmp.write(
         "events.json-seq",
         "\x1e{\"n\":1}\n\x1e{\"n\":2}\n\x1e{\"n\":3}\n",
@@ -2441,20 +2669,29 @@ fn markdown_new_views_nested_tables_row_insert_and_cross_format_parity() {
 
 #[test]
 fn commonmark_0312_and_gfm_spec_conformance_matrix() {
-    use stury::formats::html::write_html;
-    use stury::formats::markdown::{MarkdownOptions, parse_markdown_with_options};
+    use stury::formats::markdown::{MarkdownOptions, parse_markdown};
 
     let render = |md: &str| -> String {
         let opts = MarkdownOptions {
             frontmatter: false,
             ..MarkdownOptions::flat()
         };
-        let (tape, facts) =
-            parse_markdown_with_options(md.as_bytes(), &opts, &stury::host::NeverCancel)
-                .unwrap_or_else(|e| panic!("parse failed for {md:?}: {e}"));
-        let mut wo = WriteOptions::default();
-        wo.compact = true;
-        let out = write_html(&tape, facts.as_ref(), &wo).expect("write_html");
+        let (tape, facts) = parse_markdown(md.as_bytes(), &opts, &stury::host::NeverCancel)
+            .unwrap_or_else(|e| panic!("parse failed for {md:?}: {e}"));
+        let wo = crate::common::compact_write_opts();
+        let out = (|| -> Result<Vec<u8>, stury::model::write::WriteError> {
+            let mut __out = Vec::new();
+            let mut __w = stury::formats::html::HtmlWriter::new(wo.clone())?;
+            stury::model::write::FormatWriter::write_tree(
+                &mut __w,
+                &tape,
+                facts.as_ref(),
+                &mut __out,
+            )?;
+            stury::model::write::FormatWriter::finish(&mut __w, &mut __out)?;
+            Ok(__out)
+        })()
+        .expect("write_html");
         String::from_utf8(out).expect("utf8")
     };
 

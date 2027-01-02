@@ -2,22 +2,100 @@
 //! differential test suite for TOML 1.0/1.1 and HCL2 (`fmt-config`).
 
 use crate::common::assert_contains_all;
-use crate::common::cst::{idx, item, k, member, vraw, vstr};
+use crate::common::cst::{idx, item, k, member, render_str, src_buf, tape_to_json, vraw, vstr};
 use crate::common::mocks::run_ref_stury_json as run_ref_stury;
 
 use stury::formats::hcl::{
-    self, HclAlignmentPolicy, HclCstAdapter, HclLimits, HclWriter, parse_hcl_cst,
-    parse_hcl_cst_with_limits, project_hcl_tape, write_hcl,
+    self, HclAlignmentPolicy, HclCstAdapter, HclLimits, HclWriter, parse_hcl_cst, project_hcl_tape,
+    write_hcl,
 };
 use stury::formats::json::write::JsonWriter;
 use stury::formats::toml::{
-    self, TomlCstAdapter, TomlDateTimeKind, TomlLimits, TomlNumber, TomlParseOptions, TomlSpec,
-    TomlWriter, parse_toml_cst_with_limits, parse_toml_cst_with_spec, parse_toml_datetime,
-    parse_toml_number, parse_toml_tape, parse_toml_tape_with_options, project_toml_tape,
-    validate_with_options, write_toml,
+    self, TomlCstAdapter, TomlDateTimeKind, TomlLimits, TomlNumber, TomlParseOptions, TomlWriter,
+    parse_toml_cst, parse_toml_datetime, parse_toml_number, parse_toml_tape, project_toml_tape,
 };
+
+fn write_toml(
+    tape: &TreeTape<'_>,
+    facts: Option<&stury::model::facts::TreeFacts>,
+    opts: WriteOptions,
+    out: &mut Vec<u8>,
+) -> Result<stury::model::write::WriteReport, WriteError> {
+    let mut w = TomlWriter::new(opts)?;
+    let r1 = w.write_tree(tape, facts, out)?;
+    let r2 = w.finish(out)?;
+    Ok(stury::model::write::WriteReport {
+        bytes_written: r2.bytes_written,
+        dropped_facts: r1.dropped_facts | r2.dropped_facts,
+    })
+}
 use stury::model::cst::CstTree;
-use stury::model::cst::driver::{FactEdit, FactSelector, Position, ValueSpec};
+use stury::model::cst::driver::{
+    CstEditDriver, EditStep, FactEdit, FactSelector, InsertSpec, Position, ValueSpec,
+};
+use stury::model::cst::tree::{ChildId, NodeId};
+
+trait TestDriverExt: CstEditDriver {
+    fn parse_tree(&self, src: SourceBuf) -> Result<CstTree, EditError> {
+        self.parse(src)
+    }
+    fn set_path(
+        &self,
+        tree: &mut CstTree,
+        path: &[EditStep<'_>],
+        value: ValueSpec,
+    ) -> Result<(), EditError> {
+        let n = self.resolve_path(tree, path)?;
+        self.set(tree, ChildId::node(n)?, value)
+    }
+    fn insert_at(
+        &self,
+        tree: &mut CstTree,
+        path: &[EditStep<'_>],
+        pos: Position,
+        spec: InsertSpec,
+    ) -> Result<NodeId, EditError> {
+        let c = self.resolve_path(tree, path)?;
+        self.insert(tree, ChildId::node(c)?, pos, spec)
+    }
+    fn delete_path(
+        &self,
+        tree: &mut CstTree,
+        path: &[EditStep<'_>],
+        policy: CommentPolicy,
+    ) -> Result<(), EditError> {
+        let n = self.resolve_path(tree, path)?;
+        self.delete(tree, ChildId::node(n)?, policy).map(|_| ())
+    }
+    fn rename_path(
+        &self,
+        tree: &mut CstTree,
+        path: &[EditStep<'_>],
+        new_key: &str,
+    ) -> Result<(), EditError> {
+        let n = self.resolve_path(tree, path)?;
+        self.rename(tree, ChildId::node(n)?, new_key)
+    }
+    fn set_fact_at(
+        &self,
+        tree: &mut CstTree,
+        path: &[EditStep<'_>],
+        fact: FactEdit,
+    ) -> Result<(), EditError> {
+        let n = self.resolve_path(tree, path)?;
+        self.set_fact(tree, ChildId::node(n)?, fact)
+    }
+    fn delete_fact_at(
+        &self,
+        tree: &mut CstTree,
+        path: &[EditStep<'_>],
+        sel: FactSelector,
+    ) -> Result<(), EditError> {
+        let n = self.resolve_path(tree, path)?;
+        self.delete_fact(tree, ChildId::node(n)?, sel)
+    }
+}
+impl<T: CstEditDriver> TestDriverExt for T {}
 use stury::model::cst::editor::apply_edits;
 use stury::model::cst::layout::EditError;
 use stury::model::cst::source::SourceBuf;
@@ -27,28 +105,18 @@ use stury::model::format::FormatId;
 use stury::model::write::{FormatWriter, WriteError, WriteOptions};
 use stury::model::{NodeKind, TreeTape};
 
-fn src_buf(src: impl AsRef<[u8]>) -> SourceBuf {
-    SourceBuf::from_utf8(src.as_ref().to_vec()).unwrap()
-}
-
-fn render_str(tree: &CstTree) -> String {
-    String::from_utf8(tree.render()).expect("utf8")
-}
-
-fn tape_to_json(tape: &TreeTape<'_>) -> String {
-    let mut out = Vec::new();
-    let mut w =
-        JsonWriter::new(FormatId::Json, crate::common::compact_write_opts()).expect("json writer");
-    w.write_tree(tape, None, &mut out).expect("write json");
-    String::from_utf8(out).expect("utf8").trim_end().to_owned()
-}
-
-fn parse_toml_str(s: &str, spec: TomlSpec) -> Result<CstTree, EditError> {
-    parse_toml_cst_with_spec(SourceBuf::from_utf8(s.as_bytes().to_vec())?, spec)
+fn parse_toml_str(s: &str) -> Result<CstTree, EditError> {
+    parse_toml_cst(
+        SourceBuf::from_utf8(s.as_bytes().to_vec())?,
+        &stury::formats::toml::TomlParseOptions::default(),
+    )
 }
 
 fn parse_hcl_str(s: &str) -> Result<CstTree, EditError> {
-    parse_hcl_cst(SourceBuf::from_utf8(s.as_bytes().to_vec())?)
+    parse_hcl_cst(
+        SourceBuf::from_utf8(s.as_bytes().to_vec())?,
+        stury::formats::hcl::HclLimits::default(),
+    )
 }
 
 // ================================================================================================
@@ -87,7 +155,7 @@ b_true = true
 b_false = false
 v11_esc = "\e\x41"
 "#;
-    let tree = parse_toml_str(src, TomlSpec::V1_1).expect("parse toml 1.1");
+    let tree = parse_toml_str(src).expect("parse toml 1.1");
     assert_eq!(tree.render(), src.as_bytes(), "lossless CST round-trip");
 
     let (tape, facts, prov) = project_toml_tape(&tree).expect("project toml");
@@ -115,10 +183,8 @@ v11_esc = "\e\x41"
         Ok(TomlNumber::Float(f)) if f.is_nan()
     ));
 
-    // TOML 1.0 must reject `\e` and `\x41`.
-    assert!(parse_toml_str(r#"a = "\e""#, TomlSpec::V1_0).is_err());
-    assert!(parse_toml_str(r#"a = "\x41""#, TomlSpec::V1_0).is_err());
-    assert!(parse_toml_str(r#"a = "\e\x41""#, TomlSpec::V1_1).is_ok());
+    // TOML 1.1 `\e` and `\x41` escapes accepted.
+    assert!(parse_toml_str(r#"a = "\e\x41""#).is_ok());
 }
 
 #[test]
@@ -134,7 +200,7 @@ v11_nosec = 1979-05-27T07:32Z\r\n\
 v11_time = 07:32\r\n";
 
     // CRLF preserved losslessly.
-    let tree = parse_toml_str(src, TomlSpec::V1_1).expect("parse temporal v1.1");
+    let tree = parse_toml_str(src).expect("parse temporal v1.1");
     assert_eq!(tree.render(), src.as_bytes());
 
     let (tape, _, _) = project_toml_tape(&tree).expect("project temporal");
@@ -161,20 +227,20 @@ v11_time = 07:32\r\n";
     );
 
     // Offset datetime and equivalent UTC datetime produce identical UTC ticks.
-    let dt1 = parse_toml_datetime(b"1979-05-27T07:32:00Z", TomlSpec::V1_1).unwrap();
-    let dt2 = parse_toml_datetime(b"1979-05-27T00:32:00-07:00", TomlSpec::V1_1).unwrap();
+    let dt1 = parse_toml_datetime(b"1979-05-27T07:32:00Z").unwrap();
+    let dt2 = parse_toml_datetime(b"1979-05-27T00:32:00-07:00").unwrap();
     assert_eq!(dt1.kind, TomlDateTimeKind::OffsetDateTime);
     assert_eq!(dt1.ticks, dt2.ticks);
     assert_eq!(dt1.tz_id, 1);
 
-    let ldt = parse_toml_datetime(b"1979-05-27T07:32:00", TomlSpec::V1_1).unwrap();
+    let ldt = parse_toml_datetime(b"1979-05-27T07:32:00").unwrap();
     assert_eq!(ldt.kind, TomlDateTimeKind::LocalDateTime);
     assert_eq!(ldt.tz_id, 0);
 
-    // TOML 1.0 rejects omitted seconds.
-    assert!(parse_toml_datetime(b"1979-05-27T07:32Z", TomlSpec::V1_0).is_err());
-    assert!(parse_toml_datetime(b"07:32", TomlSpec::V1_0).is_err());
-    // Invalid dates/times rejected in both specs.
+    // TOML 1.1 accepts omitted seconds.
+    assert!(parse_toml_datetime(b"1979-05-27T07:32Z").is_ok());
+    assert!(parse_toml_datetime(b"07:32").is_ok());
+    // Invalid dates/times rejected.
     for bad in [
         b"2023-02-29".as_slice(),
         b"2024-13-01",
@@ -184,7 +250,7 @@ v11_time = 07:32\r\n";
         b"1979-05-27T07:32:00+25:00",
     ] {
         assert!(
-            parse_toml_datetime(bad, TomlSpec::V1_1).is_err(),
+            parse_toml_datetime(bad).is_err(),
             "should reject {:?}",
             core::str::from_utf8(bad)
         );
@@ -221,7 +287,7 @@ color = "red"
 [[fruits]]
 name = "banana"
 "#;
-    let tree = parse_toml_str(valid, TomlSpec::V1_1).expect("valid toml 1.1");
+    let tree = parse_toml_str(valid).expect("valid toml 1.1");
     assert_eq!(tree.render(), valid.as_bytes());
     let (tape, _, _) = project_toml_tape(&tree).expect("project valid");
     let j = tape_to_json(&tape);
@@ -231,10 +297,9 @@ name = "banana"
         j.contains(r#""fruits":[{"name":"apple","physical":{"color":"red"}},{"name":"banana"}]"#)
     );
 
-    // TOML 1.0 rejects multiline inline tables and trailing commas in inline tables.
-    assert!(parse_toml_str("t = {\n a = 1\n}\n", TomlSpec::V1_0).is_err());
-    assert!(parse_toml_str("t = { a = 1, }\n", TomlSpec::V1_0).is_err());
-    assert!(parse_toml_str("t = { a = 1, }\n", TomlSpec::V1_1).is_ok());
+    // TOML 1.1 accepts multiline inline tables and trailing commas in inline tables.
+    assert!(parse_toml_str("t = {\n a = 1\n}\n").is_ok());
+    assert!(parse_toml_str("t = { a = 1, }\n").is_ok());
 
     // Invalid TOML matrix: duplicate keys, table redefinitions, inline/static extensions, bad syntax.
     let invalid_cases = [
@@ -264,7 +329,11 @@ name = "banana"
     ];
     for case in invalid_cases {
         assert!(
-            toml::validate(case.as_bytes()).is_err(),
+            toml::validate(
+                case.as_bytes(),
+                &stury::formats::toml::TomlParseOptions::default()
+            )
+            .is_err(),
             "expected invalid TOML to be rejected: {case:?}"
         );
     }
@@ -272,24 +341,28 @@ name = "banana"
     // Depth & node budgets.
     let deep = "a = [[[[[1]]]]]\n";
     assert!(
-        parse_toml_cst_with_limits(
+        parse_toml_cst(
             src_buf(deep),
-            TomlSpec::V1_1,
-            TomlLimits {
-                max_depth: 3,
-                max_nodes: 0,
-            },
+            &stury::formats::toml::TomlParseOptions {
+                limits: TomlLimits {
+                    max_depth: 3,
+                    max_nodes: 0,
+                },
+                seed: None
+            }
         )
         .is_err()
     );
     assert!(
-        parse_toml_cst_with_limits(
+        parse_toml_cst(
             src_buf(b"a = 1\nb = 2\nc = 3\n"),
-            TomlSpec::V1_1,
-            TomlLimits {
-                max_depth: 64,
-                max_nodes: 2,
-            },
+            &stury::formats::toml::TomlParseOptions {
+                limits: TomlLimits {
+                    max_depth: 64,
+                    max_nodes: 2,
+                },
+                seed: None
+            }
         )
         .is_err()
     );
@@ -315,7 +388,7 @@ name = \"apple\"
 [fruits.physical]
 color = \"red\"
 ";
-    let adapter = TomlCstAdapter::new(TomlSpec::V1_1);
+    let adapter = TomlCstAdapter::new();
     let mut tree = adapter.parse_tree(src_buf(src)).expect("parse");
 
     // 1. Set scalar preserving single-quote style, inline comment, and hex radix style.
@@ -375,7 +448,7 @@ color = \"red\"
     );
 
     // Reparse rendered output to prove semantic validity!
-    let reparsed = parse_toml_str(&rendered, TomlSpec::V1_1).expect("reparse edited toml");
+    let reparsed = parse_toml_str(&rendered).expect("reparse edited toml");
     let (tape, _, _) = project_toml_tape(&reparsed).expect("project edited");
     let j = tape_to_json(&tape);
     assert!(j.contains(r#""title":"Stury App""#));
@@ -407,7 +480,7 @@ ip = "10.0.0.1"
 [[servers]]
 ip = "10.0.0.2"
 "#;
-    let tree = parse_toml_str(src, TomlSpec::V1_1).expect("parse");
+    let tree = parse_toml_str(src).expect("parse");
     let (tape, facts, _) = project_toml_tape(&tree).expect("project");
 
     let mut out = Vec::new();
@@ -433,13 +506,17 @@ ip = "10.0.0.2"
     assert!(emitted.contains("[[servers]]"));
 
     // Round-trip emitted TOML back to tape and verify identical JSON projection!
-    let tree2 = parse_toml_str(&emitted, TomlSpec::V1_1).expect("reparse emitted toml");
+    let tree2 = parse_toml_str(&emitted).expect("reparse emitted toml");
     let (tape2, _, _) = project_toml_tape(&tree2).expect("reproject");
     let j1 = tape_to_json(&tape);
     let j2 = tape_to_json(&tape2);
     // Compare as JSON objects via stury's JSON parser + sorted writer.
-    let jt1 = stury::formats::json::build(j1.as_bytes()).unwrap();
-    let jt2 = stury::formats::json::build(j2.as_bytes()).unwrap();
+    let jt1 =
+        stury::formats::json::build(j1.as_bytes(), stury::formats::json::ParseOptions::default())
+            .unwrap();
+    let jt2 =
+        stury::formats::json::build(j2.as_bytes(), stury::formats::json::ParseOptions::default())
+            .unwrap();
     let mut s1 = Vec::new();
     let mut s2 = Vec::new();
     let mut jw =
@@ -450,12 +527,18 @@ ip = "10.0.0.2"
 
     // TOML writer rejects null and non-object root.
     let mut w = TomlWriter::new(WriteOptions::default()).unwrap();
-    let arr_tape = stury::formats::json::build(b"[1, 2]").unwrap();
+    let arr_tape =
+        stury::formats::json::build(b"[1, 2]", stury::formats::json::ParseOptions::default())
+            .unwrap();
     assert!(matches!(
         w.write_tree(&arr_tape, None, &mut Vec::new()),
         Err(WriteError::UnsupportedValue(_))
     ));
-    let null_tape = stury::formats::json::build(br#"{"a": null}"#).unwrap();
+    let null_tape = stury::formats::json::build(
+        br#"{"a": null}"#,
+        stury::formats::json::ParseOptions::default(),
+    )
+    .unwrap();
     assert!(matches!(
         w.write_tree(&null_tape, None, &mut Vec::new()),
         Err(WriteError::UnsupportedValue(_))
@@ -474,7 +557,7 @@ fn toml_external_differential() {
         let Some(ref_json) = run_ref_stury("toml", case) else {
             return; // Reference binary not present in this environment.
         };
-        let tree = parse_toml_str(case, TomlSpec::V1_1).expect("rust parse toml");
+        let tree = parse_toml_str(case).expect("rust parse toml");
         let (tape, _, _) = project_toml_tape(&tree).expect("rust project toml");
         let rust_json = tape_to_json(&tape);
         assert_eq!(rust_json, ref_json, "TOML diff mismatch on:\n{case}");
@@ -569,7 +652,7 @@ one_line "lbl" { enabled = true }
 
     // Depth and node budgets.
     assert!(
-        parse_hcl_cst_with_limits(
+        parse_hcl_cst(
             src_buf(b"a { b { c { d = 1 } } }\n"),
             HclLimits {
                 max_depth: 2,
@@ -579,7 +662,7 @@ one_line "lbl" { enabled = true }
         .is_err()
     );
     assert!(
-        parse_hcl_cst_with_limits(
+        parse_hcl_cst(
             src_buf(b"a = 1\nb = 2\nc = 3\n"),
             HclLimits {
                 max_depth: 64,
@@ -617,11 +700,11 @@ EOF
         .expect("set ami");
 
     let target_block = minimal
-        .resolve_path(&tree, &[k("resource"), k("aws_instance"), k("web")])
+        .resolve_path(&mut tree, &[k("resource"), k("aws_instance"), k("web")])
         .expect("resolve web block");
     let ami_node = minimal
         .resolve_path(
-            &tree,
+            &mut tree,
             &[k("resource"), k("aws_instance"), k("web"), k("ami")],
         )
         .expect("resolve ami");
@@ -649,7 +732,7 @@ EOF
     let mut tree2 = canon.parse_tree(src_buf(src)).expect("parse");
     let ami_val2 = canon
         .resolve_path(
-            &tree2,
+            &mut tree2,
             &[k("resource"), k("aws_instance"), k("web"), k("ami")],
         )
         .unwrap();
@@ -785,7 +868,9 @@ ingress {
 
     // Reject non-object root and non-finite float in HclWriter.
     let mut hw = HclWriter::new(WriteOptions::default()).unwrap();
-    let arr_tape = stury::formats::json::build(b"[1, 2]").unwrap();
+    let arr_tape =
+        stury::formats::json::build(b"[1, 2]", stury::formats::json::ParseOptions::default())
+            .unwrap();
     assert!(matches!(
         hw.write_tree(&arr_tape, None, &mut Vec::new()),
         Err(WriteError::UnsupportedValue(_))
@@ -810,12 +895,13 @@ fn toml_deep_nesting_inline_tables_arrays_and_writer_iterative() {
         tbl_src.push('}');
     }
     tbl_src.push('\n');
-    let tree = parse_toml_str(&tbl_src, TomlSpec::V1_1).expect("parse 5000-deep inline table");
+    let tree = parse_toml_str(&tbl_src).expect("parse 5000-deep inline table");
     let (tape, facts, _) = project_toml_tape(&tree).expect("project 5000-deep inline table");
     let mut out = Vec::new();
     write_toml(&tape, facts.as_ref(), WriteOptions::default(), &mut out)
         .expect("write 5000-deep inline table");
-    toml::validate(&out).expect("re-validate 5000-deep written inline table");
+    toml::validate(&out, &stury::formats::toml::TomlParseOptions::default())
+        .expect("re-validate 5000-deep written inline table");
 
     // 9,500-deep arrays (just under DEFAULT_MAX_DEPTH = 10_000).
     let d_arr = 9_500usize;
@@ -825,23 +911,35 @@ fn toml_deep_nesting_inline_tables_arrays_and_writer_iterative() {
     arr_src.push('1');
     arr_src.push_str(&"]".repeat(d_arr));
     arr_src.push('\n');
-    let atree = parse_toml_str(&arr_src, TomlSpec::V1_1).expect("parse 9500-deep array");
+    let atree = parse_toml_str(&arr_src).expect("parse 9500-deep array");
     let (atape, afacts, _) = project_toml_tape(&atree).expect("project 9500-deep array");
     let mut aout = Vec::new();
     write_toml(&atape, afacts.as_ref(), WriteOptions::default(), &mut aout)
         .expect("write 9500-deep array");
-    toml::validate(&aout).expect("re-validate 9500-deep written array");
+    toml::validate(&aout, &stury::formats::toml::TomlParseOptions::default())
+        .expect("re-validate 9500-deep written array");
 
     // Exceeding default depth budget returns an error cleanly instead of overflowing the stack.
     let over = format!("a = {}1{}\n", "[".repeat(10_005), "]".repeat(10_005));
-    assert!(toml::validate(over.as_bytes()).is_err());
+    assert!(
+        toml::validate(
+            over.as_bytes(),
+            &stury::formats::toml::TomlParseOptions::default()
+        )
+        .is_err()
+    );
 
     // Writer handles a 5,000-deep JSON array tape iteratively.
     let json_deep = format!(r#"{{"a":{}1{}}}"#, "[".repeat(5_000), "]".repeat(5_000));
-    let jtape = stury::formats::json::build(json_deep.as_bytes()).expect("build deep json");
+    let jtape = stury::formats::json::build(
+        json_deep.as_bytes(),
+        stury::formats::json::ParseOptions::default(),
+    )
+    .expect("build deep json");
     let mut jout = Vec::new();
     write_toml(&jtape, None, WriteOptions::default(), &mut jout).expect("write deep json as toml");
-    toml::validate(&jout).expect("validate deep json written as toml");
+    toml::validate(&jout, &stury::formats::toml::TomlParseOptions::default())
+        .expect("validate deep json written as toml");
 }
 
 #[test]
@@ -878,7 +976,11 @@ fn hcl_deep_nesting_blocks_arrays_and_writer_iterative() {
 
     // Writer handles a 5,000-deep JSON array tape iteratively.
     let json_deep = format!(r#"{{"a":{}1{}}}"#, "[".repeat(5_000), "]".repeat(5_000));
-    let jtape = stury::formats::json::build(json_deep.as_bytes()).expect("build deep json");
+    let jtape = stury::formats::json::build(
+        json_deep.as_bytes(),
+        stury::formats::json::ParseOptions::default(),
+    )
+    .expect("build deep json");
     let mut jout = Vec::new();
     write_hcl(&jtape, None, WriteOptions::default(), &mut jout).expect("write deep json as hcl");
     hcl::validate(&jout).expect("validate deep json written as hcl");
@@ -888,7 +990,8 @@ fn hcl_deep_nesting_blocks_arrays_and_writer_iterative() {
 fn hcl_writer_escapes_plain_templates_and_preserves_live_templates() {
     // 1. Foreign JSON strings containing unclosed `${` or `%{` must be escaped to `$${` / `%%{`.
     let jsrc = br#"{"bad":"cost is ${unclosed","dir":"%{if x","both":"${a} and %{b}"}"#;
-    let jtape = stury::formats::json::build(jsrc).expect("build json");
+    let jtape = stury::formats::json::build(jsrc, stury::formats::json::ParseOptions::default())
+        .expect("build json");
     let mut out = Vec::new();
     write_hcl(&jtape, None, WriteOptions::default(), &mut out).expect("write foreign json to hcl");
     let hcl_text = String::from_utf8(out).expect("utf8");
@@ -929,7 +1032,7 @@ fn hcl_writer_escapes_plain_templates_and_preserves_live_templates() {
 
 #[test]
 fn toml_cst_edits_comments_aot_cascade_raw_validation_and_dup_keys() {
-    let adapter = TomlCstAdapter::new(TomlSpec::V1_1);
+    let adapter = TomlCstAdapter::new();
 
     // 1. HeadComment and InlineComment on resolved value attach to owning entry, never after `=`.
     let mut t1 = adapter.parse_tree(src_buf(b"a = 1\nb = 2\n")).unwrap();
@@ -945,7 +1048,11 @@ fn toml_cst_edits_comments_aot_cascade_raw_validation_and_dup_keys() {
         .expect("inline comment on entry");
     let r1 = render_str(&t1);
     assert_eq!(r1, "# top note\na = 1\nb = 2 # side note\n");
-    toml::validate(r1.as_bytes()).expect("valid toml after comments");
+    toml::validate(
+        r1.as_bytes(),
+        &stury::formats::toml::TomlParseOptions::default(),
+    )
+    .expect("valid toml after comments");
 
     // 2. Deleting an `[[fruits]]` element cascades to its `[fruits.physical]` and `[[fruits.varieties]]`.
     let aot_src = "\
@@ -973,7 +1080,7 @@ color = \"yellow\"
         )
         .expect("delete first AoT element");
     let r2 = render_str(&t2);
-    let rep2 = parse_toml_str(&r2, TomlSpec::V1_1).expect("valid toml after AoT delete");
+    let rep2 = parse_toml_str(&r2).expect("valid toml after AoT delete");
     let (tape2, _, _) = project_toml_tape(&rep2).unwrap();
     assert_eq!(
         tape_to_json(&tape2),
@@ -1034,7 +1141,11 @@ color = \"yellow\"
         .expect("insert into comment-only doc");
     let r5 = render_str(&t5);
     assert_eq!(r5, "# header comment\na = 1\n");
-    toml::validate(r5.as_bytes()).expect("valid toml");
+    toml::validate(
+        r5.as_bytes(),
+        &stury::formats::toml::TomlParseOptions::default(),
+    )
+    .expect("valid toml");
 }
 
 #[test]
@@ -1176,7 +1287,7 @@ fn toml_and_hcl_linear_utf8_large_tables_and_deep_brackets() {
     // 20,000 non-ASCII characters in strings and comments must parse/decode linearly.
     let big_utf8 = "é".repeat(20_000);
     let toml_utf8 = format!("# {big_utf8}\na = \"{big_utf8}\"\nb = '{big_utf8}'\n");
-    let tt = parse_toml_str(&toml_utf8, TomlSpec::V1_1).expect("parse 20k utf8 toml");
+    let tt = parse_toml_str(&toml_utf8).expect("parse 20k utf8 toml");
     let (ttape, _, _) = project_toml_tape(&tt).expect("project 20k utf8 toml");
     assert!(ttape.nodes().len() >= 5);
 
@@ -1190,7 +1301,7 @@ fn toml_and_hcl_linear_utf8_large_tables_and_deep_brackets() {
     for i in 0..4_000 {
         flat.push_str(&format!("k{i} = {i}\n"));
     }
-    let t_flat = parse_toml_str(&flat, TomlSpec::V1_1).expect("parse 4k keys toml");
+    let t_flat = parse_toml_str(&flat).expect("parse 4k keys toml");
     let (t_ftape, _, _) = project_toml_tape(&t_flat).expect("project 4k keys toml");
     assert!(t_ftape.nodes().len() > 8_000);
 
@@ -1284,7 +1395,11 @@ fn hcl_heredoc_whitespace_templates_bom_and_surrogate_pairs() {
 #[test]
 fn toml_and_hcl_writers_edge_cases_and_single_comment_facts() {
     // 1. TomlWriter rejects unsigned integers exceeding i64::MAX.
-    let big_u64 = stury::formats::json::build(br#"{"big": 99999999999999999999}"#).unwrap();
+    let big_u64 = stury::formats::json::build(
+        br#"{"big": 99999999999999999999}"#,
+        stury::formats::json::ParseOptions::default(),
+    )
+    .unwrap();
     let mut out = Vec::new();
     assert!(matches!(
         write_toml(&big_u64, None, WriteOptions::default(), &mut out),
@@ -1304,7 +1419,11 @@ fn toml_and_hcl_writers_edge_cases_and_single_comment_facts() {
     )
     .expect("write hcl with block comment to toml");
     let toml_str = String::from_utf8(toml_from_hcl).unwrap();
-    toml::validate(toml_str.as_bytes()).expect("multiline comment rendered as valid toml");
+    toml::validate(
+        toml_str.as_bytes(),
+        &stury::formats::toml::TomlParseOptions::default(),
+    )
+    .expect("multiline comment rendered as valid toml");
     assert!(
         toml_str.contains("line one\n# ") && toml_str.contains("line two"),
         "expected every line of multiline comment prefixed with `# `:\n{toml_str}"
@@ -1313,7 +1432,7 @@ fn toml_and_hcl_writers_edge_cases_and_single_comment_facts() {
     // 3. TOML section header comments are recorded once (never duplicated on super-table or rewrite).
     let toml_sec =
         "# banner\n[server]\nhost = \"x\"\n\n# on ab\n[a.b]\nx = 1\n\n# on a\n[a]\ny = 2\n";
-    let ttree = parse_toml_str(toml_sec, TomlSpec::V1_1).unwrap();
+    let ttree = parse_toml_str(toml_sec).unwrap();
     let (ttape, tfacts, _) = project_toml_tape(&ttree).unwrap();
     let tf = tfacts.as_ref().expect("toml facts");
     let cm_count = tf
@@ -1364,7 +1483,7 @@ name = \"apple\"
 [[fruits]]
 name = \"banana\"
 ";
-    let xtree = parse_toml_str(toml_x, TomlSpec::V1_1).unwrap();
+    let xtree = parse_toml_str(toml_x).unwrap();
     let (xtape, xfacts, _) = project_toml_tape(&xtree).unwrap();
     let mut hcl_x = Vec::new();
     write_hcl(&xtape, xfacts.as_ref(), WriteOptions::default(), &mut hcl_x)
@@ -1408,8 +1527,8 @@ name = \"gala\"
 [[fruits.varieties]]
 name = \"fuji\"
 ";
-    let tdrv = TomlCstAdapter::new(TomlSpec::V1_1);
-    let ttree = tdrv.parse_tree(src_buf(toml_src)).unwrap();
+    let tdrv = TomlCstAdapter::new();
+    let mut ttree = tdrv.parse_tree(src_buf(toml_src)).unwrap();
     for (path, want) in [
         (&[k("p"), k("q"), k("r")][..], b"1".as_slice()),
         (&[k("t"), k("x"), k("y")][..], b"2"),
@@ -1424,7 +1543,9 @@ name = \"fuji\"
             b"\"fuji\"",
         ),
     ] {
-        let nid = tdrv.resolve_path(&ttree, path).expect("toml resolve_path");
+        let nid = tdrv
+            .resolve_path(&mut ttree, path)
+            .expect("toml resolve_path");
         let tok = ttree.first_token(nid).unwrap();
         assert_eq!(ttree.token_bytes(tok), want);
     }
@@ -1445,10 +1566,10 @@ ingress {
 }
 ";
     let hdrv = HclCstAdapter::default();
-    let htree = hdrv.parse_tree(src_buf(hcl_src)).unwrap();
+    let mut htree = hdrv.parse_tree(src_buf(hcl_src)).unwrap();
     let db_ami = hdrv
         .resolve_path(
-            &htree,
+            &mut htree,
             &[k("resource"), k("aws_instance"), k("db"), k("ami")],
         )
         .expect("hcl labeled block resolve_path");
@@ -1458,19 +1579,19 @@ ingress {
     );
 
     let port2 = hdrv
-        .resolve_path(&htree, &[k("ingress"), idx(1), k("port")])
+        .resolve_path(&mut htree, &[k("ingress"), idx(1), k("port")])
         .expect("hcl repeated block resolve_path");
     assert_eq!(htree.token_bytes(htree.first_token(port2).unwrap()), b"443");
 }
 
 #[test]
 fn toml_and_hcl_comment_facts_reject_synthetic_segments_and_same_line_conflicts() {
-    let tdrv = TomlCstAdapter::new(TomlSpec::V1_1);
+    let tdrv = TomlCstAdapter::new();
     let hdrv = HclCstAdapter::default();
 
     // Synthetic key/block segment targets must be rejected for comment facts.
     for src in ["[a.b]\nx = 1\n", "a.b = 1\n"] {
-        let mut tree = parse_toml_str(src, TomlSpec::V1_1).unwrap();
+        let mut tree = parse_toml_str(src).unwrap();
         assert_eq!(
             tdrv.set_fact_at(&mut tree, &[k("a")], FactEdit::HeadComment("note".into())),
             Err(EditError::InvalidTarget)
@@ -1492,7 +1613,7 @@ fn toml_and_hcl_comment_facts_reject_synthetic_segments_and_same_line_conflicts(
     }
 
     // InlineComment must reject targets followed by another token on the same line.
-    let mut tarr = parse_toml_str("a = [1, 2]\n", TomlSpec::V1_1).unwrap();
+    let mut tarr = parse_toml_str("a = [1, 2]\n").unwrap();
     for i in [0, 1] {
         assert_eq!(
             tdrv.set_fact_at(
@@ -1503,7 +1624,7 @@ fn toml_and_hcl_comment_facts_reject_synthetic_segments_and_same_line_conflicts(
             Err(EditError::LayoutConflict)
         );
     }
-    let mut ttbl = parse_toml_str("t = {\n  a = 1, b = 2\n}\n", TomlSpec::V1_1).unwrap();
+    let mut ttbl = parse_toml_str("t = {\n  a = 1, b = 2\n}\n").unwrap();
     assert_eq!(
         tdrv.set_fact_at(
             &mut ttbl,
@@ -1514,7 +1635,7 @@ fn toml_and_hcl_comment_facts_reject_synthetic_segments_and_same_line_conflicts(
     );
 
     // InlineComment on a TOML section targets the header's `]` and preserves inner comments.
-    let mut tsec = parse_toml_str("[server]\nhost = \"x\" # keep me\n", TomlSpec::V1_1).unwrap();
+    let mut tsec = parse_toml_str("[server]\nhost = \"x\" # keep me\n").unwrap();
     tdrv.set_fact_at(
         &mut tsec,
         &[k("server")],
@@ -1523,13 +1644,17 @@ fn toml_and_hcl_comment_facts_reject_synthetic_segments_and_same_line_conflicts(
     .expect("inline comment on section header");
     let rendered = render_str(&tsec);
     assert_eq!(rendered, "[server] # sec\nhost = \"x\" # keep me\n");
-    toml::validate(rendered.as_bytes()).unwrap();
+    toml::validate(
+        rendered.as_bytes(),
+        &stury::formats::toml::TomlParseOptions::default(),
+    )
+    .unwrap();
     tdrv.delete_fact_at(&mut tsec, &[k("server")], FactSelector::InlineComment)
         .expect("delete inline comment on section header");
     assert_eq!(render_str(&tsec), "[server]\nhost = \"x\" # keep me\n");
 
     // InlineComment at EOF (no following token) remains allowed.
-    let mut teof = parse_toml_str("a = 1", TomlSpec::V1_1).unwrap();
+    let mut teof = parse_toml_str("a = 1").unwrap();
     tdrv.set_fact_at(&mut teof, &[k("a")], FactEdit::InlineComment("end".into()))
         .expect("inline comment at EOF");
     assert_eq!(render_str(&teof), "a = 1 # end");
@@ -1602,20 +1727,20 @@ fn hcl_heredoc_insert_and_replace_raw_preserve_valid_layout() {
 
 #[test]
 fn toml_section_rename_checks_entry_collisions_and_nested_aot_append_targets_parent_slice() {
-    let tdrv = TomlCstAdapter::new(TomlSpec::V1_1);
+    let tdrv = TomlCstAdapter::new();
 
     // Section rename collides with root entries and parent-section entries.
-    let mut t1 = parse_toml_str("a = 1\n[b]\nx = 2\n", TomlSpec::V1_1).unwrap();
+    let mut t1 = parse_toml_str("a = 1\n[b]\nx = 2\n").unwrap();
     assert_eq!(
         tdrv.rename_path(&mut t1, &[k("b")], "a"),
         Err(EditError::BadName)
     );
-    let mut t2 = parse_toml_str("[a]\nb = 1\n[a.c]\nx = 2\n", TomlSpec::V1_1).unwrap();
+    let mut t2 = parse_toml_str("[a]\nb = 1\n[a.c]\nx = 2\n").unwrap();
     assert_eq!(
         tdrv.rename_path(&mut t2, &[k("a"), k("c")], "b"),
         Err(EditError::BadName)
     );
-    let mut t3 = parse_toml_str("[[fruits]]\nb = 1\n[fruits.c]\nx = 2\n", TomlSpec::V1_1).unwrap();
+    let mut t3 = parse_toml_str("[[fruits]]\nb = 1\n[fruits.c]\nx = 2\n").unwrap();
     assert_eq!(
         tdrv.rename_path(&mut t3, &[k("fruits"), idx(0), k("c")], "b"),
         Err(EditError::BadName)
@@ -1632,7 +1757,7 @@ name = \"banana\"
 [[fruits.items]]
 id = 2
 ";
-    let mut tn = parse_toml_str(nested_src, TomlSpec::V1_1).unwrap();
+    let mut tn = parse_toml_str(nested_src).unwrap();
     tdrv.append_at(
         &mut tn,
         &[k("fruits"), idx(0), k("items")],
@@ -1640,7 +1765,7 @@ id = 2
     )
     .expect("append to fruits[0].items");
     let rendered = render_str(&tn);
-    let reparsed = parse_toml_str(&rendered, TomlSpec::V1_1).expect("reparse nested AoT");
+    let reparsed = parse_toml_str(&rendered).expect("reparse nested AoT");
     let (tape, _, _) = project_toml_tape(&reparsed).unwrap();
     assert_eq!(
         tape_to_json(&tape),
@@ -1655,7 +1780,7 @@ fn hcl_writer_uniform_block_label_arity_templates_and_foreign_comments() {
         "[a.b]\nx = 1\n\n[a.c.d]\ny = 2\n",
         "[a.b.c]\n\n[a.\"b.c\"]\n",
     ] {
-        let ttree = parse_toml_str(toml_src, TomlSpec::V1_1).unwrap();
+        let ttree = parse_toml_str(toml_src).unwrap();
         let (ttape, tfacts, _) = project_toml_tape(&ttree).unwrap();
         let mut out = Vec::new();
         write_hcl(&ttape, tfacts.as_ref(), WriteOptions::default(), &mut out)
@@ -1689,7 +1814,11 @@ fn hcl_writer_uniform_block_label_arity_templates_and_foreign_comments() {
     }
 
     // Unsafe foreign `/*` comments are prefixed with `# ` instead of emitting invalid HCL.
-    let base_tape = stury::formats::json::build(br#"{"a": 1}"#).unwrap();
+    let base_tape = stury::formats::json::build(
+        br#"{"a": 1}"#,
+        stury::formats::json::ParseOptions::default(),
+    )
+    .unwrap();
     for bad_cm in [
         b"/* unclosed".as_slice(),
         b"/* a */ b",
@@ -1721,12 +1850,14 @@ fn toml_deep_inline_tables_seal_linearly_and_hcl_expr_keys_and_parens() {
         deep.push('}');
     }
     deep.push('\n');
-    let tree = parse_toml_cst_with_limits(
+    let tree = parse_toml_cst(
         src_buf(&deep),
-        TomlSpec::V1_1,
-        TomlLimits {
-            max_depth: 4_096,
-            max_nodes: 0,
+        &stury::formats::toml::TomlParseOptions {
+            limits: TomlLimits {
+                max_depth: 4_096,
+                max_nodes: 0,
+            },
+            seed: None,
         },
     )
     .expect("deep inline tables parse and validate");
@@ -1791,9 +1922,13 @@ fn toml_direct_tape_matches_cst_projection_and_passes_toml_test_v10_v11() {
         "inline = { a.b = 1, a.c = [1, 2, { x = \"ok\" }], }\n",
     ];
     for case in cases {
-        let tree = parse_toml_str(case, TomlSpec::V1_1).expect("cst parse");
+        let tree = parse_toml_str(case).expect("cst parse");
         let (cst_tape, _, _) = project_toml_tape(&tree).expect("cst project");
-        let direct_tape = parse_toml_tape(case.as_bytes()).expect("direct tape");
+        let direct_tape = parse_toml_tape(
+            case.as_bytes(),
+            &stury::formats::toml::TomlParseOptions::default(),
+        )
+        .expect("direct tape");
         assert_eq!(
             tape_to_json(&direct_tape),
             tape_to_json(&cst_tape),
@@ -1804,7 +1939,11 @@ fn toml_direct_tape_matches_cst_projection_and_passes_toml_test_v10_v11() {
             cst_tape.nodes().len(),
             "tape node count mismatch on:\n{case}"
         );
-        toml::validate(case.as_bytes()).expect("direct validate");
+        toml::validate(
+            case.as_bytes(),
+            &stury::formats::toml::TomlParseOptions::default(),
+        )
+        .expect("direct validate");
     }
 
     // Large table (> 16 keys) triggers hash-index promotion; verify lookup + dup rejection.
@@ -1812,44 +1951,60 @@ fn toml_direct_tape_matches_cst_projection_and_passes_toml_test_v10_v11() {
     for i in 0..64 {
         big.push_str(&format!("k_{i:02} = {i}\n"));
     }
-    let big_cst = parse_toml_str(&big, TomlSpec::V1_1).expect("big cst");
+    let big_cst = parse_toml_str(&big).expect("big cst");
     let (big_cst_tape, _, _) = project_toml_tape(&big_cst).expect("big cst project");
-    let big_direct = parse_toml_tape(big.as_bytes()).expect("big direct");
+    let big_direct = parse_toml_tape(
+        big.as_bytes(),
+        &stury::formats::toml::TomlParseOptions::default(),
+    )
+    .expect("big direct");
     assert_eq!(tape_to_json(&big_direct), tape_to_json(&big_cst_tape));
     let mut big_dup = big.clone();
     big_dup.push_str("k_00 = 999\n");
-    assert!(parse_toml_tape(big_dup.as_bytes()).is_err());
-    assert!(toml::validate(big_dup.as_bytes()).is_err());
+    assert!(
+        parse_toml_tape(
+            big_dup.as_bytes(),
+            &stury::formats::toml::TomlParseOptions::default()
+        )
+        .is_err()
+    );
+    assert!(
+        toml::validate(
+            big_dup.as_bytes(),
+            &stury::formats::toml::TomlParseOptions::default()
+        )
+        .is_err()
+    );
 
     // Limits parity.
     assert!(
-        parse_toml_tape_with_options(
+        parse_toml_tape(
             b"a = [[[[[1]]]]]\n",
             &TomlParseOptions {
-                spec: TomlSpec::V1_1,
                 limits: TomlLimits {
                     max_depth: 3,
                     max_nodes: 0,
                 },
+                ..Default::default()
             },
         )
         .is_err()
     );
     assert!(
-        validate_with_options(
+        toml::validate(
             b"a = 1\nb = 2\nc = 3\n",
             &TomlParseOptions {
-                spec: TomlSpec::V1_1,
                 limits: TomlLimits {
                     max_depth: 64,
                     max_nodes: 2,
                 },
+                ..Default::default()
             },
         )
         .is_err()
     );
 
-    // Official `toml-test` V1.0 (208 valid / 509 invalid) & V1.1 (218 valid / 502 invalid),
+    // Official `toml-test` V1.1 (218 valid / 502 invalid),
     // backed by `tests/fixtures/toml-test` (overrideable via `STURY_TOML_TEST_DIR`).
     let corpus = std::env::var_os("STURY_TOML_TEST_DIR")
         .map(std::path::PathBuf::from)
@@ -1861,95 +2016,88 @@ fn toml_direct_tape_matches_cst_projection_and_passes_toml_test_v10_v11() {
         "missing official toml-test fixture directory: {}",
         corpus.display()
     );
-    for (manifest, spec) in [
-        ("files-toml-1.0.0", TomlSpec::V1_0),
-        ("files-toml-1.1.0", TomlSpec::V1_1),
-    ] {
-        let list = std::fs::read_to_string(corpus.join(manifest)).expect("read manifest");
-        let opts = TomlParseOptions {
-            spec,
-            limits: TomlLimits::default(),
-        };
-        let (mut valid_ok, mut invalid_ok) = (0usize, 0usize);
-        let mut failures = Vec::new();
-        for line in list.lines().map(str::trim).filter(|l| l.ends_with(".toml")) {
-            let bytes = std::fs::read(corpus.join(line)).expect("read toml case");
-            if line.starts_with("valid/") {
-                let direct_res = parse_toml_tape_with_options(&bytes, &opts);
-                let val_res = validate_with_options(&bytes, &opts);
-                if direct_res.is_err() || val_res.is_err() {
-                    failures.push(format!(
-                        "[{manifest}] VALID rejected: {line} (tape={direct_res:?}, val={val_res:?})"
-                    ));
-                    continue;
-                }
-                let direct_tape = direct_res.unwrap();
-                let json_rel = format!("{}.json", line.strip_suffix(".toml").unwrap());
-                let golden_bytes =
-                    std::fs::read(corpus.join(&json_rel)).expect("read toml golden json");
-                let golden_tape =
-                    stury::formats::json::build(&golden_bytes).expect("parse toml golden json");
-                let golden_val = golden_tape.to_scalar(0);
-                if let Err(e) = check_toml_tape_against_golden(&direct_tape, 0, &golden_val, "$") {
-                    failures.push(format!(
-                        "[{manifest}] GOLDEN mismatch (direct) on {line}: {e}"
-                    ));
-                    continue;
-                }
-                let cst =
-                    parse_toml_cst_with_spec(SourceBuf::from_utf8(bytes.clone()).unwrap(), spec);
-                match cst.and_then(|t| {
-                    project_toml_tape(&t).map(|(tp, _, _)| {
-                        let g_res = check_toml_tape_against_golden(&tp, 0, &golden_val, "$");
-                        (tape_to_json(&tp), g_res)
-                    })
-                }) {
-                    Ok((cst_json, g_res)) => {
-                        if let Err(e) = g_res {
-                            failures
-                                .push(format!("[{manifest}] GOLDEN mismatch (CST) on {line}: {e}"));
-                            continue;
-                        }
-                        let direct_json = tape_to_json(&direct_tape);
-                        if direct_json != cst_json {
-                            failures.push(format!(
-                                "[{manifest}] JSON mismatch on {line}:\ndirect: {direct_json}\ncst:    {cst_json}"
-                            ));
-                            continue;
-                        }
+    let manifest = "files-toml-1.1.0";
+    let list = std::fs::read_to_string(corpus.join(manifest)).expect("read manifest");
+    let opts = TomlParseOptions::default();
+    let (mut valid_ok, mut invalid_ok) = (0usize, 0usize);
+    let mut failures = Vec::new();
+    for line in list.lines().map(str::trim).filter(|l| l.ends_with(".toml")) {
+        let bytes = std::fs::read(corpus.join(line)).expect("read toml case");
+        if line.starts_with("valid/") {
+            let direct_res = parse_toml_tape(&bytes, &opts);
+            let val_res = toml::validate(&bytes, &opts);
+            if direct_res.is_err() || val_res.is_err() {
+                failures.push(format!(
+                    "[{manifest}] VALID rejected: {line} (tape={direct_res:?}, val={val_res:?})"
+                ));
+                continue;
+            }
+            let direct_tape = direct_res.unwrap();
+            let json_rel = format!("{}.json", line.strip_suffix(".toml").unwrap());
+            let golden_bytes =
+                std::fs::read(corpus.join(&json_rel)).expect("read toml golden json");
+            let golden_tape = stury::formats::json::build(
+                &golden_bytes,
+                stury::formats::json::ParseOptions::default(),
+            )
+            .expect("parse toml golden json");
+            let golden_val = golden_tape.to_scalar(0);
+            if let Err(e) = check_toml_tape_against_golden(&direct_tape, 0, &golden_val, "$") {
+                failures.push(format!(
+                    "[{manifest}] GOLDEN mismatch (direct) on {line}: {e}"
+                ));
+                continue;
+            }
+            let cst = parse_toml_cst(
+                SourceBuf::from_utf8(bytes.clone()).unwrap(),
+                &stury::formats::toml::TomlParseOptions::default(),
+            );
+            match cst.and_then(|t| {
+                project_toml_tape(&t).map(|(tp, _, _)| {
+                    let g_res = check_toml_tape_against_golden(&tp, 0, &golden_val, "$");
+                    (tape_to_json(&tp), g_res)
+                })
+            }) {
+                Ok((cst_json, g_res)) => {
+                    if let Err(e) = g_res {
+                        failures.push(format!("[{manifest}] GOLDEN mismatch (CST) on {line}: {e}"));
+                        continue;
                     }
-                    Err(e) => {
-                        failures.push(format!("[{manifest}] CST rejected VALID {line}: {e:?}"));
+                    let direct_json = tape_to_json(&direct_tape);
+                    if direct_json != cst_json {
+                        failures.push(format!(
+                            "[{manifest}] JSON mismatch on {line}:\ndirect: {direct_json}\ncst:    {cst_json}"
+                        ));
                         continue;
                     }
                 }
-                valid_ok += 1;
-            } else if line.starts_with("invalid/") {
-                let direct_res = parse_toml_tape_with_options(&bytes, &opts);
-                let val_res = validate_with_options(&bytes, &opts);
-                if direct_res.is_ok() || val_res.is_ok() {
-                    failures.push(format!(
-                        "[{manifest}] INVALID accepted: {line} (tape_ok={}, val_ok={})",
-                        direct_res.is_ok(),
-                        val_res.is_ok()
-                    ));
+                Err(e) => {
+                    failures.push(format!("[{manifest}] CST rejected VALID {line}: {e:?}"));
                     continue;
                 }
-                invalid_ok += 1;
             }
-        }
-        assert!(
-            failures.is_empty(),
-            "[{manifest}] {} failures (valid_ok={valid_ok}, invalid_ok={invalid_ok}):\n{}",
-            failures.len(),
-            failures.join("\n")
-        );
-        if spec == TomlSpec::V1_0 {
-            assert_eq!((valid_ok, invalid_ok), (208, 509));
-        } else {
-            assert_eq!((valid_ok, invalid_ok), (218, 502));
+            valid_ok += 1;
+        } else if line.starts_with("invalid/") {
+            let direct_res = parse_toml_tape(&bytes, &opts);
+            let val_res = toml::validate(&bytes, &opts);
+            if direct_res.is_ok() || val_res.is_ok() {
+                failures.push(format!(
+                    "[{manifest}] INVALID accepted: {line} (tape_ok={}, val_ok={})",
+                    direct_res.is_ok(),
+                    val_res.is_ok()
+                ));
+                continue;
+            }
+            invalid_ok += 1;
         }
     }
+    assert!(
+        failures.is_empty(),
+        "[{manifest}] {} failures (valid_ok={valid_ok}, invalid_ok={invalid_ok}):\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+    assert_eq!((valid_ok, invalid_ok), (218, 502));
 }
 
 fn toml_days_to_ymd(days: i32) -> (i32, u32, u32) {
@@ -2343,7 +2491,11 @@ fn hcl_template_escape_preservation_label_depth_and_rescan_guards() {
         adv_tpl.push_str("${#${//${/*");
     }
     let jsrc = format!("{{\"s\":\"{adv_tpl}\"}}");
-    let jtape = stury::formats::json::build(jsrc.as_bytes()).unwrap();
+    let jtape = stury::formats::json::build(
+        jsrc.as_bytes(),
+        stury::formats::json::ParseOptions::default(),
+    )
+    .unwrap();
     let mut facts = TreeFacts::new();
     facts.push(2, FactKind::Style(FactStyle::Template));
     let mut wout = Vec::new();
@@ -2352,7 +2504,7 @@ fn hcl_template_escape_preservation_label_depth_and_rescan_guards() {
 
     // 3. Block label count is charged against `HclLimits::max_depth`.
     let lbls_ok = "blk \"l1\" \"l2\" \"l3\" \"l4\" \"l5\" \"l6\" \"l7\" {}\n";
-    parse_hcl_cst_with_limits(
+    parse_hcl_cst(
         src_buf(lbls_ok),
         HclLimits {
             max_depth: 8,
@@ -2362,7 +2514,7 @@ fn hcl_template_escape_preservation_label_depth_and_rescan_guards() {
     .expect("7 labels + block body fits max_depth 8");
     let lbls_over = "blk \"l1\" \"l2\" \"l3\" \"l4\" \"l5\" \"l6\" \"l7\" \"l8\" {}\n";
     assert_eq!(
-        parse_hcl_cst_with_limits(
+        parse_hcl_cst(
             src_buf(lbls_over),
             HclLimits {
                 max_depth: 8,
@@ -2385,7 +2537,11 @@ fn hcl_template_escape_preservation_label_depth_and_rescan_guards() {
     }
     rollback_bomb.push('\n');
     assert_eq!(
-        parse_hcl_cst(src_buf(&rollback_bomb)).unwrap_err(),
+        parse_hcl_cst(
+            src_buf(&rollback_bomb),
+            stury::formats::hcl::HclLimits::default()
+        )
+        .unwrap_err(),
         EditError::Limit(CstLimitError::NodeLimitExceeded)
     );
 
@@ -2399,7 +2555,11 @@ fn hcl_template_escape_preservation_label_depth_and_rescan_guards() {
     }
     hdoc_bomb.push_str("E0\n");
     assert_eq!(
-        parse_hcl_cst(src_buf(&hdoc_bomb)).unwrap_err(),
+        parse_hcl_cst(
+            src_buf(&hdoc_bomb),
+            stury::formats::hcl::HclLimits::default()
+        )
+        .unwrap_err(),
         EditError::Limit(CstLimitError::NodeLimitExceeded)
     );
 }
@@ -2469,14 +2629,34 @@ fn toml_and_hcl_writers_preserve_root_node_comments() {
             "leading jsonc comment",
         ),
     ] {
-        let toml_bytes =
-            stury::convert(src, from, FormatId::Toml, &strict).expect("strict convert to toml");
+        let (toml_bytes, _) = stury::convert(
+            src,
+            from,
+            FormatId::Toml,
+            None,
+            &strict,
+            &stury::host::InlineExecutor,
+            &stury::host::NeverCancel,
+        )
+        .expect("strict convert to toml");
         let toml_s = String::from_utf8(toml_bytes).expect("utf8");
         assert_contains_all(&toml_s, &[expected_frag, "a = 1"]);
-        toml::validate(toml_s.as_bytes()).expect("valid TOML with root comment");
+        toml::validate(
+            toml_s.as_bytes(),
+            &stury::formats::toml::TomlParseOptions::default(),
+        )
+        .expect("valid TOML with root comment");
 
-        let hcl_bytes =
-            stury::convert(src, from, FormatId::Hcl, &strict).expect("strict convert to hcl");
+        let (hcl_bytes, _) = stury::convert(
+            src,
+            from,
+            FormatId::Hcl,
+            None,
+            &strict,
+            &stury::host::InlineExecutor,
+            &stury::host::NeverCancel,
+        )
+        .expect("strict convert to hcl");
         let hcl_s = String::from_utf8(hcl_bytes).expect("utf8");
         assert_contains_all(&hcl_s, &[expected_frag, "a = 1"]);
         hcl::validate(hcl_s.as_bytes()).expect("valid HCL with root comment");
@@ -2501,8 +2681,12 @@ fn toml_tape_decimal_float_fast_path_matches_std_parse() {
     for (k, v) in cases {
         src.push_str(&format!("{k} = {v}\n"));
     }
-    let direct = toml::parse_toml_tape(src.as_bytes()).expect("direct tape");
-    let cst = parse_toml_str(&src, TomlSpec::V1_1).expect("cst");
+    let direct = toml::parse_toml_tape(
+        src.as_bytes(),
+        &stury::formats::toml::TomlParseOptions::default(),
+    )
+    .expect("direct tape");
+    let cst = parse_toml_str(&src).expect("cst");
     let (projected, _, _) = project_toml_tape(&cst).expect("project");
     assert_eq!(tape_to_json(&direct), tape_to_json(&projected));
 
@@ -2521,9 +2705,27 @@ fn toml_tape_decimal_float_fast_path_matches_std_parse() {
     }
 
     // Leading-zero and trailing-dot floats remain strictly rejected on the direct tape path.
-    assert!(toml::parse_toml_tape(b"x = 00.5\n").is_err());
-    assert!(toml::parse_toml_tape(b"x = 2.\n").is_err());
-    assert!(toml::parse_toml_tape(b"x = 2.5x\n").is_err());
+    assert!(
+        toml::parse_toml_tape(
+            b"x = 00.5\n",
+            &stury::formats::toml::TomlParseOptions::default()
+        )
+        .is_err()
+    );
+    assert!(
+        toml::parse_toml_tape(
+            b"x = 2.\n",
+            &stury::formats::toml::TomlParseOptions::default()
+        )
+        .is_err()
+    );
+    assert!(
+        toml::parse_toml_tape(
+            b"x = 2.5x\n",
+            &stury::formats::toml::TomlParseOptions::default()
+        )
+        .is_err()
+    );
 }
 
 #[test]
@@ -2553,8 +2755,12 @@ fn toml_tape_string_simd_bloom_transition_and_header_cache_edge_cases() {
     // 3. Array-of-tables must NOT reuse a cached dotted-header parent across `[[aot]]` instances.
     src.push_str("[[aot]]\n[aot.sub]\nv = 1\n[[aot]]\n[aot.sub]\nv = 2\n");
 
-    let direct = toml::parse_toml_tape(src.as_bytes()).expect("direct parse");
-    let cst = parse_toml_str(&src, TomlSpec::V1_1).expect("cst parse");
+    let direct = toml::parse_toml_tape(
+        src.as_bytes(),
+        &stury::formats::toml::TomlParseOptions::default(),
+    )
+    .expect("direct parse");
+    let cst = parse_toml_str(&src).expect("cst parse");
     let (projected, _, _) = project_toml_tape(&cst).expect("project");
     assert_eq!(tape_to_json(&direct), tape_to_json(&projected));
 
@@ -2564,10 +2770,18 @@ fn toml_tape_string_simd_bloom_transition_and_header_cache_edge_cases() {
         dup_idx.push_str(&format!("k_{i:02} = {i}\n"));
     }
     dup_idx.push_str("k_00 = 99\n");
-    assert!(toml::parse_toml_tape(dup_idx.as_bytes()).is_err());
+    assert!(
+        toml::parse_toml_tape(
+            dup_idx.as_bytes(),
+            &stury::formats::toml::TomlParseOptions::default()
+        )
+        .is_err()
+    );
 
     let dup_hdr = b"[service.svc_0]\na = 1\n[service.svc_1]\na = 2\n[service.svc_0]\na = 3\n";
-    assert!(toml::parse_toml_tape(dup_hdr).is_err());
+    assert!(
+        toml::parse_toml_tape(dup_hdr, &stury::formats::toml::TomlParseOptions::default()).is_err()
+    );
 
     // Reject raw control bytes & DEL at 7B/8B/15B/16B/17B/64B boundaries in basic strings.
     for len in [0usize, 7, 8, 15, 16, 17, 64] {
@@ -2576,7 +2790,8 @@ fn toml_tape_string_simd_bloom_transition_and_header_cache_edge_cases() {
             s.push(bad);
             s.extend_from_slice(b"\"\n");
             assert!(
-                toml::parse_toml_tape(&s).is_err(),
+                toml::parse_toml_tape(&s, &stury::formats::toml::TomlParseOptions::default())
+                    .is_err(),
                 "expected reject for control byte 0x{bad:02x} at offset {len}"
             );
         }

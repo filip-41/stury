@@ -12,7 +12,7 @@ use super::super::parse::{
     FunnelLexer128, LineScratch, RawValSpan, classify_unquoted_scalar, is_blank_or_comment,
     run_line_into_sink,
 };
-use super::super::{LogfmtOptions, stream_logfmt_zero_dom_with_bom};
+use super::super::{LogfmtOptions, stream_logfmt_zero_dom};
 use super::schema::{
     ProjColBuilder, ProjectedKeySlot, eval_raw_predicate, sniff_log_format_read_at,
     supports_raw_byte_predicate,
@@ -901,7 +901,14 @@ impl LogfmtProjectedCursor<'_> {
             row_start_off: 0,
             err: None,
         };
-        let res = stream_logfmt_zero_dom_with_bom(slice, self.src.opts, strip_bom, &mut sink);
+        let res = stream_logfmt_zero_dom(
+            slice,
+            LogfmtOptions {
+                strip_bom,
+                ..self.src.opts
+            },
+            &mut sink,
+        );
         if let Some(e) = sink.err {
             return Err(e);
         }

@@ -22,11 +22,9 @@ const MAX_FOOTER_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum byte gap between adjacent page ranges merged into one coalesced `ReadAt` call (64 KiB).
 const COALESCE_GAP_BYTES: u64 = 64 * 1024;
 
-pub(super) type FetchedSpan = CoalescedSpan;
-
 pub(super) struct MorselBytes<'a> {
     pub(super) full: Option<&'a [u8]>,
-    pub(super) spans: &'a [FetchedSpan],
+    pub(super) spans: &'a [CoalescedSpan],
 }
 
 fn checked_tail<'a>(
@@ -307,7 +305,7 @@ pub(super) fn fetch_coalesced_ranges(
     ranges: &mut [(u64, u64)],
     max_page_bytes: usize,
     budget: &Option<Arc<dyn BudgetAccount>>,
-) -> Result<Vec<FetchedSpan>, ParquetError> {
+) -> Result<Vec<CoalescedSpan>, ParquetError> {
     let max_span = max_page_bytes.max(16 * 1024 * 1024) as u64;
     fetch_coalesced_spans(
         reader,

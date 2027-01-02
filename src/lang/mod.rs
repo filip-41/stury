@@ -376,18 +376,18 @@ pub(crate) struct EmbedTok {
 }
 
 #[cfg(any(feature = "query-core", feature = "query-nav", feature = "query-peg"))]
-pub(crate) struct ScannedEmbed {
-    pub spec: crate::ir::EmbedSpec,
-    pub target_expr: Option<String>,
-    pub target_offset: usize,
+struct ScannedEmbed {
+    spec: crate::ir::EmbedSpec,
+    target_expr: Option<String>,
+    target_offset: usize,
     #[cfg_attr(not(feature = "query-core"), allow(dead_code))]
-    pub explicit_mode: Option<crate::ir::EmbedMode>,
-    pub next_pos: usize,
+    explicit_mode: Option<crate::ir::EmbedMode>,
+    next_pos: usize,
 }
 
 #[cfg(any(feature = "query-core", feature = "query-nav", feature = "query-peg"))]
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum EmbedScanErrKind {
+enum EmbedScanErrKind {
     Syntax,
     FormatTag,
     BadMode,
@@ -397,7 +397,7 @@ pub(crate) enum EmbedScanErrKind {
 #[cfg(feature = "query-core")]
 impl EmbedScanErrKind {
     #[inline]
-    pub(crate) fn map<T>(self, syntax: T, semantic: T, depth: T) -> T {
+    fn map<T>(self, syntax: T, semantic: T, depth: T) -> T {
         match self {
             Self::FormatTag | Self::BadMode => semantic,
             Self::Depth => depth,
@@ -407,17 +407,17 @@ impl EmbedScanErrKind {
 }
 
 #[cfg(any(feature = "query-core", feature = "query-nav", feature = "query-peg"))]
-pub(crate) struct EmbedScanError {
-    pub offset: usize,
-    pub kind: EmbedScanErrKind,
+struct EmbedScanError {
+    offset: usize,
+    kind: EmbedScanErrKind,
     #[cfg(feature = "query-core")]
-    pub message: String,
+    message: String,
 }
 
 /// Maps an [`EmbedScanError`] into a static zero-allocation [`CompileError`].
 #[cfg(any(feature = "query-core", feature = "query-nav", feature = "query-peg"))]
 #[inline]
-pub(crate) fn scan_embed_compile_err(e: EmbedScanError) -> CompileError {
+fn scan_embed_compile_err(e: EmbedScanError) -> CompileError {
     let (kind, msg) = match e.kind {
         EmbedScanErrKind::FormatTag => (
             CompileErrorKind::Semantic,
@@ -509,18 +509,14 @@ pub(crate) fn scan_trailing_embeds(
 
 /// Scans a `~lang[(expr)][:mode][#...]{...}[#...]` embedded query starting at byte offset `start` (`'~'`).
 #[cfg(any(feature = "query-core", feature = "query-nav", feature = "query-peg"))]
-pub(crate) fn scan_embed(
-    src: &str,
-    start: usize,
-    max_depth: usize,
-) -> Result<ScannedEmbed, EmbedScanError> {
+fn scan_embed(src: &str, start: usize, max_depth: usize) -> Result<ScannedEmbed, EmbedScanError> {
     use crate::ir::EmbedMode;
     use lex_common::{Q_BS, Q_SQ, Q_SQL, scan_balanced, scan_while};
-    let err = |offset, kind, _msg: String| EmbedScanError {
+    let err = |offset, kind, _msg: &dyn Fn() -> String| EmbedScanError {
         offset,
         kind,
         #[cfg(feature = "query-core")]
-        message: _msg,
+        message: _msg(),
     };
     let (bytes, n, mut i) = (src.as_bytes(), src.len(), start + 1);
     let lstart = i;
@@ -528,40 +524,31 @@ pub(crate) fn scan_embed(
         c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-')
     });
     if i == lstart {
-        return Err(err(
-            start,
-            EmbedScanErrKind::Syntax,
-            String::from("expected ~lang{...} embed expression"),
-        ));
+        return Err(err(start, EmbedScanErrKind::Syntax, &|| {
+            String::from("expected ~lang{...} embed expression")
+        }));
     }
     let lang = src[lstart..i].to_ascii_lowercase();
     if is_format_tag(&lang) {
-        return Err(err(
-            start,
-            EmbedScanErrKind::FormatTag,
+        return Err(err(start, EmbedScanErrKind::FormatTag, &|| {
             alloc::format!(
                 "~{lang}{{...}} is a data format, not a query language; supported embedded query languages are ~sq, ~jq, ~sql, ~jsonpath, ~xpath, ~css, ~peg"
-            ),
-        ));
+            )
+        }));
     }
     let (target_expr, target_offset) = if bytes.get(i) == Some(&b'(') {
         i += 1;
         let pstart = i;
         scan_balanced(bytes, &mut i, (b'(', b')'), max_depth, Q_SQ).map_err(|over| {
-            let (off, kind, msg) = if over {
-                (
-                    i,
-                    EmbedScanErrKind::Depth,
-                    String::from("embedded target expression nesting limit exceeded"),
-                )
+            if over {
+                err(i, EmbedScanErrKind::Depth, &|| {
+                    String::from("embedded target expression nesting limit exceeded")
+                })
             } else {
-                (
-                    start,
-                    EmbedScanErrKind::Syntax,
-                    alloc::format!("unterminated target expression in ~{lang}(...){{...}}"),
-                )
-            };
-            err(off, kind, msg)
+                err(start, EmbedScanErrKind::Syntax, &|| {
+                    alloc::format!("unterminated target expression in ~{lang}(...){{...}}")
+                })
+            }
         })?;
         let raw = &src[pstart..i];
         let lead_ws = raw.len() - raw.trim_start().len();
@@ -576,13 +563,11 @@ pub(crate) fn scan_embed(
         scan_while(bytes, &mut i, |c| c.is_ascii_alphabetic());
         let mode_str = &src[mstart..i];
         Some(EmbedMode::parse(mode_str).ok_or_else(|| {
-            err(
-                mstart,
-                EmbedScanErrKind::BadMode,
+            err(mstart, EmbedScanErrKind::BadMode, &|| {
                 alloc::format!(
                     "unknown embed mode ':{mode_str}'; expected :scalar, :table, or :text"
-                ),
-            )
+                )
+            })
         })?)
     } else {
         None
@@ -592,11 +577,9 @@ pub(crate) fn scan_embed(
     scan_while(bytes, &mut i, |c| c == b'#');
     let hashes = i - hstart;
     if bytes.get(i) != Some(&b'{') {
-        return Err(err(
-            start,
-            EmbedScanErrKind::Syntax,
-            alloc::format!("expected ~{lang}{{...}} or ~{lang}#{{...}}# embed body"),
-        ));
+        return Err(err(start, EmbedScanErrKind::Syntax, &|| {
+            alloc::format!("expected ~{lang}{{...}} or ~{lang}#{{...}}# embed body")
+        }));
     }
     i += 1;
     let bstart = i;
@@ -609,30 +592,23 @@ pub(crate) fn scan_embed(
             i += 1;
         }
         if i >= n {
-            return Err(err(
-                start,
-                EmbedScanErrKind::Syntax,
-                alloc::format!("unterminated raw ~{lang}#{{...}}# embed"),
-            ));
+            return Err(err(start, EmbedScanErrKind::Syntax, &|| {
+                alloc::format!("unterminated raw ~{lang}#{{...}}# embed")
+            }));
         }
         (true, i + 1 + hashes)
     } else {
         let qm = if lang == "sql" { Q_SQL } else { Q_BS };
         scan_balanced(bytes, &mut i, (b'{', b'}'), max_depth, qm).map_err(|over| {
-            let (off, kind, msg) = if over {
-                (
-                    i,
-                    EmbedScanErrKind::Depth,
-                    String::from("embedded query brace nesting limit exceeded"),
-                )
+            if over {
+                err(i, EmbedScanErrKind::Depth, &|| {
+                    String::from("embedded query brace nesting limit exceeded")
+                })
             } else {
-                (
-                    start,
-                    EmbedScanErrKind::Syntax,
-                    alloc::format!("unterminated ~{lang}{{...}} embed"),
-                )
-            };
-            err(off, kind, msg)
+                err(start, EmbedScanErrKind::Syntax, &|| {
+                    alloc::format!("unterminated ~{lang}{{...}} embed")
+                })
+            }
         })?;
         (false, i + 1)
     };

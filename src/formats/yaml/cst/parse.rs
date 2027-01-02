@@ -44,8 +44,8 @@ fn push_trivia(
     }
 }
 
-#[cfg_attr(not(any(feature = "cst", test)), allow(dead_code))]
-pub(crate) const DEFAULT_YAML_MAX_DEPTH: usize = 128;
+/// Default maximum YAML container nesting depth (`128`).
+pub const DEFAULT_YAML_MAX_DEPTH: usize = 128;
 pub(crate) const MAX_TAG_HANDLES_PER_DOC: usize = 64;
 pub(crate) const MAX_TAG_PREFIX_BYTES: usize = 4096;
 
@@ -515,15 +515,10 @@ pub(super) fn parse_yaml_with_policy_offset<P: YamlModePolicy>(
     }
 }
 
-/// Parses a YAML 1.2 document or multi-document stream into a lossless [`CstTree`].
+/// Parses a YAML 1.2 document or multi-document stream into a lossless [`CstTree`], enforcing
+/// maximum container nesting `max_depth`.
 #[cfg(feature = "cst")]
-pub fn parse_yaml_cst(src: SourceBuf) -> Result<CstTree, EE> {
-    parse_yaml_cst_with_depth(src, DEFAULT_YAML_MAX_DEPTH)
-}
-
-/// Parses a YAML 1.2 document or stream with an explicit maximum container nesting `max_depth`.
-#[cfg(feature = "cst")]
-pub fn parse_yaml_cst_with_depth(src: SourceBuf, max_depth: usize) -> Result<CstTree, EE> {
+pub fn parse_yaml_cst(src: SourceBuf, max_depth: usize) -> Result<CstTree, EE> {
     parse_yaml_cst_with_depth_offset(src, max_depth).map_err(|(e, _)| e)
 }
 
@@ -544,53 +539,21 @@ pub(crate) fn parse_yaml_cst_with_depth_offset(
 }
 
 /// Strictly validates a YAML 1.2 document or multi-document stream without building a CST or
-/// tape, enforcing the default maximum container nesting depth (`128`).
-pub fn validate_yaml(src: &[u8]) -> Result<(), EE> {
-    validate_yaml_with_opts(
-        src,
-        super::project::YamlReadOptions::for_source_len(src.len()),
-    )
+/// tape under [`super::project::YamlReadOptions`].
+pub fn validate(src: &[u8], opts: super::project::YamlReadOptions) -> Result<(), EE> {
+    validate_offset(src, opts).map_err(|e| e.err)
 }
 
-pub fn validate_yaml_with_opts(
+pub(crate) fn validate_offset(
     src: &[u8],
     opts: super::project::YamlReadOptions,
-) -> Result<(), EE> {
-    validate_yaml_with_limits_schema_dups_and_seed_offset(
-        src,
-        opts.limits,
-        opts.dup_policy,
-        opts.schema,
-        opts.seed,
-    )
-    .map_err(|e| e.err)
-}
-
-pub(crate) fn validate_yaml_with_depth_schema_dups_and_seed_offset(
-    src: &[u8],
-    max_depth: usize,
-    dup_policy: super::project::DuplicateKeyPolicy,
-    schema: YamlSchema,
-    seed: u64,
 ) -> Result<(), super::project::YamlErrorInfo> {
-    let mut opts = super::project::YamlReadOptions::with_depth(src.len(), max_depth);
-    (opts.dup_policy, opts.schema, opts.seed) = (dup_policy, schema, seed);
-    validate_yaml_with_limits_schema_dups_and_seed_offset(
-        src,
-        opts.limits,
-        opts.dup_policy,
-        opts.schema,
-        opts.seed,
-    )
-}
-
-fn validate_yaml_with_limits_schema_dups_and_seed_offset(
-    src: &[u8],
-    limits: super::project::YamlProjectionLimits,
-    dup_policy: super::project::DuplicateKeyPolicy,
-    schema: YamlSchema,
-    seed: u64,
-) -> Result<(), super::project::YamlErrorInfo> {
+    let super::project::YamlReadOptions {
+        limits,
+        dup_policy,
+        schema,
+        seed,
+    } = opts;
     if dup_policy == super::project::DuplicateKeyPolicy::Refuse {
         return super::project::validate_yaml_refuse_dups_with_limits_and_seed_offset(
             src, limits, schema, seed,

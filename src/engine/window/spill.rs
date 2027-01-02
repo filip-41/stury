@@ -115,6 +115,7 @@ impl SpillCtx<'_, '_> {
                 single,
                 self.spec,
                 self.cmp_mode,
+                seed,
                 self.in_w,
                 self.out_w,
                 Some((&mut res, bb)),
@@ -246,7 +247,8 @@ impl SpillCtx<'_, '_> {
                     return Ok(());
                 }
                 let xb = estimate_batch_untracked_bytes(&b);
-                match &mut mode {
+                let mut release_held = true;
+                let st = match &mut mode {
                     Mode::Mem(bs, res) => {
                         let can_xfer = held_res.as_ref().is_some_and(|h| h.can_transfer_to(res));
                         let xfer = if can_xfer {
@@ -258,6 +260,7 @@ impl SpillCtx<'_, '_> {
                             if let Some(h) = held_res.as_ref() {
                                 h.release(xb);
                             }
+                            release_held = false;
                             0
                         };
                         let deficit = xb - xfer;
@@ -272,34 +275,21 @@ impl SpillCtx<'_, '_> {
                             return Err(EngineError::OutOfMemory);
                         }
                         let prev = core::mem::take(bs);
-                        let mut st = self.drain_mem_to_repart(prev, res, sub)?;
-                        st.push_batch_by_keys(
-                            &b,
-                            &self.spec.partition_by,
-                            sub,
-                            self.spilled_counter,
-                        )?;
-                        drop(b);
-                        if can_xfer && let Some(h) = held_res.as_ref() {
-                            h.release(xb);
-                        }
+                        let st = self.drain_mem_to_repart(prev, res, sub)?;
                         mode = Mode::Rp(st);
-                        Ok(())
-                    }
-                    Mode::Rp(st) => {
-                        st.push_batch_by_keys(
-                            &b,
-                            &self.spec.partition_by,
-                            sub,
-                            self.spilled_counter,
-                        )?;
-                        drop(b);
-                        if let Some(h) = held_res.as_ref() {
-                            h.release(xb);
+                        match &mut mode {
+                            Mode::Rp(st) => st,
+                            Mode::Mem(..) => unreachable!(),
                         }
-                        Ok(())
                     }
+                    Mode::Rp(st) => st,
+                };
+                st.push_batch_by_keys(&b, &self.spec.partition_by, sub, self.spilled_counter)?;
+                drop(b);
+                if release_held && let Some(h) = held_res.as_ref() {
+                    h.release(xb);
                 }
+                Ok(())
             };
             feed(&mut on_batch)?;
         }

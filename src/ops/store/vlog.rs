@@ -11,8 +11,8 @@ use crate::io::checksum::{Crc32c, mask_crc32c};
 use crate::io::compress::{BlockDecompressor, Codec};
 
 use super::wire::{
-    LeCursor, compute_masked_crc, copy_vec, decompress_lz4_checked, push_le, try_compress_lz4,
-    try_reserve_exact_checked, vec_zeroed, verify_masked_crc, wire_usize,
+    LeCursor, compute_masked_crc, copy_vec, decompress_lz4_checked, try_compress_lz4,
+    try_reserve_exact_checked, verify_masked_crc, wire_usize,
 };
 use super::{CommitSeq, DbError, SegmentId, SegmentKind, ensure};
 
@@ -35,15 +35,12 @@ pub(crate) struct VLogPtr {
 impl VLogPtr {
     #[must_use]
     pub(crate) fn encode(&self) -> [u8; VLOG_PTR_LEN] {
-        let mut v = Vec::with_capacity(VLOG_PTR_LEN);
-        push_le!(
-            v,
-            self.vlog_file_id,
-            self.frame_offset,
-            self.stored_val_len,
-            self.expected_payload_crc32c_masked
-        );
-        v.as_chunks::<VLOG_PTR_LEN>().0[0]
+        let mut buf = [0u8; VLOG_PTR_LEN];
+        buf[0..8].copy_from_slice(&self.vlog_file_id.to_le_bytes());
+        buf[8..16].copy_from_slice(&self.frame_offset.to_le_bytes());
+        buf[16..20].copy_from_slice(&self.stored_val_len.to_le_bytes());
+        buf[20..24].copy_from_slice(&self.expected_payload_crc32c_masked.to_le_bytes());
+        buf
     }
     pub(crate) fn decode(bytes: &[u8]) -> Result<Self, DbError> {
         if bytes.len() != VLOG_PTR_LEN {
@@ -75,19 +72,17 @@ struct VLogFrameHeader {
 
 impl VLogFrameHeader {
     fn encode(&self) -> [u8; VLOG_FRAME_HEADER_LEN] {
-        let mut v = Vec::with_capacity(VLOG_FRAME_HEADER_LEN);
-        v.extend_from_slice(&VLOG_MAGIC);
-        push_le!(
-            v,
-            self.flags,
-            self.key_len,
-            self.tx_commit_seq,
-            self.stored_val_len,
-            self.uncompressed_val_len,
-            self.payload_crc32c_masked
-        );
-        push_le!(v, compute_masked_crc(&v));
-        v.as_chunks::<VLOG_FRAME_HEADER_LEN>().0[0]
+        let mut buf = [0u8; VLOG_FRAME_HEADER_LEN];
+        buf[0..4].copy_from_slice(&VLOG_MAGIC);
+        buf[4..6].copy_from_slice(&self.flags.to_le_bytes());
+        buf[6..8].copy_from_slice(&self.key_len.to_le_bytes());
+        buf[8..16].copy_from_slice(&self.tx_commit_seq.to_le_bytes());
+        buf[16..20].copy_from_slice(&self.stored_val_len.to_le_bytes());
+        buf[20..24].copy_from_slice(&self.uncompressed_val_len.to_le_bytes());
+        buf[24..28].copy_from_slice(&self.payload_crc32c_masked.to_le_bytes());
+        let crc = compute_masked_crc(&buf[..28]);
+        buf[28..32].copy_from_slice(&crc.to_le_bytes());
+        buf
     }
     fn decode(raw: &[u8; VLOG_FRAME_HEADER_LEN]) -> Result<Self, DbError> {
         verify_masked_crc(
@@ -261,13 +256,13 @@ impl VLogWriter {
     }
 }
 
-fn read_frame_at_with_decomp(
+fn read_frame_raw(
     file: &dyn ReadAt,
     offset: u64,
     exp_ptr: Option<VLogPtr>,
     exp_pk: Option<&[u8]>,
-    decomp: &mut BlockDecompressor,
-) -> Result<(VLogFrameHeader, Vec<u8>, Vec<u8>), DbError> {
+    payload_buf: &mut Vec<u8>,
+) -> Result<(VLogFrameHeader, usize, usize), DbError> {
     ensure!(
         (offset & 7) == 0,
         DbError::CorruptVLog("unaligned VLog off")
@@ -289,32 +284,23 @@ fn read_frame_at_with_decomp(
     let slen = wire_usize(u64::from(hdr.stored_val_len), DbError::OutOfMemory)?;
     let ulen = wire_usize(u64::from(hdr.uncompressed_val_len), DbError::OutOfMemory)?;
     let plen = klen.checked_add(slen).ok_or(DbError::OutOfMemory)?;
-    let mut payload = vec_zeroed(plen)?;
+    payload_buf.clear();
+    if payload_buf.capacity() < plen {
+        try_reserve_exact_checked(payload_buf, plen)?;
+    }
+    payload_buf.resize(plen, 0);
     file.read_exact_at(
         offset
             .checked_add(VLOG_FRAME_HEADER_LEN as u64)
             .ok_or(DbError::CorruptVLog("off"))?,
-        &mut payload,
+        payload_buf,
     )?;
-    verify_masked_crc(&payload, hdr.payload_crc32c_masked, "VLog payload CRC")?;
-    let (pk, vs) = payload.split_at(klen);
+    verify_masked_crc(payload_buf, hdr.payload_crc32c_masked, "VLog payload CRC")?;
     ensure!(
-        exp_pk.is_none_or(|e| pk == e),
+        exp_pk.is_none_or(|e| &payload_buf[..klen] == e),
         DbError::CorruptVLog("VLog PK mismatch")
     );
-    let val = match hdr.codec() {
-        Codec::Uncompressed => copy_vec(vs)?,
-        Codec::Lz4Raw => decompress_lz4_checked(
-            decomp,
-            vs,
-            ulen,
-            VLOG_MAX_VALUE_BYTES,
-            DbError::CorruptVLog,
-            "VLog LZ4",
-        )?,
-        _ => return Err(DbError::CorruptVLog("VLog codec")),
-    };
-    Ok((hdr, copy_vec(pk)?, val))
+    Ok((hdr, klen, ulen))
 }
 
 pub(crate) fn read_vlog_frame_with_len(
@@ -322,14 +308,27 @@ pub(crate) fn read_vlog_frame_with_len(
     ptr: VLogPtr,
     exp_pk: Option<&[u8]>,
 ) -> Result<(Vec<u8>, Vec<u8>, u64), DbError> {
-    let (hdr, pk, val) = read_frame_at_with_decomp(
-        file,
-        ptr.frame_offset,
-        Some(ptr),
-        exp_pk,
-        &mut BlockDecompressor::new(),
-    )?;
-    Ok((pk, val, hdr.aligned_frame_len()?))
+    let mut payload = Vec::new();
+    let (hdr, klen, ulen) =
+        read_frame_raw(file, ptr.frame_offset, Some(ptr), exp_pk, &mut payload)?;
+    let val = match hdr.codec() {
+        Codec::Uncompressed => payload.split_off(klen),
+        Codec::Lz4Raw => {
+            let mut decomp = BlockDecompressor::new();
+            let v = decompress_lz4_checked(
+                &mut decomp,
+                &payload[klen..],
+                ulen,
+                VLOG_MAX_VALUE_BYTES,
+                DbError::CorruptVLog,
+                "VLog LZ4",
+            )?;
+            payload.truncate(klen);
+            v
+        }
+        _ => return Err(DbError::CorruptVLog("VLog codec")),
+    };
+    Ok((payload, val, hdr.aligned_frame_len()?))
 }
 
 type RelocatedVLogFrame = (VLogPtr, VLogPtr, Vec<u8>, CommitSeq);
@@ -357,7 +356,7 @@ fn visit_vlog_frames<F>(
     mut on_frame: F,
 ) -> Result<u64, DbError>
 where
-    F: FnMut(VLogPtr, CommitSeq, Vec<u8>, Vec<u8>) -> Result<(), DbError>,
+    F: FnMut(VLogPtr, CommitSeq, &[u8], &[u8]) -> Result<(), DbError>,
 {
     let file_len = file.len();
     ensure!(
@@ -365,9 +364,11 @@ where
         DbError::CorruptVLog("VLog len")
     );
     let (mut decomp, mut off, mut pad) = (BlockDecompressor::new(), 0u64, [0u8; 7]);
+    let mut payload = Vec::new();
+    let mut val_buf = Vec::new();
     while off < file_len {
-        let step = (|| -> Result<(VLogFrameHeader, Vec<u8>, Vec<u8>, u64), DbError> {
-            let (hdr, pk, val) = read_frame_at_with_decomp(file, off, None, None, &mut decomp)?;
+        let step = (|| -> Result<(VLogFrameHeader, usize, usize, u64), DbError> {
+            let (hdr, klen, ulen) = read_frame_raw(file, off, None, None, &mut payload)?;
             let raw_end = off
                 .checked_add(VLOG_FRAME_HEADER_LEN as u64 + u64::from(hdr.key_len))
                 .and_then(|v| v.checked_add(u64::from(hdr.stored_val_len)))
@@ -384,15 +385,35 @@ where
                     DbError::CorruptVLog("non-zero VLog pad")
                 );
             }
-            Ok((hdr, pk, val, next))
+            match hdr.codec() {
+                Codec::Uncompressed => {}
+                Codec::Lz4Raw => {
+                    val_buf = decompress_lz4_checked(
+                        &mut decomp,
+                        &payload[klen..],
+                        ulen,
+                        VLOG_MAX_VALUE_BYTES,
+                        DbError::CorruptVLog,
+                        "VLog LZ4",
+                    )?;
+                }
+                _ => return Err(DbError::CorruptVLog("VLog codec")),
+            }
+            Ok((hdr, klen, ulen, next))
         })();
         match step {
-            Ok((hdr, pk, val, next)) => {
+            Ok((hdr, klen, _ulen, next)) => {
                 let ptr = VLogPtr {
                     vlog_file_id: vlog_id,
                     frame_offset: off,
                     stored_val_len: hdr.stored_val_len,
                     expected_payload_crc32c_masked: hdr.payload_crc32c_masked,
+                };
+                let (pk, vs) = payload.split_at(klen);
+                let val: &[u8] = match hdr.codec() {
+                    Codec::Uncompressed => vs,
+                    Codec::Lz4Raw => &val_buf,
+                    _ => unreachable!(),
                 };
                 on_frame(ptr, hdr.tx_commit_seq, pk, val)?;
                 off = next;
@@ -444,8 +465,9 @@ where
 {
     let mut reloc = Vec::new();
     visit_vlog_frames(src, src_id, 0, false, |old, seq, pk, val| {
-        if is_live(old, seq, &pk) {
-            reloc.push((old, dest.append_frame(seq, &pk, &val, compress)?, pk, seq));
+        if is_live(old, seq, pk) {
+            let new_ptr = dest.append_frame(seq, pk, val, compress)?;
+            reloc.push((old, new_ptr, copy_vec(pk)?, seq));
         }
         Ok(())
     })?;
@@ -478,7 +500,7 @@ mod tests {
     fn scan_all(file: &dyn ReadAt, id: SegmentId) -> Result<Vec<ScannedVLogFrame>, DbError> {
         let mut out = Vec::new();
         visit_vlog_frames(file, id, 0, false, |p, s, k, v| {
-            out.push((p, s, k, v));
+            out.push((p, s, k.to_vec(), v.to_vec()));
             Ok(())
         })?;
         Ok(out)

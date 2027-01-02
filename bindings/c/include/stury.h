@@ -1,5 +1,5 @@
 /*
- * stury.h: Versioned C99/C11 ABI and Zero-Copy Apache Arrow C Data/Stream interface
+ * stury.h: C99/C11 ABI and Zero-Copy Apache Arrow C Data/Stream interface
  * for the stury multi-format data engine.
  *
  * Ownership, threading, and safety contract:
@@ -10,7 +10,7 @@
  *   exactly once via `stury_bytes_free`.
  * - Immutable handles (`stury_doc_t`, `stury_schema_t`, `stury_db_t`) are thread-safe
  *   and may be shared concurrently across threads.
- * - Mutable handles (`StuCursorV1`, `stury_edit_t`, `stury_db_write_t`) require
+ * - Mutable handles (`stury_cursor_t`, `stury_edit_t`, `stury_db_write_t`) require
  *   serialized access per handle.
  * - `stury_db_write_commit` and `stury_db_write_abort` consume and free the write
  *   transaction handle (do not call either more than once on the same handle).
@@ -47,10 +47,9 @@ extern "C" {
 #endif
 
 /* -------------------------------------------------------------------------
- * ABI & Library Version
+ * Library Version
  * ------------------------------------------------------------------------- */
 
-#define STURY_ABI_VERSION 1u
 #define STURY_VERSION_MAJOR 0u
 #define STURY_VERSION_MINOR 7u
 #define STURY_VERSION_PATCH 1u
@@ -58,9 +57,6 @@ extern "C" {
 
 /* Returns the NUL-terminated library version string (matches STURY_VERSION_STRING). */
 STURY_API const char *stury_version(void);
-
-/* Returns STURY_ABI_VERSION (currently 1). */
-STURY_API uint32_t stury_abi_version(void);
 
 /* -------------------------------------------------------------------------
  * Error Codes & Thread-Local Error Detail
@@ -241,8 +237,7 @@ STURY_API void stury_arrow_stream_release(struct ArrowArrayStream *stream);
  * ------------------------------------------------------------------------- */
 
 typedef struct stury_doc           stury_doc_t;
-typedef struct StuCursorV1         StuCursorV1;
-typedef StuCursorV1                stury_cursor_t;
+typedef struct stury_cursor        stury_cursor_t;
 typedef struct stury_edit          stury_edit_t;
 typedef struct stury_schema        stury_schema_t;
 typedef struct stury_query         stury_query_t;
@@ -254,7 +249,7 @@ typedef struct stury_db_read       stury_db_read_t;
 typedef struct stury_db_write      stury_db_write_t;
 
 /* -------------------------------------------------------------------------
- * Document & Versioned Opaque Cursor (`StuCursorV1` + `stury_cursor_*`)
+ * Document & Opaque Cursor (`stury_cursor_*`)
  * ------------------------------------------------------------------------- */
 
 typedef uint32_t stury_node_kind_t;
@@ -285,21 +280,20 @@ STURY_API stury_err_t stury_doc_parse(
 STURY_API void          stury_doc_free(stury_doc_t *doc);
 STURY_API stury_facts_t stury_doc_facts(const stury_doc_t *doc);
 STURY_API size_t        stury_doc_node_count(const stury_doc_t *doc);
-STURY_API stury_err_t   stury_doc_export_arrow(const stury_doc_t *doc, struct ArrowSchema *out_schema, struct ArrowArray *out_array);
 STURY_API stury_err_t   stury_doc_export_arrow_stream(const stury_doc_t *doc, struct ArrowArrayStream *out_stream);
 STURY_API stury_err_t   stury_doc_from_arrow(const struct ArrowSchema *schema, const struct ArrowArray *array, stury_doc_t **out_doc);
 
-STURY_API stury_err_t       stury_cursor_root(const stury_doc_t *doc, StuCursorV1 **out_cursor);
-STURY_API stury_node_kind_t stury_cursor_kind(const StuCursorV1 *cur);
-STURY_API stury_err_t       stury_cursor_bool(const StuCursorV1 *cur, bool *out);
-STURY_API stury_err_t       stury_cursor_i64(const StuCursorV1 *cur, int64_t *out);
-STURY_API stury_err_t       stury_cursor_f64(const StuCursorV1 *cur, double *out);
-STURY_API stury_err_t       stury_cursor_str(StuCursorV1 *cur, const char **out_ptr, size_t *out_len);
-STURY_API stury_err_t       stury_cursor_len(const StuCursorV1 *cur, size_t *out_len);
-STURY_API stury_err_t       stury_cursor_child_at(const StuCursorV1 *cur, size_t index, StuCursorV1 **out_child);
-STURY_API stury_err_t       stury_cursor_field(const StuCursorV1 *cur, const char *key, size_t key_len, StuCursorV1 **out_val);
-STURY_API stury_err_t       stury_cursor_next(StuCursorV1 *cur, bool *out_has_next);
-STURY_API void              stury_cursor_free(StuCursorV1 *cur);
+STURY_API stury_err_t       stury_cursor_root(const stury_doc_t *doc, stury_cursor_t **out_cursor);
+STURY_API stury_node_kind_t stury_cursor_kind(const stury_cursor_t *cur);
+STURY_API stury_err_t       stury_cursor_bool(const stury_cursor_t *cur, bool *out);
+STURY_API stury_err_t       stury_cursor_i64(const stury_cursor_t *cur, int64_t *out);
+STURY_API stury_err_t       stury_cursor_f64(const stury_cursor_t *cur, double *out);
+STURY_API stury_err_t       stury_cursor_str(stury_cursor_t *cur, const char **out_ptr, size_t *out_len);
+STURY_API stury_err_t       stury_cursor_len(const stury_cursor_t *cur, size_t *out_len);
+STURY_API stury_err_t       stury_cursor_child_at(const stury_cursor_t *cur, size_t index, stury_cursor_t **out_child);
+STURY_API stury_err_t       stury_cursor_field(const stury_cursor_t *cur, const char *key, size_t key_len, stury_cursor_t **out_val);
+STURY_API stury_err_t       stury_cursor_next(stury_cursor_t *cur, bool *out_has_next);
+STURY_API void              stury_cursor_free(stury_cursor_t *cur);
 
 /* -------------------------------------------------------------------------
  * Core Multi-Format Ops: Validate, Convert, Diff, Query, Arrow Serialization
@@ -437,8 +431,7 @@ STURY_API stury_err_t stury_edit_commit(
 );
 
 STURY_API void stury_edit_free(stury_edit_t *edit);
-STURY_API stury_err_t stury_edit_apply_jq(stury_edit_t *edit, const char *expr, size_t expr_len);
-STURY_API stury_err_t stury_edit_apply_sq(stury_edit_t *edit, const char *expr, size_t expr_len);
+STURY_API stury_err_t stury_edit_apply(stury_edit_t *edit, stury_lang_t lang, const char *expr, size_t expr_len);
 STURY_API stury_err_t stury_fmt_range(
     const uint8_t *data, size_t len, stury_format_t fmt,
     size_t start_byte, size_t end_byte, uint32_t flags, stury_bytes_t *out
@@ -578,10 +571,13 @@ STURY_API stury_err_t stury_db_write_commit(
 /* Aborts and frees `tx`. NULL-safe. */
 STURY_API void stury_db_write_abort(stury_db_write_t *tx);
 
+/* Executes a SQL query against `db`; pass `(NULL, 0)` for `params_json` when unbound. */
 STURY_API stury_err_t stury_db_query_stream(
     const stury_db_t        *db,
     const char              *sql,
     size_t                   sql_len,
+    const uint8_t           *params_json,
+    size_t                   params_json_len,
     struct ArrowArrayStream *out_stream
 );
 
@@ -595,14 +591,6 @@ STURY_API stury_err_t stury_db_index_ls_json(const stury_db_t *db, stury_bytes_t
 STURY_API stury_err_t stury_db_search_json(const stury_db_t *db, const char *table, size_t table_len, const char *index_name, size_t index_name_len, const char *query, size_t query_len, uint32_t limit, stury_bytes_t *out_json);
 STURY_API stury_err_t stury_db_compact(const stury_db_t *db, stury_bytes_t *out_stats_json_opt);
 STURY_API stury_err_t stury_db_stat_json(const stury_db_t *db, stury_bytes_t *out_json);
-STURY_API stury_err_t stury_db_query_stream_params(
-    const stury_db_t        *db,
-    const char              *sql,
-    size_t                   sql_len,
-    const uint8_t           *params_json,
-    size_t                   params_json_len,
-    struct ArrowArrayStream *out_stream
-);
 STURY_API stury_err_t stury_db_verify_json(const stury_db_t *db, stury_bytes_t *out_json);
 STURY_API stury_err_t stury_db_read_get_by_index(
     const stury_db_read_t *tx,
@@ -640,14 +628,12 @@ STURY_API stury_err_t stury_html_el_insert(stury_html_el_t *el, stury_html_pos_t
 STURY_API void        stury_html_el_remove(stury_html_el_t *el);
 STURY_API void        stury_html_el_remove_and_keep_content(stury_html_el_t *el);
 
-/* Compression (`stury_compress`/`decompress`/`zstd_*`) & Partial JSON (`stury_partial_*`) */
+/* Compression (`stury_compress`/`stury_decompress`) & Partial JSON (`stury_partial_*`) */
 typedef uint32_t stury_codec_t;
 enum { STURY_CODEC_NONE = 0, STURY_CODEC_GZIP = 1, STURY_CODEC_ZSTD = 2, STURY_CODEC_LZ4 = 3, STURY_CODEC_AUTO = 255 };
 
 STURY_API stury_err_t stury_compress(const uint8_t *data, size_t len, stury_codec_t codec, int32_t level, stury_bytes_t *out);
 STURY_API stury_err_t stury_decompress(const uint8_t *data, size_t len, stury_codec_t codec, size_t max_bytes, stury_bytes_t *out);
-STURY_API stury_err_t stury_zstd_compress(const uint8_t *data, size_t len, int32_t level, stury_bytes_t *out);
-STURY_API stury_err_t stury_zstd_decompress(const uint8_t *data, size_t len, size_t max_bytes, stury_bytes_t *out);
 STURY_API stury_err_t stury_partial_new(size_t max_bytes, stury_partial_t **out_partial);
 STURY_API stury_err_t stury_partial_feed(stury_partial_t *ps, const uint8_t *chunk, size_t chunk_len, bool is_last, bool *out_complete_opt, uint64_t *out_consumed_opt);
 STURY_API stury_err_t stury_partial_snapshot_json(const stury_partial_t *ps, stury_bytes_t *out_json);

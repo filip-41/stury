@@ -833,8 +833,11 @@ mod tests {
     }
 
     fn assert_outer_depth_ok(src: &[u8]) {
-        let pre = parse_yaml_cst(SourceBuf::from_utf8(src.to_vec()).unwrap())
-            .expect("pre-mutation YAML parses");
+        let pre = parse_yaml_cst(
+            SourceBuf::from_utf8(src.to_vec()).unwrap(),
+            crate::formats::yaml::DEFAULT_YAML_MAX_DEPTH,
+        )
+        .expect("pre-mutation YAML parses");
         let outer_node = entry_value_node(&pre, find_entry_by_key(&pre, b"outer")).unwrap();
         let outer_alias = (0..pre.nodes().len() as u32)
             .map(NodeId)
@@ -855,8 +858,11 @@ mod tests {
         kind: MK,
         expected: EE,
     ) {
-        let mut tree = parse_yaml_cst(SourceBuf::from_utf8(src.to_vec()).unwrap())
-            .expect("test YAML must parse into CST");
+        let mut tree = parse_yaml_cst(
+            SourceBuf::from_utf8(src.to_vec()).unwrap(),
+            crate::formats::yaml::DEFAULT_YAML_MAX_DEPTH,
+        )
+        .expect("test YAML must parse into CST");
         let orig_bytes = tree.render();
         let orig_nodes = tree.nodes().len();
         let target = find_target(&tree);

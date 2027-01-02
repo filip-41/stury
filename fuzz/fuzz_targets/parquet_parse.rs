@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use libfuzzer_sys::fuzz_target;
-use stury::formats::parquet::{ParquetReadOptions, ParquetSource, read_parquet_batches};
+use stury::formats::parquet::{ParquetReadOptions, ParquetSource};
 use stury::host::{InlineExecutor, NeverCancel};
 use stury::model::columnar::hash::hash_scalar;
 use stury::model::columnar::{
@@ -95,7 +95,7 @@ fn scan_with_budget(
             target_parallelism: 2,
             dynamic_filter,
         };
-        if let Ok(source) = ParquetSource::with_options(Arc::clone(reader), opts) {
+        if let Ok(source) = ParquetSource::new(Arc::clone(reader), None, opts) {
             logical_schema = source.logical_schema();
             if let Ok(rows) = drain_rows(&source, None, &[]) {
                 out = Some(rows);
@@ -119,7 +119,7 @@ fn scan_ref(
         target_parallelism: 1,
         dynamic_filter: None,
     };
-    ParquetSource::with_options(Arc::clone(reader), opts)
+    ParquetSource::new(Arc::clone(reader), None, opts)
         .ok()
         .and_then(|src| drain_rows(&src, pred, dyn_filters).ok())
 }
@@ -145,13 +145,19 @@ fuzz_target!(|data: &[u8]| {
 
     // 2. When the bounded scan succeeded, verify `read_parquet_batches` parity.
     if let Some(ref exp_all) = unfiltered_rows {
-        let batches = read_parquet_batches(
+        let batches = stury::formats::parquet::ParquetSource::new(
             Arc::clone(&reader),
             None,
-            Vec::new(),
-            &InlineExecutor,
-            &NeverCancel,
+            stury::formats::parquet::ParquetReadOptions {
+                projection: None,
+                predicates: Vec::new(),
+                target_parallelism: stury::host::Executor::parallelism(&InlineExecutor),
+                ..Default::default()
+            },
         )
+        .and_then(|__s| {
+            stury::formats::parquet::read_parquet_batches(&__s, &InlineExecutor, &NeverCancel)
+        })
         .expect("read_parquet_batches failed after bounded ParquetSource succeeded");
         assert_eq!(
             batch_row_count(&batches),

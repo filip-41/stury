@@ -41,7 +41,7 @@ const MAX_LIST_ELEMS: usize = 67_108_864;
 /// Hard ceiling on dictionary entries inside a single `DICTIONARY`/`DICTIONARY_V2` column.
 const MAX_DICT_LEN: usize = 16_777_216;
 
-/// Options controlling [`OrcSource::with_file_meta`] scans.
+/// Options controlling [`OrcSource::new`] scans.
 #[derive(Clone, Default)]
 pub struct OrcReadOptions {
     /// Optional zero-based top-level column projection (`None` reads all columns).
@@ -92,29 +92,16 @@ pub struct OrcSource {
 }
 
 impl OrcSource {
-    /// Opens an ORC file by reading only its header magic, `PostScript`, `Metadata`, and `Footer`.
+    /// Opens an ORC file with [`OrcReadOptions`], optionally reusing a pre-parsed [`OrcFileMeta`].
     pub fn new(
         reader: Arc<dyn ReadAt>,
-        projection: Option<Vec<usize>>,
-        predicates: Vec<ScanPredicate>,
-        dynamic_filter: Option<Arc<DynamicFilterSlot>>,
-    ) -> Result<Self, OrcError> {
-        let meta = Arc::new(open_orc_meta(reader.as_ref())?);
-        let opts = OrcReadOptions {
-            projection,
-            predicates,
-            dynamic_filter,
-            ..Default::default()
-        };
-        Self::with_file_meta(reader, meta, opts)
-    }
-
-    /// Constructs an [`OrcSource`] reusing a pre-parsed [`OrcFileMeta`].
-    pub fn with_file_meta(
-        reader: Arc<dyn ReadAt>,
-        file_meta: Arc<OrcFileMeta>,
+        file_meta: Option<Arc<OrcFileMeta>>,
         opts: OrcReadOptions,
     ) -> Result<Self, OrcError> {
+        let file_meta = match file_meta {
+            Some(m) => m,
+            None => Arc::new(open_orc_meta(reader.as_ref())?),
+        };
         let num_cols = file_meta.columns.len();
         let projection = match opts.projection {
             Some(proj) => {
@@ -540,7 +527,7 @@ impl OrcSource {
 
 define_cached_morsel_adapter! {
     /// [`crate::model::columnar::MorselSource`] adapter wrapping [`OrcSource`] with cached projected schema.
-    pub struct OrcMorselSource(OrcSource) {
+    pub(crate) struct OrcMorselSource(OrcSource) {
         type Morsel = OrcMorsel;
         type WorkerState = OrcWorkerState;
         suggested_parallelism = |src| {
@@ -557,21 +544,9 @@ define_cached_morsel_adapter! {
     }
 }
 
-/// Reads an entire ORC file into deterministically ordered [`OwnedBatch`] chunks.
-pub fn read_orc_batches(
-    reader: Arc<dyn ReadAt>,
-    projection: Option<Vec<usize>>,
-    predicates: Vec<ScanPredicate>,
-    exec: &dyn Executor,
-    cancel: &dyn CancelToken,
-) -> Result<Vec<OwnedBatch>, OrcError> {
-    let src = OrcSource::new(reader, projection, predicates, None)?;
-    read_orc_source_batches(&src, exec, cancel)
-}
-
-/// Drains an already-opened [`OrcSource`] into deterministically ordered [`OwnedBatch`] chunks
+/// Drains an opened [`OrcSource`] into deterministically ordered [`OwnedBatch`] chunks
 /// without re-reading the file tail/footer.
-pub fn read_orc_source_batches(
+pub fn read_orc_batches(
     src: &OrcSource,
     exec: &dyn Executor,
     cancel: &dyn CancelToken,
@@ -1035,8 +1010,8 @@ impl<'a> StripeDecodeCtx<'a> {
     ) -> Result<ColumnVector<'static>, OrcError> {
         let mut buffers = BufferBackingList::default();
         if !out_buf.is_empty() {
-            let backing = BufferBacking::from_vec_with_budget(out_buf, self.budget)
-                .ok_or(OrcError::OutOfMemory)?;
+            let backing =
+                BufferBacking::from_vec(out_buf, self.budget).ok_or(OrcError::OutOfMemory)?;
             buffers.push(backing);
         }
         Ok(make_col_vec(
@@ -1298,8 +1273,8 @@ impl<'a> StripeDecodeCtx<'a> {
         }
         let mut buffers = BufferBackingList::default();
         if !val_buf.is_empty() {
-            let backing = BufferBacking::from_vec_with_budget(val_buf, self.budget)
-                .ok_or(OrcError::OutOfMemory)?;
+            let backing =
+                BufferBacking::from_vec(val_buf, self.budget).ok_or(OrcError::OutOfMemory)?;
             buffers.push(backing);
         }
         let vcol = VariantColumn::from_meta_parts(out_meta, views, buffers);
@@ -1488,7 +1463,7 @@ fn expand_struct_child(
             }
             let mut buffers = BufferBackingList::default();
             if !val_buf.is_empty() {
-                buffers.push(BufferBacking::from_vec(val_buf));
+                buffers.push(BufferBacking::from_vec(val_buf, None).unwrap());
             }
             ColumnData::Variant(Box::new(VariantColumn::from_meta_parts(
                 out_meta, out_views, buffers,

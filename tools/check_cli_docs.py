@@ -93,10 +93,8 @@ def main() -> int:
     # 1. Verify documented top-level verbs appear in `--help` and key doc files.
     all_verbs = (
         "validate",
-        "check",
         "fmt",
         "edit",
-        "patch",
         "rewrite",
         "diff",
         "merge",
@@ -340,7 +338,7 @@ def main() -> int:
 
         checks = [
             ("jq -c", ["--jq", "-c", ".name", f("data.json")], b"", 0, '"ada"'),
-            ("sql", ["--sql", "SELECT name FROM input WHERE score > 80", f("users.csv")], b"", 0, "ada"),
+            ("sql", ["--sql", "SELECT name FROM _ WHERE score > 80", f("users.csv")], b"", 0, "ada"),
             ("sq", ["--sq", "input.metadata.name", f("deploy.yaml")], b"", 0, '"web"'),
             ("xpath", ["--xpath", "string(//title)", "-r", f("doc.xml")], b"", 0, "Stury"),
             ("css", ["--css", "p.hi", "-r", f("page.html")], b"", 0, "hello"),
@@ -349,7 +347,7 @@ def main() -> int:
             ("edit", ["edit", "--jq", ".id = 2", f("data.json")], b"", 0, '"id":2'),
             ("diff", ["diff", f("data.json"), f("data2.json")], b"", 1, "grace"),
             ("merge", ["merge", f("base.json"), f("ours.json"), f("theirs.json")], b"", 0, '"a":10'),
-            ("check ok", ["check", "--schema", f("schema.json"), f("data.json")], b"", 0, ""),
+            ("validate ok", ["validate", "--schema", f("schema.json"), f("data.json")], b"", 0, ""),
             ("inspect", ["inspect", f("users.csv")], b"", 0, "csv"),
             ("schema infer", ["schema", "infer", f("data.json")], b"", 0, '"properties"'),
             ("completions bash", ["completions", "bash"], b"", 0, "stury"),

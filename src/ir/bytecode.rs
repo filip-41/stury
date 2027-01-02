@@ -5,13 +5,13 @@ use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use super::{BuiltinId, EvalDialect, WindowFrame};
+use super::{BuiltinId, EmbedSpec, EvalDialect, WindowFrame};
 use crate::model::columnar::{LogicalType, ScalarValue};
 
 /// `Op::AccStep` flag: backtrack immediately after updating accumulator (`reduce`).
 pub const ACC_STEP_BACKTRACK: u8 = 1 << 0;
-/// Optional step (`?`) flag on `Index`, `Slice`, `JqIter`, `FactStep`, `TryBegin`, `JumpIfAbsent`.
-pub(crate) const STEP_OPT: u8 = 1 << 0;
+/// Optional step (`?`) flag on `Field`, `Index`, `Slice`, `JqIter`, `FactStep`, `TryBegin`, `JumpIfAbsent`.
+pub const STEP_OPT: u8 = 1 << 0;
 /// `Op::FactStep` flag: attribute step (`.&attr`) rather than semantic fact (`.@fact`).
 pub(crate) const FACT_ATTR: u8 = 1 << 1;
 /// `Op::Embed` flag: dynamic bindings argument is present on the stack.
@@ -255,9 +255,6 @@ impl SqSpecs {
     }
 }
 
-/// Specification of a compiled `~lang{...}` or `~lang#{...}#` embed slot inside a [`JqProgram`].
-pub type JqEmbedSpec = super::EmbedSpec;
-
 /// Compiled `def` function metadata entry inside [`JqProgram::funcs`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct JqFuncMeta {
@@ -303,10 +300,7 @@ pub enum Op {
     PushConst = 0,
     LoadInput = 1,
     Field = 2,
-    Iter = 3,
     Comma = 4,
-    Add = 5,
-    Gt = 6,
     Select = 7,
     Dup = 9,
     Jump = 10,
@@ -423,7 +417,7 @@ impl Instr {
     pub(crate) const fn call_builtin_id(arity: u16, id: u16) -> Self {
         Self {
             op: Op::CallBuiltin,
-            flags: Op::BUILTIN_BY_ID,
+            flags: 0,
             reg_a: arity,
             imm32: id as u32,
         }
@@ -469,10 +463,6 @@ macro_rules! define_builtin_ids {
 }
 
 impl Op {
-    /// Flag on [`Op::CallBuiltin`] indicating `imm32` holds a compact `u16` builtin ID rather
-    /// than a `key_consts` string index.
-    pub(crate) const BUILTIN_BY_ID: u8 = 1 << 0;
-
     /// Returns `true` when jq builtin `id` preserves input provenance inside `path(...)`.
     #[inline]
     #[must_use]
@@ -523,8 +513,8 @@ impl Op {
             Self::SQ_BI_HEX_ENCODE => (B::ToHex, true),
             Self::SQ_BI_CODEPOINT_LENGTH => (B::StrLen, true),
             Self::SQ_BI_GRAPHEME_LENGTH => (B::GraphemeLen, true),
-            Self::SQ_BI_URI_ENCODE | Self::SQ_BI_URL_ENCODE => (B::UrlEncode, true),
-            Self::SQ_BI_URI_DECODE | Self::SQ_BI_URL_DECODE => (B::UrlDecode, true),
+            Self::SQ_BI_URI_ENCODE => (B::UrlEncode, true),
+            Self::SQ_BI_URI_DECODE => (B::UrlDecode, true),
             Self::SQ_BI_HTML_ESCAPE => (B::HtmlEscape, true),
             Self::SQ_BI_MD5 => (B::Md5, true), Self::SQ_BI_SHA256 => (B::Sha256, true),
             Self::SQ_BI_FNV1A64 => (B::Fnv1a64, false),
@@ -638,13 +628,13 @@ define_builtin_ids!(
     SQ_BI_APPROX_MEDIAN => "approx_median", SQ_BI_APPROX_QUANTILE => "approx_quantile",
     SQ_BI_APPROX_QUANTILE_REL => "approx_quantile_rel", SQ_BI_SUM => "sum", SQ_BI_MIN => "min",
     SQ_BI_MAX => "max", SQ_BI_FIRST => "first", SQ_BI_LAST => "last", SQ_BI_COLLECT => "collect",
-    SQ_BI_ANY => "any", SQ_BI_ALL => "all", SQ_BI_DISTINCT => "distinct", SQ_BI_DEDUP => "dedup",
+    SQ_BI_ANY => "any", SQ_BI_ALL => "all", SQ_BI_DISTINCT => "distinct",
     SQ_BI_SORT => "sort", SQ_BI_REVERSE => "reverse", SQ_BI_FLATTEN => "flatten",
     SQ_BI_CHUNK => "chunk", SQ_BI_WINDOWS => "windows", SQ_BI_ZIP => "zip", SQ_BI_UNION => "union",
     SQ_BI_INTERSECT => "intersect", SQ_BI_EXCEPT => "except", SQ_BI_FROM_MEMBERS => "from_members",
     SQ_BI_FILL_FORWARD => "fill_forward", SQ_BI_FILL_BACKWARD => "fill_backward",
     SQ_BI_UNSPARSIFY => "unsparsify", SQ_BI_UNNEST => "unnest", SQ_BI_PIVOT => "pivot",
-    SQ_BI_MELT => "melt", SQ_BI_AVG => "avg", SQ_BI_MEAN => "mean", SQ_BI_MEDIAN => "median",
+    SQ_BI_MELT => "melt", SQ_BI_AVG => "avg", SQ_BI_MEDIAN => "median",
     SQ_BI_VARIANCE => "variance", SQ_BI_STDDEV => "stddev",
     SQ_BI_SAMPLE_VARIANCE => "sample_variance", SQ_BI_SAMPLE_STDDEV => "sample_stddev",
     SQ_BI_IQR => "iqr", SQ_BI_MAD => "mad", SQ_BI_PERCENTILE => "percentile", SQ_BI_EWMA => "ewma",
@@ -681,16 +671,14 @@ define_builtin_ids!(
     SQ_BI_HEX_ENCODE => "hex_encode", SQ_BI_BASE64_ENCODE => "base64_encode",
     SQ_BI_BASE64URL_ENCODE => "base64url_encode", SQ_BI_HEX_DECODE => "hex_decode",
     SQ_BI_BASE64_DECODE => "base64_decode", SQ_BI_BASE64URL_DECODE => "base64url_decode",
-    SQ_BI_URI_ENCODE => "uri_encode", SQ_BI_URL_ENCODE => "url_encode",
-    SQ_BI_URI_DECODE => "uri_decode", SQ_BI_URL_DECODE => "url_decode",
+    SQ_BI_URI_ENCODE => "uri_encode", SQ_BI_URI_DECODE => "uri_decode",
     SQ_BI_HTML_ESCAPE => "html_escape", SQ_BI_MD5 => "md5", SQ_BI_SHA256 => "sha256",
     SQ_BI_BASE32_ENCODE => "base32_encode", SQ_BI_BASE58_ENCODE => "base58_encode",
     SQ_BI_SHA1 => "sha1", SQ_BI_SHA512 => "sha512", SQ_BI_BASE32_DECODE => "base32_decode",
     SQ_BI_BASE58_DECODE => "base58_decode", SQ_BI_HMAC_SHA256 => "hmac_sha256",
     SQ_BI_HMAC_SHA512 => "hmac_sha512", SQ_BI_CRC32 => "crc32", SQ_BI_FNV1A64 => "fnv1a64",
     SQ_BI_UUID_V7 => "uuid_v7", SQ_BI_PARSE_URL => "parse_url",
-    SQ_BI_PARSE_QUERY => "parse_query", SQ_BI_PARSE_QUERY_STRING => "parse_query_string",
-    SQ_BI_PARSE_QS => "parse_qs", SQ_BI_PARSE_LOGFMT => "parse_logfmt",
+    SQ_BI_PARSE_QUERY => "parse_query", SQ_BI_PARSE_LOGFMT => "parse_logfmt",
     SQ_BI_IP_VALID => "ip_valid", SQ_BI_IP_CANONICAL => "ip_canonical",
     SQ_BI_IP_CLASS => "ip_class", SQ_BI_IP_IN_CIDR => "ip_in_cidr",
     // Regex, glob, PEG & search
@@ -712,7 +700,7 @@ pub struct JqProgram {
     /// Constant pool indexed by [`Op::PushConst`].
     pub consts: Vec<ScalarValue>,
     /// String constant pool indexed by [`Op::Field`], [`Op::PushBigInt`],
-    /// [`Op::FactStep`], [`Op::Throw`], and [`Op::CallBuiltin`].
+    /// [`Op::FactStep`], and [`Op::Throw`].
     pub key_consts: Vec<String>,
     /// Evaluation dialect governing arithmetic, truthiness, and comparisons.
     pub dialect: EvalDialect,
@@ -728,7 +716,7 @@ pub struct JqProgram {
     /// Static global initializers (e.g. imported module data JSON strings or raw text).
     pub(crate) global_inits: Vec<Option<(bool, String)>>,
     /// Embedded `~lang{...}` / `~lang#{...}#` specifications indexed by [`Op::Embed`].
-    pub(crate) embeds: Vec<JqEmbedSpec>,
+    pub(crate) embeds: Vec<EmbedSpec>,
     /// Compiled `sq` pattern/grammar specifications indexed by `ValueTag::Pattern`.
     pub(crate) patterns: Vec<SqPatternSpec>,
     pub(crate) sq_specs: Option<Box<SqSpecs>>,
@@ -792,23 +780,18 @@ impl JqProgram {
         self.sq_specs.as_deref()
     }
 
-    /// Resolves the canonical builtin name for an [`Op::CallBuiltin`] instruction, supporting both
-    /// compact `u16` ID encoding and legacy `key_consts` string indices.
+    /// Resolves the canonical builtin name for an [`Op::CallBuiltin`] instruction.
     #[inline]
     #[must_use]
     pub fn builtin_name(&self, ins: Instr) -> Option<&str> {
         if ins.op != Op::CallBuiltin {
             return None;
         }
-        if (ins.flags & Op::BUILTIN_BY_ID) != 0 {
-            let id = ins.imm32 as u16;
-            if self.dialect == EvalDialect::Sq {
-                Op::sq_builtin_name(id)
-            } else {
-                Op::jq_builtin_name(id)
-            }
+        let id = u16::try_from(ins.imm32).ok()?;
+        if self.dialect == EvalDialect::Sq {
+            Op::sq_builtin_name(id)
         } else {
-            self.key_consts.get(ins.imm32 as usize).map(String::as_str)
+            Op::jq_builtin_name(id)
         }
     }
 }
@@ -830,7 +813,7 @@ pub(crate) struct JqCodeBuilder {
     pub(crate) globals: Vec<String>,
     pub(crate) global_inits: Vec<Option<(bool, String)>>,
     pub(crate) global_map: BTreeMap<String, u32>,
-    pub(crate) embeds: Vec<JqEmbedSpec>,
+    pub(crate) embeds: Vec<EmbedSpec>,
     pub(crate) dialect: EvalDialect,
 }
 
@@ -952,8 +935,10 @@ impl JqCodeBuilder {
         if let Some(id) = id {
             self.emit(Instr::call_builtin_id(arity, id));
         } else {
-            let kid = self.intern_key(name);
-            self.emit(Instr::with_reg(Op::CallBuiltin, arity, kid));
+            debug_assert!(false, "unregistered builtin `{name}/{arity}`");
+            let msg = alloc::format!("unknown builtin {name}/{arity}");
+            let kid = self.intern_key(&msg);
+            self.emit(Instr::with_flags(Op::Throw, THROW_STATIC, 0, kid));
         }
     }
 

@@ -165,8 +165,15 @@ pub(super) fn eval_fromrfc3339(
     let frac = if p.frac_digits.is_empty() {
         0.0
     } else {
-        let frac_str = core::str::from_utf8(p.frac_digits).unwrap_or("");
-        alloc::format!("0.{frac_str}").parse::<f64>().unwrap_or(0.0)
+        let mut buf = [0u8; 32];
+        buf[0] = b'0';
+        buf[1] = b'.';
+        let n = p.frac_digits.len().min(buf.len() - 2);
+        buf[2..2 + n].copy_from_slice(&p.frac_digits[..n]);
+        core::str::from_utf8(&buf[..2 + n])
+            .ok()
+            .and_then(|fs| fs.parse::<f64>().ok())
+            .unwrap_or(0.0)
     };
     let whole = days_from_civil_i64(p.year, i64::from(p.month), i64::from(p.day))
         .saturating_mul(86_400)

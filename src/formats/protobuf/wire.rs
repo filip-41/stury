@@ -20,7 +20,7 @@ use crate::model::wire::{
 };
 use crate::model::write::{FormatWriter, WriteError, WriteOptions, WriteReport};
 use crate::model::{
-    DemandSink, MAX_SCALAR_LEN, NodeKind, NodeRole, SinkAction, TapeSink, TreeTape, node_flags,
+    DemandSink, MAX_SCALAR_LEN, NodeKind, NodeRole, TapeSink, TreeTape, node_flags,
 };
 
 use super::proto::{
@@ -155,18 +155,50 @@ fn check_nodes(
     Ok(())
 }
 
-/// Validates wire binary bytes strictly without building a [`TreeTape`].
-pub fn validate_wire(bytes: &[u8]) -> Result<(), ProtobufError> {
-    validate_wire_with_options(bytes, ProtobufOptions::default())
-}
-
 /// Validates wire binary bytes strictly under `opts`.
-pub fn validate_wire_with_options(
-    bytes: &[u8],
-    opts: ProtobufOptions,
-) -> Result<(), ProtobufError> {
+pub fn validate_wire(bytes: &[u8], opts: ProtobufOptions) -> Result<(), ProtobufError> {
     let mut nodes = 0usize;
     let _ = validate_fields(bytes, opts, 0, None, &mut nodes, 0)?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn skip_wire_field(
+    buf: &[u8],
+    pos: &mut usize,
+    wt: u8,
+    field_num: u32,
+    opts: ProtobufOptions,
+    depth: usize,
+    nodes: &mut usize,
+    base_off: usize,
+    abs_tag: usize,
+) -> Result<(), ProtobufError> {
+    match wt {
+        WIRE_VARINT => {
+            let _ = read_varint(buf, pos, base_off)?;
+        }
+        WIRE_I64 => {
+            let _ = read_fixed::<8>(buf, pos, base_off)?;
+        }
+        WIRE_I32 => {
+            let _ = read_fixed::<4>(buf, pos, base_off)?;
+        }
+        WIRE_LEN => {
+            let _ = read_len_delimited(buf, pos, opts, base_off)?;
+        }
+        WIRE_START_GROUP => {
+            *pos += validate_fields(
+                &buf[*pos..],
+                opts,
+                depth + 1,
+                Some(field_num),
+                nodes,
+                base_off + *pos,
+            )?;
+        }
+        _ => return Err(ProtobufError::InvalidWireType(abs_tag as u64, wt)),
+    }
     Ok(())
 }
 
@@ -191,31 +223,9 @@ fn validate_fields(
                 .ok_or(ProtobufError::InvalidGroup(abs_tag as u64));
         }
         check_nodes(nodes, opts, abs_tag)?;
-        match wt {
-            WIRE_VARINT => {
-                let _ = read_varint(buf, &mut pos, base_off)?;
-            }
-            WIRE_I64 => {
-                let _ = read_fixed::<8>(buf, &mut pos, base_off)?;
-            }
-            WIRE_LEN => {
-                let _ = read_len_delimited(buf, &mut pos, opts, base_off)?;
-            }
-            WIRE_I32 => {
-                let _ = read_fixed::<4>(buf, &mut pos, base_off)?;
-            }
-            WIRE_START_GROUP => {
-                pos += validate_fields(
-                    &buf[pos..],
-                    opts,
-                    depth + 1,
-                    Some(field_num),
-                    nodes,
-                    base_off + pos,
-                )?;
-            }
-            _ => return Err(ProtobufError::InvalidWireType(abs_tag as u64, wt)),
-        }
+        skip_wire_field(
+            buf, &mut pos, wt, field_num, opts, depth, nodes, base_off, abs_tag,
+        )?;
     }
     if expected_end_group.is_some() {
         return Err(ProtobufError::InvalidGroup((base_off + pos) as u64));
@@ -223,24 +233,8 @@ fn validate_fields(
     Ok(pos)
 }
 
-/// Decodes raw protobuf wire bytes without a schema into a [`TreeTape<'static>`].
-pub fn parse_wire(bytes: &[u8]) -> Result<TreeTape<'static>, ProtobufError> {
-    parse_wire_with_options(bytes, ProtobufOptions::default())
-}
-
-/// Decodes raw protobuf wire bytes without a schema under `opts`.
-pub fn parse_wire_with_options(
-    bytes: &[u8],
-    opts: ProtobufOptions,
-) -> Result<TreeTape<'static>, ProtobufError> {
-    let (arena, head, len, order) = decode_raw_root(bytes, opts)?;
-    let mut tb = TapeBuilder::with_capacity(arena.len().saturating_mul(2).saturating_add(2));
-    emit_raw_entries_out(&arena, bytes, head, len, order, &mut tb)?;
-    Ok(tb.finish()?)
-}
-
-/// Decodes raw protobuf wire bytes without a schema into a zero-copy [`TreeTape<'a>`].
-pub(crate) fn parse_wire_tape_with_options<'a>(
+/// Decodes raw protobuf wire bytes without a schema under `opts` into a zero-copy [`TreeTape<'a>`].
+pub fn parse_wire<'a>(
     bytes: &'a [u8],
     opts: ProtobufOptions,
 ) -> Result<TreeTape<'a>, ProtobufError> {
@@ -248,35 +242,39 @@ pub(crate) fn parse_wire_tape_with_options<'a>(
     let mut sink = TapeSink::with_capacity(bytes, arena.len().saturating_mul(2).saturating_add(2));
     let mut interned = [u32::MAX; 33];
     for (num, slot) in interned.iter_mut().enumerate().skip(1) {
-        let mut kb = [0u8; 10];
-        if let Some(off) = sink.intern_arena_bytes(write_u32_key_bytes(num as u32, &mut kb)) {
+        let mut kb = [0u8; 20];
+        if let Some(off) =
+            sink.intern_arena_bytes(crate::model::write::format_u64_buf(num as u64, &mut kb))
+        {
             *slot = off;
         }
     }
     let mut regs = sink.init_regs();
     let res = {
         let mut out = DirectWireSink {
-            sink: &mut sink,
-            regs: &mut regs,
+            em: super::TapeSinkEmitter {
+                sink: &mut sink,
+                regs: &mut regs,
+            },
             interned,
         };
-        emit_raw_entries_out(&arena, bytes, head, len, order, &mut out)
+        emit_raw_entries_out(&arena, head, len, order, &mut out)
     };
     sink.finish_regs(regs);
     res?;
     Ok(sink.finish(bytes.len() as u64)?)
 }
 
-fn decode_raw_root<'a>(
-    bytes: &'a [u8],
+fn decode_raw_root(
+    bytes: &[u8],
     opts: ProtobufOptions,
-) -> Result<(Vec<RawEntry<'a>>, u32, u32, u8), ProtobufError> {
+) -> Result<(Vec<RawEntry>, u32, u32, u8), ProtobufError> {
     let mut nodes = 0usize;
     let mut arena_cap = (bytes.len() / 6).clamp(16, 1 << 20);
     if opts.max_nodes > 0 {
         arena_cap = arena_cap.min(opts.max_nodes);
     }
-    let mut arena: Vec<RawEntry<'a>> = Vec::with_capacity(arena_cap);
+    let mut arena: Vec<RawEntry> = Vec::with_capacity(arena_cap);
     let ((head, len, order), _) =
         decode_raw_fields(bytes, opts, 0, None, &mut nodes, 0, false, &mut arena)?;
     Ok((arena, head, len, order))
@@ -288,21 +286,20 @@ const ORD_STRICT_INC: u8 = 2;
 const ORD_NON_DEC: u8 = 4;
 
 #[derive(Clone, Copy)]
-enum RawVal<'a> {
+enum RawVal {
     Varint(u64),
     Fixed64(u64),
     Fixed32(u32),
     String { off: u32, len: u32, ascii: bool },
     Bytes { off: u32, len: u32 },
-    BytesSlice(&'a [u8]),
     Msg { head: u32, len: u32, order: u8 },
 }
 
 #[derive(Clone, Copy)]
-struct RawEntry<'a> {
+struct RawEntry {
     field_num: u32,
     next: u32,
-    val: RawVal<'a>,
+    val: RawVal,
 }
 
 enum LenBytesClass {
@@ -354,13 +351,13 @@ fn classify_len_bytes(b: &[u8]) -> LenBytesClass {
 
 /// Single-pass heuristic nested-message decode into shared `arena`: propagates `LimitExceeded`
 /// and `DepthExceeded` immediately, rolling back `arena` and `*nodes` in O(1) on parse failure.
-fn try_decode_heuristic_msg<'a>(
-    b: &'a [u8],
+fn try_decode_heuristic_msg(
+    b: &[u8],
     opts: ProtobufOptions,
     depth: usize,
     nodes: &mut usize,
     base_off: usize,
-    arena: &mut Vec<RawEntry<'a>>,
+    arena: &mut Vec<RawEntry>,
 ) -> Result<Option<(u32, u32, u8)>, ProtobufError> {
     if b.is_empty() || depth > opts.max_depth {
         return Ok(None);
@@ -384,15 +381,15 @@ fn try_decode_heuristic_msg<'a>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn decode_raw_fields<'a>(
-    buf: &'a [u8],
+fn decode_raw_fields(
+    buf: &[u8],
     opts: ProtobufOptions,
     depth: usize,
     expected_end_group: Option<u32>,
     nodes: &mut usize,
     base_off: usize,
     heuristic: bool,
-    arena: &mut Vec<RawEntry<'a>>,
+    arena: &mut Vec<RawEntry>,
 ) -> Result<((u32, u32, u8), usize), ProtobufError> {
     if depth > opts.max_depth {
         return Err(ProtobufError::DepthExceeded(base_off as u64));
@@ -550,187 +547,91 @@ fn decode_raw_fields<'a>(
     Ok(((head, len, make_ord(all_same, strict_inc, non_dec)), pos))
 }
 
-trait RawTapeOut {
-    fn open(&mut self, k: NodeKind) -> Result<(), ProtobufError>;
-    fn close(&mut self, k: NodeKind) -> Result<(), ProtobufError>;
-    fn key_u32(&mut self, fnum: u32) -> Result<(), ProtobufError>;
-    fn i64(&mut self, v: i64) -> Result<(), ProtobufError>;
-    fn u64(&mut self, v: u64) -> Result<(), ProtobufError>;
-    fn str_span(
-        &mut self,
-        root: &[u8],
-        off: u32,
-        len: u32,
-        ascii: bool,
-    ) -> Result<(), ProtobufError>;
-    fn bytes_span(&mut self, root: &[u8], off: u32, len: u32) -> Result<(), ProtobufError>;
-    fn bytes_slice(&mut self, bytes: &[u8]) -> Result<(), ProtobufError>;
-}
-
-impl RawTapeOut for TapeBuilder {
-    #[inline]
-    fn open(&mut self, k: NodeKind) -> Result<(), ProtobufError> {
-        if k == NodeKind::Object {
-            self.begin_object();
-        } else {
-            self.begin_array();
-        }
-        Ok(())
-    }
-    #[inline]
-    fn close(&mut self, k: NodeKind) -> Result<(), ProtobufError> {
-        if k == NodeKind::Object {
-            self.end_object();
-        } else {
-            self.end_array();
-        }
-        Ok(())
-    }
-    #[inline]
-    fn key_u32(&mut self, fnum: u32) -> Result<(), ProtobufError> {
-        let mut kb = [0u8; 10];
-        self.key(write_u32_key(fnum, &mut kb));
-        Ok(())
-    }
-    #[inline]
-    fn i64(&mut self, v: i64) -> Result<(), ProtobufError> {
-        self.i64(v);
-        Ok(())
-    }
-    #[inline]
-    fn u64(&mut self, v: u64) -> Result<(), ProtobufError> {
-        self.u64(v);
-        Ok(())
-    }
-    #[inline]
-    fn str_span(&mut self, root: &[u8], off: u32, len: u32, _: bool) -> Result<(), ProtobufError> {
-        self.str(
-            core::str::from_utf8(&root[off as usize..off as usize + len as usize]).unwrap_or(""),
-        );
-        Ok(())
-    }
-    #[inline]
-    fn bytes_span(&mut self, root: &[u8], off: u32, len: u32) -> Result<(), ProtobufError> {
-        self.bytes(&root[off as usize..off as usize + len as usize]);
-        Ok(())
-    }
-    #[inline]
-    fn bytes_slice(&mut self, bytes: &[u8]) -> Result<(), ProtobufError> {
-        self.bytes(bytes);
-        Ok(())
-    }
-}
-
 struct DirectWireSink<'a, 'src> {
-    sink: &'a mut TapeSink<'src>,
-    regs: &'a mut <TapeSink<'src> as DemandSink>::Regs,
+    em: super::TapeSinkEmitter<'a, 'src>,
     interned: [u32; 33],
 }
 
-impl<'src> DirectWireSink<'_, 'src> {
-    #[inline(always)]
-    fn check(
-        &mut self,
-        (nr, act): (<TapeSink<'src> as DemandSink>::Regs, SinkAction),
-    ) -> Result<(), ProtobufError> {
-        *self.regs = nr;
-        if act == SinkAction::Abort {
-            return Err(ProtobufError::LimitExceeded(0, "tape node limit exceeded"));
-        }
-        Ok(())
-    }
-}
-
-impl RawTapeOut for DirectWireSink<'_, '_> {
+impl DirectWireSink<'_, '_> {
     #[inline]
     fn open(&mut self, k: NodeKind) -> Result<(), ProtobufError> {
-        let r = self.sink.on_open(*self.regs, 0, k, NodeRole::Value);
-        self.check(r)
+        self.em.open(k)
     }
+
     #[inline]
     fn close(&mut self, k: NodeKind) -> Result<(), ProtobufError> {
-        let r = self.sink.on_close(*self.regs, 0, k);
-        self.check(r)
+        self.em.close(k)
     }
+
     #[inline]
     fn key_u32(&mut self, fnum: u32) -> Result<(), ProtobufError> {
         if let Some(&off) = self.interned.get(fnum as usize)
             && off != u32::MAX
         {
             let len = if fnum < 10 { 1 } else { 2 };
-            let r = self.sink.on_arena_span(
-                *self.regs,
+            let r = self.em.sink.on_arena_span(
+                *self.em.regs,
                 off,
                 len,
                 NodeKind::String,
                 NodeRole::Key,
                 node_flags::PURE_ASCII,
             );
-            return self.check(r);
+            return self.em.check(r);
         }
-        let mut kb = [0u8; 10];
-        let r = self.sink.on_scalar_bytes(
-            *self.regs,
-            write_u32_key_bytes(fnum, &mut kb),
+        let mut kb = [0u8; 20];
+        let r = self.em.sink.on_scalar_bytes(
+            *self.em.regs,
+            crate::model::write::format_u64_buf(u64::from(fnum), &mut kb),
             NodeKind::String,
             NodeRole::Key,
             node_flags::PURE_ASCII,
         );
-        self.check(r)
+        self.em.check(r)
     }
+
     #[inline]
     fn i64(&mut self, v: i64) -> Result<(), ProtobufError> {
-        let r =
-            self.sink
-                .on_typed_scalar(*self.regs, v as u64, 0, NodeKind::Int, NodeRole::Value, 0);
-        self.check(r)
+        self.em.i64(v)
     }
+
     #[inline]
     fn u64(&mut self, v: u64) -> Result<(), ProtobufError> {
-        let r = self
-            .sink
-            .on_typed_scalar(*self.regs, v, 0, NodeKind::Uint, NodeRole::Value, 0);
-        self.check(r)
+        self.em.u64(v)
     }
+
     #[inline]
-    fn str_span(&mut self, _: &[u8], off: u32, len: u32, ascii: bool) -> Result<(), ProtobufError> {
+    fn str_span(&mut self, off: u32, len: u32, ascii: bool) -> Result<(), ProtobufError> {
         let fl = if ascii { node_flags::PURE_ASCII } else { 0 };
-        let r = self.sink.on_scalar(
-            *self.regs,
+        let r = self.em.sink.on_scalar(
+            *self.em.regs,
             u64::from(off),
             len,
             NodeKind::String,
             NodeRole::Value,
             fl,
         );
-        self.check(r)
+        self.em.check(r)
     }
+
     #[inline]
-    fn bytes_span(&mut self, _: &[u8], off: u32, len: u32) -> Result<(), ProtobufError> {
-        let r = self.sink.on_scalar(
-            *self.regs,
+    fn bytes_span(&mut self, off: u32, len: u32) -> Result<(), ProtobufError> {
+        let r = self.em.sink.on_scalar(
+            *self.em.regs,
             u64::from(off),
             len,
             NodeKind::Bytes,
             NodeRole::Value,
             0,
         );
-        self.check(r)
-    }
-    #[inline]
-    fn bytes_slice(&mut self, bytes: &[u8]) -> Result<(), ProtobufError> {
-        let r = self
-            .sink
-            .on_scalar_bytes(*self.regs, bytes, NodeKind::Bytes, NodeRole::Value, 0);
-        self.check(r)
+        self.em.check(r)
     }
 }
 
-fn emit_raw_val_out<O: RawTapeOut>(
-    arena: &[RawEntry<'_>],
-    root: &[u8],
-    v: RawVal<'_>,
-    out: &mut O,
+fn emit_raw_val_out(
+    arena: &[RawEntry],
+    v: RawVal,
+    out: &mut DirectWireSink<'_, '_>,
 ) -> Result<(), ProtobufError> {
     match v {
         RawVal::Varint(u) => {
@@ -742,35 +643,18 @@ fn emit_raw_val_out<O: RawTapeOut>(
         }
         RawVal::Fixed64(u) => out.u64(u),
         RawVal::Fixed32(u) => out.u64(u64::from(u)),
-        RawVal::String { off, len, ascii } => out.str_span(root, off, len, ascii),
-        RawVal::Bytes { off, len } => out.bytes_span(root, off, len),
-        RawVal::BytesSlice(b) => out.bytes_slice(b),
-        RawVal::Msg { head, len, order } => {
-            emit_raw_entries_out(arena, root, head, len, order, out)
-        }
+        RawVal::String { off, len, ascii } => out.str_span(off, len, ascii),
+        RawVal::Bytes { off, len } => out.bytes_span(off, len),
+        RawVal::Msg { head, len, order } => emit_raw_entries_out(arena, head, len, order, out),
     }
 }
 
-fn write_u32_key_bytes(mut n: u32, buf: &mut [u8; 10]) -> &[u8] {
-    let mut i = buf.len();
-    if n == 0 {
-        return b"0";
-    }
-    while n > 0 {
-        i -= 1;
-        buf[i] = b'0' + (n % 10) as u8;
-        n /= 10;
-    }
-    &buf[i..]
-}
-
-fn emit_raw_entries_out<O: RawTapeOut>(
-    arena: &[RawEntry<'_>],
-    root: &[u8],
+fn emit_raw_entries_out(
+    arena: &[RawEntry],
     head: u32,
     len: u32,
     order: u8,
-    out: &mut O,
+    out: &mut DirectWireSink<'_, '_>,
 ) -> Result<(), ProtobufError> {
     out.open(NodeKind::Object)?;
     if len == 0 {
@@ -782,7 +666,7 @@ fn emit_raw_entries_out<O: RawTapeOut>(
         while c != NONE {
             let e = &arena[c as usize];
             out.key_u32(e.field_num)?;
-            emit_raw_val_out(arena, root, e.val, out)?;
+            emit_raw_val_out(arena, e.val, out)?;
             c = e.next;
         }
         return out.close(NodeKind::Object);
@@ -792,7 +676,7 @@ fn emit_raw_entries_out<O: RawTapeOut>(
         out.open(NodeKind::Array)?;
         let mut c = head;
         while c != NONE {
-            emit_raw_val_out(arena, root, arena[c as usize].val, out)?;
+            emit_raw_val_out(arena, arena[c as usize].val, out)?;
             c = arena[c as usize].next;
         }
         out.close(NodeKind::Array)?;
@@ -828,11 +712,11 @@ fn emit_raw_entries_out<O: RawTapeOut>(
         }
         out.key_u32(fnum)?;
         if j - i == 1 {
-            emit_raw_val_out(arena, root, arena[pairs[i].0 as usize].val, out)?;
+            emit_raw_val_out(arena, arena[pairs[i].0 as usize].val, out)?;
         } else {
             out.open(NodeKind::Array)?;
             for &(idx, _) in &pairs[i..j] {
-                emit_raw_val_out(arena, root, arena[idx as usize].val, out)?;
+                emit_raw_val_out(arena, arena[idx as usize].val, out)?;
             }
             out.close(NodeKind::Array)?;
         }
@@ -841,25 +725,88 @@ fn emit_raw_entries_out<O: RawTapeOut>(
     out.close(NodeKind::Object)
 }
 
-fn emit_raw_val(arena: &[RawEntry<'_>], root: &[u8], v: RawVal<'_>, tb: &mut TapeBuilder) {
-    let _ = emit_raw_val_out(arena, root, v, tb);
+fn emit_raw_val_tb(arena: &[RawEntry], root: &[u8], v: RawVal, tb: &mut TapeBuilder) {
+    match v {
+        RawVal::Varint(u) => {
+            if let Ok(i) = i64::try_from(u) {
+                tb.i64(i);
+            } else {
+                tb.u64(u);
+            }
+        }
+        RawVal::Fixed64(u) => tb.u64(u),
+        RawVal::Fixed32(u) => tb.u64(u64::from(u)),
+        RawVal::String { off, len, .. } => {
+            tb.str(
+                core::str::from_utf8(&root[off as usize..off as usize + len as usize])
+                    .unwrap_or(""),
+            );
+        }
+        RawVal::Bytes { off, len } => tb.bytes(&root[off as usize..off as usize + len as usize]),
+        RawVal::Msg { head, .. } => {
+            tb.begin_object();
+            emit_raw_entries_tb(arena, root, head, None, tb);
+            tb.end_object();
+        }
+    }
 }
 
-fn write_u32_key(n: u32, buf: &mut [u8; 10]) -> &str {
-    core::str::from_utf8(write_u32_key_bytes(n, buf)).unwrap()
-}
-
-/// Decodes protobuf wire bytes into a typed [`TreeTape<'static>`] using `schema` and `msg_name`.
-pub fn parse_wire_typed(
-    bytes: &[u8],
-    schema: &ProtoSchema,
-    msg_name: &str,
-) -> Result<TreeTape<'static>, ProtobufError> {
-    parse_wire_typed_with_options(bytes, schema, msg_name, ProtobufOptions::default())
+fn emit_raw_entries_tb(
+    arena: &[RawEntry],
+    root: &[u8],
+    head: u32,
+    skip_def: Option<&ProtoMessage>,
+    tb: &mut TapeBuilder,
+) {
+    let mut pairs: Vec<(u32, u32)> = Vec::new();
+    let mut cur = head;
+    let mut ord = 0u32;
+    while cur != NONE {
+        pairs.push((cur, ord));
+        cur = arena[cur as usize].next;
+        ord += 1;
+    }
+    if pairs.len() > 1 {
+        crate::model::sort_by_cold(&mut pairs, &mut |&(a, oa), &(b, ob)| {
+            arena[a as usize]
+                .field_num
+                .cmp(&arena[b as usize].field_num)
+                .then_with(|| oa.cmp(&ob))
+        });
+    }
+    let mut kbuf = [0u8; 20];
+    let mut i = 0usize;
+    while i < pairs.len() {
+        let fnum = arena[pairs[i].0 as usize].field_num;
+        let mut j = i + 1;
+        while j < pairs.len() && arena[pairs[j].0 as usize].field_num == fnum {
+            j += 1;
+        }
+        let ks = core::str::from_utf8(crate::model::write::format_u64_buf(
+            u64::from(fnum),
+            &mut kbuf,
+        ))
+        .unwrap();
+        if skip_def.is_some_and(|def| def.field_by_name(ks).is_some()) {
+            i = j;
+            continue;
+        }
+        tb.key(ks);
+        if j - i == 1 {
+            emit_raw_val_tb(arena, root, arena[pairs[i].0 as usize].val, tb);
+        } else {
+            tb.begin_array();
+            for &(idx, _) in &pairs[i..j] {
+                emit_raw_val_tb(arena, root, arena[idx as usize].val, tb);
+            }
+            tb.end_array();
+        }
+        i = j;
+    }
 }
 
 /// Decodes protobuf wire bytes into a typed [`TreeTape<'static>`] under `opts`.
-pub fn parse_wire_typed_with_options(
+pub fn parse_wire_typed(
     bytes: &[u8],
     schema: &ProtoSchema,
     msg_name: &str,
@@ -902,11 +849,11 @@ struct TypedEntry<'a> {
 }
 
 /// Flat slab holding all decoded fields, map containers, and unknown fields for a single
-/// `parse_wire_typed_with_options` call (zero per-message `Vec` allocations).
+/// `parse_wire_typed` call (zero per-message `Vec` allocations).
 struct TypedArena<'a> {
     fields: Vec<TypedEntry<'a>>,
     maps: Vec<Vec<(usize, BTreeMap<String, TypedVal<'a>>)>>,
-    raw: Vec<RawEntry<'a>>,
+    raw: Vec<RawEntry>,
 }
 
 impl<'a> TypedArena<'a> {
@@ -933,7 +880,7 @@ impl<'a> TypedArena<'a> {
     }
 
     #[inline]
-    fn alloc_raw(&mut self, field_num: u32, val: RawVal<'a>) -> Result<u32, ProtobufError> {
+    fn alloc_raw(&mut self, field_num: u32, val: RawVal) -> Result<u32, ProtobufError> {
         if self.raw.len() >= NONE as usize {
             return Err(ProtobufError::LimitExceeded(0, "raw arena overflow"));
         }
@@ -994,11 +941,11 @@ impl TypedMsg {
     }
 
     #[inline]
-    fn push_unknown<'a>(
+    fn push_unknown(
         &mut self,
-        arena: &mut TypedArena<'a>,
+        arena: &mut TypedArena<'_>,
         field_num: u32,
-        val: RawVal<'a>,
+        val: RawVal,
     ) -> Result<(), ProtobufError> {
         let idx = arena.alloc_raw(field_num, val)?;
         if self.unknown_tail == NONE {
@@ -1008,19 +955,6 @@ impl TypedMsg {
         }
         self.unknown_tail = idx;
         Ok(())
-    }
-
-    #[inline]
-    fn has_field(&self, arena: &TypedArena<'_>, f_idx: usize) -> bool {
-        let mut cur = self.head;
-        while cur != NONE {
-            let e = &arena.fields[cur as usize];
-            if e.field_idx == f_idx {
-                return true;
-            }
-            cur = e.next;
-        }
-        false
     }
 
     #[inline]
@@ -1127,6 +1061,7 @@ fn decode_typed_msg<'a>(
     }
     let msg = &schema.messages[msg_idx];
     let mut out = TypedMsg::default();
+    let mut seen_bits = 0u64;
     let mut pos = 0usize;
     while pos < buf.len() {
         let abs_tag = base_off + pos;
@@ -1140,60 +1075,52 @@ fn decode_typed_msg<'a>(
         }
         check_nodes(nodes, opts, abs_tag)?;
         let Some(f_idx) = msg.field_index_by_number(field_num) else {
+            if !opts.preserve_unknown_fields {
+                skip_wire_field(
+                    buf, &mut pos, wt, field_num, opts, depth, nodes, base_off, abs_tag,
+                )?;
+                continue;
+            }
             let rv = match wt {
-                WIRE_VARINT => {
-                    let v = read_varint(buf, &mut pos, base_off)?;
-                    opts.preserve_unknown_fields.then_some(RawVal::Varint(v))
-                }
-                WIRE_I64 => {
-                    let v = u64::from_le_bytes(read_fixed::<8>(buf, &mut pos, base_off)?);
-                    opts.preserve_unknown_fields.then_some(RawVal::Fixed64(v))
-                }
-                WIRE_I32 => {
-                    let v = u32::from_le_bytes(read_fixed::<4>(buf, &mut pos, base_off)?);
-                    opts.preserve_unknown_fields.then_some(RawVal::Fixed32(v))
-                }
+                WIRE_VARINT => RawVal::Varint(read_varint(buf, &mut pos, base_off)?),
+                WIRE_I64 => RawVal::Fixed64(u64::from_le_bytes(read_fixed::<8>(
+                    buf, &mut pos, base_off,
+                )?)),
+                WIRE_I32 => RawVal::Fixed32(u32::from_le_bytes(read_fixed::<4>(
+                    buf, &mut pos, base_off,
+                )?)),
                 WIRE_LEN => {
                     let b = read_len_delimited(buf, &mut pos, opts, base_off)?;
-                    opts.preserve_unknown_fields
-                        .then_some(RawVal::BytesSlice(b))
+                    let data_off = base_off + pos - b.len();
+                    let off32 = u32::try_from(data_off).map_err(|_| {
+                        ProtobufError::LimitExceeded(data_off as u64, "wire offset exceeds 4 GiB")
+                    })?;
+                    RawVal::Bytes {
+                        off: off32,
+                        len: b.len() as u32,
+                    }
                 }
                 WIRE_START_GROUP => {
-                    if opts.preserve_unknown_fields {
-                        let ((sh, sl, so), consumed) = decode_raw_fields(
-                            &buf[pos..],
-                            opts,
-                            depth + 1,
-                            Some(field_num),
-                            nodes,
-                            base_off + pos,
-                            false,
-                            &mut arena.raw,
-                        )?;
-                        pos += consumed;
-                        Some(RawVal::Msg {
-                            head: sh,
-                            len: sl,
-                            order: so,
-                        })
-                    } else {
-                        let consumed = validate_fields(
-                            &buf[pos..],
-                            opts,
-                            depth + 1,
-                            Some(field_num),
-                            nodes,
-                            base_off + pos,
-                        )?;
-                        pos += consumed;
-                        None
+                    let ((sh, sl, so), consumed) = decode_raw_fields(
+                        &buf[pos..],
+                        opts,
+                        depth + 1,
+                        Some(field_num),
+                        nodes,
+                        base_off + pos,
+                        false,
+                        &mut arena.raw,
+                    )?;
+                    pos += consumed;
+                    RawVal::Msg {
+                        head: sh,
+                        len: sl,
+                        order: so,
                     }
                 }
                 _ => return Err(ProtobufError::InvalidWireType(abs_tag as u64, wt)),
             };
-            if let Some(rv) = rv {
-                out.push_unknown(arena, field_num, rv)?;
-            }
+            out.push_unknown(arena, field_num, rv)?;
             continue;
         };
         let field = &msg.fields[f_idx];
@@ -1202,8 +1129,8 @@ fn decode_typed_msg<'a>(
             && wt == WIRE_LEN
             && field.ty.is_packable()
         {
-            let pack_off = base_off + pos;
             let packed = read_len_delimited(buf, &mut pos, opts, base_off)?;
+            let pack_off = base_off + pos - packed.len();
             let mut ppos = 0usize;
             while ppos < packed.len() {
                 let elem_off = pack_off + ppos;
@@ -1219,8 +1146,8 @@ fn decode_typed_msg<'a>(
             if wt != WIRE_LEN {
                 return Err(ProtobufError::InvalidWireType(abs_tag as u64, wt));
             }
-            let entry_off = base_off + pos;
             let entry = read_len_delimited(buf, &mut pos, opts, base_off)?;
+            let entry_off = base_off + pos - entry.len();
             let (k_str, v_val) = decode_map_entry(
                 entry,
                 key_sc,
@@ -1243,8 +1170,11 @@ fn decode_typed_msg<'a>(
 
         if let Some(oo_idx) = field.oneof_index {
             for &sibling in &msg.oneofs[oo_idx].fields {
-                if sibling != f_idx {
+                if sibling != f_idx && (sibling >= 64 || (seen_bits & (1u64 << sibling)) != 0) {
                     out.remove_field(arena, sibling);
+                    if sibling < 64 {
+                        seen_bits &= !(1u64 << sibling);
+                    }
                 }
             }
         }
@@ -1256,7 +1186,8 @@ fn decode_typed_msg<'a>(
                 ProtoFieldType::Message(idx) => idx,
                 _ => msg_idx,
             };
-            if let Some(existing_idx) = out.find_field_entry(arena, f_idx) {
+            let already_seen = f_idx >= 64 || (seen_bits & (1u64 << f_idx)) != 0;
+            if already_seen && let Some(existing_idx) = out.find_field_entry(arena, f_idx) {
                 if let TypedVal::Msg(mut old_m) = arena.fields[existing_idx as usize].val {
                     merge_typed_msg(&mut old_m, new_m, schema, sub_idx, arena)?;
                     arena.fields[existing_idx as usize].val = TypedVal::Msg(old_m);
@@ -1266,8 +1197,13 @@ fn decode_typed_msg<'a>(
             } else {
                 out.push_field(arena, f_idx, TypedVal::Msg(new_m))?;
             }
+        } else if f_idx < 64 && (seen_bits & (1u64 << f_idx)) == 0 {
+            out.push_field(arena, f_idx, val)?;
         } else {
             out.set_singular(arena, f_idx, val)?;
+        }
+        if f_idx < 64 {
+            seen_bits |= 1u64 << f_idx;
         }
     }
     if expected_end_group.is_some() {
@@ -1284,24 +1220,41 @@ fn validate_required_fields(
     arena: &TypedArena<'_>,
 ) -> Result<(), ProtobufError> {
     let msg = &schema.messages[msg_idx];
+    let nfields = msg.fields.len();
+    let mut seen_bits = 0u64;
+    let mut seen_vec: Vec<bool> = if nfields > 64 {
+        alloc::vec![false; nfields]
+    } else {
+        Vec::new()
+    };
+    let mut cur = m.head;
+    while cur != NONE {
+        let e = &arena.fields[cur as usize];
+        let fi = e.field_idx;
+        if fi < 64 {
+            seen_bits |= 1u64 << fi;
+        } else if let Some(slot) = seen_vec.get_mut(fi) {
+            *slot = true;
+        }
+        if let Some(f) = msg.fields.get(fi)
+            && let ProtoFieldType::Message(sub_idx) = f.ty
+            && let TypedVal::Msg(sub_m) = e.val
+        {
+            validate_required_fields(&sub_m, schema, sub_idx, base_off, arena)?;
+        }
+        cur = e.next;
+    }
     for (f_idx, f) in msg.fields.iter().enumerate() {
-        if f.label == ProtoFieldLabel::Required && !m.has_field(arena, f_idx) {
+        let has = if f_idx < 64 {
+            (seen_bits & (1u64 << f_idx)) != 0
+        } else {
+            seen_vec.get(f_idx).copied().unwrap_or(false)
+        };
+        if f.label == ProtoFieldLabel::Required && !has {
             return Err(ProtobufError::SchemaSyntax(
                 base_off as u64,
                 format!("missing required field '{}'", f.name),
             ));
-        }
-        if let ProtoFieldType::Message(sub_idx) = f.ty {
-            let mut cur = m.head;
-            while cur != NONE {
-                let e = &arena.fields[cur as usize];
-                if e.field_idx == f_idx
-                    && let TypedVal::Msg(sub_m) = e.val
-                {
-                    validate_required_fields(&sub_m, schema, sub_idx, base_off, arena)?;
-                }
-                cur = e.next;
-            }
         }
         if let ProtoFieldType::Map(_, ref val_ty) = f.ty
             && let ProtoFieldType::Message(sub_idx) = **val_ty
@@ -1469,8 +1422,8 @@ fn decode_typed_value_by_type<'a>(
             if wt != WIRE_LEN {
                 return Err(ProtobufError::InvalidWireType(abs_tag as u64, wt));
             }
-            let sub_off = base_off + *pos;
             let sub_bytes = read_len_delimited(buf, pos, opts, base_off)?;
+            let sub_off = base_off + *pos - sub_bytes.len();
             let (sub_msg, _) = decode_typed_msg(
                 sub_bytes,
                 schema,
@@ -1657,32 +1610,9 @@ fn decode_map_entry<'a>(
                     (slot, nv, _) => *slot = Some(nv),
                 }
             }
-            _ => match wt {
-                WIRE_VARINT => {
-                    let _ = read_varint(buf, &mut pos, base_off)?;
-                }
-                WIRE_I64 => {
-                    let _ = read_fixed::<8>(buf, &mut pos, base_off)?;
-                }
-                WIRE_I32 => {
-                    let _ = read_fixed::<4>(buf, &mut pos, base_off)?;
-                }
-                WIRE_LEN => {
-                    let _ = read_len_delimited(buf, &mut pos, opts, base_off)?;
-                }
-                WIRE_START_GROUP => {
-                    let consumed = validate_fields(
-                        &buf[pos..],
-                        opts,
-                        depth + 1,
-                        Some(fn_num),
-                        nodes,
-                        base_off + pos,
-                    )?;
-                    pos += consumed;
-                }
-                _ => return Err(ProtobufError::InvalidWireType(abs_tag as u64, wt)),
-            },
+            _ => skip_wire_field(
+                buf, &mut pos, wt, fn_num, opts, depth, nodes, base_off, abs_tag,
+            )?,
         }
     }
     let key_val = k.unwrap_or_else(|| default_typed_val(&key_ty, schema));
@@ -1727,8 +1657,83 @@ fn emit_typed_msg(
     tb: &mut TapeBuilder,
 ) {
     let def: &ProtoMessage = &schema.messages[msg_idx];
+    if def.fields.len() <= 16 {
+        tb.begin_object();
+        for (f_idx, field) in def.fields.iter().enumerate() {
+            if let ProtoFieldType::Map(_, ref val_ty) = field.ty {
+                if let Some(entries) = m.get_map(arena, f_idx) {
+                    tb.key(&field.name);
+                    tb.begin_object();
+                    for (k, v) in entries {
+                        tb.key(k);
+                        emit_typed_val(v, root, val_ty, schema, opts, arena, tb);
+                    }
+                    tb.end_object();
+                }
+                continue;
+            }
+            if matches!(field.label, ProtoFieldLabel::Repeated) {
+                let mut any = false;
+                let mut cur = m.head;
+                while cur != NONE {
+                    let e = &arena.fields[cur as usize];
+                    if e.field_idx == f_idx {
+                        if !any {
+                            tb.key(&field.name);
+                            tb.begin_array();
+                            any = true;
+                        }
+                        emit_typed_val(&e.val, root, &field.ty, schema, opts, arena, tb);
+                    }
+                    cur = e.next;
+                }
+                if any {
+                    tb.end_array();
+                }
+            } else if let Some(first_idx) = m.find_field_entry(arena, f_idx) {
+                tb.key(&field.name);
+                emit_typed_val(
+                    &arena.fields[first_idx as usize].val,
+                    root,
+                    &field.ty,
+                    schema,
+                    opts,
+                    arena,
+                    tb,
+                );
+            } else if opts.emit_defaults
+                && let Some(dv) = field_default_val(field, schema)
+            {
+                tb.key(&field.name);
+                emit_typed_val(&dv, root, &field.ty, schema, opts, arena, tb);
+            }
+        }
+        if m.unknown_head != NONE {
+            emit_raw_entries_tb(&arena.raw, root, m.unknown_head, Some(def), tb);
+        }
+        tb.end_object();
+        return;
+    }
+    let mut entries_by_field: Vec<(usize, u32, u32)> = Vec::new();
+    let mut cur = m.head;
+    let mut ord = 0u32;
+    while cur != NONE {
+        let e = &arena.fields[cur as usize];
+        entries_by_field.push((e.field_idx, ord, cur));
+        cur = e.next;
+        ord += 1;
+    }
+    if entries_by_field.len() > 1 {
+        crate::model::sort_by_cold(&mut entries_by_field, &mut |a, b| {
+            a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1))
+        });
+    }
+    let mut ei = 0usize;
     tb.begin_object();
     for (f_idx, field) in def.fields.iter().enumerate() {
+        while ei < entries_by_field.len() && entries_by_field[ei].0 < f_idx {
+            ei += 1;
+        }
         if let ProtoFieldType::Map(_, ref val_ty) = field.ty {
             if let Some(entries) = m.get_map(arena, f_idx) {
                 tb.key(&field.name);
@@ -1742,27 +1747,27 @@ fn emit_typed_msg(
             continue;
         }
         if matches!(field.label, ProtoFieldLabel::Repeated) {
-            let mut any = false;
-            let mut cur = m.head;
-            while cur != NONE {
-                let e = &arena.fields[cur as usize];
-                if e.field_idx == f_idx {
-                    if !any {
-                        tb.key(&field.name);
-                        tb.begin_array();
-                        any = true;
-                    }
-                    emit_typed_val(&e.val, root, &field.ty, schema, opts, arena, tb);
+            if ei < entries_by_field.len() && entries_by_field[ei].0 == f_idx {
+                tb.key(&field.name);
+                tb.begin_array();
+                while ei < entries_by_field.len() && entries_by_field[ei].0 == f_idx {
+                    emit_typed_val(
+                        &arena.fields[entries_by_field[ei].2 as usize].val,
+                        root,
+                        &field.ty,
+                        schema,
+                        opts,
+                        arena,
+                        tb,
+                    );
+                    ei += 1;
                 }
-                cur = e.next;
-            }
-            if any {
                 tb.end_array();
             }
-        } else if let Some(first_idx) = m.find_field_entry(arena, f_idx) {
+        } else if ei < entries_by_field.len() && entries_by_field[ei].0 == f_idx {
             tb.key(&field.name);
             emit_typed_val(
-                &arena.fields[first_idx as usize].val,
+                &arena.fields[entries_by_field[ei].2 as usize].val,
                 root,
                 &field.ty,
                 schema,
@@ -1770,6 +1775,9 @@ fn emit_typed_msg(
                 arena,
                 tb,
             );
+            while ei < entries_by_field.len() && entries_by_field[ei].0 == f_idx {
+                ei += 1;
+            }
         } else if opts.emit_defaults
             && let Some(dv) = field_default_val(field, schema)
         {
@@ -1778,45 +1786,13 @@ fn emit_typed_msg(
         }
     }
     if m.unknown_head != NONE {
-        let mut grouped: BTreeMap<u32, Vec<RawVal<'_>>> = BTreeMap::new();
-        let mut cur = m.unknown_head;
-        while cur != NONE {
-            let e = &arena.raw[cur as usize];
-            grouped.entry(e.field_num).or_default().push(e.val);
-            cur = e.next;
-        }
-        let mut kbuf = [0u8; 10];
-        for (k, vs) in grouped {
-            let ks = write_u32_key(k, &mut kbuf);
-            if def.field_by_name(ks).is_some() {
-                continue;
-            }
-            tb.key(ks);
-            if vs.len() == 1 {
-                emit_raw_val(&arena.raw, root, vs[0], tb);
-            } else {
-                tb.begin_array();
-                for v in vs {
-                    emit_raw_val(&arena.raw, root, v, tb);
-                }
-                tb.end_array();
-            }
-        }
+        emit_raw_entries_tb(&arena.raw, root, m.unknown_head, Some(def), tb);
     }
     tb.end_object();
 }
 
-/// Encodes a [`TreeTape`] into protobuf wire binary bytes using `schema` and `msg_name`.
-pub fn encode_wire_typed(
-    tape: &TreeTape<'_>,
-    schema: &ProtoSchema,
-    msg_name: &str,
-) -> Result<Vec<u8>, ProtobufError> {
-    encode_wire_typed_with_options(tape, schema, msg_name, ProtobufOptions::default())
-}
-
 /// Encodes a [`TreeTape`] into protobuf wire binary bytes using `schema`, `msg_name`, and `opts`.
-pub fn encode_wire_typed_with_options(
+pub fn encode_wire_typed(
     tape: &TreeTape<'_>,
     schema: &ProtoSchema,
     msg_name: &str,
@@ -1853,13 +1829,8 @@ fn encode_wire_typed_inner(
     Ok(out)
 }
 
-/// Encodes a [`TreeTape`] with numeric field-number keys into protobuf wire bytes without a schema.
-pub fn encode_wire_schemaless(tape: &TreeTape<'_>) -> Result<Vec<u8>, ProtobufError> {
-    encode_wire_schemaless_with_options(tape, ProtobufOptions::default())
-}
-
 /// Encodes a [`TreeTape`] with numeric field-number keys into protobuf wire bytes under `opts`.
-pub fn encode_wire_schemaless_with_options(
+pub fn encode_wire_schemaless(
     tape: &TreeTape<'_>,
     opts: ProtobufOptions,
 ) -> Result<Vec<u8>, ProtobufError> {
@@ -1902,7 +1873,11 @@ fn read_tape_str<'a>(
     }
 }
 
-fn read_tape_i64(tape: &TreeTape<'_>, idx: usize) -> Result<i64, ProtobufError> {
+fn read_tape_i64(
+    tape: &TreeTape<'_>,
+    idx: usize,
+    scratch: &mut Vec<u8>,
+) -> Result<i64, ProtobufError> {
     let n = tape.nodes()[idx];
     match n.kind() {
         Some(NodeKind::Int) => Ok(n.lo() as i64),
@@ -1917,8 +1892,7 @@ fn read_tape_i64(tape: &TreeTape<'_>, idx: usize) -> Result<i64, ProtobufError> 
                 .map_err(|_| ProtobufError::EncodeError(format!("cannot parse '{s}' as i64")))
         }
         Some(NodeKind::String) => {
-            let mut scratch = Vec::new();
-            let s = read_tape_str(tape, idx, &mut scratch)?;
+            let s = read_tape_str(tape, idx, scratch)?;
             s.parse::<i64>()
                 .map_err(|_| ProtobufError::EncodeError(format!("cannot parse '{s}' as i64")))
         }
@@ -1926,7 +1900,11 @@ fn read_tape_i64(tape: &TreeTape<'_>, idx: usize) -> Result<i64, ProtobufError> 
     }
 }
 
-fn read_tape_u64(tape: &TreeTape<'_>, idx: usize) -> Result<u64, ProtobufError> {
+fn read_tape_u64(
+    tape: &TreeTape<'_>,
+    idx: usize,
+    scratch: &mut Vec<u8>,
+) -> Result<u64, ProtobufError> {
     let n = tape.nodes()[idx];
     match n.kind() {
         Some(NodeKind::Uint) => Ok(n.lo()),
@@ -1941,8 +1919,7 @@ fn read_tape_u64(tape: &TreeTape<'_>, idx: usize) -> Result<u64, ProtobufError> 
                 .map_err(|_| ProtobufError::EncodeError(format!("cannot parse '{s}' as u64")))
         }
         Some(NodeKind::String) => {
-            let mut scratch = Vec::new();
-            let s = read_tape_str(tape, idx, &mut scratch)?;
+            let s = read_tape_str(tape, idx, scratch)?;
             s.parse::<u64>()
                 .map_err(|_| ProtobufError::EncodeError(format!("cannot parse '{s}' as u64")))
         }
@@ -2007,20 +1984,20 @@ fn is_proto3_default_value(
             | ProtoScalarType::Sint64
             | ProtoScalarType::Sfixed32
             | ProtoScalarType::Sfixed64,
-        ) => Ok(read_tape_i64(tape, vi)? == 0),
+        ) => Ok(read_tape_i64(tape, vi, scratch)? == 0),
         ProtoFieldType::Scalar(
             ProtoScalarType::Uint32
             | ProtoScalarType::Uint64
             | ProtoScalarType::Fixed32
             | ProtoScalarType::Fixed64,
-        ) => Ok(read_tape_u64(tape, vi)? == 0),
+        ) => Ok(read_tape_u64(tape, vi, scratch)? == 0),
         ProtoFieldType::Enum(e_idx) => {
             let is_zero = match n.kind() {
                 Some(NodeKind::String) => {
                     let s = read_tape_str(tape, vi, scratch)?;
                     schema.enums[*e_idx].number_of(s) == Some(0)
                 }
-                _ => read_tape_i64(tape, vi).ok() == Some(0),
+                _ => read_tape_i64(tape, vi, scratch).ok() == Some(0),
             };
             Ok(is_zero)
         }
@@ -2118,7 +2095,7 @@ fn encode_tape_msg(
                 }
                 if nodes[vi].kind() != Some(NodeKind::Null)
                     && has_required
-                    && let Some(pos) = def.fields.iter().position(|f| f.number == field.number)
+                    && let Some(pos) = def.field_index_by_number(field.number)
                 {
                     if pos < 64 {
                         seen_bits |= 1u64 << pos;
@@ -2515,13 +2492,21 @@ fn encode_packed_elem(
             | ProtoScalarType::Sint64
             | ProtoScalarType::Sfixed32
             | ProtoScalarType::Sfixed64),
-        ) => write_scalar_wire(sc, ScalarWireVal::I64(read_tape_i64(tape, vi)?), out),
+        ) => write_scalar_wire(
+            sc,
+            ScalarWireVal::I64(read_tape_i64(tape, vi, scratch)?),
+            out,
+        ),
         ProtoFieldType::Scalar(
             sc @ (ProtoScalarType::Uint32
             | ProtoScalarType::Uint64
             | ProtoScalarType::Fixed32
             | ProtoScalarType::Fixed64),
-        ) => write_scalar_wire(sc, ScalarWireVal::U64(read_tape_u64(tape, vi)?), out),
+        ) => write_scalar_wire(
+            sc,
+            ScalarWireVal::U64(read_tape_u64(tape, vi, scratch)?),
+            out,
+        ),
         ProtoFieldType::Scalar(ProtoScalarType::Bool) => {
             let b = match tape.nodes()[vi].kind() {
                 Some(NodeKind::True) => true,
@@ -2544,7 +2529,7 @@ fn encode_packed_elem(
                         ))
                     })?
                 }
-                _ => i32::try_from(read_tape_i64(tape, vi)?)
+                _ => i32::try_from(read_tape_i64(tape, vi, scratch)?)
                     .map_err(|_| ProtobufError::EncodeError("enum out of i32 range".into()))?,
             };
             write_uleb128(out, i64::from(num) as u64);
@@ -2736,7 +2721,7 @@ impl FormatWriter for ProtobufWriter {
             Some((schema, msg_name)) => {
                 encode_wire_typed_inner(tape, schema, msg_name, self.opts, self.raw_string_bytes)
             }
-            None => encode_wire_schemaless_with_options(tape, self.opts),
+            None => encode_wire_schemaless(tape, self.opts),
         }
         .map_err(|e| match e {
             ProtobufError::DepthExceeded(_) => {

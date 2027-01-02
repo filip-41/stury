@@ -10,9 +10,7 @@ mod derive_tests {
 
     use stury::formats::json::{JsonCursor, JsonKind, ParseOptions};
     use stury::model::ParseErrorKind;
-    use stury::{
-        SturyDecode, SturyEncode, from_json_slice, from_json_slice_with_options, to_json_vec,
-    };
+    use stury::{SturyDecode, SturyEncode, from_json_slice, to_json_vec};
 
     // ---------------------------------------------------------------------------
     // 1. Direct JsonCursor & primitive/collection SturyDecode / SturyEncode tests
@@ -24,7 +22,7 @@ mod derive_tests {
         input.extend_from_slice(
         br#" { "n": null, "b": true, "i": -42, "u": 18446744073709551615, "f": 3.25, "s": "plain", "e": "a\nb\u0041\uD83D\uDE00", "skip": {"nested": [1, true, "ok"]}, "arr": [10, 20], "bytes": [1, 2, 255] } "#,
     );
-        let mut cur = JsonCursor::new(&input);
+        let mut cur = JsonCursor::new(&input, stury::formats::json::ParseOptions::default());
         assert_eq!(cur.peek_kind().unwrap(), JsonKind::Object);
         cur.begin_object().unwrap();
         let mut first = true;
@@ -125,24 +123,33 @@ mod derive_tests {
         };
 
         let bytes = to_json_vec(&orig);
-        let back: AllPrims = from_json_slice(&bytes).expect("round-trip AllPrims");
+        let back: AllPrims = from_json_slice(&bytes, stury::formats::json::ParseOptions::default())
+            .expect("round-trip AllPrims");
         assert_eq!(back, orig);
 
         // Overflow and non-integer rejections.
         assert_eq!(
-            from_json_slice::<u8>(b"256").unwrap_err().kind,
+            from_json_slice::<u8>(b"256", stury::formats::json::ParseOptions::default())
+                .unwrap_err()
+                .kind,
             ParseErrorKind::InvalidNumber
         );
         assert_eq!(
-            from_json_slice::<u64>(b"-1").unwrap_err().kind,
+            from_json_slice::<u64>(b"-1", stury::formats::json::ParseOptions::default())
+                .unwrap_err()
+                .kind,
             ParseErrorKind::InvalidNumber
         );
         assert_eq!(
-            from_json_slice::<i64>(b"1.5").unwrap_err().kind,
+            from_json_slice::<i64>(b"1.5", stury::formats::json::ParseOptions::default())
+                .unwrap_err()
+                .kind,
             ParseErrorKind::InvalidNumber
         );
         assert_eq!(
-            from_json_slice::<f64>(b"1e500").unwrap_err().kind,
+            from_json_slice::<f64>(b"1e500", stury::formats::json::ParseOptions::default())
+                .unwrap_err()
+                .kind,
             ParseErrorKind::InvalidNumber
         );
         assert_eq!(to_json_vec(&f64::NAN), b"null");
@@ -179,25 +186,47 @@ mod derive_tests {
     #[test]
     fn struct_shapes_generics_and_zero_copy_borrowing() {
         assert_eq!(to_json_vec(&UnitStruct), b"null");
-        assert_eq!(from_json_slice::<UnitStruct>(b"null").unwrap(), UnitStruct);
+        assert_eq!(
+            from_json_slice::<UnitStruct>(b"null", stury::formats::json::ParseOptions::default())
+                .unwrap(),
+            UnitStruct
+        );
 
         assert_eq!(to_json_vec(&NewtypeStruct(42)), b"42");
         assert_eq!(
-            from_json_slice::<NewtypeStruct>(b"42").unwrap(),
+            from_json_slice::<NewtypeStruct>(b"42", stury::formats::json::ParseOptions::default())
+                .unwrap(),
             NewtypeStruct(42)
         );
 
         let ts = TupleStruct(-3, "hi".to_owned(), true);
         assert_eq!(to_json_vec(&ts), br#"[-3,"hi",true]"#);
         assert_eq!(
-            from_json_slice::<TupleStruct>(br#"[-3,"hi",true]"#).unwrap(),
+            from_json_slice::<TupleStruct>(
+                br#"[-3,"hi",true]"#,
+                stury::formats::json::ParseOptions::default()
+            )
+            .unwrap(),
             ts
         );
-        assert!(from_json_slice::<TupleStruct>(br#"[-3,"hi"]"#).is_err());
-        assert!(from_json_slice::<TupleStruct>(br#"[-3,"hi",true,0]"#).is_err());
+        assert!(
+            from_json_slice::<TupleStruct>(
+                br#"[-3,"hi"]"#,
+                stury::formats::json::ParseOptions::default()
+            )
+            .is_err()
+        );
+        assert!(
+            from_json_slice::<TupleStruct>(
+                br#"[-3,"hi",true,0]"#,
+                stury::formats::json::ParseOptions::default()
+            )
+            .is_err()
+        );
 
         let raw = br#"{"label":"zero-copy","note":"also-borrowed","payload":[1,2,3],"fixed":[9,8],"type":"event"}"#;
-        let env: GenericEnvelope<'_, Vec<i32>, 2> = from_json_slice(raw).unwrap();
+        let env: GenericEnvelope<'_, Vec<i32>, 2> =
+            from_json_slice(raw, stury::formats::json::ParseOptions::default()).unwrap();
         assert_eq!(env.label, "zero-copy");
         assert!(matches!(env.note, Cow::Borrowed("also-borrowed")));
         assert!(raw.as_ptr_range().contains(&env.label.as_ptr()));
@@ -212,15 +241,19 @@ mod derive_tests {
         // Escaped string allocates into Cow::Owned while `&'a str` rejects escapes cleanly.
         let escaped =
             br#"{"label":"plain","note":"line1\nline2","payload":[],"fixed":[0,0],"type":"x"}"#;
-        let env2: GenericEnvelope<'_, Vec<i32>, 2> = from_json_slice(escaped).unwrap();
+        let env2: GenericEnvelope<'_, Vec<i32>, 2> =
+            from_json_slice(escaped, stury::formats::json::ParseOptions::default()).unwrap();
         assert!(matches!(env2.note, Cow::Owned(ref s) if s == "line1\nline2"));
 
         let bad_borrow =
             br#"{"label":"has\nescape","note":"ok","payload":[],"fixed":[0,0],"type":"x"}"#;
         assert_eq!(
-            from_json_slice::<GenericEnvelope<'_, Vec<i32>, 2>>(bad_borrow)
-                .unwrap_err()
-                .kind,
+            from_json_slice::<GenericEnvelope<'_, Vec<i32>, 2>>(
+                bad_borrow,
+                stury::formats::json::ParseOptions::default()
+            )
+            .unwrap_err()
+            .kind,
             ParseErrorKind::InvalidEscape
         );
     }
@@ -234,7 +267,8 @@ mod derive_tests {
         }
 
         let raw = br#"{"first":"aaa","second":"bbb"}"#;
-        let val: MultiLt<'_, '_> = from_json_slice(raw).unwrap();
+        let val: MultiLt<'_, '_> =
+            from_json_slice(raw, stury::formats::json::ParseOptions::default()).unwrap();
         assert_eq!(val.first, "aaa");
         assert!(matches!(val.second, Cow::Borrowed("bbb")));
     }
@@ -272,7 +306,11 @@ mod derive_tests {
 
     #[test]
     fn attributes_rename_default_skip_and_deny_unknown() {
-        let cfg: Config = from_json_slice(br#"{"host_name":"localhost"}"#).unwrap();
+        let cfg: Config = from_json_slice(
+            br#"{"host_name":"localhost"}"#,
+            stury::formats::json::ParseOptions::default(),
+        )
+        .unwrap();
         assert_eq!(
             cfg,
             Config {
@@ -303,15 +341,28 @@ mod derive_tests {
             String::from_utf8(encoded.clone()).unwrap(),
             r#"{"host_name":"db.internal","serverPort":5432,"enableTls":true,"apiToken":"secret","retryCount":3}"#
         );
-        let decoded: Config = from_json_slice(&encoded).unwrap();
+        let decoded: Config =
+            from_json_slice(&encoded, stury::formats::json::ParseOptions::default()).unwrap();
         assert_eq!(decoded.runtime_tag, 0);
         assert_eq!(decoded.api_token.as_deref(), Some("secret"));
         assert_eq!(decoded.retry_count, 3);
 
         // Unknown field rejected because of `deny_unknown_fields`.
-        assert!(from_json_slice::<Config>(br#"{"host_name":"x","extra":1}"#).is_err());
+        assert!(
+            from_json_slice::<Config>(
+                br#"{"host_name":"x","extra":1}"#,
+                stury::formats::json::ParseOptions::default()
+            )
+            .is_err()
+        );
         // Skipped field name sent on wire is also treated as unknown.
-        assert!(from_json_slice::<Config>(br#"{"host_name":"x","runtimeTag":1}"#).is_err());
+        assert!(
+            from_json_slice::<Config>(
+                br#"{"host_name":"x","runtimeTag":1}"#,
+                stury::formats::json::ParseOptions::default()
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -322,7 +373,11 @@ mod derive_tests {
             max_items: u32,
             user_id: String,
         }
-        let k: Kebab = from_json_slice(br#"{"max-items":5}"#).unwrap();
+        let k: Kebab = from_json_slice(
+            br#"{"max-items":5}"#,
+            stury::formats::json::ParseOptions::default(),
+        )
+        .unwrap();
         assert_eq!(
             k,
             Kebab {
@@ -370,7 +425,11 @@ mod derive_tests {
             br#""http_server_error""#
         );
         assert_eq!(
-            from_json_slice::<SnakeEnum>(br#""http_server_error""#).unwrap(),
+            from_json_slice::<SnakeEnum>(
+                br#""http_server_error""#,
+                stury::formats::json::ParseOptions::default()
+            )
+            .unwrap(),
             SnakeEnum::HTTPServerError
         );
     }
@@ -394,7 +453,8 @@ mod derive_tests {
 
         // Interleaved keys in arbitrary order!
         let raw = br#"{"author":"filip","x":10,"id":7,"y":20,"version":2}"#;
-        let doc: Doc<'_> = from_json_slice(raw).unwrap();
+        let doc: Doc<'_> =
+            from_json_slice(raw, stury::formats::json::ParseOptions::default()).unwrap();
         assert_eq!(doc.id, 7);
         assert_eq!(doc.meta.author, "filip");
         assert!(raw.as_ptr_range().contains(&doc.meta.author.as_ptr()));
@@ -404,7 +464,8 @@ mod derive_tests {
         assert_eq!(doc.extra.len(), 2);
 
         let re = to_json_vec(&doc);
-        let back: Doc<'_> = from_json_slice(&re).unwrap();
+        let back: Doc<'_> =
+            from_json_slice(&re, stury::formats::json::ParseOptions::default()).unwrap();
         assert_eq!(back, doc);
 
         // Flatten + deny_unknown_fields.
@@ -415,10 +476,19 @@ mod derive_tests {
             #[stury(flatten)]
             meta: Meta<'a>,
         }
-        assert!(from_json_slice::<StrictFlat<'_>>(br#"{"id":1,"author":"a","version":1}"#).is_ok());
         assert!(
-            from_json_slice::<StrictFlat<'_>>(br#"{"id":1,"author":"a","version":1,"bogus":true}"#)
-                .is_err()
+            from_json_slice::<StrictFlat<'_>>(
+                br#"{"id":1,"author":"a","version":1}"#,
+                stury::formats::json::ParseOptions::default()
+            )
+            .is_ok()
+        );
+        assert!(
+            from_json_slice::<StrictFlat<'_>>(
+                br#"{"id":1,"author":"a","version":1,"bogus":true}"#,
+                stury::formats::json::ParseOptions::default()
+            )
+            .is_err()
         );
     }
 
@@ -489,7 +559,14 @@ mod derive_tests {
         ] {
             let encoded = to_json_vec(&v);
             assert_eq!(String::from_utf8(encoded.clone()).unwrap(), want);
-            assert_eq!(from_json_slice::<ExternalMsg>(&encoded).unwrap(), v);
+            assert_eq!(
+                from_json_slice::<ExternalMsg>(
+                    &encoded,
+                    stury::formats::json::ParseOptions::default()
+                )
+                .unwrap(),
+                v
+            );
         }
 
         // Internally tagged (including when `"type"` is NOT the first key!)
@@ -509,12 +586,20 @@ mod derive_tests {
         ] {
             let encoded = to_json_vec(&v);
             assert_eq!(String::from_utf8(encoded.clone()).unwrap(), want);
-            assert_eq!(from_json_slice::<InternalEvent>(&encoded).unwrap(), v);
+            assert_eq!(
+                from_json_slice::<InternalEvent>(
+                    &encoded,
+                    stury::formats::json::ParseOptions::default()
+                )
+                .unwrap(),
+                v
+            );
         }
         // Tag key appearing LAST in JSON object!
         assert_eq!(
             from_json_slice::<InternalEvent>(
-                br#"{"double_click":false,"button":2,"type":"click"}"#
+                br#"{"double_click":false,"button":2,"type":"click"}"#,
+                stury::formats::json::ParseOptions::default()
             )
             .unwrap(),
             InternalEvent::Click {
@@ -523,13 +608,27 @@ mod derive_tests {
             }
         );
         assert_eq!(
-            from_json_slice::<InternalEvent>(br#"{"y":9,"x":8,"type":"point"}"#).unwrap(),
+            from_json_slice::<InternalEvent>(
+                br#"{"y":9,"x":8,"type":"point"}"#,
+                stury::formats::json::ParseOptions::default()
+            )
+            .unwrap(),
             InternalEvent::Point(Payload { x: 8, y: 9 })
         );
         // `deny_unknown_fields` on internally tagged enum rejects extra fields.
-        assert!(from_json_slice::<InternalEvent>(br#"{"type":"heartbeat","extra":1}"#).is_err());
         assert!(
-            from_json_slice::<InternalEvent>(br#"{"type":"point","x":1,"y":2,"extra":3}"#).is_err()
+            from_json_slice::<InternalEvent>(
+                br#"{"type":"heartbeat","extra":1}"#,
+                stury::formats::json::ParseOptions::default()
+            )
+            .is_err()
+        );
+        assert!(
+            from_json_slice::<InternalEvent>(
+                br#"{"type":"point","x":1,"y":2,"extra":3}"#,
+                stury::formats::json::ParseOptions::default()
+            )
+            .is_err()
         );
 
         // Adjacently tagged (including `"c"` BEFORE `"t"`!)
@@ -547,10 +646,21 @@ mod derive_tests {
         ] {
             let encoded = to_json_vec(&v);
             assert_eq!(String::from_utf8(encoded.clone()).unwrap(), want);
-            assert_eq!(from_json_slice::<AdjacentEvent>(&encoded).unwrap(), v);
+            assert_eq!(
+                from_json_slice::<AdjacentEvent>(
+                    &encoded,
+                    stury::formats::json::ParseOptions::default()
+                )
+                .unwrap(),
+                v
+            );
         }
         assert_eq!(
-            from_json_slice::<AdjacentEvent>(br#"{"c":[7,8],"t":"Pair"}"#).unwrap(),
+            from_json_slice::<AdjacentEvent>(
+                br#"{"c":[7,8],"t":"Pair"}"#,
+                stury::formats::json::ParseOptions::default()
+            )
+            .unwrap(),
             AdjacentEvent::Pair(7, 8)
         );
 
@@ -564,7 +674,14 @@ mod derive_tests {
         ] {
             let encoded = to_json_vec(&v);
             assert_eq!(String::from_utf8(encoded.clone()).unwrap(), want);
-            assert_eq!(from_json_slice::<UntaggedVal>(&encoded).unwrap(), v);
+            assert_eq!(
+                from_json_slice::<UntaggedVal>(
+                    &encoded,
+                    stury::formats::json::ParseOptions::default()
+                )
+                .unwrap(),
+                v
+            );
         }
     }
 
@@ -581,21 +698,36 @@ mod derive_tests {
         }
 
         // Duplicate keys: last wins (including escaped key matching raw key).
-        let d: Small = from_json_slice(br#"{"a":1,"\u0061":99}"#).unwrap();
+        let d: Small = from_json_slice(
+            br#"{"a":1,"\u0061":99}"#,
+            stury::formats::json::ParseOptions::default(),
+        )
+        .unwrap();
         assert_eq!(d, Small { a: 99, opt: None });
 
         // Missing required field fails; missing Option defaults to None.
-        assert!(from_json_slice::<Small>(br#"{"opt":"hi"}"#).is_err());
+        assert!(
+            from_json_slice::<Small>(
+                br#"{"opt":"hi"}"#,
+                stury::formats::json::ParseOptions::default()
+            )
+            .is_err()
+        );
 
         // Empty and trailing bytes rejected.
         assert_eq!(
-            from_json_slice::<Small>(b"   \n\t ").unwrap_err().kind,
+            from_json_slice::<Small>(b"   \n\t ", stury::formats::json::ParseOptions::default())
+                .unwrap_err()
+                .kind,
             ParseErrorKind::Empty
         );
         assert_eq!(
-            from_json_slice::<Small>(br#"{"a":1} trailing"#)
-                .unwrap_err()
-                .kind,
+            from_json_slice::<Small>(
+                br#"{"a":1} trailing"#,
+                stury::formats::json::ParseOptions::default()
+            )
+            .unwrap_err()
+            .kind,
             ParseErrorKind::TrailingBytes
         );
 
@@ -614,7 +746,8 @@ mod derive_tests {
         ];
         for &bad in bad_skipped_cases {
             assert!(
-                from_json_slice::<Small>(bad).is_err(),
+                from_json_slice::<Small>(bad, stury::formats::json::ParseOptions::default())
+                    .is_err(),
                 "expected strict RFC 8259 failure on skipped unknown field in {bad:?}"
             );
         }
@@ -626,9 +759,7 @@ mod derive_tests {
             ..ParseOptions::default()
         };
         assert_eq!(
-            from_json_slice_with_options::<Small>(deep, opts)
-                .unwrap_err()
-                .kind,
+            from_json_slice::<Small>(deep, opts).unwrap_err().kind,
             ParseErrorKind::DepthExceeded
         );
     }
@@ -643,18 +774,23 @@ mod derive_tests {
         #[derive(Debug, SturyDecode)]
         struct Nest(Vec<Nest>);
         assert_eq!(
-            from_json_slice::<Nest>(&deep).unwrap_err().kind,
+            from_json_slice::<Nest>(&deep, stury::formats::json::ParseOptions::default())
+                .unwrap_err()
+                .kind,
             ParseErrorKind::DepthExceeded
         );
 
         // Legal ASCII 0x7F in unescaped string borrows zero-copy.
         let src = b"\"hello\x7fworld\"";
-        let s: &str = from_json_slice(src).unwrap();
+        let s: &str = from_json_slice(src, stury::formats::json::ParseOptions::default()).unwrap();
         assert_eq!(s, "hello\x7fworld");
         assert!(src.as_ptr_range().contains(&s.as_ptr()));
 
         // [T; N] on empty `[]` does NOT eagerly allocate heap Vec capacity.
-        assert!(from_json_slice::<[String; 1024]>(b"[]").is_err());
+        assert!(
+            from_json_slice::<[String; 1024]>(b"[]", stury::formats::json::ParseOptions::default())
+                .is_err()
+        );
 
         // allow_trailing checks RFC 8259 value-follow byte.
         let trail = ParseOptions {
@@ -662,22 +798,14 @@ mod derive_tests {
             ..ParseOptions::default()
         };
         assert_eq!(
-            from_json_slice_with_options::<i64>(b"123abc", trail)
-                .unwrap_err()
-                .kind,
+            from_json_slice::<i64>(b"123abc", trail).unwrap_err().kind,
             ParseErrorKind::InvalidNumber
         );
-        assert!(from_json_slice_with_options::<bool>(b"truefalse", trail).is_err());
-        assert!(from_json_slice_with_options::<()>(b"nullx", trail).is_err());
-        assert!(from_json_slice_with_options::<i64>(b"1\x1e2", trail).is_err());
-        assert_eq!(
-            from_json_slice_with_options::<i64>(b"123 {}", trail).unwrap(),
-            123
-        );
-        assert_eq!(
-            from_json_slice_with_options::<&str>(br#""hi"123"#, trail).unwrap(),
-            "hi"
-        );
+        assert!(from_json_slice::<bool>(b"truefalse", trail).is_err());
+        assert!(from_json_slice::<()>(b"nullx", trail).is_err());
+        assert!(from_json_slice::<i64>(b"1\x1e2", trail).is_err());
+        assert_eq!(from_json_slice::<i64>(b"123 {}", trail).unwrap(), 123);
+        assert_eq!(from_json_slice::<&str>(br#""hi"123"#, trail).unwrap(), "hi");
     }
 
     #[test]
@@ -692,7 +820,11 @@ mod derive_tests {
         }
         for v in [Flags::A, Flags::B, Flags::C] {
             let j = to_json_vec(&v);
-            assert_eq!(from_json_slice::<Flags>(&j).unwrap(), v);
+            assert_eq!(
+                from_json_slice::<Flags>(&j, stury::formats::json::ParseOptions::default())
+                    .unwrap(),
+                v
+            );
         }
 
         // `where` clause containing const-generic `{ 1 + 2 }` braces.
@@ -706,14 +838,24 @@ mod derive_tests {
         }
         let wc = WhereConst { x: [1, 2] };
         assert_eq!(
-            from_json_slice::<WhereConst<2>>(&to_json_vec(&wc)).unwrap(),
+            from_json_slice::<WhereConst<2>>(
+                &to_json_vec(&wc),
+                stury::formats::json::ParseOptions::default()
+            )
+            .unwrap(),
             wc
         );
 
         // Empty enum `enum Never {}` compiles for both SturyDecode and SturyEncode.
         #[derive(Debug, PartialEq, SturyDecode, SturyEncode)]
         enum Never {}
-        assert!(from_json_slice::<Never>(br#""anything""#).is_err());
+        assert!(
+            from_json_slice::<Never>(
+                br#""anything""#,
+                stury::formats::json::ParseOptions::default()
+            )
+            .is_err()
+        );
         fn _accept_never(n: &Never) -> Vec<u8> {
             to_json_vec(n)
         }
@@ -726,7 +868,7 @@ mod derive_tests {
         }
         fn decode_static_from_local() -> NonBor<'static> {
             let local = br#"{"id":42}"#.to_vec();
-            from_json_slice(&local).unwrap()
+            from_json_slice(&local, stury::formats::json::ParseOptions::default()).unwrap()
         }
         assert_eq!(
             decode_static_from_local(),
@@ -745,7 +887,11 @@ mod derive_tests {
             #[stury(flatten)]
             p: SkippedNewtype,
         }
-        let fw: FlatWrap = from_json_slice(br#"{"id":1,"x":2,"y":3}"#).unwrap();
+        let fw: FlatWrap = from_json_slice(
+            br#"{"id":1,"x":2,"y":3}"#,
+            stury::formats::json::ParseOptions::default(),
+        )
+        .unwrap();
         assert_eq!(
             fw,
             FlatWrap {
@@ -753,7 +899,14 @@ mod derive_tests {
                 p: SkippedNewtype(0, Payload { x: 2, y: 3 })
             }
         );
-        assert_eq!(from_json_slice::<FlatWrap>(&to_json_vec(&fw)).unwrap(), fw);
+        assert_eq!(
+            from_json_slice::<FlatWrap>(
+                &to_json_vec(&fw),
+                stury::formats::json::ParseOptions::default()
+            )
+            .unwrap(),
+            fw
+        );
 
         // Flattened enums across tagging modes.
         #[derive(Debug, PartialEq, SturyDecode, SturyEncode)]
@@ -762,8 +915,11 @@ mod derive_tests {
             #[stury(flatten)]
             ev: InternalEvent,
         }
-        let fi: FlatInternal =
-            from_json_slice(br#"{"id":5,"type":"click","button":1,"double_click":true}"#).unwrap();
+        let fi: FlatInternal = from_json_slice(
+            br#"{"id":5,"type":"click","button":1,"double_click":true}"#,
+            stury::formats::json::ParseOptions::default(),
+        )
+        .unwrap();
         assert_eq!(
             fi,
             FlatInternal {
@@ -775,7 +931,11 @@ mod derive_tests {
             }
         );
         assert_eq!(
-            from_json_slice::<FlatInternal>(&to_json_vec(&fi)).unwrap(),
+            from_json_slice::<FlatInternal>(
+                &to_json_vec(&fi),
+                stury::formats::json::ParseOptions::default()
+            )
+            .unwrap(),
             fi
         );
 
@@ -794,10 +954,15 @@ mod derive_tests {
             }
         }
         DEF_CALLS.store(0, Ordering::Relaxed);
-        let full: LazyDef = from_json_slice(br#"{"a":1,"b":2}"#).unwrap();
+        let full: LazyDef = from_json_slice(
+            br#"{"a":1,"b":2}"#,
+            stury::formats::json::ParseOptions::default(),
+        )
+        .unwrap();
         assert_eq!(full, LazyDef { a: 1, b: 2 });
         assert_eq!(DEF_CALLS.load(Ordering::Relaxed), 0);
-        let part: LazyDef = from_json_slice(br#"{"a":1}"#).unwrap();
+        let part: LazyDef =
+            from_json_slice(br#"{"a":1}"#, stury::formats::json::ParseOptions::default()).unwrap();
         assert_eq!(part, LazyDef { a: 1, b: 20 });
         assert_eq!(DEF_CALLS.load(Ordering::Relaxed), 1);
     }
@@ -819,17 +984,37 @@ mod derive_tests {
         }
 
         // Present inner
-        let w1: WithOpt = from_json_slice(br#"{"id":1,"x":2,"y":3,"z":9}"#).unwrap();
+        let w1: WithOpt = from_json_slice(
+            br#"{"id":1,"x":2,"y":3,"z":9}"#,
+            stury::formats::json::ParseOptions::default(),
+        )
+        .unwrap();
         assert_eq!(w1.inner, Some(OptInner { x: 2, y: 3 }));
         assert_eq!(w1.extra.get("z"), Some(&9));
         // Absent inner leaves extra intact
-        let w2: WithOpt = from_json_slice(br#"{"id":1,"z":9}"#).unwrap();
+        let w2: WithOpt = from_json_slice(
+            br#"{"id":1,"z":9}"#,
+            stury::formats::json::ParseOptions::default(),
+        )
+        .unwrap();
         assert_eq!(w2.inner, None);
         assert_eq!(w2.extra.get("z"), Some(&9));
         // Partial inner (x present, y missing) MUST error (not silently swallowed!)
-        assert!(from_json_slice::<WithOpt>(br#"{"id":1,"x":2,"z":9}"#).is_err());
+        assert!(
+            from_json_slice::<WithOpt>(
+                br#"{"id":1,"x":2,"z":9}"#,
+                stury::formats::json::ParseOptions::default()
+            )
+            .is_err()
+        );
         // Malformed inner field type (x is string) MUST error (not swallowed!)
-        assert!(from_json_slice::<WithOpt>(br#"{"id":1,"x":"bad","y":3}"#).is_err());
+        assert!(
+            from_json_slice::<WithOpt>(
+                br#"{"id":1,"x":"bad","y":3}"#,
+                stury::formats::json::ParseOptions::default()
+            )
+            .is_err()
+        );
 
         // All-optional inner with only unrelated keys returns None
         #[derive(Debug, PartialEq, SturyDecode, SturyEncode)]
@@ -843,7 +1028,11 @@ mod derive_tests {
             #[stury(flatten)]
             extra: BTreeMap<String, i64>,
         }
-        let w3: WrapAllOpt = from_json_slice(br#"{"other":7}"#).unwrap();
+        let w3: WrapAllOpt = from_json_slice(
+            br#"{"other":7}"#,
+            stury::formats::json::ParseOptions::default(),
+        )
+        .unwrap();
         assert_eq!(w3.inner, None);
         assert_eq!(w3.extra.get("other"), Some(&7));
 
@@ -859,7 +1048,8 @@ mod derive_tests {
             j.push_str(&format!(r#""k{i:02}":{i},"#));
         }
         j.push_str(r#""a":99}"#);
-        let bf: BigFlat = from_json_slice(j.as_bytes()).unwrap();
+        let bf: BigFlat =
+            from_json_slice(j.as_bytes(), stury::formats::json::ParseOptions::default()).unwrap();
         assert_eq!(bf.a, 99);
         assert_eq!(bf.rest.len(), 24);
         assert_eq!(bf.rest.get("k23"), Some(&23));
@@ -907,7 +1097,11 @@ mod derive_tests {
 
         #[test]
         fn no_implicit_prelude_and_shadowed_result_hygiene() {
-            let s: Shadowed = ::stury::from_json_slice(b"{}").unwrap();
+            let s: Shadowed = ::stury::from_json_slice(
+                b"{}",
+                <::stury::formats::json::ParseOptions as ::core::default::Default>::default(),
+            )
+            .unwrap();
             ::core::assert_eq!(s, Shadowed { val: 7 });
             let enc = ::stury::to_json_vec(&Shadowed { val: 0 });
             ::core::assert_eq!(enc.as_slice(), b"{}");
@@ -956,7 +1150,9 @@ mod derive_tests {
         ];
         for s in cases {
             let expected: f64 = s.parse().unwrap();
-            let got: f64 = from_json_slice(s.as_bytes()).expect(s);
+            let got: f64 =
+                from_json_slice(s.as_bytes(), stury::formats::json::ParseOptions::default())
+                    .expect(s);
             assert_eq!(got.to_bits(), expected.to_bits(), "mismatch on {s}");
         }
         // Exhaustive Eisel-Lemire exponent sweep (-326..=308) with 17-digit mantissas.
@@ -969,11 +1165,19 @@ mod derive_tests {
                 let s = format!("{prefix}e{q}");
                 let expected: f64 = s.parse().unwrap();
                 if expected.is_finite() {
-                    let got: f64 = from_json_slice(s.as_bytes()).expect(&s);
+                    let got: f64 = from_json_slice(
+                        s.as_bytes(),
+                        stury::formats::json::ParseOptions::default(),
+                    )
+                    .expect(&s);
                     assert_eq!(got.to_bits(), expected.to_bits(), "exp sweep mismatch {s}");
                 } else {
                     assert!(
-                        from_json_slice::<f64>(s.as_bytes()).is_err(),
+                        from_json_slice::<f64>(
+                            s.as_bytes(),
+                            stury::formats::json::ParseOptions::default()
+                        )
+                        .is_err(),
                         "expected inf reject {s}"
                     );
                 }
@@ -1000,7 +1204,11 @@ mod derive_tests {
             "Infinity",
         ] {
             assert!(
-                from_json_slice::<f64>(bad.as_bytes()).is_err(),
+                from_json_slice::<f64>(
+                    bad.as_bytes(),
+                    stury::formats::json::ParseOptions::default()
+                )
+                .is_err(),
                 "expected error for {bad}"
             );
         }
@@ -1045,19 +1253,31 @@ mod derive_tests {
             third: [-65.613_616_999_999_98, 43.420_273_000_000_01],
         };
         let b0 = to_json_vec(&v0);
-        assert_eq!(from_json_slice::<EscapedKeys>(&b0).unwrap(), v0);
+        assert_eq!(
+            from_json_slice::<EscapedKeys>(&b0, stury::formats::json::ParseOptions::default())
+                .unwrap(),
+            v0
+        );
 
         let v1 = EscapedKeys {
             first_cond: 9,
             ..v0
         };
         let b1 = to_json_vec(&v1);
-        assert_eq!(from_json_slice::<EscapedKeys>(&b1).unwrap(), v1);
+        assert_eq!(
+            from_json_slice::<EscapedKeys>(&b1, stury::formats::json::ParseOptions::default())
+                .unwrap(),
+            v1
+        );
 
         // Pre-encoded escaped enum tags.
         for ev in [EscEnum::U, EscEnum::V { x: 77 }] {
             let eb = to_json_vec(&ev);
-            assert_eq!(from_json_slice::<EscEnum>(&eb).unwrap(), ev);
+            assert_eq!(
+                from_json_slice::<EscEnum>(&eb, stury::formats::json::ParseOptions::default())
+                    .unwrap(),
+                ev
+            );
         }
 
         // Speculative in-order key matching across compact, pretty, omitted middle, reversed,
@@ -1076,13 +1296,21 @@ mod derive_tests {
             r#"{"\u0061":1,"b":2,"c":true}"#,
         ] {
             assert_eq!(
-                from_json_slice::<StrictOrder>(ok.as_bytes()).unwrap(),
+                from_json_slice::<StrictOrder>(
+                    ok.as_bytes(),
+                    stury::formats::json::ParseOptions::default()
+                )
+                .unwrap(),
                 want,
                 "{ok}"
             );
         }
         assert_eq!(
-            from_json_slice::<StrictOrder>(br#"{"a":1,"c":false}"#).unwrap(),
+            from_json_slice::<StrictOrder>(
+                br#"{"a":1,"c":false}"#,
+                stury::formats::json::ParseOptions::default()
+            )
+            .unwrap(),
             StrictOrder {
                 a: 1,
                 b: None,
@@ -1096,26 +1324,42 @@ mod derive_tests {
             r#"{"a":1,"c":true"#,
         ] {
             assert!(
-                from_json_slice::<StrictOrder>(bad.as_bytes()).is_err(),
+                from_json_slice::<StrictOrder>(
+                    bad.as_bytes(),
+                    stury::formats::json::ParseOptions::default()
+                )
+                .is_err(),
                 "{bad}"
             );
         }
         // Tight Vec / [f64; 2] loops: empty, compact, pretty, trailing comma & bad lengths.
         assert_eq!(
-            from_json_slice::<Vec<[f64; 2]>>(b"[]").unwrap(),
+            from_json_slice::<Vec<[f64; 2]>>(b"[]", stury::formats::json::ParseOptions::default())
+                .unwrap(),
             Vec::<[f64; 2]>::new()
         );
         assert_eq!(
-            from_json_slice::<Vec<[f64; 2]>>(b"[[-1.5,2.5], [ 3.0 , 4.25 ]]").unwrap(),
+            from_json_slice::<Vec<[f64; 2]>>(
+                b"[[-1.5,2.5], [ 3.0 , 4.25 ]]",
+                stury::formats::json::ParseOptions::default()
+            )
+            .unwrap(),
             vec![[-1.5, 2.5], [3.0, 4.25]]
         );
         for bad_arr in ["[1.0,]", "[1.0]", "[1.0,2.0,3.0]", "[]"] {
             assert!(
-                from_json_slice::<[f64; 2]>(bad_arr.as_bytes()).is_err(),
+                from_json_slice::<[f64; 2]>(
+                    bad_arr.as_bytes(),
+                    stury::formats::json::ParseOptions::default()
+                )
+                .is_err(),
                 "{bad_arr}"
             );
         }
-        assert!(from_json_slice::<Vec<f64>>(b"[1.0,]").is_err());
+        assert!(
+            from_json_slice::<Vec<f64>>(b"[1.0,]", stury::formats::json::ParseOptions::default())
+                .is_err()
+        );
     }
 } // mod derive_tests
 
@@ -1202,18 +1446,20 @@ mod serde_tests {
             String::from_utf8(encoded.clone()).unwrap(),
             r#"{"name":"stury-api","port":8443,"active":true,"tags":["fast","zero-dom"]}"#
         );
-        let decoded: ServiceRecord = serde_bridge::from_json_slice(&encoded).unwrap();
+        let decoded: ServiceRecord =
+            serde_bridge::from_json_slice(&encoded, Default::default()).unwrap();
         assert_eq!(decoded, orig);
 
         // Zero-copy `&'de str` borrowing through serde_bridge::from_json_slice.
         let src = br#"{"k":"borrowed-val"}"#;
-        let map: BTreeMap<&str, &str> = serde_bridge::from_json_slice(src).unwrap();
+        let map: BTreeMap<&str, &str> =
+            serde_bridge::from_json_slice(src, Default::default()).unwrap();
         assert_eq!(map.get("k"), Some(&"borrowed-val"));
         assert!(src.as_ptr_range().contains(&map["k"].as_ptr()));
 
         // Strict RFC 8259 validation on ignored unknown field via `IgnoredAny`.
         let bad = br#"{"name":"x","port":1,"active":true,"tags":[],"junk":"\q"}"#;
-        assert!(serde_bridge::from_json_slice::<ServiceRecord>(bad).is_err());
+        assert!(serde_bridge::from_json_slice::<ServiceRecord>(bad, Default::default()).is_err());
     }
 
     #[cfg(feature = "fmt-json")]
@@ -1228,16 +1474,22 @@ mod serde_tests {
 
         // 1. JSON TreeTape
         let json_src = br#"{"name":"gateway","port":9000,"active":true,"tags":["edge","v2"]}"#;
-        let json_tape = stury::formats::json::build(json_src).unwrap();
-        let from_json: ServiceRecord = serde_bridge::from_tape(&json_tape).unwrap();
+        let json_tape =
+            stury::formats::json::build(json_src, stury::formats::json::ParseOptions::default())
+                .unwrap();
+        let from_json: ServiceRecord = serde_bridge::from_tape(&json_tape, 0).unwrap();
         assert_eq!(from_json, want);
 
         // 2. YAML TreeTape
         #[cfg(feature = "fmt-yaml")]
         {
             let yaml_src = b"name: gateway\nport: 9000\nactive: true\ntags:\n  - edge\n  - v2\n";
-            let yaml_tape = stury::formats::yaml::cst::parse_yaml_to_tape(yaml_src).unwrap();
-            let from_yaml: ServiceRecord = serde_bridge::from_tape(&yaml_tape).unwrap();
+            let yaml_tape = stury::formats::yaml::cst::parse_yaml_to_tape(
+                yaml_src,
+                stury::formats::yaml::YamlReadOptions::for_source_len((yaml_src).len()),
+            )
+            .unwrap();
+            let from_yaml: ServiceRecord = serde_bridge::from_tape(&yaml_tape, 0).unwrap();
             assert_eq!(from_yaml, want);
         }
 
@@ -1246,17 +1498,33 @@ mod serde_tests {
         {
             let toml_src =
                 b"name = \"gateway\"\nport = 9000\nactive = true\ntags = [\"edge\", \"v2\"]\n";
-            let toml_tape = stury::formats::toml::parse_toml_tape(toml_src).unwrap();
-            let from_toml: ServiceRecord = serde_bridge::from_tape(&toml_tape).unwrap();
+            let toml_tape = stury::formats::toml::parse_toml_tape(
+                toml_src,
+                &stury::formats::toml::TomlParseOptions::default(),
+            )
+            .unwrap();
+            let from_toml: ServiceRecord = serde_bridge::from_tape(&toml_tape, 0).unwrap();
             assert_eq!(from_toml, want);
         }
 
         // 4. CBOR TreeTape
         #[cfg(feature = "fmt-binary")]
         {
-            let cbor_bytes = stury::formats::cbor::to_bytes(&json_tape, None, false).unwrap();
-            let cbor_doc = stury::formats::cbor::parse(&cbor_bytes).unwrap();
-            let from_cbor: ServiceRecord = serde_bridge::from_tape(&cbor_doc.tape).unwrap();
+            let cbor_bytes = stury::formats::cbor::to_bytes(
+                &json_tape,
+                None,
+                stury::formats::cbor::CborWriteOptions {
+                    deterministic: false,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let cbor_doc = stury::formats::cbor::parse(
+                &cbor_bytes,
+                stury::formats::cbor::CborOptions::default(),
+            )
+            .unwrap();
+            let from_cbor: ServiceRecord = serde_bridge::from_tape(&cbor_doc.tape, 0).unwrap();
             assert_eq!(from_cbor, want);
         }
     }
@@ -1280,12 +1548,14 @@ mod serde_tests {
         ]);
 
         let json = serde_bridge::to_json_vec(&val).unwrap();
-        let back: ScalarValue = serde_bridge::from_json_slice(&json).unwrap();
+        let back: ScalarValue = serde_bridge::from_json_slice(&json, Default::default()).unwrap();
         assert_eq!(back, val);
 
         // Also round-trip through TreeTape -> ScalarValue!
-        let tape = stury::formats::json::build(&json).unwrap();
-        let back_tape: ScalarValue = serde_bridge::from_tape(&tape).unwrap();
+        let tape =
+            stury::formats::json::build(&json, stury::formats::json::ParseOptions::default())
+                .unwrap();
+        let back_tape: ScalarValue = serde_bridge::from_tape(&tape, 0).unwrap();
         assert_eq!(back_tape, val);
 
         // Decimal128, Date32, Binary serialization coverage.
@@ -1308,16 +1578,24 @@ mod serde_tests {
     #[test]
     fn serde_from_tape_xml_element_and_attrs() {
         let xml = b"<service id=\"42\"><name>edge &amp; core</name><region>eu</region></service>";
-        let (tape, _facts) = stury::formats::xml::parse_xml_to_tape(xml).unwrap();
-        let map: BTreeMap<String, String> = serde_bridge::from_tape(&tape).unwrap();
+        let (tape, _facts) = stury::formats::xml::parse_xml_tape(
+            xml,
+            &stury::formats::xml::XmlReadOptions::default(),
+        )
+        .unwrap();
+        let map: BTreeMap<String, String> = serde_bridge::from_tape(&tape, 0).unwrap();
         assert_eq!(map.get("@id").map(String::as_str), Some("42"));
         assert_eq!(map.get("name").map(String::as_str), Some("edge & core"));
         assert_eq!(map.get("region").map(String::as_str), Some("eu"));
 
         // Repeated XML sibling elements grouped into a sequence in document order!
         let xml_rep = b"<root><item>a</item><item>b</item><item>c</item></root>";
-        let (rtape, _) = stury::formats::xml::parse_xml_to_tape(xml_rep).unwrap();
-        let rep: BTreeMap<String, Vec<String>> = serde_bridge::from_tape(&rtape).unwrap();
+        let (rtape, _) = stury::formats::xml::parse_xml_tape(
+            xml_rep,
+            &stury::formats::xml::XmlReadOptions::default(),
+        )
+        .unwrap();
+        let rep: BTreeMap<String, Vec<String>> = serde_bridge::from_tape(&rtape, 0).unwrap();
         assert_eq!(
             rep.get("item"),
             Some(&vec!["a".into(), "b".into(), "c".into()])
@@ -1363,11 +1641,12 @@ mod serde_tests {
         let mut deep = vec![b'['; 10_000];
         deep.push(b'1');
         deep.extend(std::iter::repeat_n(b']', 10_000));
-        let err = serde_bridge::from_json_slice::<de::IgnoredAny>(&deep).unwrap_err();
+        let err = serde_bridge::from_json_slice::<de::IgnoredAny>(&deep, ParseOptions::default())
+            .unwrap_err();
         assert_eq!(err.kind(), Some(ParseErrorKind::DepthExceeded));
         assert!(err.source().is_some());
 
-        let deep_tape = stury::formats::json::build_with_options(
+        let deep_tape = stury::formats::json::build(
             &deep,
             ParseOptions {
                 max_depth: 10_005,
@@ -1402,37 +1681,54 @@ mod serde_tests {
                 d.deserialize_any(V)
             }
         }
-        let terr = serde_bridge::from_tape::<DeepList>(&deep_tape).unwrap_err();
+        let terr = serde_bridge::from_tape::<DeepList>(&deep_tape, 0).unwrap_err();
         assert_eq!(terr.kind(), Some(ParseErrorKind::DepthExceeded));
 
         // 20-39 digit ints into f64/f32, -0 into f64 (-0.0) & u64 (err), f32 overflow on tape!
+        let def = ParseOptions::default();
         let big = b"100000000000000000000";
-        assert_eq!(serde_bridge::from_json_slice::<f64>(big).unwrap(), 1e20_f64);
-        assert_eq!(serde_bridge::from_json_slice::<f32>(big).unwrap(), 1e20_f32);
-        let big_tape = stury::formats::json::build(big).unwrap();
-        assert_eq!(serde_bridge::from_tape::<f64>(&big_tape).unwrap(), 1e20_f64);
-        assert_eq!(serde_bridge::from_tape::<f32>(&big_tape).unwrap(), 1e20_f32);
+        assert_eq!(
+            serde_bridge::from_json_slice::<f64>(big, def).unwrap(),
+            1e20_f64
+        );
+        assert_eq!(
+            serde_bridge::from_json_slice::<f32>(big, def).unwrap(),
+            1e20_f32
+        );
+        let big_tape =
+            stury::formats::json::build(big, stury::formats::json::ParseOptions::default())
+                .unwrap();
+        assert_eq!(
+            serde_bridge::from_tape::<f64>(&big_tape, 0).unwrap(),
+            1e20_f64
+        );
+        assert_eq!(
+            serde_bridge::from_tape::<f32>(&big_tape, 0).unwrap(),
+            1e20_f32
+        );
 
-        let nz: f64 = serde_bridge::from_json_slice(b"-0").unwrap();
+        let nz: f64 = serde_bridge::from_json_slice(b"-0", def).unwrap();
         assert!(nz == 0.0 && nz.is_sign_negative());
-        assert!(serde_bridge::from_json_slice::<u64>(b"-0").is_err());
+        assert!(serde_bridge::from_json_slice::<u64>(b"-0", def).is_err());
 
-        let ovf_tape = stury::formats::json::build(b"1e40").unwrap();
-        assert!(serde_bridge::from_tape::<f32>(&ovf_tape).is_err());
+        let ovf_tape =
+            stury::formats::json::build(b"1e40", stury::formats::json::ParseOptions::default())
+                .unwrap();
+        assert!(serde_bridge::from_tape::<f32>(&ovf_tape, 0).is_err());
 
         // allow_trailing follow-byte validation in serde_bridge
         let trail = ParseOptions {
             allow_trailing: true,
             ..ParseOptions::default()
         };
-        assert!(serde_bridge::from_json_slice_with_options::<i64>(b"123abc", trail).is_err());
+        assert!(serde_bridge::from_json_slice::<i64>(b"123abc", trail).is_err());
         assert_eq!(
-            serde_bridge::from_json_slice_with_options::<i64>(b"123 {}", trail).unwrap(),
+            serde_bridge::from_json_slice::<i64>(b"123 {}", trail).unwrap(),
             123
         );
 
         // OOB tape index caught even by IgnoredAny
-        assert!(serde_bridge::from_tape_at::<de::IgnoredAny>(&big_tape, 999_999).is_err());
+        assert!(serde_bridge::from_tape::<de::IgnoredAny>(&big_tape, 999_999).is_err());
 
         // Int and bool map keys round-trip through JSON
         let mut imap = BTreeMap::new();
@@ -1440,7 +1736,7 @@ mod serde_tests {
         imap.insert(42i32, String::from("pos"));
         let ij = serde_bridge::to_json_vec(&imap).unwrap();
         assert_eq!(
-            serde_bridge::from_json_slice::<BTreeMap<i32, String>>(&ij).unwrap(),
+            serde_bridge::from_json_slice::<BTreeMap<i32, String>>(&ij, def).unwrap(),
             imap
         );
 
@@ -1465,7 +1761,7 @@ mod serde_tests {
             }
         }
         let bsrc = br#""rawbytes""#;
-        let bb: BorrowedBytes<'_> = serde_bridge::from_json_slice(bsrc).unwrap();
+        let bb: BorrowedBytes<'_> = serde_bridge::from_json_slice(bsrc, def).unwrap();
         assert_eq!(bb.0, b"rawbytes");
         assert!(bsrc.as_ptr_range().contains(&bb.0.as_ptr()));
 
@@ -1503,19 +1799,27 @@ mod serde_tests {
             }
         }
         assert_eq!(
-            serde_bridge::from_json_slice::<SimpleEnum>(br#""Unit""#).unwrap(),
+            serde_bridge::from_json_slice::<SimpleEnum>(br#""Unit""#, def).unwrap(),
             SimpleEnum::Unit
         );
         assert_eq!(
-            serde_bridge::from_json_slice::<SimpleEnum>(br#"{"Val":9}"#).unwrap(),
+            serde_bridge::from_json_slice::<SimpleEnum>(br#"{"Val":9}"#, def).unwrap(),
             SimpleEnum::Val(9)
         );
-        assert!(serde_bridge::from_json_slice::<SimpleEnum>(br#"{"Unit":123}"#).is_err());
-        let bad_unit_tape = stury::formats::json::build(br#"{"Unit":123}"#).unwrap();
-        assert!(serde_bridge::from_tape::<SimpleEnum>(&bad_unit_tape).is_err());
-        let ok_val_tape = stury::formats::json::build(br#"{"Val":9}"#).unwrap();
+        assert!(serde_bridge::from_json_slice::<SimpleEnum>(br#"{"Unit":123}"#, def).is_err());
+        let bad_unit_tape = stury::formats::json::build(
+            br#"{"Unit":123}"#,
+            stury::formats::json::ParseOptions::default(),
+        )
+        .unwrap();
+        assert!(serde_bridge::from_tape::<SimpleEnum>(&bad_unit_tape, 0).is_err());
+        let ok_val_tape = stury::formats::json::build(
+            br#"{"Val":9}"#,
+            stury::formats::json::ParseOptions::default(),
+        )
+        .unwrap();
         assert_eq!(
-            serde_bridge::from_tape::<SimpleEnum>(&ok_val_tape).unwrap(),
+            serde_bridge::from_tape::<SimpleEnum>(&ok_val_tape, 0).unwrap(),
             SimpleEnum::Val(9)
         );
 
@@ -1524,23 +1828,37 @@ mod serde_tests {
         {
             // CBOR byte string (major 2, len 4): [1, 2, 3, 4]
             let cbor_bytes = [0x44u8, 1, 2, 3, 4];
-            let doc = stury::formats::cbor::parse(&cbor_bytes).unwrap();
+            let doc = stury::formats::cbor::parse(
+                &cbor_bytes,
+                stury::formats::cbor::CborOptions::default(),
+            )
+            .unwrap();
             assert_eq!(
-                serde_bridge::from_tape::<[u8; 4]>(&doc.tape).unwrap(),
+                serde_bridge::from_tape::<[u8; 4]>(&doc.tape, 0).unwrap(),
                 [1, 2, 3, 4]
             );
             // CBOR Tag 4 decimal fraction: [-2, 12345] => 123.45
             let cbor_dec = [0xC4u8, 0x82, 0x21, 0x19, 0x30, 0x39];
-            let ddoc = stury::formats::cbor::parse(&cbor_dec).unwrap();
-            assert!((serde_bridge::from_tape::<f64>(&ddoc.tape).unwrap() - 123.45).abs() < 1e-9);
+            let ddoc = stury::formats::cbor::parse(
+                &cbor_dec,
+                stury::formats::cbor::CborOptions::default(),
+            )
+            .unwrap();
+            assert!((serde_bridge::from_tape::<f64>(&ddoc.tape, 0).unwrap() - 123.45).abs() < 1e-9);
         }
 
         // ScalarValue non-string YAML map keys stringified cleanly
         #[cfg(all(feature = "__columnar", feature = "fmt-yaml"))]
         {
             use stury::model::columnar::ScalarValue;
-            let y = stury::formats::yaml::cst::parse_yaml_to_tape(b"1: one\ntrue: yes\n").unwrap();
-            let sv: ScalarValue = serde_bridge::from_tape(&y).unwrap();
+            let y = stury::formats::yaml::cst::parse_yaml_to_tape(
+                b"1: one\ntrue: yes\n",
+                stury::formats::yaml::YamlReadOptions::for_source_len(
+                    (b"1: one\ntrue: yes\n").len(),
+                ),
+            )
+            .unwrap();
+            let sv: ScalarValue = serde_bridge::from_tape(&y, 0).unwrap();
             assert_eq!(
                 sv,
                 ScalarValue::Struct(vec![

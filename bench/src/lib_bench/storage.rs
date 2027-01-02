@@ -18,9 +18,7 @@ use stury::formats::arrow::{
     ArrowBatchWriter, ArrowReadOptions, ArrowWriteOptions, read_arrow_file,
 };
 use stury::formats::csv::{CsvOptions, read_csv_batches};
-use stury::formats::parquet::{
-    CompressionCodec, ParquetBatchWriter, ParquetWriteOptions, read_parquet_batches,
-};
+use stury::formats::parquet::{CompressionCodec, ParquetBatchWriter, ParquetWriteOptions};
 use stury::formats::sty::{StyReadOptions, StyWriteOptions, read_sty_batches, write_sty_batches};
 use stury::host::{InlineExecutor, NeverCancel, OsStoreVfs, StoreVfs};
 use stury::model::columnar::{
@@ -163,6 +161,7 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
     let csv_bytes = read_fixture(fixtures_dir, "table.csv")?;
     let (csv_schema, csv_batches) = read_csv_batches(
         &csv_bytes,
+        None,
         CsvOptions::default(),
         None,
         Vec::new(),
@@ -206,7 +205,7 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
             cfg,
             || {
                 let mut out = Vec::new();
-                let mut w = ParquetBatchWriter::with_options(ParquetWriteOptions {
+                let mut w = ParquetBatchWriter::new(ParquetWriteOptions {
                     compression: CompressionCodec::Snappy,
                     ..ParquetWriteOptions::default()
                 })
@@ -227,10 +226,7 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
             cfg,
             || {
                 let mut out = Vec::new();
-                let mut w = ArrowBatchWriter::new(ArrowWriteOptions {
-                    use_string_view: false,
-                    ..ArrowWriteOptions::default()
-                });
+                let mut w = ArrowBatchWriter::new(ArrowWriteOptions::default());
                 w.begin(&col_names, &logical_types, &mut out)
                     .expect("arrow begin");
                 for b in &csv_batches {
@@ -286,13 +282,23 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
                 pq_bytes.len() as u64,
                 cfg,
                 || {
-                    let batches = read_parquet_batches(
+                    let batches = stury::formats::parquet::ParquetSource::new(
                         Arc::clone(&pq_ra),
                         None,
-                        Vec::new(),
-                        &InlineExecutor,
-                        &NeverCancel,
+                        stury::formats::parquet::ParquetReadOptions {
+                            projection: None,
+                            predicates: Vec::new(),
+                            target_parallelism: stury::host::Executor::parallelism(&InlineExecutor),
+                            ..Default::default()
+                        },
                     )
+                    .and_then(|__s| {
+                        stury::formats::parquet::read_parquet_batches(
+                            &__s,
+                            &InlineExecutor,
+                            &NeverCancel,
+                        )
+                    })
                     .expect("read parquet");
                     ProbeOutcome::count(sum_batches_len(&batches)).with_bytes(pq_bytes.len() as u64)
                 },
@@ -365,16 +371,26 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
                 pq_bytes.len() as u64,
                 cfg,
                 || {
-                    let batches = read_parquet_batches(
+                    let batches = stury::formats::parquet::ParquetSource::new(
                         Arc::clone(&pq_ra),
-                        Some(&[0, 3]),
-                        vec![ScanPredicate {
-                            col: 0,
-                            op: PredicateOp::Cmp(CmpOp::Eq, ScalarValue::Int64(42_000)),
-                        }],
-                        &InlineExecutor,
-                        &NeverCancel,
+                        None,
+                        stury::formats::parquet::ParquetReadOptions {
+                            projection: Some(vec![0, 3]),
+                            predicates: vec![ScanPredicate {
+                                col: 0,
+                                op: PredicateOp::Cmp(CmpOp::Eq, ScalarValue::Int64(42_000)),
+                            }],
+                            target_parallelism: stury::host::Executor::parallelism(&InlineExecutor),
+                            ..Default::default()
+                        },
                     )
+                    .and_then(|__s| {
+                        stury::formats::parquet::read_parquet_batches(
+                            &__s,
+                            &InlineExecutor,
+                            &NeverCancel,
+                        )
+                    })
                     .expect("parquet prune");
                     ProbeOutcome::count(sum_score_for_id(&batches, 42_000))
                 },
@@ -561,7 +577,7 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
                     Arc::new(DbTableSource::new(Arc::clone(&db), "docs").expect("db table source"));
                 let res = QueryEngine::new()
                     .with_primary(src)
-                    .query_sql_serial("SELECT SUM(score) FROM input")
+                    .query_sql_serial("SELECT SUM(score) FROM _")
                     .expect("dbsty sql");
                 ProbeOutcome::count(scalar_to_u64(res.rows().first().and_then(|r| r.first())))
             },

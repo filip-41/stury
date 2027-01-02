@@ -142,12 +142,6 @@ impl TimezoneTable {
         Ok(id)
     }
 
-    /// Interns `tz`, returning its `tz_id` (`0` for `None`/`""`, `1` for `"UTC"`, `>= 2` for named
-    /// zones; falls back to [`Self::UTC`] if the 16-bit table is exhausted).
-    pub fn intern(&mut self, tz: Option<&str>) -> u16 {
-        self.try_intern(tz).unwrap_or(Self::UTC)
-    }
-
     /// Resolves `tz_id` to its exact timezone string (`None` for `0` or an unregistered ID `>= 2`).
     #[must_use]
     pub fn resolve(&self, tz_id: u16) -> Option<&str> {
@@ -158,24 +152,12 @@ impl TimezoneTable {
         }
     }
 
-    /// Resolves `tz_id` to its timezone string, falling back to `"UTC"` for any non-zero `tz_id`
-    /// absent from this table (preserving legacy `tz_id != 0 => UTC` compatibility).
-    #[must_use]
-    pub fn resolve_or_utc(&self, tz_id: u16) -> Option<&str> {
-        match tz_id {
-            Self::NAIVE => None,
-            Self::UTC => Some("UTC"),
-            id => Some(
-                self.timezones
-                    .get((id - 2) as usize)
-                    .map_or("UTC", Box::as_ref),
-            ),
-        }
-    }
-
     /// Merges all custom timezones from `other` into `self`, returning a dense `old_tz_id ->
     /// new_tz_id` lookup table (or an empty `Vec` when every ID is unchanged), or an error if the
     /// merged table would exceed `65_534` custom entries.
+    ///
+    /// Pass the returned slice to [`super::OwnedBatch::remap_timezones`] and
+    /// [`LogicalType::remap_timezones`].
     #[allow(dead_code)]
     pub fn try_merge_from(
         &mut self,
@@ -197,32 +179,6 @@ impl TimezoneTable {
             map.push(new_id);
         }
         Ok(if changed { map } else { Vec::new() })
-    }
-
-    /// Merges all custom timezones from `other` into `self`, returning a dense `old_tz_id ->
-    /// new_tz_id` lookup table (or an empty `Vec` when every ID is unchanged).
-    ///
-    /// Pass the returned slice to [`super::OwnedBatch::remap_timezones`] and
-    /// [`LogicalType::remap_timezones`].
-    #[allow(dead_code)]
-    #[must_use]
-    pub fn merge_from(&mut self, other: &TimezoneTable) -> Vec<u16> {
-        if other.is_empty() {
-            return Vec::new();
-        }
-        let mut map = Vec::with_capacity(other.timezones.len() + 2);
-        map.push(Self::NAIVE);
-        map.push(Self::UTC);
-        let mut changed = false;
-        for (i, name) in other.timezones.iter().enumerate() {
-            let old_id = (i as u16).saturating_add(2);
-            let new_id = self.intern(Some(name.as_ref()));
-            if new_id != old_id {
-                changed = true;
-            }
-            map.push(new_id);
-        }
-        if changed { map } else { Vec::new() }
     }
 }
 
@@ -310,7 +266,7 @@ impl LogicalType {
     }
 
     /// Remaps all custom [`TimezoneTable`] IDs inside this logical type in place using `map` (as
-    /// returned by [`TimezoneTable::merge_from`]).
+    /// returned by [`TimezoneTable::try_merge_from`]).
     #[allow(dead_code)]
     pub fn remap_timezones(&mut self, map: &[u16]) {
         if map.is_empty() {
@@ -387,7 +343,7 @@ pub enum ScalarValue {
 
 impl ScalarValue {
     /// Remaps all custom [`TimezoneTable`] IDs inside this scalar value in place using `map` (as
-    /// returned by [`TimezoneTable::merge_from`]).
+    /// returned by [`TimezoneTable::try_merge_from`]).
     #[allow(dead_code)]
     pub fn remap_timezones(&mut self, map: &[u16]) {
         if map.is_empty() {
@@ -679,13 +635,13 @@ mod tests {
     fn timezone_table_preserves_naive_utc_and_named_zones() {
         let mut tzs = TimezoneTable::new();
         assert!(tzs.is_empty());
-        assert_eq!(tzs.intern(None), TimezoneTable::NAIVE);
-        assert_eq!(tzs.intern(Some("")), TimezoneTable::NAIVE);
-        assert_eq!(tzs.intern(Some("UTC")), TimezoneTable::UTC);
-        assert_eq!(tzs.intern(Some("America/New_York")), 2);
-        assert_eq!(tzs.intern(Some("Europe/Zurich")), 3);
-        assert_eq!(tzs.intern(Some("+05:30")), 4);
-        assert_eq!(tzs.intern(Some("America/New_York")), 2);
+        assert_eq!(tzs.try_intern(None).unwrap(), TimezoneTable::NAIVE);
+        assert_eq!(tzs.try_intern(Some("")).unwrap(), TimezoneTable::NAIVE);
+        assert_eq!(tzs.try_intern(Some("UTC")).unwrap(), TimezoneTable::UTC);
+        assert_eq!(tzs.try_intern(Some("America/New_York")).unwrap(), 2);
+        assert_eq!(tzs.try_intern(Some("Europe/Zurich")).unwrap(), 3);
+        assert_eq!(tzs.try_intern(Some("+05:30")).unwrap(), 4);
+        assert_eq!(tzs.try_intern(Some("America/New_York")).unwrap(), 2);
         assert_eq!(tzs.len(), 3);
 
         assert_eq!(tzs.resolve(0), None);
@@ -694,8 +650,6 @@ mod tests {
         assert_eq!(tzs.resolve(3), Some("Europe/Zurich"));
         assert_eq!(tzs.resolve(4), Some("+05:30"));
         assert_eq!(tzs.resolve(99), None);
-        assert_eq!(tzs.resolve_or_utc(99), Some("UTC"));
-        assert_eq!(tzs.resolve_or_utc(0), None);
     }
 
     #[test]

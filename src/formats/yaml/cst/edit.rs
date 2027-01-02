@@ -22,8 +22,8 @@ use super::facts::{
     next_token_needs_nl, reconcile_prev_sep_trivia,
 };
 use super::format::{format_block_to_flow, format_flow_to_block};
-use super::parse::parse_yaml_cst;
-use super::project::{decode_scalar_token, project_yaml_tape};
+use super::parse::{DEFAULT_YAML_MAX_DEPTH, parse_yaml_cst};
+use super::project::{YamlReadOptions, decode_scalar_token, project_yaml_document_tape};
 use super::scalar::{
     Chomping, ScalarFmtCtx, YamlScalarStyle as YSS, format_yaml_string_ctx,
     parse_block_scalar_header,
@@ -80,10 +80,10 @@ fn unshare_with(
 
 impl CstEditDriver for YamlCstAdapter {
     impl_driver_delegates!(
-        fn parse(&self, src: SourceBuf) -> Result<CstTree, EE> = parse_yaml_cst(src);
-        fn validate_bytes(&self, bytes: &[u8]) -> Result<(), EE> = validate_cst_bytes(bytes, parse_yaml_cst, |t| (0..super::document_nodes(t).len()).try_for_each(|i| super::project_yaml_document_tape(t, i, super::DuplicateKeyPolicy::Last).map(|_| ())));
-        fn project_tape<'t>(&self, tree: &'t CstTree) -> Result<(TreeTape<'t>, Option<TreeFacts>, Vec<TapeProvenance>), EE> = project_yaml_tape(tree);
-        fn project_tape_all_keys<'t>(&self, tree: &'t CstTree) -> Result<(TreeTape<'t>, Option<TreeFacts>, Vec<TapeProvenance>), EE> = super::project_yaml_tape_with_policy(tree, super::DuplicateKeyPolicy::All);
+        fn parse(&self, src: SourceBuf) -> Result<CstTree, EE> = parse_yaml_cst(src, DEFAULT_YAML_MAX_DEPTH);
+        fn validate_bytes(&self, bytes: &[u8]) -> Result<(), EE> = validate_cst_bytes(bytes, |s| parse_yaml_cst(s, DEFAULT_YAML_MAX_DEPTH), |t| (0..super::document_nodes(t).len()).try_for_each(|i| project_yaml_document_tape(t, i, YamlReadOptions::for_source_len(t.source().len())).map(|_| ())));
+        fn project_tape<'t>(&self, tree: &'t CstTree) -> Result<(TreeTape<'t>, Option<TreeFacts>, Vec<TapeProvenance>), EE> = project_yaml_document_tape(tree, 0, YamlReadOptions::for_source_len(tree.source().len()));
+        fn project_tape_all_keys<'t>(&self, tree: &'t CstTree) -> Result<(TreeTape<'t>, Option<TreeFacts>, Vec<TapeProvenance>), EE> = project_yaml_document_tape(tree, 0, YamlReadOptions { dup_policy: super::DuplicateKeyPolicy::All, ..YamlReadOptions::for_source_len(tree.source().len()) });
         fn patch_caps(&self) -> u8 = patch_caps::MERGE_GUARDS;
         fn is_merge_guarded(&self, tree: &CstTree, prov: TapeProvenance, is_key: bool) -> bool = yaml_prov_is_guarded(tree, prov, is_key);
         fn extract_subtree_doc(&self, tree: &CstTree, nid: NodeId, _last: Option<EditStep<'_>>) -> Option<(Vec<u8>, bool)> = yaml_extract_subtree_doc(tree, nid);
@@ -563,21 +563,14 @@ impl CstEditDriver for YamlCstAdapter {
         let was_empty = old.token_kind() == TK::NULL && tree.token_bytes(tid).is_empty();
         BatchEditor::run(tree, |ed| {
             let trailing_override = if was_empty {
-                if slot > 0
-                    && let Some(prev_tid) = ed.tree().child_tok(key_nid, slot - 1)
-                {
-                    reconcile_prev_sep_trivia(ed, key_nid, prev_tid, !in_flow)?
-                } else if slot == 0
-                    && !in_flow
-                    && let Some(q) = ed
-                        .tree()
-                        .child_tok(entry_nid, 0)
-                        .filter(|&t| is_punct(ed.tree(), t, b"?"))
-                {
-                    reconcile_prev_sep_trivia(ed, entry_nid, q, true)?
-                } else {
-                    None
-                }
+                let fallback = (!in_flow)
+                    .then(|| {
+                        ed.tree()
+                            .child_tok(entry_nid, 0)
+                            .filter(|&t| is_punct(ed.tree(), t, b"?"))
+                    })
+                    .flatten();
+                reconcile_empty_or_block_trivia(ed, key_nid, slot, entry_nid, in_flow, fallback)?
             } else if old.has_flag(TF::BLOCK_SCALAR)
                 && ends_with_nl_byte(ed.tree().token_bytes(tid))
             {
@@ -925,22 +918,19 @@ impl YamlCstAdapter {
                     lead_ov = Some(l);
                 }
                 let (mut cur_tr, mut tr_changed) = (ed.tree().trailing_trivia(tid).to_vec(), false);
-                let stolen = if slot > 0
-                    && let Some(prev_tid) = ed.tree().child_tok(val_nid, slot - 1)
-                {
-                    reconcile_prev_sep_trivia(ed, val_nid, prev_tid, !in_flow)?
-                } else if slot == 0
-                    && let Some(sep) = entry_sep_token(ed.tree(), parent)
-                {
-                    reconcile_prev_sep_trivia(ed, parent, sep, !in_flow)?
+                let fallback = if slot == 0 {
+                    entry_sep_token(ed.tree(), parent)
                 } else {
-                    if slot == 0
-                        && let Some(dm) = doc_start_marker(ed.tree(), parent, child_idx)
-                    {
-                        ensure_doc_marker_sep(ed, parent, dm, false, nl)?;
-                    }
                     None
                 };
+                let stolen =
+                    reconcile_empty_or_block_trivia(ed, val_nid, slot, parent, in_flow, fallback)?;
+                if slot == 0
+                    && fallback.is_none()
+                    && let Some(dm) = doc_start_marker(ed.tree(), parent, child_idx)
+                {
+                    ensure_doc_marker_sep(ed, parent, dm, false, nl)?;
+                }
                 if let Some(prev_tr) = stolen
                     && !has_nl(&cur_tr)
                     && !has_comment(&cur_tr)
@@ -1277,6 +1267,27 @@ fn yaml_extract_subtree_doc(t: &CstTree, nid: NodeId) -> Option<(Vec<u8>, bool)>
             })
     });
     (!blocked).then(|| render_subtree_doc(t, nid, false))
+}
+
+fn reconcile_empty_or_block_trivia(
+    ed: &mut BatchEditor<'_>,
+    nid: NodeId,
+    slot: usize,
+    parent: NodeId,
+    in_flow: bool,
+    fallback_sep: Option<TokenId>,
+) -> Result<Option<Vec<TriviaPiece>>, EE> {
+    if slot > 0
+        && let Some(prev_tid) = ed.tree().child_tok(nid, slot - 1)
+    {
+        reconcile_prev_sep_trivia(ed, nid, prev_tid, !in_flow)
+    } else if slot == 0
+        && let Some(sep) = fallback_sep
+    {
+        reconcile_prev_sep_trivia(ed, parent, sep, !in_flow)
+    } else {
+        Ok(None)
+    }
 }
 
 #[cfg(test)]

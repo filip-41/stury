@@ -13,7 +13,7 @@ use super::{LuaCstAdapter, root_value_node};
 use crate::model::TreeTape;
 use crate::model::cst::driver::{
     CstEditDriver, DeleteOutcome, EditStep, FactEdit, FactSelector, HoistedComment, InsertSpec,
-    Position, ValueSpec, impl_kv_cst_adapter,
+    Position, ValueSpec,
 };
 use crate::model::cst::editor::{BatchEditor, TapeProvenance};
 use crate::model::cst::helpers::{
@@ -25,7 +25,7 @@ use crate::model::cst::helpers::{
     resolve_entry_by_kind, resolve_flow_index_val, splice_reordered_slots, synth_tok,
     transfer_file_prefix, validate_comment_ctrl,
 };
-use crate::model::cst::layout::{DelimitedFlow as DF, EditError as EE, EditError};
+use crate::model::cst::layout::{DelimitedFlow as DF, EditError as EE};
 use crate::model::cst::source::SourceBuf;
 use crate::model::cst::tree::{
     ChildId, CstTree, NodeId, TokenId, TriviaPiece as Tp, node_flags as NF,
@@ -73,13 +73,11 @@ fn lua_set_delim(
                 .tree()
                 .last_token_with_owner(item)
                 .ok_or(EE::InvalidTarget)?;
-            let tr = ed.tree().trailing_trivia(last).to_vec();
-            let sp = classify_inline_trailing(&tr).splice_point;
-            let mut d_tr = tr[sp..].to_vec();
+            let mut d_tr = ed.tree().trailing_trivia(last).to_vec();
             if !ml && d_tr.is_empty() {
                 d_tr.push(ed.sp()?);
             }
-            ed.set_trail(owner, last, tr[..sp].to_vec());
+            ed.set_trail(owner, last, Vec::new());
             let dt = synth_tok(ed, TK::PUNCT, 0, d, &[], &d_tr)?;
             ed.push_child(item, dt);
             Ok(())
@@ -135,7 +133,8 @@ fn format_lua_scalar(value: &ValueSpec, old_flags: u8) -> Result<(TK, u8, Vec<u8
         ValueSpec::Raw(raw) => {
             b.extend_from_slice(b"return ");
             b.extend_from_slice(raw.as_bytes());
-            let tree = super::parse_lua_cst(SourceBuf::from_utf8(b)?)?;
+            let tree =
+                super::parse_lua_cst(SourceBuf::from_utf8(b)?, super::LuaOptions::default())?;
             let rv = root_value_node(&tree)
                 .filter(|&n| tree.kind_of(n) == Some(SK::SCALAR))
                 .ok_or(EE::SyntaxError)?;
@@ -280,14 +279,12 @@ fn mutate_comment(
     }
 }
 
-impl_kv_cst_adapter!(LuaCstAdapter, move_node);
-
 impl CstEditDriver for LuaCstAdapter {
     lua_fns! {
-        fn parse(&self, src: SourceBuf) -> Result<CstTree, EE> { super::parse_lua_cst_with_options(src, self.options()) }
+        fn parse(&self, src: SourceBuf) -> Result<CstTree, EE> { super::parse_lua_cst(src, self.options()) }
         fn validate_bytes(&self, bytes: &[u8]) -> Result<(), EE> { super::validate_with_options(bytes, self.options()) }
-        fn project_tape<'t>(&self, tree: &'t CstTree) -> Result<(TreeTape<'t>, Option<TreeFacts>, Vec<TapeProvenance>), EE> { super::project_lua_tape_with_options(tree, self.options()) }
-        fn project_tape_all_keys<'t>(&self, tree: &'t CstTree) -> Result<(TreeTape<'t>, Option<TreeFacts>, Vec<TapeProvenance>), EE> { let mut opts = self.options(); opts.duplicates = crate::model::format::Duplicates::All; super::project_lua_tape_with_options(tree, opts) }
+        fn project_tape<'t>(&self, tree: &'t CstTree) -> Result<(TreeTape<'t>, Option<TreeFacts>, Vec<TapeProvenance>), EE> { super::project_lua_tape(tree, self.options()) }
+        fn project_tape_all_keys<'t>(&self, tree: &'t CstTree) -> Result<(TreeTape<'t>, Option<TreeFacts>, Vec<TapeProvenance>), EE> { let mut opts = self.options(); opts.duplicates = crate::model::format::Duplicates::All; super::project_lua_tape(tree, opts) }
         fn root_value_node(&self, tree: &CstTree) -> Option<NodeId> { root_value_node(tree) }
         fn block_to_flow(&self, _t: &mut CstTree, _n: ChildId) -> Result<(), EE> { Ok(()) }
         fn delete_fact(&self, tree: &mut CstTree, target: ChildId, selector: FactSelector) -> Result<(), EE> { mutate_comment(tree, target, selector, None) }

@@ -34,7 +34,6 @@ static bool bytes_contains(stury_bytes_t buf, const char *needle) {
 static int test_discovery_and_ops(void) {
     const char *ver = stury_version();
     CHECK(ver != NULL && strcmp(ver, STURY_VERSION_STRING) == 0);
-    CHECK(stury_abi_version() == STURY_ABI_VERSION);
 
     const char *json = "{\"name\":\"stury\",\"vals\":[10,20,30],\"ok\":true,\"ratio\":2.5}";
     size_t json_len = strlen(json);
@@ -57,16 +56,16 @@ static int test_discovery_and_ops(void) {
     CHECK(bytes_contains(patch, "replace"));
     stury_bytes_free(patch);
 
-    /* Document + StuCursorV1 traversal */
+    /* Document + stury_cursor_t traversal */
     stury_doc_t *doc = NULL;
     CHECK(stury_doc_parse((const uint8_t *)json, json_len, STURY_FORMAT_JSON, &doc) == STURY_OK);
     CHECK(doc != NULL);
 
-    StuCursorV1 *root = NULL;
+    stury_cursor_t *root = NULL;
     CHECK(stury_cursor_root(doc, &root) == STURY_OK);
     CHECK(stury_cursor_kind(root) == STURY_KIND_OBJECT);
 
-    StuCursorV1 *name_cur = NULL;
+    stury_cursor_t *name_cur = NULL;
     CHECK(stury_cursor_field(root, "name", 4, &name_cur) == STURY_OK);
     const char *sp = NULL;
     size_t sl = 0;
@@ -74,13 +73,13 @@ static int test_discovery_and_ops(void) {
     CHECK(sl == 5 && memcmp(sp, "stury", 5) == 0);
     stury_cursor_free(name_cur);
 
-    StuCursorV1 *arr_cur = NULL;
+    stury_cursor_t *arr_cur = NULL;
     CHECK(stury_cursor_field(root, "vals", 4, &arr_cur) == STURY_OK);
     size_t arr_len = 0;
     CHECK(stury_cursor_len(arr_cur, &arr_len) == STURY_OK);
     CHECK(arr_len == 3);
 
-    StuCursorV1 *el = NULL;
+    stury_cursor_t *el = NULL;
     CHECK(stury_cursor_child_at(arr_cur, 0, &el) == STURY_OK);
     int64_t sum = 0;
     for (;;) {
@@ -137,7 +136,7 @@ static int test_discovery_and_ops(void) {
 static int test_arrow_stream_and_db(const char *db_path) {
     /* Query CSV via SQL -> ArrowArrayStream */
     const char *csv = "id,label\n1,alpha\n2,beta\n3,gamma\n";
-    const char *sql = "SELECT id, label FROM input WHERE id >= 2 ORDER BY id";
+    const char *sql = "SELECT id, label FROM _ WHERE id >= 2 ORDER BY id";
     struct ArrowArrayStream stream;
     memset(&stream, 0, sizeof(stream));
 
@@ -212,7 +211,7 @@ static int test_arrow_stream_and_db(const char *db_path) {
     const char *db_sql = "SELECT id FROM items ORDER BY id";
     struct ArrowArrayStream db_stream;
     memset(&db_stream, 0, sizeof(db_stream));
-    CHECK(stury_db_query_stream(db, db_sql, strlen(db_sql), &db_stream) == STURY_OK);
+    CHECK(stury_db_query_stream(db, db_sql, strlen(db_sql), NULL, 0, &db_stream) == STURY_OK);
     int64_t db_sum = 0;
     for (;;) {
         struct ArrowArray b;
@@ -279,11 +278,15 @@ static int test_parity_extensions(const char *db_path) {
     CHECK(stury_doc_node_count(doc) > 0);
     CHECK(stury_doc_facts(doc) == 0);
 
+    struct ArrowArrayStream dstream;
     struct ArrowSchema asch;
     struct ArrowArray aarr;
+    memset(&dstream, 0, sizeof(dstream));
     memset(&asch, 0, sizeof(asch));
     memset(&aarr, 0, sizeof(aarr));
-    CHECK(stury_doc_export_arrow(doc, &asch, &aarr) == STURY_OK);
+    CHECK(stury_doc_export_arrow_stream(doc, &dstream) == STURY_OK);
+    CHECK(dstream.get_schema(&dstream, &asch) == 0);
+    CHECK(dstream.get_next(&dstream, &aarr) == 0);
     CHECK(aarr.length == 2 && asch.n_children == 2);
     stury_doc_t *doc2 = NULL;
     CHECK(stury_doc_from_arrow(&asch, &aarr, &doc2) == STURY_OK);
@@ -291,10 +294,6 @@ static int test_parity_extensions(const char *db_path) {
     stury_doc_free(doc2);
     stury_arrow_array_release(&aarr);
     stury_arrow_schema_release(&asch);
-
-    struct ArrowArrayStream dstream;
-    memset(&dstream, 0, sizeof(dstream));
-    CHECK(stury_doc_export_arrow_stream(doc, &dstream) == STURY_OK);
     stury_arrow_stream_release(&dstream);
     stury_doc_free(doc);
 
@@ -323,8 +322,8 @@ static int test_parity_extensions(const char *db_path) {
     const char *cfg = "// note\n{\n  \"a\": 1,\n  \"b\": [1,2]\n}\n";
     stury_edit_t *ed = NULL;
     CHECK(stury_edit_open((const uint8_t *)cfg, strlen(cfg), STURY_FORMAT_JSONC, &ed) == STURY_OK);
-    CHECK(stury_edit_apply_jq(ed, ".a = 7", 6) == STURY_OK);
-    CHECK(stury_edit_apply_sq(ed, "update { set input.a = 9 }", 26) == STURY_OK);
+    CHECK(stury_edit_apply(ed, STURY_LANG_JQ, ".a = 7", 6) == STURY_OK);
+    CHECK(stury_edit_apply(ed, STURY_LANG_SQ, "update { set input.a = 9 }", 26) == STURY_OK);
     stury_bytes_t ed_out = {NULL, 0, 0};
     CHECK(stury_edit_commit(ed, STURY_FORMAT_UNKNOWN, 0, &ed_out) == STURY_OK);
     CHECK(bytes_contains(ed_out, "// note") && bytes_contains(ed_out, "9"));
@@ -352,8 +351,8 @@ static int test_parity_extensions(const char *db_path) {
     /* 6. Compression (Zstd + Gzip + Lz4) */
     const char *payload = "stury multi-format engine compression payload stury stury stury";
     stury_bytes_t comp = {NULL, 0, 0}, decomp = {NULL, 0, 0};
-    CHECK(stury_zstd_compress((const uint8_t *)payload, strlen(payload), 0, &comp) == STURY_OK);
-    CHECK(stury_zstd_decompress(comp.ptr, comp.len, 0, &decomp) == STURY_OK);
+    CHECK(stury_compress((const uint8_t *)payload, strlen(payload), STURY_CODEC_ZSTD, 0, &comp) == STURY_OK);
+    CHECK(stury_decompress(comp.ptr, comp.len, STURY_CODEC_ZSTD, 0, &decomp) == STURY_OK);
     CHECK(decomp.len == strlen(payload) && memcmp(decomp.ptr, payload, decomp.len) == 0);
     stury_bytes_free(comp);
     stury_bytes_free(decomp);
@@ -398,7 +397,7 @@ static int test_parity_extensions(const char *db_path) {
     const char *pjson = "{\"target\":10}";
     struct ArrowArrayStream pstream;
     memset(&pstream, 0, sizeof(pstream));
-    CHECK(stury_db_query_stream_params(db, psql, strlen(psql), (const uint8_t *)pjson, strlen(pjson), &pstream) == STURY_OK);
+    CHECK(stury_db_query_stream(db, psql, strlen(psql), (const uint8_t *)pjson, strlen(pjson), &pstream) == STURY_OK);
     stury_arrow_stream_release(&pstream);
 
     stury_db_write_t *wsp = NULL;

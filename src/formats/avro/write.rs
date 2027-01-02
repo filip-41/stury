@@ -252,16 +252,38 @@ fn encode_variant_view(val: ValueView<'_>, out: &mut Vec<u8>) -> Result<(), Writ
                 write_zigzag_i32(2, out);
                 write_zigzag_i64(iv, out);
             } else {
-                let s = format!("{u}");
+                let mut b20 = [0u8; 20];
+                let s = crate::model::write::format_u64_buf(u, &mut b20);
                 write_zigzag_i32(5, out);
-                write_bytes(s.as_bytes(), out);
+                write_bytes(s, out);
             }
         }
         ValueView::Decimal128 { value, scale, .. } => {
-            let mut s = String::new();
-            crate::model::write::format_decimal128(value.get(), scale, &mut s);
+            struct StackAscii {
+                buf: [u8; 176],
+                len: usize,
+            }
+            impl crate::model::write::AsciiSink for StackAscii {
+                #[inline(always)]
+                fn push_ascii(&mut self, b: u8) {
+                    self.buf[self.len] = b;
+                    self.len += 1;
+                }
+                #[inline(always)]
+                fn extend_ascii(&mut self, s: &[u8]) {
+                    self.buf[self.len..self.len + s.len()].copy_from_slice(s);
+                    self.len += s.len();
+                }
+                #[inline(always)]
+                fn reserve_extra(&mut self, _additional: usize) {}
+            }
+            let mut sbuf = StackAscii {
+                buf: [0u8; 176],
+                len: 0,
+            };
+            crate::model::write::write_decimal128_bytes(value.get(), scale, &mut sbuf);
             write_zigzag_i32(5, out);
-            write_bytes(s.as_bytes(), out);
+            write_bytes(&sbuf.buf[..sbuf.len], out);
         }
         ValueView::Float64(v) => {
             write_zigzag_i32(3, out);

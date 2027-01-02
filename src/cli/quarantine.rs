@@ -275,7 +275,7 @@ pub(crate) fn screen_ndjson_line<R>(
 ) -> Result<Option<R>, E> {
     cancel::check_cancelled()?;
     let res: Result<Option<TreeTape<'_>>, (usize, String)> = if build_tape || max_nodes.is_some() {
-        match fjson::build_with_options(line, po) {
+        match fjson::build(line, po) {
             Ok(t) if max_nodes.is_some_and(|cap| t.nodes().len() > cap) => Err((
                 0,
                 format!(
@@ -289,7 +289,7 @@ pub(crate) fn screen_ndjson_line<R>(
             Err(e) => Err((e.offset as usize, e.kind.to_string())),
         }
     } else {
-        match fjson::validate_with_options(line, po) {
+        match fjson::validate(line, po) {
             Ok(()) => Ok(None),
             Err(_) if cancel::is_cancelled() => return Err(cancel::cancelled_error()),
             Err(e) => Err((e.offset as usize, e.kind.to_string())),

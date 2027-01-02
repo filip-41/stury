@@ -8,10 +8,10 @@
 use alloc::vec::Vec;
 use core::fmt;
 
-use super::{ParseOptions, common::is_ws, parse_with_options};
+use super::{ParseOptions, common::is_ws, parse};
 use crate::model::{
     DEFAULT_MAX_DEPTH, DemandSink, NodeKind, NodeRole, ParseErrorKind as PEK, SinkAction, TapeSink,
-    TreeTape, hex_nibble, node_flags, unescape_json_string,
+    TreeTape, hex_nibble, node_flags, unescape_json_string_append,
 };
 
 /// Default maximum buffered input bytes (`64 MiB`) for [`PartialJsonParser`].
@@ -79,24 +79,14 @@ pub struct PartialJsonParser {
 
 impl Default for PartialJsonParser {
     fn default() -> Self {
-        Self::new()
+        Self::new(DEFAULT_MAX_BYTES, DEFAULT_MAX_DEPTH)
     }
 }
 
 impl PartialJsonParser {
-    /// Creates a new parser with default limits (`64 MiB` max bytes, [`DEFAULT_MAX_DEPTH`]).
-    #[must_use]
-    pub fn new() -> Self {
-        Self::with_limits(DEFAULT_MAX_BYTES, DEFAULT_MAX_DEPTH)
-    }
-    /// Creates a new parser with a custom maximum buffered byte limit and default max depth.
-    #[must_use]
-    pub fn with_max_bytes(max_bytes: usize) -> Self {
-        Self::with_limits(max_bytes, DEFAULT_MAX_DEPTH)
-    }
     /// Creates a new parser with explicit `max_bytes` and `max_depth` limits.
     #[must_use]
-    pub fn with_limits(max_bytes: usize, max_depth: usize) -> Self {
+    pub fn new(max_bytes: usize, max_depth: usize) -> Self {
         Self {
             buf: Vec::new(),
             stack: Vec::new(),
@@ -203,13 +193,14 @@ impl PartialJsonParser {
             max_depth: self.max_depth,
             allow_bom: false,
             allow_trailing: false,
+            ..Default::default()
         };
         let map = |off: u64, k: PEK| match k {
             PEK::OutOfMemory => PartialError::OutOfMemory(off as usize),
             PEK::DepthExceeded => PartialError::DepthExceeded(off as usize),
             other => PartialError::Syntax(off as usize, other),
         };
-        let rc = parse_with_options(&json, &mut sink, opts)
+        let rc = parse(&json, &mut sink, opts)
             .map_err(|e| map(e.offset, sink.inner.failure_kind().unwrap_or(e.kind)))?;
         let tape = sink.inner.finish(rc).map_err(|e| map(e.offset, e.kind))?;
         Ok((json, tape))
@@ -388,7 +379,8 @@ impl DemandSink for OwnedTapeSink<'_> {
     ) -> (TapeR, SinkAction) {
         let mut raw = &self.src[lo as usize..lo as usize + n as usize];
         if k == NodeKind::String && (fl & node_flags::NEEDS_DECODE) != 0 {
-            if unescape_json_string(raw, &mut self.scratch).is_err() {
+            self.scratch.clear();
+            if unescape_json_string_append(raw, &mut self.scratch).is_err() {
                 return (r, SinkAction::Abort);
             }
             raw = &self.scratch;
@@ -416,14 +408,14 @@ mod tests {
         )
         .as_bytes();
 
-        let mut p = PartialJsonParser::new();
+        let mut p = PartialJsonParser::default();
         for (i, &b) in doc.iter().enumerate() {
             p.feed(&[b])
                 .unwrap_or_else(|e| panic!("failed at byte {i}: {e}"));
             let snap = p
                 .snapshot_json()
                 .unwrap_or_else(|e| panic!("snap failed at {i}: {e}"));
-            validate(&snap).unwrap_or_else(|e| {
+            validate(&snap, ParseOptions::default()).unwrap_or_else(|e| {
                 panic!(
                     "invalid snapshot JSON at byte {i} ({:?}): {e:?}",
                     core::str::from_utf8(&snap)
@@ -441,7 +433,7 @@ mod tests {
 
     #[test]
     fn empty_whitespace_and_incomplete_root_tokens() {
-        let mut p = PartialJsonParser::new();
+        let mut p = PartialJsonParser::default();
         assert!(matches!(
             p.snapshot_json(),
             Err(PartialError::Incomplete(0))
@@ -466,7 +458,7 @@ mod tests {
             b"nul",
             b"-",
         ] {
-            let mut q = PartialJsonParser::new();
+            let mut q = PartialJsonParser::default();
             q.feed(prefix).unwrap();
             assert_eq!(
                 q.snapshot_json().unwrap_err(),
@@ -510,12 +502,12 @@ mod tests {
             (b"\"x\xF0\x9F\xA6\x80", "\"x🦀\""),
         ];
         for &(input, want) in cases {
-            let mut p = PartialJsonParser::new();
+            let mut p = PartialJsonParser::default();
             p.feed(input)
                 .unwrap_or_else(|e| panic!("feed {input:?}: {e}"));
             let got = snapshot_str(&p);
             assert_eq!(got, want, "on {input:?}");
-            validate(got.as_bytes()).unwrap();
+            validate(got.as_bytes(), ParseOptions::default()).unwrap();
             let (_, tape) = p.snapshot_tape().unwrap();
             assert_eq!(tape.nodes()[0].kind(), Some(NodeKind::String));
         }
@@ -560,18 +552,18 @@ mod tests {
             (br#"{"a": [1, {"b": "hi\"#, r#"{"a": [1, {"b": "hi"}]}"#),
         ];
         for &(input, want) in cases {
-            let mut p = PartialJsonParser::new();
+            let mut p = PartialJsonParser::default();
             p.feed(input)
                 .unwrap_or_else(|e| panic!("feed {input:?}: {e}"));
             let got = snapshot_str(&p);
             assert_eq!(got, want, "on {input:?}");
-            validate(got.as_bytes()).unwrap();
+            validate(got.as_bytes(), ParseOptions::default()).unwrap();
         }
     }
 
     #[test]
     fn root_number_finish_and_bom_handling() {
-        let mut p = PartialJsonParser::new();
+        let mut p = PartialJsonParser::default();
         p.feed(b"\xEF").unwrap();
         assert_eq!(p.snapshot_json().unwrap_err(), PartialError::Incomplete(1));
         p.feed(b"\xBB\xBF").unwrap();
@@ -622,7 +614,7 @@ mod tests {
             b"\xEF\x00",
         ];
         for &bad in bad_cases {
-            let mut p = PartialJsonParser::new();
+            let mut p = PartialJsonParser::default();
             let res = p.feed(bad).and_then(|()| p.finish());
             assert!(res.is_err(), "expected error on {bad:?}");
             if let Err(err) = p.feed(b"") {
@@ -633,19 +625,19 @@ mod tests {
 
     #[test]
     fn enforces_max_bytes_and_max_depth_limits() {
-        let mut p = PartialJsonParser::with_max_bytes(4);
+        let mut p = PartialJsonParser::new(4, crate::model::DEFAULT_MAX_DEPTH);
         p.feed(b"[1").unwrap();
         p.feed(b",2").unwrap();
         let err = p.feed(b"]").unwrap_err();
         assert_eq!(err, PartialError::MaxBytesExceeded(4));
         assert_eq!(p.snapshot_json().unwrap_err(), err);
 
-        let mut d = PartialJsonParser::with_limits(1024, 2);
+        let mut d = PartialJsonParser::new(1024, 2);
         d.feed(b"[[1]]").unwrap();
         d.finish().unwrap();
         assert_eq!(snapshot_str(&d), "[[1]]");
 
-        let mut d2 = PartialJsonParser::with_limits(1024, 2);
+        let mut d2 = PartialJsonParser::new(1024, 2);
         let err = d2.feed(b"[[[1]]]").unwrap_err();
         assert_eq!(err, PartialError::DepthExceeded(2));
         assert_eq!(d2.snapshot_tape().unwrap_err(), err);
@@ -653,7 +645,7 @@ mod tests {
 
     #[test]
     fn snapshot_tape_decodes_escaped_strings_and_numbers() {
-        let mut p = PartialJsonParser::new();
+        let mut p = PartialJsonParser::default();
         p.feed(br#"{"msg":"hi \"world\" \u0041\uD83D\uDE00","n":42."#)
             .unwrap();
         let (json, tape) = p.snapshot_tape().unwrap();

@@ -1,13 +1,13 @@
 # C99/C11 API reference (`stury.h`)
 
-`libstury_c` exposes a versioned C99/C11 ABI (`STURY_ABI_VERSION == 1`) with no global mutable state, plus zero-copy Apache Arrow C Data and C Stream interfaces declared in [`bindings/c/include/stury.h`](../bindings/c/include/stury.h).
+`libstury_c` exposes a C99/C11 ABI with no global mutable state, plus zero-copy Apache Arrow C Data and C Stream interfaces declared in [`bindings/c/include/stury.h`](../bindings/c/include/stury.h).
 
 ## Safety, ownership, and threading contract
 
 - **Per-thread error strings:** `stury_last_error()` stores error details in thread-local storage rather than a shared global.
-- **Panic and poison protection:** Every `extern "C"` entrypoint wraps Rust code in `std::panic::catch_unwind` so a panic never unwinds across C FFI. Fallible calls return `STURY_ERR_PANIC` (`17`) and record the message in `stury_last_error()`. Mutable handles (`stury_doc_t`, `StuCursorV1`, `stury_edit_t`, `stury_html_rewriter_t`, `stury_partial_t`, `stury_db_t`, `stury_db_read_t`, `stury_db_write_t`) also set an atomic poison flag; later calls on a poisoned handle return `STURY_ERR_POISONED` (`16`) immediately, and the handle may only be freed.
+- **Panic and poison protection:** Every `extern "C"` entrypoint wraps Rust code in `std::panic::catch_unwind` so a panic never unwinds across C FFI. Fallible calls return `STURY_ERR_PANIC` (`17`) and record the message in `stury_last_error()`. Mutable handles (`stury_doc_t`, `stury_cursor_t`, `stury_edit_t`, `stury_html_rewriter_t`, `stury_partial_t`, `stury_db_t`, `stury_db_read_t`, `stury_db_write_t`) also set an atomic poison flag; later calls on a poisoned handle return `STURY_ERR_POISONED` (`16`) immediately, and the handle may only be freed.
 - **Owned byte buffers (`stury_bytes_t`):** Release every populated `stury_bytes_t` once with `stury_bytes_free`. Freeing a zeroed or `NULL` buffer is a no-op.
-- **Thread safety:** Immutable handles (`stury_doc_t`, `stury_schema_t`, `stury_query_t`, `stury_db_t`) can be shared concurrently across threads. Mutable handles (`StuCursorV1`, `stury_edit_t`, `stury_html_rewriter_t`, `stury_partial_t`, `stury_db_read_t`, `stury_db_write_t`) must be accessed from one thread at a time.
+- **Thread safety:** Immutable handles (`stury_doc_t`, `stury_schema_t`, `stury_query_t`, `stury_db_t`) can be shared concurrently across threads. Mutable handles (`stury_cursor_t`, `stury_edit_t`, `stury_html_rewriter_t`, `stury_partial_t`, `stury_db_read_t`, `stury_db_write_t`) must be accessed from one thread at a time.
 - **Write-transaction lifetime:** `stury_db_write_commit` and `stury_db_write_abort` both consume and free the `stury_db_write_t *` handle. Do not call either twice on the same pointer.
 - **Borrowed cursor strings:** Pointers returned by `stury_cursor_str` stay valid until the next mutating call on that cursor (`stury_cursor_str`, `stury_cursor_next`) or `stury_cursor_free`.
 
@@ -42,9 +42,9 @@ For static linking, define `-DSTURY_STATIC` when compiling C sources and link `l
 
 ## Types, constants, and enumerations
 
-### ABI version and visibility
+### Library version and visibility
 
-- `#define STURY_ABI_VERSION 1u`
+- `STURY_VERSION_MAJOR`, `STURY_VERSION_MINOR`, `STURY_VERSION_PATCH`, `STURY_VERSION_STRING`: compile-time library version macros matching `stury_version()`.
 - `STURY_API`: expands to `__declspec(dllexport)` / `__declspec(dllimport)` on Windows, `__attribute__((visibility("default")))` on GCC/Clang, or empty under `STURY_STATIC`.
 
 ### Error codes (`stury_err_t`, `int32_t`)
@@ -102,7 +102,7 @@ For static linking, define `-DSTURY_STATIC` when compiling C sources and link `l
 ### Opaque handles and owned buffer
 
 - `stury_bytes_t`: `{ uint8_t *ptr; size_t len; size_t cap; }`
-- `stury_doc_t`, `StuCursorV1` (alias `stury_cursor_t`), `stury_edit_t`, `stury_schema_t`, `stury_query_t`, `stury_html_rewriter_t`, `stury_html_el_t`, `stury_partial_t`, `stury_db_t`, `stury_db_read_t`, `stury_db_write_t`.
+- `stury_doc_t`, `stury_cursor_t`, `stury_edit_t`, `stury_schema_t`, `stury_query_t`, `stury_html_rewriter_t`, `stury_html_el_t`, `stury_partial_t`, `stury_db_t`, `stury_db_read_t`, `stury_db_write_t`.
 
 ---
 
@@ -112,8 +112,7 @@ For static linking, define `-DSTURY_STATIC` when compiling C sources and link `l
 
 | Symbol | Signature & Contract |
 | --- | --- |
-| `stury_version` | `const char *stury_version(void)` — Returns the static NUL-terminated library version string. |
-| `stury_abi_version` | `uint32_t stury_abi_version(void)` — Returns `STURY_ABI_VERSION` (`1`). |
+| `stury_version` | `const char *stury_version(void)` — Returns the static NUL-terminated library version string (matches `STURY_VERSION_STRING`). |
 | `stury_last_error` | `const char *stury_last_error(void)` — Returns the calling thread's last error detail (NUL-terminated, never `NULL`; `""` when clear). |
 | `stury_last_error_clear` | `void stury_last_error_clear(void)` — Clears the calling thread's recorded error detail. |
 | `stury_bytes_free` | `void stury_bytes_free(stury_bytes_t buf)` — Releases an owned byte buffer returned by a `stury_*` call. Safe on zeroed/`NULL` buffers. |
@@ -137,7 +136,7 @@ For static linking, define `-DSTURY_STATIC` when compiling C sources and link `l
 | `stury_arrow_array_release` | `void stury_arrow_array_release(struct ArrowArray *array)` — Null-safe helper invoking `array->release(array)` and setting `array->release = NULL`. |
 | `stury_arrow_stream_release` | `void stury_arrow_stream_release(struct ArrowArrayStream *stream)` — Null-safe helper invoking `stream->release(stream)` and setting `stream->release = NULL`. |
 
-### 4. Document and versioned opaque cursor (`StuCursorV1`)
+### 4. Document and opaque cursor (`stury_cursor_t`)
 
 | Symbol | Signature & Contract |
 | --- | --- |
@@ -145,20 +144,19 @@ For static linking, define `-DSTURY_STATIC` when compiling C sources and link `l
 | `stury_doc_free` | `void stury_doc_free(stury_doc_t *doc)` — Frees a parsed document handle (`NULL`-safe). |
 | `stury_doc_facts` | `stury_facts_t stury_doc_facts(const stury_doc_t *doc)` — Returns the `STURY_FACT_*` bitmask of semantic facts present on `doc`. |
 | `stury_doc_node_count` | `size_t stury_doc_node_count(const stury_doc_t *doc)` — Returns the number of `TreeTape` nodes in `doc`. |
-| `stury_doc_export_arrow` | `stury_err_t stury_doc_export_arrow(const stury_doc_t *doc, struct ArrowSchema *out_schema, struct ArrowArray *out_array)` — Exports `doc` zero-copy as an Apache Arrow C Data batch. |
 | `stury_doc_export_arrow_stream` | `stury_err_t stury_doc_export_arrow_stream(const stury_doc_t *doc, struct ArrowArrayStream *out_stream)` — Exports `doc` zero-copy as an Apache Arrow `ArrowArrayStream`. |
 | `stury_doc_from_arrow` | `stury_err_t stury_doc_from_arrow(const struct ArrowSchema *schema, const struct ArrowArray *array, stury_doc_t **out_doc)` — Imports an Apache Arrow C Data batch into an immutable `stury_doc_t`. |
-| `stury_cursor_root` | `stury_err_t stury_cursor_root(const stury_doc_t *doc, StuCursorV1 **out_cursor)` — Creates a versioned cursor positioned at the document root. |
-| `stury_cursor_kind` | `stury_node_kind_t stury_cursor_kind(const StuCursorV1 *cur)` — Returns the `stury_node_kind_t` at the cursor's current node (`STURY_KIND_INVALID` on `NULL`/poisoned). |
-| `stury_cursor_bool` | `stury_err_t stury_cursor_bool(const StuCursorV1 *cur, bool *out)` — Reads a boolean scalar; returns `STURY_ERR_TYPE_MISMATCH` otherwise. |
-| `stury_cursor_i64` | `stury_err_t stury_cursor_i64(const StuCursorV1 *cur, int64_t *out)` — Reads a signed 64-bit integer scalar. |
-| `stury_cursor_f64` | `stury_err_t stury_cursor_f64(const StuCursorV1 *cur, double *out)` — Reads a floating-point scalar (or widens integer scalars to `double`). |
-| `stury_cursor_str` | `stury_err_t stury_cursor_str(StuCursorV1 *cur, const char **out_ptr, size_t *out_len)` — Returns a borrowed UTF-8 slice (decoded/unescaped into cursor scratch if needed) for string/text nodes. |
-| `stury_cursor_len` | `stury_err_t stury_cursor_len(const StuCursorV1 *cur, size_t *out_len)` — Returns element count for arrays/objects/elements/documents, or byte length for strings/bytes. |
-| `stury_cursor_child_at` | `stury_err_t stury_cursor_child_at(const StuCursorV1 *cur, size_t index, StuCursorV1 **out_child)` — Opens a new cursor on child `index` (0-based); returns `STURY_ERR_NOT_FOUND` if out of bounds. |
-| `stury_cursor_field` | `stury_err_t stury_cursor_field(const StuCursorV1 *cur, const char *key, size_t key_len, StuCursorV1 **out_val)` — Looks up object field `key[..key_len]`; returns `STURY_ERR_NOT_FOUND` if absent. |
-| `stury_cursor_next` | `stury_err_t stury_cursor_next(StuCursorV1 *cur, bool *out_has_next)` — Advances `cur` to its next sibling in-place; sets `*out_has_next = false` at container end. |
-| `stury_cursor_free` | `void stury_cursor_free(StuCursorV1 *cur)` — Frees a cursor handle (`NULL`-safe). |
+| `stury_cursor_root` | `stury_err_t stury_cursor_root(const stury_doc_t *doc, stury_cursor_t **out_cursor)` — Creates a cursor positioned at the document root. |
+| `stury_cursor_kind` | `stury_node_kind_t stury_cursor_kind(const stury_cursor_t *cur)` — Returns the `stury_node_kind_t` at the cursor's current node (`STURY_KIND_INVALID` on `NULL`/poisoned). |
+| `stury_cursor_bool` | `stury_err_t stury_cursor_bool(const stury_cursor_t *cur, bool *out)` — Reads a boolean scalar; returns `STURY_ERR_TYPE_MISMATCH` otherwise. |
+| `stury_cursor_i64` | `stury_err_t stury_cursor_i64(const stury_cursor_t *cur, int64_t *out)` — Reads a signed 64-bit integer scalar. |
+| `stury_cursor_f64` | `stury_err_t stury_cursor_f64(const stury_cursor_t *cur, double *out)` — Reads a floating-point scalar (or widens integer scalars to `double`). |
+| `stury_cursor_str` | `stury_err_t stury_cursor_str(stury_cursor_t *cur, const char **out_ptr, size_t *out_len)` — Returns a borrowed UTF-8 slice (decoded/unescaped into cursor scratch if needed) for string/text nodes. |
+| `stury_cursor_len` | `stury_err_t stury_cursor_len(const stury_cursor_t *cur, size_t *out_len)` — Returns element count for arrays/objects/elements/documents, or byte length for strings/bytes. |
+| `stury_cursor_child_at` | `stury_err_t stury_cursor_child_at(const stury_cursor_t *cur, size_t index, stury_cursor_t **out_child)` — Opens a new cursor on child `index` (0-based); returns `STURY_ERR_NOT_FOUND` if out of bounds. |
+| `stury_cursor_field` | `stury_err_t stury_cursor_field(const stury_cursor_t *cur, const char *key, size_t key_len, stury_cursor_t **out_val)` — Looks up object field `key[..key_len]`; returns `STURY_ERR_NOT_FOUND` if absent. |
+| `stury_cursor_next` | `stury_err_t stury_cursor_next(stury_cursor_t *cur, bool *out_has_next)` — Advances `cur` to its next sibling in-place; sets `*out_has_next = false` at container end. |
+| `stury_cursor_free` | `void stury_cursor_free(stury_cursor_t *cur)` — Frees a cursor handle (`NULL`-safe). |
 
 ### 5. Core multi-format operations, compiled queries, and Arrow serialization
 
@@ -184,8 +182,7 @@ For static linking, define `-DSTURY_STATIC` when compiling C sources and link `l
 | `stury_edit_insert` | `stury_err_t stury_edit_insert(stury_edit_t *edit, const char *container_pointer, size_t container_pointer_len, const char *key_opt, size_t key_len, int64_t index, const uint8_t *json_val, size_t json_val_len)` — Inserts an object member (`key_opt != NULL`) or array item (`key_opt == NULL`) at 0-based `index` (`index < 0` appends at the end). |
 | `stury_edit_commit` | `stury_err_t stury_edit_commit(stury_edit_t *edit, stury_format_t target_fmt, uint32_t flags, stury_bytes_t *out)` — Commits edits (`target_fmt == STURY_FORMAT_UNKNOWN` keeps the source format) with `STURY_EDIT_*` flags and returns owned output bytes. |
 | `stury_edit_free` | `void stury_edit_free(stury_edit_t *edit)` — Frees an edit session (`NULL`-safe). |
-| `stury_edit_apply_jq` | `stury_err_t stury_edit_apply_jq(stury_edit_t *edit, const char *expr, size_t expr_len)` — Applies a `jq` / JSON-Patch edit expression losslessly onto `edit`. |
-| `stury_edit_apply_sq` | `stury_err_t stury_edit_apply_sq(stury_edit_t *edit, const char *expr, size_t expr_len)` — Applies an `sq` `update { ... }` script losslessly onto `edit`. |
+| `stury_edit_apply` | `stury_err_t stury_edit_apply(stury_edit_t *edit, stury_lang_t lang, const char *expr, size_t expr_len)` — Applies a `jq` or `sq` `update { ... }` edit expression losslessly onto `edit`. |
 | `stury_fmt_range` | `stury_err_t stury_fmt_range(const uint8_t *data, size_t len, stury_format_t fmt, size_t start_byte, size_t end_byte, uint32_t flags, stury_bytes_t *out)` — Formats only the byte range `[start_byte, end_byte)` while preserving surrounding bytes. |
 | `stury_sheet_patch_json` | `stury_err_t stury_sheet_patch_json(const uint8_t *workbook, size_t workbook_len, const uint8_t *edits_json, size_t edits_json_len, uint32_t recalculate, stury_bytes_t *out)` — Surgically patches cells in an OOXML (`.xlsx`/`.xlsm`) or ODS workbook from a JSON array of edits (`sheet`, `cell` or `row`/`col`, `value`/`formula`/`clear`). |
 
@@ -215,7 +212,7 @@ For static linking, define `-DSTURY_STATIC` when compiling C sources and link `l
 | `stury_db_write_delete` | `stury_err_t stury_db_write_delete(stury_db_write_t *tx, const char *table, size_t table_len, const uint8_t *pk_json, size_t pk_json_len)` — Deletes a row by JSON-encoded primary key. |
 | `stury_db_write_commit` | `stury_err_t stury_db_write_commit(stury_db_write_t *tx, uint64_t *out_commit_seq_opt)` — Atomically commits, persists WAL/VLog, optionally writes the monotonic `CommitSeq`, and consumes/frees `tx`. |
 | `stury_db_write_abort` | `void stury_db_write_abort(stury_db_write_t *tx)` — Discards staged mutations and consumes/frees `tx` (`NULL`-safe). |
-| `stury_db_query_stream` | `stury_err_t stury_db_query_stream(const stury_db_t *db, const char *sql, size_t sql_len, struct ArrowArrayStream *out_stream)` — Executes SQL directly over MVCC snapshots and exports results zero-copy as an `ArrowArrayStream`. |
+| `stury_db_query_stream` | `stury_err_t stury_db_query_stream(const stury_db_t *db, const char *sql, size_t sql_len, const uint8_t *params_json, size_t params_json_len, struct ArrowArrayStream *out_stream)` — Executes SQL (with optional `$param` bindings via JSON object `params_json`, or `(NULL, 0)` when unbound) over a single MVCC snapshot and exports results zero-copy as an `ArrowArrayStream`. |
 | `stury_db_edit` | `stury_err_t stury_db_edit(const stury_db_t *db, const char *table, size_t table_len, const uint8_t *pk_json, size_t pk_json_len, stury_lang_t lang, const char *expr, size_t expr_len)` — Updates a row in place using a `jq` or `sq` update expression. |
 | `stury_db_index_add` | `stury_err_t stury_db_index_add(const stury_db_t *db, const char *table, size_t table_len, const char *name, size_t name_len, const char *cols_csv, size_t cols_csv_len, stury_db_index_kind_t kind)` — Creates a unique, secondary, or full-text search index. |
 | `stury_db_index_rm` | `stury_err_t stury_db_index_rm(const stury_db_t *db, const char *name, size_t name_len)` — Drops an index by name. |
@@ -223,7 +220,6 @@ For static linking, define `-DSTURY_STATIC` when compiling C sources and link `l
 | `stury_db_search_json` | `stury_err_t stury_db_search_json(const stury_db_t *db, const char *table, size_t table_len, const char *index_name, size_t index_name_len, const char *query, size_t query_len, uint32_t limit, stury_bytes_t *out_json)` — Runs a BM25F/trigram search query against a search index. |
 | `stury_db_compact` | `stury_err_t stury_db_compact(const stury_db_t *db, stury_bytes_t *out_stats_json_opt)` — Runs full compaction and optionally emits stats JSON. |
 | `stury_db_stat_json` | `stury_err_t stury_db_stat_json(const stury_db_t *db, stury_bytes_t *out_json)` — Returns database table/storage/version statistics as JSON. |
-| `stury_db_query_stream_params` | `stury_err_t stury_db_query_stream_params(const stury_db_t *db, const char *sql, size_t sql_len, const uint8_t *params_json, size_t params_json_len, struct ArrowArrayStream *out_stream)` — Executes parameterized SQL (`$param`) against a single MVCC snapshot and streams results as an `ArrowArrayStream`. When non-empty, `params_json` must be a JSON object; `(NULL, 0)` binds no parameters. |
 | `stury_db_verify_json` | `stury_err_t stury_db_verify_json(const stury_db_t *db, stury_bytes_t *out_json)` — Verifies superblock, manifest, index pages, and segments, returning a JSON summary report. |
 | `stury_db_read_get_by_index` | `stury_err_t stury_db_read_get_by_index(const stury_db_read_t *tx, const char *table, size_t table_len, const char *index_name, size_t index_name_len, const uint8_t *key_json, size_t key_json_len, stury_bytes_t *out_rows_json)` — Looks up visible rows matching `key_json` on a unique or secondary index at `tx`'s snapshot. |
 | `stury_db_write_savepoint` | `stury_err_t stury_db_write_savepoint(stury_db_write_t *tx, size_t *out_sp)` — Records a savepoint handle inside write transaction `tx`. |
@@ -255,8 +251,6 @@ Callback types: `typedef bool (*stury_emit_fn)(void *ctx, const uint8_t *bytes, 
 | --- | --- |
 | `stury_compress` | `stury_err_t stury_compress(const uint8_t *data, size_t len, stury_codec_t codec, int32_t level, stury_bytes_t *out)` — Compresses `data[..len]` with `gzip`, `zstd`, `lz4`, or `none`. |
 | `stury_decompress` | `stury_err_t stury_decompress(const uint8_t *data, size_t len, stury_codec_t codec, size_t max_bytes, stury_bytes_t *out)` — Decompresses bounded by `max_bytes` (supports `STURY_CODEC_AUTO`). |
-| `stury_zstd_compress` | `stury_err_t stury_zstd_compress(const uint8_t *data, size_t len, int32_t level, stury_bytes_t *out)` — Convenience wrapper for Zstandard compression. |
-| `stury_zstd_decompress` | `stury_err_t stury_zstd_decompress(const uint8_t *data, size_t len, size_t max_bytes, stury_bytes_t *out)` — Convenience wrapper for bounded Zstandard decompression. |
 | `stury_partial_new` | `stury_err_t stury_partial_new(size_t max_bytes, stury_partial_t **out_partial)` — Creates an incremental partial JSON parser capped at `max_bytes`. |
 | `stury_partial_feed` | `stury_err_t stury_partial_feed(stury_partial_t *ps, const uint8_t *chunk, size_t chunk_len, bool is_last, bool *out_complete_opt, uint64_t *out_consumed_opt)` — Feeds a byte chunk and optionally reports completion and total bytes consumed. |
 | `stury_partial_snapshot_json` | `stury_err_t stury_partial_snapshot_json(const stury_partial_t *ps, stury_bytes_t *out_json)` — Materializes a best-effort valid JSON snapshot of the partial input received so far. |
@@ -271,4 +265,4 @@ Callback types: `typedef bool (*stury_emit_fn)(void *ctx, const uint8_t *bytes, 
 
 ## Complete C99 example
 
-For a complete, CI-verified C99 program exercising discovery, `StuCursorV1`, lossless JSONC editing, schema validation/inference, SQL `ArrowArrayStream`, and `.dbsty/` transactions with `stury_db_try_begin_write`, see [`bindings/c/tests/smoke.c`](../bindings/c/tests/smoke.c).
+For a complete, CI-verified C99 program exercising discovery, `stury_cursor_t`, lossless JSONC editing, schema validation/inference, SQL `ArrowArrayStream`, and `.dbsty/` transactions with `stury_db_try_begin_write`, see [`bindings/c/tests/smoke.c`](../bindings/c/tests/smoke.c).

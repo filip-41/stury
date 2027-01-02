@@ -57,7 +57,8 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
 
         let entries = vec![
             measure_lib("stury", Some(stury_ver), len, cfg, || {
-                let doc = cbor::parse(&data).expect("stury cbor");
+                let doc = cbor::parse(&data, stury::formats::cbor::CborOptions::default())
+                    .expect("stury cbor");
                 ProbeOutcome::count(doc.tape.container_len(0).unwrap_or(0) as u64)
             }),
             measure_lib("ciborium", Some("0.2"), len, cfg, || {
@@ -88,7 +89,8 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
 
         let entries = vec![
             measure_lib("stury", Some(stury_ver), len, cfg, || {
-                let doc = msgpack::parse(&data).expect("stury msgpack");
+                let doc = msgpack::parse(&data, stury::formats::msgpack::MsgPackOptions::default())
+                    .expect("stury msgpack");
                 ProbeOutcome::count(doc.tape.container_len(0).unwrap_or(0) as u64)
             }),
             measure_lib("rmp-serde", Some("1.3"), len, cfg, || {
@@ -144,7 +146,7 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
     {
         let proto_src = fs::read_to_string(fixtures_dir.join("service.proto"))
             .map_err(|e| format!("read service.proto: {e}"))?;
-        let schema = stury::formats::protobuf::parse_proto(&proto_src)
+        let schema = stury::formats::protobuf::parse_proto(&proto_src, None)
             .map_err(|e| format!("parse service.proto: {e}"))?;
         let batch_desc = compile_proto_message("service.proto", &proto_src, "bench.LogBatch")?;
         let records_field = batch_desc
@@ -155,9 +157,13 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
 
         let entries = vec![
             measure_lib("stury", Some(stury_ver), len, cfg, || {
-                let tape =
-                    stury::formats::protobuf::parse_wire_typed(&data, &schema, "bench.LogBatch")
-                        .expect("stury protobuf wire");
+                let tape = stury::formats::protobuf::parse_wire_typed(
+                    &data,
+                    &schema,
+                    "bench.LogBatch",
+                    stury::formats::protobuf::ProtobufOptions::default(),
+                )
+                .expect("stury protobuf wire");
                 ProbeOutcome::count(tape_object_field_array_len(&tape, b"records"))
             }),
             measure_lib("prost-reflect", Some("0.16"), len, cfg, || {

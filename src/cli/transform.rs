@@ -28,7 +28,7 @@ pub(crate) const REDACTED: &str = "[REDACTED]";
 // ============================================================================
 
 #[inline]
-pub(crate) const fn to_duplicates(p: CliDupsPolicy) -> Duplicates {
+const fn to_duplicates(p: CliDupsPolicy) -> Duplicates {
     match p {
         CliDupsPolicy::Default | CliDupsPolicy::Last => Duplicates::Last,
         CliDupsPolicy::First => Duplicates::First,
@@ -188,16 +188,16 @@ pub(crate) fn parse_docs_with_dups(
                 return Ok(docs);
             }
             F::Ini => cst_doc!(
-                stury::formats::ini::parse_ini_cst_with_options,
-                stury::formats::ini::project_ini_tape_with_options,
+                stury::formats::ini::parse_ini_cst,
+                stury::formats::ini::project_ini_tape,
                 stury::formats::ini::IniOptions {
                     duplicates,
                     max_nodes
                 }
             ),
             F::Dotenv => cst_doc!(
-                stury::formats::dotenv::parse_dotenv_cst_with_options,
-                stury::formats::dotenv::project_dotenv_tape_with_options,
+                stury::formats::dotenv::parse_dotenv_cst,
+                stury::formats::dotenv::project_dotenv_tape,
                 stury::formats::dotenv::DotenvOptions {
                     duplicates,
                     expand: ro.dotenv_expand,
@@ -205,8 +205,8 @@ pub(crate) fn parse_docs_with_dups(
                 }
             ),
             F::Properties => cst_doc!(
-                stury::formats::properties::parse_properties_cst_with_options,
-                stury::formats::properties::project_properties_tape_with_options,
+                stury::formats::properties::parse_properties_cst,
+                stury::formats::properties::project_properties_tape,
                 stury::formats::properties::PropertiesOptions {
                     duplicates,
                     max_nodes
@@ -326,13 +326,10 @@ pub(crate) fn compile_redact_pointers(ptrs: &[String]) -> Vec<Vec<String>> {
         .collect()
 }
 
-#[inline]
-pub(crate) fn pointer_matches(target_ptr: &str, redact_ptr: &str) -> bool {
-    stury::model::pointer::matches_prefix(target_ptr, redact_ptr)
-}
-
 pub(crate) fn any_pointer_matches(target_ptr: &str, redact_ptrs: &[String]) -> bool {
-    redact_ptrs.iter().any(|r| pointer_matches(target_ptr, r))
+    redact_ptrs
+        .iter()
+        .any(|r| stury::model::pointer::matches_prefix(target_ptr, r))
 }
 
 fn redact_walk(val: SV, cur: &mut Vec<String>, ptrs: &[Vec<String>], force: bool) -> SV {
@@ -383,7 +380,7 @@ pub(crate) fn redact_json_record(raw: &[u8], redact_ptrs: &[Vec<String>]) -> Str
     if redact_ptrs.is_empty() {
         return String::from_utf8_lossy(raw).into_owned();
     }
-    fjson::build(raw).map_or_else(
+    fjson::build(raw, fjson::ParseOptions::default()).map_or_else(
         |_| REDACTED.to_owned(),
         |t| compact_json_scalar(&redact_scalar(t.to_scalar(0), redact_ptrs)),
     )
@@ -476,7 +473,7 @@ pub(crate) fn diff_to_merge_patch(old: &DV, new: &DV) -> DV {
 }
 
 /// Applies an RFC 7396 merge patch to `target` in O(n) time without recursion.
-pub(crate) fn apply_merge_patch_value(target: DV, patch: &DV) -> DV {
+fn apply_merge_patch_value(target: DV, patch: &DV) -> DV {
     enum KeySlots {
         One(usize),
         Many(Vec<usize>),
@@ -704,7 +701,10 @@ mod tests {
     use crate::cli::test_util::{TempDir, parse_cli_res};
 
     fn parse_j(s: &str) -> DV {
-        DV::from_tape(&fjson::build(s.as_bytes()).unwrap(), 0)
+        DV::from_tape(
+            &fjson::build(s.as_bytes(), stury::formats::json::ParseOptions::default()).unwrap(),
+            0,
+        )
     }
 
     fn run_parsed(args: &[&str]) -> Result<super::super::RunExit, E> {
@@ -734,7 +734,11 @@ mod tests {
 
     #[test]
     fn dups_policy_and_redact_pointer() {
-        let t = fjson::build(br#"{"a":1,"b":2,"a":3}"#).unwrap();
+        let t = fjson::build(
+            br#"{"a":1,"b":2,"a":3}"#,
+            stury::formats::json::ParseOptions::default(),
+        )
+        .unwrap();
         assert!(check_tape_dups(&t, CliDupsPolicy::Refuse, "test.json").is_err());
         assert!(check_tape_dups(&t, CliDupsPolicy::First, "test.json").is_ok());
         for (pol, want) in [
@@ -757,13 +761,16 @@ mod tests {
             vec!["a/b", "c~d"]
         );
         assert!(
-            pointer_matches("/secret", "/secret")
-                && pointer_matches("/secret/token", "/secret")
-                && !pointer_matches("/secret2", "/secret")
+            stury::model::pointer::matches_prefix("/secret", "/secret")
+                && stury::model::pointer::matches_prefix("/secret/token", "/secret")
+                && !stury::model::pointer::matches_prefix("/secret2", "/secret")
         );
 
-        let t2 =
-            fjson::build(br#"{"user":"ada","auth":{"token":"xyz","pin":1234},"ok":true}"#).unwrap();
+        let t2 = fjson::build(
+            br#"{"user":"ada","auth":{"token":"xyz","pin":1234},"ok":true}"#,
+            stury::formats::json::ParseOptions::default(),
+        )
+        .unwrap();
         let red = redact_scalar(t2.to_scalar(0), &compile_redact_pointers(&["/auth".into()]));
         assert_eq!(
             compact_json_scalar(&red),
@@ -921,7 +928,12 @@ mod tests {
             &DV::from_tape(&tape, 0),
             &parse_j(r#"{"a":"z","drop":null,"added":42}"#),
         );
-        stury::ops::diff::apply_patch_to_session(&mut sess, &cst_ops).unwrap();
+        stury::ops::diff::apply_patch_to_session(
+            &mut sess,
+            &cst_ops,
+            &stury::ops::diff::PatchOptions::default(),
+        )
+        .unwrap();
         let out_str = String::from_utf8(
             sess.commit(stury::ops::edit::EditOptions::default())
                 .unwrap()
@@ -953,7 +965,7 @@ mod tests {
         let out_s = out.to_string_lossy().into_owned();
 
         assert!(
-            run_parsed(&["check", "--dups", "refuse", &dup_s])
+            run_parsed(&["validate", "--dups", "refuse", &dup_s])
                 .unwrap_err()
                 .message
                 .contains("duplicate key 'a'")
@@ -1138,13 +1150,13 @@ mod tests {
             .into_owned();
         assert_eq!(
             run_parsed(&[
-                "check",
+                "validate",
                 "--schema",
                 &em_s,
                 "--format-assert",
                 "--redact",
                 "/email",
-                "--format",
+                "--to",
                 "json",
                 &em_b,
                 "-o",
@@ -1160,7 +1172,7 @@ mod tests {
         );
         assert_eq!(
             run_parsed(&[
-                "check",
+                "validate",
                 "--schema",
                 &em_s,
                 "--no-format",
@@ -1185,9 +1197,9 @@ mod tests {
             .to_string_lossy()
             .into_owned();
         assert_eq!(
-            run_parsed(&["check", "--schema", &ref_s, "--allow-files", &ref_d]).unwrap(),
+            run_parsed(&["validate", "--schema", &ref_s, &ref_d]).unwrap(),
             super::super::RunExit::Code(0)
         );
-        assert!(run_parsed(&["check", "--schema", &ref_s, "--no-file-refs", &ref_d]).is_err());
+        assert!(run_parsed(&["validate", "--schema", &ref_s, "--no-file-refs", &ref_d]).is_err());
     }
 }

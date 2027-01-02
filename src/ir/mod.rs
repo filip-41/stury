@@ -13,10 +13,12 @@ mod expr;
 pub mod nav;
 #[cfg(feature = "query-core")]
 mod plan;
+#[cfg(feature = "query-core")]
+mod tvf_key;
 
 #[cfg(feature = "query-core")]
 pub use bytecode::{
-    ACC_STEP_BACKTRACK, Instr, JqBinOp, JqEmbedSpec, JqExitCode, JqFormatKind, JqProgram, Op,
+    ACC_STEP_BACKTRACK, Instr, JqBinOp, JqExitCode, JqFormatKind, JqProgram, Op, STEP_OPT,
 };
 
 #[cfg(any(feature = "query-core", feature = "query-peg"))]
@@ -84,8 +86,8 @@ pub struct EmbedSpec {
 #[allow(unused_imports)]
 pub(crate) use bytecode::{
     EMBED_HAS_ARG2, FACT_ATTR, HALT_WITH_VALUE, JQ_BUILTIN_NAMES, JqCodeBuilder, JqFuncMeta,
-    STEP_OPT, SqFastCheckSpec, SqFastMsgPart, SqGroupSpec, SqPatternKind, SqPatternSpec,
-    SqPrimType, SqSortDir, SqSpecs, SqStructPat, SqTypeSpec, SqWindowSpec, THROW_STATIC,
+    SqFastCheckSpec, SqFastMsgPart, SqGroupSpec, SqPatternKind, SqPatternSpec, SqPrimType,
+    SqSortDir, SqSpecs, SqStructPat, SqTypeSpec, SqWindowSpec, THROW_STATIC,
 };
 #[cfg(feature = "query-core")]
 pub use expr::{
@@ -104,6 +106,11 @@ pub use plan::{
     OrderKeyCategory, PlanArena, PlanId, PlanNode, PlanOp, RangeJoinSpec, ScanSourceId, SetOpKind,
     SortKey, WindowFrame, WindowOp, WindowSpec, validate_order_key_types,
 };
+#[cfg(feature = "query-core")]
+#[doc(hidden)]
+pub use tvf_key::canonical_tvf_arg_name;
+#[cfg(feature = "query-core")]
+pub use tvf_key::{KNOWN_TABLE_FUNCS, TVF_KEY_PREFIX, canonical_tvf_key, format_tvf_display_name};
 
 /// Evaluation semantics governing boolean logic, null propagation, and division edge cases.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]

@@ -535,25 +535,31 @@ mod cst_ns {
                 return Err(EE::Limit(CstLimitError::NodeLimitExceeded));
             }
             let tag_name = element_tag_name(tree, elem).ok_or(EE::InvalidTarget)?;
-            let mut attrs = extract_element_attrs(tree, elem)?;
+            let mut attrs: Vec<(&[u8], alloc::borrow::Cow<'_, [u8]>)> = Vec::new();
+            if let Some(tag_nid) = XmlElement::tag_node(tree, elem) {
+                for &c in tree.children_of(tag_nid) {
+                    if let Some(attr) = c.as_node().filter(|&n| tree.is_kind(n, SK::XML_ATTR)) {
+                        let an = attr_name_bytes(tree, attr).ok_or(EE::InvalidTarget)?;
+                        let raw = attr_raw_value_bytes(tree, attr).ok_or(EE::InvalidTarget)?;
+                        attrs.push((an, decode_xml_attr(raw)?));
+                    }
+                }
+            }
             if elem == root
                 && let Some((ov_name, ov_val)) = root_override
             {
-                if let Some(pos) = attrs.iter().position(|(n, _)| n.as_slice() == ov_name) {
+                if let Some(pos) = attrs.iter().position(|(n, _)| *n == ov_name) {
                     match ov_val {
-                        Some(v) => attrs[pos].1 = v.to_vec(),
+                        Some(v) => attrs[pos].1 = alloc::borrow::Cow::Borrowed(v),
                         None => {
                             attrs.remove(pos);
                         }
                     }
                 } else if let Some(v) = ov_val {
-                    attrs.push((ov_name.to_vec(), v.to_vec()));
+                    attrs.push((ov_name, alloc::borrow::Cow::Borrowed(v)));
                 }
             }
-            let refs: Vec<(&[u8], &[u8])> = attrs
-                .iter()
-                .map(|(n, v)| (n.as_slice(), v.as_slice()))
-                .collect();
+            let refs: Vec<(&[u8], &[u8])> = attrs.iter().map(|(n, v)| (*n, v.as_ref())).collect();
             ns.push_and_validate_tag(tag_name, &refs)?;
             stack.push(None);
             let mark = stack.len();
@@ -600,8 +606,13 @@ mod cst_ns {
                 Ok(id) => id,
             };
             let (mut declared, mut declared_def) = (Vec::new(), false);
-            let attrs = element_attrs(tree, cur);
-            for &attr in &attrs {
+            let tag_children = XmlElement::tag_node(tree, cur)
+                .map(|t| tree.children_of(t))
+                .unwrap_or(&[]);
+            for c in tag_children {
+                let Some(attr) = c.as_node().filter(|&n| tree.is_kind(n, SK::XML_ATTR)) else {
+                    continue;
+                };
                 if let Some(dp) = attr_name_bytes(tree, attr).and_then(NamespaceTable::xmlns_prefix)
                 {
                     if dp.is_empty() {
@@ -635,7 +646,10 @@ mod cst_ns {
             } else {
                 require(e_pfx);
             }
-            for &attr in &attrs {
+            for c in tag_children {
+                let Some(attr) = c.as_node().filter(|&n| tree.is_kind(n, SK::XML_ATTR)) else {
+                    continue;
+                };
                 if let Some(name) = attr_name_bytes(tree, attr)
                     && NamespaceTable::xmlns_prefix(name).is_none()
                 {

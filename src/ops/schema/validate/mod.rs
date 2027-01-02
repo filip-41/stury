@@ -35,10 +35,11 @@ use crate::formats::json::{self, ParseOptions};
 use crate::host::CancelToken;
 use crate::model::diag::{SqCheckResult, SqFinding, SqLoc, SqSeverity};
 #[cfg(feature = "__columnar")]
-use crate::model::write::write_json_escaped_str;
+use crate::model::write::write_quoted_escaped_str_sink;
 use crate::model::{
     DemandSink, Node, NodeKind as TapeKind, NodeRole as TapeRole, ParseErrorKind, SinkAction,
-    TreeTape, datetime, format_validate, node_flags as tape_flags, pointer, unescape_json_string,
+    TreeTape, datetime, format_validate, node_flags as tape_flags, pointer,
+    unescape_json_string_append,
 };
 
 use super::ir::{
@@ -451,17 +452,6 @@ pub fn validate_json_bytes(
     src: &[u8],
     opts: &ValidateOptions,
     scratch: &mut ValidateScratch,
-) -> ValidationReport {
-    validate_json_node_with_cancel(doc, doc.root, src, opts, scratch, None)
-}
-
-/// Validates raw UTF-8 RFC 8259 JSON bytes against a compiled [`SchemaDoc`] with cooperative cancellation.
-#[must_use]
-pub fn validate_json_bytes_with_cancel(
-    doc: &SchemaDoc,
-    src: &[u8],
-    opts: &ValidateOptions,
-    scratch: &mut ValidateScratch,
     cancel: Option<&dyn CancelToken>,
 ) -> ValidationReport {
     validate_json_node_with_cancel(doc, doc.root, src, opts, scratch, cancel)
@@ -596,17 +586,6 @@ pub fn validate_tape(
     tape: &TreeTape<'_>,
     opts: &ValidateOptions,
     scratch: &mut ValidateScratch,
-) -> ValidationReport {
-    validate_tape_with_cancel(doc, tape, opts, scratch, None)
-}
-
-/// Validates a parsed [`TreeTape`] against a compiled [`SchemaDoc`] with cooperative cancellation.
-#[must_use]
-pub fn validate_tape_with_cancel(
-    doc: &SchemaDoc,
-    tape: &TreeTape<'_>,
-    opts: &ValidateOptions,
-    scratch: &mut ValidateScratch,
     cancel: Option<&dyn CancelToken>,
 ) -> ValidationReport {
     if doc.root.is_none() || doc.nodes.is_empty() {
@@ -638,18 +617,6 @@ pub fn validate_tape_with_cancel(
 #[cfg(feature = "fmt-xml")]
 #[must_use]
 pub fn validate_xml_bytes(
-    doc: &SchemaDoc,
-    src: &[u8],
-    opts: &ValidateOptions,
-    scratch: &mut ValidateScratch,
-) -> ValidationReport {
-    validate_xml_node_with_cancel(doc, doc.root, src, opts, scratch, None)
-}
-
-/// Validates raw UTF-8 XML 1.0 + Namespaces bytes against a compiled XSD 1.0 [`SchemaDoc`] with cooperative cancellation.
-#[cfg(feature = "fmt-xml")]
-#[must_use]
-pub fn validate_xml_bytes_with_cancel(
     doc: &SchemaDoc,
     src: &[u8],
     opts: &ValidateOptions,
@@ -714,24 +681,11 @@ pub(crate) fn validate_xml_node_with_cancel(
     finalize_report(doc, Some(effective), rep)
 }
 
-/// Validates a columnar [`VectorBatch`] with explicit column names mapped onto `doc`'s object schema.
-#[cfg(feature = "__columnar")]
-#[must_use]
-pub fn validate_batch_named(
-    doc: &SchemaDoc,
-    batch: &VectorBatch<'_>,
-    col_names: &[&str],
-    opts: &ValidateOptions,
-    scratch: &mut ValidateScratch,
-) -> ValidationReport {
-    validate_batch_named_with_cancel(doc, batch, col_names, opts, scratch, None)
-}
-
 /// Validates a columnar [`VectorBatch`] with explicit column names mapped onto `doc`'s object
 /// schema, stopping early when `cancel` is triggered.
 #[cfg(feature = "__columnar")]
 #[must_use]
-pub fn validate_batch_named_with_cancel(
+pub fn validate_batch_named(
     doc: &SchemaDoc,
     batch: &VectorBatch<'_>,
     col_names: &[&str],
@@ -847,11 +801,13 @@ fn is_unconstrained_container(doc: &Doc, id: Id, kind: TapeKind) -> bool {
     node_has_fast_flag(doc, id, flag)
 }
 fn decode_raw_str<'a>(raw: &'a [u8], flags: u16, buf: &'a mut Vec<u8>) -> Cow<'a, str> {
-    if (flags & tape_flags::NEEDS_DECODE) != 0 && unescape_json_string(raw, buf).is_ok() {
-        String::from_utf8_lossy(buf)
-    } else {
-        String::from_utf8_lossy(raw)
+    if (flags & tape_flags::NEEDS_DECODE) != 0 {
+        buf.clear();
+        if unescape_json_string_append(raw, buf).is_ok() {
+            return String::from_utf8_lossy(buf);
+        }
     }
+    String::from_utf8_lossy(raw)
 }
 
 #[derive(Clone, Copy)]
@@ -1327,10 +1283,13 @@ impl T1Sink<'_> {
         );
         let obj = &self.doc.obj_specs[obj_idx as usize];
         let (skip, pn_check) = if let Some(cobj) = self.doc.compiled_objs.get(obj_idx as usize) {
-            let key_bytes: &[u8] = if (flags & tape_flags::NEEDS_DECODE) != 0
-                && unescape_json_string(raw, &mut self.scratch.unescape_buf).is_ok()
-            {
-                &self.scratch.unescape_buf
+            let key_bytes: &[u8] = if (flags & tape_flags::NEEDS_DECODE) != 0 {
+                self.scratch.unescape_buf.clear();
+                if unescape_json_string_append(raw, &mut self.scratch.unescape_buf).is_ok() {
+                    &self.scratch.unescape_buf
+                } else {
+                    raw
+                }
             } else {
                 raw
             };
@@ -2012,7 +1971,7 @@ fn validate_json_tier1(
         max_depth: opts.max_depth.max(1),
         ..ParseOptions::default()
     };
-    if let Err(e) = json::parse_with_options(src, &mut sink, po)
+    if let Err(e) = json::parse(src, &mut sink, po)
         && e.kind != ParseErrorKind::SinkAborted
     {
         let off = usize::try_from(e.offset).unwrap_or(usize::MAX);
@@ -2174,12 +2133,18 @@ impl<'a> ParsedScalar<'a> {
             TapeKind::False => ParsedScalarKind::Bool(false),
             TapeKind::Number => ParsedScalarKind::Num(FastJsonNum::parse(raw)),
             TapeKind::String => {
-                if (flags & tape_flags::NEEDS_DECODE) != 0
-                    && unescape_json_string(raw, unesc_buf).is_ok()
-                {
-                    ParsedScalarKind::Str(Cow::Owned(
-                        String::from_utf8_lossy(unesc_buf).into_owned(),
-                    ))
+                if (flags & tape_flags::NEEDS_DECODE) != 0 {
+                    unesc_buf.clear();
+                    if unescape_json_string_append(raw, unesc_buf).is_ok() {
+                        ParsedScalarKind::Str(Cow::Owned(
+                            String::from_utf8_lossy(unesc_buf).into_owned(),
+                        ))
+                    } else {
+                        match core::str::from_utf8(raw) {
+                            Ok(s) => ParsedScalarKind::Str(Cow::Borrowed(s)),
+                            Err(_) => ParsedScalarKind::Str(String::from_utf8_lossy(raw)),
+                        }
+                    }
                 } else {
                     match core::str::from_utf8(raw) {
                         Ok(s) => ParsedScalarKind::Str(Cow::Borrowed(s)),
@@ -2215,10 +2180,13 @@ fn scalar_json_hash(kind: TapeKind, raw: &[u8], flags: u16, buf: &mut Vec<u8>) -
             hash_decimal_parts(m, sc)
         }
         TapeKind::String => {
-            let bytes = if (flags & tape_flags::NEEDS_DECODE) != 0
-                && unescape_json_string(raw, buf).is_ok()
-            {
-                buf.as_slice()
+            let bytes = if (flags & tape_flags::NEEDS_DECODE) != 0 {
+                buf.clear();
+                if unescape_json_string_append(raw, buf).is_ok() {
+                    buf.as_slice()
+                } else {
+                    raw
+                }
             } else {
                 raw
             };
@@ -2267,17 +2235,23 @@ fn scalar_json_eq(
         (TapeKind::String, TapeKind::String) => {
             let ra = src.get(a.lo..a.lo + a.len as usize).unwrap_or(&[]);
             let rb = src.get(b.lo..b.lo + b.len as usize).unwrap_or(&[]);
-            let sa = if (a.flags & tape_flags::NEEDS_DECODE) != 0
-                && unescape_json_string(ra, b1).is_ok()
-            {
-                b1.as_slice()
+            let sa = if (a.flags & tape_flags::NEEDS_DECODE) != 0 {
+                b1.clear();
+                if unescape_json_string_append(ra, b1).is_ok() {
+                    b1.as_slice()
+                } else {
+                    ra
+                }
             } else {
                 ra
             };
-            let sb = if (b.flags & tape_flags::NEEDS_DECODE) != 0
-                && unescape_json_string(rb, b2).is_ok()
-            {
-                b2.as_slice()
+            let sb = if (b.flags & tape_flags::NEEDS_DECODE) != 0 {
+                b2.clear();
+                if unescape_json_string_append(rb, b2).is_ok() {
+                    b2.as_slice()
+                } else {
+                    rb
+                }
             } else {
                 rb
             };
@@ -2561,9 +2535,14 @@ impl ScalarCtx<'_> {
                         }
                     }
                 }
-                let owned_unesc = ((flags & tape_flags::NEEDS_DECODE) != 0
-                    && unescape_json_string(raw, &mut self.sc.unescape_buf).is_ok())
-                .then(|| String::from_utf8_lossy(&self.sc.unescape_buf).into_owned());
+                let owned_unesc = if (flags & tape_flags::NEEDS_DECODE) != 0 {
+                    self.sc.unescape_buf.clear();
+                    unescape_json_string_append(raw, &mut self.sc.unescape_buf)
+                        .ok()
+                        .map(|()| String::from_utf8_lossy(&self.sc.unescape_buf).into_owned())
+                } else {
+                    None
+                };
                 let raw_str = match owned_unesc {
                     Some(ref o) => Cow::Borrowed(o.as_str()),
                     None => String::from_utf8_lossy(raw),
@@ -4743,7 +4722,7 @@ impl BatchCtx<'_> {
             return;
         }
         let so = self.diag.sub_opts(self.opts, Some(self.stats.steps));
-        let rep = validate_json_bytes_with_cancel(self.doc, raw, &so, sc, self.cancel);
+        let rep = validate_json_bytes(self.doc, raw, &so, sc, self.cancel);
         self.account_rep(&rep);
         self.diag.merge(rep, Some((row, None)));
     }
@@ -5525,7 +5504,7 @@ fn validate_batch_impl(
                 if buf.len() > 1 {
                     buf.push(b',');
                 }
-                write_json_escaped_str(cn.as_bytes(), false, &mut buf);
+                write_quoted_escaped_str_sink(cn.as_bytes(), b'"', false, &mut buf);
                 buf.push(b':');
                 BatchCtx::row_json(col, row, &mut buf);
             }
@@ -5850,15 +5829,20 @@ impl<'a> SqlChkParser<'a> {
             false
         }
     }
-    fn parse_or(&mut self) -> Option<SqlChkVal> {
+    fn with_depth<T>(&mut self, f: impl FnOnce(&mut Self) -> Option<T>) -> Option<T> {
         if self.depth >= MAX_SQL_CHK_DEPTH {
             return None;
         }
         self.depth += 1;
-        let res = (|| {
-            let mut lhs = self.parse_and()?;
-            while self.eat_kw("OR") {
-                let rhs = self.parse_and()?;
+        let res = f(self);
+        self.depth -= 1;
+        res
+    }
+    fn parse_or(&mut self) -> Option<SqlChkVal> {
+        self.with_depth(|s| {
+            let mut lhs = s.parse_and()?;
+            while s.eat_kw("OR") {
+                let rhs = s.parse_and()?;
                 lhs = match (lhs, rhs) {
                     (SqlChkVal::Bool(true), _) | (_, SqlChkVal::Bool(true)) => {
                         SqlChkVal::Bool(true)
@@ -5868,9 +5852,7 @@ impl<'a> SqlChkParser<'a> {
                 };
             }
             Some(lhs)
-        })();
-        self.depth -= 1;
-        res
+        })
     }
     fn parse_and(&mut self) -> Option<SqlChkVal> {
         let mut lhs = self.parse_not()?;
@@ -5889,10 +5871,8 @@ impl<'a> SqlChkParser<'a> {
             return None;
         }
         if self.eat_kw("NOT") {
-            self.depth += 1;
-            let inner = self.parse_not();
-            self.depth -= 1;
-            return Some(match inner? {
+            let inner = self.with_depth(Self::parse_not)?;
+            return Some(match inner {
                 SqlChkVal::Bool(b) => SqlChkVal::Bool(!b),
                 SqlChkVal::Null => SqlChkVal::Null,
                 _ => return None,
@@ -6021,40 +6001,7 @@ impl<'a> SqlChkParser<'a> {
         let rhs = self.parse_bitor()?;
         Self::eval_cmp_vals(op, &lhs, &rhs)
     }
-    fn eval_cmp_vals(op: &str, lhs: &SqlChkVal, rhs: &SqlChkVal) -> Option<SqlChkVal> {
-        let res = match (lhs, rhs) {
-            (SqlChkVal::Null, _) | (_, SqlChkVal::Null) => return Some(SqlChkVal::Null),
-            (SqlChkVal::Int(a), SqlChkVal::Int(b)) => match op {
-                "=" => a == b,
-                "!=" => a != b,
-                "<" => a < b,
-                "<=" => a <= b,
-                ">" => a > b,
-                ">=" => a >= b,
-                _ => return None,
-            },
-            (SqlChkVal::Float(a), SqlChkVal::Float(b)) => Self::cmp_f64(op, *a, *b)?,
-            (SqlChkVal::Int(a), SqlChkVal::Float(b)) => Self::cmp_f64(op, *a as f64, *b)?,
-            (SqlChkVal::Float(a), SqlChkVal::Int(b)) => Self::cmp_f64(op, *a, *b as f64)?,
-            (SqlChkVal::Str(a), SqlChkVal::Str(b)) => match op {
-                "=" => a == b,
-                "!=" => a != b,
-                "<" => a < b,
-                "<=" => a <= b,
-                ">" => a > b,
-                ">=" => a >= b,
-                _ => return None,
-            },
-            (SqlChkVal::Bool(a), SqlChkVal::Bool(b)) => match op {
-                "=" => a == b,
-                "!=" => a != b,
-                _ => return None,
-            },
-            _ => return None,
-        };
-        Some(SqlChkVal::Bool(res))
-    }
-    fn cmp_f64(op: &str, a: f64, b: f64) -> Option<bool> {
+    fn apply_ord_op<T: PartialOrd>(op: &str, a: &T, b: &T) -> Option<bool> {
         Some(match op {
             "=" => a == b,
             "!=" => a != b,
@@ -6065,48 +6012,59 @@ impl<'a> SqlChkParser<'a> {
             _ => return None,
         })
     }
-    fn parse_bitor(&mut self) -> Option<SqlChkVal> {
-        let mut lhs = self.parse_bitxor()?;
-        loop {
-            self.ws();
-            // Do not consume `||` string concatenation here.
-            if self.s.get(self.i) == Some(&b'|') && self.s.get(self.i + 1) != Some(&b'|') {
-                self.i += 1;
-            } else {
-                break;
+    fn eval_cmp_vals(op: &str, lhs: &SqlChkVal, rhs: &SqlChkVal) -> Option<SqlChkVal> {
+        let res = match (lhs, rhs) {
+            (SqlChkVal::Null, _) | (_, SqlChkVal::Null) => return Some(SqlChkVal::Null),
+            (SqlChkVal::Int(a), SqlChkVal::Int(b)) => Self::apply_ord_op(op, a, b)?,
+            (SqlChkVal::Float(a), SqlChkVal::Float(b)) => Self::apply_ord_op(op, a, b)?,
+            (SqlChkVal::Int(a), SqlChkVal::Float(b)) => Self::apply_ord_op(op, &(*a as f64), b)?,
+            (SqlChkVal::Float(a), SqlChkVal::Int(b)) => Self::apply_ord_op(op, a, &(*b as f64))?,
+            (SqlChkVal::Str(a), SqlChkVal::Str(b)) => Self::apply_ord_op(op, a, b)?,
+            (SqlChkVal::Bool(a), SqlChkVal::Bool(b)) if matches!(op, "=" | "!=") => {
+                Self::apply_ord_op(op, a, b)?
             }
-            let rhs = self.parse_bitxor()?;
+            _ => return None,
+        };
+        Some(SqlChkVal::Bool(res))
+    }
+    fn parse_bitwise_bin(
+        &mut self,
+        mut next: impl FnMut(&mut Self) -> Option<SqlChkVal>,
+        mut eat: impl FnMut(&mut Self) -> bool,
+        op: impl Fn(i128, i128) -> i128,
+    ) -> Option<SqlChkVal> {
+        let mut lhs = next(self)?;
+        while eat(self) {
+            let rhs = next(self)?;
             lhs = match (lhs, rhs) {
                 (SqlChkVal::Null, _) | (_, SqlChkVal::Null) => SqlChkVal::Null,
-                (SqlChkVal::Int(a), SqlChkVal::Int(b)) => SqlChkVal::Int(a | b),
+                (SqlChkVal::Int(a), SqlChkVal::Int(b)) => SqlChkVal::Int(op(a, b)),
                 _ => return None,
             };
         }
         Some(lhs)
+    }
+    fn parse_bitor(&mut self) -> Option<SqlChkVal> {
+        self.parse_bitwise_bin(
+            Self::parse_bitxor,
+            |s| {
+                s.ws();
+                // Do not consume `||` string concatenation here.
+                if s.s.get(s.i) == Some(&b'|') && s.s.get(s.i + 1) != Some(&b'|') {
+                    s.i += 1;
+                    true
+                } else {
+                    false
+                }
+            },
+            |a, b| a | b,
+        )
     }
     fn parse_bitxor(&mut self) -> Option<SqlChkVal> {
-        let mut lhs = self.parse_bitand()?;
-        while self.eat_op(b"^") {
-            let rhs = self.parse_bitand()?;
-            lhs = match (lhs, rhs) {
-                (SqlChkVal::Null, _) | (_, SqlChkVal::Null) => SqlChkVal::Null,
-                (SqlChkVal::Int(a), SqlChkVal::Int(b)) => SqlChkVal::Int(a ^ b),
-                _ => return None,
-            };
-        }
-        Some(lhs)
+        self.parse_bitwise_bin(Self::parse_bitand, |s| s.eat_op(b"^"), |a, b| a ^ b)
     }
     fn parse_bitand(&mut self) -> Option<SqlChkVal> {
-        let mut lhs = self.parse_shift()?;
-        while self.eat_op(b"&") {
-            let rhs = self.parse_shift()?;
-            lhs = match (lhs, rhs) {
-                (SqlChkVal::Null, _) | (_, SqlChkVal::Null) => SqlChkVal::Null,
-                (SqlChkVal::Int(a), SqlChkVal::Int(b)) => SqlChkVal::Int(a & b),
-                _ => return None,
-            };
-        }
-        Some(lhs)
+        self.parse_bitwise_bin(Self::parse_shift, |s| s.eat_op(b"&"), |a, b| a & b)
     }
     fn parse_shift(&mut self) -> Option<SqlChkVal> {
         let mut lhs = self.parse_add()?;
@@ -6240,10 +6198,7 @@ impl<'a> SqlChkParser<'a> {
             return Some(v);
         }
         if self.eat_op(b"-") {
-            self.depth += 1;
-            let inner = self.parse_atom();
-            self.depth -= 1;
-            return match inner? {
+            return match self.with_depth(Self::parse_atom)? {
                 SqlChkVal::Int(n) => Some(SqlChkVal::Int(n.checked_neg()?)),
                 SqlChkVal::Float(n) => Some(SqlChkVal::Float(-n)),
                 SqlChkVal::Null => Some(SqlChkVal::Null),
@@ -6251,19 +6206,13 @@ impl<'a> SqlChkParser<'a> {
             };
         }
         if self.eat_op(b"+") {
-            self.depth += 1;
-            let inner = self.parse_atom();
-            self.depth -= 1;
-            return match inner? {
+            return match self.with_depth(Self::parse_atom)? {
                 v @ (SqlChkVal::Int(_) | SqlChkVal::Float(_) | SqlChkVal::Null) => Some(v),
                 _ => None,
             };
         }
         if self.eat_op(b"~") {
-            self.depth += 1;
-            let inner = self.parse_atom();
-            self.depth -= 1;
-            return match inner? {
+            return match self.with_depth(Self::parse_atom)? {
                 SqlChkVal::Int(n) => Some(SqlChkVal::Int(!n)),
                 SqlChkVal::Null => Some(SqlChkVal::Null),
                 _ => None,
@@ -6401,44 +6350,37 @@ impl<'a> SqlChkParser<'a> {
         Some(ty)
     }
     fn parse_cast_call(&mut self, try_cast: bool) -> Option<SqlChkVal> {
-        if self.depth >= MAX_SQL_CHK_DEPTH || !self.eat_op(b"(") {
+        if !self.eat_op(b"(") {
             return None;
         }
-        self.depth += 1;
-        let res = (|| {
-            let val = self.parse_or()?;
-            if !self.eat_kw("AS") {
+        self.with_depth(|s| {
+            let val = s.parse_or()?;
+            if !s.eat_kw("AS") {
                 return None;
             }
-            let ty_name = self.parse_sql_type_name()?;
-            if !self.eat_op(b")") {
+            let ty_name = s.parse_sql_type_name()?;
+            if !s.eat_op(b")") {
                 return None;
             }
             eval_sql_chk_cast(&val, &ty_name, try_cast)
-        })();
-        self.depth -= 1;
-        res
+        })
     }
     fn parse_case(&mut self) -> Option<SqlChkVal> {
-        if self.depth >= MAX_SQL_CHK_DEPTH {
-            return None;
-        }
-        self.depth += 1;
-        let res = (|| {
-            let save = self.i;
-            let operand = if self.eat_kw("WHEN") {
-                self.i = save;
+        self.with_depth(|s| {
+            let save = s.i;
+            let operand = if s.eat_kw("WHEN") {
+                s.i = save;
                 None
             } else {
-                Some(self.parse_or()?)
+                Some(s.parse_or()?)
             };
             let mut result: Option<SqlChkVal> = None;
-            while self.eat_kw("WHEN") {
-                let cond_or_val = self.parse_or()?;
-                if !self.eat_kw("THEN") {
+            while s.eat_kw("WHEN") {
+                let cond_or_val = s.parse_or()?;
+                if !s.eat_kw("THEN") {
                     return None;
                 }
-                let then_val = self.parse_or()?;
+                let then_val = s.parse_or()?;
                 if result.is_none() {
                     let matched = match &operand {
                         Some(op) => matches!(
@@ -6452,42 +6394,37 @@ impl<'a> SqlChkParser<'a> {
                     }
                 }
             }
-            let else_val = if self.eat_kw("ELSE") {
-                self.parse_or()?
+            let else_val = if s.eat_kw("ELSE") {
+                s.parse_or()?
             } else {
                 SqlChkVal::Null
             };
-            if !self.eat_kw("END") {
+            if !s.eat_kw("END") {
                 return None;
             }
             Some(result.unwrap_or(else_val))
-        })();
-        self.depth -= 1;
-        res
+        })
     }
     fn parse_fn_call(&mut self, name: &str) -> Option<SqlChkVal> {
-        if self.depth >= MAX_SQL_CHK_DEPTH || !self.eat_op(b"(") {
+        if !self.eat_op(b"(") {
             return None;
         }
-        self.depth += 1;
-        let args = (|| {
+        let args = self.with_depth(|s| {
             let mut out = Vec::new();
-            if !self.eat_op(b")") {
+            if !s.eat_op(b")") {
                 loop {
-                    out.push(self.parse_or()?);
-                    if self.eat_op(b",") {
+                    out.push(s.parse_or()?);
+                    if s.eat_op(b",") {
                         continue;
                     }
-                    if !self.eat_op(b")") {
+                    if !s.eat_op(b")") {
                         return None;
                     }
                     break;
                 }
             }
             Some(out)
-        })();
-        self.depth -= 1;
-        let args = args?;
+        })?;
         eval_sql_chk_fn(name, &args)
     }
 }
@@ -6756,57 +6693,9 @@ fn sql_chk_substr(s: &str, pos: i128, len: Option<i128>) -> String {
     chars[st..end].iter().collect()
 }
 
+#[inline]
 fn sql_chk_like(text: &str, pat: &str, escape: Option<char>, ci: bool) -> bool {
-    let t: Vec<char> = if ci {
-        text.to_lowercase().chars().collect()
-    } else {
-        text.chars().collect()
-    };
-    let p_src: Vec<char> = if ci {
-        pat.to_lowercase().chars().collect()
-    } else {
-        pat.chars().collect()
-    };
-    let escape = escape.map(|c| {
-        if ci {
-            c.to_lowercase().next().unwrap_or(c)
-        } else {
-            c
-        }
-    });
-    let mut p: Vec<(bool, char)> = Vec::with_capacity(p_src.len());
-    let mut i = 0;
-    while i < p_src.len() {
-        if escape == Some(p_src[i]) && i + 1 < p_src.len() {
-            p.push((true, p_src[i + 1]));
-            i += 2;
-        } else {
-            p.push((false, p_src[i]));
-            i += 1;
-        }
-    }
-    let (mut ti, mut pi) = (0usize, 0usize);
-    let (mut star_pi, mut star_ti) = (None::<usize>, 0usize);
-    while ti < t.len() {
-        if pi < p.len() && !p[pi].0 && p[pi].1 == '%' {
-            star_pi = Some(pi);
-            pi += 1;
-            star_ti = ti;
-        } else if pi < p.len() && ((!p[pi].0 && p[pi].1 == '_') || p[pi].1 == t[ti]) {
-            pi += 1;
-            ti += 1;
-        } else if let Some(sp) = star_pi {
-            star_ti += 1;
-            ti = star_ti;
-            pi = sp + 1;
-        } else {
-            return false;
-        }
-    }
-    while pi < p.len() && !p[pi].0 && p[pi].1 == '%' {
-        pi += 1;
-    }
-    pi == p.len()
+    crate::model::glob::match_like(text, pat, escape, ci)
 }
 
 fn eval_sql_check_with(expr: &str, lookup: &dyn Fn(&str) -> Option<SqlChkVal>) -> Option<bool> {

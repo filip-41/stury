@@ -436,7 +436,7 @@ fn is_arrow_obj(obj: &Bound<'_, PyAny>) -> bool {
         || obj.hasattr("__arrow_c_array__").unwrap_or(false)
 }
 
-/// Extracted owned Arrow table components shared across `outline`, `write`, `query_arrow`,
+/// Extracted owned Arrow table components shared across `outline`, `query_arrow`,
 /// and `_validate_many` (`source_to_table_source` uses `ArrowStreamTableSource` directly).
 pub(crate) struct ExtractedTableParts {
     pub names: Arc<[String]>,
@@ -944,18 +944,6 @@ macro_rules! impl_arrow_tabular_methods {
                     refuse_facts,
                 )
             }
-            #[pyo3(signature = (expr, lang="sql"))]
-            fn query_arrow(&self, py: Python<'_>, expr: &str, lang: &str) -> PyResult<RecordBatchStream> {
-                query_batches_arrow(
-                    py,
-                    Arc::clone(&self.names),
-                    Arc::clone(&self.schema),
-                    self.batches_arc(),
-                    Arc::clone(&self.tz_table),
-                    expr,
-                    lang,
-                )
-            }
             $($extra)*
         }
     };
@@ -1088,12 +1076,6 @@ impl_arrow_tabular_methods!(Table, {
         )?
         .into_any()
         .unbind())
-    }
-    #[pyo3(signature = (expr, lang="sql"))]
-    fn query(&self, py: Python<'_>, expr: &str, lang: &str) -> PyResult<Py<PyAny>> {
-        self.query_arrow(py, expr, lang)?
-            .read_all(py)?
-            .to_pylist(py)
     }
 });
 
@@ -1395,9 +1377,6 @@ impl RecordBatchStream {
         ))
     }
 
-    fn cancel(&self, py: Python<'_>) {
-        self.cancel_and_close(py);
-    }
     fn close(&self, py: Python<'_>) {
         self.cancel_and_close(py);
     }

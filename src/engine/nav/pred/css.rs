@@ -92,11 +92,11 @@ pub(crate) fn is_html_ci_attr(name: &[u8]) -> bool {
     if !(3..=14).contains(&len) || (HTML_CI_ATTR_MASK & (1u64 << html_ci_hash6(name))) == 0 {
         return false;
     }
-    let mut lower = [0u8; 14];
-    for (dst, &b) in lower[..len].iter_mut().zip(name) {
-        *dst = b.to_ascii_lowercase();
-    }
-    HTML_CI_ATTRS.binary_search(&&lower[..len]).is_ok()
+    let mut buf = [0u8; 14];
+    let Some(lower) = crate::model::lower_ascii_into(name, &mut buf) else {
+        return false;
+    };
+    HTML_CI_ATTRS.binary_search(&lower).is_ok()
 }
 
 pub(crate) fn eval_simple_attr(
@@ -292,37 +292,35 @@ pub(crate) fn eval_css_pseudo(
             }
             Ok(is_element_disabled(ctx, handle)? == matches!(pseudo, CssPseudo::Disabled))
         }
-        CssPseudo::Contains(sub) => {
+        CssPseudo::Contains(sub)
+        | CssPseudo::IContains(sub)
+        | CssPseudo::DirectContains(sub)
+        | CssPseudo::DirectIContains(sub) => {
             ctx.css_text_buf.clear();
-            ctx.idx
-                .element_view(handle)
-                .collect_text(&mut ctx.css_text_buf);
-            Ok(ctx.css_text_buf.contains(sub.as_str()))
-        }
-        CssPseudo::IContains(sub) => {
-            ctx.css_text_buf.clear();
-            ctx.idx
-                .element_view(handle)
-                .collect_text(&mut ctx.css_text_buf);
-            Ok(contains_ci(&ctx.css_text_buf, sub))
-        }
-        CssPseudo::DirectContains(sub) => {
-            ctx.css_text_buf.clear();
-            super::super::index::collect_direct_text_skip_sections(
-                ctx.idx.tape(),
-                handle,
-                &mut ctx.css_text_buf,
+            let direct = matches!(
+                pseudo,
+                CssPseudo::DirectContains(_) | CssPseudo::DirectIContains(_)
             );
-            Ok(ctx.css_text_buf.contains(sub.as_str()))
-        }
-        CssPseudo::DirectIContains(sub) => {
-            ctx.css_text_buf.clear();
-            super::super::index::collect_direct_text_skip_sections(
-                ctx.idx.tape(),
-                handle,
-                &mut ctx.css_text_buf,
+            let ci = matches!(
+                pseudo,
+                CssPseudo::IContains(_) | CssPseudo::DirectIContains(_)
             );
-            Ok(contains_ci(&ctx.css_text_buf, sub))
+            if direct {
+                super::super::index::collect_direct_text_skip_sections(
+                    ctx.idx.tape(),
+                    handle,
+                    &mut ctx.css_text_buf,
+                );
+            } else {
+                ctx.idx
+                    .element_view(handle)
+                    .collect_text(&mut ctx.css_text_buf);
+            }
+            Ok(if ci {
+                contains_ci(&ctx.css_text_buf, sub)
+            } else {
+                ctx.css_text_buf.contains(sub.as_str())
+            })
         }
         CssPseudo::Matches {
             pattern,
@@ -382,25 +380,33 @@ fn eval_css_regex(
     dot_all: bool,
     multiline: bool,
 ) -> Result<bool, NavError> {
+    let run_css_vm = |ctx: &mut EvalCtx<'_, '_, '_>,
+                      vm: &regex_automata::nfa::thompson::pikevm::PikeVM,
+                      should_reset: bool,
+                      text: &str| {
+        let mut created = false;
+        let cache = ctx.css_regex_scratch.get_or_insert_with(|| {
+            created = true;
+            vm.create_cache()
+        });
+        if !created && should_reset {
+            cache.reset(vm);
+        }
+        vm.is_match(cache, text)
+    };
     let flags = u8::from(case_insensitive) | (u8::from(dot_all) << 1) | (u8::from(multiline) << 2);
     if let Some(idx) = ctx
         .css_regex_cache
         .iter()
         .position(|(p, f, _)| *f == flags && p == pattern)
     {
-        let Some(vm) = ctx.css_regex_cache[idx].2.as_ref() else {
+        if ctx.css_regex_cache[idx].2.is_none() {
             return Err(NavError::TypeError("invalid regex in :matches()"));
-        };
-        let mut created = false;
-        let cache = ctx.css_regex_scratch.get_or_insert_with(|| {
-            created = true;
-            vm.create_cache()
-        });
-        if !created && ctx.css_regex_last_idx != Some(idx) {
-            cache.reset(vm);
         }
+        let vm = ctx.css_regex_cache[idx].2.as_ref().unwrap().clone();
+        let should_reset = ctx.css_regex_last_idx != Some(idx);
         ctx.css_regex_last_idx = Some(idx);
-        return Ok(vm.is_match(cache, text));
+        return Ok(run_css_vm(ctx, &vm, should_reset, text));
     }
     let Some(vm) = compile_css_regex(pattern, case_insensitive, dot_all, multiline) else {
         if ctx.css_regex_cache.len() < MAX_CSS_REGEX_CACHE {
@@ -409,15 +415,7 @@ fn eval_css_regex(
         }
         return Err(NavError::TypeError("invalid regex in :matches()"));
     };
-    let mut created = false;
-    let cache = ctx.css_regex_scratch.get_or_insert_with(|| {
-        created = true;
-        vm.create_cache()
-    });
-    if !created {
-        cache.reset(&vm);
-    }
-    let matched = vm.is_match(cache, text);
+    let matched = run_css_vm(ctx, &vm, true, text);
     if ctx.css_regex_cache.len() < MAX_CSS_REGEX_CACHE {
         let idx = ctx.css_regex_cache.len();
         ctx.css_regex_cache

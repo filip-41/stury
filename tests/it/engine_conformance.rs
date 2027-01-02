@@ -26,7 +26,7 @@ use stury::engine::{BatchSliceSource, EngineConfig, PipelineGraph, Sink};
 use stury::formats::csv::{CsvOptions, CsvSchema, CsvSource, sniff_csv};
 use stury::formats::parquet::{ParquetMorselSource, ParquetReadOptions, ParquetSource};
 use stury::host::{
-    Executor, FileReadAt, InlineExecutor, MonotonicClock, NeverCancel, ReadAt, ThreadPoolExecutor,
+    Executor, FileReadAt, InlineExecutor, NeverCancel, ReadAt, SystemClock, ThreadPoolExecutor,
 };
 use stury::ir::{
     AggOp, AggregateSpec, BinaryOp, ColId, EvalDialect, ExprArena, ExprId, FrameBound, FrameKind,
@@ -96,10 +96,22 @@ fn exec_parquet(
     path: &std::path::Path,
     pushed: Vec<ScanPredicate>,
     exec: &dyn Executor,
-    clock: &MonotonicClock,
+    clock: &SystemClock,
 ) -> (Vec<OwnedBatch>, stury::engine::QueryProfile) {
     let reader: Arc<dyn ReadAt> = Arc::new(FileReadAt::open(path).unwrap());
-    let src = ParquetMorselSource::new(ParquetSource::new(reader, None, pushed, None).unwrap());
+    let src = ParquetMorselSource::new(
+        ParquetSource::new(
+            reader,
+            None,
+            stury::formats::parquet::ParquetReadOptions {
+                projection: None,
+                predicates: pushed,
+                budget: None,
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+    );
     pipe.execute(&src, exec, &NeverCancel, clock).unwrap()
 }
 
@@ -110,7 +122,7 @@ fn exec_csv(
     chunk_size: Option<usize>,
     pushed: Vec<ScanPredicate>,
     exec: &dyn Executor,
-    clock: &MonotonicClock,
+    clock: &SystemClock,
 ) -> Vec<OwnedBatch> {
     let mut opts = CsvOptions::default();
     if let Some(cs) = chunk_size {
@@ -137,7 +149,7 @@ fn run_pq_and_csv_1t_4t(
     csv: Option<(&[u8], &CsvSchema, Option<usize>)>,
     pushed: &[ScanPredicate],
     pool4: &ThreadPoolExecutor,
-    clock: &MonotonicClock,
+    clock: &SystemClock,
     mut check: impl FnMut(&str, Vec<OwnedBatch>, Option<stury::engine::QueryProfile>),
 ) {
     for (suffix, exec) in [
@@ -171,15 +183,15 @@ fn assert_1t_4t_batch_slice_parity(
     schema: &[LogicalType],
     batches: &[OwnedBatch],
     pool4: &ThreadPoolExecutor,
-    clock: &MonotonicClock,
+    clock: &SystemClock,
     sort_rows: bool,
     label: &str,
 ) -> Vec<Vec<ScalarValue>> {
-    let s1 = BatchSliceSource::new(schema.to_vec(), batches);
+    let s1 = BatchSliceSource::new(batches, Some(schema.to_vec()));
     let (o1, _) = pipe
         .execute(&s1, &InlineExecutor, &NeverCancel, clock)
         .unwrap();
-    let s4 = BatchSliceSource::new(schema.to_vec(), batches);
+    let s4 = BatchSliceSource::new(batches, Some(schema.to_vec()));
     let (o4, _) = pipe.execute(&s4, pool4, &NeverCancel, clock).unwrap();
     let (r1, r4) = if sort_rows {
         (collect_rows_sorted(&o1), collect_rows_sorted(&o4))
@@ -248,7 +260,7 @@ fn q1_filtered_ungrouped_agg_csv_and_parquet_matches_duckdb() {
         pipe = pipe.with_filter_arena(Arc::new(arena), f);
     }
 
-    let clock = MonotonicClock::new();
+    let clock = SystemClock::new();
     let pool4 = ThreadPoolExecutor::new(4);
     let csv_bytes = std::fs::read(csv_tmp.path()).unwrap();
     let csv_schema = sniff_csv(&csv_bytes, &CsvOptions::default()).unwrap();
@@ -358,7 +370,7 @@ fn q2_low_cardinality_group_by_nulls_and_string_view_csv_and_parquet() {
         grouping_sets: Vec::new(),
     };
     let pipe = PipelineGraph::new().with_sink(Sink::HashAggregate(spec));
-    let clock = MonotonicClock::new();
+    let clock = SystemClock::new();
     let pool4 = ThreadPoolExecutor::new(4);
     let csv_bytes = std::fs::read(csv_tmp.path()).unwrap();
     let csv_schema = sniff_csv(&csv_bytes, &CsvOptions::default()).unwrap();
@@ -496,7 +508,7 @@ fn q3_high_cardinality_partitioned_int64_and_string_view_csv_and_parquet() {
 
     let pipe_int = PipelineGraph::new().with_sink(Sink::HashAggregate(spec_int));
     let pipe_str = PipelineGraph::new().with_sink(Sink::HashAggregate(spec_str));
-    let clock = MonotonicClock::new();
+    let clock = SystemClock::new();
     let pool4 = ThreadPoolExecutor::new(4);
     let csv_bytes = std::fs::read(csv_tmp.path()).unwrap();
     let csv_schema = sniff_csv(&csv_bytes, &CsvOptions::default()).unwrap();
@@ -670,7 +682,7 @@ fn q4_sliding_window_rows_range_and_single_partition_parallel_parity() {
     );
 
     let pipe_rows = PipelineGraph::new().with_sink(Sink::Window(spec_rows));
-    let clock = MonotonicClock::new();
+    let clock = SystemClock::new();
     let pool4 = ThreadPoolExecutor::new(4);
     let csv_bytes = std::fs::read(csv_tmp.path()).unwrap();
     let csv_schema = sniff_csv(&csv_bytes, &CsvOptions::default()).unwrap();
@@ -959,7 +971,7 @@ fn q5_parquet_page_index_pushdown_residual_filter_and_topk() {
         pipe = pipe.with_filter_arena(Arc::new(arena), f);
     }
 
-    let clock = MonotonicClock::new();
+    let clock = SystemClock::new();
     let pool4 = ThreadPoolExecutor::new(4);
 
     for (label, exec) in [
@@ -967,8 +979,9 @@ fn q5_parquet_page_index_pushdown_residual_filter_and_topk() {
         ("q5-4t", &pool4 as &dyn Executor),
     ] {
         let reader: Arc<dyn ReadAt> = Arc::new(FileReadAt::open(pq_tmp.path()).unwrap());
-        let pq_src = ParquetSource::with_options(
+        let pq_src = ParquetSource::new(
             reader,
+            None,
             ParquetReadOptions {
                 projection: None,
                 predicates: pushed.clone(),
@@ -1019,8 +1032,12 @@ fn shared_budget_pool_between_parquet_source_and_hash_aggregate() {
     let pq_src = ParquetSource::new(
         Arc::clone(&reader),
         None,
-        Vec::new(),
-        Some(Arc::clone(&pool) as Arc<dyn BudgetAccount>),
+        stury::formats::parquet::ParquetReadOptions {
+            projection: None,
+            predicates: Vec::new(),
+            budget: Some(Arc::clone(&pool) as Arc<dyn BudgetAccount>),
+            ..Default::default()
+        },
     )
     .unwrap();
     let schema = pq_src.logical_schema();
@@ -1073,8 +1090,12 @@ fn shared_budget_pool_between_parquet_source_and_hash_aggregate() {
     let pq_tiny = ParquetSource::new(
         reader,
         None,
-        Vec::new(),
-        Some(Arc::clone(&tiny) as Arc<dyn BudgetAccount>),
+        stury::formats::parquet::ParquetReadOptions {
+            projection: None,
+            predicates: Vec::new(),
+            budget: Some(Arc::clone(&tiny) as Arc<dyn BudgetAccount>),
+            ..Default::default()
+        },
     )
     .unwrap();
     let mut tiny_st = pq_tiny.new_worker_state();
@@ -1156,7 +1177,7 @@ fn pure_rust_csv_read_at_filtered_ungrouped_agg_1t_vs_4t() {
         chunk_size: 8192,
         ..CsvOptions::default()
     };
-    let clock = MonotonicClock::new();
+    let clock = SystemClock::new();
     let pool4 = ThreadPoolExecutor::new(4);
 
     let run = |exec: &dyn Executor| {
@@ -1253,7 +1274,7 @@ fn pure_rust_batch_slice_group_by_low_and_high_card_1t_vs_4t() {
         if !arena.is_empty()
             && let ColumnData::StringView { buffers, .. } = &mut b.columns[2].data
         {
-            let _ = buffers.push(BufferBacking::from_vec(arena));
+            let _ = buffers.push(BufferBacking::from_vec(arena, None).unwrap());
         }
         b.raw_len = len;
         b.batch_seq = batches.len() as u64;
@@ -1261,7 +1282,7 @@ fn pure_rust_batch_slice_group_by_low_and_high_card_1t_vs_4t() {
     }
 
     let pool4 = ThreadPoolExecutor::new(4);
-    let clock = MonotonicClock::new();
+    let clock = SystemClock::new();
 
     for (label, group_by, expected_groups) in [
         ("low_card_nullable", vec![0], 6usize),
@@ -1284,7 +1305,7 @@ fn pure_rust_batch_slice_windows_rows_range_and_single_partition_parallel() {
     use stury::model::columnar::{ColumnData, VectorBatch};
 
     let pool4 = ThreadPoolExecutor::new(4);
-    let clock = MonotonicClock::new();
+    let clock = SystemClock::new();
 
     // 1. Multi-partition ROWS + RANGE parity (1t vs 4t).
     let schema = vec![LogicalType::Int64, LogicalType::Int64, LogicalType::Float64];
@@ -1401,8 +1422,12 @@ fn pure_rust_parquet_page_index_topk_and_shared_budget_pool() {
     let pq = ParquetSource::new(
         reader,
         None,
-        pushed,
-        Some(Arc::clone(&budget) as Arc<dyn BudgetAccount>),
+        stury::formats::parquet::ParquetReadOptions {
+            projection: None,
+            predicates: pushed,
+            budget: Some(Arc::clone(&budget) as Arc<dyn BudgetAccount>),
+            ..Default::default()
+        },
     )
     .unwrap();
     assert_eq!(pq.stats().pages_total, 100);
@@ -1414,7 +1439,7 @@ fn pure_rust_parquet_page_index_topk_and_shared_budget_pool() {
         limit: 25,
     });
     let pool4 = ThreadPoolExecutor::new(4);
-    let clock = MonotonicClock::new();
+    let clock = SystemClock::new();
     let (top_batches, _) = pipe
         .execute(&ParquetMorselSource::new(pq), &pool4, &NeverCancel, &clock)
         .unwrap();
@@ -1435,7 +1460,17 @@ fn pure_rust_parquet_page_index_topk_and_shared_budget_pool() {
 
     // 2. Verify `Sink::Sort` respects `EngineConfig::memory_limit` via shared `BudgetPool`.
     let reader2: Arc<dyn ReadAt> = Arc::new(OwnedReadAt::from_vec(bytes));
-    let pq2 = ParquetSource::new(reader2, None, Vec::new(), None).unwrap();
+    let pq2 = ParquetSource::new(
+        reader2,
+        None,
+        stury::formats::parquet::ParquetReadOptions {
+            projection: None,
+            predicates: Vec::new(),
+            budget: None,
+            ..Default::default()
+        },
+    )
+    .unwrap();
     let tight_pipe = PipelineGraph::with_config(EngineConfig {
         memory_limit: 1024, // far below 100k rows (~2 MB)
         ..EngineConfig::default()
@@ -1517,9 +1552,9 @@ fn high_card_string_view_radix_hash_agg_widths_and_spill_parity() {
             b.columns[0].set_arrow_validity(Some(bm));
         }
         if let ColumnData::StringView { buffers, .. } = &mut b.columns[0].data {
-            let _ = buffers.push(BufferBacking::from_vec(arena0));
+            let _ = buffers.push(BufferBacking::from_vec(arena0, None).unwrap());
             if !arena1.is_empty() {
-                let _ = buffers.push(BufferBacking::from_vec(arena1));
+                let _ = buffers.push(BufferBacking::from_vec(arena1, None).unwrap());
             }
         }
         b.raw_len = len;
@@ -1534,11 +1569,11 @@ fn high_card_string_view_radix_hash_agg_widths_and_spill_parity() {
         grouping_sets: Vec::new(),
     };
     let pool4 = ThreadPoolExecutor::new(4);
-    let clock = MonotonicClock::new();
+    let clock = SystemClock::new();
 
     let run = |cfg: EngineConfig, exec: &dyn stury::host::Executor| {
         let pipe = PipelineGraph::with_config(cfg).with_sink(Sink::HashAggregate(spec.clone()));
-        let src = BatchSliceSource::new(schema.clone(), &batches);
+        let src = BatchSliceSource::new(&batches, Some(schema.clone()));
         let (out, prof) = pipe.execute(&src, exec, &NeverCancel, &clock).unwrap();
         (collect_rows_sorted(&out), prof)
     };
@@ -1842,9 +1877,9 @@ fn scaled_decimal_mul_div_mod_cast_utf8_tz_variant_and_jq2vl_div() {
             proj_cols.iter().map(|c| c.logical_type.clone()).collect();
         let proj_batch = mk_batch(proj_cols, 7);
         let pipe = PipelineGraph::new().with_sink(Sink::HashAggregate(spec.clone()));
-        let src = BatchSliceSource::new(proj_schema, core::slice::from_ref(&proj_batch));
+        let src = BatchSliceSource::new(core::slice::from_ref(&proj_batch), Some(proj_schema));
         let (out_batches, _) = pipe
-            .execute(&src, &InlineExecutor, &NeverCancel, &MonotonicClock::new())
+            .execute(&src, &InlineExecutor, &NeverCancel, &SystemClock::new())
             .unwrap();
         let rows = collect_rows_typed(&out_batches);
         assert_eq!(rows.len(), 1);
@@ -1934,7 +1969,7 @@ fn cast_struct_and_list_to_variant_preserves_nested_fields_and_metadata() {
         elem_vc.values.push(sv);
     }
     if !arena.is_empty() {
-        elem_vc.buffers = BufferBackingList::One(BufferBacking::from_vec(arena));
+        elem_vc.buffers = BufferBackingList::One(BufferBacking::from_vec(arena, None).unwrap());
     }
     let elem_var_col =
         ColumnVector::new(LogicalType::Variant, ColumnData::Variant(Box::new(elem_vc)));
@@ -2088,8 +2123,8 @@ fn unary_neg_constant_variant_null_yields_null() {
 fn parallel_write_sink_and_streaming_collect_order_parity() {
     use stury::engine::{BatchSink, PipelineGraph, Sink, WriterBatchSink};
     use stury::formats::csv::write::CsvBatchWriter;
+    use stury::formats::parquet::CompressionCodec;
     use stury::formats::parquet::write::{ParquetBatchWriter, ParquetWriteOptions};
-    use stury::formats::parquet::{CompressionCodec, read_parquet_batches};
     use stury::host::{ByteWrite, IoError, OwnedReadAt};
     use stury::model::columnar::LogicalType;
     use stury::model::format::FormatId;
@@ -2126,7 +2161,7 @@ fn parallel_write_sink_and_streaming_collect_order_parity() {
         .iter()
         .map(|c| c.logical_type.clone())
         .collect();
-    let clock = MonotonicClock::new();
+    let clock = SystemClock::new();
     let pool4 = ThreadPoolExecutor::new(4);
 
     // 1. ParallelWriteSink with ParquetBatchWriter (chunk-builder path): 1t vs 4t exact row order!
@@ -2145,7 +2180,7 @@ fn parallel_write_sink_and_streaming_collect_order_parity() {
         )
         .unwrap();
         let buf = SharedBuf::default();
-        let writer = ParquetBatchWriter::with_options(ParquetWriteOptions {
+        let writer = ParquetBatchWriter::new(ParquetWriteOptions {
             row_group_rows: 2_000,
             page_rows: 1_000,
             compression: CompressionCodec::Snappy,
@@ -2161,8 +2196,20 @@ fn parallel_write_sink_and_streaming_collect_order_parity() {
 
     for (label, bytes) in [("1t", &pq_1t), ("4t", &pq_4t)] {
         let reader: Arc<dyn ReadAt> = Arc::new(OwnedReadAt::new(bytes.clone().into()));
-        let batches =
-            read_parquet_batches(reader, None, Vec::new(), &InlineExecutor, &NeverCancel).unwrap();
+        let batches = stury::formats::parquet::ParquetSource::new(
+            reader,
+            None,
+            stury::formats::parquet::ParquetReadOptions {
+                projection: None,
+                predicates: Vec::new(),
+                target_parallelism: stury::host::Executor::parallelism(&InlineExecutor),
+                ..Default::default()
+            },
+        )
+        .and_then(|__s| {
+            stury::formats::parquet::read_parquet_batches(&__s, &InlineExecutor, &NeverCancel)
+        })
+        .unwrap();
         let rows = collect_rows(&batches);
         assert_eq!(rows.len(), 12_000, "parquet {label} row count");
         for (i, row) in rows.iter().enumerate() {
@@ -2188,7 +2235,7 @@ fn parallel_write_sink_and_streaming_collect_order_parity() {
     .unwrap();
     let collect_buf = SharedBuf::default();
     let mut collect_sink = WriterBatchSink::new(
-        ParquetBatchWriter::with_options(ParquetWriteOptions {
+        ParquetBatchWriter::new(ParquetWriteOptions {
             row_group_rows: 3_000,
             page_rows: 1_000,
             compression: CompressionCodec::Snappy,
@@ -2215,7 +2262,20 @@ fn parallel_write_sink_and_streaming_collect_order_parity() {
         collect_buf.0.lock().unwrap().clone().into(),
     ));
     let rows = collect_rows(
-        &read_parquet_batches(reader, None, Vec::new(), &InlineExecutor, &NeverCancel).unwrap(),
+        &stury::formats::parquet::ParquetSource::new(
+            reader,
+            None,
+            stury::formats::parquet::ParquetReadOptions {
+                projection: None,
+                predicates: Vec::new(),
+                target_parallelism: stury::host::Executor::parallelism(&InlineExecutor),
+                ..Default::default()
+            },
+        )
+        .and_then(|__s| {
+            stury::formats::parquet::read_parquet_batches(&__s, &InlineExecutor, &NeverCancel)
+        })
+        .unwrap(),
     );
     assert_eq!(rows.len(), 12_000);
     for (i, row) in rows.iter().enumerate() {
@@ -2281,7 +2341,7 @@ fn vm_fact_steps_cover_cbor_msgpack_xml_pi_comment_and_placement_filtering() {
     use stury::engine::vm::{
         JqRunConfig, JqRuntimeHooks, ValueHandle, VmStore, eval_jq_program, handle_to_json,
     };
-    use stury::formats::toml::{TomlSpec, parse_toml_cst_with_spec, project_toml_tape};
+    use stury::formats::toml::{parse_toml_cst, project_toml_tape};
     use stury::lang::sq::compile_sq;
     use stury::model::cst::source::SourceBuf;
 
@@ -2289,10 +2349,10 @@ fn vm_fact_steps_cover_cbor_msgpack_xml_pi_comment_and_placement_filtering() {
                       facts: Option<&stury::model::facts::TreeFacts>,
                       query: &str|
      -> String {
-        let compiled = compile_sq(query).expect("compile sq");
+        let compiled = compile_sq(query, &Default::default()).expect("compile sq");
         let prog = compiled.bytecode.expect("sq bytecode");
         let mut st = VmStore::new(tape.src());
-        let tid = st.attach_tape_with_facts(tape, facts);
+        let tid = st.attach_tape(tape, facts);
         let mut hooks = JqRuntimeHooks::default();
         let out = eval_jq_program(
             &prog,
@@ -2312,7 +2372,9 @@ fn vm_fact_steps_cover_cbor_msgpack_xml_pi_comment_and_placement_filtering() {
     // 1. CBOR tag number, RawBigInt (tag 2), and RawDecimal (tag 4).
     // Tag 2 (positive bignum) with 9-byte big-endian payload > u64::MAX: 0xC2 0x49 0x01 0x00..0x00
     let cbor_bigint = [0xC2u8, 0x49, 1, 0, 0, 0, 0, 0, 0, 0, 0];
-    let cdoc_bi = stury::formats::cbor::parse(&cbor_bigint).unwrap();
+    let cdoc_bi =
+        stury::formats::cbor::parse(&cbor_bigint, stury::formats::cbor::CborOptions::default())
+            .unwrap();
     assert_eq!(
         eval_sq_on(&cdoc_bi.tape, Some(&cdoc_bi.facts), "input.@tag_number"),
         "2"
@@ -2321,7 +2383,9 @@ fn vm_fact_steps_cover_cbor_msgpack_xml_pi_comment_and_placement_filtering() {
 
     // Tag 4 (decimal fraction): [-2, 12345] -> 0xC4 0x82 0x21 0x19 0x30 0x39
     let cbor_dec = [0xC4u8, 0x82, 0x21, 0x19, 0x30, 0x39];
-    let cdoc_dec = stury::formats::cbor::parse(&cbor_dec).unwrap();
+    let cdoc_dec =
+        stury::formats::cbor::parse(&cbor_dec, stury::formats::cbor::CborOptions::default())
+            .unwrap();
     assert_eq!(
         eval_sq_on(&cdoc_dec.tape, Some(&cdoc_dec.facts), "input.@tag_number"),
         "4"
@@ -2331,7 +2395,9 @@ fn vm_fact_steps_cover_cbor_msgpack_xml_pi_comment_and_placement_filtering() {
     // 2. MsgPack extension type + data accessors.
     // fixext 2: 0xD5, ext_type=7, payload=[0xCA, 0xFE]
     let mp_ext = [0xD5u8, 7, 0xCA, 0xFE];
-    let mdoc = stury::formats::msgpack::parse(&mp_ext).unwrap();
+    let mdoc =
+        stury::formats::msgpack::parse(&mp_ext, stury::formats::msgpack::MsgPackOptions::default())
+            .unwrap();
     assert_eq!(
         eval_sq_on(&mdoc.tape, Some(&mdoc.facts), "input.@ext_type"),
         "7"
@@ -2344,7 +2410,9 @@ fn vm_fact_steps_cover_cbor_msgpack_xml_pi_comment_and_placement_filtering() {
 
     // 3. XML NodeKind::Pi and NodeKind::Comment.
     let xml = b"<?xml-stylesheet href=\"s.xsl\"?><!-- doc note --><root><!-- elem note --><?app ping?></root>";
-    let (xtape, xfacts) = stury::formats::xml::parse_xml_to_tape(xml).unwrap();
+    let (xtape, xfacts) =
+        stury::formats::xml::parse_xml_tape(xml, &stury::formats::xml::XmlReadOptions::default())
+            .unwrap();
     assert_eq!(
         eval_sq_on(&xtape, xfacts.as_ref(), "input.@pi"),
         r#"[{"target":"xml-stylesheet","data":"href=\"s.xsl\""}]"#
@@ -2356,9 +2424,9 @@ fn vm_fact_steps_cover_cbor_msgpack_xml_pi_comment_and_placement_filtering() {
 
     // 4. Distinct head (`@comment`), inline (`@comment_inline`), and footer (`@comment_foot`) filtering.
     let toml_src = b"# head a\na = 1 # inline a\n# footer doc\n";
-    let ttree = parse_toml_cst_with_spec(
+    let ttree = parse_toml_cst(
         SourceBuf::from_utf8(toml_src.to_vec()).unwrap(),
-        TomlSpec::V1_1,
+        &stury::formats::toml::TomlParseOptions::default(),
     )
     .unwrap();
     let (ttape, tfacts, _) = project_toml_tape(&ttree).unwrap();
@@ -2383,14 +2451,14 @@ fn vm_fact_steps_cover_cbor_msgpack_xml_pi_comment_and_placement_filtering() {
 #[cfg(feature = "query-core")]
 #[test]
 fn cross_dialect_embeds_propagate_depth_context_and_format_tag_guards() {
-    use stury::host::{AtomicCancelToken, MonotonicClock};
+    use stury::host::{AtomicCancelToken, SystemClock};
     use stury::lang::is_format_tag;
     use stury::lang::sql::TableSchema;
     use stury::model::columnar::LogicalType;
     use stury::ops::query::{BatchTableSource, QueryEngine, validate_embed_tag};
 
-    // 1. Format tags include lua/properties/xlsm/jsonl and validate_embed_tag mentions ~sq.
-    for tag in ["lua", "properties", "xlsm", "jsonl", "LUA", "JSONL"] {
+    // 1. Format tags include lua/properties/xlsx/ndjson and validate_embed_tag mentions ~sq.
+    for tag in ["lua", "properties", "xlsx", "ndjson", "LUA", "NDJSON"] {
         assert!(is_format_tag(tag), "expected format tag: {tag}");
     }
     let tag_err = format!("{}", validate_embed_tag("lua").unwrap_err());
@@ -2455,7 +2523,7 @@ fn cross_dialect_embeds_propagate_depth_context_and_format_tag_guards() {
         .with_param("mult", ScalarValue::Int64(3));
     let nested_sql = eng_sql
         .query_sql_serial(
-            "SELECT * FROM ~sql(SELECT id, amt FROM input){ SELECT i.amt * $mult + l.v AS total FROM input i JOIN lookup l ON i.id = l.k }",
+            "SELECT * FROM ~sql(SELECT id, amt FROM _){ SELECT i.amt * $mult + l.v AS total FROM _ i JOIN lookup l ON i.id = l.k }",
         )
         .unwrap();
     assert_eq!(nested_sql.column_names, vec!["total"]);
@@ -2472,7 +2540,7 @@ fn cross_dialect_embeds_propagate_depth_context_and_format_tag_guards() {
         .unwrap();
     assert!(
         eng_sql
-            .execute(&plan, &InlineExecutor, &cancel, &MonotonicClock::new())
+            .execute(&plan, &InlineExecutor, &cancel, &SystemClock::new())
             .is_err()
     );
 }
@@ -2521,7 +2589,7 @@ fn optimizer_table_stats_and_unpartitioned_window_spill_under_tight_budget() {
 
     // sq query over named table (`sources.small`) with primary=None uses relational plan + optimizer stats.
     let sq_res = eng
-        .query_sq_with_options(
+        .query_sq(
             "for r in sources.small { where r.id < 3; order by r.id; yield r.sv }",
             &SqRunOptions::default(),
         )
@@ -2566,10 +2634,10 @@ fn optimizer_table_stats_and_unpartitioned_window_spill_under_tight_budget() {
         },
         vec![WindowOp::RowNumber, WindowOp::Sum(1)],
     );
-    let clock = MonotonicClock::new();
+    let clock = SystemClock::new();
 
     // Unbounded baseline.
-    let base_src = BatchSliceSource::new(schema.clone(), &batches);
+    let base_src = BatchSliceSource::new(&batches, Some(schema.clone()));
     let (base_out, _) = PipelineGraph::new()
         .with_sink(Sink::Window(spec.clone()))
         .execute(&base_src, &InlineExecutor, &NeverCancel, &clock)
@@ -2582,7 +2650,7 @@ fn optimizer_table_stats_and_unpartitioned_window_spill_under_tight_budget() {
         budget_pool: Some(Arc::new(BudgetPool::new(48 * 1024, None))),
         ..EngineConfig::default()
     };
-    let oom_src = BatchSliceSource::new(schema.clone(), &batches);
+    let oom_src = BatchSliceSource::new(&batches, Some(schema.clone()));
     assert!(matches!(
         PipelineGraph::with_config(oom_cfg)
             .with_sink(Sink::Window(spec.clone()))
@@ -2596,7 +2664,7 @@ fn optimizer_table_stats_and_unpartitioned_window_spill_under_tight_budget() {
         budget_pool: Some(Arc::new(BudgetPool::new(48 * 1024, Some(spill_io)))),
         ..EngineConfig::default()
     };
-    let spill_src = BatchSliceSource::new(schema, &batches);
+    let spill_src = BatchSliceSource::new(&batches, Some(schema));
     let (spill_out, prof) = PipelineGraph::with_config(spill_cfg)
         .with_sink(Sink::Window(spec))
         .execute(&spill_src, &InlineExecutor, &NeverCancel, &clock)

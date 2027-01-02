@@ -334,11 +334,13 @@ pub(super) unsafe fn validate_ndjson_chunk_impl<T: ParserTier>(
         max_depth: opts.max_depth,
         allow_bom: false,
         allow_trailing: true,
+        tier: opts.tier,
     };
     let strict_opts = ParseOptions {
         max_depth: opts.max_depth,
         allow_bom: false,
         allow_trailing: false,
+        tier: opts.tier,
     };
 
     'lines: while pos < chunk_hi {
@@ -2491,9 +2493,8 @@ fn run_dyn_sink<S: DemandSink>(
 ///
 /// Returns the byte offset immediately past the root value (or the early-stop offset when `sink`
 /// returns [`SinkAction::Stop`]).
-#[doc(hidden)]
 #[inline]
-pub fn parse_with_tier<S: DemandSink>(
+pub(crate) fn parse_with_tier<S: DemandSink>(
     src: &[u8],
     sink: &mut S,
     tier: IsaTier,
@@ -2512,23 +2513,16 @@ pub(super) fn parse_with_options_cold<S: DemandSink>(
     opts: ParseOptions,
 ) -> Result<u64, ParseError> {
     let mut gaps = MemberGaps::new();
-    run_dyn_sink(
-        src,
-        0..src.len(),
-        &mut gaps,
-        sink,
-        detect_tier(),
-        opts,
-        true,
-    )
+    let tier = opts.tier.unwrap_or_else(detect_tier);
+    run_dyn_sink(src, 0..src.len(), &mut gaps, sink, tier, opts, true)
 }
 
-/// Parses strict RFC 8259 JSON into `sink` with custom [`ParseOptions`].
+/// Parses strict RFC 8259 JSON into `sink` with [`ParseOptions`].
 ///
 /// Returns the byte offset immediately past the root value (or the early-stop offset if `sink`
 /// returns [`SinkAction::Stop`]).
 #[inline]
-pub fn parse_with_options<S: DemandSink>(
+pub fn parse<S: DemandSink>(
     src: &[u8],
     sink: &mut S,
     opts: ParseOptions,
@@ -2536,16 +2530,7 @@ pub fn parse_with_options<S: DemandSink>(
     if !S::IS_NOOP && core::mem::size_of::<S::Regs>() == 0 {
         return parse_with_options_cold(src, sink, opts);
     }
-    parse_with_tier(src, sink, detect_tier(), opts)
-}
-
-/// Parses strict RFC 8259 JSON into `sink` using default [`ParseOptions`].
-///
-/// Returns the byte offset immediately past the root value (or the early-stop offset if `sink`
-/// returns [`SinkAction::Stop`]).
-#[inline]
-pub fn parse<S: DemandSink>(src: &[u8], sink: &mut S) -> Result<u64, ParseError> {
-    parse_with_options(src, sink, ParseOptions::default())
+    parse_with_tier(src, sink, opts.tier.unwrap_or_else(detect_tier), opts)
 }
 
 /// Internal NDJSON / RFC 7464 entry reusing a chunk-scoped `MemberGaps` table across records.
@@ -2598,25 +2583,12 @@ pub(super) fn project_ndjson_batch<'src>(
     dispatch_parser_tier!(tier, project_ndjson_batch(args))
 }
 
-/// Validates strict RFC 8259 JSON using an explicit [`IsaTier`] and [`ParseOptions`].
-#[doc(hidden)]
+/// Validates strict RFC 8259 JSON without allocating a document, using [`ParseOptions`].
 #[inline]
-pub fn validate_with_tier(src: &[u8], tier: IsaTier, opts: ParseOptions) -> Result<(), ParseError> {
+pub fn validate(src: &[u8], opts: ParseOptions) -> Result<(), ParseError> {
     let mut sink = ValidateSink;
-    let _ = parse_with_tier(src, &mut sink, tier, opts)?;
+    let _ = parse_with_tier(src, &mut sink, opts.tier.unwrap_or_else(detect_tier), opts)?;
     Ok(())
-}
-
-/// Validates strict RFC 8259 JSON without allocating a document, using custom [`ParseOptions`].
-#[inline]
-pub fn validate_with_options(src: &[u8], opts: ParseOptions) -> Result<(), ParseError> {
-    validate_with_tier(src, detect_tier(), opts)
-}
-
-/// Validates strict RFC 8259 JSON without allocating a document.
-#[inline]
-pub fn validate(src: &[u8]) -> Result<(), ParseError> {
-    validate_with_tier(src, detect_tier(), ParseOptions::default())
 }
 
 #[inline]
@@ -2636,17 +2608,6 @@ fn build_with_sink<'src>(
     }
 }
 
-/// Parses strict RFC 8259 JSON into a [`TreeTape`] using an explicit [`IsaTier`] and [`ParseOptions`].
-#[doc(hidden)]
-#[inline]
-pub fn build_with_tier(
-    src: &[u8],
-    tier: IsaTier,
-    opts: ParseOptions,
-) -> Result<TreeTape<'_>, ParseError> {
-    build_with_sink(src, tier, opts, TapeSink::new(src))
-}
-
 /// Parses strict RFC 8259 JSON into a zero-copy [`TreeTape`], aborting with
 /// [`ParseErrorKind::NodeLimitExceeded`] during parse if `max_nodes` is exceeded.
 #[cfg(feature = "schema-validate")]
@@ -2660,19 +2621,18 @@ pub(crate) fn build_with_options_capped(
         Some(limit) => TapeSink::with_max_nodes(src, limit),
         None => TapeSink::new(src),
     };
-    build_with_sink(src, detect_tier(), opts, sink)
+    build_with_sink(src, opts.tier.unwrap_or_else(detect_tier), opts, sink)
 }
 
-/// Parses strict RFC 8259 JSON into a zero-copy [`TreeTape`] using custom [`ParseOptions`].
+/// Parses strict RFC 8259 JSON into a zero-copy [`TreeTape`] using [`ParseOptions`].
 #[inline]
-pub fn build_with_options(src: &[u8], opts: ParseOptions) -> Result<TreeTape<'_>, ParseError> {
-    build_with_tier(src, detect_tier(), opts)
-}
-
-/// Parses strict RFC 8259 JSON into a zero-copy [`TreeTape`].
-#[inline]
-pub fn build(src: &[u8]) -> Result<TreeTape<'_>, ParseError> {
-    build_with_tier(src, detect_tier(), ParseOptions::default())
+pub fn build(src: &[u8], opts: ParseOptions) -> Result<TreeTape<'_>, ParseError> {
+    build_with_sink(
+        src,
+        opts.tier.unwrap_or_else(detect_tier),
+        opts,
+        TapeSink::new(src),
+    )
 }
 
 #[cfg(all(test, feature = "__columnar"))]
@@ -2687,10 +2647,11 @@ mod tests {
     fn projected_early_stop_skips_tail_only_when_opted_in_and_strict_validates_every_byte() {
         let paths = [(&["a"][..], ColSpec::Int64), (&["b"][..], ColSpec::Int64)];
         let strict_first =
-            ProjectionPlan::compile(&paths, Duplicates::First, NumericDriftMode::Sql3vl).unwrap();
+            ProjectionPlan::compile(&paths, Duplicates::First, NumericDriftMode::Sql3vl, None)
+                .unwrap();
         let relaxed_first = strict_first.clone().with_relaxed_early_stop(true);
         let relaxed_last =
-            ProjectionPlan::compile(&paths, Duplicates::Last, NumericDriftMode::Sql3vl)
+            ProjectionPlan::compile(&paths, Duplicates::Last, NumericDriftMode::Sql3vl, None)
                 .unwrap()
                 .with_relaxed_early_stop(true);
 
@@ -2711,7 +2672,7 @@ mod tests {
             };
             let mut sink =
                 ColumnarProjectSink::new(plan, &mut batch, &mut state, rec, Some(rec), None, 0);
-            let off = parse(rec, &mut sink)?;
+            let off = parse(rec, &mut sink, ParseOptions::default())?;
             state.finish_batch(&mut batch, None).unwrap();
             let (ScalarValue::Int64(a), ScalarValue::Int64(b)) = (
                 batch.columns[0].slice_row_typed_scalar(0),
@@ -2779,7 +2740,7 @@ mod tests {
         }
 
         let mut sink = NonAdvancingSink;
-        let _ = parse(b"[[[[[[[[[[1]]]]]]]]]]", &mut sink);
+        let _ = parse(b"[[[[[[[[[[1]]]]]]]]]]", &mut sink, ParseOptions::default());
     }
 
     #[test]
@@ -2792,25 +2753,29 @@ mod tests {
             buf.resize(d, b'[');
             buf.push(b'1');
             buf.resize(d * 2 + 1, b']');
-            assert_eq!(validate(&buf), Ok(()), "plain depth {d}");
-            assert!(build(&buf).is_ok(), "build depth {d}");
+            let def = ParseOptions::default();
+            assert_eq!(validate(&buf, def), Ok(()), "plain depth {d}");
+            assert!(build(&buf, def).is_ok(), "build depth {d}");
 
             // Object-wrapped deep array exercises `stack[1] == b'}'` at SIMD/SWAR/scalar boundaries.
             let mut wrapped = Vec::with_capacity(d * 2 + 16);
             wrapped.extend_from_slice(br#"{"a":"#);
             wrapped.extend_from_slice(&buf);
             wrapped.push(b'}');
-            assert_eq!(validate(&wrapped), Ok(()), "wrapped depth {d}");
+            assert_eq!(validate(&wrapped, def), Ok(()), "wrapped depth {d}");
 
             // Mismatched final close, extra close, and truncated close must fail.
             let mut bad_close = wrapped.clone();
             bad_close[5 + d + 1 + d - 1] = b'}';
-            assert!(validate(&bad_close).is_err(), "bad close depth {d}");
+            assert!(validate(&bad_close, def).is_err(), "bad close depth {d}");
             let mut extra_close = buf.clone();
             extra_close.push(b']');
-            assert!(validate(&extra_close).is_err(), "extra close depth {d}");
             assert!(
-                validate(&buf[..buf.len() - 1]).is_err(),
+                validate(&extra_close, def).is_err(),
+                "extra close depth {d}"
+            );
+            assert!(
+                validate(&buf[..buf.len() - 1], def).is_err(),
                 "truncated depth {d}"
             );
             // Strict `max_depth` enforcement right at boundary.
@@ -2822,9 +2787,9 @@ mod tests {
                 max_depth: d - 1,
                 ..ParseOptions::default()
             };
-            assert_eq!(validate_with_options(&buf, ok_opts), Ok(()));
+            assert_eq!(validate(&buf, ok_opts), Ok(()));
             assert_eq!(
-                validate_with_options(&buf, fail_opts).unwrap_err().kind,
+                validate(&buf, fail_opts).unwrap_err().kind,
                 ParseErrorKind::DepthExceeded
             );
         }

@@ -569,25 +569,11 @@ impl ColumnCursor {
         Ok(())
     }
 
-    /// Returns `true` when the precomputed dictionary filter matches 100% of dictionary entries
-    /// and the active `RleDict` page has no nulls, so the column can be decoded directly without
-    /// allocating temporary code or selection buffers.
-    pub(super) fn is_dict_filter_tautology(
+    fn maybe_load_dict_page_for_batch(
         &mut self,
         batch_rows: usize,
         ctx: &mut PageReadCtx<'_, '_>,
     ) -> Result<bool, ParquetError> {
-        if self.bloom_pruned {
-            return Ok(false);
-        }
-        if !self
-            .dict
-            .as_ref()
-            .and_then(|d| d.filter.as_ref())
-            .is_some_and(|f| f.all_dict_match)
-        {
-            return Ok(false);
-        }
         if self.active.is_none()
             && let Some(next) = self.pages.get(self.next_page_idx)
         {
@@ -597,8 +583,30 @@ impl ColumnCursor {
                 && rows >= batch_rows
             {
                 self.ensure_page_loaded(ctx)?;
+                return Ok(true);
             }
         }
+        Ok(false)
+    }
+
+    /// Returns `true` when the precomputed dictionary filter matches 100% of dictionary entries
+    /// and the active `RleDict` page has no nulls, so the column can be decoded directly without
+    /// allocating temporary code or selection buffers.
+    pub(super) fn is_dict_filter_tautology(
+        &mut self,
+        batch_rows: usize,
+        ctx: &mut PageReadCtx<'_, '_>,
+    ) -> Result<bool, ParquetError> {
+        if self.bloom_pruned
+            || !self
+                .dict
+                .as_ref()
+                .and_then(|d| d.filter.as_ref())
+                .is_some_and(|f| f.all_dict_match)
+        {
+            return Ok(false);
+        }
+        self.maybe_load_dict_page_for_batch(batch_rows, ctx)?;
         Ok(self.active.as_ref().is_some_and(|ap| {
             ap.def_bitmap.is_none()
                 && ap.rows_remaining >= batch_rows
@@ -630,20 +638,11 @@ impl ColumnCursor {
         {
             return Ok(matches!(ap.values, ActivePageValues::RleDict { .. }));
         }
-        if self.active.is_none()
-            && let Some(next) = self.pages.get(self.next_page_idx)
-        {
-            let enc = page_encoding(&next.header)?;
-            let rows = next.row_end.saturating_sub(next.row_start) as usize;
-            if matches!(enc, Encoding::RleDictionary | Encoding::PlainDictionary)
-                && rows >= batch_rows
-            {
-                self.ensure_page_loaded(ctx)?;
-                return Ok(self.active.as_ref().is_some_and(|ap| {
-                    ap.rows_remaining >= batch_rows
-                        && matches!(ap.values, ActivePageValues::RleDict { .. })
-                }));
-            }
+        if self.maybe_load_dict_page_for_batch(batch_rows, ctx)? {
+            return Ok(self.active.as_ref().is_some_and(|ap| {
+                ap.rows_remaining >= batch_rows
+                    && matches!(ap.values, ActivePageValues::RleDict { .. })
+            }));
         }
         Ok(false)
     }

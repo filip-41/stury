@@ -3,7 +3,7 @@
 
 #![forbid(unsafe_code)]
 
-use alloc::{string::String, vec, vec::Vec};
+use alloc::{string::String, vec::Vec};
 
 use super::parse::{FLAG_LONG_STR, is_valid_ident};
 use crate::model::cst::helpers::{
@@ -33,11 +33,8 @@ pub(crate) fn format_lua_float(f: f64, out: &mut Vec<u8>) {
 }
 
 fn min_long_eq(s: &[u8]) -> usize {
-    let cap = s.iter().filter(|&&b| b == b']').count();
-    if cap == 0 {
-        return 0;
-    }
-    let (mut used, mut i) = (vec![false; cap], 0usize);
+    let mut mask = 0u64;
+    let mut i = 0usize;
     while i < s.len() {
         if s[i] == b']' {
             let mut j = i + 1;
@@ -45,15 +42,38 @@ fn min_long_eq(s: &[u8]) -> usize {
                 j += 1;
             }
             let eq = j - (i + 1);
-            if (j == s.len() || s[j] == b']') && eq < used.len() {
-                used[eq] = true;
+            if (j == s.len() || s[j] == b']') && eq < 64 {
+                mask |= 1u64 << eq;
             }
             i = j;
         } else {
             i += 1;
         }
     }
-    used.iter().position(|&u| !u).unwrap_or(cap)
+    if mask != u64::MAX {
+        return (!mask).trailing_zeros() as usize;
+    }
+    let extra = s.len() / 65 + 1;
+    let mut used = alloc::vec![false; extra];
+    let mut k = 0usize;
+    while k < s.len() {
+        if s[k] == b']' {
+            let mut j = k + 1;
+            while j < s.len() && s[j] == b'=' {
+                j += 1;
+            }
+            if j == s.len() || s[j] == b']' {
+                let eq = j - (k + 1);
+                if let Some(slot) = eq.checked_sub(64).and_then(|idx| used.get_mut(idx)) {
+                    *slot = true;
+                }
+            }
+            k = j;
+        } else {
+            k += 1;
+        }
+    }
+    64 + used.iter().position(|&u| !u).unwrap_or(extra)
 }
 
 fn push_lua_long_bracket(body: &[u8], replace_nul: bool, out: &mut Vec<u8>) {
@@ -308,6 +328,11 @@ define_config_writer!(
     |w: &mut LuaWriter, tape, facts, out| {
         let compact = w.opts.compact || (w.opts.indent == 0 && !w.opts.tab);
         let dropped = present_facts(tape, facts) - FactMask::STYLE.union(FactMask::COMMENT);
+        crate::model::write::check_facts_policy(
+            w.opts.facts_policy,
+            dropped,
+            "Lua cannot preserve unsupported facts",
+        )?;
         let buf = write_tape_lua(tape, facts, &w.opts, compact)?;
         finish_buf_write(&buf, out, &mut w.bytes_written, dropped)
     }

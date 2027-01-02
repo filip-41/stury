@@ -654,11 +654,6 @@ fn lex_lua_inner(b: &[u8], err_pos: &mut usize) -> Result<Vec<LTok>, EE> {
     }
 }
 
-/// Parses `src` into a lossless Lua [`CstTree`] with default options.
-pub fn parse_lua_cst(src: SourceBuf) -> Result<CstTree, EE> {
-    parse_lua_cst_with_options(src, LuaOptions::default())
-}
-
 const FLAG_HAS_ESC: u8 = 1 << 7;
 #[derive(Clone, Copy)]
 struct STok {
@@ -1345,7 +1340,7 @@ fn parse_lua_stream_inner<S: DemandSink>(
 }
 
 /// Strictly iterative lossless Lua 5.4 data-table CST parser with depth & node budgets.
-pub fn parse_lua_cst_with_options(src: SourceBuf, opts: LuaOptions) -> Result<CstTree, EE> {
+pub fn parse_lua_cst(src: SourceBuf, opts: LuaOptions) -> Result<CstTree, EE> {
     parse_lua_cst_with_options_offset(src, opts).map_err(|(e, _)| e)
 }
 
@@ -1647,15 +1642,8 @@ pub(crate) fn decode_member_key_bytes<'a>(
     }
 }
 
-/// Projects a [`TreeTape`], optional [`TreeFacts`], and provenance map from a Lua [`CstTree`].
-pub fn project_lua_tape(
-    tree: &CstTree,
-) -> Result<(TreeTape<'_>, Option<TreeFacts>, Vec<TapeProvenance>), EE> {
-    project_lua_tape_with_options(tree, LuaOptions::default())
-}
-
 /// Strictly iterative `TreeTape`/`TreeFacts` projection from a Lua [`CstTree`] under `opts`.
-pub fn project_lua_tape_with_options(
+pub fn project_lua_tape(
     tree: &CstTree,
     opts: LuaOptions,
 ) -> Result<(TreeTape<'_>, Option<TreeFacts>, Vec<TapeProvenance>), EE> {

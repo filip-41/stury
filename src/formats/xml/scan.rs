@@ -28,11 +28,11 @@ pub(crate) struct XmlAttr<'a> {
 impl<'a> XmlAttr<'a> {
     #[inline]
     #[must_use]
-    pub fn local_name(&self) -> &'a str {
+    pub(crate) fn local_name(&self) -> &'a str {
         xml_local_name(self.name)
     }
 
-    pub fn decode(&self) -> Result<String, XmlScanError> {
+    pub(crate) fn decode(&self) -> Result<String, XmlScanError> {
         let mut s = String::new();
         unescape_xml_append(self.raw_value, &mut s)?;
         Ok(s)
@@ -67,7 +67,7 @@ pub(crate) struct XmlScanner<'a> {
 
 impl<'a> XmlScanner<'a> {
     #[inline]
-    pub fn scan_filtered<E: From<XmlScanError>>(
+    pub(crate) fn scan_filtered<E: From<XmlScanError>>(
         raw: &'a [u8],
         max_depth: usize,
         want_attrs: impl FnMut(&'a str) -> bool,
@@ -360,15 +360,10 @@ pub(crate) fn open_tag<'a>(
 
 #[inline]
 pub(crate) fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    let (&first, mut off) = (needle.first()?, 0usize);
-    while off + needle.len() <= haystack.len() {
-        let pos = off + memchr::memchr(first, &haystack[off..])?;
-        if haystack.get(pos..pos + needle.len()) == Some(needle) {
-            return Some(pos);
-        }
-        off = pos + 1;
+    if needle.is_empty() {
+        return None;
     }
-    None
+    memchr::memmem::find(haystack, needle)
 }
 
 #[inline]

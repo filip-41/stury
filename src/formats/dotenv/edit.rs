@@ -11,8 +11,7 @@ use super::write::{can_literal_quote, is_safe_bare_value};
 use super::{DotenvCstAdapter, root_value_node};
 use crate::model::TreeTape;
 use crate::model::cst::driver::{
-    CstEditDriver, DeleteOutcome, EditStep, FactEdit, FactSelector, InsertSpec, Position,
-    ValueSpec, impl_kv_cst_adapter,
+    CstEditDriver, DeleteOutcome, EditStep, FactEdit, FactSelector, InsertSpec, Position, ValueSpec,
 };
 use crate::model::cst::editor::{BatchEditor, TapeProvenance};
 use crate::model::cst::helpers::{
@@ -22,7 +21,7 @@ use crate::model::cst::helpers::{
     mutate_kv_comment, probe_kv_raw, resolve_child_slot, resolve_entry_by_kind,
     resolve_member_scalar_val, transfer_file_prefix, unwrap_kv_comment_entry,
 };
-use crate::model::cst::layout::{EditError as EE, EditError};
+use crate::model::cst::layout::EditError as EE;
 use crate::model::cst::source::SourceBuf;
 use crate::model::cst::tree::{ChildId, CstTree, NodeId, TokenId, token_flags as TF};
 use crate::model::cst::trivia::{CommentPolicy, CommentStyle};
@@ -51,7 +50,7 @@ fn format_dotenv_scalar(
         let pfx: &[u8] = if eq_has_ws { b"K= " } else { b"K=" };
         let (tree, _, vt, tk, fl) = probe_kv_raw(
             (pfx, raw, b""),
-            super::parse_dotenv_cst,
+            |s| super::parse_dotenv_cst(s, super::DotenvOptions::default()),
             root_value_node,
             1,
             member_val_node,
@@ -108,15 +107,13 @@ fn mutate_comment(
     )
 }
 
-impl_kv_cst_adapter!(DotenvCstAdapter);
-
 macro_rules! drv { ($($i:item)*) => { $($i)* }; }
 impl CstEditDriver for DotenvCstAdapter {
     drv! {
-        fn parse(&self, src: SourceBuf) -> Result<CstTree, EE> { super::parse_dotenv_cst_with_options(src, self.options()) }
+        fn parse(&self, src: SourceBuf) -> Result<CstTree, EE> { super::parse_dotenv_cst(src, self.options()) }
         fn validate_bytes(&self, bytes: &[u8]) -> Result<(), EE> { super::validate_with_options(bytes, self.options()) }
-        fn project_tape<'t>(&self, tree: &'t CstTree) -> Result<(TreeTape<'t>, Option<TreeFacts>, Vec<TapeProvenance>), EE> { super::project_dotenv_tape_with_options(tree, self.options()) }
-        fn project_tape_all_keys<'t>(&self, tree: &'t CstTree) -> Result<(TreeTape<'t>, Option<TreeFacts>, Vec<TapeProvenance>), EE> { let mut opts = self.options(); opts.duplicates = crate::model::format::Duplicates::All; super::project_dotenv_tape_with_options(tree, opts) }
+        fn project_tape<'t>(&self, tree: &'t CstTree) -> Result<(TreeTape<'t>, Option<TreeFacts>, Vec<TapeProvenance>), EE> { super::project_dotenv_tape(tree, self.options()) }
+        fn project_tape_all_keys<'t>(&self, tree: &'t CstTree) -> Result<(TreeTape<'t>, Option<TreeFacts>, Vec<TapeProvenance>), EE> { let mut opts = self.options(); opts.duplicates = crate::model::format::Duplicates::All; super::project_dotenv_tape(tree, opts) }
         fn root_value_node(&self, tree: &CstTree) -> Option<NodeId> { root_value_node(tree) }
         fn delete(&self, tree: &mut CstTree, target: ChildId, policy: CommentPolicy) -> Result<DeleteOutcome, EE> { kv_delete_member(tree, target, policy) }
         fn reorder(&self, tree: &mut CstTree, container: ChildId, new_order: &[usize]) -> Result<(), EE> { kv_reorder_members(tree, container, new_order, ensure_node_nl) }

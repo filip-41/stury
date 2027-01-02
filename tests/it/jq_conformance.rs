@@ -17,10 +17,15 @@ use stury::engine::vm::{
 };
 use stury::host::{AtomicCancelToken, Executor, InlineExecutor, NeverCancel, NoopClock};
 use stury::ir::{EvalDialect, Instr, JqBinOp, JqExitCode, JqProgram, Op};
+use stury::lang::is_format_tag;
 use stury::lang::jq::{
-    CompiledJq, JqCompileOptions, JqErrorKind, ModuleLoader, compile_jq, compile_jq_with_options,
-    inspect_module_meta, is_format_embed_tag,
+    CompiledJq, JqCompileOptions, JqError, JqErrorKind, ModuleLoader,
+    compile_jq as compile_jq_with_options, inspect_module_meta,
 };
+
+fn compile_jq(src: &str) -> Result<CompiledJq, JqError> {
+    compile_jq_with_options(src, &JqCompileOptions::default())
+}
 use stury::lang::sql::{ColumnDef, TableSchema};
 use stury::model::columnar::{
     ColumnData, ColumnVector, LogicalType, OwnedBatch, ScalarValue, ValidityBitmap,
@@ -673,7 +678,7 @@ fn hybrid_prefix_split_matches_pure_vm_and_honors_drift_guards() {
             })
             .collect(),
     );
-    let res_pure = eng.eval_jq_scalar(&compiled_pure, &arr_in, JqRunConfig::default());
+    let res_pure = eng.eval_jq_scalar(&compiled_pure, &arr_in, JqRunConfig::default(), None, None);
     assert_eq!(res_hybrid.values, res_pure.values);
     assert_eq!(res_hybrid.values, vec![fval(18.5), fval(31.0)]);
 
@@ -815,7 +820,7 @@ fn three_mode_embeds_and_format_tag_guardrail() {
     let data = br#"[{"k":"a","v":10},{"k":"b","v":25},{"k":"a","v":15}]"#;
     let t_res = eng
         .query_jq_json(
-            r#"~sql{SELECT k, SUM(v) AS total FROM input GROUP BY k ORDER BY k}"#,
+            r#"~sql{SELECT k, SUM(v) AS total FROM _ GROUP BY k ORDER BY k}"#,
             data,
         )
         .unwrap();
@@ -828,12 +833,12 @@ fn three_mode_embeds_and_format_tag_guardrail() {
     );
 
     let s_res = eng
-        .query_jq_json(r#"~sql:scalar{SELECT SUM(v) FROM input}"#, data)
+        .query_jq_json(r#"~sql:scalar{SELECT SUM(v) FROM _}"#, data)
         .unwrap();
     assert_eq!(s_res.values, vec![int(50)]);
 
     let txt_res = eng
-        .query_jq_json(r#"~sql:text{SELECT k FROM input WHERE v > 20}"#, data)
+        .query_jq_json(r#"~sql:text{SELECT k FROM _ WHERE v > 20}"#, data)
         .unwrap();
     assert_eq!(txt_res.values, vec![txt("b")]);
 
@@ -884,7 +889,7 @@ fn three_mode_embeds_and_format_tag_guardrail() {
         "json", "yaml", "toml", "xml", "html", "csv", "tsv", "cbor", "msgpack", "arrow", "parquet",
         "ini", "hcl", "dotenv",
     ] {
-        assert!(is_format_embed_tag(fmt));
+        assert!(is_format_tag(fmt));
         let jerr = compile_jq(&format!("~{fmt}{{foo}}")).unwrap_err();
         assert_eq!(jerr.kind, JqErrorKind::Embed);
         assert!(jerr.message.contains("data format"), "{jerr}");
@@ -1008,13 +1013,17 @@ fn cve_budgets_exit_codes_facts_bytes_and_modules() {
     );
 
     // 5. Semantic `.@fact` & `.&attr` steps on TreeTape + TreeFacts.
-    let tape = stury::formats::json::build(br#"{"a":42}"#).unwrap();
+    let tape = stury::formats::json::build(
+        br#"{"a":42}"#,
+        stury::formats::json::ParseOptions::default(),
+    )
+    .unwrap();
     let mut facts = TreeFacts::new();
     let c_span = facts.push_arena(b"head note").unwrap();
     facts.push(0, FactKind::Comment(c_span));
     facts.push(0, FactKind::Style(FactStyle::Flow));
     let mut fst = VmStore::new(tape.src());
-    let tid = fst.attach_tape_with_facts(&tape, Some(&facts));
+    let tid = fst.attach_tape(&tape, Some(&facts));
     let root_h = ValueHandle::from_tree_node(tid, 0);
     let p_fact = compile_jq(r#"[.@comment, .@style, .a]"#).unwrap();
     let mut hk_f = jq_test_hooks();
@@ -1369,9 +1378,9 @@ fn jq_frontend_split_stream_embed_invariants() {
         let r = eng.query_jq_json(r#"~jq{ type }"#, br#""123""#).unwrap();
         assert_eq!(r.values, vec![txt("string")]);
 
-        // Empty `[]` into `~sql{SELECT COUNT(*) FROM input}` must return 0!
+        // Empty `[]` into `~sql{SELECT COUNT(*) FROM _}` must return 0!
         let r = eng
-            .query_jq_json(r#"~sql:scalar{SELECT COUNT(*) FROM input}"#, b"[]")
+            .query_jq_json(r#"~sql:scalar{SELECT COUNT(*) FROM _}"#, b"[]")
             .unwrap();
         assert_eq!(r.values, vec![int(0)]);
 
@@ -1458,7 +1467,7 @@ fn unified_vm_sq_dialect_absent_multi_row_halt_and_full_opcodes() {
         0,
     );
     vm_op.push_input(in_batch, vec![h_a, h_b]);
-    let out_ext = vm_op.get_output().unwrap().unwrap();
+    let out_ext = vm_op.get_output(None, None).unwrap().unwrap();
     assert_eq!(out_ext.len(), 2);
     assert_eq!(out_ext.columns[1].slice_row_scalar(0), int(15));
     assert_eq!(out_ext.columns[1].slice_row_scalar(1), int(0));
@@ -2140,9 +2149,12 @@ fn jq_modify_cow_path_provenance_uncatchable_limits_and_dos() {
     );
 
     let dag_text = eng
-        .compile_jq(r#"try (reduce range(40) as $i (1; [., .]) | ~jq:text{ . }) catch "caught""#)
+        .compile_jq(
+            r#"try (reduce range(40) as $i (1; [., .]) | ~jq:text{ . }) catch "caught""#,
+            &JqCompileOptions::default(),
+        )
         .unwrap();
-    let dag_text_res = eng.eval_jq_scalar(&dag_text, &nil(), small_cfg);
+    let dag_text_res = eng.eval_jq_scalar(&dag_text, &nil(), small_cfg, None, None);
     assert!(
         matches!(
             dag_text_res.error.as_ref().map(|e| &e.kind),
@@ -2153,9 +2165,12 @@ fn jq_modify_cow_path_provenance_uncatchable_limits_and_dos() {
     );
 
     let dag_sql = eng
-        .compile_jq(r#"try (reduce range(40) as $i (1; [., .]) | ~sql{ SELECT 1 }) catch "caught""#)
+        .compile_jq(
+            r#"try (reduce range(40) as $i (1; [., .]) | ~sql{ SELECT 1 }) catch "caught""#,
+            &JqCompileOptions::default(),
+        )
         .unwrap();
-    let dag_sql_res = eng.eval_jq_scalar(&dag_sql, &nil(), small_cfg);
+    let dag_sql_res = eng.eval_jq_scalar(&dag_sql, &nil(), small_cfg, None, None);
     assert!(
         matches!(
             dag_sql_res.error.as_ref().map(|e| &e.kind),
@@ -2165,7 +2180,9 @@ fn jq_modify_cow_path_provenance_uncatchable_limits_and_dos() {
         dag_sql_res.error
     );
 
-    let nested_budget = eng.compile_jq("~jq{ [range(10000)] }").unwrap();
+    let nested_budget = eng
+        .compile_jq("~jq{ [range(10000)] }", &JqCompileOptions::default())
+        .unwrap();
     let nested_res = eng.eval_jq_scalar(
         &nested_budget,
         &nil(),
@@ -2173,6 +2190,8 @@ fn jq_modify_cow_path_provenance_uncatchable_limits_and_dos() {
             max_steps: 500,
             ..JqRunConfig::default()
         },
+        None,
+        None,
     );
     assert_eq!(
         nested_res.error.as_ref().map(|e| &e.kind),
@@ -2192,7 +2211,9 @@ fn jq_modify_cow_path_provenance_uncatchable_limits_and_dos() {
             .unwrap(),
         );
         let tbl_eng = QueryEngine::new().with_primary(src);
-        let prog = tbl_eng.compile_jq("~jq{ [range(100000)] }").unwrap();
+        let prog = tbl_eng
+            .compile_jq("~jq{ [range(100000)] }", &JqCompileOptions::default())
+            .unwrap();
         let cancel = AtomicCancelToken::new();
         cancel.cancel();
         let res = tbl_eng.query_jq_table(
@@ -2539,9 +2560,11 @@ fn hybrid_absent_order_u64_variant_and_xml_parity() {
     // 4. `TreeTape::to_scalar(0)` on XML Document/Element preserves attributes and children.
     #[cfg(feature = "fmt-xml")]
     {
-        let (tape, _) =
-            stury::formats::xml::parse_xml_to_tape(br#"<root a="1"><b>hi</b><b>yo</b></root>"#)
-                .unwrap();
+        let (tape, _) = stury::formats::xml::parse_xml_tape(
+            br#"<root a="1"><b>hi</b><b>yo</b></root>"#,
+            &stury::formats::xml::XmlReadOptions::default(),
+        )
+        .unwrap();
         assert_eq!(
             tape.to_scalar(0),
             ScalarValue::Struct(vec![
@@ -3515,7 +3538,7 @@ fn jq_embed_targets_structured_peg_and_all_languages() {
     }
     let r_sql = eng
         .query_jq_json(
-            "~sql(.items){ SELECT k, SUM(v) AS total FROM input GROUP BY k ORDER BY k }",
+            "~sql(.items){ SELECT k, SUM(v) AS total FROM _ GROUP BY k ORDER BY k }",
             doc,
         )
         .unwrap();

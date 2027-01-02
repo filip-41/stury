@@ -1,4 +1,4 @@
-//! Shell completion script generator (`bash`, `zsh`, `fish`, `powershell`, `elvish`)
+//! Shell completion script generator (`bash`, `zsh`, `fish`, `pwsh`, `elvish`)
 //! and focused tiered `--help` topic pages.
 
 #![forbid(unsafe_code)]
@@ -18,11 +18,12 @@ use super::input::{Res, map_write_err};
 use super::out::OutWriter;
 
 const SUBCOMMANDS: &[(&str, &str)] = &[
-    ("validate", "Validate syntax of structured data files"),
-    ("check", "Validate syntax, schemas, or declarative sq rules"),
+    (
+        "validate",
+        "Validate syntax, schemas, or declarative sq rules",
+    ),
     ("fmt", "Format or convert between structured formats"),
-    ("edit", "Lossless byte-preserving CST editing"),
-    ("patch", "Apply RFC 6902 JSON Patch losslessly via CST"),
+    ("edit", "Lossless byte-preserving CST editing and patching"),
     ("rewrite", "Streaming constant-RAM HTML5 rewriter"),
     ("diff", "Semantic tree and keyed columnar diff"),
     ("merge", "Guarded 3-way semantic CST merge"),
@@ -55,7 +56,7 @@ const SUBCOMMANDS: &[(&str, &str)] = &[
     ("repl", "Interactive cancellable multi-language query REPL"),
     (
         "serve",
-        "Run persistent JSON-RPC/NDJSON daemon (--stdio or --socket)",
+        "Run persistent JSON-RPC 2.0 daemon (--stdio or --socket)",
     ),
     (
         "mcp",
@@ -70,24 +71,24 @@ const SUBCOMMANDS: &[(&str, &str)] = &[
 ];
 
 fn formats_for(writable: bool) -> Vec<&'static str> {
-    KNOWN_FORMATS
+    let mut out: Vec<&'static str> = KNOWN_FORMATS
         .iter()
         .copied()
         .filter(|&n| {
-            if writable {
-                matches!(n, "raw" | "table" | "markdown")
-                    || (!matches!(
-                        n,
-                        "jsonl" | "yml" | "toml:1.0" | "toml:1.1" | "arrow:file" | "md"
-                    ) && F::from_name(n)
-                        .is_some_and(|f| f.caps().flags.intersects(C::WRITE_TREE | C::WRITE_BATCH)))
+            let want = if writable {
+                C::WRITE_TREE | C::WRITE_BATCH
             } else {
-                !matches!(n, "yml" | "arrow:stream" | "arrow:file" | "raw" | "table")
-                    && F::from_name(n)
-                        .is_some_and(|f| f.caps().flags.intersects(C::READ_TREE | C::READ_TABLE))
-            }
+                C::READ_TREE | C::READ_TABLE
+            };
+            F::from_name(n).is_some_and(|f| f.caps().flags.intersects(want))
         })
-        .collect()
+        .collect();
+    if writable {
+        out.extend(["arrow:stream", "raw", "table"]);
+    } else {
+        out.push("logfmt:clf");
+    }
+    out
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -117,7 +118,7 @@ impl VK {
             Self::Color => Some("auto always never"),
             Self::Report => Some("lines json sarif github gitlab junit"),
             Self::Facts => Some("preserve drop strict warn"),
-            Self::Strategy => Some("strict ours theirs conflict-markers"),
+            Self::Strategy => Some("fail ours theirs markers"),
             Self::Dups => Some("default last first all refuse"),
             Self::Encoding => {
                 Some("auto utf-8 utf-16le utf-16be utf-32le utf-32be latin1 windows-1252")
@@ -125,7 +126,9 @@ impl VK {
             Self::Compress => Some("none gzip zstd lz4"),
             Self::XmlMixed => Some("preserve text structured"),
             Self::YamlSchema => Some("core json failsafe 1.1"),
-            Self::SchemaDraft => Some("4 6 7 2019-09 2020-12"),
+            Self::SchemaDraft => {
+                Some("json-draft-04 json-draft-06 json-draft-07 json-draft-2019-09 json-schema")
+            }
             Self::MdView => Some("sections tables code links tasks frontmatter chunks"),
             _ => None,
         }
@@ -184,7 +187,7 @@ fn value_completions() -> Vec<(String, String)> {
         ("--to".into(), formats_for(true).join(" ")),
         (
             "--target".into(),
-            "rust ts typescript python sql-ddl json-schema proto avro".into(),
+            "rust typescript python sql json-schema proto avro".into(),
         ),
     ];
     for &(sub, verbs, _) in SUBCMD_COMPLETIONS {
@@ -280,7 +283,7 @@ _stury_completions() {{
 
   case "$subcmd:$prev" in
     schema:--to) COMPREPLY=( $(compgen -W "json-schema sql-ddl proto avro" -- "$cur") ); return 0 ;;
-    schema:--target) COMPREPLY=( $(compgen -W "rust ts typescript python sql-ddl json-schema proto avro" -- "$cur") ); return 0 ;;
+    schema:--target) COMPREPLY=( $(compgen -W "rust typescript python sql json-schema proto avro" -- "$cur") ); return 0 ;;
   esac
 
   case "$prev" in
@@ -376,7 +379,7 @@ fn gen_fish() -> String {
     );
     let _ = writeln!(
         s,
-        "complete -c stury -n '__fish_seen_subcommand_from schema; and __fish_seen_subcommand_from codegen' -l target -x -a 'rust ts typescript python sql-ddl json-schema proto avro' -d 'Codegen target'"
+        "complete -c stury -n '__fish_seen_subcommand_from schema; and __fish_seen_subcommand_from codegen' -l target -x -a 'rust typescript python sql json-schema proto avro' -d 'Codegen target'"
     );
     let (from_f, to_f) = (formats_for(false).join(" "), formats_for(true).join(" "));
     for &(l, sh, val, desc) in FLAGS {
@@ -408,7 +411,7 @@ fn gen_fish() -> String {
 
 fn gen_powershell() -> String {
     let mut s = String::with_capacity(6144);
-    s.push_str("# PowerShell completion for stury (generated by `stury completions powershell`)\n");
+    s.push_str("# PowerShell completion for stury (generated by `stury completions pwsh`)\n");
     s.push_str("Register-ArgumentCompleter -Native -CommandName stury -ScriptBlock {\n");
     s.push_str("    param($wordToComplete, $commandAst, $cursorPosition)\n");
     s.push_str("    $tokens = $commandAst.CommandElements | ForEach-Object { $_.Extent.Text }\n");
@@ -510,7 +513,6 @@ stury repl - interactive cancellable multi-language query REPL
 
 USAGE:
   stury repl [OPTIONS] [FILE]
-  stury --repl [OPTIONS] [FILE]
 
 OPTIONS:
   --jq | --sq | --sql | --jsonpath | --xpath | --css  Initial query language (default: jq)
@@ -532,7 +534,7 @@ REPL COMMANDS:
 EXAMPLES:
   stury repl data.json
   stury repl --sql metrics.csv
-  stury --repl --sq config.yaml
+  stury repl --sq config.yaml
 
 NOTES:
   Interactive TTY sessions support arrow/Home/End/word editing, Up/Down history,
@@ -597,7 +599,7 @@ SEE ALSO:
 ";
 
 pub(crate) const HELP_SERVE: &str = "\
-stury serve - persistent NDJSON / JSON-RPC 2.0 daemon
+stury serve - persistent JSON-RPC 2.0 daemon
 
 USAGE:
   stury serve --stdio [OPTIONS]
@@ -617,14 +619,14 @@ OPTIONS:
   --max-depth N, --max-steps N, --max-nodes N, --max-memory BYTES
 
 OPERATIONS:
-  ping, version, stats, query, validate/check, convert/fmt,
-  diff, edit, edit.batch, patch, merge, inspect, outline, schema.check, schema.infer, schema.impact,
+  ping, stats, query, validate, convert,
+  diff, edit, edit.batch, merge, inspect, outline, schema.check, schema.infer, schema.impact,
   db_status, db_query, db_get, db_put, db_delete, db_search, db_compact
 
 EXAMPLES:
   stury serve --stdio --max-cache 256
   stury serve --socket /tmp/stury.sock --baseline-root . --max-conns 32
-  echo '{\"id\":1,\"op\":\"ping\"}' | stury serve --stdio
+  echo '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}' | stury serve --stdio
 
 EXIT CODES:
   0    Clean shutdown
@@ -643,7 +645,6 @@ stury mcp - Model Context Protocol (MCP) JSON-RPC 2.0 server
 USAGE:
   stury mcp [OPTIONS]
   stury mcp --http <LOOPBACK_ADDR> [OPTIONS]
-  stury --mcp [OPTIONS]
 
 OPTIONS:
   --http ADDR              Opt-in loopback-only Streamable HTTP transport on POST /mcp
@@ -656,24 +657,24 @@ OPTIONS:
   --max-depth N, --max-steps N, --max-nodes N, --max-memory BYTES
 
 PROTOCOL:
-  Supports newline-delimited JSON-RPC 2.0 and Content-Length framing over stdio,
+  Supports newline-delimited JSON-RPC 2.0 over stdio,
   and opt-in loopback Streamable HTTP (POST /mcp) with Origin validation.
   Versions:  2025-11-25, 2025-06-18, 2025-03-26, 2024-11-05 (unknown -> latest)
   Methods:   initialize, notifications/initialized, ping, tools/list, tools/call,
              resources/list, resources/templates/list, resources/read,
              prompts/list, prompts/get
   Tools:     stury_query, stury_validate, stury_convert, stury_diff, stury_edit,
-             stury_edit_batch, stury_patch, stury_merge, stury_inspect, stury_outline,
+             stury_edit_batch, stury_merge, stury_inspect, stury_outline,
              stury_schema_check, stury_schema_infer, stury_schema_impact
   Resources: stury://formats, stury://languages, stury://help/<topic>, and
              workspace-jailed file://<path> resources
   Prompts:   inspect_and_query, safe_edit, schema_validate_and_check, diff_and_merge
   Files:     Tools and resources enforce workspace-jailed paths under --baseline-root;
-             edit, patch, and merge support in_place and dry_run unified diffs.
+             edit and merge support in_place and dry_run unified diffs.
 
 EXAMPLES:
   stury mcp --baseline-root /path/to/repo
-  stury --mcp --max-cache 64 --max-memory 268435456
+  stury mcp --max-cache 64 --max-memory 268435456
 
 EXIT CODES:
   0    Clean shutdown on EOF
@@ -690,17 +691,17 @@ pub(crate) const HELP_COMPLETIONS: &str = "\
 stury completions - generate shell completion scripts
 
 USAGE:
-  stury completions <bash|zsh|fish|powershell|elvish> [-o FILE]
+  stury completions <bash|zsh|fish|pwsh|elvish> [-o FILE]
 
 OPTIONS:
   -o, --output FILE    Write generated script to FILE instead of stdout
 
 EXAMPLES:
-  stury completions bash       > ~/.local/share/bash-completion/completions/stury
-  stury completions zsh        > \"${fpath[1]}/_stury\"
-  stury completions fish       > ~/.config/fish/completions/stury.fish
-  stury completions powershell > stury.ps1
-  stury completions elvish     > ~/.config/elvish/lib/stury.elv
+  stury completions bash   > ~/.local/share/bash-completion/completions/stury
+  stury completions zsh    > \"${fpath[1]}/_stury\"
+  stury completions fish   > ~/.config/fish/completions/stury.fish
+  stury completions pwsh   > stury.ps1
+  stury completions elvish > ~/.config/elvish/lib/stury.elv
 
 EXIT CODES:
   0  Success
@@ -716,11 +717,14 @@ mod tests {
 
     #[test]
     fn completions_and_known_flags_exact_parity() {
-        assert_eq!(FLAGS.len(), super::super::args::KNOWN_FLAGS.len());
-        for (&flag, &(name, _, _, _)) in super::super::args::KNOWN_FLAGS.iter().zip(FLAGS.iter()) {
+        assert_eq!(FLAGS.len(), super::super::args::KNOWN_FLAG_NAMES.len());
+        for (&flag, &(name, _, _, _)) in super::super::args::KNOWN_FLAG_NAMES
+            .iter()
+            .zip(FLAGS.iter())
+        {
             assert_eq!(name, flag);
         }
-        assert!(super::super::args::KNOWN_FLAGS.contains(&"db"));
+        assert!(super::super::args::KNOWN_FLAG_NAMES.contains(&"db"));
         for sh in [
             Shell::Bash,
             Shell::Zsh,

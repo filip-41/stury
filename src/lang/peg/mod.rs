@@ -1,7 +1,7 @@
 //! Pure `no_std + alloc` compiler for cut-bounded `~peg` grammars.
 //!
 //! Parses `~peg` grammars (supporting syntax rules `<-`, lexical rules `:=`,
-//! `%skip`, typed captures `:int`/`:float`/`:bool`/`:date`/`:timestamp`/`:null`/`:str`,
+//! `%skip`, typed captures `:int`/`:float`/`:bool`/`:date`/`:timestamp`/`:null`/`:string`,
 //! inline `(?<name:type> ...)` groups, Grok `%{FRAG:name:type}` atoms, explicit local cuts
 //! `^`/`~`, anchored regex atoms `/.../` and `~r/.../`), enforces Ford's static left-recursion
 //! and nullable-repetition safety checks, synthesizes LL(1) `FIRST`-set `Cut`s, and lowers to
@@ -45,16 +45,8 @@ impl Default for PegCompileOptions {
     }
 }
 
-/// Compiles a `~peg` grammar string into an immutable [`PegProgram`] using default options.
-pub fn compile(src: &str) -> Result<PegProgram, CompileError> {
-    compile_with_options(src, &PegCompileOptions::default())
-}
-
 /// Compiles a `~peg` grammar string into an immutable [`PegProgram`] with custom options.
-pub fn compile_with_options(
-    src: &str,
-    opts: &PegCompileOptions,
-) -> Result<PegProgram, CompileError> {
+pub fn compile(src: &str, opts: &PegCompileOptions) -> Result<PegProgram, CompileError> {
     let ast = parser::parse_grammar(src, opts)?;
     compiler::compile_ast(ast, opts)
 }

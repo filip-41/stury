@@ -63,6 +63,7 @@ fn eval_sql(batches: &[OwnedBatch], spec: &WindowSpec) -> Result<Vec<OwnedBatch>
         batches,
         spec,
         CmpMode::Sql3vl,
+        None,
         &InlineExecutor,
         &NeverCancel,
     )
@@ -702,7 +703,7 @@ fn mixed_batch_stream_window_partition_hash_parity_via_pipeline() {
     let (pipe_out, _) = PipelineGraph::new()
         .with_sink(Sink::Window(spec))
         .execute(
-            &BatchSliceSource::new(schema.to_vec(), &batches),
+            &BatchSliceSource::new(&batches, Some(schema.to_vec())),
             &InlineExecutor,
             &NeverCancel,
             &NoopClock,
@@ -854,7 +855,7 @@ fn lag_lead_default_type_validation_and_coercion() {
 #[test]
 fn nan_minmax_consistent_between_hash_agg_and_window_matching_duckdb() {
     let batch = batch_of(vec![col_f64(vec![1.0, f64::NAN, 5.0])], 3);
-    let src = BatchSliceSource::from_batches(core::slice::from_ref(&batch));
+    let src = BatchSliceSource::new(core::slice::from_ref(&batch), None);
     let (agg_out, _) = PipelineGraph::new()
         .with_sink(Sink::HashAggregate(AggregateSpec {
             group_by: Vec::new(),
@@ -971,7 +972,7 @@ fn window_variant_and_dictionary_partitions_never_collapse() {
     let var_bufs = if arena.is_empty() {
         BufferBackingList::Empty
     } else {
-        BufferBackingList::One(BufferBacking::from_vec(arena))
+        BufferBackingList::One(BufferBacking::from_vec(arena, None).unwrap())
     };
     let var_batch = batch_of(
         vec![
@@ -986,7 +987,7 @@ fn window_variant_and_dictionary_partitions_never_collapse() {
     let (var_out, _) = PipelineGraph::new()
         .with_sink(Sink::Window(spec))
         .execute(
-            &BatchSliceSource::from_batches(core::slice::from_ref(&var_batch)),
+            &BatchSliceSource::new(core::slice::from_ref(&var_batch), None),
             &InlineExecutor,
             &NeverCancel,
             &NoopClock,
@@ -1053,7 +1054,7 @@ fn window_partition_bucket_spill_under_tight_budget_matches_unspilled() {
     let (ref_out, _) = PipelineGraph::new()
         .with_sink(Sink::Window(spec.clone()))
         .execute(
-            &BatchSliceSource::from_batches(&batches),
+            &BatchSliceSource::new(&batches, None),
             &InlineExecutor,
             &NeverCancel,
             &NoopClock,
@@ -1070,7 +1071,7 @@ fn window_partition_bucket_spill_under_tight_budget_matches_unspilled() {
     })
     .with_sink(Sink::Window(spec))
     .execute(
-        &BatchSliceSource::from_batches(&batches),
+        &BatchSliceSource::new(&batches, None),
         &InlineExecutor,
         &NeverCancel,
         &NoopClock,
@@ -1283,7 +1284,7 @@ fn window_multi_chunk_variant_remap_absent_dict_constant_range_and_1fd_spill() {
                     ColumnData::Variant(Box::new(VariantColumn::from_parts(
                         meta,
                         views,
-                        BufferBackingList::One(BufferBacking::from_vec(arena)),
+                        BufferBackingList::One(BufferBacking::from_vec(arena, None).unwrap()),
                     ))),
                 ),
             ],
@@ -1406,6 +1407,7 @@ fn window_variant_minmax_nan_aligns_with_cmp_mode() {
             core::slice::from_ref(&batch),
             &sql_spec,
             mode,
+            None,
             &InlineExecutor,
             &NeverCancel,
         )
@@ -1516,7 +1518,8 @@ fn window_range_decimal_scale_and_variant_sum_avg() {
     #[cfg(feature = "std")]
     {
         let tp = ThreadPoolExecutor::new(2);
-        let w_par = eval_window(&[b_dec], &w_spec, CmpMode::Sql3vl, &tp, &NeverCancel).unwrap();
+        let w_par =
+            eval_window(&[b_dec], &w_spec, CmpMode::Sql3vl, None, &tp, &NeverCancel).unwrap();
         assert_eq!(
             col_scalars(&w_par[..1], 2),
             vec![ScalarValue::Float64(1.5), ScalarValue::Float64(2.0)]
@@ -1608,7 +1611,7 @@ fn window_budget_64kib_multi_partition_spills_bit_exact_and_fails_without_spill(
     })
     .with_sink(Sink::Window(spec.clone()))
     .execute(
-        &BatchSliceSource::from_batches(&batches),
+        &BatchSliceSource::new(&batches, None),
         &InlineExecutor,
         &NeverCancel,
         &NoopClock,
@@ -1620,7 +1623,7 @@ fn window_budget_64kib_multi_partition_spills_bit_exact_and_fails_without_spill(
         (0, 0, ref_rows.clone())
     );
 
-    let direct_out = eval_window_with_budget(
+    let direct_out = eval_window(
         &batches,
         &spec,
         CmpMode::Sql3vl,
@@ -1637,7 +1640,7 @@ fn window_budget_64kib_multi_partition_spills_bit_exact_and_fails_without_spill(
 
     let no_spill = Arc::new(BudgetPool::new(limit, None));
     assert_eq!(
-        eval_window_with_budget(
+        eval_window(
             &batches,
             &spec,
             CmpMode::Sql3vl,
@@ -1656,7 +1659,7 @@ fn window_budget_64kib_multi_partition_spills_bit_exact_and_fails_without_spill(
         })
         .with_sink(Sink::Window(spec.clone()))
         .execute(
-            &BatchSliceSource::from_batches(&batches),
+            &BatchSliceSource::new(&batches, None),
             &InlineExecutor,
             &NeverCancel,
             &NoopClock
@@ -1669,7 +1672,7 @@ fn window_budget_64kib_multi_partition_spills_bit_exact_and_fails_without_spill(
     let tiny_spill = Arc::new(MemSpillIo::new(2 * 1024));
     let tiny_pool = BudgetPool::new(limit, Some(Arc::clone(&tiny_spill) as _));
     assert_eq!(
-        eval_window_with_budget(
+        eval_window(
             &batches,
             &spec,
             CmpMode::Sql3vl,
@@ -1754,7 +1757,7 @@ fn window_phase_b_repartitions_colliding_bucket_and_enforces_eval_budget() {
     let limit = if cfg!(miri) { 4 * 1024 } else { 28 * 1024 };
     let spill = Arc::new(MemSpillIo::new(16 << 20));
     let pool = BudgetPool::new(limit, Some(Arc::clone(&spill) as _));
-    let got = eval_window_with_budget(
+    let got = eval_window(
         core::slice::from_ref(&batch),
         &spec,
         CmpMode::Sql3vl,
@@ -1771,7 +1774,7 @@ fn window_phase_b_repartitions_colliding_bucket_and_enforces_eval_budget() {
 
     let no_spill = BudgetPool::new(if cfg!(miri) { 3 * 1024 } else { 30 * 1024 }, None);
     assert_eq!(
-        eval_window_with_budget(
+        eval_window(
             core::slice::from_ref(&batch),
             &spec,
             CmpMode::Sql3vl,
@@ -1850,6 +1853,7 @@ fn window_spilled_utf8_outline_and_jq_total_order_parity() {
                 core::slice::from_ref(&batch),
                 &spec,
                 mode,
+                None,
                 &InlineExecutor,
                 &NeverCancel,
             )
@@ -1858,7 +1862,7 @@ fn window_spilled_utf8_outline_and_jq_total_order_parity() {
         let limit = if cfg!(miri) { 4 * 1024 } else { 32 * 1024 };
         let spill = Arc::new(MemSpillIo::new(16 << 20));
         let pool = BudgetPool::new(limit, Some(Arc::clone(&spill) as _));
-        let got = eval_window_with_budget(
+        let got = eval_window(
             core::slice::from_ref(&batch),
             &spec,
             mode,
@@ -1908,7 +1912,7 @@ fn window_parallel_and_serial_decimal_sum_overflow_match() {
         EngineError::Overflow
     );
     assert_eq!(
-        eval_window(&[batch], &spec, CmpMode::Sql3vl, &exec, &NeverCancel).unwrap_err(),
+        eval_window(&[batch], &spec, CmpMode::Sql3vl, None, &exec, &NeverCancel).unwrap_err(),
         EngineError::Overflow
     );
 }
@@ -1993,6 +1997,7 @@ fn window_bounded_halo_rows_do_not_cause_spurious_overflow() {
         (2, 6),
         (2, 0),
         CmpMode::Sql3vl,
+        SEED,
         &[WindowOp::Sum(0)],
         None,
     )
@@ -2150,6 +2155,7 @@ fn window_parallel_and_serial_i192_block_split_match() {
             core::slice::from_ref(&batch),
             &spec,
             CmpMode::Sql3vl,
+            None,
             ex,
             &NeverCancel,
         )
@@ -2442,8 +2448,7 @@ fn window_tracked_buf_batch_accounts_bb_total_in_partition_out_est() {
             arena.extend(core::iter::repeat_n(b'x'.wrapping_add(i as u8), str_len));
             views.push(StringView::new_outline(&arena[off as usize..], 0, off));
         }
-        let bk = BufferBacking::from_vec_with_budget(arena, Some(acct))
-            .expect("tracked buffer fits in budget");
+        let bk = BufferBacking::from_vec(arena, Some(acct)).expect("tracked buffer fits in budget");
         batch_of(
             vec![
                 col_i64(vec![1; n]),
@@ -2483,6 +2488,7 @@ fn window_tracked_buf_batch_accounts_bb_total_in_partition_out_est() {
             true,
             &spec,
             CmpMode::Sql3vl,
+            SEED,
             in_w,
             out_w,
             Some((&mut res, bb)),
@@ -2600,6 +2606,7 @@ fn run_materialized_spool(
                 single,
                 spec,
                 CmpMode::Sql3vl,
+                SEED,
                 in_row_w,
                 out_row_w,
                 Some((&mut res, bb)),

@@ -7,8 +7,6 @@
 use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
 
-#[cfg(feature = "cst")]
-use super::MAX_XML_DEPTH;
 use super::ns::NsScopeStack;
 use super::{decode_xml_into, decode_xml_ref, is_xml_char, is_xml_ws};
 #[cfg(feature = "cst")]
@@ -610,15 +608,9 @@ impl<P: XmlModePolicy> XmlParser<P> {
     }
 }
 
-/// Parses `src` into a lossless XML 1.0 + Namespaces [`CstTree`] with [`MAX_XML_DEPTH`].
-#[cfg(feature = "cst")]
-pub fn parse_xml_cst(src: SourceBuf) -> Result<CstTree, EE> {
-    parse_xml_cst_with_depth(src, MAX_XML_DEPTH)
-}
-
 /// Parses `src` into a lossless XML 1.0 + Namespaces [`CstTree`] enforcing `max_depth`.
 #[cfg(feature = "cst")]
-pub fn parse_xml_cst_with_depth(src: SourceBuf, max_depth: usize) -> Result<CstTree, EE> {
+pub fn parse_xml_cst(src: SourceBuf, max_depth: usize) -> Result<CstTree, EE> {
     let enc = XmlEnc::from(src.encoding());
     let st = CstState {
         b: CstBuilder::new(FormatId::Xml, src),

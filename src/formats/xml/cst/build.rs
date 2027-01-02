@@ -7,7 +7,7 @@ use alloc::{format, string::String, vec, vec::Vec};
 
 use super::layout::{XmlAttrList, XmlElement};
 use super::ns::EffectiveNsScope;
-use super::parse::{parse_xml_cst, parse_xml_cst_with_depth};
+use super::parse::parse_xml_cst;
 use super::{
     MAX_XML_DEPTH, detect_child_indent, detect_indent_step, element_close_tag, element_tag_name,
     escape_xml_attr, escape_xml_text, is_valid_qname, is_xml_ws, root_element, subtree_height,
@@ -104,8 +104,8 @@ pub(crate) fn format_xml_scalar_bytes(value: &VS) -> Result<Vec<u8>, EE> {
     match value {
         VS::Null => {}
         VS::Bool(b) => out.extend_from_slice(if *b { b"true" } else { b"false" }),
-        VS::Int(n) => out.extend_from_slice(format!("{n}").as_bytes()),
-        VS::Float(f) if f.is_finite() => out.extend_from_slice(format!("{f}").as_bytes()),
+        VS::Int(n) => crate::model::write::write_i64_bytes(*n, &mut out),
+        VS::Float(f) if f.is_finite() => crate::model::write::write_f64_display_bytes(*f, &mut out),
         VS::String(s) => escape_xml_text(s, &mut out)?,
         VS::Raw(raw) if canonical_decimal(raw.as_bytes()).is_some() => {
             out.extend_from_slice(raw.as_bytes());
@@ -192,16 +192,23 @@ pub(crate) fn parse_raw_xml_body(
     parent_depth: usize,
     preserve_space: bool,
 ) -> Result<CstTree, EE> {
-    let parsed = parse_xml_cst(SourceBuf::from_utf8(build_scoped_wrapper_bytes(
-        raw,
-        scope,
-        preserve_space,
-    )?)?)?;
+    let parsed = parse_xml_cst(
+        SourceBuf::from_utf8(build_scoped_wrapper_bytes(raw, scope, preserve_space)?)?,
+        MAX_XML_DEPTH,
+    )?;
     let wrapper = root_element(&parsed).ok_or(EE::SyntaxError)?;
     if parent_depth + subtree_height(&parsed, wrapper) > MAX_XML_DEPTH {
         return Err(EE::Limit(CstLimitError::NodeLimitExceeded));
     }
     Ok(parsed)
+}
+
+pub(super) fn xml_spec_items(val: &VS) -> Result<&[VS], EE> {
+    match val {
+        VS::Array(xs) if xs.is_empty() => Err(EE::EmptyMarkupArray),
+        VS::Array(xs) => Ok(xs),
+        other => Ok(core::slice::from_ref(other)),
+    }
 }
 
 /// Builds one or more child `XML_ELEMENT` nodes for a `(key, value)` member (expanding arrays).
@@ -214,11 +221,7 @@ pub(crate) fn build_xml_member_elements(
     depth: usize,
     out: &mut Vec<ChildId>,
 ) -> Result<NodeId, EE> {
-    let items: &[VS] = match value {
-        VS::Array(items) if items.is_empty() => return Err(EE::EmptyMarkupArray),
-        VS::Array(items) => items,
-        other => core::slice::from_ref(other),
-    };
+    let items = xml_spec_items(value)?;
     let mut first = NodeId::NONE;
     for item in items {
         let (lead, trail) = child_outer_trivia(ed, ctx)?;
@@ -625,7 +628,7 @@ pub(crate) fn parse_raw_xml_element(
     scope: &EffectiveNsScope,
     preserve_space: bool,
 ) -> Result<(CstTree, NodeId), EE> {
-    let parsed = parse_xml_cst_with_depth(
+    let parsed = parse_xml_cst(
         SourceBuf::from_utf8(build_scoped_wrapper_bytes(raw, scope, preserve_space)?)?,
         MAX_XML_DEPTH + 1,
     )?;

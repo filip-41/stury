@@ -29,7 +29,7 @@ use crate::engine::{
     estimate_batch_untracked_bytes,
 };
 use crate::host::{CancelToken, Clock, Executor};
-use crate::lang::jq::{JqCompileOptions, compile_jq_with_options};
+use crate::lang::jq::{JqCompileOptions, compile_jq};
 use crate::lang::sql::TableSchema;
 #[cfg(test)]
 use crate::model::columnar::ColumnVector;
@@ -564,11 +564,8 @@ pub fn run_pipeline(
                         )
                     }
                     PipelineLang::Jq => {
-                        let compiled =
-                            compile_jq_with_options(&q.expr, &JqCompileOptions::default())
-                                .map_err(|e| {
-                                    PipelineError::Stage(format!("jq compile error: {e}"))
-                                })?;
+                        let compiled = compile_jq(&q.expr, &JqCompileOptions::default())
+                            .map_err(|e| PipelineError::Stage(format!("jq compile error: {e}")))?;
                         let cfg = JqRunConfig {
                             max_mem_bytes: budget.limit(),
                             ..JqRunConfig::default()
@@ -845,21 +842,18 @@ fn compile_inline_schema(src: &str, dialect: Option<&str>) -> Result<SchemaDoc, 
     use crate::ops::schema::{
         EmptyResolver, SchemaDialect, SchemaLoadOptions, load_schema, sniff_schema_dialect,
     };
-    let d = match dialect {
+    let (d, pin) = match dialect {
         Some(raw) => {
             let norm = raw.trim().to_ascii_lowercase();
-            let resolved = SchemaDialect::from_name(&norm).or_else(|| {
-                norm.strip_prefix("draft-")
-                    .and_then(|s| SchemaDialect::from_name(&format!("json-draft-{s}")))
-            });
-            resolved.ok_or_else(|| {
+            let d = SchemaDialect::from_name(&norm).ok_or_else(|| {
                 PipelineError::Spec(format!("unsupported inline schema dialect '{norm}'"))
-            })?
+            })?;
+            (d, d.is_json() && norm != "json-schema")
         }
-        None => sniff_schema_dialect(src.as_bytes(), None),
+        None => (sniff_schema_dialect(src.as_bytes(), None), false),
     };
     let opts = SchemaLoadOptions {
-        dialect: Some(d),
+        dialect: pin.then_some(d),
         ..SchemaLoadOptions::default()
     };
     load_schema(src.as_bytes(), d, &opts, &EmptyResolver).map_err(|e| match e {
@@ -969,7 +963,7 @@ mod tests {
     fn pipeline_preserves_exact_types_with_sql_anonymize_and_quarantine() {
         let toml_spec = r#"
 name = "typed-etl"
-max_memory = "64M"
+max_memory = 67108864
 
 [source]
 path = "in-memory"
@@ -977,7 +971,7 @@ path = "in-memory"
 [[stages]]
 kind = "query"
 lang = "sql"
-expr = "SELECT id, email, amount, event_date, created_at, payload FROM input WHERE id >= 1"
+expr = "SELECT id, email, amount, event_date, created_at, payload FROM _ WHERE id >= 1"
 
 [[stages]]
 kind = "anonymize"
@@ -1146,13 +1140,13 @@ schema_inline = '{"type":"object","properties":{"amount":{"type":"number","minim
 version = 1
 
 [pipeline.daily]
-max_memory = "32M"
+max_memory = 33554432
 [pipeline.daily.source]
 path = "events.parquet"
 [[pipeline.daily.stages]]
 kind = "query"
 lang = "sql"
-expr = "SELECT * FROM input"
+expr = "SELECT * FROM _"
 [pipeline.daily.sink]
 path = "out.sqlite"
 format = "sqlite"
@@ -1418,5 +1412,148 @@ rules = [
         )
         .unwrap();
         assert_eq!((outcome.rows_valid, outcome.rows_failed), (0, 3));
+    }
+
+    #[cfg(feature = "fmt-config")]
+    #[test]
+    fn pipeline_spec_rejects_removed_aliases_and_shorthands() {
+        let bad_specs: &[(&str, &str)] = &[
+            ("budget alias", "budget = 1048576"),
+            ("max_memory string", r#"max_memory = "64M""#),
+            ("max_memory zero", "max_memory = 0"),
+            ("read alias", "[read]\npath = \"a.csv\""),
+            ("write alias", "[write]\npath = \"b.parquet\""),
+            (
+                "stage alias",
+                "[[stage]]\nkind = \"query\"\nlang = \"sql\"\nexpr = \"SELECT * FROM _\"",
+            ),
+            ("source string shorthand", r#"source = "a.csv""#),
+            ("sink string shorthand", r#"sink = "b.parquet""#),
+            ("source.file alias", "[source]\nfile = \"a.csv\""),
+            ("source.glob alias", "[source]\nglob = \"*.csv\""),
+            ("source.input alias", "[source]\ninput = \"a.csv\""),
+            (
+                "source.from alias",
+                "[source]\npath = \"a.csv\"\nfrom = \"csv\"",
+            ),
+            (
+                "source.sheet alias",
+                "[source]\npath = \"a.xlsx\"\nsheet = \"Sheet1\"",
+            ),
+            ("sink.file alias", "[sink]\nfile = \"b.parquet\""),
+            ("sink.output alias", "[sink]\noutput = \"b.parquet\""),
+            (
+                "sink.to alias",
+                "[sink]\npath = \"b.parquet\"\nto = \"parquet\"",
+            ),
+            (
+                "sink.sheet alias",
+                "[sink]\npath = \"b.xlsx\"\nsheet = \"Sheet1\"",
+            ),
+            (
+                "with string shorthand",
+                "[[stages]]\nkind = \"query\"\nlang = \"sql\"\nexpr = \"SELECT * FROM _\"\n[stages.with]\nother = \"b.csv\"",
+            ),
+            (
+                "with.file alias",
+                "[[stages]]\nkind = \"query\"\nlang = \"sql\"\nexpr = \"SELECT * FROM _\"\n[stages.with.other]\nfile = \"b.csv\"",
+            ),
+            (
+                "with.from alias",
+                "[[stages]]\nkind = \"query\"\nlang = \"sql\"\nexpr = \"SELECT * FROM _\"\n[stages.with.other]\npath = \"b.csv\"\nfrom = \"csv\"",
+            ),
+            (
+                "with.sheet alias",
+                "[[stages]]\nkind = \"query\"\nlang = \"sql\"\nexpr = \"SELECT * FROM _\"\n[stages.with.other]\npath = \"b.xlsx\"\nsheet = \"S1\"",
+            ),
+            (
+                "stage missing kind",
+                "[[stages]]\nlang = \"sql\"\nexpr = \"SELECT * FROM _\"",
+            ),
+            (
+                "stage type alias",
+                "[[stages]]\ntype = \"query\"\nlang = \"sql\"\nexpr = \"SELECT * FROM _\"",
+            ),
+            (
+                "stage op alias",
+                "[[stages]]\nop = \"query\"\nlang = \"sql\"\nexpr = \"SELECT * FROM _\"",
+            ),
+            (
+                "stage kind=sql",
+                "[[stages]]\nkind = \"sql\"\nexpr = \"SELECT * FROM _\"",
+            ),
+            (
+                "stage kind=sq",
+                "[[stages]]\nkind = \"sq\"\nexpr = \"input\"",
+            ),
+            ("stage kind=jq", "[[stages]]\nkind = \"jq\"\nexpr = \".\""),
+            ("stage kind=anon", "[[stages]]\nkind = \"anon\"\nseed = 1"),
+            (
+                "stage kind=validate",
+                "[[stages]]\nkind = \"validate\"\nschema_inline = \"{}\"",
+            ),
+            (
+                "query missing lang",
+                "[[stages]]\nkind = \"query\"\nexpr = \"SELECT * FROM _\"",
+            ),
+            (
+                "query sql key",
+                "[[stages]]\nkind = \"query\"\nsql = \"SELECT * FROM _\"",
+            ),
+            (
+                "query sq key",
+                "[[stages]]\nkind = \"query\"\nsq = \"input\"",
+            ),
+            ("query jq key", "[[stages]]\nkind = \"query\"\njq = \".\""),
+            (
+                "anon rule shorthand",
+                "[[stages]]\nkind = \"anonymize\"\nseed = 1\nrules = [\"email=email\"]",
+            ),
+            (
+                "anon rule field alias",
+                "[[stages]]\nkind = \"anonymize\"\nseed = 1\nrules = [{ field = \"email\", class = \"email\" }]",
+            ),
+            (
+                "anon rule column alias",
+                "[[stages]]\nkind = \"anonymize\"\nseed = 1\nrules = [{ column = \"email\", class = \"email\" }]",
+            ),
+            (
+                "anon rule action alias",
+                "[[stages]]\nkind = \"anonymize\"\nseed = 1\nrules = [{ path = \"email\", action = \"email\" }]",
+            ),
+            (
+                "check on_error=error",
+                "[[stages]]\nkind = \"check\"\nschema_inline = \"{}\"\non_error = \"error\"",
+            ),
+            (
+                "check on_error=abort",
+                "[[stages]]\nkind = \"check\"\nschema_inline = \"{}\"\non_error = \"abort\"",
+            ),
+            (
+                "check on_error=skip",
+                "[[stages]]\nkind = \"check\"\nschema_inline = \"{}\"\non_error = \"skip\"",
+            ),
+        ];
+        for (label, raw) in bad_specs {
+            assert!(
+                parse_pipeline_spec(raw.as_bytes(), Some(FormatId::Toml)).is_err(),
+                "expected spec '{label}' to be rejected:\n{raw}"
+            );
+        }
+
+        // Canonical CheckOnError values still parse.
+        assert_eq!(CheckOnError::parse("fail").unwrap(), CheckOnError::Fail);
+        assert_eq!(
+            CheckOnError::parse("quarantine").unwrap(),
+            CheckOnError::Quarantine
+        );
+
+        #[cfg(feature = "schema-validate")]
+        {
+            assert!(compile_inline_schema("{}", Some("draft-07")).is_err());
+            assert!(compile_inline_schema("{}", Some("draft-2020-12")).is_err());
+            assert!(compile_inline_schema("{}", Some("json-draft-07")).is_ok());
+            assert!(compile_inline_schema("{}", Some("json-draft-2020-12")).is_ok());
+        }
     }
 }

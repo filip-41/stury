@@ -209,8 +209,11 @@ mod tests {
     use crate::model::cst::source::SourceBuf;
 
     fn parse(raw: &[u8]) -> CstTree {
-        let tree = super::super::parse::parse_xml_cst(SourceBuf::from_utf8(raw.to_vec()).unwrap())
-            .unwrap();
+        let tree = super::super::parse::parse_xml_cst(
+            SourceBuf::from_utf8(raw.to_vec()).unwrap(),
+            crate::formats::xml::MAX_XML_DEPTH,
+        )
+        .unwrap();
         assert_eq!(tree.render(), raw);
         tree
     }

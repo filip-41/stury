@@ -43,9 +43,9 @@ pub(crate) enum SqBuiltinOut {
 type LocSpan = (usize, usize, Option<usize>, Option<usize>);
 type NodeStep = (VH, Option<u32>);
 /// Sort direction `(descending, nulls_first)` passed to [`SqHostHook::eval_window`].
-pub type SqSortDir = (bool, Option<bool>);
+pub(crate) type SqSortDir = (bool, Option<bool>);
 /// Window specification `(func, dirs, ignore_nulls, frame)` passed to [`SqHostHook::eval_window`].
-pub type SqWindowSpec<'a> = (&'a str, &'a [SqSortDir], bool, Option<WindowFrame>);
+pub(crate) type SqWindowSpec<'a> = (&'a str, &'a [SqSortDir], bool, Option<WindowFrame>);
 
 /// Optional host bridge injected by `ops::query` combining evaluation (`SqEvalHost`),
 /// lossless CST editing (`SqEditHost`), and declarative `check` finding sinks (`SqCheckHost`).
@@ -296,7 +296,8 @@ pub(super) fn find_entry(entries: &[(String, VH)], k: &str) -> Option<VH> {
 }
 #[inline]
 pub(super) fn vh_obj_get(h: VH, key: &str, st: &mut VmStore<'_>) -> Option<VH> {
-    find_entry(&vh_to_obj(h, st).ok()?, key)
+    let u = unwrap_val(h, st);
+    super::exec::lookup_field_bytes(u, key.as_bytes(), st)
 }
 
 #[inline]

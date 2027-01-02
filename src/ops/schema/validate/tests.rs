@@ -323,7 +323,7 @@ fn base64_numeric_cousin_isolation_spool_and_format_edges() {
         (None, None, None, Some(1))
     );
 
-    let tape_big = json::build(b"1e100").unwrap();
+    let tape_big = json::build(b"1e100", crate::formats::json::ParseOptions::default()).unwrap();
     for sch in [
         r#"{"type":"number","maximum":10}"#,
         r#"{"const":1}"#,
@@ -357,12 +357,14 @@ fn base64_numeric_cousin_isolation_spool_and_format_edges() {
         assert!(!r.valid && r.truncated);
     }
 
-    let deep_tape = json::build(b"[[[[1]]]]").unwrap();
+    let deep_tape =
+        json::build(b"[[[[1]]]]", crate::formats::json::ParseOptions::default()).unwrap();
     let dc_rep = validate_tape(
         &tu::json_doc(br#"{"const":[[[[1]]]]}"#),
         &deep_tape,
         &tu::opts_depth(2),
         &mut s,
+        None,
     );
     assert!(!dc_rep.valid && dc_rep.truncated);
 
@@ -572,9 +574,9 @@ fn cancel_token_aborts_tier1_and_tier2_without_inverting_silent_probes() {
     ));
 
     let t2_doc = tu::json_doc(br#"{"allOf":[{"not":{"type":"integer"}},{"if":{"type":"array"},"then":{"contains":{"type":"integer"}},"else":{"type":"null"}},{"anyOf":[{"type":"array"},{"type":"string"}]},{"oneOf":[{"type":"array"},{"type":"object"}]}]}"#);
-    let rep2 = validate_tape_with_cancel(
+    let rep2 = validate_tape(
         &t2_doc,
-        &json::build(br#"[1,2]"#).unwrap(),
+        &json::build(br#"[1,2]"#, crate::formats::json::ParseOptions::default()).unwrap(),
         &opts,
         &mut sc,
         Some(&tu::AlwaysCancel),
@@ -645,9 +647,14 @@ fn max_nodes_enforced_on_json_and_tape() {
         (
             validate_tape(
                 &doc,
-                &json::build(br#"[1,2,3,4]"#).unwrap(),
+                &json::build(
+                    br#"[1,2,3,4]"#,
+                    crate::formats::json::ParseOptions::default(),
+                )
+                .unwrap(),
                 &tight,
                 &mut sc,
+                None,
             ),
             Some(ExecTier::Tier2TapeVec),
         ),
@@ -755,7 +762,7 @@ fn tape_val_eval_silent_propagates_max_steps_and_max_depth() {
         ),
     ] {
         let doc = tu::json_doc(schema);
-        let tape = json::build_with_options(src, ParseOptions::default()).unwrap();
+        let tape = json::build(src, ParseOptions::default()).unwrap();
         assert_trunc(
             &check_tape_node(&doc, &tape, &tu::opts_depth(0), None),
             "max-depth",
@@ -806,13 +813,13 @@ fn tape_val_eval_silent_fails_fast_when_already_truncated() {
         ("contains-unique-uneval", br#"{"type":"array","contains":{"type":"object","properties":{"x":{"type":"object"}}},"uniqueItems":true,"unevaluatedItems":false}"#, br#"[{"x":{}},{"x":{}}]"#),
     ] {
         let doc = tu::json_doc(schema);
-        let tape = json::build_with_options(src, ParseOptions::default()).unwrap();
+        let tape = json::build(src, ParseOptions::default()).unwrap();
         assert_trunc(&check_tape_node(&doc, &tape, &opts_d, None), "max-depth", name);
         assert_trunc(&check_tape_node(&doc, &tape, &opts_s, None), "max-steps", name);
     }
 
     let uq_doc = tu::json_doc(br#"{"type":"array","uniqueItems":true,"unevaluatedItems":false}"#);
-    let uq_tape = json::build_with_options(br#"[[1],[2]]"#, ParseOptions::default()).unwrap();
+    let uq_tape = json::build(br#"[[1],[2]]"#, ParseOptions::default()).unwrap();
     let uq_opts = ValidateOptions {
         fail_fast: false,
         max_errors: 64,
@@ -827,7 +834,7 @@ fn tape_val_eval_silent_fails_fast_when_already_truncated() {
     );
 
     let simple_doc = tu::json_doc(br#"{"type":"object"}"#);
-    let simple_tape = json::build_with_options(br#"{}"#, ParseOptions::default()).unwrap();
+    let simple_tape = json::build(br#"{}"#, ParseOptions::default()).unwrap();
     let opts = ValidateOptions {
         fail_fast: false,
         max_errors: 64,
@@ -869,7 +876,7 @@ fn nested_eval_silent_propagates_depth_steps_and_cancel() {
         ("contains-in-not", br#"{"not":{"type":"array","contains":{"type":"object","properties":{"x":{"type":"integer"}}}}}"#, br#"[{"x":1}]"#, 2, 3),
     ] {
         let doc = tu::json_doc(schema);
-        let tape = json::build_with_options(src, ParseOptions::default()).unwrap();
+        let tape = json::build(src, ParseOptions::default()).unwrap();
         let base = ValidateOptions { fail_fast: false, max_errors: 64, ..ValidateOptions::default() };
         assert_trunc(&check_tape_node(&doc, &tape, &ValidateOptions { max_depth: md, ..base.clone() }, None), "max-depth", name);
         assert_trunc(&check_tape_node(&doc, &tape, &ValidateOptions { max_steps: ms, ..base.clone() }, None), "max-steps", name);
@@ -932,7 +939,7 @@ fn tape_val_eval_obj_post_truncation_guards() {
         ("patternProperties-then-patternProperties", br#"{"type":"object","patternProperties":{"^a":{"type":"object","properties":{"b":{"type":"object"}}},"a$":{"type":"integer"}}}"#, br#"{"a":{"b":{}}}"#, 1, 2),
     ] {
         let doc = tu::json_doc(schema);
-        let tape = json::build_with_options(src, ParseOptions::default()).unwrap();
+        let tape = json::build(src, ParseOptions::default()).unwrap();
         assert_trunc(&check_tape_node(&doc, &tape, &ValidateOptions { max_depth: md, ..base.clone() }, None), "max-depth", name);
         assert_trunc(&check_tape_node(&doc, &tape, &ValidateOptions { max_steps: ms, ..base.clone() }, None), "max-steps", name);
     }
@@ -1074,11 +1081,12 @@ fn t1_sink_unique_items_skipped_at_limit_and_truncates_scratch() {
                 &doc,
                 src,
                 &ValidateOptions::default(),
-                &mut sc
+                &mut sc,
+                None,
             )),
             ["maxItems", "uniqueItems"]
         );
-        let ff = validate_json_bytes(&doc, src, &ValidateOptions::fail_fast(), &mut sc);
+        let ff = validate_json_bytes(&doc, src, &ValidateOptions::fail_fast(), &mut sc, None);
         assert_trunc(&ff, "maxItems", "uniqueItems fail_fast");
         assert!(sc.unique_elems.is_empty());
     }
@@ -1096,7 +1104,7 @@ fn t1_sink_unique_items_skipped_at_limit_and_truncates_scratch() {
         ExecTier::Tier1Stream,
     );
     sink.root_pending = true;
-    let err = json::parse_with_options(nested_src, &mut sink, ParseOptions::default()).unwrap_err();
+    let err = json::parse(nested_src, &mut sink, ParseOptions::default()).unwrap_err();
     assert_eq!(err.kind, ParseErrorKind::SinkAborted);
     assert_eq!(sink.scratch.unique_elems.len(), 2);
     assert_eq!(
@@ -1112,7 +1120,7 @@ fn t1_sink_unique_items_skipped_at_limit_and_truncates_scratch() {
 #[test]
 fn t1_sink_spool_subtracts_frame_depth() {
     let src = br#"{"x":1}"#;
-    let tape = json::build_with_options(src, ParseOptions::default()).unwrap();
+    let tape = json::build(src, ParseOptions::default()).unwrap();
     let mut sc = ValidateScratch::new();
     for (name, schema) in [
         ("3x-not", br#"{"type":"object","properties":{"x":{"not":{"not":{"not":{"type":"string"}}}}}}"#.as_slice()),
@@ -1123,9 +1131,9 @@ fn t1_sink_spool_subtracts_frame_depth() {
         let rj3 = tu::check_json_opts(&doc, src, &o3);
         assert_trunc(&rj3, "max-depth", name);
         assert_eq!(rj3.stats.spooled_subtrees, 1, "{name}");
-        assert_trunc(&validate_tape(&doc, &tape, &o3, &mut sc), "max-depth", name);
+        assert_trunc(&validate_tape(&doc, &tape, &o3, &mut sc, None), "max-depth", name);
         let rj4 = tu::check_json_opts(&doc, src, &o4);
-        let rt4 = validate_tape(&doc, &tape, &o4, &mut sc);
+        let rt4 = validate_tape(&doc, &tape, &o4, &mut sc, None);
         assert!(rj4.valid && !rj4.truncated && rt4.valid && !rt4.truncated, "{name}");
     }
 }
@@ -1144,9 +1152,10 @@ fn t1_sink_try_eval_scalar_combinator_restores_steps_on_spool_fallback() {
     assert_eq!(rj.stats.spooled_subtrees, 1);
     let rt = validate_tape(
         &doc,
-        &json::build_with_options(src, ParseOptions::default()).unwrap(),
+        &json::build(src, ParseOptions::default()).unwrap(),
         &opts,
         &mut ValidateScratch::new(),
+        None,
     );
     assert_trunc(&rt, "max-depth", "tape parity");
 }
@@ -1197,7 +1206,7 @@ fn t1_sink_cancel_precedes_count_only_max_depth_and_node_limit() {
     );
     base.root_pending = true;
     assert_eq!(
-        json::parse_with_options(deep_skip, &mut base, ParseOptions::default())
+        json::parse(deep_skip, &mut base, ParseOptions::default())
             .unwrap_err()
             .kind,
         ParseErrorKind::SinkAborted
@@ -1219,7 +1228,7 @@ fn t1_sink_cancel_precedes_count_only_max_depth_and_node_limit() {
     );
     csink.root_pending = true;
     assert_eq!(
-        json::parse_with_options(deep_skip, &mut csink, ParseOptions::default())
+        json::parse(deep_skip, &mut csink, ParseOptions::default())
             .unwrap_err()
             .kind,
         ParseErrorKind::SinkAborted
@@ -1261,7 +1270,7 @@ fn validate_batch_named_with_cancel_stops_mid_batch() {
 
     let fast_doc =
         tu::json_doc(br#"{"type":"object","properties":{"a":{"type":"integer","minimum":1}}}"#);
-    let rep_pre = validate_batch_named_with_cancel(
+    let rep_pre = validate_batch_named(
         &fast_doc,
         &batch,
         &["a"],
@@ -1277,7 +1286,7 @@ fn validate_batch_named_with_cancel_stops_mid_batch() {
     let row_doc = tu::json_doc(
         br#"{"type":"object","patternProperties":{"^a$":{"type":"integer","minimum":10}}}"#,
     );
-    let rep_row = validate_batch_named_with_cancel(
+    let rep_row = validate_batch_named(
         &row_doc,
         &batch,
         &["a"],
@@ -1297,7 +1306,7 @@ fn validate_batch_named_with_cancel_stops_mid_batch() {
     let str_doc =
         tu::json_doc(br#"{"type":"object","properties":{"s":{"type":"string","minLength":5}}}"#);
     let str_batch = tu::batch_one(tu::col_sv(&["a", "b", "c", "d"]), 4);
-    let rep_fast = validate_batch_named_with_cancel(
+    let rep_fast = validate_batch_named(
         &str_doc,
         &str_batch,
         &["s"],

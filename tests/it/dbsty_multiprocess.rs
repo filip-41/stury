@@ -104,14 +104,14 @@ fn busy_timeout_waits_for_lock_and_gc_lock() {
     // RO open waits for exclusive GC.lock up to busy_timeout_ms.
     let gc_guard = vfs.try_lock_exclusive("GC.lock").unwrap();
     assert!(matches!(
-        DbEngine::open_read_only(vfs.clone(), DbOptions::read_only()),
+        DbEngine::open(vfs.clone(), DbOptions::read_only()),
         Err(DbError::Locked)
     ));
     let releaser2 = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(40));
         drop(gc_guard);
     });
-    let ro = DbEngine::open_read_only(vfs.clone(), ro_opts(2_000)).unwrap();
+    let ro = DbEngine::open(vfs.clone(), ro_opts(2_000)).unwrap();
     releaser2.join().unwrap();
     ro.close().unwrap();
 }
@@ -148,7 +148,7 @@ fn multithread_os_rw_writer_and_ro_readers_stress() {
         let done_r = Arc::clone(&done);
         readers.push(std::thread::spawn(move || {
             let opts = ro_opts(5_000);
-            let ro = DbEngine::open_read_only(vfs_r.clone(), opts.clone()).unwrap();
+            let ro = DbEngine::open(vfs_r.clone(), opts.clone()).unwrap();
             let pinned = ro.begin_read().unwrap();
             let pinned_seq = pinned.read_seq();
             let pinned_head = pinned.get("events", &[ScalarValue::Int64(0)]).unwrap();
@@ -159,7 +159,7 @@ fn multithread_os_rw_writer_and_ro_readers_stress() {
                 assert!(s.read_seq() >= last_seq);
                 last_seq = s.read_seq();
                 assert!(s.get("events", &[ScalarValue::Int64(0)]).unwrap().is_some());
-                let ro2 = DbEngine::open_read_only(vfs_r.clone(), opts.clone()).unwrap();
+                let ro2 = DbEngine::open(vfs_r.clone(), opts.clone()).unwrap();
                 assert!(
                     ro2.begin_read()
                         .unwrap()
@@ -205,7 +205,7 @@ fn concurrent_begin_read_and_refresh_never_mismatches_seq_and_view() {
         true,
     );
 
-    let ro = DbEngine::open_read_only(vfs.clone(), ro_opts(5_000)).unwrap();
+    let ro = DbEngine::open(vfs.clone(), ro_opts(5_000)).unwrap();
     let done = Arc::new(AtomicBool::new(false));
 
     let rw_c = Arc::clone(&rw);
@@ -267,7 +267,7 @@ fn concurrent_ro_close_and_refresh_is_safe() {
     rw.close().unwrap();
 
     for _ in 0..20 {
-        let ro = DbEngine::open_read_only(vfs.clone(), ro_opts(2_000)).unwrap();
+        let ro = DbEngine::open(vfs.clone(), ro_opts(2_000)).unwrap();
         let ro_c = Arc::clone(&ro);
         let ro_r = Arc::clone(&ro);
         let closer = std::thread::spawn(move || {
@@ -306,7 +306,7 @@ fn open_read_only_racing_with_wal_rollover() {
 
     let mut opens = 0usize;
     while !done.load(Ordering::Acquire) {
-        let ro = DbEngine::open_read_only(vfs.clone(), ro_opts(5_000)).unwrap();
+        let ro = DbEngine::open(vfs.clone(), ro_opts(5_000)).unwrap();
         assert!(
             ro.begin_read()
                 .unwrap()

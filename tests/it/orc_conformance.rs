@@ -12,9 +12,7 @@ use std::sync::Arc;
 use crate::common::cli::cli_ok;
 use crate::common::mocks::{TempDir, TrackBudget};
 
-use stury::formats::orc::{
-    OrcBatchWriter, OrcCodec, OrcReadOptions, OrcSource, OrcWriteOptions, read_orc_batches,
-};
+use stury::formats::orc::{OrcBatchWriter, OrcCodec, OrcReadOptions, OrcSource, OrcWriteOptions};
 use stury::host::{InlineExecutor, NeverCancel, OwnedReadAt};
 use stury::model::columnar::{
     BudgetAccount, ColumnVector, LogicalType, ScalarValue, TimeUnit, TimezoneTable, VariantRef,
@@ -164,7 +162,7 @@ fn orc_sql_where_mid_stripe_returns_exact_filtered_row() {
         0,
     );
     let mut orc_bytes = Vec::new();
-    let mut w = OrcBatchWriter::with_options(OrcWriteOptions {
+    let mut w = OrcBatchWriter::new(OrcWriteOptions {
         codec: OrcCodec::None,
         stripe_rows: n,
         ..Default::default()
@@ -292,13 +290,16 @@ fn orc_union_with_struct_and_map_encodes_variant_without_null_loss() {
         2,
     );
 
-    let batches = read_orc_batches(
+    let batches = stury::formats::orc::OrcSource::new(
         Arc::new(OwnedReadAt::from_vec(file)),
         None,
-        Vec::new(),
-        &InlineExecutor,
-        &NeverCancel,
+        stury::formats::orc::OrcReadOptions {
+            projection: None,
+            predicates: Vec::new(),
+            ..Default::default()
+        },
     )
+    .and_then(|__s| stury::formats::orc::read_orc_batches(&__s, &InlineExecutor, &NeverCancel))
     .unwrap();
     let col = &batches[0].columns[0];
     let stury::model::columnar::ColumnData::Variant(vc) = &col.data else {
@@ -332,8 +333,8 @@ fn orc_union_with_struct_and_map_encodes_variant_without_null_loss() {
 
 #[test]
 fn orc_dictionary_v2_bomb_is_zero_copy_and_budget_bounded() {
-    // 1 single 4 KiB dictionary entry referenced by 50,000 rows: previously copied 200 MiB!
-    // With zero-copy DICTIONARY_V2 it stores 4 KiB ONCE + 50k * 16 B StringViews (~804 KiB).
+    // 1 single 4 KiB dictionary entry referenced by 50,000 rows: zero-copy DICTIONARY_V2
+    // stores 4 KiB once plus 50k * 16 B StringViews (~804 KiB).
     let rows = 50_000usize;
     let dict_str = vec![b'A'; 4096];
     let mut dict_len = Vec::new();
@@ -368,20 +369,24 @@ fn orc_dictionary_v2_bomb_is_zero_copy_and_budget_bounded() {
     );
 
     let budget = Arc::new(TrackBudget::capped(4 * 1024 * 1024)); // 4 MiB ceiling vs 200 MiB naive!
-    let src = OrcSource::with_file_meta(
+    let src = OrcSource::new(
         Arc::new(OwnedReadAt::from_vec(file.clone())),
-        Arc::new(
+        Some(Arc::new(
             OrcSource::new(
                 Arc::new(OwnedReadAt::from_vec(file)),
                 None,
-                Vec::new(),
-                None,
+                stury::formats::orc::OrcReadOptions {
+                    projection: None,
+                    predicates: Vec::new(),
+                    dynamic_filter: None,
+                    ..Default::default()
+                },
             )
             .unwrap()
             .file_meta()
             .as_ref()
             .clone(),
-        ),
+        )),
         OrcReadOptions {
             budget: Some(Arc::clone(&budget) as Arc<dyn BudgetAccount>),
             ..Default::default()
@@ -436,8 +441,12 @@ fn orc_decimal_omitted_scale_defaults_to_zero_and_timestamp_stats_epoch() {
     let src = OrcSource::new(
         Arc::new(OwnedReadAt::from_vec(file)),
         None,
-        Vec::new(),
-        None,
+        stury::formats::orc::OrcReadOptions {
+            projection: None,
+            predicates: Vec::new(),
+            dynamic_filter: None,
+            ..Default::default()
+        },
     )
     .unwrap();
     assert_eq!(
@@ -487,7 +496,7 @@ fn orc_decimal_omitted_scale_defaults_to_zero_and_timestamp_stats_epoch() {
         0,
     );
     let mut ts_orc = Vec::new();
-    let mut w = OrcBatchWriter::new(WriteOptions::default()).unwrap();
+    let mut w = OrcBatchWriter::new(OrcWriteOptions::default()).unwrap();
     w.begin(&["naive", "utc"], &schema, &mut ts_orc).unwrap();
     w.write_batch(&batch, &mut ts_orc).unwrap();
     w.finish(&mut ts_orc).unwrap();
@@ -495,8 +504,12 @@ fn orc_decimal_omitted_scale_defaults_to_zero_and_timestamp_stats_epoch() {
     let ts_src = OrcSource::new(
         Arc::new(OwnedReadAt::from_vec(ts_orc)),
         None,
-        Vec::new(),
-        None,
+        stury::formats::orc::OrcReadOptions {
+            projection: None,
+            predicates: Vec::new(),
+            dynamic_filter: None,
+            ..Default::default()
+        },
     )
     .unwrap();
     let meta = ts_src.file_meta();
@@ -525,10 +538,22 @@ fn orc_rejects_mismatched_footer_rows_and_duplicate_writer_columns() {
         1,
         99, // mismatch: sum(stripes)=1 != footer=99
     );
-    assert!(OrcSource::new(Arc::new(OwnedReadAt::from_vec(bad)), None, Vec::new(), None).is_err());
+    assert!(
+        OrcSource::new(
+            Arc::new(OwnedReadAt::from_vec(bad)),
+            None,
+            stury::formats::orc::OrcReadOptions {
+                projection: None,
+                predicates: Vec::new(),
+                dynamic_filter: None,
+                ..Default::default()
+            }
+        )
+        .is_err()
+    );
 
     let mut out = Vec::new();
-    let mut w = OrcBatchWriter::new(WriteOptions::default()).unwrap();
+    let mut w = OrcBatchWriter::new(OrcWriteOptions::default()).unwrap();
     assert!(
         w.begin(
             &["dup", "dup"],
@@ -545,14 +570,20 @@ fn orc_parquet_avro_roundtrip_and_cli_commands() {
 {"id":2,"name":"bob"}
 "#;
     let wo = WriteOptions::default();
-    let orc = stury::convert(ndjson, FormatId::Ndjson, FormatId::Orc, &wo).unwrap();
-    stury::validate(&orc, FormatId::Orc).unwrap();
+    let ro = stury::ReadOptions::default();
+    let (ex, nc) = (&stury::host::InlineExecutor, &stury::host::NeverCancel);
+    let (orc, _) =
+        stury::convert(ndjson, FormatId::Ndjson, FormatId::Orc, None, &wo, ex, nc).unwrap();
+    stury::validate(&orc, FormatId::Orc, &ro, ex, nc).unwrap();
     assert_eq!(stury::sniff(&orc).format, Some(FormatId::Orc));
 
-    let pq = stury::convert(&orc, FormatId::Orc, FormatId::Parquet, &wo).unwrap();
-    let avro = stury::convert(&pq, FormatId::Parquet, FormatId::Avro, &wo).unwrap();
-    let orc2 = stury::convert(&avro, FormatId::Avro, FormatId::Orc, &wo).unwrap();
-    let csv = stury::convert(&orc2, FormatId::Orc, FormatId::Csv, &wo).unwrap();
+    let (pq, _) =
+        stury::convert(&orc, FormatId::Orc, FormatId::Parquet, None, &wo, ex, nc).unwrap();
+    let (avro, _) =
+        stury::convert(&pq, FormatId::Parquet, FormatId::Avro, None, &wo, ex, nc).unwrap();
+    let (orc2, _) =
+        stury::convert(&avro, FormatId::Avro, FormatId::Orc, None, &wo, ex, nc).unwrap();
+    let (csv, _) = stury::convert(&orc2, FormatId::Orc, FormatId::Csv, None, &wo, ex, nc).unwrap();
     assert_eq!(
         std::str::from_utf8(&csv).unwrap(),
         "id,name\n1,alice\n2,bob\n"

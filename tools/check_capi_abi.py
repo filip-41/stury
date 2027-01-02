@@ -2,7 +2,7 @@
 """C ABI hygiene checker for `bindings/c/include/stury.h` and `target/release/libstury_c.so`.
 
 Compiles a minimal C header ABI probe shared object from `bindings/c/include/stury.h`
-(keeping opaque `stury_*_t` / `StuCursorV1` handles incomplete), verifies C11 and C++11
+(keeping opaque `stury_*_t` handles incomplete), verifies C11 and C++11
 header cleanliness, optionally checks dynamic symbol exports in `target/release/libstury_c.so`,
 and validates all public POD struct layouts, enums, and signatures with `abigail-tools`
 (`abidw`, `abilint`, `abidiff`), failing on any `abidiff` exit code != 0.
@@ -30,7 +30,7 @@ _PTR_PROBES = (
     ("html_pos", "stury_html_pos_t"), ("codec", "stury_codec_t"),
     ("arrow_schema", "struct ArrowSchema"), ("arrow_array", "struct ArrowArray"),
     ("arrow_stream", "struct ArrowArrayStream"), ("doc", "stury_doc_t"),
-    ("cursor", "StuCursorV1"), ("cursor_alias", "stury_cursor_t"),
+    ("cursor", "stury_cursor_t"),
     ("edit", "stury_edit_t"), ("schema", "stury_schema_t"), ("query", "stury_query_t"),
     ("html_rewriter", "stury_html_rewriter_t"), ("html_el", "stury_html_el_t"),
     ("partial", "stury_partial_t"), ("db", "stury_db_t"), ("db_read", "stury_db_read_t"),

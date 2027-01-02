@@ -119,7 +119,7 @@ When you want to keep source formatting, comments, or original UTF-8/UTF-16/BOM 
 | File pattern | Magic / size | Role |
 | --- | --- | --- |
 | `LOCK` | `DBSTYLK1` (`64 B`) | Advisory exclusive writer lock (`db_uuid`, holder nonce, generation, epoch) |
-| `CURRENT` | `DBSTYSB1` (`8 KiB` = 2 × `4 KiB` slots) | Ping-pong superblock storing active `CommitSeq`, manifest ID, WAL ID, and 5 CoW B+Tree root `(PageId, CRC32C)` pairs |
+| `CURRENT` | `DBSTYSB1` (`8 KiB` = 2 × `4 KiB` slots) | Ping-pong superblock storing active `CommitSeq`, manifest ID, WAL ID, and 4 CoW B+Tree root `(PageId, CRC32C)` pairs |
 | `MANIFEST-{id:016x}.mnf` | `MNFE` (32 KiB blocks) | Catalog snapshot and delta log (tables, indexes, `.sty`/`VLOG`/`.sidx` segments, delete bitmaps, retired files) |
 | `WAL-{id:016x}.wal` | `WBTX` (32 KiB recyclable blocks) | Fragmented (`Full`/`First`/`Middle`/`Last`/`CheckpointBarrier`) CRC32C-checked write-ahead log with optional raw LZ4 batch compression |
 | `VLOG-{id:016x}.vlg` | Value log segments | Stores large row payloads (`> vlog_threshold_bytes`, default `1 KiB`) outside the B+Tree; rolls over at `256 MiB` |

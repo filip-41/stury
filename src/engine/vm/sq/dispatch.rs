@@ -171,9 +171,8 @@ pub(crate) fn eval_sq_builtin_id(
             if let Some(f) = raw_f64(item, c.st) {
                 return one(VH::from_f64(acc.as_f64().unwrap_or(0.0) + f));
             }
-            let fn_name = vh_str(args[2], c.st).unwrap_or_else(|| String::from("avg"));
             Err(alloc::format!(
-                "{fn_name}() expects numbers, got {}",
+                "avg() expects numbers, got {}",
                 type_name_of(item, c.st)
             ))
         }
@@ -797,7 +796,7 @@ fn eval_extra_codec_net(
                 obj!(c.st; "scheme" => sc, "userinfo" => ui, "host" => ho, "port" => p.port.map_or(VH::NULL, |n| VH::from_i64(i64::from(n))), "path" => pa, "query" => qu, "fragment" => fr),
             )
         }
-        Op::SQ_BI_PARSE_QUERY..=Op::SQ_BI_PARSE_LOGFMT => {
+        Op::SQ_BI_PARSE_QUERY | Op::SQ_BI_PARSE_LOGFMT => {
             let s = c.s(0)?;
             let pairs = if id == Op::SQ_BI_PARSE_LOGFMT {
                 net::parse_logfmt(&s).map_err(String::from)?

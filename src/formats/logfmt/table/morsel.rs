@@ -11,13 +11,13 @@ use super::super::clf::{DetectedLogFormat, sniff_log_format};
 use super::super::parse::{
     FunnelLexer128, LineScratch, RawValSpan, is_blank_or_comment, run_line_into_sink,
 };
-use super::super::{LogfmtOptions, stream_logfmt_zero_dom_with_bom};
+use super::super::{LogfmtOptions, stream_logfmt_zero_dom};
 use super::adaptive::{AdaptiveCol, PredictedKey, new_adaptive_for_type};
 use super::{
     KEY_CACHE_SLOTS, LogfmtTableResult, MAX_MORSEL_BYTES, MIN_MORSEL_BYTES, cancelled_err, oom_err,
     parse_err_to_source, widen_col_type,
 };
-use crate::host::{CancelToken, Executor, InlineExecutor, SyncLock};
+use crate::host::{CancelToken, Executor, SyncLock};
 use crate::kern::utf8::{is_all_ascii, validate_utf8};
 use crate::model::columnar::{
     BATCH_SIZE, BudgetAccount, ColumnData, ColumnVector, LogicalType, OwnedBatch, ScalarValue,
@@ -514,7 +514,7 @@ pub(super) fn decode_morsel_via_sink(
         cancelled: false,
         cancel,
     };
-    let res = stream_logfmt_zero_dom_with_bom(slice, opts, strip_bom, &mut sink);
+    let res = stream_logfmt_zero_dom(slice, LogfmtOptions { strip_bom, ..opts }, &mut sink);
     if sink.cancelled {
         return Err(cancelled_err());
     }
@@ -688,30 +688,10 @@ fn merge_morsel_results(morsels: Vec<MorselBuilder>) -> Result<LogfmtTableResult
     })
 }
 
-/// Parses `bytes` as `logfmt`/CLF directly into schema-reconciled 2,048-row [`OwnedBatch`]es
-/// (single-threaded convenience wrapper over [`read_logfmt_table_batches_parallel`]).
-pub fn read_logfmt_table_batches(
-    bytes: &[u8],
-    opts: LogfmtOptions,
-    cancel: &dyn CancelToken,
-) -> Result<LogfmtTableResult, SourceError> {
-    read_logfmt_table_batches_parallel(bytes, opts, &InlineExecutor, cancel)
-}
-
 /// Parses `bytes` as `logfmt`/CLF in parallel across `\n`-owned 64–256 KiB morsels using the
-/// injected [`Executor`] (zero global pools, safe under `active_workers == 1`).
-pub fn read_logfmt_table_batches_parallel(
-    bytes: &[u8],
-    opts: LogfmtOptions,
-    exec: &dyn Executor,
-    cancel: &dyn CancelToken,
-) -> Result<LogfmtTableResult, SourceError> {
-    read_logfmt_table_batches_parallel_with_budget(bytes, opts, None, exec, cancel)
-}
-
-/// Like [`read_logfmt_table_batches_parallel`], accounting owned string pack buffers against
-/// `budget` when supplied.
-pub fn read_logfmt_table_batches_parallel_with_budget(
+/// injected [`Executor`] (zero global pools, safe under `active_workers == 1`), accounting owned
+/// string pack buffers against `budget` when supplied.
+pub fn read_logfmt_table_batches(
     bytes: &[u8],
     opts: LogfmtOptions,
     budget: Option<Arc<dyn BudgetAccount>>,

@@ -361,7 +361,7 @@ pub(crate) fn copy_non_null_row_budgeted(
 }
 
 #[inline]
-pub(crate) fn copy_non_null_row_checked(
+pub(super) fn copy_non_null_row_checked(
     src: &ColumnVector<'_>,
     phys: usize,
     dst: &mut ColumnData<'static>,
@@ -816,7 +816,8 @@ fn resolve_owned_dict_values(
         }
         return (values.len() <= n / 2).then(|| values.clone_to_owned_dict_arc());
     }
-    (values.len() <= n / 2).then(|| ColumnVector::seal_dict_arc(values.clone().into_owned()))
+    (values.len() <= n / 2)
+        .then(|| ColumnVector::seal_dict_arc(values.clone().into_owned(None).unwrap()))
 }
 
 /// Gathers `rows` (`<= BATCH_SIZE`) from `batch` into a dense [`OwnedBatch`], skipping columns
@@ -955,7 +956,7 @@ pub(crate) fn gather_to_owned_batches_chunked(
 /// Converts a slice of scalar rows into a dense [`OwnedBatch`], splitting per-column string/variant
 /// arenas cleanly below `i32::MAX` offsets and optionally tracking newly allocated buffers against
 /// `budget`.
-pub(crate) fn scalars_rows_to_owned_batch_with_budget<R: AsRef<[ScalarValue]>>(
+pub(super) fn scalars_rows_to_owned_batch_with_budget<R: AsRef<[ScalarValue]>>(
     rows: &[R],
     schema: &[LogicalType],
     batch_seq: u64,

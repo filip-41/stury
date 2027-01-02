@@ -15,7 +15,7 @@ use crate::common::cli::{
     json_field as field, parse_json_scalar,
 };
 #[cfg(unix)]
-use crate::common::cli::{code_of, stderr_str, stury_bin as bin};
+use crate::common::cli::{code_of, send_signal, stderr_str, stury_bin as bin};
 use crate::common::mocks::TempDir;
 use stury::formats::xml as fxml;
 use stury::model::columnar::ScalarValue;
@@ -67,7 +67,7 @@ fn walk_gitignore_globs_hidden_and_deterministic_order() {
             (
                 &[
                     "--no-config",
-                    "--include",
+                    "--glob",
                     "sub/[bc].{json,yaml}",
                     "--jq",
                     "-r",
@@ -82,8 +82,8 @@ fn walk_gitignore_globs_hidden_and_deterministic_order() {
                     "--no-config",
                     "--glob",
                     "**/*.json",
-                    "--exclude",
-                    "sub/**",
+                    "--glob",
+                    "!sub/**",
                     "--jq",
                     "-r",
                     ".id",
@@ -95,8 +95,12 @@ fn walk_gitignore_globs_hidden_and_deterministic_order() {
         ],
     );
 
-    // 4. --no-ignore picks up ignored.json (invalid JSON), so `check` fails!
-    let (_, err) = cli_err_in(&tmp.0, &["check", "--no-config", "--no-ignore", "."], None);
+    // 4. --no-ignore picks up ignored.json (invalid JSON), so `validate` fails!
+    let (_, err) = cli_err_in(
+        &tmp.0,
+        &["validate", "--no-config", "--no-ignore", "."],
+        None,
+    );
     assert!(err.contains("ignored.json"), "{err}");
 }
 
@@ -107,13 +111,13 @@ fn walk_sturyignore_negation_and_files_from() {
     tmp.write("bad.json", "{broken");
     tmp.write("good.json", r#"{"ok":true}"#);
 
-    cli_ok_raw_in(&tmp.0, &["check", "--no-config", "."], None);
+    cli_ok_raw_in(&tmp.0, &["validate", "--no-config", "."], None);
 
     // --files-from reads explicit paths
     let list = tmp.write_s("list.txt", "good.json\n");
     cli_ok_raw_in(
         &tmp.0,
-        &["check", "--no-config", "--files-from", &list],
+        &["validate", "--no-config", "--files-from", &list],
         None,
     );
 }
@@ -189,9 +193,9 @@ schema = "schemas/user.schema.json"
     cli_exit_cases_in(
         &tmp.0,
         &[
-            (&["check", "configs/app.cfg"], None, 0),
-            (&["check", "users/good.json"], None, 0),
-            (&["check", "users/bad.json"], None, 1),
+            (&["validate", "configs/app.cfg"], None, 0),
+            (&["validate", "users/good.json"], None, 0),
+            (&["validate", "users/bad.json"], None, 1),
         ],
     );
 
@@ -251,7 +255,7 @@ fn ci_reporters_sarif_junit_github_json_and_baseline_drift() {
         &cli_expect_in(
             &tmp.0,
             &[
-                "check",
+                "validate",
                 "--no-config",
                 "--schema",
                 "schema.json",
@@ -285,7 +289,7 @@ fn ci_reporters_sarif_junit_github_json_and_baseline_drift() {
     let xml = cli_expect_in(
         &tmp.0,
         &[
-            "check",
+            "validate",
             "--no-config",
             "--schema",
             "schema.json",
@@ -298,7 +302,8 @@ fn ci_reporters_sarif_junit_github_json_and_baseline_drift() {
         1,
     )
     .0;
-    fxml::validate(xml.as_bytes()).unwrap_or_else(|e| panic!("invalid JUnit XML ({e:?}):\n{xml}"));
+    fxml::validate(xml.as_bytes(), fxml::MAX_XML_DEPTH)
+        .unwrap_or_else(|e| panic!("invalid JUnit XML ({e:?}):\n{xml}"));
     assert!(xml.contains("tests=\"2\" failures=\"1\""), "{xml}");
     assert!(xml.contains("name=\"ok.json\"/>"), "{xml}");
     assert!(xml.contains("<failure type="), "{xml}");
@@ -307,7 +312,7 @@ fn ci_reporters_sarif_junit_github_json_and_baseline_drift() {
     let gh = cli_expect_in(
         &tmp.0,
         &[
-            "check",
+            "validate",
             "--no-config",
             "--schema",
             "schema.json",
@@ -324,16 +329,16 @@ fn ci_reporters_sarif_junit_github_json_and_baseline_drift() {
         "{gh}"
     );
 
-    // 4. Structured JSON via --ci-format alias
+    // 4. Structured JSON via --report json
     let jr = parse_json_scalar(
         &cli_expect_in(
             &tmp.0,
             &[
-                "check",
+                "validate",
                 "--no-config",
                 "--schema",
                 "schema.json",
-                "--ci-format",
+                "--report",
                 "json",
                 "bad.json",
             ],
@@ -351,7 +356,7 @@ fn ci_reporters_sarif_junit_github_json_and_baseline_drift() {
     cli_ok_raw_in(
         &tmp.0,
         &[
-            "check",
+            "validate",
             "--no-config",
             "--schema",
             "schema.json",
@@ -369,7 +374,7 @@ fn ci_reporters_sarif_junit_github_json_and_baseline_drift() {
     let (_, err) = cli_expect_in(
         &tmp.0,
         &[
-            "check",
+            "validate",
             "--no-config",
             "--schema",
             "schema.json",
@@ -389,7 +394,7 @@ fn ci_reporters_sarif_junit_github_json_and_baseline_drift() {
         &cli_expect_in(
             &tmp.0,
             &[
-                "check",
+                "validate",
                 "--no-config",
                 "--schema",
                 "schema.json",
@@ -415,7 +420,7 @@ fn ci_reporters_sarif_junit_github_json_and_baseline_drift() {
     let (_, err) = cli_expect_in(
         &tmp.0,
         &[
-            "check",
+            "validate",
             "--no-config",
             "--schema",
             "schema.json",
@@ -475,7 +480,7 @@ fn quarantine_ndjson_csv_and_circuit_breakers() {
     cli_err_contains_in(
         &tmp.0,
         &[
-            "check",
+            "validate",
             "--no-config",
             "--quarantine",
             qpath.to_str().unwrap(),
@@ -492,7 +497,7 @@ fn quarantine_ndjson_csv_and_circuit_breakers() {
     cli_err_contains_in(
         &tmp.0,
         &[
-            "check",
+            "validate",
             "--no-config",
             "--skip-bad",
             "--max-bad-ratio",
@@ -507,7 +512,7 @@ fn quarantine_ndjson_csv_and_circuit_breakers() {
     cli_ok_raw_in(
         &tmp.0,
         &[
-            "check",
+            "validate",
             "--no-config",
             "--skip-bad",
             "--max-bad-ratio",
@@ -673,12 +678,7 @@ fn sigint_cancels_long_running_query_with_exit_130() {
     let n = reader.read_line(&mut first_line).expect("read sentinel");
     assert!(n > 0 && first_line.trim() == "1", "got={first_line:?}");
 
-    let pid = child.id().to_string();
-    let kill_st = Command::new("kill")
-        .args(["-INT", &pid])
-        .status()
-        .expect("send SIGINT");
-    assert!(kill_st.success());
+    assert!(send_signal(child.id(), "INT"), "send SIGINT");
 
     let out = child.wait_with_output().expect("wait stury");
     assert_eq!(
@@ -712,7 +712,7 @@ fn untrusted_stury_toml_rejects_quarantine_and_path_escapes() {
         "repo/stury.toml",
         "version = 1\n[check]\nquarantine = \"../pwned.ndjson\"\n",
     );
-    cli_expect_raw_in(&repo, &["check", "ok.json"], None, 2);
+    cli_expect_raw_in(&repo, &["validate", "ok.json"], None, 2);
     assert!(!tmp.path("pwned.ndjson").exists());
 
     // 2–5. Escaping baseline, rule schema, lib_dirs, and symlink-escaping schema are all rejected.
@@ -736,7 +736,7 @@ fn untrusted_stury_toml_rejects_quarantine_and_path_escapes() {
     }
     for cfg in escape_configs {
         tmp.write("repo/stury.toml", cfg);
-        cli_err_contains_in(&repo, &["check", "ok.json"], None, 2, &["escapes"]);
+        cli_err_contains_in(&repo, &["validate", "ok.json"], None, 2, &["escapes"]);
     }
 }
 
@@ -765,7 +765,7 @@ fn walk_ignores_symlink_diamond_dos_and_out_of_repo_dir_symlinks() {
     }
 
     let t0 = std::time::Instant::now();
-    cli_ok_raw_in(&repo, &["check", "--no-config", "."], None);
+    cli_ok_raw_in(&repo, &["validate", "--no-config", "."], None);
     assert!(
         t0.elapsed().as_secs() < 5,
         "walk should finish immediately without following dir symlinks"
@@ -917,11 +917,11 @@ fn quarantine_multifile_cumulative_csv_utf8_unterminated_and_schema() {
         .collect();
     assert_eq!(qlines.len(), 2, "both files must append: {qlines:?}");
 
-    // 2. Cumulative --max-bad-rows 1 trips across files AND aborts CI `check --report json` immediately!
+    // 2. Cumulative --max-bad-rows 1 trips across files AND aborts CI `validate --report json` immediately!
     cli_err_contains_in(
         &tmp.0,
         &[
-            "check",
+            "validate",
             "--no-config",
             "--report",
             "json",
@@ -970,7 +970,7 @@ fn quarantine_multifile_cumulative_csv_utf8_unterminated_and_schema() {
         .collect();
     assert_eq!(qcsv_lines.len(), 2, "qcsv={qcsv_lines:?}");
 
-    // 4. `check --schema` on CSV quarantines both syntax-broken AND schema-failing rows in ONE file.
+    // 4. `validate --schema` on CSV quarantines both syntax-broken AND schema-failing rows in ONE file.
     tmp.write(
         "row.schema.json",
         r#"{"type":"object","required":["id","name"],"properties":{"id":{"type":"integer","minimum":1},"name":{"type":"string"}}}"#,
@@ -983,7 +983,7 @@ fn quarantine_multifile_cumulative_csv_utf8_unterminated_and_schema() {
     cli_ok_raw_in(
         &tmp.0,
         &[
-            "check",
+            "validate",
             "--no-config",
             "--schema",
             "row.schema.json",
@@ -1011,17 +1011,18 @@ fn empty_walk_ci_reports_dotfiles_gitignore_and_config_precedence() {
     // 1. Empty directory walk emits valid empty SARIF 2.1.0 and JUnit XML.
     let sarif = parse_json_scalar(&cli_ok_in(
         &empty,
-        &["check", "--no-config", "--report", "sarif", "."],
+        &["validate", "--no-config", "--report", "sarif", "."],
         None,
     ));
     assert_eq!(*field(&sarif, "version"), ScalarValue::Utf8("2.1.0".into()));
 
     let xml = cli_ok_in(
         &empty,
-        &["check", "--no-config", "--report", "junit", "."],
+        &["validate", "--no-config", "--report", "junit", "."],
         None,
     );
-    fxml::validate(xml.as_bytes()).unwrap_or_else(|e| panic!("invalid JUnit XML: {e:?}\n{xml}"));
+    fxml::validate(xml.as_bytes(), fxml::MAX_XML_DEPTH)
+        .unwrap_or_else(|e| panic!("invalid JUnit XML: {e:?}\n{xml}"));
     assert!(xml.contains("tests=\"0\" failures=\"0\""), "{xml}");
 
     // 2. Hidden dotfiles/dotdirs like `.github/workflows/ci.yml` and `.eslintrc.json` are skipped
@@ -1043,7 +1044,7 @@ fn empty_walk_ci_reports_dotfiles_gitignore_and_config_precedence() {
         &["gh_ci", "eslint", "not_ignored_outside_git"],
     );
 
-    // 3. `stury check --output out.sarif .` succeeds when `stury.toml` sets `[check] report = "sarif"`.
+    // 3. `stury validate --output out.sarif .` succeeds when `stury.toml` sets `[check] report = "sarif"`.
     let cfgdir = tmp.mkdir("cfgprec");
     tmp.write(
         "cfgprec/stury.toml",
@@ -1053,7 +1054,7 @@ fn empty_walk_ci_reports_dotfiles_gitignore_and_config_precedence() {
     let out_sarif = cfgdir.join("out.sarif");
     cli_ok_raw_in(
         &cfgdir,
-        &["check", "--output", out_sarif.to_str().unwrap(), "."],
+        &["validate", "--output", out_sarif.to_str().unwrap(), "."],
         None,
     );
     let s = parse_json_scalar(&fs::read_to_string(&out_sarif).unwrap());
@@ -1080,7 +1081,7 @@ fn empty_walk_ci_reports_dotfiles_gitignore_and_config_precedence() {
     cli_ok_raw_in(
         &syn,
         &[
-            "check",
+            "validate",
             "--no-config",
             "--update-baseline",
             "bl.json",
@@ -1092,7 +1093,13 @@ fn empty_walk_ci_reports_dotfiles_gitignore_and_config_precedence() {
     tmp.write("synbl/bad.json", "\n\n\n\n{\n  \"a\": \n}\n");
     let (_, err) = cli_expect_in(
         &syn,
-        &["check", "--no-config", "--baseline", "bl.json", "bad.json"],
+        &[
+            "validate",
+            "--no-config",
+            "--baseline",
+            "bl.json",
+            "bad.json",
+        ],
         None,
         0,
     );
@@ -1150,11 +1157,11 @@ fn stury_toml_default_query_lang_precedence_and_subcommands() {
         "\"ada\""
     );
 
-    // `stury --mcp` inherits `defaults.query_lang = "sq"` when `lang` is omitted.
+    // `stury mcp` inherits `defaults.query_lang = "sq"` when `lang` is omitted.
     let mcp_msg = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"stury_query","arguments":{"filter":"input.a + 1","path":"data.json"}}}"#;
     cli_ok_contains_in(
         &proj,
-        &["--mcp"],
+        &["mcp"],
         Some(format!("{mcp_msg}\n").as_bytes()),
         &["42", "\"isError\":false"],
     );

@@ -132,7 +132,8 @@ impl AnonClass {
         }
     }
 
-    /// Parses a class name and optional inline parameter (`bucket:10`, `jitter:0.05`, `date-shift:30`).
+    /// Parses a canonical class name and optional inline parameter (`numeric-bucket:10`,
+    /// `numeric-jitter:0.05`, `date-shift:30`).
     pub fn parse(spec: &str) -> Result<Self, AnonymizeError> {
         let s = spec.trim();
         let (head, arg) = match s.split_once(':') {
@@ -152,7 +153,7 @@ impl AnonClass {
                 reject_arg(arg)?;
                 Ok(Self::Email)
             }
-            "ipv4" | "ip" => {
+            "ipv4" => {
                 reject_arg(arg)?;
                 Ok(Self::Ipv4 {
                     preserve_prefix: None,
@@ -163,11 +164,11 @@ impl AnonClass {
                 reject_arg(arg)?;
                 Ok(Self::Ipv6)
             }
-            "uuid" | "guid" => {
+            "uuid" => {
                 reject_arg(arg)?;
                 Ok(Self::Uuid)
             }
-            "phone" | "tel" => {
+            "phone" => {
                 reject_arg(arg)?;
                 Ok(Self::Phone { full_hash: false })
             }
@@ -175,7 +176,7 @@ impl AnonClass {
                 reject_arg(arg)?;
                 Ok(Self::Phone { full_hash: true })
             }
-            "string-shape" | "shape" => {
+            "string-shape" => {
                 reject_arg(arg)?;
                 Ok(Self::StringShape)
             }
@@ -183,7 +184,7 @@ impl AnonClass {
                 reject_arg(arg)?;
                 Ok(Self::Token)
             }
-            "numeric-bucket" | "bucket" => {
+            "numeric-bucket" => {
                 let w: f64 = arg.unwrap_or("10").parse().map_err(|_| {
                     AnonymizeError::InvalidRule(format!("invalid bucket width: {s}"))
                 })?;
@@ -194,7 +195,7 @@ impl AnonClass {
                 }
                 Ok(Self::NumericBucket { width: w })
             }
-            "numeric-jitter" | "jitter" => {
+            "numeric-jitter" => {
                 let r: f64 = arg
                     .unwrap_or("0.05")
                     .parse()
@@ -206,7 +207,7 @@ impl AnonClass {
                 }
                 Ok(Self::NumericJitter { rel: r })
             }
-            "date-shift" | "date" => {
+            "date-shift" => {
                 let d: i32 = arg.unwrap_or("30").parse().map_err(|_| {
                     AnonymizeError::InvalidRule(format!("invalid date-shift days: {s}"))
                 })?;
@@ -222,7 +223,7 @@ impl AnonClass {
                 reject_arg(arg)?;
                 Ok(Self::Redact)
             }
-            "drop" | "delete" => {
+            "drop" => {
                 reject_arg(arg)?;
                 Ok(Self::Drop)
             }
@@ -499,7 +500,7 @@ pub fn derive_seed_key(seed: u64) -> [u8; 32] {
     key
 }
 
-/// Parses a TOML rules document containing `[[rule]]` (or `[[rules]]`) entries.
+/// Parses a TOML rules document containing `[[rules]]` entries.
 pub fn parse_rules_toml(src: &str) -> Result<Vec<AnonRule>, AnonymizeError> {
     #[cfg(not(feature = "fmt-config"))]
     {
@@ -510,8 +511,11 @@ pub fn parse_rules_toml(src: &str) -> Result<Vec<AnonRule>, AnonymizeError> {
     }
     #[cfg(feature = "fmt-config")]
     {
-        let tape = crate::formats::toml::parse_toml_tape(src.as_bytes())
-            .map_err(|e| AnonymizeError::InvalidRule(format!("invalid TOML rules: {e}")))?;
+        let tape = crate::formats::toml::parse_toml_tape(
+            src.as_bytes(),
+            &crate::formats::toml::TomlParseOptions::default(),
+        )
+        .map_err(|e| AnonymizeError::InvalidRule(format!("invalid TOML rules: {e}")))?;
         let mut rules = Vec::new();
         if tape.nodes().is_empty() {
             return Ok(rules);
@@ -521,7 +525,7 @@ pub fn parse_rules_toml(src: &str) -> Result<Vec<AnonRule>, AnonymizeError> {
         while cur < root_end {
             let key = tape_str(&tape, cur).unwrap_or_default();
             let val_idx = cur + 1;
-            if key != "rule" && key != "rules" {
+            if key != "rules" {
                 return Err(AnonymizeError::InvalidRule(format!(
                     "unsupported TOML section header '{key}'"
                 )));
@@ -536,7 +540,7 @@ pub fn parse_rules_toml(src: &str) -> Result<Vec<AnonRule>, AnonymizeError> {
             while item < arr_end {
                 if tape.nodes()[item].kind() != Some(NodeKind::Object) {
                     return Err(AnonymizeError::InvalidRule(String::from(
-                        "each [[rule]] entry must be a TOML table",
+                        "each [[rules]] entry must be a TOML table",
                     )));
                 }
                 rules.push(parse_rule_table(&tape, item)?);
@@ -607,8 +611,8 @@ fn parse_rule_table(tape: &TreeTape<'_>, obj_idx: usize) -> Result<AnonRule, Ano
         let key = tape_str(tape, cur).unwrap_or_default();
         let val_idx = cur + 1;
         match key.as_str() {
-            "path" | "field" | "pattern" => pattern = Some(req_str(val_idx, &key)?),
-            "class" | "action" => class = Some(AnonClass::parse(&req_str(val_idx, &key)?)?),
+            "path" => pattern = Some(req_str(val_idx, "path")?),
+            "class" => class = Some(AnonClass::parse(&req_str(val_idx, "class")?)?),
             "per_field" => per_field = req_bool(val_idx, "per_field")?,
             "full_ip_space" => full_ip_space = Some(req_bool(val_idx, "full_ip_space")?),
             "phone_full_hash" => phone_full_hash = Some(req_bool(val_idx, "phone_full_hash")?),
@@ -644,14 +648,14 @@ fn parse_rule_table(tape: &TreeTape<'_>, obj_idx: usize) -> Result<AnonRule, Ano
     }
 
     let pat = pattern
-        .ok_or_else(|| AnonymizeError::InvalidRule(String::from("[[rule]] missing path/field")))?;
+        .ok_or_else(|| AnonymizeError::InvalidRule(String::from("[[rules]] missing path")))?;
     if pat.trim().is_empty() {
         return Err(AnonymizeError::InvalidRule(String::from(
-            "[[rule]] path/field must not be empty",
+            "[[rules]] path must not be empty",
         )));
     }
     let mut cls = class
-        .ok_or_else(|| AnonymizeError::InvalidRule(format!("[[rule]] '{pat}' missing class")))?;
+        .ok_or_else(|| AnonymizeError::InvalidRule(format!("[[rules]] '{pat}' missing class")))?;
     match &mut cls {
         AnonClass::NumericBucket { width: w } => {
             if let Some(ov) = width.take() {
@@ -720,7 +724,7 @@ fn parse_rule_table(tape: &TreeTape<'_>, obj_idx: usize) -> Result<AnonRule, Ano
     ] {
         if unused {
             return Err(AnonymizeError::InvalidRule(format!(
-                "[[rule]] '{pat}': {msg}"
+                "[[rules]] '{pat}': {msg}"
             )));
         }
     }
@@ -1274,49 +1278,10 @@ impl Anonymizer {
         ))
     }
 
-    /// Streams newline-delimited JSON (NDJSON) records, rewriting matching fields while enforcing
-    /// `self.opts.max_memory_bytes` (zero CST overhead).
-    pub fn anonymize_ndjson(
-        &mut self,
-        src: &[u8],
-        dups_refuse: bool,
-    ) -> Result<(Vec<u8>, AnonymizeReport), AnonymizeError> {
-        self.anonymize_line_stream(src, dups_refuse, false, false)
-    }
-
-    /// Streams NDJSON input, writing either NDJSON (`out_rfc7464 = false`) or RFC 7464
-    /// RS-prefixed records (`out_rfc7464 = true`).
-    pub fn anonymize_ndjson_as(
-        &mut self,
-        src: &[u8],
-        dups_refuse: bool,
-        out_rfc7464: bool,
-    ) -> Result<(Vec<u8>, AnonymizeReport), AnonymizeError> {
-        self.anonymize_line_stream(src, dups_refuse, false, out_rfc7464)
-    }
-
-    /// Streams RFC 7464 (`application/json-seq`) RS-prefixed (`0x1e`) records, preserving `0x1e`
-    /// record separators on output.
-    pub fn anonymize_rfc7464(
-        &mut self,
-        src: &[u8],
-        dups_refuse: bool,
-    ) -> Result<(Vec<u8>, AnonymizeReport), AnonymizeError> {
-        self.anonymize_line_stream(src, dups_refuse, true, true)
-    }
-
-    /// Streams RFC 7464 (`application/json-seq`) RS-prefixed (`0x1e`) input (including multi-line
-    /// records), writing either RFC 7464 (`out_rfc7464 = true`) or NDJSON (`out_rfc7464 = false`).
-    pub fn anonymize_rfc7464_as(
-        &mut self,
-        src: &[u8],
-        dups_refuse: bool,
-        out_rfc7464: bool,
-    ) -> Result<(Vec<u8>, AnonymizeReport), AnonymizeError> {
-        self.anonymize_line_stream(src, dups_refuse, true, out_rfc7464)
-    }
-
-    fn anonymize_line_stream(
+    /// Streams NDJSON (`src_rfc7464 = false`) or RFC 7464 (`src_rfc7464 = true`) records, writing
+    /// NDJSON (`out_rfc7464 = false`) or RFC 7464 RS-prefixed records (`out_rfc7464 = true`),
+    /// enforcing `self.opts.max_memory_bytes` (zero CST overhead).
+    pub fn anonymize_line_stream(
         &mut self,
         src: &[u8],
         dups_refuse: bool,
@@ -1364,7 +1329,7 @@ impl Anonymizer {
         dups_refuse: bool,
         acc: &mut ReportAcc,
     ) -> Result<Vec<u8>, AnonymizeError> {
-        let tape = json::build(record)
+        let tape = json::build(record, json::ParseOptions::default())
             .map_err(|_| AnonymizeError::Parse(String::from("invalid JSON record")))?;
         acc.records_processed = acc.records_processed.saturating_add(1);
         if tape.nodes().is_empty() {
@@ -1447,7 +1412,7 @@ impl Anonymizer {
     /// [`Detector`] and returns aggregate findings with zero raw values.
     pub fn detect_json(src: &[u8]) -> Result<Vec<DetectionFinding>, AnonymizeError> {
         let mut det = Detector::new();
-        let tape = json::build(src)
+        let tape = json::build(src, json::ParseOptions::default())
             .map_err(|_| AnonymizeError::Parse(String::from("invalid JSON document")))?;
         if !tape.nodes().is_empty() {
             let mut path = Vec::new();
@@ -1474,7 +1439,7 @@ impl Anonymizer {
             if trimmed.is_empty() {
                 continue;
             }
-            let tape = json::build(trimmed)
+            let tape = json::build(trimmed, json::ParseOptions::default())
                 .map_err(|_| AnonymizeError::Parse(String::from("invalid JSON record")))?;
             if !tape.nodes().is_empty() {
                 let mut path = Vec::new();
@@ -1601,7 +1566,7 @@ pub fn format_rule_path(path: &[String]) -> String {
     }
 }
 
-pub(crate) fn push_lp_str(out: &mut String, tag: char, s: &str) {
+fn push_lp_str(out: &mut String, tag: char, s: &str) {
     out.push(tag);
     out.push_str(&format!("{}:", s.len()));
     out.push_str(s);
@@ -2249,7 +2214,9 @@ mod tests {
         };
         let mut anon = Anonymizer::new(key, AnonMode::Pseudonymize, opts).unwrap();
         let src = br#"{"email":"alice@secretcorp.com"}"#;
-        let (out, rep) = anon.anonymize_ndjson(src, false).unwrap();
+        let (out, rep) = anon
+            .anonymize_line_stream(src, false, false, false)
+            .unwrap();
         let out_s = core::str::from_utf8(&out).unwrap();
         assert!(out_s.contains(".invalid"), "{out_s}");
         assert!(!out_s.contains("alice@secretcorp.com"), "{out_s}");

@@ -17,22 +17,22 @@ use crate::model::facts::{
 use crate::model::{Node, NodeKind, NodeRole, TreeTape, node_flags, node_ns};
 
 /// High-bit tag identifying a virtual XML namespace handle (`0x8000_0000 | vns_id`).
-pub(crate) const VNS_TAG: u32 = 0x8000_0000;
+const VNS_TAG: u32 = 0x8000_0000;
 
 /// Sentinel parent index for the root node (`0`).
 pub(crate) const NO_PARENT: u32 = u32::MAX;
 
 /// Materialized virtual XPath 1.0 `namespace::` node synthesized lazily from [`TreeTape::ns_scopes`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct VirtualNs {
+struct VirtualNs {
     /// Preorder tape index of the owning [`NodeKind::Element`].
-    pub(crate) owner_elem: u32,
+    owner_elem: u32,
     /// Zero-based deterministic ordinal within `owner_elem`'s in-scope namespaces.
-    pub(crate) ordinal: u16,
+    ordinal: u16,
     /// Interned namespace prefix (`PrefixId::DEFAULT` = `""`, `PrefixId::XML` = `"xml"`).
-    pub(crate) prefix: PrefixId,
+    prefix: PrefixId,
     /// Interned namespace URI (`NamespaceId::XML` for implicit `xml` binding).
-    pub(crate) uri: NamespaceId,
+    uri: NamespaceId,
 }
 
 /// Returns `true` when `handle` refers to a virtual XML namespace node (`0x8000_0000 | id`).
@@ -426,7 +426,7 @@ impl<'a, 'src> TapeIndex<'a, 'src> {
     /// Looks up a materialized [`VirtualNs`] by handle.
     #[inline]
     #[must_use]
-    pub(crate) fn get_vns(&self, handle: u32) -> Option<VirtualNs> {
+    fn get_vns(&self, handle: u32) -> Option<VirtualNs> {
         is_vns(handle)
             .then(|| {
                 self.vns

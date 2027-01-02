@@ -7,12 +7,10 @@ use crate::common::cst::{
 use stury::formats::json;
 use stury::formats::json::cst::{JsonDialect, parse_json_cst, project_json_tape};
 use stury::model::cst::{
-    ChildId, CommentPolicy, FormatId, RefusalGroup, ScalarEdit, SourceBuf, SourceEncoding,
-    apply_edits,
+    ChildId, CommentPolicy, FormatId, RefusalGroup, SourceBuf, SourceEncoding, apply_edits,
 };
 use stury::model::facts::FactMask;
 use stury::model::{NodeKind, node_flags as tape_flags};
-use stury::ops::edit::path::is_node_reachable_from_root;
 use stury::ops::edit::verify::{tapes_semantically_equal, verify_commit};
 use stury::ops::edit::{
     BatchEditOp, CommitResult, EditError, EditOptions, EditSession, EditStep, EditTarget, FactEdit,
@@ -264,7 +262,8 @@ fn cross_spec_jsonc_and_json5_to_strict_json_strips_and_reports_dropped() {
     assert_contains_all(got, &["  \"a\": 99,", "  \"b\": 2\n"]);
     assert!(res.dropped.contains(FactMask::COMMENT));
     assert!(!res.dropped.contains(FactMask::STYLE));
-    json::validate(&res.bytes).expect("strict RFC 8259 JSON valid");
+    json::validate(&res.bytes, stury::formats::json::ParseOptions::default())
+        .expect("strict RFC 8259 JSON valid");
 
     // Standard RFC 8259 escapes inside JSON5 strings must not falsely report dropped STYLE.
     let j5_rfc_escapes = r#"{"msg": "a\nb\"\\\/\u0041"}"#;
@@ -280,7 +279,8 @@ fn cross_spec_jsonc_and_json5_to_strict_json_strips_and_reports_dropped() {
     .commit_target(FormatId::Json);
     assert!(res5.dropped.contains(FactMask::COMMENT));
     assert!(res5.dropped.contains(FactMask::STYLE));
-    json::validate(&res5.bytes).expect("normalized JSON5 is strict JSON");
+    json::validate(&res5.bytes, stury::formats::json::ParseOptions::default())
+        .expect("normalized JSON5 is strict JSON");
     assert_contains_all(
         core::str::from_utf8(&res5.bytes).unwrap(),
         &["\"a\": \"hi\"", "\"h\": 16", "\"f\": 0.5", "\"t\": 5.0"],
@@ -315,10 +315,9 @@ fn format_impossible_refusals_and_malformed_raw_rejected() {
     }
     assert!(s.tree().is_clean());
 
-    // Valid `replace_raw` and `set_scalar` succeed.
+    // Valid `replace_raw` and `set` succeed.
     s.rep_raw(&[k("r")], "[10, 20]");
-    s.set_scalar(p(&[k("x")]), ScalarEdit::Logical("ok"))
-        .unwrap();
+    s.set(p(&[k("x")]), ValueSpec::String("ok".into())).unwrap();
     assert_eq!(s.commit_str(), r#"{"x": "ok", "r": [10, 20]}"#);
 }
 
@@ -547,7 +546,7 @@ fn projected_tape_synthetic_bool_null_pure_ascii_int_fast_and_punct_comments() {
 
     // PURE_ASCII and INT_FAST flags must match `formats::json::build` exactly.
     let flag_src = br#"{"e":"hello\u00e9","s":"\uD83D\uDE00","a":"\u0041","p":"plain","i18":123456789012345678,"i19":1234567890123456789,"neg18":-123456789012345678,"flt":1.5}"#;
-    let built = json::build(flag_src).unwrap();
+    let built = json::build(flag_src, stury::formats::json::ParseOptions::default()).unwrap();
     let tree = parse_json_cst(
         SourceBuf::from_utf8(flag_src.to_vec()).unwrap(),
         JsonDialect::Json,
@@ -586,7 +585,8 @@ fn projected_tape_synthetic_bool_null_pure_ascii_int_fast_and_punct_comments() {
 fn strict_json_conversion_control_bytes_lone_surrogates_and_live_tree() {
     // JSON5 double-quoted string with raw tab (0x09), raw NUL (0x00), and DEL (0x7F).
     let res = open(b"{\"s\": \"a\tb\x00c\x7fd\"}", FormatId::Json5).commit_target(FormatId::Json);
-    json::validate(&res.bytes).expect("converted control chars are valid RFC 8259 JSON");
+    json::validate(&res.bytes, stury::formats::json::ParseOptions::default())
+        .expect("converted control chars are valid RFC 8259 JSON");
     assert_eq!(
         core::str::from_utf8(&res.bytes).unwrap(),
         r#"{"s": "a\tb\u0000c\u007fd"}"#
@@ -661,11 +661,11 @@ fn stale_node_and_token_targets_rejected_with_not_found() {
     let mut s = open(r#"{"a": 1, "b": 2}"#, FormatId::Json);
     let a_val = s.resolve(p(&[k("a")])).unwrap();
     let a_nid = a_val.as_node().unwrap();
-    assert!(is_node_reachable_from_root(s.tree(), a_nid));
+    assert!(s.tree().is_node_reachable_from_root(a_nid));
 
     // Delete `a` -> previously resolved ChildId is now detached and must return NotFound.
     s.delete(EditTarget::Node(a_val)).unwrap();
-    assert!(!is_node_reachable_from_root(s.tree(), a_nid));
+    assert!(!s.tree().is_node_reachable_from_root(a_nid));
     assert_eq!(s.resolve(EditTarget::Node(a_val)), Err(EditError::NotFound));
     assert_eq!(
         s.set(EditTarget::Node(a_val), ValueSpec::Int(9)),
@@ -896,12 +896,20 @@ fn json5_hex_over_u128_max_and_exact_verifier_numbers_and_cross_spec_edits() {
 
     // Verifier decimal comparison distinguishes 2^53 vs 2^53 + 1 while equating 1e2 == 100.0.
     assert!(!tapes_semantically_equal(
-        &json::build(b"9007199254740992").unwrap(),
-        &json::build(b"9007199254740993").unwrap(),
+        &json::build(
+            b"9007199254740992",
+            stury::formats::json::ParseOptions::default()
+        )
+        .unwrap(),
+        &json::build(
+            b"9007199254740993",
+            stury::formats::json::ParseOptions::default()
+        )
+        .unwrap(),
     ));
     assert!(tapes_semantically_equal(
-        &json::build(b"1e2").unwrap(),
-        &json::build(b"100.0").unwrap(),
+        &json::build(b"1e2", stury::formats::json::ParseOptions::default()).unwrap(),
+        &json::build(b"100.0", stury::formats::json::ParseOptions::default()).unwrap(),
     ));
 
     // Verifier checks `result.edits` even when `cross_spec == true`.
@@ -946,16 +954,26 @@ fn tape_is_all_scalar_array_and_key_name_hash16() {
     use stury::model::hash_name16;
 
     assert!(
-        json::build(br#"[1, "two", true, null, []]"#)
-            .unwrap()
-            .is_all_scalar_array(0)
+        json::build(
+            br#"[1, "two", true, null, []]"#,
+            stury::formats::json::ParseOptions::default()
+        )
+        .unwrap()
+        .is_all_scalar_array(0)
     );
     assert!(
-        !json::build(br#"[1, [2], 3]"#)
-            .unwrap()
-            .is_all_scalar_array(0)
+        !json::build(
+            br#"[1, [2], 3]"#,
+            stury::formats::json::ParseOptions::default()
+        )
+        .unwrap()
+        .is_all_scalar_array(0)
     );
-    let mut t_obj = json::build(br#"{"alpha": 1, "esc\nkey": 2}"#).unwrap();
+    let mut t_obj = json::build(
+        br#"{"alpha": 1, "esc\nkey": 2}"#,
+        stury::formats::json::ParseOptions::default(),
+    )
+    .unwrap();
     assert!(!t_obj.is_all_scalar_array(0));
     assert_eq!(t_obj.nodes()[1].name_hash16(), 0);
     t_obj.ensure_key_hashes();

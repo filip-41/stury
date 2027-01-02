@@ -316,6 +316,28 @@ pub(super) fn for_each_block_line<'a>(body: &'a [u8], mut f: impl FnMut(&'a [u8]
     }
 }
 
+pub(super) fn detect_block_indent(body: &[u8]) -> Result<Option<usize>, EE> {
+    let mut max_empty = 0usize;
+    let mut found = None;
+    for_each_block_line(body, |l| {
+        let sp = count_leading_spaces(l);
+        if sp < l.len() {
+            found = Some(sp);
+            return false;
+        }
+        max_empty = max_empty.max(sp);
+        true
+    });
+    if let Some(sp) = found {
+        if max_empty > sp {
+            return Err(EE::SyntaxError);
+        }
+        Ok(Some(sp))
+    } else {
+        Ok(Some(max_empty).filter(|&m| m > 0))
+    }
+}
+
 /// Decodes a YAML 1.2 literal (`|`) or folded (`>`) block scalar.
 pub fn decode_block_scalar(raw: &[u8], parent_indent: usize) -> Result<DecodedBlockScalar, EE> {
     let hdr = parse_block_scalar_header(raw)?;
@@ -327,22 +349,7 @@ pub fn decode_block_scalar(raw: &[u8], parent_indent: usize) -> Result<DecodedBl
     });
     let content_indent = match hdr.explicit_indent {
         Some(m) => parent_indent + m,
-        None => {
-            let mut max_empty = 0;
-            let mut found = None;
-            for &l in &lines {
-                let sp = count_leading_spaces(l);
-                if sp < l.len() {
-                    if max_empty > sp {
-                        return Err(EE::SyntaxError);
-                    }
-                    found = Some(sp);
-                    break;
-                }
-                max_empty = max_empty.max(sp);
-            }
-            found.unwrap_or(max_empty)
-        }
+        None => detect_block_indent(body)?.unwrap_or(0),
     };
     let is_empty = |l: &[u8]| {
         let sp = count_leading_spaces(l);
@@ -533,15 +540,6 @@ fn format_core_float(
         out.extend_from_slice(exp);
     }
     out
-}
-
-#[cfg(feature = "cst")]
-pub(crate) fn resolve_yaml_scalar<'a>(
-    decoded: Cow<'a, [u8]>,
-    style: YamlScalarStyle,
-    resolved_tag: Option<&str>,
-) -> Result<YamlScalarValue<'a>, EE> {
-    resolve_yaml_scalar_with_schema(decoded, style, resolved_tag, YamlSchema::Core)
 }
 
 pub(crate) fn resolve_yaml_scalar_with_schema<'a>(
@@ -856,6 +854,92 @@ fn trim_leading_zeros(b: &[u8]) -> &[u8] {
     b.iter().position(|&c| c != b'0').map_or(b"0", |p| &b[p..])
 }
 
+fn is_yaml11_num(s: &[u8]) -> bool {
+    if matches!(classify_core_num(s), Some(NumClass::NonFinite(_))) {
+        return true;
+    }
+    let Some(&first) = s.first() else {
+        return false;
+    };
+    let body = if matches!(first, b'-' | b'+') {
+        &s[1..]
+    } else {
+        s
+    };
+    if body.is_empty() || !matches!(body[0], b'0'..=b'9' | b'.') {
+        return false;
+    }
+    if let Some((raw, base)) = body
+        .strip_prefix(b"0b")
+        .map(|d| (d, 2u32))
+        .or_else(|| body.strip_prefix(b"0x").map(|d| (d, 16u32)))
+        .or_else(|| {
+            (body.len() > 1
+                && body[0] == b'0'
+                && body[1..]
+                    .iter()
+                    .all(|&b| b == b'_' || matches!(b, b'0'..=b'7')))
+            .then_some((&body[1..], 8u32))
+        })
+    {
+        if raw.is_empty() {
+            return false;
+        }
+        let mut nonzero_digits = 0usize;
+        let mut any_digit = false;
+        for &b in raw {
+            if b == b'_' {
+                continue;
+            }
+            let valid = match base {
+                2 => matches!(b, b'0' | b'1'),
+                8 => matches!(b, b'0'..=b'7'),
+                _ => b.is_ascii_hexdigit(),
+            };
+            if !valid {
+                return false;
+            }
+            any_digit = true;
+            if nonzero_digits > 0 || b != b'0' {
+                nonzero_digits += 1;
+            }
+        }
+        return any_digit && nonzero_digits.max(1) <= MAX_RADIX_INT_DIGITS;
+    }
+    // Decimal integer or float (with optional underscores in mantissa only).
+    let e_pos = body.iter().position(|&b| matches!(b, b'e' | b'E'));
+    let mantissa = e_pos.map_or(body, |p| &body[..p]);
+    let mut stack = [0u8; 128];
+    let mut heap;
+    let clean: &[u8] = if !mantissa.contains(&b'_') {
+        body
+    } else {
+        let len = body.len() - mantissa.iter().filter(|&&b| b == b'_').count();
+        let buf: &mut [u8] = if len <= stack.len() {
+            &mut stack[..len]
+        } else {
+            heap = alloc::vec![0; len];
+            &mut heap[..]
+        };
+        let mut k = 0usize;
+        for &b in mantissa {
+            if b != b'_' {
+                buf[k] = b;
+                k += 1;
+            }
+        }
+        if let Some(p) = e_pos {
+            buf[k..k + body.len() - p].copy_from_slice(&body[p..]);
+        }
+        buf
+    };
+    match classify_core_num(clean) {
+        Some(NumClass::DecInt(..)) => !(body.len() > 1 && body[0] == b'0'),
+        Some(NumClass::Float(..)) => true,
+        _ => false,
+    }
+}
+
 fn canonical_float_key(raw: &[u8]) -> Vec<u8> {
     let Some((neg, sig, exp)) = canonical_decimal(raw) else {
         return raw.to_vec();
@@ -869,7 +953,24 @@ fn canonical_float_key(raw: &[u8]) -> Vec<u8> {
     }
     out.extend_from_slice(&sig);
     out.push(b'e');
-    out.extend_from_slice(alloc::format!("{exp}").as_bytes());
+    let mut ebuf = [0u8; 40];
+    let mut pos = ebuf.len();
+    let mut mag = exp.unsigned_abs();
+    if mag == 0 {
+        pos -= 1;
+        ebuf[pos] = b'0';
+    } else {
+        while mag > 0 {
+            pos -= 1;
+            ebuf[pos] = b'0' + (mag % 10) as u8;
+            mag /= 10;
+        }
+        if exp < 0 {
+            pos -= 1;
+            ebuf[pos] = b'-';
+        }
+    }
+    out.extend_from_slice(&ebuf[pos..]);
     out
 }
 
@@ -922,7 +1023,7 @@ pub(crate) fn needs_quoting_for_schema(
     ];
     let is_y11_trap = || {
         (b.len() <= 5 && Y11_TRAPS.iter().any(|t| s.eq_ignore_ascii_case(t)))
-            || classify_yaml11_num(b).is_some()
+            || is_yaml11_num(b)
             || looks_sexagesimal(b)
             || looks_iso_timestamp(b)
     };
@@ -1031,6 +1132,18 @@ pub(crate) fn format_yaml_string_ctx(
     is_key: bool,
     ctx: ScalarFmtCtx<'_>,
 ) -> (TK, u8, Vec<u8>) {
+    let mut out = Vec::with_capacity(s.len() + 2);
+    let (tk, flags) = format_yaml_string_ctx_into(s, preferred, is_key, ctx, &mut out);
+    (tk, flags, out)
+}
+
+pub(crate) fn format_yaml_string_ctx_into(
+    s: &str,
+    preferred: Option<YamlScalarStyle>,
+    is_key: bool,
+    ctx: ScalarFmtCtx<'_>,
+    out: &mut Vec<u8>,
+) -> (TK, u8) {
     if !ctx.flow
         && !is_key
         && matches!(
@@ -1040,9 +1153,9 @@ pub(crate) fn format_yaml_string_ctx(
         && !s.contains('\r')
         && s.chars()
             .all(|c| matches!(c, '\n' | '\t') || is_yaml_printable_char(c))
-        && let Some(blk) = format_literal_block_scalar(s, ctx.block_indent, ctx.indent_step, ctx.nl)
+        && format_literal_block_scalar_into(s, ctx.block_indent, ctx.indent_step, ctx.nl, out)
     {
-        return (TK::SCALAR, TF::BLOCK_SCALAR, blk);
+        return (TK::SCALAR, TF::BLOCK_SCALAR);
     }
     let needs_q = needs_quoting(s, ctx.flow, is_key, ctx.policy);
     let has_ctrl = s
@@ -1055,16 +1168,15 @@ pub(crate) fn format_yaml_string_ctx(
                 && s.contains('"')
                 && !s.contains('\'')))
     {
-        return (TK::STRING, TF::SINGLE_QUOTED, format_single_quoted(s));
+        format_single_quoted_into(s, out);
+        return (TK::STRING, TF::SINGLE_QUOTED);
     }
     if !matches!(preferred, Some(YamlScalarStyle::Double)) && !needs_q {
-        return (TK::SCALAR, 0, s.as_bytes().to_vec());
+        out.extend_from_slice(s.as_bytes());
+        return (TK::SCALAR, 0);
     }
-    (
-        TK::STRING,
-        TF::DOUBLE_QUOTED,
-        format_double_quoted(s, false),
-    )
+    format_double_quoted_into(s, false, out);
+    (TK::STRING, TF::DOUBLE_QUOTED)
 }
 
 #[must_use]
@@ -1119,9 +1231,8 @@ pub(crate) fn is_valid_yaml_tag(raw: &[u8]) -> bool {
     is_valid_yaml_uri(suffix, true)
 }
 
-#[must_use]
-pub(crate) fn format_single_quoted(s: &str) -> Vec<u8> {
-    let mut out = Vec::with_capacity(s.len() + 2);
+fn format_single_quoted_into(s: &str, out: &mut Vec<u8>) {
+    out.reserve(s.len() + 2);
     out.push(b'\'');
     for &b in s.as_bytes() {
         if b == b'\'' {
@@ -1131,13 +1242,19 @@ pub(crate) fn format_single_quoted(s: &str) -> Vec<u8> {
         }
     }
     out.push(b'\'');
-    out
 }
 
 #[must_use]
 pub(crate) fn format_double_quoted(s: &str, ascii: bool) -> Vec<u8> {
+    let mut out = Vec::with_capacity(s.len() + 2);
+    format_double_quoted_into(s, ascii, &mut out);
+    out
+}
+
+pub(crate) fn format_double_quoted_into(s: &str, ascii: bool, out: &mut Vec<u8>) {
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    let (mut out, mut cbuf) = (Vec::with_capacity(s.len() + 2), [0u8; 4]);
+    let mut cbuf = [0u8; 4];
+    out.reserve(s.len() + 2);
     out.push(b'"');
     for ch in s.chars() {
         if let Some(&(esc, _)) = DQ_ESCAPES.iter().find(|&&(_, c)| c == ch) {
@@ -1160,29 +1277,29 @@ pub(crate) fn format_double_quoted(s: &str, ascii: bool) -> Vec<u8> {
         }
     }
     out.push(b'"');
-    out
 }
 
-#[must_use]
-pub(crate) fn format_literal_block_scalar(
+fn format_literal_block_scalar_into(
     s: &str,
     content_indent: usize,
     indent_step: usize,
     nl: &[u8],
-) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(s.len() + 16);
+    out: &mut Vec<u8>,
+) -> bool {
+    let start = out.len();
+    out.reserve(s.len() + 16);
     out.push(b'|');
     if s.is_empty() {
         out.push(b'-');
         out.extend_from_slice(nl);
-        return Some(out);
+        return true;
     }
     if s.bytes().all(|b| b == b'\n') {
         out.push(b'+');
         for _ in 0..=s.len() {
             out.extend_from_slice(nl);
         }
-        return Some(out);
+        return true;
     }
     if content_indent == 0 {
         if s.split('\n').any(|l| {
@@ -1194,7 +1311,8 @@ pub(crate) fn format_literal_block_scalar(
             .find(|l| !l.is_empty())
             .is_some_and(|l| l.starts_with([' ', '#']))
         {
-            return None;
+            out.truncate(start);
+            return false;
         }
     } else if s
         .split('\n')
@@ -1202,7 +1320,8 @@ pub(crate) fn format_literal_block_scalar(
         .is_some_and(|l| l.starts_with(' '))
     {
         if !(1..=9).contains(&indent_step) {
-            return None;
+            out.truncate(start);
+            return false;
         }
         out.push(b'0' + indent_step as u8);
     }
@@ -1226,7 +1345,7 @@ pub(crate) fn format_literal_block_scalar(
         }
         out.extend_from_slice(nl);
     }
-    Some(out)
+    true
 }
 
 /// Formats a YAML 1.2 float into `buf` (`.nan`, `.inf`, `-.inf`, or decimal with `.0` suffix
@@ -1250,14 +1369,6 @@ pub(crate) fn write_yaml_f64_bytes(v: f64, buf: &mut Vec<u8>) {
     {
         buf.extend_from_slice(b".0");
     }
-}
-
-#[cfg(feature = "cst")]
-#[must_use]
-pub(crate) fn format_yaml_f64(v: f64) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(24);
-    write_yaml_f64_bytes(v, &mut buf);
-    buf
 }
 
 /// Returns `true` when `s` is a valid non-empty YAML 1.2 anchor name.
@@ -1340,5 +1451,19 @@ mod tests {
     fn standalone_block_scalar_rejects_overindented_leading_empty_line() {
         assert!(decode_block_scalar(b"|\n  \n x\n", 0).is_err());
         assert!(decode_block_scalar(b"|\n \n  x\n", 0).is_ok());
+    }
+
+    #[test]
+    fn yaml11_safe_quotes_leading_zero_underscore_floats() {
+        for s in ["0_0.5", "0_.5", "0_e1", "+0_0.5", "-0_.5"] {
+            assert!(
+                needs_quoting(s, false, false, QuotingPolicy::Yaml11Safe),
+                "{s:?} must be quoted under Yaml11Safe"
+            );
+        }
+        assert!(
+            !needs_quoting("0_8", false, false, QuotingPolicy::Yaml11Safe),
+            "leading-zero non-octal integer 0_8 is not a YAML 1.1 number"
+        );
     }
 }

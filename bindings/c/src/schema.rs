@@ -2,9 +2,7 @@
 
 use std::sync::atomic::AtomicBool;
 
-use stury::FormatId;
 use stury::formats::dispatch::ReadOptions;
-use stury::host::{CancelToken, NeverCancel};
 use stury::model::columnar::ScalarValue;
 use stury::ops::schema::driver::{analyze_impact_with_subsumption, infer_bytes, validate_bytes};
 use stury::ops::schema::{
@@ -14,9 +12,7 @@ use stury::ops::schema::{
 };
 
 use crate::bytes::{SturyBytes, check_out_ptr, req_bytes, write_out};
-use crate::error::{
-    FfiError, PoisonableHandle, STURY_ERR_CANCELLED, STURY_ERR_SCHEMA_INVALID, SturyErr,
-};
+use crate::error::{FfiError, PoisonableHandle, STURY_ERR_SCHEMA_INVALID, SturyErr};
 use crate::ops::{resolve_format, scalar_to_json_bytes};
 use crate::{ffi_free_fn, ffi_guard, impl_poisonable};
 
@@ -78,79 +74,6 @@ pub unsafe extern "C" fn stury_schema_compile(
     })
 }
 
-/// `(instance_path, schema_path, message)` validation diagnostic.
-pub type SchemaFinding = (String, String, String);
-
-/// Validates `bytes` in `format` against `doc`, returning `(valid, findings)` where each finding is
-/// `(instance_path, schema_path, message)`.
-pub fn check_schema_doc(
-    doc: &SchemaDoc,
-    bytes: &[u8],
-    format: FormatId,
-    fail_fast: bool,
-    cancel: &dyn CancelToken,
-) -> Result<(bool, Vec<SchemaFinding>), FfiError> {
-    if cancel.is_cancelled() {
-        return Err(FfiError::new(STURY_ERR_CANCELLED, "operation cancelled"));
-    }
-    let opts = if fail_fast {
-        ValidateOptions::fail_fast()
-    } else {
-        ValidateOptions::default()
-    };
-    let mut scratch = ValidateScratch::default();
-    let rep = validate_bytes(
-        doc,
-        bytes,
-        format,
-        &opts,
-        &ReadOptions::default(),
-        &mut scratch,
-        Some(cancel),
-    );
-    if rep.cancelled {
-        return Err(FfiError::new(STURY_ERR_CANCELLED, "operation cancelled"));
-    }
-    let findings = rep
-        .result
-        .findings
-        .into_iter()
-        .zip(rep.details)
-        .map(|(f, d)| (d.instance_path, d.schema_path, f.message))
-        .collect();
-    Ok((rep.valid, findings))
-}
-
-/// Infers a JSON Schema Draft 2020-12 string from `bytes` in `format`.
-pub fn infer_schema_doc(
-    bytes: &[u8],
-    format: FormatId,
-    cancel: &dyn CancelToken,
-) -> Result<String, FfiError> {
-    if cancel.is_cancelled() {
-        return Err(FfiError::new(STURY_ERR_CANCELLED, "operation cancelled"));
-    }
-    let doc = infer_bytes(
-        bytes,
-        format,
-        InferOptions::default(),
-        &ReadOptions::default(),
-        Some(cancel),
-    )
-    .map_err(|e| {
-        if cancel.is_cancelled() {
-            FfiError::new(STURY_ERR_CANCELLED, "operation cancelled")
-        } else {
-            FfiError::from(e)
-        }
-    })?;
-    Ok(codegen_emit(
-        &doc,
-        CodegenTarget::JsonSchema202012,
-        &CodegenOptions::default(),
-    )?)
-}
-
 /// Validates `data[..len]` (format `fmt`) against compiled `schema`.
 ///
 /// Sets `*out_valid` (if non-NULL). If `out_errors_json_opt` is non-NULL, writes a compact JSON
@@ -173,23 +96,38 @@ pub unsafe extern "C" fn stury_schema_check(
         // SAFETY: Caller guarantees `data` is readable for `len` bytes.
         let bytes = unsafe { req_bytes(data, len, "data")? };
         let format = resolve_format(bytes, fmt)?;
-        let (valid, findings) = check_schema_doc(
+        let opts = if out_errors_json_opt.is_null() {
+            ValidateOptions::fail_fast()
+        } else {
+            ValidateOptions::default()
+        };
+        let mut scratch = ValidateScratch::default();
+        let rep = validate_bytes(
             &s.doc,
             bytes,
             format,
-            out_errors_json_opt.is_null(),
-            &NeverCancel,
-        )?;
+            &opts,
+            &ReadOptions::default(),
+            &mut scratch,
+            None,
+        );
+        let valid = rep.valid;
 
         // Format diagnostics before mutating any out-param so errors leave caller memory untouched.
         let err_json = if !out_errors_json_opt.is_null() {
-            let items: Vec<ScalarValue> = findings
+            let items: Vec<ScalarValue> = rep
+                .result
+                .findings
                 .iter()
-                .map(|(path, schema_path, msg)| {
+                .zip(rep.details.iter())
+                .map(|(f, d)| {
                     ScalarValue::Struct(vec![
-                        ("path".into(), ScalarValue::Utf8(path.clone())),
-                        ("schema_path".into(), ScalarValue::Utf8(schema_path.clone())),
-                        ("message".into(), ScalarValue::Utf8(msg.clone())),
+                        ("path".into(), ScalarValue::Utf8(d.instance_path.clone())),
+                        (
+                            "schema_path".into(),
+                            ScalarValue::Utf8(d.schema_path.clone()),
+                        ),
+                        ("message".into(), ScalarValue::Utf8(f.message.clone())),
                     ])
                 })
                 .collect();
@@ -210,9 +148,11 @@ pub unsafe extern "C" fn stury_schema_check(
         if valid {
             Ok(())
         } else {
-            let msg = findings
+            let msg = rep
+                .result
+                .findings
                 .first()
-                .map_or_else(|| "schema validation failed".into(), |(_, _, m)| m.clone());
+                .map_or_else(|| "schema validation failed".into(), |f| f.message.clone());
             Err(FfiError::new(STURY_ERR_SCHEMA_INVALID, msg))
         }
     })
@@ -235,7 +175,18 @@ pub unsafe extern "C" fn stury_schema_infer(
         // SAFETY: Caller guarantees `data` is readable for `len` bytes.
         let bytes = unsafe { req_bytes(data, len, "data")? };
         let format = resolve_format(bytes, fmt)?;
-        let emitted = infer_schema_doc(bytes, format, &NeverCancel)?;
+        let doc = infer_bytes(
+            bytes,
+            format,
+            InferOptions::default(),
+            &ReadOptions::default(),
+            None,
+        )?;
+        let emitted = codegen_emit(
+            &doc,
+            CodegenTarget::JsonSchema202012,
+            &CodegenOptions::default(),
+        )?;
         // SAFETY: `out_schema_json` was validated non-NULL above.
         unsafe {
             write_out(

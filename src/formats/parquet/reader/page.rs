@@ -510,13 +510,12 @@ pub(super) fn wrap_tracked(
             if !acct.try_reserve(len) {
                 return Err(ParquetError::OutOfMemory);
             }
-            Ok(Arc::new(TrackedBuf::with_budget(
+            Ok(Arc::new(TrackedBuf::new(
                 data,
-                len,
-                Arc::clone(acct),
+                Some((len, Arc::clone(acct))),
             )))
         }
-        None => Ok(Arc::new(TrackedBuf::new(data))),
+        None => Ok(Arc::new(TrackedBuf::new(data, None))),
     }
 }
 
@@ -1205,7 +1204,7 @@ pub(super) fn decode_byte_stream_split_non_null(
     {
         let check_utf8 =
             meta.logical_type == LogicalType::Utf8 && !crate::kern::utf8::is_all_ascii(&plain_buf);
-        let buf_idx = buffers.push(BufferBacking::from_vec(plain_buf));
+        let buf_idx = buffers.push(BufferBacking::from_vec(plain_buf, None).unwrap());
         // Borrow the newly pushed buffer via a cloned backing slice to avoid overlapping borrows.
         let backing = buffers.as_slice()[buf_idx as usize].clone();
         let mut dec = PlainDecoder::new(backing.as_slice());
@@ -1272,15 +1271,14 @@ pub(super) fn decode_plain_non_null(
         (ColumnData::StringView { views, buffers }, PhysicalType::FixedLenByteArray)
             if is_uuid_col(meta) =>
         {
-            let mut raw_uuids = Vec::new();
-            dec.read_fixed::<16, [u8; 16]>(n, &mut raw_uuids, "PLAIN UUID length overflow", |c| c)?;
+            let raw_uuids = dec.take_fixed_chunks::<16>(n, "PLAIN UUID length overflow")?;
             let mut formatted = Vec::with_capacity(n.saturating_mul(36));
             let mut tmp = [0u8; 36];
-            for u in &raw_uuids {
+            for u in raw_uuids {
                 format_uuid_rfc4122(u, &mut tmp);
                 formatted.extend_from_slice(&tmp);
             }
-            let backing_idx = buffers.push(BufferBacking::from_vec(formatted));
+            let backing_idx = buffers.push(BufferBacking::from_vec(formatted, None).unwrap());
             let buf_bytes = buffers.as_slice()[backing_idx as usize].as_slice();
             views.reserve(n);
             for i in 0..n {

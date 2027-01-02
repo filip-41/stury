@@ -9,11 +9,11 @@ export type ErrorCode =
   | "unsupported";
 
 export type QueryLang = "jq" | "sq" | "sql";
-export type SchemaDialect = "auto" | "json" | "ddl" | "xsd" | "dtd";
+export type SchemaDialect = "auto" | "json-schema" | "sql-ddl" | "xsd" | "dtd";
 export type CodegenTarget = "rust" | "typescript" | "python" | "sql" | "json-schema";
 export type CompatMode = "backward" | "forward" | "full";
-export type MergeStrategy = "strict" | "ours" | "theirs" | "conflict-markers";
-export type PathStyle = "jq" | "sq" | "pointer";
+export type MergeStrategy = "fail" | "ours" | "theirs" | "markers";
+export type PathStyle = "jq" | "sq" | "json-pointer";
 
 export type TextFormat =
   | "auto"
@@ -43,14 +43,11 @@ export type BinaryFormat =
   | "parquet"
   | "orc"
   | "arrow"
-  | "arrow:file"
-  | "arrow:stream"
   | "avro"
   | "sqlite"
   | "protobuf"
   | "sty"
   | "xlsx"
-  | "xlsm"
   | "ods";
 
 export type DataFormat = TextFormat | BinaryFormat | (string & {});
@@ -64,18 +61,13 @@ export interface LimitOptions {
   maxDepth?: number;
 }
 
-export interface FormatOptions extends LimitOptions {
-  /** Indentation width (0 for compact, 1-8 for pretty). */
-  indent?: number;
-  /** Emit compact single-line output. */
-  compact?: boolean;
-  /** Sort object/map keys lexicographically. */
-  sortKeys?: boolean;
-}
-
-export interface ConvertOptions extends FormatOptions {
+export interface ConvertOptions extends LimitOptions {
   /** Input format name or `"auto"` to sniff. */
   from?: DataFormat;
+  /** Indentation width (`0` for compact, `1`–`8` for pretty; default: `2`). */
+  indent?: number;
+  /** Sort object/map keys lexicographically. */
+  sortKeys?: boolean;
 }
 
 export interface QueryOptions extends LimitOptions {
@@ -97,7 +89,7 @@ export interface DiffOptions extends LimitOptions {
 export interface MergeOptions extends LimitOptions {
   /** Input format (default: `"auto"`). */
   format?: DataFormat;
-  /** Conflict handling strategy (default: `"strict"`). */
+  /** Conflict handling strategy (default: `"fail"`). */
   strategy?: MergeStrategy;
 }
 
@@ -108,11 +100,6 @@ export interface OutlineOptions extends LimitOptions {
   budgetBytes?: number;
   /** Copyable path notation (default: `"jq"`). */
   pathStyle?: PathStyle;
-}
-
-export interface InitInput {
-  /** Pre-compiled `WebAssembly.Module`, raw WASM bytes, URL, or fetch Response. */
-  module?: WebAssembly.Module | BufferSource | URL | string | Response;
 }
 
 export class SturyError extends Error {
@@ -181,16 +168,12 @@ export class CompiledSchema {
   free(): void;
 }
 
-export function load(): Promise<SturyApi>;
 export function init(
-  input?: InitInput | WebAssembly.Module | BufferSource | URL | string | Response,
+  input?: WebAssembly.Module | BufferSource | URL | string | Response,
 ): Promise<void>;
 export function version(): string;
 export function sniff(input: string | Uint8Array): SniffResult;
 export function validate(input: string | Uint8Array, format?: DataFormat, maxInputBytes?: number): void;
-export function format(input: string, format?: TextFormat, opts?: FormatOptions): string;
-export function format(input: Uint8Array, format?: DataFormat, opts?: FormatOptions): Uint8Array;
-export function format(input: string | Uint8Array, format?: DataFormat, opts?: FormatOptions): string | Uint8Array;
 
 export function convert(
   input: string | Uint8Array,
@@ -267,27 +250,3 @@ export const schema: {
     opts?: { mode?: CompatMode; dialect?: SchemaDialect; maxInputBytes?: number },
   ): SchemaDiffReport;
 };
-
-export interface SturyApi {
-  SturyError: typeof SturyError;
-  CompiledQuery: typeof CompiledQuery;
-  CompiledSchema: typeof CompiledSchema;
-  load: typeof load;
-  init: typeof init;
-  version: typeof version;
-  sniff: typeof sniff;
-  validate: typeof validate;
-  format: typeof format;
-  convert: typeof convert;
-  query: typeof query;
-  diff: typeof diff;
-  merge: typeof merge;
-  outline: typeof outline;
-  compileQuery: typeof compileQuery;
-  compileSchema: typeof compileSchema;
-  schema: typeof schema;
-}
-
-declare const api: SturyApi;
-
-export default api;

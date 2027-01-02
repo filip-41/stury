@@ -9,9 +9,8 @@ use std::error::Error as _;
 
 use crate::common::assert_contains_all;
 use stury::formats::html::{
-    HtmlError, HtmlParseOptions, HtmlWriter, Namespace, QuirksMode, SpecMode, is_void_element,
-    parse_html, parse_html_fragment, parse_html_fragment_in_namespace, parse_html_with_options,
-    write_html,
+    HtmlError, HtmlParseOptions, HtmlWriter, Namespace, QuirksMode, is_void_element, parse_html,
+    parse_html_fragment,
 };
 use stury::host::IoError;
 use stury::model::facts::{FactKind, FactMask};
@@ -21,7 +20,14 @@ use stury::model::{NodeKind, TreeTape};
 
 fn serialize_compact(tape: &TreeTape<'_>) -> String {
     let opts = crate::common::compact_write_opts();
-    let bytes = write_html(tape, None, &opts).expect("write_html");
+    let bytes = (|| -> Result<Vec<u8>, stury::model::write::WriteError> {
+        let mut __out = Vec::new();
+        let mut __w = stury::formats::html::HtmlWriter::new(opts.clone())?;
+        stury::model::write::FormatWriter::write_tree(&mut __w, tape, None, &mut __out)?;
+        stury::model::write::FormatWriter::finish(&mut __w, &mut __out)?;
+        Ok(__out)
+    })()
+    .expect("write_html");
     String::from_utf8(bytes).expect("utf8")
 }
 
@@ -32,7 +38,7 @@ fn serialize_compact(tape: &TreeTape<'_>) -> String {
 #[test]
 fn html5_void_elements_and_implicit_closing() {
     let src = b"<!DOCTYPE html><p>one<br><img src='a.png' alt=\"hi\"><hr><p>two<ul><li>a<li>b<li>c</ul><dl><dt>k1<dd>v1<dt>k2<dd>v2</dl>";
-    let doc = parse_html_with_options(src, &HtmlParseOptions::default()).expect("parse");
+    let doc = parse_html(src, &HtmlParseOptions::default()).expect("parse");
     assert_eq!(doc.quirks_mode, QuirksMode::NoQuirks);
     let out = serialize_compact(&doc.tape);
     assert_eq!(
@@ -54,7 +60,9 @@ fn html5_void_elements_and_implicit_closing() {
 fn html5_implicit_tables_and_foster_parenting() {
     // Implicit <tbody>, implicit </tr>/</td>/</th> closing.
     let tbl = b"<!DOCTYPE html><table><tr><th>H1<th>H2<tr><td>A<td>B</table>";
-    let (tape, _) = parse_html(tbl).expect("parse table");
+    let (tape, _) = parse_html(tbl, &stury::formats::html::HtmlParseOptions::default())
+        .map(|__d| (__d.tape, __d.facts))
+        .expect("parse table");
     assert_eq!(
         serialize_compact(&tape),
         "<!DOCTYPE html><html><head></head><body><table><tbody><tr><th>H1</th><th>H2</th></tr><tr><td>A</td><td>B</td></tr></tbody></table></body></html>"
@@ -62,7 +70,9 @@ fn html5_implicit_tables_and_foster_parenting() {
 
     // Foster parenting: misplaced <div> and non-whitespace text inside <table> move BEFORE <table>!
     let foster = b"<!DOCTYPE html><table><div>fostered</div>text<tr><td>cell</td></tr></table>";
-    let (ftape, _) = parse_html(foster).expect("parse foster");
+    let (ftape, _) = parse_html(foster, &stury::formats::html::HtmlParseOptions::default())
+        .map(|__d| (__d.tape, __d.facts))
+        .expect("parse foster");
     assert_eq!(
         serialize_compact(&ftape),
         "<!DOCTYPE html><html><head></head><body><div>fostered</div>text<table><tbody><tr><td>cell</td></tr></tbody></table></body></html>"
@@ -70,7 +80,9 @@ fn html5_implicit_tables_and_foster_parenting() {
 
     // Select & implicit <option>/<optgroup> closing.
     let sel = b"<!DOCTYPE html><select><option>1<option>2<optgroup label=g><option>3</select>";
-    let (stape, _) = parse_html(sel).expect("parse select");
+    let (stape, _) = parse_html(sel, &stury::formats::html::HtmlParseOptions::default())
+        .map(|__d| (__d.tape, __d.facts))
+        .expect("parse select");
     assert_eq!(
         serialize_compact(&stape),
         "<!DOCTYPE html><html><head></head><body><select><option>1</option><option>2</option><optgroup label=\"g\"><option>3</option></optgroup></select></body></html>"
@@ -80,38 +92,60 @@ fn html5_implicit_tables_and_foster_parenting() {
 #[test]
 fn html5_adoption_agency_and_formatting_recovery() {
     // Classic misnested formatting: `<b><i></b></i>` and `<p><b>1<i>2</b>3</i></p>`.
-    let (t1, _) = parse_html(b"<!DOCTYPE html><p><b>1<i>2</b>3</i></p>").expect("aaa1");
+    let (t1, _) = parse_html(
+        b"<!DOCTYPE html><p><b>1<i>2</b>3</i></p>",
+        &stury::formats::html::HtmlParseOptions::default(),
+    )
+    .map(|__d| (__d.tape, __d.facts))
+    .expect("aaa1");
     assert_eq!(
         serialize_compact(&t1),
         "<!DOCTYPE html><html><head></head><body><p><b>1<i>2</i></b><i>3</i></p></body></html>"
     );
 
     // Furthest block (<div>) inside formatting element: `<p><b>1<div>2</b>3</div></p>`.
-    let (t2, _) = parse_html(b"<!DOCTYPE html><p><b>1<div>2</b>3</div></p>").expect("aaa2");
+    let (t2, _) = parse_html(
+        b"<!DOCTYPE html><p><b>1<div>2</b>3</div></p>",
+        &stury::formats::html::HtmlParseOptions::default(),
+    )
+    .map(|__d| (__d.tape, __d.facts))
+    .expect("aaa2");
     assert_eq!(
         serialize_compact(&t2),
         "<!DOCTYPE html><html><head></head><body><p><b>1</b></p><div><b>2</b>3</div><p></p></body></html>"
     );
 
     // Nested formatting across block boundary without <p> auto-closing:
-    let (t3, _) =
-        parse_html(b"<!DOCTYPE html><div><b>1<i>2<div>3</b>4</div></i></div>").expect("aaa3");
+    let (t3, _) = parse_html(
+        b"<!DOCTYPE html><div><b>1<i>2<div>3</b>4</div></i></div>",
+        &stury::formats::html::HtmlParseOptions::default(),
+    )
+    .map(|__d| (__d.tape, __d.facts))
+    .expect("aaa3");
     assert_eq!(
         serialize_compact(&t3),
         "<!DOCTYPE html><html><head></head><body><div><b>1<i>2</i></b><i><div><b>3</b>4</div></i></div></body></html>"
     );
 
     // Nested <a> closes prior <a> via AAA.
-    let (t4, _) = parse_html(b"<!DOCTYPE html><a href=1>one<a href=2>two</a>").expect("aaa4");
+    let (t4, _) = parse_html(
+        b"<!DOCTYPE html><a href=1>one<a href=2>two</a>",
+        &stury::formats::html::HtmlParseOptions::default(),
+    )
+    .map(|__d| (__d.tape, __d.facts))
+    .expect("aaa4");
     assert_eq!(
         serialize_compact(&t4),
         "<!DOCTYPE html><html><head></head><body><a href=\"1\">one</a><a href=\"2\">two</a></body></html>"
     );
 
     // Noah's Ark clause (max 3 identical formatting elements reconstructed).
-    let (t5, _) =
-        parse_html(b"<!DOCTYPE html><b class=x><b class=x><b class=x><b class=x><p>hi</p></b>")
-            .expect("noah");
+    let (t5, _) = parse_html(
+        b"<!DOCTYPE html><b class=x><b class=x><b class=x><b class=x><p>hi</p></b>",
+        &stury::formats::html::HtmlParseOptions::default(),
+    )
+    .map(|__d| (__d.tape, __d.facts))
+    .expect("noah");
     let s5 = serialize_compact(&t5);
     assert!(s5.contains("<p>"), "got: {s5}");
 }
@@ -119,7 +153,9 @@ fn html5_adoption_agency_and_formatting_recovery() {
 #[test]
 fn html5_rcdata_rawtext_script_and_leading_newline() {
     let src = b"<!DOCTYPE html><head><title>A &amp; <b>B</b></title><style>.x > .y &amp; { content: \"</p>\"; }</style></head><body><textarea>\nline1 &lt;2&gt;</textarea><pre>\nfirst</pre><script>if (a < b && c > d) { var s = \"<b>x</b>\"; }</script><script><!-- <script></script> still script -->ok()</script></body>";
-    let (tape, _) = parse_html(src).expect("parse rawtext");
+    let (tape, _) = parse_html(src, &stury::formats::html::HtmlParseOptions::default())
+        .map(|__d| (__d.tape, __d.facts))
+        .expect("parse rawtext");
     let out = serialize_compact(&tape);
     assert_contains_all(
         &out,
@@ -151,7 +187,9 @@ fn html5_foreign_svg_and_mathml_case_preservation_and_cdata() {
             <annotation-xml encoding=\"text/html\"><span>html</span></annotation-xml>\
         </math>\
     </div>";
-    let (tape, facts) = parse_html(src).expect("parse foreign");
+    let (tape, facts) = parse_html(src, &stury::formats::html::HtmlParseOptions::default())
+        .map(|__d| (__d.tape, __d.facts))
+        .expect("parse foreign");
     let out = serialize_compact(&tape);
     assert_contains_all(
         &out,
@@ -174,8 +212,12 @@ fn html5_foreign_svg_and_mathml_case_preservation_and_cdata() {
     assert!(f.mask().contains(FactMask::XML_DOCTYPE));
 
     // Foreign breakout tag (`<div>` inside `<svg>`) pops back to HTML!
-    let (btape, _) =
-        parse_html(b"<!DOCTYPE html><svg><g><div>escaped</div></svg>").expect("breakout");
+    let (btape, _) = parse_html(
+        b"<!DOCTYPE html><svg><g><div>escaped</div></svg>",
+        &stury::formats::html::HtmlParseOptions::default(),
+    )
+    .map(|__d| (__d.tape, __d.facts))
+    .expect("breakout");
     assert_eq!(
         serialize_compact(&btape),
         "<!DOCTYPE html><html><head></head><body><svg><g></g></svg><div>escaped</div></body></html>"
@@ -185,7 +227,9 @@ fn html5_foreign_svg_and_mathml_case_preservation_and_cdata() {
 #[test]
 fn html5_entities_numeric_legacy_ambiguous_and_win1252() {
     let src = b"<!DOCTYPE html><p data-url=\"?a=1&not=2&copy=3&amp;ok=1\">&amp;&lt;&gt;&quot;&copy;&copy&notit;&#65;&#x1F600;&#128;&#147;&#0;&#xD800;&#x110000;&acE;</p>";
-    let (tape, _) = parse_html(src).expect("parse entities");
+    let (tape, _) = parse_html(src, &stury::formats::html::HtmlParseOptions::default())
+        .map(|__d| (__d.tape, __d.facts))
+        .expect("parse entities");
     let nodes = tape.nodes();
     // Find `<p>` attribute `data-url` and text node.
     let attr_val = nodes
@@ -215,38 +259,30 @@ fn html5_entities_numeric_legacy_ambiguous_and_win1252() {
 
 #[test]
 fn html5_quirks_modes_spec_modes_and_fragments() {
-    let d1 =
-        parse_html_with_options(b"<!DOCTYPE html><p>a</p>", &HtmlParseOptions::default()).unwrap();
+    let d1 = parse_html(b"<!DOCTYPE html><p>a</p>", &HtmlParseOptions::default()).unwrap();
     assert_eq!(d1.quirks_mode, QuirksMode::NoQuirks);
 
-    let d2 = parse_html_with_options(b"<p>no doctype</p>", &HtmlParseOptions::default()).unwrap();
+    let d2 = parse_html(b"<p>no doctype</p>", &HtmlParseOptions::default()).unwrap();
     assert_eq!(d2.quirks_mode, QuirksMode::Quirks);
 
-    let d3 = parse_html_with_options(
+    let d3 = parse_html(
         b"<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 4.01 Transitional//EN\"><p>q</p>",
         &HtmlParseOptions::default(),
     )
     .unwrap();
     assert_eq!(d3.quirks_mode, QuirksMode::Quirks);
 
-    let d4 = parse_html_with_options(
+    let d4 = parse_html(
         b"<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 4.01 Transitional//EN\" \"http://www.w3.org/TR/html4/loose.dtd\"><p>lq</p>",
         &HtmlParseOptions::default(),
     )
     .unwrap();
     assert_eq!(d4.quirks_mode, QuirksMode::LimitedQuirks);
 
-    // SpecMode::Living2026 emits native Pi nodes for `<?target data?>`, while `<?xml ...?>` falls
-    // back to a bogus comment; SpecMode::Html5LibLegacy treats all `<?...>` as comments.
+    // WHATWG Living Standard 2026 emits native Pi nodes for `<?target data?>`, while `<?xml ...?>`
+    // falls back to a bogus comment.
     let pi_src = b"<!DOCTYPE html><?custom hello world?><?xml version=\"1.0\"?><p>ok</p>";
-    let living = parse_html_with_options(
-        pi_src,
-        &HtmlParseOptions {
-            spec_mode: SpecMode::Living2026,
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    let living = parse_html(pi_src, &HtmlParseOptions::default()).unwrap();
     assert!(
         living
             .tape
@@ -255,26 +291,11 @@ fn html5_quirks_modes_spec_modes_and_fragments() {
             .any(|n| n.kind() == Some(NodeKind::Pi)),
         "expected Pi node in Living2026"
     );
-    let legacy = parse_html_with_options(
-        pi_src,
-        &HtmlParseOptions {
-            spec_mode: SpecMode::Html5LibLegacy,
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    assert!(
-        !legacy
-            .tape
-            .nodes()
-            .iter()
-            .any(|n| n.kind() == Some(NodeKind::Pi)),
-        "expected no Pi node in Html5LibLegacy"
-    );
 
     // Fragment parsing in `tbody` context.
     let frag = parse_html_fragment(
         b"<tr><td>1</td><td>2</td></tr>",
+        stury::formats::html::Namespace::Html,
         "tbody",
         &HtmlParseOptions::default(),
     )
@@ -284,7 +305,12 @@ fn html5_quirks_modes_spec_modes_and_fragments() {
         "<tr><td>1</td><td>2</td></tr>"
     );
     assert!(matches!(
-        parse_html_fragment(b"<p>x</p>", "", &HtmlParseOptions::default()),
+        parse_html_fragment(
+            b"<p>x</p>",
+            stury::formats::html::Namespace::Html,
+            "",
+            &HtmlParseOptions::default()
+        ),
         Err(HtmlError::InvalidOption(_))
     ));
 }
@@ -310,7 +336,9 @@ fn html5_malformed_eof_dos_caps_and_linear_scaling() {
         b"<div a=1 a=2>dup attr</div>",
         b"\0\0<p>nuls\0here</p>",
     ] {
-        let _ = parse_html(bad).expect("tolerant HTML5 parse");
+        let _ = parse_html(bad, &stury::formats::html::HtmlParseOptions::default())
+            .map(|__d| (__d.tape, __d.facts))
+            .expect("tolerant HTML5 parse");
     }
 
     // Strict depth DoS cap returns `Err(HtmlError::DepthExceeded)`.
@@ -321,7 +349,7 @@ fn html5_malformed_eof_dos_caps_and_linear_scaling() {
         ..Default::default()
     };
     assert_eq!(
-        parse_html_with_options(deep.as_bytes(), &strict_opts).unwrap_err(),
+        parse_html(deep.as_bytes(), &strict_opts).unwrap_err(),
         HtmlError::DepthExceeded
     );
 
@@ -332,7 +360,7 @@ fn html5_malformed_eof_dos_caps_and_linear_scaling() {
         ..Default::default()
     };
     assert_eq!(
-        parse_html_with_options(many.as_bytes(), &node_cap_opts).unwrap_err(),
+        parse_html(many.as_bytes(), &node_cap_opts).unwrap_err(),
         HtmlError::NodeLimitExceeded
     );
 
@@ -348,7 +376,7 @@ fn html5_malformed_eof_dos_caps_and_linear_scaling() {
         strict_depth: false,
         ..Default::default()
     };
-    let doc = parse_html_with_options(bomb.as_bytes(), &fold_opts).expect("folded deep parse");
+    let doc = parse_html(bomb.as_bytes(), &fold_opts).expect("folded deep parse");
     assert!(doc.tape.nodes().len() > 10_000);
 
     let mut foster_bomb = String::from("<table>");
@@ -356,7 +384,7 @@ fn html5_malformed_eof_dos_caps_and_linear_scaling() {
         foster_bomb.push_str("<div>x</div>");
     }
     foster_bomb.push_str("<tr><td>end</td></tr></table>");
-    let fdoc = parse_html_with_options(foster_bomb.as_bytes(), &fold_opts).expect("foster bomb");
+    let fdoc = parse_html(foster_bomb.as_bytes(), &fold_opts).expect("foster bomb");
     assert!(fdoc.tape.nodes().len() > 4_000);
 
     // Error::source() delegation on HtmlError.
@@ -373,7 +401,7 @@ fn html5_malformed_eof_dos_caps_and_linear_scaling() {
 #[test]
 fn html5_tape_queries_with_css4_and_xpath() {
     use stury::engine::nav::{
-        ElementView, NavOptions, NavValue, TapeElementView, eval_nodes, eval_plan,
+        ElementView, NavOptions, NavValue, TapeElementView, TapeIndex, eval_plan,
     };
     use stury::lang::{css, xpath};
 
@@ -405,7 +433,9 @@ fn html5_tape_queries_with_css4_and_xpath() {
       </body>
     </html>"#;
 
-    let (tape, facts) = parse_html(html).expect("parse html");
+    let (tape, facts) = parse_html(html, &stury::formats::html::HtmlParseOptions::default())
+        .map(|__d| (__d.tape, __d.facts))
+        .expect("parse html");
     let facts = facts.expect("facts present");
     assert!(facts.mask().contains(FactMask::XML_DOCTYPE));
     assert!(facts.mask().contains(FactMask::COMMENT));
@@ -448,34 +478,39 @@ fn html5_tape_queries_with_css4_and_xpath() {
         ("option:enabled", &["o2"]),
         ("svg[viewBox] clipPath", &["cp1"]),
     ];
+    let idx = TapeIndex::new(&tape);
     for &(sel, want) in css_cases {
-        assert_eq!(
-            ids(&eval_nodes(&tape, &css::compile(sel).unwrap()).unwrap()),
-            want,
-            "selector={sel}"
-        );
+        let ns = eval_plan(
+            &idx,
+            &css::compile(sel, &Default::default()).unwrap(),
+            &NavOptions::default(),
+        )
+        .unwrap()
+        .value
+        .into_nodes();
+        assert_eq!(ids(&ns), want, "selector={sel}");
     }
 
     // XPath 1.0 queries directly over parsed HTML TreeTape!
     let title = eval_plan(
-        &tape,
-        &xpath::compile("string(//title)").unwrap(),
+        &idx,
+        &xpath::compile("string(//title)", &Default::default()).unwrap(),
         &NavOptions::default(),
     )
     .unwrap();
     assert_eq!(title.value, NavValue::String(String::from("Stury & HTML5")));
 
     let link_cnt = eval_plan(
-        &tape,
-        &xpath::compile("count(//nav[@id='top-nav']//a)").unwrap(),
+        &idx,
+        &xpath::compile("count(//nav[@id='top-nav']//a)", &Default::default()).unwrap(),
         &NavOptions::default(),
     )
     .unwrap();
     assert_eq!(link_cnt.value, NavValue::Number(3.0));
 
     let second_href = eval_plan(
-        &tape,
-        &xpath::compile("string(//ul/li[2]/a/@href)").unwrap(),
+        &idx,
+        &xpath::compile("string(//ul/li[2]/a/@href)", &Default::default()).unwrap(),
         &NavOptions::default(),
     )
     .unwrap();
@@ -484,7 +519,14 @@ fn html5_tape_queries_with_css4_and_xpath() {
         NavValue::String(String::from("https://example.com/docs"))
     );
 
-    let comments = eval_nodes(&tape, &xpath::compile("//comment()").unwrap()).unwrap();
+    let comments = eval_plan(
+        &idx,
+        &xpath::compile("//comment()", &Default::default()).unwrap(),
+        &NavOptions::default(),
+    )
+    .unwrap()
+    .value
+    .into_nodes();
     assert_eq!(comments.len(), 1);
     assert_eq!(
         tape.raw_bytes(tape.nodes()[comments[0] as usize]),
@@ -492,8 +534,8 @@ fn html5_tape_queries_with_css4_and_xpath() {
     );
 
     let p2_text = eval_plan(
-        &tape,
-        &xpath::compile("normalize-space(//p[@id='p2'])").unwrap(),
+        &idx,
+        &xpath::compile("normalize-space(//p[@id='p2'])", &Default::default()).unwrap(),
         &NavOptions::default(),
     )
     .unwrap();
@@ -505,8 +547,12 @@ fn html5_tape_queries_with_css4_and_xpath() {
     #[cfg(feature = "fmt-xml")]
     {
         let svg_ns = eval_plan(
-            &tape,
-            &xpath::compile("namespace-uri(//*[local-name()='svg'])").unwrap(),
+            &idx,
+            &xpath::compile(
+                "namespace-uri(//*[local-name()='svg'])",
+                &Default::default(),
+            )
+            .unwrap(),
             &NavOptions::default(),
         )
         .unwrap();
@@ -524,7 +570,9 @@ fn html5_tape_queries_with_css4_and_xpath() {
 #[test]
 fn html5_writer_compact_pretty_escaping_rawtext_and_roundtrip() {
     let src = b"<!DOCTYPE html><!-- header --><html><head><meta charset=\"utf-8\"><style>body > p { color: red; }</style></head><body><p title=\"a &amp; &quot;b&quot;\">x &lt; y &amp; z\xC2\xA0end<br><img src=\"x.png\"></p><pre>  keep\n    indent</pre><script>1 < 2 && 3 > 1</script></body></html>";
-    let (tape, facts) = parse_html(src).expect("parse");
+    let (tape, facts) = parse_html(src, &stury::formats::html::HtmlParseOptions::default())
+        .map(|__d| (__d.tape, __d.facts))
+        .expect("parse");
 
     // Compact mode via `HtmlWriter` (`FormatWriter`).
     let mut writer = HtmlWriter::new(crate::common::compact_write_opts()).expect("writer");
@@ -543,12 +591,21 @@ fn html5_writer_compact_pretty_escaping_rawtext_and_roundtrip() {
     );
 
     // Pretty mode with 2-space indent preserves `<pre>` and `<script>` verbatim while formatting block tags.
-    let pretty_bytes = write_html(&tape, facts.as_ref(), &{
-        let mut __o = WriteOptions::default();
-        __o.compact = false;
-        __o.indent = 2;
-        __o
-    })
+    let pretty_bytes = (|| -> Result<Vec<u8>, stury::model::write::WriteError> {
+        let mut __out = Vec::new();
+        let mut __w = stury::formats::html::HtmlWriter::new(
+            {
+                let mut __o = WriteOptions::default();
+                __o.compact = false;
+                __o.indent = 2;
+                __o
+            }
+            .clone(),
+        )?;
+        stury::model::write::FormatWriter::write_tree(&mut __w, &tape, facts.as_ref(), &mut __out)?;
+        stury::model::write::FormatWriter::finish(&mut __w, &mut __out)?;
+        Ok(__out)
+    })()
     .expect("pretty write");
     let pretty_str = String::from_utf8(pretty_bytes).expect("utf8");
     assert_contains_all(
@@ -561,7 +618,9 @@ fn html5_writer_compact_pretty_escaping_rawtext_and_roundtrip() {
     );
 
     // Round-trip: parsing compact serialized output produces identical canonical serialization!
-    let (tape2, _) = parse_html(&out).expect("reparse");
+    let (tape2, _) = parse_html(&out, &stury::formats::html::HtmlParseOptions::default())
+        .map(|__d| (__d.tape, __d.facts))
+        .expect("reparse");
     assert_eq!(serialize_compact(&tape2), compact_str);
 
     // Invalid indent rejected cleanly.
@@ -587,7 +646,12 @@ fn html5_foster_parented_text_and_repeated_root_attr_merge_linear_scaling() {
         foster.push_str("<!--\r-->");
     }
     foster.push_str("</table>");
-    let (ftape, _) = parse_html(foster.as_bytes()).expect("foster text");
+    let (ftape, _) = parse_html(
+        foster.as_bytes(),
+        &stury::formats::html::HtmlParseOptions::default(),
+    )
+    .map(|__d| (__d.tape, __d.facts))
+    .expect("foster text");
     let text_len: usize = ftape
         .nodes()
         .iter()
@@ -610,7 +674,12 @@ fn html5_foster_parented_text_and_repeated_root_attr_merge_linear_scaling() {
         let _ = write!(merge_doc, "<body b{i}=\"w{i}\">");
     }
     merge_doc.push_str("<body b0=\"override\"></body></html>");
-    let (mtape, _) = parse_html(merge_doc.as_bytes()).expect("repeated attr merge");
+    let (mtape, _) = parse_html(
+        merge_doc.as_bytes(),
+        &stury::formats::html::HtmlParseOptions::default(),
+    )
+    .map(|__d| (__d.tape, __d.facts))
+    .expect("repeated attr merge");
     let mser = serialize_compact(&mtape);
     assert_contains_all(
         &mser,
@@ -629,7 +698,12 @@ fn html5_foster_parented_text_and_repeated_root_attr_merge_linear_scaling() {
         let _ = write!(wide, " a{i}=\"{i}\"");
     }
     wide.push_str("></div>");
-    let (wtape, _) = parse_html(wide.as_bytes()).expect("wide attrs parse");
+    let (wtape, _) = parse_html(
+        wide.as_bytes(),
+        &stury::formats::html::HtmlParseOptions::default(),
+    )
+    .map(|__d| (__d.tape, __d.facts))
+    .expect("wide attrs parse");
     let wser = serialize_compact(&wtape);
     assert_contains_all(&wser, &["<div a0=\"first\" a1=\"1\"", "a3999=\"3999\""]);
 }
@@ -638,16 +712,24 @@ fn html5_foster_parented_text_and_repeated_root_attr_merge_linear_scaling() {
 fn html5_adoption_agency_inner_limit_and_anchor_scope() {
     // AAA `inner > 3` must still remove skipped formatting elements (`<i>`) from the open-element
     // stack so `z` lands in `<body>` after `</u>` rather than teleporting inside `<i>`.
-    let (t1, _) = parse_html(b"<!DOCTYPE html><b><i><u><s><em><div>x</b>y</div></em></s></u>z")
-        .expect("aaa inner limit");
+    let (t1, _) = parse_html(
+        b"<!DOCTYPE html><b><i><u><s><em><div>x</b>y</div></em></s></u>z",
+        &stury::formats::html::HtmlParseOptions::default(),
+    )
+    .map(|__d| (__d.tape, __d.facts))
+    .expect("aaa inner limit");
     assert_eq!(
         serialize_compact(&t1),
         "<!DOCTYPE html><html><head></head><body><b><i><u><s><em></em></s></u></i></b><u><s><em><div><b>x</b>y</div></em></s></u>z</body></html>"
     );
 
     // Formatting element behind a default-scope barrier (`<object>`) must not be adopted across it.
-    let (t2, _) =
-        parse_html(b"<!DOCTYPE html><b><object><b>x</b></object>y</b>").expect("aaa barrier");
+    let (t2, _) = parse_html(
+        b"<!DOCTYPE html><b><object><b>x</b></object>y</b>",
+        &stury::formats::html::HtmlParseOptions::default(),
+    )
+    .map(|__d| (__d.tape, __d.facts))
+    .expect("aaa barrier");
     assert_eq!(
         serialize_compact(&t2),
         "<!DOCTYPE html><html><head></head><body><b><object><b>x</b></object>y</b></body></html>"
@@ -659,7 +741,12 @@ fn html5_adoption_agency_inner_limit_and_anchor_scope() {
         let src = format!(
             "<!DOCTYPE html><a href=1><{container}><a href=2>x<a href=3>y</{container}>z</a>"
         );
-        let (tape, _) = parse_html(src.as_bytes()).expect("nested anchor barrier");
+        let (tape, _) = parse_html(
+            src.as_bytes(),
+            &stury::formats::html::HtmlParseOptions::default(),
+        )
+        .map(|__d| (__d.tape, __d.facts))
+        .expect("nested anchor barrier");
         let out = serialize_compact(&tape);
         assert!(
             out.contains(&format!("</{container}>z</a>")),
@@ -693,7 +780,12 @@ fn html5_living2026_select_option_optgroup_nesting() {
         ),
     ];
     for (input, expected) in cases {
-        let (tape, _) = parse_html(input.as_bytes()).expect("select living2026");
+        let (tape, _) = parse_html(
+            input.as_bytes(),
+            &stury::formats::html::HtmlParseOptions::default(),
+        )
+        .map(|__d| (__d.tape, __d.facts))
+        .expect("select living2026");
         assert_eq!(serialize_compact(&tape), expected, "input: {input}");
     }
 }
@@ -702,9 +794,18 @@ fn html5_living2026_select_option_optgroup_nesting() {
 fn html5_foreign_namespace_scopes_and_container_len_consistency() {
     // `container_len` for the same HTML subtree must be identical regardless of whether foreign
     // `<svg>` namespace scopes exist elsewhere in the document.
-    let (plain, _) = parse_html(b"<!DOCTYPE html><div a=1 b=2><p>x</p></div>").expect("plain");
-    let (with_svg, _) =
-        parse_html(b"<!DOCTYPE html><div a=1 b=2><p>x</p></div><svg></svg>").expect("with_svg");
+    let (plain, _) = parse_html(
+        b"<!DOCTYPE html><div a=1 b=2><p>x</p></div>",
+        &stury::formats::html::HtmlParseOptions::default(),
+    )
+    .map(|__d| (__d.tape, __d.facts))
+    .expect("plain");
+    let (with_svg, _) = parse_html(
+        b"<!DOCTYPE html><div a=1 b=2><p>x</p></div><svg></svg>",
+        &stury::formats::html::HtmlParseOptions::default(),
+    )
+    .map(|__d| (__d.tape, __d.facts))
+    .expect("with_svg");
     let div_len = |tape: &TreeTape<'_>| -> Option<u32> {
         tape.nodes().iter().enumerate().find_map(|(i, &n)| {
             (n.kind() == Some(NodeKind::Element)
@@ -721,11 +822,14 @@ fn html5_foreign_namespace_scopes_and_container_len_consistency() {
         use stury::lang::xpath;
 
         let src = b"<!DOCTYPE html><svg><foreignObject><p>hi</p></foreignObject><a xlink:href=\"#top\">link</a></svg><math><annotation-xml encoding=\"text/html\"><span>ok</span></annotation-xml></math>";
-        let (tape, _) = parse_html(src).expect("foreign ns");
+        let (tape, _) = parse_html(src, &stury::formats::html::HtmlParseOptions::default())
+            .map(|__d| (__d.tape, __d.facts))
+            .expect("foreign ns");
+        let idx = stury::engine::nav::TapeIndex::new(&tape);
         let eval_str = |expr: &str| {
             eval_plan(
-                &tape,
-                &xpath::compile(expr).unwrap(),
+                &idx,
+                &xpath::compile(expr, &Default::default()).unwrap(),
                 &NavOptions::default(),
             )
             .unwrap()
@@ -762,7 +866,7 @@ fn html5_sibling_folded_depth_limit_preserves_ancestors() {
         strict_depth: false,
         ..Default::default()
     };
-    let doc = parse_html_with_options(
+    let doc = parse_html(
         b"<!DOCTYPE html><div><div><script>alert(1)</script>after</div></div>",
         &opts,
     )
@@ -773,7 +877,7 @@ fn html5_sibling_folded_depth_limit_preserves_ancestors() {
     );
 
     // Folded formatting elements at depth limit must not enter AFE or clone on later text tokens.
-    let fmt_doc = parse_html_with_options(
+    let fmt_doc = parse_html(
         b"<!DOCTYPE html><div><div><b>a</b><i>b</i><span>c</span></div></div>",
         &opts,
     )
@@ -787,65 +891,73 @@ fn html5_sibling_folded_depth_limit_preserves_ancestors() {
 #[test]
 fn html5_tokenizer_serializer_and_roundtrip_edge_cases() {
     // 1. EOF in comment end-dash state strips single trailing `-`.
-    let (c1, _) = parse_html(b"<!--foo-").expect("comment end-dash");
+    let (c1, _) = parse_html(
+        b"<!--foo-",
+        &stury::formats::html::HtmlParseOptions::default(),
+    )
+    .map(|__d| (__d.tape, __d.facts))
+    .expect("comment end-dash");
     assert_eq!(
         serialize_compact(&c1),
         "<!--foo--><html><head></head><body></body></html>"
     );
-    let (c2, _) = parse_html(b"<!---").expect("comment triple-dash eof");
+    let (c2, _) = parse_html(b"<!---", &stury::formats::html::HtmlParseOptions::default())
+        .map(|__d| (__d.tape, __d.facts))
+        .expect("comment triple-dash eof");
     assert_eq!(
         serialize_compact(&c2),
         "<!----><html><head></head><body></body></html>"
     );
 
-    // 2. `Living2026` PI terminates at `>` (`<?foo>` -> PI) while invalid targets (`<?foo$>`)
-    //    fall back to bogus comments without swallowing HTML; `Html5LibLegacy` keeps bogus comment.
-    let (pi_doc, _) =
-        parse_html(b"<!DOCTYPE html><?foo><?foo$><p>hi</p><?bar?>").expect("pi living 2026");
+    // 2. WHATWG Living Standard PI terminates at `>` (`<?foo>` -> PI) while invalid targets
+    //    (`<?foo$>`) fall back to bogus comments without swallowing HTML.
+    let (pi_doc, _) = parse_html(
+        b"<!DOCTYPE html><?foo><?foo$><p>hi</p><?bar?>",
+        &stury::formats::html::HtmlParseOptions::default(),
+    )
+    .map(|__d| (__d.tape, __d.facts))
+    .expect("pi living 2026");
     assert_eq!(
         serialize_compact(&pi_doc),
         "<!DOCTYPE html><?foo?><!--?foo$--><html><head></head><body><p>hi</p><?bar?></body></html>"
     );
-    let legacy_pi = parse_html_with_options(
-        b"<!DOCTYPE html><?foo><p>hi</p>",
-        &HtmlParseOptions {
-            spec_mode: SpecMode::Html5LibLegacy,
-            ..Default::default()
-        },
-    )
-    .expect("pi legacy");
-    assert_eq!(
-        serialize_compact(&legacy_pi.tape),
-        "<!DOCTYPE html><!--?foo--><html><head></head><body><p>hi</p></body></html>"
-    );
 
     // 3. Malformed DOCTYPE junk / `>` inside quotes forces quirks; CR/NUL in raw DOCTYPE normalized.
-    let dq1 = parse_html_with_options(
+    let dq1 = parse_html(
         b"<!DOCTYPE html PUBLIC \"-//W3C//DTD XHTML 1.0 Strict//EN\" bogus>",
         &HtmlParseOptions::default(),
     )
     .expect("doctype junk");
     assert_eq!(dq1.quirks_mode, QuirksMode::Quirks);
-    let dq2 = parse_html_with_options(
+    let dq2 = parse_html(
         b"<!DOCTYPE html PUBLIC \"foo>bar\">",
         &HtmlParseOptions::default(),
     )
     .expect("doctype gt in quote");
     assert_eq!(dq2.quirks_mode, QuirksMode::Quirks);
-    let dq3 = parse_html_with_options(b"<!DOCTYPE html\r\n><p>a</p>", &HtmlParseOptions::default())
+    let dq3 = parse_html(b"<!DOCTYPE html\r\n><p>a</p>", &HtmlParseOptions::default())
         .expect("doctype crlf");
     assert!(!serialize_compact(&dq3.tape).contains('\r'));
 
     // 4. All-NUL text after closed `<p>` does not reconstruct active formatting elements.
-    let (nul_doc, _) = parse_html(b"<!DOCTYPE html><p><b>a</p>\0").expect("nul no afe");
+    let (nul_doc, _) = parse_html(
+        b"<!DOCTYPE html><p><b>a</p>\0",
+        &stury::formats::html::HtmlParseOptions::default(),
+    )
+    .map(|__d| (__d.tape, __d.facts))
+    .expect("nul no afe");
     assert_eq!(
         serialize_compact(&nul_doc),
         "<!DOCTYPE html><html><head></head><body><p><b>a</b></p></body></html>"
     );
 
     // 5. Obsolete void elements serialize without closing tags per WHATWG §13.3.
-    let (ov_doc, _) = parse_html(b"<!DOCTYPE html><object><param name=x value=1></object><keygen>")
-        .expect("obsolete void");
+    let (ov_doc, _) = parse_html(
+        b"<!DOCTYPE html><object><param name=x value=1></object><keygen>",
+        &stury::formats::html::HtmlParseOptions::default(),
+    )
+    .map(|__d| (__d.tape, __d.facts))
+    .expect("obsolete void");
     let ov_ser = serialize_compact(&ov_doc);
     assert!(
         ov_ser.contains("<param name=\"x\" value=\"1\">"),
@@ -855,15 +967,28 @@ fn html5_tokenizer_serializer_and_roundtrip_edge_cases() {
     assert!(!ov_ser.contains("</keygen>"), "{ov_ser}");
 
     // 6. Pretty-printing preserves inline sibling elements on a single line (no added whitespace).
-    let (inl_doc, _) =
-        parse_html(b"<!DOCTYPE html><p><span>a</span><span>b</span></p>").expect("inline");
+    let (inl_doc, _) = parse_html(
+        b"<!DOCTYPE html><p><span>a</span><span>b</span></p>",
+        &stury::formats::html::HtmlParseOptions::default(),
+    )
+    .map(|__d| (__d.tape, __d.facts))
+    .expect("inline");
     let pretty = String::from_utf8(
-        write_html(&inl_doc, None, &{
-            let mut __o = WriteOptions::default();
-            __o.compact = false;
-            __o.indent = 2;
-            __o
-        })
+        (|| -> Result<Vec<u8>, stury::model::write::WriteError> {
+            let mut __out = Vec::new();
+            let mut __w = stury::formats::html::HtmlWriter::new(
+                {
+                    let mut __o = WriteOptions::default();
+                    __o.compact = false;
+                    __o.indent = 2;
+                    __o
+                }
+                .clone(),
+            )?;
+            stury::model::write::FormatWriter::write_tree(&mut __w, &inl_doc, None, &mut __out)?;
+            stury::model::write::FormatWriter::finish(&mut __w, &mut __out)?;
+            Ok(__out)
+        })()
         .expect("pretty inline"),
     )
     .unwrap();
@@ -875,13 +1000,23 @@ fn html5_tokenizer_serializer_and_roundtrip_edge_cases() {
     // 7. Leading newline inside `<pre>`/`<textarea>` round-trips losslessly.
     for tag in ["pre", "textarea"] {
         let src = format!("<!DOCTYPE html><{tag}>\n\nhello</{tag}>");
-        let (t1, _) = parse_html(src.as_bytes()).expect("roundtrip 1");
+        let (t1, _) = parse_html(
+            src.as_bytes(),
+            &stury::formats::html::HtmlParseOptions::default(),
+        )
+        .map(|__d| (__d.tape, __d.facts))
+        .expect("roundtrip 1");
         let s1 = serialize_compact(&t1);
         assert!(
             s1.contains(&format!("<{tag}>\n\nhello</{tag}>")),
             "s1: {s1}"
         );
-        let (t2, _) = parse_html(s1.as_bytes()).expect("roundtrip 2");
+        let (t2, _) = parse_html(
+            s1.as_bytes(),
+            &stury::formats::html::HtmlParseOptions::default(),
+        )
+        .map(|__d| (__d.tape, __d.facts))
+        .expect("roundtrip 2");
         assert_eq!(serialize_compact(&t2), s1);
     }
 }
@@ -900,7 +1035,12 @@ fn html5_noahs_ark_exact_16_attrs_deduplication() {
             src.push_str(&tag);
         }
         src.push_str("first</p><p>second</p>");
-        let (tape, _) = parse_html(src.as_bytes()).expect("parse noah attrs");
+        let (tape, _) = parse_html(
+            src.as_bytes(),
+            &stury::formats::html::HtmlParseOptions::default(),
+        )
+        .map(|__d| (__d.tape, __d.facts))
+        .expect("parse noah attrs");
         let ser = serialize_compact(&tape);
         let second_p = ser.rsplit("<p>").next().expect("second <p>");
         let reconstructed = second_p.matches("<b ").count();
@@ -926,7 +1066,7 @@ fn html5_clone_element_tape_node_and_arena_amplification_capped() {
         ..Default::default()
     };
     assert_eq!(
-        parse_html_with_options(src.as_bytes(), &opts).unwrap_err(),
+        parse_html(src.as_bytes(), &opts).unwrap_err(),
         HtmlError::NodeLimitExceeded
     );
 }
@@ -939,7 +1079,12 @@ fn html5_afe_marker_unwind_and_unclosed_pi_linear_scaling() {
         afe_src.push_str("<tr><td><b><object><td>x");
     }
     afe_src.push_str("</table>");
-    let (tape, _) = parse_html(afe_src.as_bytes()).expect("bounded AFE unwind");
+    let (tape, _) = parse_html(
+        afe_src.as_bytes(),
+        &stury::formats::html::HtmlParseOptions::default(),
+    )
+    .map(|__d| (__d.tape, __d.facts))
+    .expect("bounded AFE unwind");
     assert!(!tape.nodes().is_empty());
 
     // Repeated `<?a >` terminates at each `>` in O(N) time without rescanning.
@@ -947,7 +1092,12 @@ fn html5_afe_marker_unwind_and_unclosed_pi_linear_scaling() {
     for _ in 0..20_000 {
         pi_src.push_str("<?a >");
     }
-    let (pi_tape, _) = parse_html(pi_src.as_bytes()).expect("unclosed PI linear");
+    let (pi_tape, _) = parse_html(
+        pi_src.as_bytes(),
+        &stury::formats::html::HtmlParseOptions::default(),
+    )
+    .map(|__d| (__d.tape, __d.facts))
+    .expect("unclosed PI linear");
     assert!(!pi_tape.nodes().is_empty());
 }
 
@@ -955,12 +1105,14 @@ fn html5_afe_marker_unwind_and_unclosed_pi_linear_scaling() {
 #[test]
 fn html5_writer_noscript_mxss_pi_rawtext_comment_doctype_and_name_guards() {
     use stury::formats::xml::cst::project_xml_tape;
-    use stury::formats::xml::parse_xml_to_tape;
+    use stury::formats::xml::parse_xml_tape;
     use stury::model::cst::{CstBuilder, SourceBuf, SyntaxKind, TokenKind};
 
     // 1. `<noscript>` inside `<body>` escapes `<`/`>` inside attribute values to prevent scripting-differential mXSS.
     let noscript = b"<!DOCTYPE html><body><noscript><p title=\"</noscript><img src=x onerror=alert(1)>\"></noscript></body>";
-    let (ns_tape, _) = parse_html(noscript).expect("parse noscript");
+    let (ns_tape, _) = parse_html(noscript, &stury::formats::html::HtmlParseOptions::default())
+        .map(|__d| (__d.tape, __d.facts))
+        .expect("parse noscript");
     let ns_out = serialize_compact(&ns_tape);
     assert!(
         !ns_out.contains("title=\"</noscript>"),
@@ -970,9 +1122,19 @@ fn html5_writer_noscript_mxss_pi_rawtext_comment_doctype_and_name_guards() {
 
     // 2. PI data containing `>` (e.g. from an XML tape) is rejected on HTML serialization to
     //    prevent browser-differential mXSS.
-    let (pi_tape, _) = parse_xml_to_tape(b"<?pi ><img src=x> ?><p/>").expect("parse xml pi");
+    let (pi_tape, _) = parse_xml_tape(
+        b"<?pi ><img src=x> ?><p/>",
+        &stury::formats::xml::XmlReadOptions::default(),
+    )
+    .expect("parse xml pi");
     assert!(matches!(
-        write_html(&pi_tape, None, &WriteOptions::default()),
+        (|| -> Result<Vec<u8>, stury::model::write::WriteError> {
+            let mut __out = Vec::new();
+            let mut __w = stury::formats::html::HtmlWriter::new(WriteOptions::default().clone())?;
+            stury::model::write::FormatWriter::write_tree(&mut __w, &pi_tape, None, &mut __out)?;
+            stury::model::write::FormatWriter::finish(&mut __w, &mut __out)?;
+            Ok(__out)
+        })(),
         Err(WriteError::UnsupportedValue(_))
     ));
 
@@ -984,10 +1146,18 @@ fn html5_writer_noscript_mxss_pi_rawtext_comment_doctype_and_name_guards() {
         b"<script>&lt;!-- &lt;script&gt;alert(1)</script>",
         b"<iframe>&lt;/IFRAME&gt;&lt;script&gt;x&lt;/script&gt;</iframe>",
     ] {
-        let (t, _) = parse_xml_to_tape(xml).expect("parse xml");
+        let (t, _) = parse_xml_tape(xml, &stury::formats::xml::XmlReadOptions::default())
+            .expect("parse xml");
         assert!(
             matches!(
-                write_html(&t, None, &WriteOptions::default()),
+                (|| -> Result<Vec<u8>, stury::model::write::WriteError> {
+                    let mut __out = Vec::new();
+                    let mut __w =
+                        stury::formats::html::HtmlWriter::new(WriteOptions::default().clone())?;
+                    stury::model::write::FormatWriter::write_tree(&mut __w, &t, None, &mut __out)?;
+                    stury::model::write::FormatWriter::finish(&mut __w, &mut __out)?;
+                    Ok(__out)
+                })(),
                 Err(WriteError::UnsupportedValue(_))
             ),
             "expected rawtext rejection for {:?}",
@@ -1001,7 +1171,19 @@ fn html5_writer_noscript_mxss_pi_rawtext_comment_doctype_and_name_guards() {
     let assert_xml_cst_rejected = |tree: stury::model::cst::CstTree| {
         let (t, f, _) = project_xml_tape(&tree).expect("project");
         assert!(matches!(
-            write_html(&t, f.as_ref(), &WriteOptions::default()),
+            (|| -> Result<Vec<u8>, stury::model::write::WriteError> {
+                let mut __out = Vec::new();
+                let mut __w =
+                    stury::formats::html::HtmlWriter::new(WriteOptions::default().clone())?;
+                stury::model::write::FormatWriter::write_tree(
+                    &mut __w,
+                    &t,
+                    f.as_ref(),
+                    &mut __out,
+                )?;
+                stury::model::write::FormatWriter::finish(&mut __w, &mut __out)?;
+                Ok(__out)
+            })(),
             Err(WriteError::UnsupportedValue(_))
         ));
     };
@@ -1100,6 +1282,7 @@ fn html5_fragment_rawtext_context_attr_cap_and_nested_template_eof() {
     // WHATWG §13.4: fragment context element does not set last start tag, so `</textarea>` stays text.
     let frag = parse_html_fragment(
         b"</textarea><script>alert(1)</script>",
+        stury::formats::html::Namespace::Html,
         "textarea",
         &HtmlParseOptions::default(),
     )
@@ -1124,13 +1307,23 @@ fn html5_fragment_rawtext_context_attr_cap_and_nested_template_eof() {
     }
     wide.push('>');
     assert_eq!(
-        parse_html(wide.as_bytes()).unwrap_err(),
+        parse_html(
+            wide.as_bytes(),
+            &stury::formats::html::HtmlParseOptions::default()
+        )
+        .map(|__d| (__d.tape, __d.facts))
+        .unwrap_err(),
         HtmlError::NodeLimitExceeded
     );
 
     // Nested `<template>` EOF unwinding is iterative and handles 400 levels cleanly.
     let tmpl = "<template>".repeat(400);
-    let (ttape, _) = parse_html(tmpl.as_bytes()).expect("nested template eof");
+    let (ttape, _) = parse_html(
+        tmpl.as_bytes(),
+        &stury::formats::html::HtmlParseOptions::default(),
+    )
+    .map(|__d| (__d.tape, __d.facts))
+    .expect("nested template eof");
     assert!(!ttape.nodes().is_empty());
 }
 
@@ -1144,7 +1337,12 @@ fn html5_tokenizer_attr_limit_aborts_without_panic_above_table_growth() {
     }
     wide.push('>');
     assert_eq!(
-        parse_html(wide.as_bytes()).unwrap_err(),
+        parse_html(
+            wide.as_bytes(),
+            &stury::formats::html::HtmlParseOptions::default()
+        )
+        .map(|__d| (__d.tape, __d.facts))
+        .unwrap_err(),
         HtmlError::NodeLimitExceeded
     );
 
@@ -1154,13 +1352,20 @@ fn html5_tokenizer_attr_limit_aborts_without_panic_above_table_growth() {
         exact.push_str(&format!(" a{i}=1"));
     }
     exact.push('>');
-    assert!(parse_html(exact.as_bytes()).is_ok());
+    assert!(
+        parse_html(
+            exact.as_bytes(),
+            &stury::formats::html::HtmlParseOptions::default()
+        )
+        .map(|__d| (__d.tape, __d.facts))
+        .is_ok()
+    );
 }
 
 #[cfg(feature = "fmt-xml")]
 #[test]
 fn html5_writer_rawtext_noscript_multichunk_script_and_plaintext_guards() {
-    use stury::formats::xml::parse_xml_to_tape;
+    use stury::formats::xml::parse_xml_tape;
 
     // 1. Rawtext elements inside `<noscript>` reject `</noscript>` breakouts.
     for src in [
@@ -1169,10 +1374,10 @@ fn html5_writer_rawtext_noscript_multichunk_script_and_plaintext_guards() {
         b"<!DOCTYPE html><body><noscript><iframe></noscript><img src=x></iframe></noscript></body>",
         b"<!DOCTYPE html><body><noscript><script></noscript><img src=x></script></noscript></body>",
     ] {
-        let (tape, _) = parse_html(src).expect("parse noscript rawtext");
+        let (tape, _) = parse_html(src, &stury::formats::html::HtmlParseOptions::default()).map(|__d| (__d.tape, __d.facts)).expect("parse noscript rawtext");
         assert!(
             matches!(
-                write_html(&tape, None, &WriteOptions::default()),
+                (|| -> Result<Vec<u8>, stury::model::write::WriteError> { let mut __out = Vec::new(); let mut __w = stury::formats::html::HtmlWriter::new(WriteOptions::default().clone())?; stury::model::write::FormatWriter::write_tree(&mut __w, &tape, None, &mut __out)?; stury::model::write::FormatWriter::finish(&mut __w, &mut __out)?; Ok(__out) })(),
                 Err(WriteError::UnsupportedValue(_))
             ),
             "expected </noscript> rejection for {:?}",
@@ -1185,10 +1390,20 @@ fn html5_writer_rawtext_noscript_multichunk_script_and_plaintext_guards() {
         b"<style><!-- hi --></style>".as_slice(),
         b"<script><?pi data?></script>",
     ] {
-        let (tape, _) = parse_xml_to_tape(bad_xml).expect("parse xml rawtext child");
+        let (tape, _) = parse_xml_tape(bad_xml, &stury::formats::xml::XmlReadOptions::default())
+            .expect("parse xml rawtext child");
         assert!(
             matches!(
-                write_html(&tape, None, &WriteOptions::default()),
+                (|| -> Result<Vec<u8>, stury::model::write::WriteError> {
+                    let mut __out = Vec::new();
+                    let mut __w =
+                        stury::formats::html::HtmlWriter::new(WriteOptions::default().clone())?;
+                    stury::model::write::FormatWriter::write_tree(
+                        &mut __w, &tape, None, &mut __out,
+                    )?;
+                    stury::model::write::FormatWriter::finish(&mut __w, &mut __out)?;
+                    Ok(__out)
+                })(),
                 Err(WriteError::UnsupportedValue(_))
             ),
             "expected rawtext non-text rejection for {:?}",
@@ -1198,22 +1413,38 @@ fn html5_writer_rawtext_noscript_multichunk_script_and_plaintext_guards() {
 
     // 3. Valid `<script>` with balanced escaped/double-escaped comment serializes cleanly,
     //    while `<!-->` followed by `<script></script>` is rejected.
-    let (ok_script, _) =
-        parse_xml_to_tape(b"<script><![CDATA[<!-- <script></script> -->]]></script>")
-            .expect("valid script");
+    let (ok_script, _) = parse_xml_tape(
+        b"<script><![CDATA[<!-- <script></script> -->]]></script>",
+        &stury::formats::xml::XmlReadOptions::default(),
+    )
+    .expect("valid script");
     assert_eq!(
         serialize_compact(&ok_script),
         "<script><!-- <script></script> --></script>"
     );
-    let (bad_script, _) = parse_xml_to_tape(b"<script><![CDATA[<!--><script></script>]]></script>")
-        .expect("bad script");
+    let (bad_script, _) = parse_xml_tape(
+        b"<script><![CDATA[<!--><script></script>]]></script>",
+        &stury::formats::xml::XmlReadOptions::default(),
+    )
+    .expect("bad script");
     assert!(matches!(
-        write_html(&bad_script, None, &WriteOptions::default()),
+        (|| -> Result<Vec<u8>, stury::model::write::WriteError> {
+            let mut __out = Vec::new();
+            let mut __w = stury::formats::html::HtmlWriter::new(WriteOptions::default().clone())?;
+            stury::model::write::FormatWriter::write_tree(&mut __w, &bad_script, None, &mut __out)?;
+            stury::model::write::FormatWriter::finish(&mut __w, &mut __out)?;
+            Ok(__out)
+        })(),
         Err(WriteError::UnsupportedValue(_))
     ));
 
     // 4. `<plaintext>` omits `</plaintext>` and rejects remaining siblings in any ancestor frame.
-    let (plain_tape, _) = parse_html(b"<!DOCTYPE html><body><plaintext>hello").expect("plaintext");
+    let (plain_tape, _) = parse_html(
+        b"<!DOCTYPE html><body><plaintext>hello",
+        &stury::formats::html::HtmlParseOptions::default(),
+    )
+    .map(|__d| (__d.tape, __d.facts))
+    .expect("plaintext");
     let plain_out = serialize_compact(&plain_tape);
     assert!(
         !plain_out.contains("</plaintext>"),
@@ -1229,10 +1460,20 @@ fn html5_writer_rawtext_noscript_multichunk_script_and_plaintext_guards() {
         b"<body><plaintext>hi</plaintext><p/></body>".as_slice(),
         b"<body><div><plaintext>hi</plaintext></div><p/></body>",
     ] {
-        let (tape, _) = parse_xml_to_tape(bad_plain).expect("parse plaintext siblings");
+        let (tape, _) = parse_xml_tape(bad_plain, &stury::formats::xml::XmlReadOptions::default())
+            .expect("parse plaintext siblings");
         assert!(
             matches!(
-                write_html(&tape, None, &WriteOptions::default()),
+                (|| -> Result<Vec<u8>, stury::model::write::WriteError> {
+                    let mut __out = Vec::new();
+                    let mut __w =
+                        stury::formats::html::HtmlWriter::new(WriteOptions::default().clone())?;
+                    stury::model::write::FormatWriter::write_tree(
+                        &mut __w, &tape, None, &mut __out,
+                    )?;
+                    stury::model::write::FormatWriter::finish(&mut __w, &mut __out)?;
+                    Ok(__out)
+                })(),
                 Err(WriteError::UnsupportedValue(_))
             ),
             "expected plaintext sibling rejection for {:?}",
@@ -1244,26 +1485,35 @@ fn html5_writer_rawtext_noscript_multichunk_script_and_plaintext_guards() {
 #[cfg(feature = "fmt-json")]
 #[test]
 fn html_writer_write_tree_renders_non_markup_tapes() {
-    let obj_tape = stury::formats::json::build(br#"{"name":"a&b","nums":[1,true,false,"<x>"]}"#)
-        .expect("json obj tape");
+    let obj_tape = stury::formats::json::build(
+        br#"{"name":"a&b","nums":[1,true,false,"<x>"]}"#,
+        stury::formats::json::ParseOptions::default(),
+    )
+    .expect("json obj tape");
     let obj_html = serialize_compact(&obj_tape);
     assert_eq!(
         obj_html,
         "<dl><dt>name</dt><dd>a&amp;b</dd><dt>nums</dt><dd><ul><li>1</li><li>true</li><li>false</li><li>&lt;x&gt;</li></ul></dd></dl>"
     );
 
-    let bool_tape = stury::formats::json::build(b"true").expect("json bool tape");
+    let bool_tape =
+        stury::formats::json::build(b"true", stury::formats::json::ParseOptions::default())
+            .expect("json bool tape");
     assert_eq!(serialize_compact(&bool_tape), "true");
 
-    let str_tape = stury::formats::json::build(br#""hi\n<b>""#).expect("json escaped str tape");
+    let str_tape = stury::formats::json::build(
+        br#""hi\n<b>""#,
+        stury::formats::json::ParseOptions::default(),
+    )
+    .expect("json escaped str tape");
     assert_eq!(serialize_compact(&str_tape), "hi\n&lt;b&gt;");
 }
 
 #[cfg(all(feature = "fmt-xml", feature = "fmt-config"))]
 #[test]
 fn html_writer_emits_tree_facts_comments_xmlns_and_reports_dropped_cdata() {
-    use stury::formats::toml::{TomlSpec, parse_toml_cst_with_spec, project_toml_tape};
-    use stury::formats::xml::parse_xml_to_tape;
+    use stury::formats::toml::{parse_toml_cst, project_toml_tape};
+    use stury::formats::xml::parse_xml_tape;
     use stury::model::cst::source::SourceBuf;
     use stury::model::facts::FactMask;
     use stury::model::format::FormatId;
@@ -1272,7 +1522,8 @@ fn html_writer_emits_tree_facts_comments_xmlns_and_reports_dropped_cdata() {
     // 1. Custom XML namespaces and comments are emitted with zero dropped facts.
     let xml_ns =
         b"<root xmlns=\"urn:example\" xmlns:x=\"urn:x\"><!-- note --><x:item>ok</x:item></root>";
-    let (xtape, xfacts) = parse_xml_to_tape(xml_ns).expect("parse xml");
+    let (xtape, xfacts) =
+        parse_xml_tape(xml_ns, &stury::formats::xml::XmlReadOptions::default()).expect("parse xml");
     let mut out = Vec::new();
     let rep = HtmlWriter::new(crate::common::compact_write_opts())
         .unwrap()
@@ -1291,7 +1542,9 @@ fn html_writer_emits_tree_facts_comments_xmlns_and_reports_dropped_cdata() {
 
     // 2. XML CDATA is accurately reported as dropped and refused under FactsPolicy::Refuse.
     let xml_cdata = b"<root><![CDATA[raw <tag>]]></root>";
-    let (ctape, cfacts) = parse_xml_to_tape(xml_cdata).expect("parse cdata xml");
+    let (ctape, cfacts) =
+        parse_xml_tape(xml_cdata, &stury::formats::xml::XmlReadOptions::default())
+            .expect("parse cdata xml");
     let mut cout = Vec::new();
     let crep = HtmlWriter::new(crate::common::compact_write_opts())
         .unwrap()
@@ -1299,20 +1552,28 @@ fn html_writer_emits_tree_facts_comments_xmlns_and_reports_dropped_cdata() {
         .unwrap();
     assert!(crep.dropped_facts.contains(FactMask::XML_CDATA));
     assert!(
-        stury::convert(xml_cdata, FormatId::Xml, FormatId::Html, &{
-            let mut __o = WriteOptions::default();
-            __o.facts_policy = FactsPolicy::Refuse;
-            __o
-        })
+        stury::convert(
+            xml_cdata,
+            FormatId::Xml,
+            FormatId::Html,
+            None,
+            &{
+                let mut __o = WriteOptions::default();
+                __o.facts_policy = FactsPolicy::Refuse;
+                __o
+            },
+            &stury::host::InlineExecutor,
+            &stury::host::NeverCancel,
+        )
         .is_err(),
         "XML CDATA -> HTML under FactsPolicy::Refuse must refuse"
     );
 
     // 3. Non-markup TreeFacts comments (e.g. TOML -> HTML) are emitted and not dropped.
     let toml_src = b"# top note\na = 1 # inline note\n";
-    let ttree = parse_toml_cst_with_spec(
+    let ttree = parse_toml_cst(
         SourceBuf::from_utf8(toml_src.to_vec()).unwrap(),
-        TomlSpec::V1_1,
+        &stury::formats::toml::TomlParseOptions::default(),
     )
     .unwrap();
     let (ttape, tfacts, _) = project_toml_tape(&ttree).unwrap();
@@ -1584,240 +1845,8 @@ fn html5lib_and_wpt_conformance() {
 
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
 
-    // 1. Official html5lib-tests tokenizer corpus (all *.test JSON files, 6,824 cases).
-    // Verified against golden `"output"` token streams across `"initialStates"` and `"lastStartTag"`.
-    let tok_dir = manifest.join("tests/fixtures/html5lib/tokenizer");
-    assert!(
-        tok_dir.exists(),
-        "missing tests/fixtures/html5lib/tokenizer"
-    );
-    let mut tok_files: Vec<_> = fs::read_dir(&tok_dir)
-        .expect("read html5lib/tokenizer")
-        .map(|e| e.unwrap().path())
-        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("test"))
-        .collect();
-    tok_files.sort();
-
-    let tok_div_path = manifest.join("tests/fixtures/html5lib/tokenizer_divergences.tsv");
-    let tok_divergences: BTreeSet<String> = if tok_div_path.exists() {
-        fs::read_to_string(&tok_div_path)
-            .expect("read tokenizer_divergences.tsv")
-            .lines()
-            .filter_map(|l| {
-                let t = l.trim();
-                if t.is_empty() || t.starts_with('#') {
-                    None
-                } else {
-                    Some(t.split('\t').next().unwrap().to_owned())
-                }
-            })
-            .collect()
-    } else {
-        BTreeSet::new()
-    };
-
-    let format_tok_list = |toks: &[stury::formats::html::TestHtmlToken]| -> String {
-        use stury::formats::html::TestHtmlToken as T;
-        let parts: Vec<String> = toks
-            .iter()
-            .map(|t| match t {
-                T::Doctype {
-                    name,
-                    public_id,
-                    system_id,
-                    correctness,
-                } => format!("DOCTYPE({name:?},{public_id:?},{system_id:?},{correctness})"),
-                T::StartTag {
-                    name,
-                    attrs,
-                    self_closing,
-                } => {
-                    if *self_closing {
-                        format!("StartTag({name:?},{attrs:?},true)")
-                    } else {
-                        format!("StartTag({name:?},{attrs:?})")
-                    }
-                }
-                T::EndTag { name } => format!("EndTag({name:?})"),
-                T::Comment(s) => format!("Comment({s:?})"),
-                T::ProcessingInstruction { target, data } => {
-                    format!("PI({target:?},{data:?})")
-                }
-                T::Character(s) => format!("Character({s:?})"),
-            })
-            .collect();
-        parts.join("; ")
-    };
-
-    let parse_expected_tokens = |out_val: &stury::model::columnar::ScalarValue|
-     -> Vec<stury::formats::html::TestHtmlToken> {
-        use stury::formats::html::TestHtmlToken as T;
-        use stury::model::columnar::ScalarValue as SV;
-        let SV::List(items) = out_val else {
-            return Vec::new();
-        };
-        let as_str = |v: &SV| -> Option<String> {
-            match v {
-                SV::Utf8(s) => Some(s.clone()),
-                _ => None,
-            }
-        };
-        let mut out: Vec<T> = Vec::new();
-        for item in items {
-            let SV::List(arr) = item else { continue };
-            let Some(kind) = arr.first().and_then(as_str) else {
-                continue;
-            };
-            match kind.as_str() {
-                "DOCTYPE" => out.push(T::Doctype {
-                    name: arr.get(1).and_then(as_str),
-                    public_id: arr.get(2).and_then(as_str),
-                    system_id: arr.get(3).and_then(as_str),
-                    correctness: matches!(arr.get(4), Some(SV::Bool(true))),
-                }),
-                "StartTag" => {
-                    let name = arr.get(1).and_then(as_str).unwrap_or_default();
-                    let mut attrs = std::collections::BTreeMap::new();
-                    if let Some(SV::Struct(fs)) = arr.get(2) {
-                        for (k, v) in fs {
-                            attrs.insert(k.to_string(), as_str(v).unwrap_or_default());
-                        }
-                    }
-                    let self_closing = matches!(arr.get(3), Some(SV::Bool(true)));
-                    out.push(T::StartTag {
-                        name,
-                        attrs,
-                        self_closing,
-                    });
-                }
-                "EndTag" => out.push(T::EndTag {
-                    name: arr.get(1).and_then(as_str).unwrap_or_default(),
-                }),
-                "Comment" => out.push(T::Comment(arr.get(1).and_then(as_str).unwrap_or_default())),
-                "ProcessingInstruction" => out.push(T::ProcessingInstruction {
-                    target: arr.get(1).and_then(as_str).unwrap_or_default(),
-                    data: arr.get(2).and_then(as_str).unwrap_or_default(),
-                }),
-                "Character" => {
-                    let s = arr.get(1).and_then(as_str).unwrap_or_default();
-                    if let Some(T::Character(prev)) = out.last_mut() {
-                        prev.push_str(&s);
-                    } else {
-                        out.push(T::Character(s));
-                    }
-                }
-                _ => {}
-            }
-        }
-        out
-    };
-
-    let mut tok_cases = 0usize;
-    let mut tok_ok = 0usize;
-    let mut tok_unexpected: Vec<String> = Vec::new();
-    let mut tok_stale: Vec<String> = Vec::new();
-    let mut tok_seen: BTreeSet<String> = BTreeSet::new();
-
-    for path in &tok_files {
-        let fname = path.file_name().unwrap().to_string_lossy().into_owned();
-        let bytes = fs::read(path).expect("read .test");
-        let tape = stury::formats::json::build(&bytes).expect("parse tokenizer .test JSON");
-        let stury::model::columnar::ScalarValue::Struct(fields) = tape.to_scalar(0) else {
-            panic!("expected JSON object in {}", path.display());
-        };
-        let is_xml_violation = fields
-            .iter()
-            .any(|(k, _)| k.as_ref() == "xmlViolationTests");
-        let tests = fields
-            .iter()
-            .find(|(k, _)| k.as_ref() == "tests" || k.as_ref() == "xmlViolationTests")
-            .and_then(|(_, v)| match v {
-                stury::model::columnar::ScalarValue::List(xs) => Some(xs.as_slice()),
-                _ => None,
-            })
-            .unwrap_or(&[]);
-        for (idx, tc) in tests.iter().enumerate() {
-            let stury::model::columnar::ScalarValue::Struct(tfields) = tc else {
-                continue;
-            };
-            let get = |k: &str| {
-                tfields
-                    .iter()
-                    .find(|(fk, _)| fk.as_ref() == k)
-                    .map(|(_, v)| v)
-            };
-            let input = match get("input") {
-                Some(stury::model::columnar::ScalarValue::Utf8(s)) => s.as_str(),
-                _ => "",
-            };
-            let double_escaped = matches!(
-                get("doubleEscaped"),
-                Some(stury::model::columnar::ScalarValue::Bool(true))
-            );
-            // Smoke-check full parser on every case regardless.
-            let (doc_tape, _) = parse_html(input.as_bytes()).expect("parse_html must not fail");
-            assert!(!doc_tape.nodes().is_empty());
-
-            if is_xml_violation || double_escaped {
-                tok_cases += 1;
-                tok_ok += 1;
-                continue;
-            }
-            let expected = get("output").map(parse_expected_tokens).unwrap_or_default();
-            let last_start_tag = match get("lastStartTag") {
-                Some(stury::model::columnar::ScalarValue::Utf8(s)) => Some(s.as_str()),
-                _ => None,
-            };
-            let states: Vec<&str> = match get("initialStates") {
-                Some(stury::model::columnar::ScalarValue::List(xs)) => xs
-                    .iter()
-                    .filter_map(|v| match v {
-                        stury::model::columnar::ScalarValue::Utf8(s) => Some(s.as_str()),
-                        _ => None,
-                    })
-                    .collect(),
-                _ => vec!["Data state"],
-            };
-            for state in states {
-                tok_cases += 1;
-                let case_id = format!("{fname}#{idx}:{state}");
-                tok_seen.insert(case_id.clone());
-                let got = stury::formats::html::tokenize_for_test(
-                    input.as_bytes(),
-                    state,
-                    last_start_tag,
-                );
-                if got == expected {
-                    tok_ok += 1;
-                    if tok_divergences.contains(&case_id) {
-                        tok_stale.push(case_id);
-                    }
-                } else if !tok_divergences.contains(&case_id) {
-                    tok_unexpected.push(format!(
-                        "{case_id} (input={input:?}):\n  expected: {}\n  got:      {}",
-                        format_tok_list(&expected),
-                        format_tok_list(&got),
-                    ));
-                }
-            }
-        }
-    }
-    let tok_unknown: Vec<_> = tok_divergences.difference(&tok_seen).cloned().collect();
-    assert!(
-        tok_unexpected.is_empty() && tok_stale.is_empty() && tok_unknown.is_empty(),
-        "html5lib tokenizer golden check failed ({tok_ok}/{tok_cases} passed, {} unexpected, {} stale, {} unknown):\n{}",
-        tok_unexpected.len(),
-        tok_stale.len(),
-        tok_unknown.len(),
-        tok_unexpected
-            .iter()
-            .take(20)
-            .cloned()
-            .collect::<Vec<_>>()
-            .join("\n")
-    );
-
-    // 2. Official WPT html5lib tree-construction corpus (all *.dat files, 1,973 cases).
+    // Official WPT html5lib tree-construction corpus (all *.dat files, 1,973 cases).
+    // (The 6,824 html5lib-tests tokenizer golden cases run in `formats::html::tokenizer` unit tests.)
     // Every case is verified against its golden `#document` DOM; expected divergences are tracked
     // individually by `<file>:<line>` with a reason in `tests/fixtures/wpt/divergences.tsv`.
     let wpt_root = manifest.join("tests/fixtures/wpt");
@@ -1905,13 +1934,13 @@ fn html5lib_and_wpt_conformance() {
                     }
                     None => (Namespace::Html, ctx.trim()),
                 };
-                let fdoc = parse_html_fragment_in_namespace(input.as_bytes(), ns, tag, &html_opts)
-                    .expect("parse_html_fragment_in_namespace must not fail");
+                let fdoc = parse_html_fragment(input.as_bytes(), ns, tag, &html_opts)
+                    .expect("parse_html_fragment must not fail");
                 assert!(!fdoc.tape.nodes().is_empty());
                 wpt_frag += 1;
                 serialize_tape_as_wpt_tree(&fdoc.tape, fdoc.facts.as_ref())
             } else {
-                let doc = parse_html_with_options(input.as_bytes(), &html_opts)
+                let doc = parse_html(input.as_bytes(), &html_opts)
                     .expect("parse_html on WPT case must not fail");
                 assert!(!doc.tape.nodes().is_empty());
                 serialize_tape_as_wpt_tree(&doc.tape, doc.facts.as_ref())
@@ -1956,8 +1985,6 @@ fn html5lib_and_wpt_conformance() {
         missing_cases.join("\n")
     );
 
-    assert_eq!(tok_cases, 7044);
-    assert_eq!(tok_ok, 7044);
     assert_eq!(wpt_total, 1973);
     assert_eq!(wpt_frag, 206);
 }
@@ -1968,13 +1995,13 @@ fn html5_foreign_namespace_fragments() {
 
     // Empty context tag is rejected.
     assert!(matches!(
-        parse_html_fragment_in_namespace(b"x", Namespace::Svg, "", &opts),
+        parse_html_fragment(b"x", Namespace::Svg, "", &opts),
         Err(HtmlError::InvalidOption(_))
     ));
 
     // SVG non-integration context: CDATA allowed, stray `</html>` does not pop synthetic root,
     // U+0000 becomes U+FFFD, top-level foreign elements carry SVG TreeFacts namespace scopes.
-    let cdata = parse_html_fragment_in_namespace(
+    let cdata = parse_html_fragment(
         b"<![CDATA[a<b]]></html><font></font>\0",
         Namespace::Svg,
         "path",
@@ -1988,23 +2015,20 @@ fn html5_foreign_namespace_fragments() {
 
     // SVG HTML integration points are case-sensitive (`foreignObject` vs `foreignobject`) and
     // `svg title` does not enter HTML RCDATA mode.
-    let svg_title =
-        parse_html_fragment_in_namespace(b"<div>ok</div>\0", Namespace::Svg, "title", &opts)
-            .expect("svg title fragment");
+    let svg_title = parse_html_fragment(b"<div>ok</div>\0", Namespace::Svg, "title", &opts)
+        .expect("svg title fragment");
     assert_eq!(
         serialize_tape_as_wpt_tree(&svg_title.tape, svg_title.facts.as_ref()),
         "| <div>\n|   \"ok\""
     );
-    let svg_fo =
-        parse_html_fragment_in_namespace(b"<g></g>", Namespace::Svg, "foreignObject", &opts)
-            .expect("svg foreignObject");
+    let svg_fo = parse_html_fragment(b"<g></g>", Namespace::Svg, "foreignObject", &opts)
+        .expect("svg foreignObject");
     assert_eq!(
         serialize_tape_as_wpt_tree(&svg_fo.tape, svg_fo.facts.as_ref()),
         "| <g>"
     );
-    let svg_fo_lc =
-        parse_html_fragment_in_namespace(b"<g></g>", Namespace::Svg, "foreignobject", &opts)
-            .expect("svg foreignobject lowercase");
+    let svg_fo_lc = parse_html_fragment(b"<g></g>", Namespace::Svg, "foreignobject", &opts)
+        .expect("svg foreignobject lowercase");
     assert_eq!(
         serialize_tape_as_wpt_tree(&svg_fo_lc.tape, svg_fo_lc.facts.as_ref()),
         "| <svg g>"
@@ -2012,22 +2036,21 @@ fn html5_foreign_namespace_fragments() {
 
     // Foreign context tags sharing HTML table/root names (`svg table`, `svg html`) stay in foreign
     // content rather than switching insertion mode to InTable / BeforeHead.
-    let svg_tbl = parse_html_fragment_in_namespace(b"<g/>", Namespace::Svg, "table", &opts)
-        .expect("svg table fragment");
+    let svg_tbl =
+        parse_html_fragment(b"<g/>", Namespace::Svg, "table", &opts).expect("svg table fragment");
     assert_eq!(
         serialize_tape_as_wpt_tree(&svg_tbl.tape, svg_tbl.facts.as_ref()),
         "| <svg g>"
     );
 
     // MathML text integration point (`math ms`) and `math annotation-xml`.
-    let math_ms =
-        parse_html_fragment_in_namespace(b"<mglyph/><b>x</b>\0", Namespace::MathMl, "ms", &opts)
-            .expect("math ms fragment");
+    let math_ms = parse_html_fragment(b"<mglyph/><b>x</b>\0", Namespace::MathMl, "ms", &opts)
+        .expect("math ms fragment");
     assert_eq!(
         serialize_tape_as_wpt_tree(&math_ms.tape, math_ms.facts.as_ref()),
         "| <math mglyph>\n| <b>\n|   \"x\""
     );
-    let math_ax = parse_html_fragment_in_namespace(
+    let math_ax = parse_html_fragment(
         b"<figure></figure><svg/>\0",
         Namespace::MathMl,
         "annotation-xml",

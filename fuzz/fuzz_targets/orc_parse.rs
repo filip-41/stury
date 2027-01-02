@@ -5,7 +5,6 @@ use std::sync::Arc;
 use libfuzzer_sys::fuzz_target;
 use stury::formats::orc::{
     OrcBatchWriter, OrcCodec, OrcSource, OrcWriteOptions, has_orc_magic_and_tail, read_orc_batches,
-    read_orc_source_batches,
 };
 use stury::host::{InlineExecutor, NeverCancel, OwnedReadAt, ReadAt};
 use stury::model::columnar::{ColumnData, ColumnVector, LogicalType, ValidityBitmap, VectorBatch};
@@ -26,16 +25,30 @@ fuzz_target!(|data: &[u8]| {
     let reader = fuzz_read_at(bytes, (mode & 1) != 0);
 
     // 1. Raw untrusted ORC parsing.
-    if let Ok(src) = OrcSource::new(Arc::clone(&reader), None, Vec::new(), None) {
-        let _ = read_orc_source_batches(&src, &InlineExecutor, &NeverCancel);
+    if let Ok(src) = OrcSource::new(
+        Arc::clone(&reader),
+        None,
+        stury::formats::orc::OrcReadOptions {
+            projection: None,
+            predicates: Vec::new(),
+            dynamic_filter: None,
+            ..Default::default()
+        },
+    ) {
+        let _ = read_orc_batches(&src, &InlineExecutor, &NeverCancel);
         if let Some(proj) = select_projection_bits(src.logical_schema().len(), proj_bits, false) {
-            let _ = read_orc_batches(
+            let _ = stury::formats::orc::OrcSource::new(
                 Arc::clone(&reader),
-                Some(proj),
-                Vec::new(),
-                &InlineExecutor,
-                &NeverCancel,
-            );
+                None,
+                stury::formats::orc::OrcReadOptions {
+                    projection: Some(proj),
+                    predicates: Vec::new(),
+                    ..Default::default()
+                },
+            )
+            .and_then(|__s| {
+                stury::formats::orc::read_orc_batches(&__s, &InlineExecutor, &NeverCancel)
+            });
         }
     }
 
@@ -90,12 +103,23 @@ fuzz_target!(|data: &[u8]| {
             stripe_rows: 16,
             ..Default::default()
         };
-        if let Ok(mut w) = OrcBatchWriter::with_options(wopts)
+        if let Ok(mut w) = OrcBatchWriter::new(wopts)
             && let Some(out) = write_and_finish_batches(&mut w, &names, &schema, &[&batch])
         {
             let rt_reader: Arc<dyn ReadAt> = Arc::new(OwnedReadAt::from_vec(out));
-            let rt = read_orc_batches(rt_reader, None, Vec::new(), &InlineExecutor, &NeverCancel)
-                .expect("ORC roundtrip read must succeed");
+            let rt = stury::formats::orc::OrcSource::new(
+                rt_reader,
+                None,
+                stury::formats::orc::OrcReadOptions {
+                    projection: None,
+                    predicates: Vec::new(),
+                    ..Default::default()
+                },
+            )
+            .and_then(|__s| {
+                stury::formats::orc::read_orc_batches(&__s, &InlineExecutor, &NeverCancel)
+            })
+            .expect("ORC roundtrip read must succeed");
             assert_eq!(batch_row_count(&rt), rows);
             if rows > 0 && !rt.is_empty() && !rt[0].columns.is_empty() {
                 let _ = rt[0].columns[0].slice_row_scalar(0);

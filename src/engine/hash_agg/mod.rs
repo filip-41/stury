@@ -59,8 +59,8 @@ pub(super) const NUM_PARTITIONS: usize = 64;
 const BUCKET_SHIFT: u32 = 64 - NUM_PARTITIONS.trailing_zeros();
 const COMPACT_SLAB_ROWS: usize = 1024;
 const STR_SLAB_BYTES: usize = 16 * 1024;
-const STR_TAG_LONG: u8 = 126;
-const STR_TAG_NULL: u8 = 127;
+pub(super) const STR_TAG_LONG: u8 = 126;
+pub(super) const STR_TAG_NULL: u8 = 127;
 pub(super) const EMPTY_GROUP_U32: u32 = u32::MAX;
 pub(super) const EMPTY_DIR_U64: u64 = u64::MAX;
 
@@ -528,6 +528,16 @@ impl CompactRawPartitions {
     }
 }
 
+pub(super) fn grouping_selected_bits(group_by_len: usize, mask: u64) -> usize {
+    if mask == 0 {
+        group_by_len
+    } else {
+        (0..group_by_len.min(64))
+            .filter(|&i| ((mask >> i) & 1) != 0)
+            .count()
+    }
+}
+
 /// Computes the output schema of hash aggregation (`group_by` columns followed by `aggs`).
 pub(crate) fn aggregate_output_schema(
     input_schema: &[LogicalType],
@@ -584,14 +594,7 @@ pub(crate) fn aggregate_output_schema(
                 LogicalType::Int64
             }
             AggOp::Grouping(mask) => {
-                let selected_bits = if mask == 0 {
-                    spec.group_by.len()
-                } else {
-                    (0..spec.group_by.len().min(64))
-                        .filter(|&i| ((mask >> i) & 1) != 0)
-                        .count()
-                };
-                if selected_bits > 63 {
+                if grouping_selected_bits(spec.group_by.len(), mask) > 63 {
                     return Err(EngineError::InvalidPlan(
                         "GROUPING bitmask supports at most 63 grouping columns",
                     ));
@@ -693,7 +696,6 @@ pub(crate) fn aggregate_output_schema(
             | AggOp::StddevPop(c)
             | AggOp::VarSamp(c)
             | AggOp::VarPop(c)
-            | AggOp::Median(c)
             | AggOp::QuantileCont { col: c, .. } => {
                 check_col(c, n)?;
                 let _ = agg_state_kind(agg, input_schema)?;
@@ -912,6 +914,197 @@ fn check_pressure(
     Ok(false)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn flush_table_to_run(
+    table: &mut LocalTable,
+    res: &mut MemoryReservation,
+    runs: &mut Vec<SpillRun>,
+    appender: &mut MultiplexedSpillAppender,
+    spec: &AggregateSpec,
+    input_schema: &[LogicalType],
+    seed: u64,
+    partial_chunk_rows: usize,
+    budget: &BudgetPool,
+    spilled_counter: &AtomicU64,
+) -> Result<(), EngineError> {
+    let spill_io = budget.spill_io().cloned().ok_or(EngineError::OutOfMemory)?;
+    let mut fresh = LocalTable::new(spec, input_schema, seed)?;
+    fresh.set_dict_cache_budget(budget.limit());
+    let drained = core::mem::replace(table, fresh);
+    res.set_usage(0)?;
+    if let Some(tb) = drained.into_partial_batch()?
+        && let Some(seg) = write_sorted_partial_run(
+            tb,
+            spec.group_by.len(),
+            partial_chunk_rows,
+            appender,
+            &spill_io,
+            spilled_counter,
+        )?
+    {
+        runs.push(seg);
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_table_or_runs(
+    mut table: LocalTable,
+    mut res: MemoryReservation,
+    mut runs: Vec<SpillRun>,
+    mut appender: MultiplexedSpillAppender,
+    check_final_mem: bool,
+    spec: &AggregateSpec,
+    input_schema: &[LogicalType],
+    key_types: &[LogicalType],
+    agg_kinds: &[AggStateKind],
+    out_schema: &[LogicalType],
+    seed: u64,
+    partial_chunk_rows: usize,
+    budget: &BudgetPool,
+    spilled_counter: &AtomicU64,
+    cancel: &dyn CancelToken,
+    seq: &mut u64,
+    out_sink: &mut dyn BatchSink,
+) -> Result<(), EngineError> {
+    let has_spill = budget.spill_io().is_some();
+    if runs.is_empty() {
+        if check_final_mem && res.set_usage(table.estimated_bytes()).is_err() {
+            if !has_spill {
+                return Err(EngineError::OutOfMemory);
+            }
+            flush_table_to_run(
+                &mut table,
+                &mut res,
+                &mut runs,
+                &mut appender,
+                spec,
+                input_schema,
+                seed,
+                partial_chunk_rows,
+                budget,
+                spilled_counter,
+            )?;
+        } else {
+            let batches = table.into_batches(out_schema)?;
+            drop(res);
+            return emit_seq_batches(batches, seq, out_sink);
+        }
+    }
+    if table.num_groups() > 0 {
+        flush_table_to_run(
+            &mut table,
+            &mut res,
+            &mut runs,
+            &mut appender,
+            spec,
+            input_schema,
+            seed,
+            partial_chunk_rows,
+            budget,
+            spilled_counter,
+        )?;
+    }
+    drop((table, res, appender));
+    external_sort_merge_runs_into_sink(
+        runs,
+        key_types,
+        &spec.aggs,
+        agg_kinds,
+        out_schema,
+        budget,
+        spilled_counter,
+        cancel,
+        seq,
+        out_sink,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn merge_unpartitioned_workers_into_sink(
+    workers: Vec<WorkerGroupedState>,
+    spec: &AggregateSpec,
+    input_schema: &[LogicalType],
+    key_types: &[LogicalType],
+    agg_kinds: &[AggStateKind],
+    out_schema: &[LogicalType],
+    seed: u64,
+    partial_chunk_rows: usize,
+    budget: &BudgetPool,
+    spilled_counter: &AtomicU64,
+    cancel: &dyn CancelToken,
+    sink: &mut dyn BatchSink,
+) -> Result<(), EngineError> {
+    let has_spill = budget.spill_io().is_some();
+    let mut iter = workers.into_iter();
+    let Some(mut w0) = iter.next() else {
+        return Ok(());
+    };
+    let Some(mut target) = w0.local.take() else {
+        return Ok(());
+    };
+    let (mut target_res, mut group_ids, mut runs, mut appender) = (
+        w0.reservation,
+        Vec::with_capacity(BATCH_SIZE),
+        Vec::<SpillRun>::new(),
+        MultiplexedSpillAppender::new(),
+    );
+    for mut w in iter {
+        if let Some(tbl) = w.local.take() {
+            let pb_opt = tbl.into_partial_batch()?;
+            drop(w.reservation);
+            if let Some(pb) = pb_opt {
+                if runs.is_empty() {
+                    target.merge_partial_batch(&pb, &mut group_ids)?;
+                    if check_pressure(&target, &mut target_res, has_spill)? {
+                        flush_table_to_run(
+                            &mut target,
+                            &mut target_res,
+                            &mut runs,
+                            &mut appender,
+                            spec,
+                            input_schema,
+                            seed,
+                            partial_chunk_rows,
+                            budget,
+                            spilled_counter,
+                        )?;
+                    }
+                } else if let Some(seg) = write_sorted_partial_run(
+                    pb,
+                    spec.group_by.len(),
+                    partial_chunk_rows,
+                    &mut appender,
+                    budget.spill_io().ok_or(EngineError::OutOfMemory)?,
+                    spilled_counter,
+                )? {
+                    runs.push(seg);
+                }
+            }
+        }
+    }
+    let mut seq = 0u64;
+    finish_table_or_runs(
+        target,
+        target_res,
+        runs,
+        appender,
+        false,
+        spec,
+        input_schema,
+        key_types,
+        agg_kinds,
+        out_schema,
+        seed,
+        partial_chunk_rows,
+        budget,
+        spilled_counter,
+        cancel,
+        &mut seq,
+        sink,
+    )
+}
+
 /// Finalizes all workers' [`WorkerGroupedState`]s, streaming output [`OwnedBatch`]es into `sink`
 /// so spilled k-way external sort-merge never buffers 100% of output in RAM.
 #[allow(clippy::too_many_arguments)]
@@ -957,114 +1150,22 @@ pub(crate) fn merge_grouped_workers_into_sink(
                 .is_some_and(|s| s.buckets().iter().any(RadixBucket::has_spilled))
     });
 
-    let flush_table_to_run = |table: &mut LocalTable,
-                              res: &mut MemoryReservation,
-                              runs: &mut Vec<SpillRun>,
-                              appender: &mut MultiplexedSpillAppender|
-     -> Result<(), EngineError> {
-        let spill_io = budget.spill_io().cloned().ok_or(EngineError::OutOfMemory)?;
-        let mut fresh = LocalTable::new(spec, input_schema, seed)?;
-        fresh.set_dict_cache_budget(budget.limit());
-        let drained = core::mem::replace(table, fresh);
-        res.set_usage(0)?;
-        if let Some(tb) = drained.into_partial_batch()?
-            && let Some(seg) = write_sorted_partial_run(
-                tb,
-                spec.group_by.len(),
-                partial_chunk_rows,
-                appender,
-                &spill_io,
-                spilled_counter,
-            )?
-        {
-            runs.push(seg);
-        }
-        Ok(())
-    };
-
-    let finish_table_or_runs = |mut table: LocalTable,
-                                mut res: MemoryReservation,
-                                mut runs: Vec<SpillRun>,
-                                mut appender: MultiplexedSpillAppender,
-                                check_final_mem: bool,
-                                seq: &mut u64,
-                                out_sink: &mut dyn BatchSink|
-     -> Result<(), EngineError> {
-        if runs.is_empty() {
-            if check_final_mem && res.set_usage(table.estimated_bytes()).is_err() {
-                if !has_spill {
-                    return Err(EngineError::OutOfMemory);
-                }
-                flush_table_to_run(&mut table, &mut res, &mut runs, &mut appender)?;
-            } else {
-                let batches = table.into_batches(out_schema)?;
-                drop(res);
-                return emit_seq_batches(batches, seq, out_sink);
-            }
-        }
-        if table.num_groups() > 0 {
-            flush_table_to_run(&mut table, &mut res, &mut runs, &mut appender)?;
-        }
-        drop((table, res, appender));
-        external_sort_merge_runs_into_sink(
-            runs,
+    // Fast path: every worker stayed in its local hash table and nothing spilled.
+    if !any_partitioned && !any_spilled {
+        return merge_unpartitioned_workers_into_sink(
+            workers,
+            spec,
+            input_schema,
             &key_types,
-            &spec.aggs,
             &agg_kinds,
             out_schema,
+            seed,
+            partial_chunk_rows,
             budget,
             spilled_counter,
             cancel,
-            seq,
-            out_sink,
-        )
-    };
-
-    // Fast path: every worker stayed in its local hash table and nothing spilled.
-    if !any_partitioned && !any_spilled {
-        let mut iter = workers.into_iter();
-        let Some(mut w0) = iter.next() else {
-            return Ok(());
-        };
-        let Some(mut target) = w0.local.take() else {
-            return Ok(());
-        };
-        let (mut target_res, mut group_ids, mut runs, mut appender) = (
-            w0.reservation,
-            Vec::with_capacity(BATCH_SIZE),
-            Vec::<SpillRun>::new(),
-            MultiplexedSpillAppender::new(),
+            sink,
         );
-        for mut w in iter {
-            if let Some(tbl) = w.local.take() {
-                let pb_opt = tbl.into_partial_batch()?;
-                drop(w.reservation);
-                if let Some(pb) = pb_opt {
-                    if runs.is_empty() {
-                        target.merge_partial_batch(&pb, &mut group_ids)?;
-                        if check_pressure(&target, &mut target_res, has_spill)? {
-                            flush_table_to_run(
-                                &mut target,
-                                &mut target_res,
-                                &mut runs,
-                                &mut appender,
-                            )?;
-                        }
-                    } else if let Some(seg) = write_sorted_partial_run(
-                        pb,
-                        spec.group_by.len(),
-                        partial_chunk_rows,
-                        &mut appender,
-                        budget.spill_io().ok_or(EngineError::OutOfMemory)?,
-                        spilled_counter,
-                    )? {
-                        runs.push(seg);
-                    }
-                }
-            }
-        }
-        let mut seq = 0u64;
-        return finish_table_or_runs(target, target_res, runs, appender, false, &mut seq, sink);
     }
 
     // Radix-partitioned merge path backed by shared `RadixPartitionStore` & compact slab buckets.
@@ -1253,6 +1354,12 @@ pub(crate) fn merge_grouped_workers_into_sink(
                                 &mut part_res,
                                 &mut runs,
                                 &mut appender,
+                                spec,
+                                input_schema,
+                                seed,
+                                partial_chunk_rows,
+                                budget,
+                                spilled_counter,
                             )?;
                         }
                         Ok(())
@@ -1271,7 +1378,18 @@ pub(crate) fn merge_grouped_workers_into_sink(
             macro_rules! check_and_flush {
                 () => {
                     if check_pressure(&table, &mut part_res, has_spill)? {
-                        flush_table_to_run(&mut table, &mut part_res, &mut runs, &mut appender)?;
+                        flush_table_to_run(
+                            &mut table,
+                            &mut part_res,
+                            &mut runs,
+                            &mut appender,
+                            spec,
+                            input_schema,
+                            seed,
+                            partial_chunk_rows,
+                            budget,
+                            spilled_counter,
+                        )?;
                     }
                 };
             }
@@ -1336,7 +1454,25 @@ pub(crate) fn merge_grouped_workers_into_sink(
             }
         }
 
-        finish_table_or_runs(table, part_res, runs, appender, true, seq, out_sink)
+        finish_table_or_runs(
+            table,
+            part_res,
+            runs,
+            appender,
+            true,
+            spec,
+            input_schema,
+            &key_types,
+            &agg_kinds,
+            out_schema,
+            seed,
+            partial_chunk_rows,
+            budget,
+            spilled_counter,
+            cancel,
+            seq,
+            out_sink,
+        )
     };
 
     let locked_sink = SyncLock::new(LockedSeqSink::new(sink));
@@ -1531,10 +1667,12 @@ fn aggregate_batches_with_distinct(
     let mut out_cols: Vec<Vec<ScalarValue>> = Vec::new();
     let mut total_spilled = 0u64;
     let merge_rows = |groups: &mut BTreeMap<Vec<OrdScalar>, Vec<ScalarValue>>,
+                      groups_res: &mut MemoryReservation,
                       a_len: usize,
                       res_batches: &[OwnedBatch],
                       slots: &[(usize, AggOp)]|
      -> Result<(), EngineError> {
+        let val_slot_bytes = spec.aggs.len() * core::mem::size_of::<ScalarValue>();
         for b in res_batches {
             if cancel.is_cancelled() {
                 return Err(EngineError::Cancelled);
@@ -1547,11 +1685,27 @@ fn aggregate_batches_with_distinct(
                 let key: Vec<OrdScalar> = (0..a_len)
                     .map(|p| OrdScalar(b.columns[p].slice_row_typed_scalar(phys)))
                     .collect();
-                let row = groups
-                    .entry(key)
-                    .or_insert_with(|| vec![ScalarValue::Null; spec.aggs.len()]);
+                let mut added = 0usize;
+                let row = groups.entry(key).or_insert_with_key(|k| {
+                    added = k
+                        .iter()
+                        .map(|s| s.0.heap_bytes() + core::mem::size_of::<OrdScalar>())
+                        .sum::<usize>()
+                        .saturating_add(val_slot_bytes)
+                        .saturating_add(64);
+                    vec![ScalarValue::Null; spec.aggs.len()]
+                });
                 for (si, &(ai, _)) in slots.iter().enumerate() {
-                    row[ai] = b.columns[a_len + si].slice_row_typed_scalar(phys);
+                    let next = b.columns[a_len + si].slice_row_typed_scalar(phys);
+                    let prev_h = row[ai].heap_bytes();
+                    let next_h = next.heap_bytes();
+                    if next_h > prev_h {
+                        added = added.saturating_add(next_h - prev_h);
+                    }
+                    row[ai] = next;
+                }
+                if added > 0 {
+                    groups_res.track_add(added)?;
                 }
             }
         }
@@ -1568,6 +1722,7 @@ fn aggregate_batches_with_distinct(
             return Err(EngineError::Cancelled);
         }
         let mut groups: BTreeMap<Vec<OrdScalar>, Vec<ScalarValue>> = BTreeMap::new();
+        let mut groups_res = budget.register_reservation(0);
         if !non_distinct.is_empty() {
             let nd_ops: Vec<AggOp> = non_distinct.iter().map(|&(_, op)| op).collect();
             let (nd_batches, sp) = aggregate_batches(
@@ -1580,7 +1735,13 @@ fn aggregate_batches_with_distinct(
                 cancel,
             )?;
             total_spilled = total_spilled.saturating_add(sp);
-            merge_rows(&mut groups, active.len(), &nd_batches, &non_distinct)?;
+            merge_rows(
+                &mut groups,
+                &mut groups_res,
+                active.len(),
+                &nd_batches,
+                &non_distinct,
+            )?;
         }
         for &(c, ref ops_for_c) in &distinct_by_col {
             let mut dedup_group = active.clone();
@@ -1626,7 +1787,13 @@ fn aggregate_batches_with_distinct(
             if single_distinct_fast {
                 return Ok((res_batches, total_spilled));
             }
-            merge_rows(&mut groups, active.len(), &res_batches, ops_for_c)?;
+            merge_rows(
+                &mut groups,
+                &mut groups_res,
+                active.len(),
+                &res_batches,
+                ops_for_c,
+            )?;
         }
         let key_map: Vec<Option<usize>> = spec
             .group_by
@@ -2072,7 +2239,9 @@ mod scaling_tests {
                     LogicalType::Utf8,
                     ColumnData::StringView {
                         views,
-                        buffers: BufferBackingList::One(BufferBacking::from_vec(arena)),
+                        buffers: BufferBackingList::One(
+                            BufferBacking::from_vec(arena, None).unwrap(),
+                        ),
                     },
                 ),
                 col_f64(vec![1.0; n_rows]),

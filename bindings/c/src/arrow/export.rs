@@ -10,12 +10,13 @@ use stury::model::columnar::{
     StringView, TimeUnit, TimezoneTable, ValidityBitmap, VariantMeta,
 };
 
-use super::{ARROW_FLAG_NULLABLE, ArrowArray, ArrowFfiError, ArrowSchema};
+use super::{
+    ARROW_FLAG_NULLABLE, ArrowArray, ArrowFfiError, ArrowSchema, VARIANT_EXT_NAME_KEY,
+    VARIANT_EXT_NAME_VAL,
+};
 use crate::error::to_cstring_lossy;
 use crate::ffi_guard;
 
-const VARIANT_EXT_NAME_KEY: &str = "ARROW:extension:name";
-const VARIANT_EXT_NAME_VAL: &str = "arrow.parquet.variant";
 const VARIANT_EXT_META_KEY: &str = "ARROW:extension:metadata";
 const VARIANT_EXT_META_VAL: &str = "";
 
@@ -564,12 +565,13 @@ fn export_dict_keys(
 /// (matching the fixed schema from [`export_field_schema_with_tz`]).
 fn export_col(
     name: Option<&str>,
-    col: Arc<ColumnVector<'static>>,
+    owner_col: Arc<ColumnVector<'static>>,
+    col: &ColumnVector<'static>,
     nullable: bool,
     tz_table: &TimezoneTable,
 ) -> Result<(Option<ArrowSchema>, ArrowArray), ArrowFfiError> {
     let len = col.len();
-    let (val_ptr, null_count) = validity_ptr_and_nulls(&col);
+    let (val_ptr, null_count) = validity_ptr_and_nulls(col);
     let flags = if nullable { ARROW_FLAG_NULLABLE } else { 0 };
     let fixed_schema = name.is_none();
 
@@ -579,7 +581,7 @@ fn export_col(
             build_array_node(
                 len,
                 null_count,
-                ArrayOwner::Column(Arc::clone(&col)),
+                ArrayOwner::Column(Arc::clone(&owner_col)),
                 vec![val_ptr, data_ptr],
                 Vec::new(),
                 None,
@@ -593,7 +595,7 @@ fn export_col(
                     len,
                     null_count,
                     ArrayOwner::ColumnWithAux {
-                        _col: Arc::clone(&col),
+                        _col: Arc::clone(&owner_col),
                         _aux: AuxBuf::I128(w),
                     },
                     vec![val_ptr, ptr],
@@ -624,28 +626,32 @@ fn export_col(
                     ),
                 ));
             }
-            let mat = materialize_constant(&col.logical_type, value, *clen)?;
-            return export_col(name, Arc::new(mat), nullable, tz_table);
+            let mat = Arc::new(materialize_constant(&col.logical_type, value, *clen)?);
+            return export_col(name, Arc::clone(&mat), &mat, nullable, tz_table);
         }
         ColumnData::Dictionary { keys, values } => {
             if !matches!(col.logical_type, LogicalType::Dict { .. })
                 && col.logical_type == values.logical_type
             {
                 let scalars: Vec<_> = (0..len).map(|r| col.slice_row_typed_scalar(r)).collect();
-                let mat = ColumnVector::try_from_scalars(col.logical_type.clone(), &scalars)
-                    .ok_or_else(|| {
-                        ArrowFfiError::Runtime(
-                            "out of memory materializing dictionary column for Arrow export".into(),
-                        )
-                    })?;
-                return export_col(name, Arc::new(mat), nullable, tz_table);
+                let mat = Arc::new(
+                    ColumnVector::try_from_scalars(col.logical_type.clone(), &scalars).ok_or_else(
+                        || {
+                            ArrowFfiError::Runtime(
+                                "out of memory materializing dictionary column for Arrow export"
+                                    .into(),
+                            )
+                        },
+                    )?,
+                );
+                return export_col(name, Arc::clone(&mat), &mat, nullable, tz_table);
             }
             // Validate & prepare keys BEFORE exporting dictionary values so errors never leak
             // already-allocated `ArrowSchema`/`ArrowArray` children.
             let (idx_fmt, keys_ptr, owner) =
-                export_dict_keys(Arc::clone(&col), keys, fixed_schema)?;
+                export_dict_keys(Arc::clone(&owner_col), keys, fixed_schema)?;
             let (dict_sch, dict_arr) =
-                export_col(name.map(|_| ""), Arc::clone(values), true, tz_table)?;
+                export_col(name.map(|_| ""), Arc::clone(values), values, true, tz_table)?;
             let sch =
                 name.map(|n| build_schema_node(n, idx_fmt, None, flags, Vec::new(), dict_sch));
             let arr = build_array_node(
@@ -667,7 +673,8 @@ fn export_col(
             let offsets_ptr = offsets.as_ptr().cast::<c_void>();
             let (ch_sch, ch_arr) = export_col(
                 name.map(|_| "item"),
-                Arc::new((**values).clone()),
+                Arc::clone(&owner_col),
+                values,
                 true,
                 tz_table,
             )?;
@@ -677,7 +684,7 @@ fn export_col(
             let arr = build_array_node(
                 len,
                 null_count,
-                ArrayOwner::Column(col),
+                ArrayOwner::Column(owner_col),
                 vec![val_ptr, offsets_ptr],
                 vec![ch_arr],
                 None,
@@ -694,7 +701,8 @@ fn export_col(
             for (fname, fcol) in fields {
                 let (cs, ca) = export_col(
                     name.map(|_| fname.as_ref()),
-                    Arc::new(fcol.clone()),
+                    Arc::clone(&owner_col),
+                    fcol,
                     true,
                     tz_table,
                 )?;
@@ -708,7 +716,7 @@ fn export_col(
             let arr = build_array_node(
                 len,
                 null_count,
-                ArrayOwner::Column(col),
+                ArrayOwner::Column(owner_col),
                 vec![val_ptr],
                 ch_arrays.into_vec(),
                 None,
@@ -734,7 +742,7 @@ fn export_col(
                 len,
                 null_count,
                 ArrayOwner::ColumnWithAux {
-                    _col: col,
+                    _col: owner_col,
                     _aux: AuxBuf::U8(packed),
                 },
                 vec![val_ptr, ptr],
@@ -748,7 +756,7 @@ fn export_col(
                 len,
                 null_count,
                 ArrayOwner::ViewChild {
-                    _col: col,
+                    _col: owner_col,
                     _variadic_sizes: sizes,
                 },
                 ptrs,
@@ -797,7 +805,7 @@ fn export_col(
                         len,
                         0,
                         ArrayOwner::ViewChild {
-                            _col: Arc::clone(&col),
+                            _col: Arc::clone(&owner_col),
                             _variadic_sizes: sizes,
                         },
                         ptrs,
@@ -811,7 +819,7 @@ fn export_col(
                 len,
                 0,
                 ArrayOwner::ViewChild {
-                    _col: Arc::clone(&col),
+                    _col: Arc::clone(&owner_col),
                     _variadic_sizes: val_sizes,
                 },
                 val_ptrs,
@@ -821,7 +829,7 @@ fn export_col(
             build_array_node(
                 len,
                 null_count,
-                ArrayOwner::Column(col),
+                ArrayOwner::Column(owner_col),
                 vec![val_ptr],
                 vec![meta_arr, val_arr],
                 None,
@@ -854,9 +862,10 @@ pub fn export_batch_array(batch: OwnedBatch) -> Result<ArrowArray, ArrowFfiError
     let tz = TimezoneTable::new();
     let mut children = ReleaseVec::with_capacity(batch.columns.len(), ArrowArray::release_in_place);
     for col in batch.columns {
+        let col_arc = Arc::new(col);
         children
             .0
-            .push(export_col(None, Arc::new(col), true, &tz)?.1);
+            .push(export_col(None, Arc::clone(&col_arc), &col_arc, true, &tz)?.1);
     }
     Ok(build_array_node(
         len,
@@ -889,7 +898,14 @@ pub fn export_batch_with_tz(
     let mut ch_arrays =
         ReleaseVec::with_capacity(batch.columns.len(), ArrowArray::release_in_place);
     for (name, col) in names.iter().zip(batch.columns) {
-        let (cs, ca) = export_col(Some(name.as_str()), Arc::new(col), true, tz_table)?;
+        let col_arc = Arc::new(col);
+        let (cs, ca) = export_col(
+            Some(name.as_str()),
+            Arc::clone(&col_arc),
+            &col_arc,
+            true,
+            tz_table,
+        )?;
         ch_schemas.0.push(cs.expect("named export produces schema"));
         ch_arrays.0.push(ca);
     }

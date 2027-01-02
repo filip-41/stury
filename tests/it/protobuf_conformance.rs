@@ -3,8 +3,7 @@
 
 use stury::formats::protobuf::{
     MapProtoResolver, ProtobufOptions, TextprotoWriter, encode_wire_schemaless, encode_wire_typed,
-    encode_wire_typed_with_options, parse_proto, parse_proto_named_with_resolver, parse_textproto,
-    parse_wire, parse_wire_typed, validate_textproto, validate_wire,
+    parse_proto, parse_textproto, parse_wire, parse_wire_typed, validate_textproto, validate_wire,
 };
 use stury::model::typed_model::TapeBuilder;
 use stury::model::write::{FormatWriter, WriteOptions};
@@ -83,7 +82,7 @@ fn proto3_default_omission_matches_protoc_exact_bytes() {
             Sub sub = 12;
         }
     "#;
-    let schema = parse_proto(proto).unwrap();
+    let schema = parse_proto(proto, None).unwrap();
 
     // All proto3 implicit-presence defaults -> exact 0 bytes on wire!
     let mut tb = TapeBuilder::new();
@@ -103,7 +102,13 @@ fn proto3_default_omission_matches_protoc_exact_bytes() {
     tb.key("db");
     tb.f64(0.0);
     tb.end_object();
-    let wire_defaults = encode_wire_typed(&tb.finish().unwrap(), &schema, "Msg").unwrap();
+    let wire_defaults = encode_wire_typed(
+        &tb.finish().unwrap(),
+        &schema,
+        "Msg",
+        stury::formats::protobuf::ProtobufOptions::default(),
+    )
+    .unwrap();
     assert_eq!(wire_defaults, Vec::<u8>::new());
 
     // Negative zeros (-0.0f / -0.0d) MUST be emitted (exact protoc bytes).
@@ -114,7 +119,13 @@ fn proto3_default_omission_matches_protoc_exact_bytes() {
     tb_nz.key("db");
     tb_nz.f64(-0.0);
     tb_nz.end_object();
-    let wire_nz = encode_wire_typed(&tb_nz.finish().unwrap(), &schema, "Msg").unwrap();
+    let wire_nz = encode_wire_typed(
+        &tb_nz.finish().unwrap(),
+        &schema,
+        "Msg",
+        stury::formats::protobuf::ProtobufOptions::default(),
+    )
+    .unwrap();
     assert_eq!(
         wire_nz,
         vec![
@@ -137,7 +148,13 @@ fn proto3_default_omission_matches_protoc_exact_bytes() {
     tb_exp.i64(0);
     tb_exp.end_object();
     tb_exp.end_object();
-    let wire_exp = encode_wire_typed(&tb_exp.finish().unwrap(), &schema, "Msg").unwrap();
+    let wire_exp = encode_wire_typed(
+        &tb_exp.finish().unwrap(),
+        &schema,
+        "Msg",
+        stury::formats::protobuf::ProtobufOptions::default(),
+    )
+    .unwrap();
     assert_eq!(
         wire_exp,
         vec![0x40, 0x00, 0x48, 0x00, 0x50, 0x00, 0x62, 0x00]
@@ -146,6 +163,7 @@ fn proto3_default_omission_matches_protoc_exact_bytes() {
     // Proto2 keeps default scalar values on wire!
     let p2 = parse_proto(
         r#"syntax = "proto2"; message M { optional int32 id = 1; optional bool ok = 2; }"#,
+        None,
     )
     .unwrap();
     let mut tb2 = TapeBuilder::new();
@@ -156,7 +174,13 @@ fn proto3_default_omission_matches_protoc_exact_bytes() {
     tb2.bool(false);
     tb2.end_object();
     assert_eq!(
-        encode_wire_typed(&tb2.finish().unwrap(), &p2, "M").unwrap(),
+        encode_wire_typed(
+            &tb2.finish().unwrap(),
+            &p2,
+            "M",
+            stury::formats::protobuf::ProtobufOptions::default()
+        )
+        .unwrap(),
         vec![0x08, 0x00, 0x10, 0x00]
     );
 }
@@ -173,8 +197,12 @@ fn schemaless_nested_submessage_with_newline_tag() {
     tb.str("0123456789");
     tb.end_object();
     tb.end_object();
-    let wire = encode_wire_schemaless(&tb.finish().unwrap()).unwrap();
-    let decoded = parse_wire(&wire).unwrap();
+    let wire = encode_wire_schemaless(
+        &tb.finish().unwrap(),
+        stury::formats::protobuf::ProtobufOptions::default(),
+    )
+    .unwrap();
+    let decoded = parse_wire(&wire, stury::formats::protobuf::ProtobufOptions::default()).unwrap();
     let f1 = obj_get(&decoded, 0, "1").unwrap();
     assert_eq!(
         decoded.nodes()[f1].kind(),
@@ -214,7 +242,7 @@ fn proto_grammar_groups_map_replace_oneof_and_unknown_roundtrip() {
             }
         }
     "#;
-    let schema = parse_proto_named_with_resolver("main.proto", main_src, &mut res).unwrap();
+    let schema = parse_proto(main_src, Some(("main.proto", &mut res))).unwrap();
     let outer = &schema.messages[schema.find_message("app.Outer").unwrap()];
     assert!(outer.field_by_name("item").unwrap().is_group);
 
@@ -222,10 +250,9 @@ fn proto_grammar_groups_map_replace_oneof_and_unknown_roundtrip() {
     let mut self_res = MapProtoResolver::new();
     self_res.insert("self.proto", "syntax = \"proto3\"; import \"self.proto\";");
     assert!(
-        parse_proto_named_with_resolver(
-            "self.proto",
+        parse_proto(
             "syntax = \"proto3\"; import \"self.proto\";",
-            &mut self_res
+            Some(("self.proto", &mut self_res))
         )
         .is_err()
     );
@@ -247,15 +274,21 @@ fn proto_grammar_groups_map_replace_oneof_and_unknown_roundtrip() {
     tb.key("42");
     tb.i64(123);
     tb.end_object();
-    let wire = encode_wire_typed_with_options(
+    let wire = encode_wire_typed(
         &tb.finish().unwrap(),
         &schema,
         "app.Outer",
         ProtobufOptions::default(),
     )
     .unwrap();
-    validate_wire(&wire).unwrap();
-    let back = parse_wire_typed(&wire, &schema, "app.Outer").unwrap();
+    validate_wire(&wire, stury::formats::protobuf::ProtobufOptions::default()).unwrap();
+    let back = parse_wire_typed(
+        &wire,
+        &schema,
+        "app.Outer",
+        stury::formats::protobuf::ProtobufOptions::default(),
+    )
+    .unwrap();
     let item = obj_get(&back, 0, "item").unwrap();
     assert_eq!(
         node_str(&back, obj_get(&back, item, "label").unwrap()),
@@ -276,6 +309,7 @@ fn proto_grammar_groups_map_replace_oneof_and_unknown_roundtrip() {
         message V { string a = 1; string b = 2; }
         message M { map<string, V> m = 1; }
         "#,
+        None,
     )
     .unwrap();
     // Entry 1: key="k", value={a:"first"} -> [0x0A, 1, 'k', 0x12, 7, 0x0A, 5, 'f','i','r','s','t']
@@ -291,7 +325,13 @@ fn proto_grammar_groups_map_replace_oneof_and_unknown_roundtrip() {
     mwire.push(0x0A);
     mwire.push(e2.len() as u8);
     mwire.extend_from_slice(&e2);
-    let mt = parse_wire_typed(&mwire, &map_schema, "M").unwrap();
+    let mt = parse_wire_typed(
+        &mwire,
+        &map_schema,
+        "M",
+        stury::formats::protobuf::ProtobufOptions::default(),
+    )
+    .unwrap();
     let mm = obj_get(&mt, 0, "m").unwrap();
     let kv = obj_get(&mt, mm, "k").unwrap();
     assert!(
@@ -309,8 +349,16 @@ fn textproto_numeric_keys_spaced_any_trailing_comma_and_octal_writer() {
             items: [1, 2, 3,]
         }
     "#;
-    validate_textproto(tp.as_bytes()).unwrap();
-    let t = parse_textproto(tp.as_bytes()).unwrap();
+    validate_textproto(
+        tp.as_bytes(),
+        stury::formats::protobuf::ProtobufOptions::default(),
+    )
+    .unwrap();
+    let t = parse_textproto(
+        tp.as_bytes(),
+        stury::formats::protobuf::ProtobufOptions::default(),
+    )
+    .unwrap();
     assert_eq!(val_i64(&t, obj_get(&t, 0, "1").unwrap()), 42);
     let any = obj_get(&t, 0, "[type.googleapis.com / pkg.Msg]").unwrap();
     assert_eq!(
@@ -322,7 +370,13 @@ fn textproto_numeric_keys_spaced_any_trailing_comma_and_octal_writer() {
     );
 
     // Underscore inside number rejected consistently.
-    assert!(parse_textproto(b"a: 1_000").is_err());
+    assert!(
+        parse_textproto(
+            b"a: 1_000",
+            stury::formats::protobuf::ProtobufOptions::default()
+        )
+        .is_err()
+    );
 
     // TextprotoWriter emits 3-digit octal `\377\000` matching `protoc --decode`.
     let mut tb = TapeBuilder::new();
@@ -341,6 +395,7 @@ fn textproto_numeric_keys_spaced_any_trailing_comma_and_octal_writer() {
 #[test]
 fn textproto_cst_colonless_set_repeated_fields_and_punct_comments() {
     use stury::formats::protobuf::TextprotoCstAdapter;
+    use stury::model::cst::driver::CstEditDriver;
     use stury::model::cst::driver::{EditStep, ValueSpec};
     use stury::model::cst::source::SourceBuf;
     use stury::model::cst::tree::ChildId;
@@ -358,7 +413,11 @@ fn textproto_cst_colonless_set_repeated_fields_and_punct_comments() {
         .unwrap();
     let rendered = String::from_utf8(tree.render()).unwrap();
     assert_eq!(rendered, "sub: 7\n");
-    validate_textproto(rendered.as_bytes()).unwrap();
+    validate_textproto(
+        rendered.as_bytes(),
+        stury::formats::protobuf::ProtobufOptions::default(),
+    )
+    .unwrap();
 
     // Repeated fields: resolve_path `[Key("tag"), Index(1)]` selects the second occurrence.
     let mut rtree = drv

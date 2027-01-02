@@ -1,4 +1,4 @@
-//! `TRY ... CATCH` splicing, short-circuit `COALESCE`/`IFNULL`, and dict-peeled builtin dispatch.
+//! `TRY ... CATCH` splicing, short-circuit `COALESCE`, and dict-peeled builtin dispatch.
 
 use alloc::boxed::Box;
 use alloc::vec;
@@ -128,7 +128,7 @@ pub(super) fn splice_try_catch<'src>(
         }
     }
     let _ = flush_arena_chunk(&mut owned, &mut extra_bufs, None);
-    vc.buffers = extra_bufs.into_owned();
+    vc.buffers = extra_bufs.into_owned(None).unwrap();
     ColumnVector::with_validity_and_absent(
         LogicalType::Variant,
         ColumnData::Variant(Box::new(vc)),
@@ -144,8 +144,8 @@ pub(super) fn eval_builtin<'src>(
     mut policy: ErrorPolicy<'_>,
 ) -> Result<ColumnVector<'src>, EngineError> {
     let (len, cap) = (env.len, matches!(policy, ErrorPolicy::Capture(_)));
-    if matches!(builtin, BuiltinId::Coalesce | BuiltinId::IfNull) {
-        if args.is_empty() || (builtin == BuiltinId::IfNull && args.len() != 2) {
+    if builtin == BuiltinId::Coalesce {
+        if args.is_empty() {
             return Err(EngineError::InvalidPlan("invalid coalesce argument count"));
         }
         let (mut acc, mut acc_err) = env.child(args[0], cap)?;

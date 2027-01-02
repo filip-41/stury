@@ -22,7 +22,7 @@ fn const_col(lt: LogicalType, value: ScalarValue, len: usize) -> ColumnVector<'s
 
 fn view_for(bytes: &[u8], bufs: &mut BufferBackingList<'static>) -> StringView {
     StringView::try_new_inline(bytes).unwrap_or_else(|| {
-        let idx = bufs.push(BufferBacking::from_vec(bytes.to_vec()));
+        let idx = bufs.push(BufferBacking::from_vec(bytes.to_vec(), None).unwrap());
         StringView::new_outline(bytes, idx, 0)
     })
 }

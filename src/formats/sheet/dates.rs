@@ -5,8 +5,6 @@
 
 #![forbid(unsafe_code)]
 
-use alloc::string::String;
-
 use crate::model::datetime;
 
 use super::CellValue;
@@ -15,21 +13,6 @@ const EXCEL_1900_EPOCH_DAYS: i64 = -25_568;
 const EXCEL_1904_EPOCH_DAYS: i64 = -24_107;
 pub(crate) const MICROS_PER_DAY: i64 = datetime::MICROS_PER_DAY;
 pub(crate) const SECS_PER_DAY: f64 = 86_400.0;
-
-/// Converts a proleptic Gregorian civil date `(year, month 1..=12, day 1..=31)` to days since
-/// `1970-01-01`.
-#[inline]
-#[must_use]
-pub const fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
-    datetime::days_from_civil_i64(y, m, d)
-}
-
-/// Converts days since `1970-01-01` to proleptic Gregorian `(year, month 1..=12, day 1..=31)`.
-#[inline]
-#[must_use]
-pub const fn civil_from_days(z: i64) -> (i64, u32, u32) {
-    datetime::civil_from_days_i64(z)
-}
 
 /// Converts an Excel serial day number into Unix epoch days (`Date32`).
 ///
@@ -99,20 +82,6 @@ pub(super) fn parse_iso_date_or_datetime(s: &str) -> Option<CellValue> {
         return None;
     }
     datetime::parse_iso_timestamp_us(s).map(CellValue::Timestamp)
-}
-
-/// Formats Unix epoch days (`Date32`) as `YYYY-MM-DD`.
-#[inline]
-#[must_use]
-pub(super) fn format_date32_iso(days: i32) -> String {
-    datetime::format_date32_iso(days)
-}
-
-/// Formats UTC microseconds since Unix epoch as `YYYY-MM-DDTHH:MM:SS[.ffffff]`.
-#[inline]
-#[must_use]
-pub(super) fn format_timestamp_us_iso(us: i64) -> String {
-    datetime::format_timestamp_us_iso(us)
 }
 
 /// Outcome of parsing an ODF ISO-8601 duration (`[-]PT...`).

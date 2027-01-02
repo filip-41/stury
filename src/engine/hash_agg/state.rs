@@ -318,16 +318,6 @@ pub(crate) fn agg_state_kind(
                 ))
             }
         }
-        AggOp::Median(c) => {
-            let base = unwrap_dict_type(&input_schema[c]);
-            if base.is_numeric() || matches!(base, LogicalType::Variant | LogicalType::Null) {
-                Ok(AggStateKind::ExactQuantileCont(0.5f64.to_bits()))
-            } else {
-                Err(EngineError::TypeMismatch(
-                    "MEDIAN requires a numeric column",
-                ))
-            }
-        }
         AggOp::QuantileCont { col, q } => {
             let qb = check_q(q, "QUANTILE_CONT fraction q must be in [0.0, 1.0]")?;
             let base = unwrap_dict_type(&input_schema[col]);
@@ -923,28 +913,7 @@ impl GroupAggCol {
                 ColumnData::FlatI64(v.iter().map(UltraLogLog::estimate_i64).collect()),
             ),
             Self::ApproxQuantile(v, q) => {
-                let (mut dst, mut bm, mut any_null, mut arena) = (
-                    ColumnVector::new_empty(out_ty, v.len()),
-                    ValidityBitmap::all_valid(v.len()),
-                    false,
-                    Vec::new(),
-                );
-                for (i, sk) in v.iter().enumerate() {
-                    match sk.quantile(q) {
-                        Some(val) if !val.is_null_or_absent() => {
-                            let _ =
-                                push_scalar_into_col_data_checked(&val, &mut dst.data, &mut arena)?;
-                        }
-                        _ => {
-                            bm.set_null(i);
-                            any_null = true;
-                            push_default_slot(&mut dst.data);
-                        }
-                    }
-                }
-                flush_col_arena(&mut dst.data, &mut arena, None)?;
-                dst.set_arrow_validity(any_null.then_some(bm));
-                dst
+                finalize_opt_scalars(out_ty, v.into_iter().map(|sk| sk.quantile(q)))?
             }
             Self::ApproxQuantileRel(v, q, _) => {
                 collect_nullable_f64(v.len(), v.iter().map(|sk| sk.quantile(q)))
@@ -1068,7 +1037,13 @@ impl GroupAggCol {
                         .as_deref()
                         .is_none_or(|cur| better_bytes(cand, cur, *m, *v))
                 {
-                    a[0] = Some(cand.to_vec());
+                    match &mut a[0] {
+                        Some(dst) => {
+                            dst.clear();
+                            dst.extend_from_slice(cand);
+                        }
+                        None => a[0] = Some(cand.to_vec()),
+                    }
                 }
             }
             (Self::ApproxCountDistinct(a), Self::ApproxCountDistinct(b)) => a[0].merge(&b[0]),
@@ -1290,42 +1265,56 @@ impl GroupAggCol {
                 });
             }
             (AggOp::Grouping(_) | AggOp::GroupingOrdered { .. }, Self::Grouping(_)) => {}
-            (AggOp::StringAgg { col, sep }, Self::StringAgg(dst)) => {
-                let vcol = &batch.columns[col];
-                let scol = &batch.columns[sep];
-                let v_is_utf8 = unwrap_dict_type(&vcol.logical_type) == LogicalType::Utf8;
-                let s_is_utf8 = unwrap_dict_type(&scol.logical_type) == LogicalType::Utf8;
-                let (bseq, bsub) = (batch.batch_seq, batch.batch_sub_seq);
+            (
+                AggOp::StringAgg { .. }
+                | AggOp::StringAggExt { .. }
+                | AggOp::ArrayAgg { .. }
+                | AggOp::ArrayAggExt { .. }
+                | AggOp::ArgMin { .. }
+                | AggOp::ArgMax { .. }
+                | AggOp::AnyValue(_)
+                | AggOp::BoolAnd(_)
+                | AggOp::BoolOr(_)
+                | AggOp::BitAnd(_)
+                | AggOp::BitOr(_)
+                | AggOp::BitXor(_)
+                | AggOp::StddevSamp(_)
+                | AggOp::StddevPop(_)
+                | AggOp::VarSamp(_)
+                | AggOp::VarPop(_)
+                | AggOp::QuantileCont { .. }
+                | AggOp::QuantileDisc { .. },
+                other,
+            ) => other.update_op_cold(op, batch, sel, group_ids)?,
+            _ => {}
+        }
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn update_op_cold(
+        &mut self,
+        op: AggOp,
+        batch: &VectorBatch<'_>,
+        sel: Option<&[u32]>,
+        group_ids: &[u32],
+    ) -> Result<(), EngineError> {
+        macro_rules! for_valid_rows {
+            ($col:expr, |$g:ident, $p:ident| $body:block) => {{
+                let col = $col;
                 for (i, &gid) in group_ids.iter().enumerate() {
-                    let p = sel.map_or(i, |s| s[i] as usize);
-                    if col_row_is_null(vcol, p) {
-                        continue;
+                    let $p = sel.map_or(i, |s| s[i] as usize);
+                    if !col_row_is_null(col, $p) {
+                        let $g = gid as usize;
+                        $body
                     }
-                    let g = gid as usize;
-                    let vbytes_owned;
-                    let vbytes: &[u8] = if v_is_utf8 && let Some(b) = extract_bytes(vcol, p) {
-                        b
-                    } else {
-                        vbytes_owned = crate::engine::stdlib::scalar_to_string(
-                            &vcol.slice_row_typed_scalar(p),
-                        )
-                        .into_bytes();
-                        &vbytes_owned
-                    };
-                    let sbytes_owned;
-                    let sbytes: &[u8] = if col_row_is_null(scol, p) {
-                        &[]
-                    } else if s_is_utf8 && let Some(b) = extract_bytes(scol, p) {
-                        b
-                    } else {
-                        sbytes_owned = crate::engine::stdlib::scalar_to_string(
-                            &scol.slice_row_typed_scalar(p),
-                        )
-                        .into_bytes();
-                        &sbytes_owned
-                    };
-                    push_string_agg_entry(&mut dst[g], bseq, bsub, i as u32, vbytes, sbytes)?;
                 }
+            }};
+        }
+        match (op, self) {
+            (AggOp::StringAgg { col, sep }, Self::StringAgg(dst)) => {
+                update_string_agg_common(batch, sel, group_ids, col, sep, &[], dst, false)?;
             }
             (
                 AggOp::StringAggExt {
@@ -1337,81 +1326,20 @@ impl GroupAggCol {
                 },
                 Self::StringAggExt(dst, _, _, _),
             ) => {
-                let vcol = &batch.columns[col];
-                let scol = &batch.columns[sep];
-                let v_is_utf8 = unwrap_dict_type(&vcol.logical_type) == LogicalType::Utf8;
-                let s_is_utf8 = unwrap_dict_type(&scol.logical_type) == LogicalType::Utf8;
-                let (bseq, bsub) = (batch.batch_seq, batch.batch_sub_seq);
                 let n_ord = (order_len as usize).min(order_keys.len());
-                let (mut ord_buf, mut ord_tmp) = (Vec::new(), Vec::new());
-                for (i, &gid) in group_ids.iter().enumerate() {
-                    let p = sel.map_or(i, |s| s[i] as usize);
-                    if col_row_is_null(vcol, p) {
-                        continue;
-                    }
-                    let g = gid as usize;
-                    let vbytes_owned;
-                    let vbytes: &[u8] = if v_is_utf8 && let Some(b) = extract_bytes(vcol, p) {
-                        b
-                    } else {
-                        vbytes_owned = crate::engine::stdlib::scalar_to_string(
-                            &vcol.slice_row_typed_scalar(p),
-                        )
-                        .into_bytes();
-                        &vbytes_owned
-                    };
-                    let sbytes_owned;
-                    let sbytes: &[u8] = if col_row_is_null(scol, p) {
-                        &[]
-                    } else if s_is_utf8 && let Some(b) = extract_bytes(scol, p) {
-                        b
-                    } else {
-                        sbytes_owned = crate::engine::stdlib::scalar_to_string(
-                            &scol.slice_row_typed_scalar(p),
-                        )
-                        .into_bytes();
-                        &sbytes_owned
-                    };
-                    ord_buf.clear();
-                    encode_order_keys_into(
-                        &mut ord_buf,
-                        &mut ord_tmp,
-                        batch,
-                        &order_keys[..n_ord],
-                        p,
-                    )?;
-                    push_string_agg_ext_entry(
-                        &mut dst[g],
-                        bseq,
-                        bsub,
-                        i as u32,
-                        &ord_buf,
-                        vbytes,
-                        sbytes,
-                    )?;
-                }
+                update_string_agg_common(
+                    batch,
+                    sel,
+                    group_ids,
+                    col,
+                    sep,
+                    &order_keys[..n_ord],
+                    dst,
+                    true,
+                )?;
             }
             (AggOp::ArrayAgg { col, filter_col }, Self::ArrayAgg(dst)) => {
-                let vcol = &batch.columns[col];
-                let fcol = filter_col.map(|fc| &batch.columns[fc]);
-                let (bseq, bsub) = (batch.batch_seq, batch.batch_sub_seq);
-                let mut tmp = Vec::new();
-                for (i, &gid) in group_ids.iter().enumerate() {
-                    let p = sel.map_or(i, |s| s[i] as usize);
-                    if let Some(fc) = fcol
-                        && (col_row_is_null(fc, p) || !extract_bool(fc, p).unwrap_or(false))
-                    {
-                        continue;
-                    }
-                    let sc = if col_row_is_null(vcol, p) {
-                        ScalarValue::Null
-                    } else {
-                        vcol.slice_row_typed_scalar(p)
-                    };
-                    tmp.clear();
-                    encode_scalar_into(&mut tmp, &sc)?;
-                    push_seq_blob(&mut dst[gid as usize], bseq, bsub, i as u32, &tmp)?;
-                }
+                update_array_agg_common(batch, sel, group_ids, col, filter_col, &[], dst, false)?;
             }
             (
                 AggOp::ArrayAggExt {
@@ -1423,42 +1351,17 @@ impl GroupAggCol {
                 },
                 Self::ArrayAggExt(dst, _, _, _),
             ) => {
-                let vcol = &batch.columns[col];
-                let fcol = filter_col.map(|fc| &batch.columns[fc]);
-                let (bseq, bsub) = (batch.batch_seq, batch.batch_sub_seq);
                 let n_ord = (order_len as usize).min(order_keys.len());
-                let (mut tmp, mut ord_buf, mut ord_tmp) = (Vec::new(), Vec::new(), Vec::new());
-                for (i, &gid) in group_ids.iter().enumerate() {
-                    let p = sel.map_or(i, |s| s[i] as usize);
-                    if let Some(fc) = fcol
-                        && (col_row_is_null(fc, p) || !extract_bool(fc, p).unwrap_or(false))
-                    {
-                        continue;
-                    }
-                    let sc = if col_row_is_null(vcol, p) {
-                        ScalarValue::Null
-                    } else {
-                        vcol.slice_row_typed_scalar(p)
-                    };
-                    tmp.clear();
-                    encode_scalar_into(&mut tmp, &sc)?;
-                    ord_buf.clear();
-                    encode_order_keys_into(
-                        &mut ord_buf,
-                        &mut ord_tmp,
-                        batch,
-                        &order_keys[..n_ord],
-                        p,
-                    )?;
-                    push_array_agg_ext_entry(
-                        &mut dst[gid as usize],
-                        bseq,
-                        bsub,
-                        i as u32,
-                        &ord_buf,
-                        &tmp,
-                    )?;
-                }
+                update_array_agg_common(
+                    batch,
+                    sel,
+                    group_ids,
+                    col,
+                    filter_col,
+                    &order_keys[..n_ord],
+                    dst,
+                    true,
+                )?;
             }
             (
                 AggOp::ArgMin {
@@ -1543,10 +1446,7 @@ impl GroupAggCol {
                     }
                 });
             }
-            (
-                AggOp::Median(c) | AggOp::QuantileCont { col: c, .. },
-                Self::ExactQuantileCont(dst, _),
-            ) => {
+            (AggOp::QuantileCont { col: c, .. }, Self::ExactQuantileCont(dst, _)) => {
                 let col = &batch.columns[c];
                 let dec_scale = col_decimal_scale(col);
                 for_valid_rows!(col, |g, p| {
@@ -1569,6 +1469,98 @@ impl GroupAggCol {
         }
         Ok(())
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn update_string_agg_common(
+    batch: &VectorBatch<'_>,
+    sel: Option<&[u32]>,
+    group_ids: &[u32],
+    col: usize,
+    sep: usize,
+    order_keys: &[(u32, u8)],
+    dst: &mut [Vec<u8>],
+    is_ext: bool,
+) -> Result<(), EngineError> {
+    let vcol = &batch.columns[col];
+    let scol = &batch.columns[sep];
+    let v_is_utf8 = unwrap_dict_type(&vcol.logical_type) == LogicalType::Utf8;
+    let s_is_utf8 = unwrap_dict_type(&scol.logical_type) == LogicalType::Utf8;
+    let (bseq, bsub) = (batch.batch_seq, batch.batch_sub_seq);
+    let (mut ord_buf, mut ord_tmp) = (Vec::new(), Vec::new());
+    for (i, &gid) in group_ids.iter().enumerate() {
+        let p = sel.map_or(i, |s| s[i] as usize);
+        if col_row_is_null(vcol, p) {
+            continue;
+        }
+        let g = gid as usize;
+        let vbytes_owned;
+        let vbytes: &[u8] = if v_is_utf8 && let Some(b) = extract_bytes(vcol, p) {
+            b
+        } else {
+            vbytes_owned = crate::engine::stdlib::scalar_to_string(&vcol.slice_row_typed_scalar(p))
+                .into_bytes();
+            &vbytes_owned
+        };
+        let sbytes_owned;
+        let sbytes: &[u8] = if col_row_is_null(scol, p) {
+            &[]
+        } else if s_is_utf8 && let Some(b) = extract_bytes(scol, p) {
+            b
+        } else {
+            sbytes_owned = crate::engine::stdlib::scalar_to_string(&scol.slice_row_typed_scalar(p))
+                .into_bytes();
+            &sbytes_owned
+        };
+        if is_ext {
+            ord_buf.clear();
+            encode_order_keys_into(&mut ord_buf, &mut ord_tmp, batch, order_keys, p)?;
+            push_string_agg_ext_entry(&mut dst[g], bseq, bsub, i as u32, &ord_buf, vbytes, sbytes)?;
+        } else {
+            push_string_agg_entry(&mut dst[g], bseq, bsub, i as u32, vbytes, sbytes)?;
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn update_array_agg_common(
+    batch: &VectorBatch<'_>,
+    sel: Option<&[u32]>,
+    group_ids: &[u32],
+    col: usize,
+    filter_col: Option<usize>,
+    order_keys: &[(u32, u8)],
+    dst: &mut [Vec<u8>],
+    is_ext: bool,
+) -> Result<(), EngineError> {
+    let vcol = &batch.columns[col];
+    let fcol = filter_col.map(|fc| &batch.columns[fc]);
+    let (bseq, bsub) = (batch.batch_seq, batch.batch_sub_seq);
+    let (mut tmp, mut ord_buf, mut ord_tmp) = (Vec::new(), Vec::new(), Vec::new());
+    for (i, &gid) in group_ids.iter().enumerate() {
+        let p = sel.map_or(i, |s| s[i] as usize);
+        if let Some(fc) = fcol
+            && (col_row_is_null(fc, p) || !extract_bool(fc, p).unwrap_or(false))
+        {
+            continue;
+        }
+        let sc = if col_row_is_null(vcol, p) {
+            ScalarValue::Null
+        } else {
+            vcol.slice_row_typed_scalar(p)
+        };
+        tmp.clear();
+        encode_scalar_into(&mut tmp, &sc)?;
+        if is_ext {
+            ord_buf.clear();
+            encode_order_keys_into(&mut ord_buf, &mut ord_tmp, batch, order_keys, p)?;
+            push_array_agg_ext_entry(&mut dst[gid as usize], bseq, bsub, i as u32, &ord_buf, &tmp)?;
+        } else {
+            push_seq_blob(&mut dst[gid as usize], bseq, bsub, i as u32, &tmp)?;
+        }
+    }
+    Ok(())
 }
 
 fn update_minmax_bytes(
@@ -2109,40 +2101,24 @@ fn push_string_agg_entry(
 type RowSeq = (u64, u32, u32);
 type StringAggEntry<'a> = (RowSeq, &'a [u8], &'a [u8]);
 
+fn read_row_seq(blob: &[u8], pos: &mut usize) -> Option<RowSeq> {
+    let hdr_end = pos.checked_add(16)?;
+    let hdr = blob.get(*pos..hdr_end)?;
+    *pos = hdr_end;
+    Some((
+        u64::from_le_bytes(hdr[0..8].try_into().unwrap()),
+        u32::from_le_bytes(hdr[8..12].try_into().unwrap()),
+        u32::from_le_bytes(hdr[12..16].try_into().unwrap()),
+    ))
+}
+
 fn decode_string_agg_entries(blob: &[u8]) -> Vec<StringAggEntry<'_>> {
-    let mut out = Vec::new();
-    let mut pos = 0usize;
-    while let Some(hdr_end) = pos.checked_add(20)
-        && let Some(hdr) = blob.get(pos..hdr_end)
+    let (mut out, mut pos) = (Vec::new(), 0usize);
+    while let Some(seq) = read_row_seq(blob, &mut pos)
+        && let Some(val) = read_u32_slice(blob, &mut pos)
+        && let Some(sep) = read_u32_slice(blob, &mut pos)
     {
-        let bseq = u64::from_le_bytes(hdr[0..8].try_into().unwrap());
-        let bsub = u32::from_le_bytes(hdr[8..12].try_into().unwrap());
-        let ridx = u32::from_le_bytes(hdr[12..16].try_into().unwrap());
-        let vlen = u32::from_le_bytes(hdr[16..20].try_into().unwrap()) as usize;
-        pos = hdr_end;
-        let Some(v_end) = pos.checked_add(vlen) else {
-            break;
-        };
-        let Some(val) = blob.get(pos..v_end) else {
-            break;
-        };
-        pos = v_end;
-        let Some(slen_end) = pos.checked_add(4) else {
-            break;
-        };
-        let Some(slen_bytes) = blob.get(pos..slen_end) else {
-            break;
-        };
-        let slen = u32::from_le_bytes(slen_bytes.try_into().unwrap()) as usize;
-        pos = slen_end;
-        let Some(s_end) = pos.checked_add(slen) else {
-            break;
-        };
-        let Some(sep) = blob.get(pos..s_end) else {
-            break;
-        };
-        pos = s_end;
-        out.push(((bseq, bsub, ridx), val, sep));
+        out.push((seq, val, sep));
     }
     out
 }
@@ -2192,33 +2168,21 @@ fn finalize_string_agg(blobs: Vec<Vec<u8>>) -> ColumnVector<'static> {
 }
 
 fn decode_seq_scalars(blob: &[u8]) -> Vec<((u64, u32, u32), ScalarValue)> {
-    let mut out = Vec::new();
-    let mut pos = 0usize;
-    while let Some(hdr_end) = pos.checked_add(20)
-        && let Some(hdr) = blob.get(pos..hdr_end)
+    let (mut out, mut pos) = (Vec::new(), 0usize);
+    while let Some(seq) = read_row_seq(blob, &mut pos)
+        && let Some(slice) = read_u32_slice(blob, &mut pos)
     {
-        let bseq = u64::from_le_bytes(hdr[0..8].try_into().unwrap());
-        let bsub = u32::from_le_bytes(hdr[8..12].try_into().unwrap());
-        let ridx = u32::from_le_bytes(hdr[12..16].try_into().unwrap());
-        let slen = u32::from_le_bytes(hdr[16..20].try_into().unwrap()) as usize;
-        pos = hdr_end;
-        let Some(end) = pos.checked_add(slen) else {
-            break;
-        };
-        let Some(slice) = blob.get(pos..end) else {
-            break;
-        };
         if let Ok(sc) = decode_scalar_slice(slice) {
-            out.push(((bseq, bsub, ridx), sc));
+            out.push((seq, sc));
         }
-        pos = end;
     }
     out
 }
 
-fn finalize_array_agg(
-    blobs: Vec<Vec<u8>>,
+fn build_list_column(
+    blobs: &[Vec<u8>],
     out_ty: LogicalType,
+    mut decode_group: impl FnMut(&[u8], &mut Vec<ScalarValue>) -> Result<bool, EngineError>,
 ) -> Result<ColumnVector<'static>, EngineError> {
     let inner_ty = match &out_ty {
         LogicalType::List(inner) => (**inner).clone(),
@@ -2231,22 +2195,9 @@ fn finalize_array_agg(
     let mut bm = ValidityBitmap::all_valid(n);
     let mut any_null = false;
     for (i, blob) in blobs.iter().enumerate() {
-        if blob.is_empty() {
+        if blob.is_empty() || !decode_group(blob, &mut all_vals)? {
             bm.set_null(i);
             any_null = true;
-            offsets.push(all_vals.len() as u32);
-            continue;
-        }
-        let mut entries = decode_seq_scalars(blob);
-        if entries.is_empty() {
-            bm.set_null(i);
-            any_null = true;
-            offsets.push(all_vals.len() as u32);
-            continue;
-        }
-        entries.sort_unstable_by_key(|e| e.0);
-        for (_, sc) in entries {
-            all_vals.push(sc);
         }
         offsets.push(all_vals.len() as u32);
     }
@@ -2264,6 +2215,21 @@ fn finalize_array_agg(
         },
         any_null.then_some(bm),
     ))
+}
+
+fn finalize_array_agg(
+    blobs: Vec<Vec<u8>>,
+    out_ty: LogicalType,
+) -> Result<ColumnVector<'static>, EngineError> {
+    build_list_column(&blobs, out_ty, |blob, all_vals| {
+        let mut entries = decode_seq_scalars(blob);
+        if entries.is_empty() {
+            return Ok(false);
+        }
+        entries.sort_unstable_by_key(|e| e.0);
+        all_vals.extend(entries.into_iter().map(|(_, sc)| sc));
+        Ok(true)
+    })
 }
 
 fn encode_order_keys_into(
@@ -2338,25 +2304,12 @@ fn decode_order_keys(buf: &[u8]) -> Vec<ScalarValue> {
     let Some(&cnt) = buf.first() else {
         return Vec::new();
     };
-    let mut out = Vec::with_capacity(cnt as usize);
-    let mut pos = 1usize;
+    let (mut out, mut pos) = (Vec::with_capacity(cnt as usize), 1usize);
     for _ in 0..cnt {
-        let Some(len_end) = pos.checked_add(4) else {
-            break;
-        };
-        let Some(lb) = buf.get(pos..len_end) else {
-            break;
-        };
-        let len = u32::from_le_bytes(lb.try_into().unwrap()) as usize;
-        pos = len_end;
-        let Some(end) = pos.checked_add(len) else {
-            break;
-        };
-        let Some(sl) = buf.get(pos..end) else {
+        let Some(sl) = read_u32_slice(buf, &mut pos) else {
             break;
         };
         out.push(decode_scalar_slice(sl).unwrap_or(ScalarValue::Null));
-        pos = end;
     }
     out
 }
@@ -2394,15 +2347,10 @@ fn read_ext_entry_prefix<'a>(
     blob: &'a [u8],
     pos: &mut usize,
 ) -> Option<(RowSeq, &'a [u8], &'a [u8])> {
-    let hdr_end = pos.checked_add(16)?;
-    let hdr = blob.get(*pos..hdr_end)?;
-    let bseq = u64::from_le_bytes(hdr[0..8].try_into().unwrap());
-    let bsub = u32::from_le_bytes(hdr[8..12].try_into().unwrap());
-    let ridx = u32::from_le_bytes(hdr[12..16].try_into().unwrap());
-    *pos = hdr_end;
+    let seq = read_row_seq(blob, pos)?;
     let ob = read_u32_slice(blob, pos)?;
     let val = read_u32_slice(blob, pos)?;
-    Some(((bseq, bsub, ridx), ob, val))
+    Some((seq, ob, val))
 }
 
 fn finalize_string_agg_ext(
@@ -2450,24 +2398,13 @@ fn finalize_array_agg_ext(
     distinct: bool,
     flags: &[u8],
 ) -> Result<ColumnVector<'static>, EngineError> {
-    let inner_ty = match &out_ty {
-        LogicalType::List(inner) => (**inner).clone(),
-        _ => LogicalType::Variant,
-    };
-    let n = blobs.len();
-    let mut offsets = Vec::with_capacity(n + 1);
-    offsets.push(0u32);
-    let mut all_vals: Vec<ScalarValue> = Vec::new();
-    let mut bm = ValidityBitmap::all_valid(n);
-    let mut any_null = false;
-    let mut norm_buf = Vec::new();
-    for (i, blob) in blobs.iter().enumerate() {
-        if blob.is_empty() {
-            bm.set_null(i);
-            any_null = true;
-            offsets.push(all_vals.len() as u32);
-            continue;
-        }
+    let mut norm_zero = Vec::new();
+    let mut norm_nan = Vec::new();
+    if distinct {
+        encode_scalar_into(&mut norm_zero, &ScalarValue::Float64(0.0))?;
+        encode_scalar_into(&mut norm_nan, &ScalarValue::Float64(f64::NAN))?;
+    }
+    build_list_column(&blobs, out_ty, |blob, all_vals| {
         let mut entries: Vec<ArrayAggExtEntry<'_>> = Vec::new();
         let mut pos = 0usize;
         while let Some((seq, ob, raw_sc)) = read_ext_entry_prefix(blob, &mut pos) {
@@ -2476,29 +2413,21 @@ fn finalize_array_agg_ext(
             }
         }
         if entries.is_empty() {
-            bm.set_null(i);
-            any_null = true;
-            offsets.push(all_vals.len() as u32);
-            continue;
+            return Ok(false);
         }
         entries.sort_unstable_by(|a, b| {
             cmp_order_key_slices(&a.1, &b.1, flags).then_with(|| a.0.cmp(&b.0))
         });
-        let mut seen: alloc::collections::BTreeSet<Vec<u8>> = alloc::collections::BTreeSet::new();
+        let mut seen: alloc::collections::BTreeSet<Cow<'_, [u8]>> =
+            alloc::collections::BTreeSet::new();
         for (_, _, raw_sc, sc) in entries {
             if distinct {
-                let key = match sc {
+                let key: Cow<'_, [u8]> = match sc {
                     ScalarValue::Float64(f) if f.to_bits() == (-0.0f64).to_bits() => {
-                        norm_buf.clear();
-                        encode_scalar_into(&mut norm_buf, &ScalarValue::Float64(0.0))?;
-                        norm_buf.clone()
+                        Cow::Borrowed(norm_zero.as_slice())
                     }
-                    ScalarValue::Float64(f) if f.is_nan() => {
-                        norm_buf.clear();
-                        encode_scalar_into(&mut norm_buf, &ScalarValue::Float64(f64::NAN))?;
-                        norm_buf.clone()
-                    }
-                    _ => raw_sc.to_vec(),
+                    ScalarValue::Float64(f) if f.is_nan() => Cow::Borrowed(norm_nan.as_slice()),
+                    _ => Cow::Borrowed(raw_sc),
                 };
                 if !seen.insert(key) {
                     continue;
@@ -2506,22 +2435,8 @@ fn finalize_array_agg_ext(
             }
             all_vals.push(sc);
         }
-        offsets.push(all_vals.len() as u32);
-    }
-    let values = finalize_opt_scalars(
-        inner_ty,
-        all_vals
-            .into_iter()
-            .map(|sc| (!sc.is_null_or_absent()).then_some(sc)),
-    )?;
-    Ok(ColumnVector::with_validity(
-        out_ty,
-        ColumnData::List {
-            offsets,
-            values: Box::new(values),
-        },
-        any_null.then_some(bm),
-    ))
+        Ok(true)
+    })
 }
 
 fn finalize_opt_scalars(
@@ -2551,44 +2466,36 @@ fn finalize_opt_scalars(
 }
 
 fn encode_arg_win(w: &ArgWin, buf: &mut Vec<u8>) -> bool {
-    let mut ord_b = Vec::new();
-    let mut val_b = Vec::new();
-    if encode_scalar_into(&mut ord_b, &w.ord).is_err()
-        || encode_scalar_into(&mut val_b, &w.val).is_err()
-    {
-        return false;
-    }
-    let (Ok(olen), Ok(vlen)) = (u32::try_from(ord_b.len()), u32::try_from(val_b.len())) else {
-        return false;
-    };
-    buf.reserve(24 + ord_b.len() + val_b.len());
+    let start = buf.len();
+    buf.reserve(24);
     buf.extend_from_slice(&w.seq.0.to_le_bytes());
     buf.extend_from_slice(&w.seq.1.to_le_bytes());
     buf.extend_from_slice(&w.seq.2.to_le_bytes());
-    buf.extend_from_slice(&olen.to_le_bytes());
-    buf.extend_from_slice(&ord_b);
-    buf.extend_from_slice(&vlen.to_le_bytes());
-    buf.extend_from_slice(&val_b);
+    let mut write_lp = |sc: &ScalarValue| -> bool {
+        let len_pos = buf.len();
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        if encode_scalar_into(buf, sc).is_err() {
+            return false;
+        }
+        let Ok(len) = u32::try_from(buf.len() - (len_pos + 4)) else {
+            return false;
+        };
+        buf[len_pos..len_pos + 4].copy_from_slice(&len.to_le_bytes());
+        true
+    };
+    if !write_lp(&w.ord) || !write_lp(&w.val) {
+        buf.truncate(start);
+        return false;
+    }
     true
 }
 
 fn decode_arg_win(blob: &[u8]) -> Option<ArgWin> {
-    let hdr = blob.get(0..20)?;
-    let bseq = u64::from_le_bytes(hdr[0..8].try_into().ok()?);
-    let bsub = u32::from_le_bytes(hdr[8..12].try_into().ok()?);
-    let ridx = u32::from_le_bytes(hdr[12..16].try_into().ok()?);
-    let olen = u32::from_le_bytes(hdr[16..20].try_into().ok()?) as usize;
-    let ord_end = 20usize.checked_add(olen)?;
-    let ord = decode_scalar_slice(blob.get(20..ord_end)?).ok()?;
-    let vlen_end = ord_end.checked_add(4)?;
-    let vlen = u32::from_le_bytes(blob.get(ord_end..vlen_end)?.try_into().ok()?) as usize;
-    let val_end = vlen_end.checked_add(vlen)?;
-    let val = decode_scalar_slice(blob.get(vlen_end..val_end)?).ok()?;
-    Some(ArgWin {
-        seq: (bseq, bsub, ridx),
-        ord,
-        val,
-    })
+    let mut pos = 0usize;
+    let seq = read_row_seq(blob, &mut pos)?;
+    let ord = decode_scalar_slice(read_u32_slice(blob, &mut pos)?).ok()?;
+    let val = decode_scalar_slice(read_u32_slice(blob, &mut pos)?).ok()?;
+    Some(ArgWin { seq, ord, val })
 }
 
 /// Compares two candidate `ArgWin`s using `CmpMode::JqTotalOrder` (`NaN` before `-inf`) with
@@ -2751,23 +2658,11 @@ fn exact_quantile_disc(blob: &[u8], q: f64) -> Option<ScalarValue> {
     if blob.is_empty() {
         return None;
     }
-    let mut vals = Vec::new();
-    let mut pos = 0usize;
-    while let Some(len_end) = pos.checked_add(4)
-        && let Some(len_bytes) = blob.get(pos..len_end)
-    {
-        let slen = u32::from_le_bytes(len_bytes.try_into().unwrap()) as usize;
-        pos = len_end;
-        let Some(end) = pos.checked_add(slen) else {
-            break;
-        };
-        let Some(slice) = blob.get(pos..end) else {
-            break;
-        };
+    let (mut vals, mut pos) = (Vec::new(), 0usize);
+    while let Some(slice) = read_u32_slice(blob, &mut pos) {
         if let Ok(sc) = decode_scalar_slice(slice) {
             vals.push(sc);
         }
-        pos = end;
     }
     exact_quantile_disc_scalars(vals, q)
 }

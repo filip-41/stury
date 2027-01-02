@@ -10,7 +10,7 @@
    - `--sq`: readable pipelines, joins (`--with`), declarative `check --sq`, and `edit --sq`.
    - `--sql`: vectorized aggregation/grouping over CSV, NDJSON, Parquet, Arrow, or `.dbsty/`.
    - `--jsonpath`, `--xpath`, `--css`, `--peg`: targeted navigation and text extraction.
-3. **Preview edits before writing:** Use `--diff` (CLI) or `"dry_run": true, "verify": true` (MCP `stury_edit` / `stury_edit_batch` / `stury_patch` / `stury_merge`) to inspect the minimal unified diff before passing `-i/--in-place` or `"in_place": true`. For multi-file edits with invariants, use `stury edit --atomic --verify-schema/--verify-query` (CLI) or `stury_edit_batch` (MCP) so all files are verified before any rename commits.
+3. **Preview edits before writing:** Use `--diff` (CLI) or `"dry_run": true, "verify": true` (MCP `stury_edit` / `stury_edit_batch` / `stury_merge`) to inspect the minimal unified diff before passing `-i/--in-place` or `"in_place": true`. For multi-file edits with invariants, use `stury edit --atomic --verify-schema/--verify-query` (CLI) or `stury_edit_batch` (MCP) so all files are verified before any rename commits.
 4. **Validate schemas & evolution:** Use `stury check --schema <schema> <file>` (`stury_schema_check`) for validation and `stury schema impact <old> <new>` (`stury_schema_impact`) for verified breaking-change counterexamples.
 
 ## Safety guarantees

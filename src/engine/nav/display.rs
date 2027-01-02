@@ -1,6 +1,5 @@
 //! Pure `no_std` CSS `pup`-style [`DisplaySuffix`] extraction helpers over immutable [`TreeTape`]s.
 
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
@@ -26,8 +25,10 @@ fn node_lossy(tape: &TreeTape<'_>, n: Node) -> String {
         .unwrap_or_default()
 }
 
+#[cfg(feature = "__columnar")]
 type ElemParts = (String, Vec<(String, String)>, usize, usize);
 
+#[cfg(feature = "__columnar")]
 fn elem_parts(tape: &TreeTape<'_>, idx: usize, scratch: &mut Vec<u8>) -> Option<ElemParts> {
     let nodes = tape.nodes();
     let &n = nodes
@@ -69,7 +70,7 @@ pub fn node_text(tape: &TreeTape<'_>, idx: usize) -> String {
 /// Extracts attribute `name` from element node `idx` (matching CSS `attr{name}`), returning
 /// `None` if `idx` is not an element or does not carry attribute `name`.
 #[must_use]
-pub(crate) fn node_attr(tape: &TreeTape<'_>, idx: usize, name: &str) -> Option<String> {
+fn node_attr(tape: &TreeTape<'_>, idx: usize, name: &str) -> Option<String> {
     let nodes = tape.nodes();
     if nodes.get(idx)?.kind() != Some(NodeKind::Element) {
         return None;
@@ -84,42 +85,74 @@ pub(crate) fn node_attr(tape: &TreeTape<'_>, idx: usize, name: &str) -> Option<S
 /// Serializes `tape` node `idx` as HTML/XML markup (matching CSS `html{}`).
 #[must_use]
 pub(crate) fn node_html(tape: &TreeTape<'_>, idx: usize) -> String {
-    elem_html_depth(tape, idx, &mut Vec::new(), 0)
+    let mut out = String::new();
+    let mut scratch = Vec::new();
+    elem_html_depth(tape, idx, &mut scratch, 0, &mut out);
+    out
 }
 
-fn elem_html_depth(tape: &TreeTape<'_>, idx: usize, scratch: &mut Vec<u8>, depth: usize) -> String {
+fn elem_html_depth(
+    tape: &TreeTape<'_>,
+    idx: usize,
+    scratch: &mut Vec<u8>,
+    depth: usize,
+    out: &mut String,
+) {
     if depth >= MAX_DISPLAY_DEPTH {
-        return String::new();
+        return;
     }
-    let Some((tag, attrs, mut cur, end)) = elem_parts(tape, idx, scratch) else {
-        return node_text(tape, idx);
+    let nodes = tape.nodes();
+    let Some(&n) = nodes
+        .get(idx)
+        .filter(|n| n.kind() == Some(NodeKind::Element))
+    else {
+        match nodes.get(idx).and_then(|n| n.kind()) {
+            Some(NodeKind::Text | NodeKind::Attr) => {
+                if let Some(b) = tape.raw_bytes(nodes[idx]) {
+                    out.push_str(&String::from_utf8_lossy(b));
+                }
+            }
+            Some(NodeKind::String) => out.push_str(&tape.decode_string_lossy(nodes[idx], scratch)),
+            _ => out.push_str(&node_text(tape, idx)),
+        }
+        return;
     };
-    let mut out = format!("<{tag}");
-    for (k, v) in attrs {
-        let _ = write!(out, " {k}=\"");
-        for ch in v.chars() {
-            match ch {
-                '&' => out.push_str("&amp;"),
-                '"' => out.push_str("&quot;"),
-                _ => out.push(ch),
+    let end = idx.saturating_add(n.n() as usize).min(nodes.len());
+    let fc = tape.first_content(idx as u32);
+    let tag = String::from_utf8_lossy(elem_tag_qname(tape, idx as u32)).into_owned();
+    out.push('<');
+    out.push_str(&tag);
+    for cur in (idx + 2..fc.saturating_sub(1)).step_by(2) {
+        let k = tape.decode_string_lossy(nodes[cur], scratch);
+        out.push(' ');
+        out.push_str(&k);
+        out.push_str("=\"");
+        if let Some(vb) = tape.raw_bytes(nodes[cur + 1]) {
+            for ch in String::from_utf8_lossy(vb).chars() {
+                match ch {
+                    '&' => out.push_str("&amp;"),
+                    '"' => out.push_str("&quot;"),
+                    _ => out.push(ch),
+                }
             }
         }
         out.push('"');
     }
     out.push('>');
-    let nodes = tape.nodes();
+    let mut cur = fc;
     while cur < end {
         match nodes[cur].kind() {
-            Some(NodeKind::Element) => {
-                out.push_str(&elem_html_depth(tape, cur, scratch, depth + 1));
+            Some(NodeKind::Element) => elem_html_depth(tape, cur, scratch, depth + 1, out),
+            Some(NodeKind::Text) => {
+                if let Some(b) = tape.raw_bytes(nodes[cur]) {
+                    out.push_str(&String::from_utf8_lossy(b));
+                }
             }
-            Some(NodeKind::Text) => out.push_str(&node_lossy(tape, nodes[cur])),
             _ => {}
         }
         cur = tape.next_sibling(cur);
     }
     let _ = write!(out, "</{tag}>");
-    out
 }
 
 /// Extracts a text/attribute/HTML string for `tape` node `idx` under `suffix`.
@@ -205,7 +238,7 @@ fn node_table_rows(tape: &TreeTape<'_>, idx: usize) -> Vec<ScalarValue> {
                                 .get(ci)
                                 .filter(|s| !s.is_empty())
                                 .cloned()
-                                .unwrap_or_else(|| format!("col_{ci}"));
+                                .unwrap_or_else(|| alloc::format!("col_{ci}"));
                             (
                                 k.into_boxed_str(),
                                 ScalarValue::Utf8(cells.get(ci).cloned().unwrap_or_default()),

@@ -156,14 +156,14 @@ impl PublishedView {
         for (uk, (_, src)) in latest {
             ensure!(!cancel.is_cancelled(), DbError::Cancelled);
             if pk_root.0 != 0
-                && let Some((_, raw)) = seek_mvcc_cached(
+                && let Some((_, lv)) = seek_mvcc_pk_cached(
                     self.index_cache.as_ref(),
-                    PageDomain::Pk,
+                    Some(self.idx_epoch.as_ref()),
                     pk_root,
                     &uk,
                     read_seq,
                 )?
-                && let RowSrc::Sty(sid, ord) = leaf_to_src(LeafValue::decode(&raw)?)?
+                && let RowSrc::Sty(sid, ord) = leaf_to_src(lv)?
             {
                 shadowed_by_seg.entry(sid).or_default().push(ord);
             }
@@ -312,11 +312,6 @@ impl ReadTx {
     /// Returns the MVCC commit sequence pinned by this snapshot.
     #[must_use]
     pub const fn read_seq(&self) -> CommitSeq {
-        self.read_seq
-    }
-    /// Alias for [`Self::read_seq`].
-    #[must_use]
-    pub const fn snapshot_seq(&self) -> CommitSeq {
         self.read_seq
     }
     /// Looks up a table schema visible at this snapshot's commit sequence.
@@ -551,13 +546,10 @@ impl ReadTx {
                 self.read_seq,
             )?
         };
-        match (m, b) {
-            (Some((ms, mv)), Some((bs, _))) if ms >= bs => {
-                self.decode_mem_entry_ref(def, uk, mv, proj)
-            }
-            (Some((_, mv)), None) => self.decode_mem_entry_ref(def, uk, mv, proj),
-            (_, Some((_, lv))) => self.decode_leaf_value(def, uk, lv, proj),
-            (None, None) => Ok(None),
+        match mem_wins(m, b) {
+            Some(Ok(mv)) => self.decode_mem_entry_ref(def, uk, mv, proj),
+            Some(Err(lv)) => self.decode_leaf_value(def, uk, lv, proj),
+            None => Ok(None),
         }
     }
 
@@ -595,7 +587,7 @@ impl ReadTx {
     ) -> Result<u64, DbError> {
         let def = self.table_req(table)?;
         if self.view.can_stream_sty_delta(def.table_id, self.read_seq) {
-            let plan = self
+            let mut plan = self
                 .view
                 .collect_sty_delta(def.table_id, self.read_seq, cancel)?;
             let mut total = plan.mem_live.len() as u64;
@@ -606,7 +598,7 @@ impl ReadTx {
                 .filter(|s| s.table_id == def.table_id)
             {
                 let mut live = sm.row_count.saturating_sub(bitmap_ones(&sm.deleted_bitmap));
-                if let Some(mut ords) = plan.shadowed_by_seg.get(&sm.seg_id).cloned() {
+                if let Some(mut ords) = plan.shadowed_by_seg.remove(&sm.seg_id) {
                     ords.sort_unstable();
                     ords.dedup();
                     for ord in ords {
@@ -764,52 +756,119 @@ impl<V: Clone> MvccMergeCursor<V> {
         })
     }
 
-    fn init_if_needed(&mut self) -> Result<(), DbError> {
-        if self.started {
-            return Ok(());
-        }
-        self.started = true;
-        if let Some(bt) = self.bt.as_mut() {
-            self.bt_next = bt.next_entry()?;
-        }
+    fn pull_matching<R>(
+        &mut self,
+        take: usize,
+        out: &mut Vec<(Vec<u8>, RowSrc)>,
+        cancel: &dyn CancelToken,
+        mut from_bt: impl FnMut(Vec<u8>) -> Result<R, DbError>,
+        mut from_mem: impl FnMut(&V) -> R,
+        mut resolve_live: impl FnMut(Vec<u8>, R) -> Result<Option<(Vec<u8>, RowSrc)>, DbError>,
+    ) -> Result<bool, DbError> {
+        Self::init_bt_if_needed(&mut self.bt, &mut self.bt_next, self.started)?;
+        let (mut bt, mut bt_next, mut target_uk) = (
+            self.bt.take(),
+            self.bt_next.take(),
+            core::mem::take(&mut self.target_uk),
+        );
         let hi_b = self.hi.as_deref().map_or(Bound::Unbounded, Bound::Excluded);
+        let (mut iters, mut cur) = (
+            Vec::with_capacity(self.layers.len()),
+            Vec::with_capacity(self.layers.len()),
+        );
         for (i, layer) in self.layers.iter().enumerate() {
-            self.layer_next[i] = layer
-                .range::<[u8], _>((Bound::Included(self.lo.as_slice()), hi_b))
-                .next()
-                .map(|(k, v)| (k.clone(), v.clone()));
+            let start = if !self.started {
+                Some(self.lo.as_slice())
+            } else {
+                self.layer_next[i].as_ref().map(|(k, _)| k.as_slice())
+            };
+            match start {
+                Some(s) => {
+                    let mut it = layer.range::<[u8], _>((Bound::Included(s), hi_b));
+                    let first = it.next();
+                    iters.push(Some(it));
+                    cur.push(first);
+                }
+                None => {
+                    iters.push(None);
+                    cur.push(None);
+                }
+            }
+        }
+        let mut exhausted = false;
+        let res = (|| -> Result<(), DbError> {
+            while out.len() < take {
+                ensure!(!cancel.is_cancelled(), DbError::Cancelled);
+                let Some((uk, val)) = Self::next_visible_with_iters(
+                    &mut bt,
+                    &mut bt_next,
+                    &mut target_uk,
+                    self.read_seq,
+                    &mut iters,
+                    &mut cur,
+                    &mut from_bt,
+                    &mut from_mem,
+                )?
+                else {
+                    exhausted = true;
+                    break;
+                };
+                if let Some(entry) = resolve_live(uk, val)? {
+                    out.push(entry);
+                }
+            }
+            Ok(())
+        })();
+        let saved: Vec<Option<(Vec<u8>, V)>> = cur
+            .into_iter()
+            .map(|e| e.map(|(k, v)| (k.clone(), v.clone())))
+            .collect();
+        drop(iters);
+        self.bt = bt;
+        self.bt_next = bt_next;
+        self.target_uk = target_uk;
+        self.layer_next = saved;
+        self.started = true;
+        res?;
+        Ok(exhausted)
+    }
+
+    fn init_bt_if_needed(
+        bt: &mut Option<BTreeRangeCursor>,
+        bt_next: &mut Option<(Vec<u8>, Vec<u8>)>,
+        started: bool,
+    ) -> Result<(), DbError> {
+        if !started && let Some(bt) = bt.as_mut() {
+            *bt_next = bt.next_entry()?;
         }
         Ok(())
     }
 
-    fn advance_layer(&mut self, i: usize, prev: &[u8]) {
-        let hi_b = self.hi.as_deref().map_or(Bound::Unbounded, Bound::Excluded);
-        self.layer_next[i] = self.layers[i]
-            .range::<[u8], _>((Bound::Excluded(prev), hi_b))
-            .next()
-            .map(|(k, v)| (k.clone(), v.clone()));
-    }
-
-    fn next_visible<R>(
-        &mut self,
+    #[allow(clippy::too_many_arguments)]
+    fn next_visible_with_iters<'a, R>(
+        bt: &mut Option<BTreeRangeCursor>,
+        bt_next: &mut Option<(Vec<u8>, Vec<u8>)>,
+        target_uk: &mut Vec<u8>,
+        read_seq: CommitSeq,
+        iters: &mut [Option<btree_map::Range<'a, Vec<u8>, V>>],
+        cur: &mut [Option<(&'a Vec<u8>, &'a V)>],
         mut from_bt: impl FnMut(Vec<u8>) -> Result<R, DbError>,
-        mut from_mem: impl FnMut(V) -> R,
+        mut from_mem: impl FnMut(&'a V) -> R,
     ) -> Result<Option<(Vec<u8>, R)>, DbError> {
-        self.init_if_needed()?;
         loop {
             let mut has_min = false;
-            if let Some((mk, _)) = self.bt_next.as_ref() {
+            if let Some((mk, _)) = bt_next.as_ref() {
                 let (uk, _) = split_mvcc_key(mk)?;
-                self.target_uk.clear();
-                self.target_uk.extend_from_slice(uk);
+                target_uk.clear();
+                target_uk.extend_from_slice(uk);
                 has_min = true;
             }
-            for entry in &self.layer_next {
+            for entry in cur.iter() {
                 if let Some((mk, _)) = entry.as_ref() {
                     let (uk, _) = split_mvcc_key(mk)?;
-                    if !has_min || uk < self.target_uk.as_slice() {
-                        self.target_uk.clear();
-                        self.target_uk.extend_from_slice(uk);
+                    if !has_min || uk < target_uk.as_slice() {
+                        target_uk.clear();
+                        target_uk.extend_from_slice(uk);
                         has_min = true;
                     }
                 }
@@ -818,41 +877,35 @@ impl<V: Clone> MvccMergeCursor<V> {
                 return Ok(None);
             }
             let mut best_bt: Option<(CommitSeq, R)> = None;
-            while let Some((mk, _)) = self.bt_next.as_ref() {
+            while let Some((mk, _)) = bt_next.as_ref() {
                 let (uk, s) = split_mvcc_key(mk)?;
-                if uk != self.target_uk.as_slice() {
+                if uk != target_uk.as_slice() {
                     break;
                 }
-                let (_, val) = self.bt_next.take().unwrap();
-                if let Some(bt) = self.bt.as_mut() {
-                    self.bt_next = bt.next_entry()?;
+                let (_, val) = bt_next.take().unwrap();
+                if let Some(b) = bt.as_mut() {
+                    *bt_next = b.next_entry()?;
                 }
-                if s <= self.read_seq && best_bt.as_ref().is_none_or(|(cs, _)| *cs < s) {
+                if s <= read_seq && best_bt.as_ref().is_none_or(|(cs, _)| *cs < s) {
                     best_bt = Some((s, from_bt(val)?));
                 }
             }
-            let mut best_mem: Option<(CommitSeq, R)> = None;
-            for i in 0..self.layers.len() {
-                while let Some((mk, val)) = self.layer_next[i].take() {
-                    let (uk, s) = split_mvcc_key(&mk)?;
-                    if uk != self.target_uk.as_slice() {
-                        self.layer_next[i] = Some((mk, val));
+            let mut best_mem: Option<(CommitSeq, &'a V)> = None;
+            for (iter_opt, cur_slot) in iters.iter_mut().zip(cur.iter_mut()) {
+                while let Some((mk, val)) = *cur_slot {
+                    let (uk, s) = split_mvcc_key(mk)?;
+                    if uk != target_uk.as_slice() {
                         break;
                     }
-                    if s <= self.read_seq && best_mem.as_ref().is_none_or(|(cs, _)| *cs < s) {
-                        best_mem = Some((s, from_mem(val)));
+                    if s <= read_seq && best_mem.as_ref().is_none_or(|(cs, _)| *cs < s) {
+                        best_mem = Some((s, val));
                     }
-                    self.advance_layer(i, &mk);
+                    *cur_slot = iter_opt.as_mut().and_then(Iterator::next);
                 }
             }
-            let winner = match (best_mem, best_bt) {
-                (Some((ms, mv)), Some((bs, _))) if ms >= bs => Some(mv),
-                (Some((_, mv)), None) => Some(mv),
-                (_, Some((_, bv))) => Some(bv),
-                (None, None) => None,
-            };
-            if let Some(val) = winner {
-                return Ok(Some((self.target_uk.clone(), val)));
+            let best_mem = best_mem.map(|(s, v)| (s, from_mem(v)));
+            if let Some(res) = mem_wins(best_mem, best_bt) {
+                return Ok(Some((target_uk.clone(), res.unwrap_or_else(|v| v))));
             }
         }
     }
@@ -864,43 +917,6 @@ enum MvccRowCursor {
 }
 
 impl MvccRowCursor {
-    fn next_live(
-        &mut self,
-        view: &PublishedView,
-        ctx: &StoreRead<'_>,
-        read_seq: CommitSeq,
-    ) -> Result<Option<(Vec<u8>, RowSrc)>, DbError> {
-        loop {
-            match self {
-                Self::Pk(cursor) => {
-                    let Some((uk, src)) = cursor.next_visible(
-                        |v| leaf_to_src(LeafValue::decode(&v)?),
-                        |m| m.to_row_src(),
-                    )?
-                    else {
-                        return Ok(None);
-                    };
-                    if !matches!(src, RowSrc::Delete) {
-                        return Ok(Some((uk, src)));
-                    }
-                }
-                Self::SecIdx(cursor) => {
-                    let Some((_, raw_val)) = cursor.next_visible(Ok, |v| v)? else {
-                        return Ok(None);
-                    };
-                    let Some(pk_ref) = decode_sec_leaf(&raw_val)? else {
-                        continue;
-                    };
-                    let m = lookup_mvcc_layers(&view.mem_layers, pk_ref, read_seq)?;
-                    if let Some(src) = ctx.resolve_pk(m, pk_ref, read_seq)?
-                        && !matches!(src, RowSrc::Delete)
-                    {
-                        return Ok(Some((pk_ref.to_vec(), src)));
-                    }
-                }
-            }
-        }
-    }
     fn pull_chunk(
         &mut self,
         view: &PublishedView,
@@ -910,14 +926,30 @@ impl MvccRowCursor {
         out: &mut Vec<(Vec<u8>, RowSrc)>,
         cancel: &dyn CancelToken,
     ) -> Result<bool, DbError> {
-        while out.len() < take {
-            ensure!(!cancel.is_cancelled(), DbError::Cancelled);
-            let Some(entry) = self.next_live(view, ctx, read_seq)? else {
-                return Ok(true);
-            };
-            out.push(entry);
+        match self {
+            Self::Pk(cursor) => cursor.pull_matching(
+                take,
+                out,
+                cancel,
+                |v| leaf_to_src(LeafValue::decode(&v)?),
+                MemEntry::to_row_src,
+                |uk, src| Ok((!matches!(src, RowSrc::Delete)).then_some((uk, src))),
+            ),
+            Self::SecIdx(cursor) => {
+                cursor.pull_matching(take, out, cancel, Ok, Clone::clone, |_, raw_val| {
+                    let Some(pk_ref) = decode_sec_leaf(&raw_val)? else {
+                        return Ok(None);
+                    };
+                    let m = lookup_mvcc_layers(&view.mem_layers, pk_ref, read_seq)?;
+                    if let Some(src) = ctx.resolve_pk(m, pk_ref, read_seq)?
+                        && !matches!(src, RowSrc::Delete)
+                    {
+                        return Ok(Some((pk_ref.to_vec(), src)));
+                    }
+                    Ok(None)
+                })
+            }
         }
-        Ok(false)
     }
 }
 
@@ -1334,34 +1366,30 @@ impl ReadTx {
             })
             .collect();
 
-        let vis_map = self
-            .view
-            .visible_sources(vfs, def.table_id, self.read_seq, &NeverCancel)?;
+        let mut vis_map =
+            self.view
+                .visible_sources(vfs, def.table_id, self.read_seq, &NeverCancel)?;
         let delta = (self.read_seq == self.view.mem_search_seq)
             .then(|| self.view.mem_search.get(&idx.index_id))
             .flatten();
 
-        let (mut total_docs, mut srcs, mut sty_live) = (
-            0u64,
-            BTreeMap::<Vec<u8>, RowSrc>::new(),
-            BTreeMap::<SegmentId, BTreeMap<u32, Vec<u8>>>::new(),
-        );
+        let (mut total_docs, mut sty_live) =
+            (0u64, BTreeMap::<SegmentId, BTreeMap<u32, Vec<u8>>>::new());
         let (mut mem_live, mut fb_list) = (BTreeSet::<Vec<u8>>::new(), Vec::new());
-        for (uk, (_, src)) in vis_map {
+        for (uk, (_, src)) in &vis_map {
             if matches!(src, RowSrc::Delete) {
                 continue;
             }
             total_docs += 1;
-            match &src {
+            match src {
                 RowSrc::Sty(sid, ord) if sidx_by_sty.contains_key(sid) => {
                     sty_live.entry(*sid).or_default().insert(*ord, uk.clone());
                 }
-                _ if delta.is_some_and(|d| d.contains_doc(&uk)) => {
+                _ if delta.is_some_and(|d| d.contains_doc(uk)) => {
                     mem_live.insert(uk.clone());
                 }
                 _ => fb_list.push((uk.clone(), src.clone())),
             }
-            srcs.insert(uk, src);
         }
         if total_docs == 0 {
             return Ok(Vec::new());
@@ -1422,7 +1450,7 @@ impl ReadTx {
             );
         }
         if !fb_list.is_empty() {
-            let (mut tbuf, mut tfm) = (Vec::new(), BTreeMap::<usize, u32>::new());
+            let (mut tbuf, mut tfm) = (Vec::new(), BTreeMap::<String, u32>::new());
             for (uk, vals) in
                 self.view
                     .ctx(vfs)
@@ -1431,21 +1459,16 @@ impl ReadTx {
                 let (mut flens, mut tfs) = (vec![0.0f64; fc], Vec::new());
                 seen_t.fill(false);
                 for (fi, val) in vals.iter().enumerate() {
-                    tbuf.clear();
-                    tokenize_utf8(scalar_as_search_str(val), &mut tbuf);
-                    flens[fi] = tbuf.len() as f64;
+                    let dl = tokenize_field_tfs(scalar_as_search_str(val), &mut tbuf, &mut tfm);
+                    flens[fi] = f64::from(dl);
                     fl_sums[fi] += flens[fi];
-                    tfm.clear();
-                    for tok in tbuf.drain(..) {
-                        if let Ok(ti) = toks.binary_search(&tok) {
-                            *tfm.entry(ti).or_insert(0) += 1;
+                    for (tok, &tf) in &tfm {
+                        if let Ok(ti) = toks.binary_search(tok) {
+                            if !core::mem::replace(&mut seen_t[ti], true) {
+                                term_dfs[ti] += 1;
+                            }
+                            tfs.push((ti, fi, tf));
                         }
-                    }
-                    for (&ti, &tf) in &tfm {
-                        if !core::mem::replace(&mut seen_t[ti], true) {
-                            term_dfs[ti] += 1;
-                        }
-                        tfs.push((ti, fi, tf));
                     }
                 }
                 if !tfs.is_empty() {
@@ -1473,7 +1496,7 @@ impl ReadTx {
         let proj: Vec<usize> = (0..def.columns.len()).collect();
         let hit_srcs: Vec<_> = scored
             .iter()
-            .map(|sd| (sd.key.clone(), srcs.remove(&sd.key).unwrap()))
+            .map(|sd| (sd.key.clone(), vis_map.remove(&sd.key).unwrap().1))
             .collect();
         let mat = self
             .view
@@ -1883,7 +1906,7 @@ fn table_not_found(name: &str) -> DbError {
 
 #[cold]
 #[inline(never)]
-fn pk_len_mismatch(got: usize, exp: usize) -> DbError {
+pub(super) fn pk_len_mismatch(got: usize, exp: usize) -> DbError {
     DbError::SchemaMismatch(format!("PK length {got} != {exp}"))
 }
 

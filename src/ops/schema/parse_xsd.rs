@@ -1,7 +1,7 @@
 //! W3C XML Schema (XSD) 1.0 core loader (`#![no_std] + alloc`, `#![forbid(unsafe_code)]`,
 //! `#[cfg(feature = "fmt-xml")]`).
 //!
-//! Parses XSD documents via [`crate::formats::xml::parse_xml_to_tape`] + [`crate::model::TreeTape::ns_scopes`],
+//! Parses XSD documents via [`crate::formats::xml::parse_xml_tape`] + [`crate::model::TreeTape::ns_scopes`],
 //! resolves `xs:include`/`xs:import`/`xs:redefine` through a caller-supplied [`SchemaResolver`],
 //! lowers all 44 XSD 1.0 built-in datatypes & facets, compiles complex content models into
 //! [`CountingAutomaton`] with compile-time Unique Particle Attribution (UPA) checking, and
@@ -18,7 +18,7 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::formats::xml::parse_xml_to_tape_with_depth;
+use crate::formats::xml::{XmlReadOptions, parse_xml_tape};
 use crate::model::format_validate::resolve_uri;
 use crate::model::{NodeKind as TapeKind, TreeTape};
 
@@ -32,7 +32,7 @@ use super::ir::{
 };
 use super::{SchemaDialect, SchemaError, SchemaLoadOptions, SchemaResolver};
 
-pub(crate) const XSD_NS: &str = "http://www.w3.org/2001/XMLSchema";
+const XSD_NS: &str = "http://www.w3.org/2001/XMLSchema";
 const VC_NS: &str = "http://www.w3.org/2007/XMLSchema-versioning";
 const MAX_UPA_STATES: usize = 65_536;
 const MAX_GLUSHKOV_TRANSITIONS: usize = 65_536;
@@ -96,12 +96,15 @@ impl XElem {
     }
 }
 fn parse_xml_elem_tree(src: &[u8], max_depth: usize) -> Result<XElem, SchemaError> {
-    let (tape, _) =
-        parse_xml_to_tape_with_depth(src, max_depth).map_err(|e| SchemaError::Syntax {
-            dialect: SchemaDialect::Xsd10,
-            offset: 0,
-            message: format!("{e:?}"),
-        })?;
+    let opts = XmlReadOptions {
+        max_depth,
+        ..Default::default()
+    };
+    let (tape, _) = parse_xml_tape(src, &opts).map_err(|e| SchemaError::Syntax {
+        dialect: SchemaDialect::Xsd10,
+        offset: 0,
+        message: format!("{e:?}"),
+    })?;
     let root_idx = (0..tape.nodes().len())
         .find(|&i| tape.nodes()[i].kind() == Some(TapeKind::Element))
         .ok_or_else(|| SchemaError::Syntax {
@@ -504,12 +507,12 @@ impl XsdCompiler<'_> {
         let (ns, loc) = elem.resolve_qname(qn)?;
         self.resolve_type_qname(&ns, &loc, is_deriv, depth + 1)
     }
-    fn enter_versioned(
-        map: &BTreeMap<(String, String), Vec<(SchemaUnit, XElem)>>,
+    fn enter_versioned<'b>(
+        map: &'b BTreeMap<(String, String), Vec<(SchemaUnit, XElem)>>,
         active: &mut BTreeSet<VersionKey>,
         elem: &XElem,
         rqn: &str,
-    ) -> Result<(VersionKey, SchemaUnit, XElem), SchemaError> {
+    ) -> Result<(VersionKey, &'b SchemaUnit, &'b XElem), SchemaError> {
         let (ns, loc) = elem.resolve_qname(rqn)?;
         let versions = map
             .get(&(ns.clone(), loc.clone()))
@@ -521,7 +524,7 @@ impl XsdCompiler<'_> {
         })?;
         let vkey = (ns, loc, ver);
         active.insert(vkey.clone());
-        let (u, e) = versions[ver].clone();
+        let (u, e) = &versions[ver];
         Ok((vkey, u, e))
     }
     fn pick_version(
@@ -555,11 +558,10 @@ impl XsdCompiler<'_> {
             .cat
             .global_elems
             .get(&key)
-            .cloned()
             .ok_or_else(|| unresolved(ns, name))?;
         let ph = self.doc.push_true()?;
         self.compiled_elems.insert(key, ph);
-        let (node, _) = self.compile_elem_decl(&unit, &elem, true, depth + 1)?;
+        let (node, _) = self.compile_elem_decl(unit, elem, true, depth + 1)?;
         self.doc.nodes[ph.0 as usize] = node;
         Ok(ph)
     }
@@ -695,11 +697,11 @@ impl XsdCompiler<'_> {
         self.compiled_types.insert(vkey.clone(), ph);
         self.active_derivation.insert(vkey.clone());
         let res = if is_simple {
-            let (u, st) = self.cat.global_simple[&base_key][ver].clone();
-            self.compile_simple_type(&u, &st, depth + 1)
+            let (u, st) = &self.cat.global_simple[&base_key][ver];
+            self.compile_simple_type(u, st, depth + 1)
         } else {
-            let (u, cx) = self.cat.global_complex[&base_key][ver].clone();
-            self.compile_complex_type(&u, &cx, local, depth + 1)
+            let (u, cx) = &self.cat.global_complex[&base_key][ver];
+            self.compile_complex_type(u, cx, local, depth + 1)
         };
         self.active_derivation.remove(&vkey);
         let cid = res?;
@@ -1228,7 +1230,7 @@ impl XsdCompiler<'_> {
                     ch,
                     rqn,
                 )?;
-                let res = self.collect_attrs(&gu, &ge, spec, depth + 1);
+                let res = self.collect_attrs(gu, ge, spec, depth + 1);
                 self.active_attr_groups.remove(&vkey);
                 res?;
             } else if ch.is_xsd("anyAttribute") {
@@ -1256,9 +1258,8 @@ impl XsdCompiler<'_> {
                 .cat
                 .global_attrs
                 .get(&(ans.clone(), aloc.clone()))
-                .cloned()
                 .ok_or_else(|| unresolved(&ans, &aloc))?;
-            let ty = self.resolve_attr_or_inline_simple(&gu, &ge, "type", false, depth)?;
+            let ty = self.resolve_attr_or_inline_simple(gu, ge, "type", false, depth)?;
             (qn, ty)
         } else {
             let ans = qualified_ns(attr, false, unit.attr_qualified, &unit.target_ns);
@@ -1364,7 +1365,7 @@ impl XsdCompiler<'_> {
                 .ok_or_else(|| {
                     SchemaError::invalid(&vkey.1, "global xs:group missing model group")
                 })?;
-            let res = self.parse_particle(&gu, inner, depth + 1);
+            let res = self.parse_particle(gu, inner, depth + 1);
             self.active_groups.remove(&vkey);
             let ip = res?;
             return Ok(Particle {
@@ -1513,6 +1514,17 @@ fn check_upa(
             }
         }
         for tr in enabled {
+            if tr.counter_ops.is_empty() {
+                if visited.insert((tr.to_pos, classes)) {
+                    if visited.len() > MAX_UPA_STATES {
+                        return Err(SchemaError::LimitExceeded {
+                            limit: "XSD UPA state limit",
+                        });
+                    }
+                    queue.push_back((tr.to_pos, classes));
+                }
+                continue;
+            }
             for nc in step_counter_classes(&classes, tr, &auto.counters) {
                 if visited.insert((tr.to_pos, nc)) {
                     if visited.len() > MAX_UPA_STATES {

@@ -83,7 +83,7 @@ impl JsonDialect {
 
 /// Object key spelling style detected from existing sibling members.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum KeyStyle {
+pub(super) enum KeyStyle {
     Double,
     Single,
     Unquoted,
@@ -166,7 +166,7 @@ impl JsonCstAdapter {
     }
 
     #[must_use]
-    pub(crate) fn detect_key_style(self, tree: &CstTree, obj: NodeId) -> KeyStyle {
+    pub(super) fn detect_key_style(self, tree: &CstTree, obj: NodeId) -> KeyStyle {
         if self.dialect != JsonDialect::Json5 {
             return KeyStyle::Double;
         }

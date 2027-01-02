@@ -20,7 +20,7 @@ const MAX_SCHEMA_DEPTH: usize = 128;
 
 /// Structural kind of a node in a parsed Parquet schema tree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SchemaNodeKind {
+pub(super) enum SchemaNodeKind {
     /// Physical leaf column backed by one `ColumnChunk` per row group.
     Leaf,
     /// Fixed-schema group mapped to [`LogicalType::Struct`].
@@ -35,44 +35,44 @@ pub(crate) enum SchemaNodeKind {
 
 /// One node in a parsed Parquet [`SchemaTree`].
 #[derive(Debug, Clone)]
-pub(crate) struct SchemaNode {
-    pub(crate) kind: SchemaNodeKind,
-    pub(crate) name: String,
+pub(super) struct SchemaNode {
+    pub(super) kind: SchemaNodeKind,
+    pub(super) name: String,
     /// Definition level threshold where this node itself is present (non-null).
-    pub(crate) def_level: u8,
+    pub(super) def_level: u8,
     /// For `List` / `Map` / `Repeated`: definition level of the inner repeated wrapper.
     /// `def >= inner_def` => at least one element/entry; `def_level <= def < inner_def` => empty.
-    pub(crate) inner_def: u8,
+    pub(super) inner_def: u8,
     /// For `List` / `Map` / `Repeated`: repetition level of the inner repeated wrapper.
     /// `rep >= inner_rep` on the next slot => current list/map continues with another entry.
-    pub(crate) inner_rep: u8,
+    pub(super) inner_rep: u8,
     /// Contiguous range `[leaf_lo..leaf_hi)` into [`SchemaTree::leaves`].
-    pub(crate) leaf_lo: usize,
-    pub(crate) leaf_hi: usize,
+    pub(super) leaf_lo: usize,
+    pub(super) leaf_hi: usize,
     /// Child node indices in [`SchemaTree::nodes`].
-    pub(crate) children: Vec<usize>,
+    pub(super) children: Vec<usize>,
     /// Resolved stury [`LogicalType`] for this node.
-    pub(crate) logical_type: LogicalType,
+    pub(super) logical_type: LogicalType,
 }
 
 /// Parsed hierarchical Parquet schema tree with both top-level and physical-leaf metadata.
 #[derive(Debug, Clone)]
-pub(crate) struct SchemaTree {
-    pub(crate) nodes: Vec<SchemaNode>,
+pub(super) struct SchemaTree {
+    pub(super) nodes: Vec<SchemaNode>,
     /// Physical leaf column metadata in pre-order (matches `RowGroup::columns`).
-    pub(crate) leaves: Vec<ColumnMeta>,
+    pub(super) leaves: Vec<ColumnMeta>,
     /// Maximum repetition level per physical leaf column (parallel to `leaves`).
-    pub(crate) leaf_max_rep: Vec<u8>,
+    pub(super) leaf_max_rep: Vec<u8>,
     /// Top-level column metadata (1:1 with `nodes[root].children`).
-    pub(crate) top_schema: Vec<ColumnMeta>,
+    pub(super) top_schema: Vec<ColumnMeta>,
     /// Root `SchemaNode` index (always `0`).
-    pub(crate) root: usize,
+    pub(super) root: usize,
 }
 
 impl SchemaTree {
     /// Returns the node index for top-level column `top_col`.
     #[inline]
-    pub(crate) fn top_node_idx(&self, top_col: usize) -> Option<usize> {
+    pub(super) fn top_node_idx(&self, top_col: usize) -> Option<usize> {
         self.nodes[self.root].children.get(top_col).copied()
     }
 

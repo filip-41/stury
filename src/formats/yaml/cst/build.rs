@@ -6,14 +6,14 @@
 use alloc::{format, string::String, vec, vec::Vec};
 
 use super::scalar::{
-    QuotingPolicy, ScalarFmtCtx, YamlScalarStyle as YSS, for_each_block_line, format_yaml_f64,
-    format_yaml_string_ctx, parse_block_scalar_header,
+    QuotingPolicy, ScalarFmtCtx, YamlScalarStyle as YSS, detect_block_indent,
+    format_yaml_string_ctx, parse_block_scalar_header, write_yaml_f64_bytes,
 };
 use super::{
-    YamlCstAdapter, block_indent_col, count_leading_spaces, flow_item_trivia, has_nl_byte,
-    is_block_container, is_flow_container, is_hws, is_nl, is_node_missing_nl, node_anchor_token,
-    node_base_indent_col, node_tag_token, pack_container_meta, root_value_node,
-    scalar_payload_token, spaces_trivia, synth_mapping_entry,
+    YamlCstAdapter, block_indent_col, flow_item_trivia, has_nl_byte, is_block_container,
+    is_flow_container, is_hws, is_nl, is_node_missing_nl, node_anchor_token, node_base_indent_col,
+    node_tag_token, pack_container_meta, root_value_node, scalar_payload_token, spaces_trivia,
+    synth_mapping_entry,
 };
 use crate::model::cst::driver::{InsertSpec as IS, ValueSpec as VS};
 use crate::model::cst::editor::BatchEditor as Ed;
@@ -154,7 +154,11 @@ pub(super) fn format_scalar_value(
             0,
             format_int_with_radix(*v, existing_bytes, false, true),
         )),
-        VS::Float(v) => Ok((TK::NUMBER, 0, format_yaml_f64(*v))),
+        VS::Float(v) => {
+            let mut buf = Vec::with_capacity(24);
+            write_yaml_f64_bytes(*v, &mut buf);
+            Ok((TK::NUMBER, 0, buf))
+        }
         VS::String(s) => Ok(format_yaml_string_ctx(s, preferred, false, ctx)),
         _ => Err(EE::InvalidTarget),
     }
@@ -167,16 +171,10 @@ fn raw_block_scalar_content_indent(raw: &[u8], default_step: usize) -> usize {
     if let Some(m) = hdr.explicit_indent {
         return m;
     }
-    let mut found = default_step;
-    for_each_block_line(&raw[hdr.body_start..], |line| {
-        let sp = count_leading_spaces(line);
-        if sp < line.len() {
-            found = sp;
-            return false;
-        }
-        true
-    });
-    found
+    detect_block_indent(&raw[hdr.body_start..])
+        .ok()
+        .flatten()
+        .unwrap_or(default_step)
 }
 
 pub(super) fn is_block_scalar_node(tree: &CstTree, nid: NodeId) -> bool {

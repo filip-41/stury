@@ -66,7 +66,7 @@ Defines effect traits with no implicit global runtime:
 
 - **Execution and cancellation:** `Executor` (`InlineExecutor`, `ThreadPoolExecutor` where `parallelism()` includes the calling thread) and `CancelToken` (`NeverCancel`, `AtomicCancelToken`).
 - **I/O and storage:** `ByteRead`, `ByteWrite`, `ReadAt`, `WriteAt`, `SliceReadAt`, `OwnedReadAt`, `SpillIo` (`MemSpillIo`, `TempSpillIo`), and `StoreVfs` / `StoreFile` / `StoreLock` (`OsStoreVfs` under `std`).
-- **Time and determinism:** `Clock` (`NoopClock`, `MonotonicClock`, `SystemClock`) and `Rng` (`SplitMix64`).
+- **Time and determinism:** `Clock` (`NoopClock`, `SystemClock`) and `Rng` (`SplitMix64`).
 
 ### 3. Data model (`src/model`)
 

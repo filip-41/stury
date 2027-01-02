@@ -2,7 +2,7 @@
 
 use stury::formats::logfmt::{
     LogfmtMode, LogfmtOptions, inspect_logfmt, is_clf_line, parse_logfmt_tape,
-    stream_logfmt_zero_dom, stream_logfmt_zero_dom_with_bom, validate_logfmt_with_bom,
+    stream_logfmt_zero_dom, validate_logfmt,
 };
 use stury::model::format::Duplicates;
 use stury::model::{DemandSink, NodeKind, NodeRole, ParseErrorKind, SinkAction};
@@ -221,11 +221,28 @@ fn clf_requires_horizontal_whitespace_separators() {
 #[test]
 fn strip_bom_only_at_offset_zero() {
     let bom_line = b"\xEF\xBB\xBFa=1 b=2\n";
-    assert!(validate_logfmt_with_bom(bom_line, LogfmtOptions::default(), true).is_ok());
+    assert!(
+        validate_logfmt(
+            bom_line,
+            stury::formats::logfmt::LogfmtOptions {
+                strip_bom: true,
+                ..(LogfmtOptions::default())
+            }
+        )
+        .is_ok()
+    );
 
     // When `strip_bom = false` (chunk 1+), the BOM bytes are kept as part of the key.
     let mut grab = RecordSink::new(bom_line);
-    stream_logfmt_zero_dom_with_bom(bom_line, LogfmtOptions::default(), false, &mut grab).unwrap();
+    stream_logfmt_zero_dom(
+        bom_line,
+        stury::formats::logfmt::LogfmtOptions {
+            strip_bom: false,
+            ..(LogfmtOptions::default())
+        },
+        &mut grab,
+    )
+    .unwrap();
     assert_eq!(grab.records[0][0].0, b"\xEF\xBB\xBFa");
 }
 
@@ -248,7 +265,15 @@ fn stream_zero_dom_with_bom_false_preserves_bom_comment_key_and_sniff() {
     // With `strip_bom = false`, sniffing must NOT strip the BOM (so line 1 stays logfmt,
     // not a `#` comment) and the emitted first key preserves `\u{FEFF}#k`.
     let mut no_strip = RecordSink::new(input);
-    stream_logfmt_zero_dom_with_bom(input, LogfmtOptions::default(), false, &mut no_strip).unwrap();
+    stream_logfmt_zero_dom(
+        input,
+        stury::formats::logfmt::LogfmtOptions {
+            strip_bom: false,
+            ..(LogfmtOptions::default())
+        },
+        &mut no_strip,
+    )
+    .unwrap();
     assert_eq!(no_strip.records.len(), 2);
     assert_eq!(
         no_strip.records[0],
@@ -259,8 +284,15 @@ fn stream_zero_dom_with_bom_false_preserves_bom_comment_key_and_sniff() {
     // Contrast: with `strip_bom = true`, the BOM is stripped, `#k=v` is treated as a comment,
     // and only the CLF record is emitted.
     let mut with_strip = RecordSink::new(input);
-    stream_logfmt_zero_dom_with_bom(input, LogfmtOptions::default(), true, &mut with_strip)
-        .unwrap();
+    stream_logfmt_zero_dom(
+        input,
+        stury::formats::logfmt::LogfmtOptions {
+            strip_bom: true,
+            ..(LogfmtOptions::default())
+        },
+        &mut with_strip,
+    )
+    .unwrap();
     assert_eq!(with_strip.records.len(), 1);
     assert_eq!(with_strip.records[0][0].0, b"host");
 }
@@ -318,24 +350,22 @@ fn cli_logfmt_and_clf_end_to_end() {
             "10.0.0.2 - - [10/Oct/2000:13:55:37 -0700] \"POST /b HTTP/1.1\" 404 50 \"https://ex.com\" \"curl/8\"\n",
         ),
     );
-    for flag in ["clf", "combined-log", "access-log", "logfmt:clf"] {
-        cli_ok_contains(
-            &[
-                "--from",
-                flag,
-                "--sql",
-                "SELECT method, status FROM input WHERE status >= 400",
-                &clf_s,
-            ],
-            None,
-            &["POST", "404"],
-        );
-    }
+    cli_ok_contains(
+        &[
+            "--from",
+            "logfmt:clf",
+            "--sql",
+            "SELECT method, status FROM _ WHERE status >= 400",
+            &clf_s,
+        ],
+        None,
+        &["POST", "404"],
+    );
 
-    cli_err(&["validate", "--from", "clf", &log_s], None);
+    cli_err(&["validate", "--from", "logfmt:clf", &log_s], None);
     cli_ok(&["fmt", "--from", "logfmt", "--to", "json", &log_s], None);
     cli_ok_contains(
-        &["inspect", "--from", "clf", &clf_s],
+        &["inspect", "--from", "logfmt:clf", &clf_s],
         None,
         &["\"dialect\": \"clf\"", "\"clf_records\": 2"],
     );
@@ -438,17 +468,18 @@ fn funnel_skip_ws_does_not_skip_past_bare_cr_anomaly() {
     {
         use crate::common::mocks::SliceReadAt as SliceRa;
         use std::sync::Arc;
-        use stury::formats::logfmt::{LogfmtProjectedReader, read_logfmt_table_batches_parallel};
+        use stury::formats::logfmt::{LogfmtProjectedReader, read_logfmt_table_batches};
         use stury::host::{InlineExecutor, NeverCancel, ReadAt};
         use stury::model::columnar::{LogicalType, OwnedBatch};
 
         for (label, data) in [("leading-cr", &c2), ("mid-cr", &c3)] {
             assert!(
-                read_logfmt_table_batches_parallel(
+                read_logfmt_table_batches(
                     data,
                     LogfmtOptions::default(),
+                    None,
                     &InlineExecutor,
-                    &NeverCancel,
+                    &NeverCancel
                 )
                 .is_err(),
                 "table decode must reject {label}"
@@ -471,11 +502,12 @@ fn funnel_skip_ws_does_not_skip_past_bare_cr_anomaly() {
         }
 
         assert!(
-            read_logfmt_table_batches_parallel(
+            read_logfmt_table_batches(
                 &c1,
                 LogfmtOptions::default(),
+                None,
                 &InlineExecutor,
-                &NeverCancel,
+                &NeverCancel
             )
             .is_ok(),
             "table decode must match line parser on trailing CR at EOF"
@@ -532,7 +564,7 @@ fn funnel_lexer_rejects_anomalies_at_byte_140_across_all_paths() {
             data.extend_from_slice(b" z=ok\n");
 
             assert!(
-                validate_logfmt(&data).is_err(),
+                validate_logfmt(&data, stury::formats::logfmt::LogfmtOptions::default()).is_err(),
                 "validate_logfmt must reject {label} ({dup:?})"
             );
             let mut sink = NoopDemandSink::new();
@@ -541,7 +573,14 @@ fn funnel_lexer_rejects_anomalies_at_byte_140_across_all_paths() {
                 "stream_logfmt_zero_dom must reject {label} ({dup:?})"
             );
             assert!(
-                read_logfmt_table_batches(&data, opts, &NeverCancel).is_err(),
+                read_logfmt_table_batches(
+                    &data,
+                    opts,
+                    None,
+                    &stury::host::InlineExecutor,
+                    &NeverCancel
+                )
+                .is_err(),
                 "read_logfmt_table_batches must reject {label} ({dup:?})"
             );
 
@@ -890,7 +929,14 @@ fn funnel_next_pair_fast_64_byte_window_boundaries() {
                     vec![ScalarValue::Utf8("hello".into()), ScalarValue::Int64(7)],
                 ),
             ] {
-                let t = read_logfmt_table_batches(input, opts, &NeverCancel).unwrap();
+                let t = read_logfmt_table_batches(
+                    input,
+                    opts,
+                    None,
+                    &stury::host::InlineExecutor,
+                    &NeverCancel,
+                )
+                .unwrap();
                 assert_eq!(t.names, exp_names, "{label} ({dup:?}) names");
                 for (ci, want) in exp_vals.iter().enumerate() {
                     assert_eq!(
@@ -901,8 +947,14 @@ fn funnel_next_pair_fast_64_byte_window_boundaries() {
                 }
             }
             for (label, input, _, exp_off) in bad_cases {
-                let err = read_logfmt_table_batches(input, opts, &NeverCancel)
-                    .expect_err(&format!("table {label} ({dup:?}) must fail"));
+                let err = read_logfmt_table_batches(
+                    input,
+                    opts,
+                    None,
+                    &stury::host::InlineExecutor,
+                    &NeverCancel,
+                )
+                .expect_err(&format!("table {label} ({dup:?}) must fail"));
                 assert_eq!(
                     (err.kind, err.offset),
                     (SourceErrorKind::Corrupt, Some(exp_off)),

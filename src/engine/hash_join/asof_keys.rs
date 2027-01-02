@@ -277,6 +277,11 @@ pub(crate) fn try_for_each_mask_row<E>(
     Ok(())
 }
 
+#[inline(always)]
+fn variant_sv_is_null(sv: crate::model::columnar::StringView) -> bool {
+    sv.is_empty() || sv.inline_bytes() == Some(&[0x00])
+}
+
 /// Returns `(is_null_or_absent, is_absent)` for physical row `row`, recursively unwrapping
 /// [`ColumnData::Dictionary`] so NULL/Absent entries stored in `values` are honored.
 #[inline]
@@ -286,11 +291,7 @@ pub(crate) fn col_row_null_absent(col: &ColumnVector<'_>, row: usize) -> (bool, 
     }
     match &col.data {
         ColumnData::Dictionary { keys, values } => col_row_null_absent(values, keys.get(row)),
-        ColumnData::Variant(vc) => {
-            let sv = vc.values[row];
-            let is_null = sv.is_empty() || sv.inline_bytes() == Some(&[0x00]);
-            (is_null, false)
-        }
+        ColumnData::Variant(vc) => (variant_sv_is_null(vc.values[row]), false),
         _ => (false, false),
     }
 }
@@ -332,10 +333,7 @@ fn and_col_non_null(mask: &mut [u64; 32], col: &ColumnVector<'_>, raw_len: usize
             mask_retain_rows(mask, raw_len, |r| !col_row_is_null(values, keys.get(r)));
         }
         ColumnData::Variant(vc) => {
-            mask_retain_rows(mask, raw_len, |r| {
-                let sv = vc.values[r];
-                !sv.is_empty() && sv.inline_bytes() != Some(&[0x00])
-            });
+            mask_retain_rows(mask, raw_len, |r| !variant_sv_is_null(vc.values[r]));
         }
         _ => {}
     }
@@ -365,11 +363,12 @@ fn and_col_non_null_non_nan(mask: &mut [u64; 32], col: &ColumnVector<'_>, raw_le
             });
         }
         ColumnData::Variant(vc) => {
-            mask_retain_rows(
-                mask,
-                raw_len,
-                |r| !matches!(vc.slice_row_scalar(r), ScalarValue::Float64(f) if f.is_nan()),
-            );
+            mask_retain_rows(mask, raw_len, |r| {
+                !matches!(
+                    vc.value_ref(r),
+                    Some(crate::model::columnar::VariantRef::Float64(f)) if f.is_nan()
+                )
+            });
         }
         _ => {}
     }
@@ -448,12 +447,12 @@ pub(crate) fn push_disqualified_left_rows(
 
 #[inline(always)]
 pub(crate) const fn encode_i64(v: i64) -> u64 {
-    (v as u64) ^ (1u64 << 63)
+    crate::model::num::i64_to_sortable_u64(v)
 }
 
 #[inline(always)]
 const fn encode_i32_to_u32(v: i32) -> u32 {
-    (v as u32) ^ (1u32 << 31)
+    crate::model::columnar::hash::i32_to_sortable_u32(v)
 }
 
 #[inline(always)]
@@ -472,35 +471,35 @@ const fn decode_i128(enc: u128) -> i128 {
 /// - Strictly preserves `-inf < -x < 0.0 < +x < +inf` in unsigned `u64` order.
 #[inline(always)]
 pub(crate) const fn encode_f64_non_nan(f: f64) -> Option<u64> {
-    let bits = f.to_bits();
-    let mag = bits & 0x7FFF_FFFF_FFFF_FFFF;
-    if mag > 0x7FF0_0000_0000_0000 {
-        return None;
-    }
-    let norm = if mag == 0 { 0u64 } else { bits };
-    let mask = (0u64.wrapping_sub(norm >> 63)) | (1u64 << 63);
-    Some(norm ^ mask)
+    let enc = crate::model::num::f64_to_minmax_u64(f);
+    if enc == u64::MAX { None } else { Some(enc) }
 }
 
 /// Canonical `f64 -> u64` encoding for equality keys (mapping `-0.0 == +0.0` and all `NaN`s to
 /// `u64::MAX`).
 #[inline(always)]
 const fn encode_f64_eq_u64(f: f64) -> u64 {
-    match encode_f64_non_nan(f) {
-        Some(v) => v,
-        None => u64::MAX,
-    }
+    crate::model::num::f64_to_minmax_u64(f)
 }
 
 /// Exact inverse of [`encode_f64_non_nan`].
 #[inline(always)]
 pub(crate) const fn decode_f64(enc: u64) -> f64 {
-    let mask = if (enc >> 63) != 0 {
-        1u64 << 63
+    crate::model::columnar::hash::sortable_u64_to_f64(enc)
+}
+
+#[inline]
+fn clamp_f64_to_i128(v: f64) -> i128 {
+    // `-2^63 = -9223372036854775808.0` and `+2^63 = 9223372036854775808.0` are exact in binary64.
+    const MIN_I64_F64: f64 = -9_223_372_036_854_775_808.0;
+    const MAX_I64_PLUS1_F64: f64 = 9_223_372_036_854_775_808.0;
+    if v < MIN_I64_F64 {
+        i128::from(i64::MIN) - 1
+    } else if v >= MAX_I64_PLUS1_F64 {
+        i128::from(i64::MAX) + 1
     } else {
-        u64::MAX
-    };
-    f64::from_bits(enc ^ mask)
+        v as i128
+    }
 }
 
 /// Projects a non-`NaN` `f64` into `i128` via exact `floor(f)` without `> 2^53` rounding loss.
@@ -508,16 +507,7 @@ pub(crate) const fn decode_f64(enc: u64) -> f64 {
 /// `i64::MAX as i128 + 1`.
 #[inline]
 pub(crate) fn project_f64_floor_i128(f: f64) -> i128 {
-    // `-2^63 = -9223372036854775808.0` and `+2^63 = 9223372036854775808.0` are exact in binary64.
-    const MIN_I64_F64: f64 = -9_223_372_036_854_775_808.0;
-    const MAX_I64_PLUS1_F64: f64 = 9_223_372_036_854_775_808.0;
-    if f < MIN_I64_F64 {
-        i128::from(i64::MIN) - 1
-    } else if f >= MAX_I64_PLUS1_F64 {
-        i128::from(i64::MAX) + 1
-    } else {
-        libm::floor(f) as i128
-    }
+    clamp_f64_to_i128(libm::floor(f))
 }
 
 /// Projects a non-`NaN` `f64` into `i128` via exact `ceil(f)` without `> 2^53` rounding loss.
@@ -525,16 +515,7 @@ pub(crate) fn project_f64_floor_i128(f: f64) -> i128 {
 /// to `i64::MAX as i128 + 1`.
 #[inline]
 pub(crate) fn project_f64_ceil_i128(f: f64) -> i128 {
-    const MIN_I64_F64: f64 = -9_223_372_036_854_775_808.0;
-    const MAX_I64_F64_LIM: f64 = 9_223_372_036_854_775_808.0;
-    let c = libm::ceil(f);
-    if c < MIN_I64_F64 {
-        i128::from(i64::MIN) - 1
-    } else if c >= MAX_I64_F64_LIM {
-        i128::from(i64::MAX) + 1
-    } else {
-        c as i128
-    }
+    clamp_f64_to_i128(libm::ceil(f))
 }
 
 /// Builds an 8-byte order-preserving big-endian prefix for UTF-8 strings (for `AsOfGenericEntry24`).
@@ -1524,6 +1505,16 @@ fn exact_scalar_diff_le(hi: ExactScalar, lo: ExactScalar, tol: Option<ExactNum>)
     }
 }
 
+/// Knuth's error-free `TwoDiff` returning `(s, e)` with exact `h - l == s + e`.
+#[inline(always)]
+fn two_diff(h: f64, l: f64) -> (f64, f64) {
+    let s = h - l;
+    let bb = s - h;
+    let aa = s - bb;
+    let e = (h - aa) - (l + bb);
+    (s, e)
+}
+
 /// Exact real-number test `h - l <= max_diff` for `f64` keys and non-negative `f64` tolerance
 /// using Knuth's error-free `TwoDiff` on rounded ties (falling back to [`exact_diff_le`] near
 /// `f64::MAX` to prevent overflow or subnormal scaling loss).
@@ -1556,12 +1547,7 @@ fn f64_minus_f64_le_f64(h: f64, l: f64, max_diff: f64) -> bool {
         return false;
     }
     if libm::fabs(h).max(libm::fabs(l)) <= 1e300 {
-        // Knuth TwoDiff (`h - l == s + e` exact; no overflow since `|h|, |l| <= 1e300`, and
-        // underflow-exact in IEEE-754 binary64).
-        let bb = s - h;
-        let aa = s - bb;
-        let e = (h - aa) - (l + bb);
-        return e <= 0.0;
+        return two_diff(h, l).1 <= 0.0;
     }
     exact_diff_le(
         ExactNum::from_finite_f64(h),
@@ -1737,11 +1723,9 @@ fn f64_minus_f64_le_i128(h: f64, l: f64, max_diff: i128) -> bool {
     if s < 0.5 {
         return true;
     }
-    // Knuth TwoSum on `(h, -l)`: exact `h - l == s + e` with no overflow (`|h|, |l| < 2^181`
+    // Knuth TwoDiff on `(h, l)`: exact `h - l == s + e` with no overflow (`|h|, |l| < 2^181`
     // whenever `h > l` and `s < 2^128`) and exact underflow immunity in IEEE-754 binary64.
-    let bb = s - h;
-    let aa = s - bb;
-    let e = (h - aa) - (l + bb);
+    let (_, e) = two_diff(h, l);
     if s >= TWO_POW_52 {
         let s_u = s as u128;
         let m_u = max_diff as u128;
@@ -2211,19 +2195,6 @@ impl PairSink for Vec<(PackedRowRef, PackedRowRef)> {
     }
 }
 
-pub(crate) struct SplitPairSink<'a> {
-    pub l: &'a mut Vec<PackedRowRef>,
-    pub r: &'a mut Vec<PackedRowRef>,
-}
-
-impl PairSink for SplitPairSink<'_> {
-    #[inline(always)]
-    fn push_pair(&mut self, l: PackedRowRef, r: PackedRowRef) {
-        self.l.push(l);
-        self.r.push(r);
-    }
-}
-
 /// Shared interface for hashed entries supporting 96-bit `aux_tag` collision resolution.
 pub(crate) trait HasHashKey: Copy {
     fn hash_key(&self) -> u64;
@@ -2409,9 +2380,27 @@ where
         } else {
             let l_subs = exact_subgroups(l_grp, l_arena, &spec.left_keys, &spec.null_eq, cmp_mode);
             let r_subs = exact_subgroups(r_grp, r_arena, &spec.right_keys, &spec.null_eq, cmp_mode);
+            let mut r_sub_i = 0usize;
             for (ls, le) in l_subs {
                 let l_rep = &l_grp[ls];
-                if let Some(&(rs, re)) = r_subs.iter().find(|&&(rs, _)| {
+                while r_sub_i < r_subs.len() {
+                    let (rs, _) = r_subs[r_sub_i];
+                    if cmp_eq_rows_across(
+                        l_arena,
+                        l_rep.row_ref(),
+                        &spec.left_keys,
+                        r_arena,
+                        r_grp[rs].row_ref(),
+                        &spec.right_keys,
+                        cmp_mode,
+                    ) == Ordering::Greater
+                    {
+                        r_sub_i += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let matched = r_subs.get(r_sub_i).copied().filter(|&(rs, _)| {
                     let r_rep = &r_grp[rs];
                     l_rep.aux_tag() == r_rep.aux_tag()
                         && eq_rows_exact(
@@ -2424,11 +2413,8 @@ where
                             &spec.null_eq,
                             cmp_mode,
                         )
-                }) {
-                    on_group(&l_grp[ls..le], Some(&r_grp[rs..re]))?;
-                } else {
-                    on_group(&l_grp[ls..le], None)?;
-                }
+                });
+                on_group(&l_grp[ls..le], matched.map(|(rs, re)| &r_grp[rs..re]))?;
             }
         }
         ri = r_end;
@@ -2491,19 +2477,41 @@ pub(crate) fn build_left_residual_gate(
         let mut mask = [0u64; 32];
         if !b.is_empty() {
             let flags = super::super::filter::eval_expr_arena(b, expr_arena, *rid, spec.dialect)?;
-            match &b.sel {
-                None => {
-                    for p in 0..b.raw_len {
-                        if matches!(flags.slice_row_scalar(p), ScalarValue::Bool(true)) {
-                            mask[p >> 6] |= 1u64 << (p & 63);
+            if let ColumnData::FlatBool(v) = &flags.data
+                && flags.is_fast_all_valid()
+            {
+                match &b.sel {
+                    None => {
+                        for (p, &bval) in v[..b.raw_len].iter().enumerate() {
+                            if bval != 0 {
+                                mask[p >> 6] |= 1u64 << (p & 63);
+                            }
+                        }
+                    }
+                    Some(sel) => {
+                        for (&bval, &p) in v.iter().zip(sel.iter()) {
+                            if bval != 0 {
+                                let pi = p as usize;
+                                mask[pi >> 6] |= 1u64 << (pi & 63);
+                            }
                         }
                     }
                 }
-                Some(sel) => {
-                    for (li, &p) in sel.iter().enumerate() {
-                        if matches!(flags.slice_row_scalar(li), ScalarValue::Bool(true)) {
-                            let pi = p as usize;
-                            mask[pi >> 6] |= 1u64 << (pi & 63);
+            } else {
+                match &b.sel {
+                    None => {
+                        for p in 0..b.raw_len {
+                            if matches!(flags.slice_row_scalar(p), ScalarValue::Bool(true)) {
+                                mask[p >> 6] |= 1u64 << (p & 63);
+                            }
+                        }
+                    }
+                    Some(sel) => {
+                        for (li, &p) in sel.iter().enumerate() {
+                            if matches!(flags.slice_row_scalar(li), ScalarValue::Bool(true)) {
+                                let pi = p as usize;
+                                mask[pi >> 6] |= 1u64 << (pi & 63);
+                            }
                         }
                     }
                 }

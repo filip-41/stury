@@ -7,8 +7,7 @@ use crate::common::cst::{
     k, make_xml_doctype_tree, member, open, p, verify_opts, vraw, vstr,
 };
 use stury::formats::xml::cst::{
-    MAX_XML_DEPTH, convert_xml_to_json, parse_xml_cst, parse_xml_cst_with_depth, project_xml_tape,
-    xml_tape_to_json_bytes,
+    MAX_XML_DEPTH, convert_xml_to_json, parse_xml_cst, project_xml_tape, xml_tape_to_json_bytes,
 };
 use stury::model::cst::{
     CstLimitError, CstTree, FormatId, SourceBuf, SourceEncoding, TapeProvenance, TokenKind,
@@ -16,14 +15,17 @@ use stury::model::cst::{
 };
 use stury::model::facts::{FactKind, FactMask};
 use stury::model::{NodeKind, NodeRole, TreeTape, node_flags as tape_flags};
-use stury::ops::edit::path::is_node_reachable_from_root;
 use stury::ops::edit::{
     BatchEditOp, EditError, EditSession, EditStep, EditTarget, FactEdit, FactSelector, InsertSpec,
     Position, ValueSpec,
 };
 
 fn xml_tree(raw: impl AsRef<[u8]>) -> CstTree {
-    parse_xml_cst(SourceBuf::from_utf8(raw.as_ref().to_vec()).unwrap()).unwrap()
+    parse_xml_cst(
+        SourceBuf::from_utf8(raw.as_ref().to_vec()).unwrap(),
+        stury::formats::xml::MAX_XML_DEPTH,
+    )
+    .unwrap()
 }
 
 fn open_xml(src: impl AsRef<[u8]>) -> EditSession {
@@ -294,7 +296,11 @@ fn security_and_w3c_xml_well_formedness_rejections() {
         ),
     ] {
         assert_eq!(
-            parse_xml_cst(SourceBuf::from_utf8(src.as_bytes().to_vec()).unwrap()).err(),
+            parse_xml_cst(
+                SourceBuf::from_utf8(src.as_bytes().to_vec()).unwrap(),
+                stury::formats::xml::MAX_XML_DEPTH
+            )
+            .err(),
             Some(EditError::SyntaxError),
             "case `{name}` should fail with SyntaxError"
         );
@@ -312,8 +318,11 @@ fn security_and_w3c_xml_well_formedness_rejections() {
     let tree_256 = xml_tree(make_nested(MAX_XML_DEPTH));
     assert!(!project_xml_tape(&tree_256).unwrap().0.nodes().is_empty());
     assert_eq!(
-        parse_xml_cst(SourceBuf::from_utf8(make_nested(MAX_XML_DEPTH + 1).into_bytes()).unwrap())
-            .err(),
+        parse_xml_cst(
+            SourceBuf::from_utf8(make_nested(MAX_XML_DEPTH + 1).into_bytes()).unwrap(),
+            stury::formats::xml::MAX_XML_DEPTH
+        )
+        .err(),
         Some(EditError::Limit(CstLimitError::NodeLimitExceeded))
     );
 }
@@ -370,7 +379,11 @@ fn w3c_namespaces_1_0_rules_and_defaulting_asymmetry() {
         ),
     ] {
         assert_eq!(
-            parse_xml_cst(SourceBuf::from_utf8(src.as_bytes().to_vec()).unwrap()).err(),
+            parse_xml_cst(
+                SourceBuf::from_utf8(src.as_bytes().to_vec()).unwrap(),
+                stury::formats::xml::MAX_XML_DEPTH
+            )
+            .err(),
             Some(EditError::SyntaxError),
             "NS case `{name}` should fail"
         );
@@ -603,10 +616,11 @@ fn set_insert_delete_rename_replace_raw_and_hoisted_comments() {
     // Chained deletes with PreserveDetached hoist `<!-- detached -->` onto `<keep>`.
     let drop1_cid = sess.resolve(p(&[k("root"), k("drop1")])).unwrap();
     sess.delete(EditTarget::Node(drop1_cid)).unwrap();
-    assert!(!is_node_reachable_from_root(
-        sess.tree(),
-        drop1_cid.as_node().unwrap()
-    ));
+    assert!(
+        !sess
+            .tree()
+            .is_node_reachable_from_root(drop1_cid.as_node().unwrap())
+    );
     assert_eq!(
         sess.set(EditTarget::Node(drop1_cid), vstr("nope")),
         Err(EditError::NotFound)
@@ -1390,8 +1404,7 @@ fn iterative_xml_projection_and_json_handles_400_deep_nesting() {
         "<n>".repeat(depth - 1),
         "</n>".repeat(depth - 1)
     );
-    let tree =
-        parse_xml_cst_with_depth(SourceBuf::from_utf8(xml.into_bytes()).unwrap(), depth).unwrap();
+    let tree = parse_xml_cst(SourceBuf::from_utf8(xml.into_bytes()).unwrap(), depth).unwrap();
     let (tape, _, prov) = project_xml_tape(&tree).unwrap();
     assert_eq!(tape.nodes().len(), prov.len());
     assert_eq!(tape.nodes()[0].kind(), Some(NodeKind::Document));
@@ -1458,7 +1471,7 @@ fn xml_tape_packed_metadata_first_content_ws_only_and_ns_scope_table() {
     assert_eq!(tape.nodes()[plain_txt_idx].kind(), Some(NodeKind::Text));
     assert!(!tape.nodes()[plain_txt_idx].is_ws_only());
 
-    let scopes = tape.ns_scopes().expect("NsScopeTable attached");
+    let scopes = tape.ns_scopes().expect("NamespaceTable attached");
     assert_eq!(
         scopes.uri_bytes(scopes.resolve_in_scope(html_idx as u32, b"").unwrap()),
         Some(b"http://www.w3.org/1999/xhtml".as_slice())
@@ -1635,7 +1648,7 @@ fn xml_decl_directive_token_excludes_trailing_trivia_and_roundtrips_dirty() {
 
 #[test]
 fn xml_preserves_whitespace_between_adjacent_cdata_in_tape_and_cst() {
-    use stury::formats::xml::parse_xml_to_tape;
+    use stury::formats::xml::parse_xml_tape;
 
     let extract_texts = |tape: &TreeTape<'_>| -> Vec<String> {
         tape.nodes()
@@ -1666,7 +1679,8 @@ fn xml_preserves_whitespace_between_adjacent_cdata_in_tape_and_cst() {
         ),
         (b"<root>\n  <a/>\n</root>", &[]),
     ] {
-        let (direct_tape, _) = parse_xml_to_tape(xml).unwrap();
+        let (direct_tape, _) =
+            parse_xml_tape(xml, &stury::formats::xml::XmlReadOptions::default()).unwrap();
         let tree = xml_tree(xml);
         assert_eq!(tree.render(), xml, "CST lossless render failed");
         let (cst_tape, _, _) = project_xml_tape(&tree).unwrap();

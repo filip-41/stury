@@ -1,6 +1,6 @@
 use super::*;
 use crate::host::{NeverCancel, NoopClock};
-use crate::ir::ScanSourceId;
+use crate::ir::{JqBinOp, ScanSourceId};
 use crate::lang::sql::TableSchema;
 
 fn col_i64(xs: Vec<i64>) -> ColumnVector<'static> {
@@ -140,7 +140,7 @@ fn pure_jq_vm_and_union_distinct_and_scan_limit_stream_in_dag() {
         vec![
             Instr::new(Op::LoadInput, 0),
             Instr::new(Op::PushConst, 0),
-            Instr::new(Op::Add, 0),
+            Instr::with_flags(Op::BinOp, JqBinOp::Add as u8, 0, 0),
             Instr::new(Op::Ret, 0),
         ],
         vec![ScalarValue::Int64(1)],
@@ -168,7 +168,7 @@ fn pure_jq_vm_and_union_distinct_and_scan_limit_stream_in_dag() {
         vec!["id".into(), "v_plus_1".into()],
     );
     plan.set_root(vm);
-    assert!(can_lower_to_dag(&plan, vm));
+    assert!(compute_dag_eligibility(&plan, vm).0);
     let qplan = mk_plan(plan, &["id", "v_plus_1"], vec![LogicalType::Int64; 2]);
     let out = execute_plan(&eng, &qplan, &InlineExecutor, &NeverCancel, &NoopClock).unwrap();
     assert_eq!(out.row_count(), 3);
@@ -268,10 +268,13 @@ fn missing_param_multi_df_and_delim_join_dag() {
             "SELECT f.v FROM f WHERE f.v > (SELECT AVG(f2.v) FROM f f2 WHERE f2.k1 = f.k1)",
         )
         .unwrap();
-    assert!(can_lower_to_dag(
-        &corr_plan.optimized.plan,
-        corr_plan.optimized.plan.root().unwrap()
-    ));
+    assert!(
+        compute_dag_eligibility(
+            &corr_plan.optimized.plan,
+            corr_plan.optimized.plan.root().unwrap()
+        )
+        .0
+    );
     assert_eq!(
         eng.execute(&corr_plan, &InlineExecutor, &NeverCancel, &NoopClock)
             .unwrap()
@@ -658,7 +661,7 @@ fn parquet_dict_string_join_groupby_left_right_count_star_parity() {
     let (rg_rows, total_fact) = (n_depts * 3, n_depts * 6);
     let write_pq = |names: &[&str], tys: &[LogicalType], batches: &[OwnedBatch], rgr: usize| {
         let mut out = Vec::new();
-        let mut w = ParquetBatchWriter::with_options(ParquetWriteOptions {
+        let mut w = ParquetBatchWriter::new(ParquetWriteOptions {
             compression: CompressionCodec::Uncompressed,
             row_group_rows: rgr,
             dictionary_encoding: true,

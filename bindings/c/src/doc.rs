@@ -1,26 +1,24 @@
-//! Sound self-owning parsed document (`stury_doc_t`) and versioned opaque cursor (`StuCursorV1`).
+//! Sound self-owning parsed document (`stury_doc_t`) and opaque cursor (`stury_cursor_t`).
 
 use std::ffi::c_char;
-use std::mem::{ManuallyDrop, size_of};
+use std::mem::ManuallyDrop;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use stury::formats::dispatch::{ReadOptions, parse_json_stream_tape, with_doc_tape};
 use stury::host::{InlineExecutor, NeverCancel};
-use stury::model::columnar::{ColumnVector, LogicalType, OwnedBatch, TimezoneTable};
+use stury::model::columnar::{LogicalType, OwnedBatch};
 use stury::model::typed_model::{TapeBuilder, copy_tape_into};
 use stury::model::{Node, NodeKind, NodeRole, SourceError, TreeTape, node_flags};
 use stury::ops::query::{BatchTableSource, TableSource};
 use stury::{CapFlags, FormatId, WriteOptions};
 
-use crate::arrow::export::export_batch_with_tz;
-use crate::arrow::import::import_batch_with_tz;
 use crate::arrow::stream::stream_from_batches;
 use crate::arrow::{ArrowArray, ArrowArrayStream, ArrowSchema};
 use crate::bytes::{check_out_ptr, req_bytes, req_str, write_out};
 use crate::error::{FfiError, PoisonableHandle, STURY_ERR_SYNTAX, SturyErr};
-use crate::ops::{resolve_format, serialize_batches_to_format};
-use crate::{STURY_ABI_VERSION, ffi_free_fn, ffi_guard, impl_poisonable};
+use crate::ops::{resolve_format, serialize_arrow_to_format};
+use crate::{ffi_free_fn, ffi_guard, impl_poisonable};
 
 /// Node kind discriminant exposed by [`stury_cursor_kind`] (never exposes internal `Node` packing).
 pub type SturyNodeKind = u32;
@@ -112,13 +110,27 @@ impl OwnedTape {
             };
         }
         match fmt {
-            FormatId::Json => bytes_tape!(|s| stury::formats::json::build(s).map(|t| (t, 0))),
-            FormatId::Xml => bytes_tape!(|s| stury::formats::xml::parse_xml_to_tape(s)
-                .map(|(t, f)| (t, f.map_or(0, |x| x.mask().bits())))),
-            FormatId::Html => bytes_tape!(|s| stury::formats::html::parse_html(s)
-                .map(|(t, f)| (t, f.map_or(0, |x| x.mask().bits())))),
-            FormatId::Markdown => bytes_tape!(|s| stury::formats::markdown::parse_markdown(s)
-                .map(|(t, f)| (t, f.map_or(0, |x| x.mask().bits())))),
+            FormatId::Json => bytes_tape!(|s| stury::formats::json::build(
+                s,
+                stury::formats::json::ParseOptions::default()
+            )
+            .map(|t| (t, 0))),
+            FormatId::Xml => bytes_tape!(|s| stury::formats::xml::parse_xml_tape(
+                s,
+                &stury::formats::xml::XmlReadOptions::default()
+            )
+            .map(|(t, f)| (t, f.map_or(0, |x| x.mask().bits())))),
+            FormatId::Html => bytes_tape!(|s| stury::formats::html::parse_html(
+                s,
+                &stury::formats::html::HtmlParseOptions::default()
+            )
+            .map(|d| (d.tape, d.facts.map_or(0, |x| x.mask().bits())))),
+            FormatId::Markdown => bytes_tape!(|s| stury::formats::markdown::parse_markdown(
+                s,
+                &stury::formats::markdown::MarkdownOptions::default(),
+                &stury::host::NeverCancel
+            )
+            .map(|(t, f)| (t, f.map_or(0, |x| x.mask().bits())))),
             FormatId::Ndjson | FormatId::Rfc7464 => {
                 let tape = parse_json_stream_tape(input, fmt, &ReadOptions::default())?;
                 Ok(Self::from_owned_tape(tape, 0))
@@ -147,9 +159,17 @@ impl OwnedTape {
             other => {
                 let mut wo = WriteOptions::default();
                 wo.compact = true;
-                let json = stury::convert(input, other, FormatId::Json, &wo)?;
+                let (json, _) = stury::convert(
+                    input,
+                    other,
+                    FormatId::Json,
+                    None,
+                    &wo,
+                    &stury::host::InlineExecutor,
+                    &stury::host::NeverCancel,
+                )?;
                 Self::from_bytes(json, |s| {
-                    stury::formats::json::build(s)
+                    stury::formats::json::build(s, stury::formats::json::ParseOptions::default())
                         .map(|t| (t, 0))
                         .map_err(|e| syn(&e))
                 })
@@ -175,13 +195,8 @@ pub struct SturyDoc {
 }
 impl_poisonable!(SturyDoc);
 
-/// Opaque versioned document cursor (`StuCursorV1` / `stury_cursor_t`).
-#[repr(C)]
-pub struct StuCursorV1 {
-    /// Struct byte size (`size_of::<StuCursorV1>()`).
-    pub size: u32,
-    /// ABI version (`STURY_ABI_VERSION`).
-    pub version: u32,
+/// Opaque document cursor (`stury_cursor_t`).
+pub struct SturyCursor {
     doc: Arc<OwnedTape>,
     idx: usize,
     parent_end: usize,
@@ -190,13 +205,11 @@ pub struct StuCursorV1 {
     poisoned: AtomicBool,
 }
 
-impl_poisonable!(StuCursorV1);
+impl_poisonable!(SturyCursor);
 
-impl StuCursorV1 {
+impl SturyCursor {
     fn new(doc: Arc<OwnedTape>, idx: usize, parent_end: usize, is_object_val: bool) -> Self {
         Self {
-            size: size_of::<Self>() as u32,
-            version: STURY_ABI_VERSION,
             doc,
             idx,
             parent_end,
@@ -327,41 +340,34 @@ fn doc_to_batches(tape: &TreeTape<'_>) -> Result<DocBatches, FfiError> {
     Ok((names, types, batches))
 }
 
-macro_rules! doc_arrow_fns {
-    ($($f:ident($($a:ident: $t:ty),*) => |$d:ident| $b:expr;)*) => {$(
-        /// # Safety
-        /// `doc` and output pointers must be valid non-NULL pointers.
-        #[unsafe(no_mangle)]
-        pub unsafe extern "C" fn $f(doc: *const SturyDoc $(, $a: $t)*) -> SturyErr {
-            ffi_guard!(ref doc, |$d| { $b })
-        }
-    )*};
-}
-doc_arrow_fns! {
-    stury_doc_export_arrow(out_schema: *mut ArrowSchema, out_array: *mut ArrowArray) => |d| {
-        check_out_ptr(out_schema, "out_schema")?;
-        check_out_ptr(out_array, "out_array")?;
-        let (names, types, mut batches) = doc_to_batches(d.inner.tape())?;
-        let batch = if batches.len() == 1 { batches.pop().expect("1") } else {
-            let total: usize = batches.iter().map(OwnedBatch::len).sum();
-            let cols = types.iter().enumerate().map(|(ci, ty)| {
-                let vals: Vec<_> = batches.iter().flat_map(|b| (0..b.len()).map(|r| b.columns[ci].slice_row_typed_scalar(b.sel.as_ref().map_or(r, |s| s[r] as usize)))).collect();
-                ColumnVector::try_from_scalars(ty.clone(), &vals).ok_or_else(|| FfiError::query("failed to build Arrow col"))
-            }).collect::<Result<Vec<_>, _>>()?;
-            OwnedBatch::dense(cols, total, 0)
-        };
-        let (schema, array) = export_batch_with_tz(&names, batch, &TimezoneTable::new())?;
-        // SAFETY: `out_schema` and `out_array` validated non-NULL above.
-        unsafe { write_out(out_schema, schema, "out_schema")?; write_out(out_array, array, "out_array") }
-    };
-    stury_doc_export_arrow_stream(out_stream: *mut ArrowArrayStream) => |d| {
+/// Exports `doc` as an Apache Arrow C Stream (`ArrowArrayStream`).
+///
+/// # Safety
+/// `doc` and `out_stream` must be valid non-NULL pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn stury_doc_export_arrow_stream(
+    doc: *const SturyDoc,
+    out_stream: *mut ArrowArrayStream,
+) -> SturyErr {
+    ffi_guard!(ref doc, |d| {
         check_out_ptr(out_stream, "out_stream")?;
         let (names, types, batches) = doc_to_batches(d.inner.tape())?;
         // SAFETY: `out_stream` validated non-NULL above.
-        unsafe { write_out(out_stream, stream_from_batches(names, types, batches)?, "out_stream") }
-    };
+        unsafe {
+            write_out(
+                out_stream,
+                stream_from_batches(names, types, batches)?,
+                "out_stream",
+            )
+        }
+    })
 }
 
+/// Imports an Arrow C Data batch into a [`SturyDoc`].
+///
+/// Round-trips through compact JSON because there is currently no direct
+/// `VectorBatch -> TreeTape` builder.
+///
 /// # Safety
 /// `schema`, `array`, and `out_doc` must be valid non-NULL pointers.
 #[unsafe(no_mangle)]
@@ -375,24 +381,10 @@ pub unsafe extern "C" fn stury_doc_from_arrow(
         if schema.is_null() || array.is_null() {
             return Err(FfiError::invalid_arg("NULL schema/array"));
         }
-        let mut tz = TimezoneTable::new();
-        // SAFETY: Caller guarantees non-NULL `schema` and `array` conform to Arrow C Data spec.
-        let (names, batch) = unsafe { import_batch_with_tz(&*schema, &*array, &mut tz)? };
-        let types: Vec<_> = batch
-            .columns
-            .iter()
-            .map(|c| c.logical_type.clone())
-            .collect();
         let mut wo = WriteOptions::default();
         wo.compact = true;
-        let json = serialize_batches_to_format(
-            &names,
-            &types,
-            std::slice::from_ref(&batch),
-            FormatId::Json,
-            wo,
-            Some(tz),
-        )?;
+        // SAFETY: `schema` and `array` checked non-NULL above.
+        let json = unsafe { serialize_arrow_to_format(schema, array, FormatId::Json, wo)? };
         let doc = Box::new(SturyDoc {
             inner: Arc::new(OwnedTape::parse(&json, FormatId::Json)?),
             poisoned: AtomicBool::new(false),
@@ -402,19 +394,19 @@ pub unsafe extern "C" fn stury_doc_from_arrow(
     })
 }
 
-/// Creates a versioned [`StuCursorV1`] positioned at the root node of `doc`.
+/// Creates a [`SturyCursor`] positioned at the root node of `doc`.
 ///
 /// # Safety
 /// `doc` must be a valid `stury_doc_t` pointer; `out_cursor` must be a valid non-NULL pointer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn stury_cursor_root(
     doc: *const SturyDoc,
-    out_cursor: *mut *mut StuCursorV1,
+    out_cursor: *mut *mut SturyCursor,
 ) -> SturyErr {
     ffi_guard!(ref doc, |d| {
         check_out_ptr(out_cursor, "out_cursor")?;
         let end = d.inner.tape().nodes().len();
-        let cur = Box::new(StuCursorV1::new(Arc::clone(&d.inner), 0, end, false));
+        let cur = Box::new(SturyCursor::new(Arc::clone(&d.inner), 0, end, false));
         // SAFETY: `out_cursor` was validated non-NULL above.
         unsafe { write_out(out_cursor, Box::into_raw(cur), "out_cursor") }
     })
@@ -423,14 +415,14 @@ pub unsafe extern "C" fn stury_cursor_root(
 /// Returns the [`SturyNodeKind`] at the cursor's current node, or `STURY_KIND_INVALID` on NULL/poisoned.
 ///
 /// # Safety
-/// `cur` must be NULL or a valid live `StuCursorV1` pointer.
+/// `cur` must be NULL or a valid live `SturyCursor` pointer.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn stury_cursor_kind(cur: *const StuCursorV1) -> SturyNodeKind {
+pub unsafe extern "C" fn stury_cursor_kind(cur: *const SturyCursor) -> SturyNodeKind {
     ffi_guard!(ret: STURY_KIND_INVALID, {
         if cur.is_null() {
             return STURY_KIND_INVALID;
         }
-        // SAFETY: Caller guarantees non-NULL `cur` is a valid live `StuCursorV1`.
+        // SAFETY: Caller guarantees non-NULL `cur` is a valid live `SturyCursor`.
         let c = unsafe { &*cur };
         if c.is_poisoned() {
             return STURY_KIND_INVALID;
@@ -445,7 +437,7 @@ pub unsafe extern "C" fn stury_cursor_kind(cur: *const StuCursorV1) -> SturyNode
 /// # Safety
 /// `cur` and `out` must be valid non-NULL pointers.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn stury_cursor_bool(cur: *const StuCursorV1, out: *mut bool) -> SturyErr {
+pub unsafe extern "C" fn stury_cursor_bool(cur: *const SturyCursor, out: *mut bool) -> SturyErr {
     ffi_guard!(ref cur, |c| {
         check_out_ptr(out, "out")?;
         let node = c
@@ -466,7 +458,7 @@ pub unsafe extern "C" fn stury_cursor_bool(cur: *const StuCursorV1, out: *mut bo
 /// # Safety
 /// `cur` and `out` must be valid non-NULL pointers.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn stury_cursor_i64(cur: *const StuCursorV1, out: *mut i64) -> SturyErr {
+pub unsafe extern "C" fn stury_cursor_i64(cur: *const SturyCursor, out: *mut i64) -> SturyErr {
     ffi_guard!(ref cur, |c| {
         check_out_ptr(out, "out")?;
         let node = c
@@ -498,7 +490,7 @@ pub unsafe extern "C" fn stury_cursor_i64(cur: *const StuCursorV1, out: *mut i64
 /// # Safety
 /// `cur` and `out` must be valid non-NULL pointers.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn stury_cursor_f64(cur: *const StuCursorV1, out: *mut f64) -> SturyErr {
+pub unsafe extern "C" fn stury_cursor_f64(cur: *const SturyCursor, out: *mut f64) -> SturyErr {
     ffi_guard!(ref cur, |c| {
         check_out_ptr(out, "out")?;
         let node = c
@@ -531,7 +523,7 @@ pub unsafe extern "C" fn stury_cursor_f64(cur: *const StuCursorV1, out: *mut f64
 /// `cur`, `out_ptr`, and `out_len` must be valid non-NULL pointers.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn stury_cursor_str(
-    cur: *mut StuCursorV1,
+    cur: *mut SturyCursor,
     out_ptr: *mut *const c_char,
     out_len: *mut usize,
 ) -> SturyErr {
@@ -585,13 +577,75 @@ pub unsafe extern "C" fn stury_cursor_str(
     })
 }
 
+fn hex_nibble(b: u8) -> Option<u16> {
+    match b {
+        b'0'..=b'9' => Some(u16::from(b - b'0')),
+        b'a'..=b'f' => Some(u16::from(b - b'a' + 10)),
+        b'A'..=b'F' => Some(u16::from(b - b'A' + 10)),
+        _ => None,
+    }
+}
+
+fn hex4(s: &[u8]) -> Option<u16> {
+    let &[a, b, c, d] = s else {
+        return None;
+    };
+    Some((hex_nibble(a)? << 12) | (hex_nibble(b)? << 8) | (hex_nibble(c)? << 4) | hex_nibble(d)?)
+}
+
+/// Computes the decoded UTF-8 byte length of an RFC 8259 escaped JSON string without allocating.
+fn decoded_json_str_len(raw: &[u8]) -> Option<usize> {
+    let (mut i, mut out, len) = (0usize, 0usize, raw.len());
+    while i < len {
+        let b = raw[i];
+        if b != b'\\' {
+            out += 1;
+            i += 1;
+            continue;
+        }
+        let esc = *raw.get(i + 1)?;
+        match esc {
+            b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => {
+                out += 1;
+                i += 2;
+            }
+            b'u' => {
+                let hi = hex4(raw.get(i + 2..i + 6)?)?;
+                i += 6;
+                if hi < 0x80 {
+                    out += 1;
+                } else if hi < 0x800 {
+                    out += 2;
+                } else if (hi & 0xF800) != 0xD800 {
+                    out += 3;
+                } else if hi >= 0xDC00 {
+                    return None;
+                } else {
+                    let pair = raw.get(i..i + 6)?;
+                    if pair[0] != b'\\' || pair[1] != b'u' {
+                        return None;
+                    }
+                    let lo = hex4(&pair[2..6])?;
+                    if (lo & 0xFC00) != 0xDC00 {
+                        return None;
+                    }
+                    i += 6;
+                    out += 4;
+                }
+            }
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
 /// Returns the child count (for containers) or decoded byte length (for strings/bytes/text) at `cur`.
 ///
 /// # Safety
 /// `cur` and `out_len` must be valid non-NULL pointers.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn stury_cursor_len(
-    cur: *const StuCursorV1,
+    cur: *const SturyCursor,
     out_len: *mut usize,
 ) -> SturyErr {
     ffi_guard!(ref cur, |c| {
@@ -611,11 +665,12 @@ pub unsafe extern "C" fn stury_cursor_len(
                     .ok_or_else(|| FfiError::type_mismatch("invalid string span"))?
                     .len()
             } else {
-                let mut tmp = Vec::new();
-                match c.tape().decode_string(node, &mut tmp) {
-                    Some(Ok(())) => tmp.len(),
-                    _ => return Err(FfiError::syntax("failed to decode string")),
-                }
+                let raw = c
+                    .tape()
+                    .raw_bytes(node)
+                    .ok_or_else(|| FfiError::type_mismatch("invalid string span"))?;
+                decoded_json_str_len(raw)
+                    .ok_or_else(|| FfiError::syntax("failed to decode string"))?
             }
         } else if matches!(
             node.kind(),
@@ -644,9 +699,9 @@ pub unsafe extern "C" fn stury_cursor_len(
 /// `cur` and `out_child` must be valid non-NULL pointers.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn stury_cursor_child_at(
-    cur: *const StuCursorV1,
+    cur: *const SturyCursor,
     index: usize,
-    out_child: *mut *mut StuCursorV1,
+    out_child: *mut *mut SturyCursor,
 ) -> SturyErr {
     ffi_guard!(ref cur, |c| {
         check_out_ptr(out_child, "out_child")?;
@@ -702,7 +757,7 @@ pub unsafe extern "C" fn stury_cursor_child_at(
             _ => return Err(FfiError::type_mismatch("cursor node is not a container")),
         };
 
-        let child = Box::new(StuCursorV1::new(
+        let child = Box::new(SturyCursor::new(
             Arc::clone(&c.doc),
             child_idx,
             end,
@@ -720,10 +775,10 @@ pub unsafe extern "C" fn stury_cursor_child_at(
 /// `cur`, `key`, and `out_val` must be valid non-NULL pointers; `key` must be readable for `key_len` bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn stury_cursor_field(
-    cur: *const StuCursorV1,
+    cur: *const SturyCursor,
     key: *const c_char,
     key_len: usize,
-    out_val: *mut *mut StuCursorV1,
+    out_val: *mut *mut SturyCursor,
 ) -> SturyErr {
     ffi_guard!(ref cur, |c| {
         check_out_ptr(out_val, "out_val")?;
@@ -775,7 +830,7 @@ pub unsafe extern "C" fn stury_cursor_field(
                 String::from_utf8_lossy(target)
             ))
         })?;
-        let val_cur = Box::new(StuCursorV1::new(Arc::clone(&c.doc), val_idx, end, true));
+        let val_cur = Box::new(SturyCursor::new(Arc::clone(&c.doc), val_idx, end, true));
         // SAFETY: `out_val` was validated non-NULL above.
         unsafe { write_out(out_val, Box::into_raw(val_cur), "out_val") }
     })
@@ -789,7 +844,7 @@ pub unsafe extern "C" fn stury_cursor_field(
 /// `cur` and `out_has_next` must be valid non-NULL pointers.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn stury_cursor_next(
-    cur: *mut StuCursorV1,
+    cur: *mut SturyCursor,
     out_has_next: *mut bool,
 ) -> SturyErr {
     ffi_guard!(mut cur, |c| {
@@ -816,9 +871,9 @@ pub unsafe extern "C" fn stury_cursor_next(
 }
 
 ffi_free_fn!(
-    /// Frees a [`StuCursorV1`] handle. NULL-safe.
+    /// Frees a [`SturyCursor`] handle. NULL-safe.
     /// # Safety
     /// `ptr` must be NULL or returned by `stury_cursor_*`, freed at most once.
     stury_cursor_free,
-    StuCursorV1
+    SturyCursor
 );

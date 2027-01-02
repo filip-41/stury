@@ -323,10 +323,4 @@ pub(super) fn record_row_validity(
     }
 }
 
-#[inline]
-pub(super) fn materialize_flat_if_needed<'src>(
-    col: &ColumnVector<'src>,
-    len: usize,
-) -> ColumnVector<'src> {
-    crate::model::columnar::decoded::materialize_flat_col(col, len)
-}
+pub(super) use crate::model::columnar::decoded::materialize_flat_col as materialize_flat_if_needed;

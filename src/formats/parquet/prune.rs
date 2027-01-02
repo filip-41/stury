@@ -467,7 +467,7 @@ pub(crate) fn split_row_ranges(ranges: &[RowRange], max_rows: u64) -> Vec<Vec<Ro
 /// Standard XXH64 (`seed = 0`) defined by the Apache Parquet Bloom Filter specification.
 #[inline]
 pub(crate) fn parquet_xxh64(input: &[u8]) -> u64 {
-    crate::io::checksum::xxh64_seed0(input)
+    crate::io::checksum::xxh64(input, 0)
 }
 
 /// Parses and validates the Parquet Thrift `BloomFilterHeader` (confirming `BLOCK`, `XXHASH`,

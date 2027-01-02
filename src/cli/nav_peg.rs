@@ -290,7 +290,7 @@ fn run_peg_parallel_random(
                         };
                         let raw = &slice[pos..lend];
                         chunk_lines += 1;
-                        match peg.parse_to_tape(raw, false, lim, &mut sc) {
+                        match peg.parse_to_tape(raw, None, false, lim, &mut sc) {
                             Ok(tr_out) if !tr_out.tape.nodes().is_empty() => {
                                 check_tape_node_cap(nm, o.max_nodes, &tr_out.tape)?;
                                 writer
@@ -299,7 +299,7 @@ fn run_peg_parallel_random(
                                 chunk_em += 1;
                             }
                             Ok(_) => {
-                                if let Ok(m) = peg.parse(raw, false, lim, &mut sc) {
+                                if let Ok(m) = peg.parse(raw, None, false, lim, &mut sc) {
                                     let s = ScalarValue::Utf8(
                                         String::from_utf8_lossy(&raw[..m.end_pos]).into_owned(),
                                     );
@@ -501,14 +501,15 @@ pub(crate) fn run_nav(o: &CliOptions, cfg: Option<&ProjectConfig>) -> Res {
         }
         if let (Some(eng), Some(hook)) = (&embed_eng, embed_hook.as_mut()) {
             let vals = eng
-                .eval_nav_on_tape_with_hook(t, &plan, &nopts, hook)
+                .eval_nav_on_tape(t, &plan, &nopts, None, None, Some(hook))
                 .map_err(|e| map_embed_err(e, format_args!("{} error", o.lang.name())))?;
             return match nav_sink.emit_values(&vals, &mut out, &mut total, &mut tr) {
                 Ok(()) => Ok(None),
                 Err(e) => map_write_err(e).map(Some),
             };
         }
-        let nr = eval_plan(t, &plan, &nopts).map_err(E::rt)?;
+        let idx = stury::engine::nav::TapeIndex::new(t);
+        let nr = eval_plan(&idx, &plan, &nopts).map_err(E::rt)?;
         match write_nav_result(&nr, t, out_f, &wopts, &mut nav_sink, &mut out) {
             Ok((em, lt)) => {
                 total += em;
@@ -538,8 +539,8 @@ pub(crate) fn run_nav(o: &CliOptions, cfg: Option<&ProjectConfig>) -> Res {
             F::Ndjson => {
                 let po = jopts(eff.max_depth, false);
                 for_each_line_reused(src, true, eff.max_memory, |ln, b| {
-                    let t = fjson::build_with_options(b, po)
-                        .map_err(|e| jline_err(&nm, ln, b, e.offset, e.kind))?;
+                    let t =
+                        fjson::build(b, po).map_err(|e| jline_err(&nm, ln, b, e.offset, e.kind))?;
                     check_tape_node_cap(&nm, eff.max_nodes, &t)?;
                     run_on_tape(&t, fmt)
                 })?
@@ -548,7 +549,7 @@ pub(crate) fn run_nav(o: &CliOptions, cfg: Option<&ProjectConfig>) -> Res {
                 let po = jopts(eff.max_depth, false);
                 let mut r = into_br(src);
                 for_each_rs_stream(&mut *r, &nm, eff.max_memory, true, |_, _, seg| {
-                    match fjson::build_with_options(seg, po) {
+                    match fjson::build(seg, po) {
                         Ok(t) => {
                             check_tape_node_cap(&nm, eff.max_nodes, &t)?;
                             run_on_tape(&t, fmt)
@@ -603,17 +604,18 @@ pub(crate) fn run_nav(o: &CliOptions, cfg: Option<&ProjectConfig>) -> Res {
 
 pub(crate) fn run_peg(o: &CliOptions, cfg: Option<&ProjectConfig>) -> Res {
     let (g, _) = resolve_filter(o)?;
-    let prog = stury::lang::peg::compile(&g).map_err(|e| {
-        let mut err = E::compile(
-            format!("stury: peg compile error: {e}"),
-            Some(&g),
-            Some(e.offset),
-        );
-        if let Some(h) = existing_file_filter_hint(o, &g) {
-            err = err.with_hint(h);
-        }
-        err
-    })?;
+    let prog = stury::lang::peg::compile(&g, &stury::lang::peg::PegCompileOptions::default())
+        .map_err(|e| {
+            let mut err = E::compile(
+                format!("stury: peg compile error: {e}"),
+                Some(&g),
+                Some(e.offset),
+            );
+            if let Some(h) = existing_file_filter_hint(o, &g) {
+                err = err.with_hint(h);
+            }
+            err
+        })?;
     if o.explain || o.explain_analyze {
         let en = prog
             .rules
@@ -830,7 +832,7 @@ fn peg_parse_and_emit(
     em: &mut u64,
     tr: &mut Option<bool>,
 ) -> OptExit {
-    match peg.parse_to_tape(raw, false, lim, sc) {
+    match peg.parse_to_tape(raw, None, false, lim, sc) {
         Ok(tr_out) if !tr_out.tape.nodes().is_empty() => {
             check_tape_node_cap(nm, o.max_nodes, &tr_out.tape)?;
             match peg_sink {
@@ -859,7 +861,7 @@ fn peg_parse_and_emit(
             Ok(None)
         }
         Ok(_) => {
-            if let Ok(m) = peg.parse(raw, false, lim, sc) {
+            if let Ok(m) = peg.parse(raw, None, false, lim, sc) {
                 let s = ScalarValue::Utf8(String::from_utf8_lossy(&raw[..m.end_pos]).into_owned());
                 if let Err(e) = peg_sink.emit_values(&[s], out, em, tr) {
                     return map_write_err(e).map(Some);

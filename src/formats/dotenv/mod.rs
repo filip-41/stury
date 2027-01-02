@@ -15,10 +15,7 @@ use crate::model::format::Duplicates;
 
 #[doc(hidden)]
 pub use parse::{decode_dotenv_value, expand_dotenv_vars};
-pub use parse::{
-    parse_dotenv_cst, parse_dotenv_cst_with_options, project_dotenv_tape,
-    project_dotenv_tape_with_options,
-};
+pub use parse::{parse_dotenv_cst, project_dotenv_tape};
 pub(crate) use parse::{
     parse_dotenv_cst_with_options_offset, parse_dotenv_tape_fast_offset,
     validate_dotenv_with_options_offset,
@@ -57,8 +54,8 @@ define_kv_format_adapter!(
         expand: false,
         max_nodes: 0
     },
-    parse_dotenv_cst_with_options,
-    project_dotenv_tape_with_options,
+    parse_dotenv_cst,
+    project_dotenv_tape,
     root_value_node
 );
 

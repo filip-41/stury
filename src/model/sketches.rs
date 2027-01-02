@@ -468,29 +468,21 @@ impl UltraLogLog {
         }
     }
 
-    /// Serializes this sketch into compact binary bytes (backward compatible with legacy `p = 12`
-    /// tags `0`/`1`, and tags `2`/`3` carrying explicit `p in 8..=16` for non-default precisions).
+    /// Serializes this sketch into compact binary bytes (`tag = 0` sparse or `1` dense, followed
+    /// by precision `p in 8..=16`).
     pub fn encode(&self, out: &mut Vec<u8>) {
         match &self.repr {
             UllRepr::Sparse(tokens) => {
-                if self.p == ULL_DEFAULT_P {
-                    out.push(0);
-                } else {
-                    out.push(2);
-                    out.push(self.p);
-                }
+                out.push(0);
+                out.push(self.p);
                 push_le!(out, tokens.len() as u32);
                 for &t in tokens {
                     push_le!(out, t);
                 }
             }
             UllRepr::Dense(regs) => {
-                if self.p == ULL_DEFAULT_P {
-                    out.push(1);
-                } else {
-                    out.push(3);
-                    out.push(self.p);
-                }
+                out.push(1);
+                out.push(self.p);
                 out.extend_from_slice(regs);
             }
         }
@@ -498,13 +490,12 @@ impl UltraLogLog {
 
     fn decode_reader(r: &mut LeCursor<'_>) -> Option<Self> {
         let tag = r.u8("").ok()?;
-        let (p, is_dense) = match tag {
-            0 => (ULL_DEFAULT_P, false),
-            1 => (ULL_DEFAULT_P, true),
-            2 => (r.u8("").ok()?, false),
-            3 => (r.u8("").ok()?, true),
+        let is_dense = match tag {
+            0 => false,
+            1 => true,
             _ => return None,
         };
+        let p = r.u8("").ok()?;
         if !(ULL_MIN_P..=ULL_MAX_P).contains(&p) {
             return None;
         }
@@ -1158,8 +1149,9 @@ mod tests {
 
     #[test]
     fn ultraloglog_rejects_out_of_range_precision() {
-        assert!(UltraLogLog::decode(&[2, 7, 0, 0, 0, 0]).is_none());
-        assert!(UltraLogLog::decode(&[2, 17, 0, 0, 0, 0]).is_none());
+        assert!(UltraLogLog::decode(&[0, 7, 0, 0, 0, 0]).is_none());
+        assert!(UltraLogLog::decode(&[0, 17, 0, 0, 0, 0]).is_none());
+        assert!(UltraLogLog::decode(&[2, 12, 0, 0, 0, 0]).is_none());
     }
 
     #[test]

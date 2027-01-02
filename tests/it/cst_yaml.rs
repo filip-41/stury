@@ -8,8 +8,7 @@ use crate::common::cst::{
 use stury::formats::yaml::cst::{
     DuplicateKeyPolicy, QuotingPolicy, YamlProjectionLimits, YamlScalarStyle, decode_block_scalar,
     decode_double_quoted, decode_single_quoted, document_nodes, format_yaml_string, needs_quoting,
-    parse_yaml_cst, parse_yaml_cst_with_depth, project_yaml_document_tape,
-    project_yaml_document_tape_with_limits, project_yaml_tape, project_yaml_tape_with_policy,
+    parse_yaml_cst, project_yaml_document_tape,
 };
 use stury::model::cst::{
     ChildId, CstLimitError, CstTree, FormatId, SourceBuf, SourceEncoding, TapeProvenance,
@@ -17,13 +16,16 @@ use stury::model::cst::{
 };
 use stury::model::facts::{FactKind, FactMask, FactStyle};
 use stury::model::{NodeKind, TreeTape};
-use stury::ops::edit::path::is_node_reachable_from_root;
 use stury::ops::edit::{
     BatchEditOp, EditError, EditSession, EditTarget, FactEdit, FactSelector, Position, ValueSpec,
 };
 
 fn yaml_tree(raw: impl AsRef<[u8]>) -> CstTree {
-    parse_yaml_cst(SourceBuf::from_utf8(raw.as_ref().to_vec()).unwrap()).unwrap()
+    parse_yaml_cst(
+        SourceBuf::from_utf8(raw.as_ref().to_vec()).unwrap(),
+        stury::formats::yaml::DEFAULT_YAML_MAX_DEPTH,
+    )
+    .unwrap()
 }
 
 fn open_yaml(src: impl AsRef<[u8]>) -> EditSession {
@@ -172,8 +174,11 @@ second_doc: true
         ("gha_crlf", gha_crlf.as_bytes()),
         ("complex_multidoc", complex.as_bytes()),
     ] {
-        let tree = parse_yaml_cst(SourceBuf::from_utf8(raw.to_vec()).unwrap())
-            .unwrap_or_else(|e| panic!("{label} parse failed: {e}"));
+        let tree = parse_yaml_cst(
+            SourceBuf::from_utf8(raw.to_vec()).unwrap(),
+            stury::formats::yaml::DEFAULT_YAML_MAX_DEPTH,
+        )
+        .unwrap_or_else(|e| panic!("{label} parse failed: {e}"));
         assert!(tree.is_clean(), "{label} should be clean");
         assert_eq!(tree.render(), raw, "{label} round-trip mismatch");
         assert!(tree.render_edits().is_empty(), "{label} edits not empty");
@@ -182,10 +187,24 @@ second_doc: true
     // Verify multi-document stream projects both documents cleanly.
     let multi_tree = yaml_tree(complex);
     assert_eq!(document_nodes(&multi_tree).len(), 2);
-    let (doc0, _, _) =
-        project_yaml_document_tape(&multi_tree, 0, DuplicateKeyPolicy::Last).unwrap();
-    let (doc1, _, _) =
-        project_yaml_document_tape(&multi_tree, 1, DuplicateKeyPolicy::Last).unwrap();
+    let (doc0, _, _) = project_yaml_document_tape(
+        &multi_tree,
+        0,
+        stury::formats::yaml::YamlReadOptions {
+            dup_policy: DuplicateKeyPolicy::Last,
+            ..stury::formats::yaml::YamlReadOptions::for_source_len(multi_tree.source().len())
+        },
+    )
+    .unwrap();
+    let (doc1, _, _) = project_yaml_document_tape(
+        &multi_tree,
+        1,
+        stury::formats::yaml::YamlReadOptions {
+            dup_policy: DuplicateKeyPolicy::Last,
+            ..stury::formats::yaml::YamlReadOptions::for_source_len(multi_tree.source().len())
+        },
+    )
+    .unwrap();
     assert_eq!(doc0.nodes()[0].kind(), Some(NodeKind::Object));
     assert_eq!(val_kind(&doc1, 0, "second_doc"), Some(NodeKind::True));
 }
@@ -254,7 +273,12 @@ t_float: !!float 3
 t_local: !custom 99
 ";
     let tree = yaml_tree(src);
-    let (tape, facts, _) = project_yaml_tape(&tree).unwrap();
+    let (tape, facts, _) = project_yaml_document_tape(
+        &tree,
+        0,
+        stury::formats::yaml::YamlReadOptions::for_source_len(tree.source().len()),
+    )
+    .unwrap();
     let facts = facts.unwrap();
 
     for &(key, want) in &[
@@ -303,30 +327,73 @@ t_local: !custom 99
 
     // Resolved key comparison: `1` (int) and `"1"` (string) DIFFER! `0x10` and `16` COLLIDE!
     let distinct = yaml_tree("1: int_one\n\"1\": str_one\ntrue: bool_t\n\"true\": str_t\n");
-    let (dtape, _, _) =
-        project_yaml_tape_with_policy(&distinct, DuplicateKeyPolicy::Refuse).unwrap();
+    let (dtape, _, _) = project_yaml_document_tape(
+        &distinct,
+        0,
+        stury::formats::yaml::YamlReadOptions {
+            dup_policy: DuplicateKeyPolicy::Refuse,
+            ..stury::formats::yaml::YamlReadOptions::for_source_len(distinct.source().len())
+        },
+    )
+    .unwrap();
     assert_eq!(dtape.container_len(0), Some(4));
 
     let dup_hex = yaml_tree("16: first\n0x10: second\n");
     assert_eq!(
-        project_yaml_tape_with_policy(&dup_hex, DuplicateKeyPolicy::Refuse).unwrap_err(),
+        project_yaml_document_tape(
+            &dup_hex,
+            0,
+            stury::formats::yaml::YamlReadOptions {
+                dup_policy: DuplicateKeyPolicy::Refuse,
+                ..stury::formats::yaml::YamlReadOptions::for_source_len(dup_hex.source().len())
+            }
+        )
+        .unwrap_err(),
         EditError::SyntaxError
     );
-    let (t_last, _, _) = project_yaml_tape_with_policy(&dup_hex, DuplicateKeyPolicy::Last).unwrap();
+    let (t_last, _, _) = project_yaml_document_tape(
+        &dup_hex,
+        0,
+        stury::formats::yaml::YamlReadOptions {
+            dup_policy: DuplicateKeyPolicy::Last,
+            ..stury::formats::yaml::YamlReadOptions::for_source_len(dup_hex.source().len())
+        },
+    )
+    .unwrap();
     assert_eq!(t_last.container_len(0), Some(1));
     assert_eq!(decode_tape_str(&t_last, 2), "second");
 
-    let (t_first, _, _) =
-        project_yaml_tape_with_policy(&dup_hex, DuplicateKeyPolicy::First).unwrap();
+    let (t_first, _, _) = project_yaml_document_tape(
+        &dup_hex,
+        0,
+        stury::formats::yaml::YamlReadOptions {
+            dup_policy: DuplicateKeyPolicy::First,
+            ..stury::formats::yaml::YamlReadOptions::for_source_len(dup_hex.source().len())
+        },
+    )
+    .unwrap();
     assert_eq!(t_first.container_len(0), Some(1));
     assert_eq!(decode_tape_str(&t_first, 2), "first");
 
-    let (t_all, _, _) = project_yaml_tape_with_policy(&dup_hex, DuplicateKeyPolicy::All).unwrap();
+    let (t_all, _, _) = project_yaml_document_tape(
+        &dup_hex,
+        0,
+        stury::formats::yaml::YamlReadOptions {
+            dup_policy: DuplicateKeyPolicy::All,
+            ..stury::formats::yaml::YamlReadOptions::for_source_len(dup_hex.source().len())
+        },
+    )
+    .unwrap();
     assert_eq!(t_all.container_len(0), Some(2));
 
     // `%TAG !!` override prevents `!!int` from triggering Core Schema integer tag.
     let retagged = yaml_tree("%TAG !! tag:example.com,2024:\n---\na: !!int not_an_int\n");
-    let (rtape, _, _) = project_yaml_tape(&retagged).unwrap();
+    let (rtape, _, _) = project_yaml_document_tape(
+        &retagged,
+        0,
+        stury::formats::yaml::YamlReadOptions::for_source_len(retagged.source().len()),
+    )
+    .unwrap();
     let a = find_tape_member_val(&rtape, 0, "a").unwrap();
     assert_eq!(rtape.nodes()[a].kind(), Some(NodeKind::String));
     assert_eq!(decode_tape_str(&rtape, a), "not_an_int");
@@ -598,7 +665,12 @@ merged:
 ref_a: *a
 ";
     let tree = yaml_tree(src);
-    let (tape, facts, prov) = project_yaml_tape(&tree).unwrap();
+    let (tape, facts, prov) = project_yaml_document_tape(
+        &tree,
+        0,
+        stury::formats::yaml::YamlReadOptions::for_source_len(tree.source().len()),
+    )
+    .unwrap();
     let facts = facts.unwrap();
     assert_eq!(tape.nodes().len(), prov.len());
 
@@ -636,7 +708,16 @@ ref_a: *a
     );
 
     // Direct self-cycle alias and billion-laughs exponential alias bomb fail cleanly.
-    assert!(project_yaml_tape(&yaml_tree("a: &a [*a]\n")).is_err());
+    assert!(
+        project_yaml_document_tape(
+            &yaml_tree("a: &a [*a]\n"),
+            0,
+            stury::formats::yaml::YamlReadOptions::for_source_len(
+                yaml_tree("a: &a [*a]\n").source().len()
+            )
+        )
+        .is_err()
+    );
     let bomb = "\
 a: &a [x, x, x, x, x, x, x, x, x, x]
 b: &b [*a, *a, *a, *a, *a, *a, *a, *a, *a, *a]
@@ -645,7 +726,14 @@ d: &d [*c, *c, *c, *c, *c, *c, *c, *c, *c, *c]
 e: &e [*d, *d, *d, *d, *d, *d, *d, *d, *d, *d]
 f: [*e, *e, *e, *e, *e, *e, *e, *e, *e, *e]
 ";
-    assert!(project_yaml_tape(&yaml_tree(bomb)).is_err());
+    assert!(
+        project_yaml_document_tape(
+            &yaml_tree(bomb),
+            0,
+            stury::formats::yaml::YamlReadOptions::for_source_len(yaml_tree(bomb).source().len())
+        )
+        .is_err()
+    );
 }
 
 #[test]
@@ -674,7 +762,7 @@ fn fact_mutations_tape_provenance_utf16_detached_not_found_and_json_export() {
     #[cfg(feature = "fmt-json")]
     {
         let json_res = sf.commit_target(FormatId::Json);
-        assert_eq!(json_res.bytes, br#"{"a": 1, "b": 2}"#);
+        assert_eq!(json_res.bytes, b"{\"a\": 1, \"b\": 2}");
         assert!(
             json_res
                 .dropped
@@ -686,13 +774,13 @@ fn fact_mutations_tape_provenance_utf16_detached_not_found_and_json_export() {
     let mut sd = open_yaml("k1: 10\nk2: 20\n");
     let k1_cid = sd.resolve(p(&[k("k1")])).unwrap();
     let k1_nid = k1_cid.as_node().unwrap();
-    assert!(is_node_reachable_from_root(sd.tree(), k1_nid));
+    assert!(sd.tree().is_node_reachable_from_root(k1_nid));
     let val_prov = sd.project_tape().unwrap().2[2];
     let val_cid = sd.resolve_provenance(val_prov).unwrap();
     sd.set(EditTarget::Node(val_cid), ValueSpec::Int(11))
         .unwrap();
     sd.delete(EditTarget::Node(k1_cid)).unwrap();
-    assert!(!is_node_reachable_from_root(sd.tree(), k1_nid));
+    assert!(!sd.tree().is_node_reachable_from_root(k1_nid));
     assert_eq!(
         sd.set(EditTarget::Node(k1_cid), ValueSpec::Int(99))
             .unwrap_err(),
@@ -743,8 +831,26 @@ fn syntax_errors_rejected_cleanly() {
     }
 
     // Undefined alias and invalid non-mapping merge target fail during tape projection.
-    assert!(project_yaml_tape(&yaml_tree("a: *missing\n")).is_err());
-    assert!(project_yaml_tape(&yaml_tree("<<: 42\n")).is_err());
+    assert!(
+        project_yaml_document_tape(
+            &yaml_tree("a: *missing\n"),
+            0,
+            stury::formats::yaml::YamlReadOptions::for_source_len(
+                yaml_tree("a: *missing\n").source().len()
+            )
+        )
+        .is_err()
+    );
+    assert!(
+        project_yaml_document_tape(
+            &yaml_tree("<<: 42\n"),
+            0,
+            stury::formats::yaml::YamlReadOptions::for_source_len(
+                yaml_tree("<<: 42\n").source().len()
+            )
+        )
+        .is_err()
+    );
 
     // Detached node passed to Position::Before returns NotFound.
     let mut s = open_yaml("a: 1\nb: 2\n");
@@ -847,7 +953,11 @@ fn alias_merge_bombs_stack_depth_and_tag_expansion_guards() {
     let dag_tree = yaml_tree(&dag);
     let t0 = std::time::Instant::now();
     assert!(matches!(
-        project_yaml_tape(&dag_tree),
+        project_yaml_document_tape(
+            &dag_tree,
+            0,
+            stury::formats::yaml::YamlReadOptions::for_source_len(dag_tree.source().len())
+        ),
         Err(EditError::Limit(CstLimitError::NodeLimitExceeded))
     ));
     assert!(
@@ -864,7 +974,14 @@ fn alias_merge_bombs_stack_depth_and_tag_expansion_guards() {
     for m in 0..500 {
         sup.push_str(&format!("m{m}:\n  <<: *base\n  k0: {m}\n"));
     }
-    assert!(project_yaml_tape(&yaml_tree(&sup)).is_err());
+    assert!(
+        project_yaml_document_tape(
+            &yaml_tree(&sup),
+            0,
+            stury::formats::yaml::YamlReadOptions::for_source_len(yaml_tree(&sup).source().len())
+        )
+        .is_err()
+    );
 
     // 3. Byte-amplification alias bomb: deterministic tight-limit test AND real 1 MiB x 100 bomb.
     let small_amp = format!(
@@ -876,11 +993,16 @@ fn alias_merge_bombs_stack_depth_and_tag_expansion_guards() {
         ..YamlProjectionLimits::default()
     };
     assert!(
-        project_yaml_document_tape_with_limits(
+        project_yaml_document_tape(
             &yaml_tree(&small_amp),
             0,
-            DuplicateKeyPolicy::Last,
-            tight
+            stury::formats::yaml::YamlReadOptions {
+                dup_policy: DuplicateKeyPolicy::Last,
+                limits: tight,
+                ..stury::formats::yaml::YamlReadOptions::for_source_len(
+                    yaml_tree(&small_amp).source().len()
+                )
+            }
         )
         .is_err()
     );
@@ -899,7 +1021,11 @@ fn alias_merge_bombs_stack_depth_and_tag_expansion_guards() {
     let big_tree = yaml_tree(&big_amp);
     let t1 = std::time::Instant::now();
     assert!(matches!(
-        project_yaml_tape(&big_tree),
+        project_yaml_document_tape(
+            &big_tree,
+            0,
+            stury::formats::yaml::YamlReadOptions::for_source_len(big_tree.source().len())
+        ),
         Err(EditError::Limit(CstLimitError::NodeLimitExceeded))
     ));
     assert!(
@@ -916,7 +1042,14 @@ fn alias_merge_bombs_stack_depth_and_tag_expansion_guards() {
         let prev = i - 1;
         deep.push_str(&format!("a{i}: &a{i} {open_b}*a{prev}{close_b}\n"));
     }
-    assert!(project_yaml_tape(&yaml_tree(&deep)).is_err());
+    assert!(
+        project_yaml_document_tape(
+            &yaml_tree(&deep),
+            0,
+            stury::formats::yaml::YamlReadOptions::for_source_len(yaml_tree(&deep).source().len())
+        )
+        .is_err()
+    );
 
     // Deep ValueSpec recursion in builder hits depth limit cleanly.
     let mut nested_spec = ValueSpec::Int(1);
@@ -928,12 +1061,24 @@ fn alias_merge_bombs_stack_depth_and_tag_expansion_guards() {
     // 5. `%TAG` primary handle resolution, undeclared handle rejection, directive validation,
     // and cumulative expanded tag byte cap.
     let pt_tree = yaml_tree("%TAG ! tag:yaml.org,2002:\n---\nn: !int 42\n");
-    let (pt_tape, _, _) = project_yaml_tape(&pt_tree).unwrap();
+    let (pt_tape, _, _) = project_yaml_document_tape(
+        &pt_tree,
+        0,
+        stury::formats::yaml::YamlReadOptions::for_source_len(pt_tree.source().len()),
+    )
+    .unwrap();
     assert_eq!(val_kind(&pt_tape, 0, "n"), Some(NodeKind::Number));
     assert_eq!(val_raw(&pt_tape, 0, "n"), Some(b"42".as_slice()));
 
     assert_eq!(
-        project_yaml_tape(&yaml_tree("a: !undef!foo bar\n")).unwrap_err(),
+        project_yaml_document_tape(
+            &yaml_tree("a: !undef!foo bar\n"),
+            0,
+            stury::formats::yaml::YamlReadOptions::for_source_len(
+                yaml_tree("a: !undef!foo bar\n").source().len()
+            )
+        )
+        .unwrap_err(),
         EditError::SyntaxError
     );
 
@@ -966,11 +1111,16 @@ fn alias_merge_bombs_stack_depth_and_tag_expansion_guards() {
         ..YamlProjectionLimits::default()
     };
     assert!(
-        project_yaml_document_tape_with_limits(
+        project_yaml_document_tape(
             &yaml_tree(&tag_bomb),
             0,
-            DuplicateKeyPolicy::Last,
-            tight_tag
+            stury::formats::yaml::YamlReadOptions {
+                dup_policy: DuplicateKeyPolicy::Last,
+                limits: tight_tag,
+                ..stury::formats::yaml::YamlReadOptions::for_source_len(
+                    yaml_tree(&tag_bomb).source().len()
+                )
+            }
         )
         .is_err()
     );
@@ -981,7 +1131,12 @@ fn col0_block_scalar_strict_doc_boundaries_compact_moves_and_raw_block_replace()
     // Col-0 empty block scalar `a: |\nb: 1\n` parses as `{a: "", b: 1}`.
     let tree = yaml_tree("a: |\nb: 1\n");
     assert_eq!(tree.render(), b"a: |\nb: 1\n");
-    let (tape, _, _) = project_yaml_tape(&tree).unwrap();
+    let (tape, _, _) = project_yaml_document_tape(
+        &tree,
+        0,
+        stury::formats::yaml::YamlReadOptions::for_source_len(tree.source().len()),
+    )
+    .unwrap();
     assert_eq!(tape.container_len(0), Some(2));
     assert_eq!(
         decode_tape_str(&tape, find_tape_member_val(&tape, 0, "a").unwrap()),
@@ -1262,40 +1417,83 @@ fn scalar_projector_lookup_and_cross_spec_edge_cases() {
 
     // `[!t "a: b"]` and `[{a: 1}: 2]` in flow sequences.
     let tagged_seq = yaml_tree("[!t \"a: b\"]\n");
-    let (ts_tape, _, _) = project_yaml_tape(&tagged_seq).unwrap();
+    let (ts_tape, _, _) = project_yaml_document_tape(
+        &tagged_seq,
+        0,
+        stury::formats::yaml::YamlReadOptions::for_source_len(tagged_seq.source().len()),
+    )
+    .unwrap();
     assert_eq!(ts_tape.nodes()[0].kind(), Some(NodeKind::Array));
     assert_eq!(ts_tape.container_len(0), Some(1));
     assert_eq!(decode_tape_str(&ts_tape, 1), "a: b");
 
     let complex_pair = yaml_tree("[{a: 1}: 2]\n");
-    let (cp_tape, _, _) = project_yaml_tape(&complex_pair).unwrap();
+    let (cp_tape, _, _) = project_yaml_document_tape(
+        &complex_pair,
+        0,
+        stury::formats::yaml::YamlReadOptions::for_source_len(complex_pair.source().len()),
+    )
+    .unwrap();
     assert_eq!(cp_tape.nodes()[0].kind(), Some(NodeKind::Array));
     assert_eq!(cp_tape.nodes()[1].kind(), Some(NodeKind::Object));
 
     // Huge hex literal does not quadratic-hang; overflow/high-precision float keys don't collide.
     let hh_tree = yaml_tree(format!("h: 0x{}\n", "f".repeat(10_000)));
-    let (hh_tape, _, _) = project_yaml_tape(&hh_tree).unwrap();
+    let (hh_tape, _, _) = project_yaml_document_tape(
+        &hh_tree,
+        0,
+        stury::formats::yaml::YamlReadOptions::for_source_len(hh_tree.source().len()),
+    )
+    .unwrap();
     assert_eq!(val_kind(&hh_tape, 0, "h"), Some(NodeKind::String));
 
     let float_keys =
         yaml_tree("1e400: a\n.inf: b\n1.00000000000000001: c\n1.00000000000000002: d\n");
-    let (fk_tape, _, _) =
-        project_yaml_tape_with_policy(&float_keys, DuplicateKeyPolicy::Refuse).unwrap();
+    let (fk_tape, _, _) = project_yaml_document_tape(
+        &float_keys,
+        0,
+        stury::formats::yaml::YamlReadOptions {
+            dup_policy: DuplicateKeyPolicy::Refuse,
+            ..stury::formats::yaml::YamlReadOptions::for_source_len(float_keys.source().len())
+        },
+    )
+    .unwrap();
     assert_eq!(fk_tape.container_len(0), Some(4));
 
     // Merge respects DuplicateKeyPolicy; skipped duplicate still registers `&anchor`;
     // alias node does NOT emit `YamlAnchor` fact; EOF comment only on final doc.
     let mdup = yaml_tree("a: &a\n  x: 1\n  x: 2\nb:\n  <<: *a\n");
-    let (mt_last, _, _) = project_yaml_tape_with_policy(&mdup, DuplicateKeyPolicy::Last).unwrap();
+    let (mt_last, _, _) = project_yaml_document_tape(
+        &mdup,
+        0,
+        stury::formats::yaml::YamlReadOptions {
+            dup_policy: DuplicateKeyPolicy::Last,
+            ..stury::formats::yaml::YamlReadOptions::for_source_len(mdup.source().len())
+        },
+    )
+    .unwrap();
     let mb = find_tape_member_val(&mt_last, 0, "b").unwrap();
     assert_eq!(val_raw(&mt_last, mb, "x"), Some(b"2".as_slice()));
     assert_eq!(
-        project_yaml_tape_with_policy(&mdup, DuplicateKeyPolicy::Refuse).unwrap_err(),
+        project_yaml_document_tape(
+            &mdup,
+            0,
+            stury::formats::yaml::YamlReadOptions {
+                dup_policy: DuplicateKeyPolicy::Refuse,
+                ..stury::formats::yaml::YamlReadOptions::for_source_len(mdup.source().len())
+            }
+        )
+        .unwrap_err(),
         EditError::SyntaxError
     );
 
     let dup_anc = yaml_tree("k: &a 1\nk: *a\n");
-    let (da_tape, da_facts, _) = project_yaml_tape(&dup_anc).unwrap();
+    let (da_tape, da_facts, _) = project_yaml_document_tape(
+        &dup_anc,
+        0,
+        stury::formats::yaml::YamlReadOptions::for_source_len(dup_anc.source().len()),
+    )
+    .unwrap();
     let kv = find_tape_member_val(&da_tape, 0, "k").unwrap();
     assert_eq!(
         da_tape.raw_bytes(da_tape.nodes()[kv]),
@@ -1310,8 +1508,24 @@ fn scalar_projector_lookup_and_cross_spec_edge_cases() {
     }
 
     let multidoc = yaml_tree("a: 1\n---\nb: 2\n# final eof\n");
-    let (_, f0, _) = project_yaml_document_tape(&multidoc, 0, DuplicateKeyPolicy::Last).unwrap();
-    let (_, f1, _) = project_yaml_document_tape(&multidoc, 1, DuplicateKeyPolicy::Last).unwrap();
+    let (_, f0, _) = project_yaml_document_tape(
+        &multidoc,
+        0,
+        stury::formats::yaml::YamlReadOptions {
+            dup_policy: DuplicateKeyPolicy::Last,
+            ..stury::formats::yaml::YamlReadOptions::for_source_len(multidoc.source().len())
+        },
+    )
+    .unwrap();
+    let (_, f1, _) = project_yaml_document_tape(
+        &multidoc,
+        1,
+        stury::formats::yaml::YamlReadOptions {
+            dup_policy: DuplicateKeyPolicy::Last,
+            ..stury::formats::yaml::YamlReadOptions::for_source_len(multidoc.source().len())
+        },
+    )
+    .unwrap();
     assert!(
         f0.is_none_or(|f| !f.mask().contains(FactMask::COMMENT)),
         "doc 0 should not carry final EOF comment"
@@ -1331,7 +1545,10 @@ fn scalar_projector_lookup_and_cross_spec_edge_cases() {
         let mut s_ns = open_yaml("1: one\ntrue: t\nflag: 0\n");
         s_ns.set_k("flag", ValueSpec::Bool(true));
         let jres = s_ns.commit_target(FormatId::Json);
-        assert_eq!(jres.bytes, br#"{"1": "one", "true": "t", "flag": true}"#);
+        assert_eq!(
+            jres.bytes,
+            b"{\"1\": \"one\", \"true\": \"t\", \"flag\": true}"
+        );
     }
 }
 
@@ -1353,7 +1570,14 @@ fn yaml_parser_and_edit_edge_cases() {
         );
     }
     assert_eq!(
-        project_yaml_tape(&yaml_tree(b"!i!nt\r- G")).unwrap_err(),
+        project_yaml_document_tape(
+            &yaml_tree(b"!i!nt\r- G"),
+            0,
+            stury::formats::yaml::YamlReadOptions::for_source_len(
+                yaml_tree(b"!i!nt\r- G").source().len()
+            )
+        )
+        .unwrap_err(),
         EditError::SyntaxError
     );
 
@@ -1366,7 +1590,14 @@ fn yaml_parser_and_edit_edge_cases() {
     ] {
         let tree = yaml_tree(good);
         assert_eq!(tree.render(), good);
-        assert!(project_yaml_tape(&tree).is_ok());
+        assert!(
+            project_yaml_document_tape(
+                &tree,
+                0,
+                stury::formats::yaml::YamlReadOptions::for_source_len(tree.source().len())
+            )
+            .is_ok()
+        );
     }
 
     // 3. `set` on `---`, comment/tab empty doc, EOF comment, CR-terminated block scalar, etc.
@@ -1486,23 +1717,34 @@ fn yaml_explicit_heap_stack_deep_nesting_no_stack_overflow() {
 
     // Default depth cap (128) cleanly rejects 135-deep flow nesting without stack overflow.
     assert_eq!(
-        parse_yaml_cst(SourceBuf::from_utf8(make_flow(135, "1")).unwrap()).unwrap_err(),
+        parse_yaml_cst(
+            SourceBuf::from_utf8(make_flow(135, "1")).unwrap(),
+            stury::formats::yaml::DEFAULT_YAML_MAX_DEPTH
+        )
+        .unwrap_err(),
         EditError::Limit(CstLimitError::NodeLimitExceeded)
     );
 
     // Explicit heap stacks in both YamlParser and YamlProjector handle 400-deep nesting cleanly.
     let depth = 400;
     let flow_bytes = make_flow(depth, "7");
-    let tree = parse_yaml_cst_with_depth(SourceBuf::from_utf8(flow_bytes.clone()).unwrap(), 500)
+    let tree = parse_yaml_cst(SourceBuf::from_utf8(flow_bytes.clone()).unwrap(), 500)
         .expect("400-deep flow YAML parses on heap stack");
     assert_eq!(tree.render(), flow_bytes);
     let limits = YamlProjectionLimits {
         max_depth: 500,
         ..YamlProjectionLimits::default()
     };
-    let (tape, _, prov) =
-        project_yaml_document_tape_with_limits(&tree, 0, DuplicateKeyPolicy::Last, limits)
-            .expect("400-deep flow YAML projects on heap stack");
+    let (tape, _, prov) = project_yaml_document_tape(
+        &tree,
+        0,
+        stury::formats::yaml::YamlReadOptions {
+            dup_policy: DuplicateKeyPolicy::Last,
+            limits,
+            ..stury::formats::yaml::YamlReadOptions::for_source_len(tree.source().len())
+        },
+    )
+    .expect("400-deep flow YAML projects on heap stack");
     assert_eq!(tape.nodes().len(), depth + 1);
     assert_eq!(prov.len(), depth + 1);
     assert_eq!(tape.raw_bytes(tape.nodes()[depth]), Some(b"7".as_slice()));
@@ -1516,12 +1758,19 @@ fn yaml_explicit_heap_stack_deep_nesting_no_stack_overflow() {
     deep_block.extend(std::iter::repeat_n(' ', depth));
     deep_block.push_str("42\n");
     let block_bytes = deep_block.into_bytes();
-    let btree = parse_yaml_cst_with_depth(SourceBuf::from_utf8(block_bytes.clone()).unwrap(), 500)
+    let btree = parse_yaml_cst(SourceBuf::from_utf8(block_bytes.clone()).unwrap(), 500)
         .expect("400-deep block YAML parses on heap stack");
     assert_eq!(btree.render(), block_bytes);
-    let (btape, _, bprov) =
-        project_yaml_document_tape_with_limits(&btree, 0, DuplicateKeyPolicy::Last, limits)
-            .expect("400-deep block YAML projects on heap stack");
+    let (btape, _, bprov) = project_yaml_document_tape(
+        &btree,
+        0,
+        stury::formats::yaml::YamlReadOptions {
+            dup_policy: DuplicateKeyPolicy::Last,
+            limits,
+            ..stury::formats::yaml::YamlReadOptions::for_source_len(btree.source().len())
+        },
+    )
+    .expect("400-deep block YAML projects on heap stack");
     assert_eq!(btape.nodes().len(), depth * 2 + 1);
     assert_eq!(bprov.len(), depth * 2 + 1);
     assert_eq!(
@@ -1534,21 +1783,36 @@ fn yaml_explicit_heap_stack_deep_nesting_no_stack_overflow() {
 fn yaml_same_mapping_anchor_merge_and_shadowing() {
     // Same-mapping anchor defined before `<<: *alias` resolves cleanly in document order.
     let tree = yaml_tree("base: &b {x: 1, y: 2}\n<<: *b\ny: 20\n");
-    let (tape, _, _) = project_yaml_tape(&tree).unwrap();
+    let (tape, _, _) = project_yaml_document_tape(
+        &tree,
+        0,
+        stury::formats::yaml::YamlReadOptions::for_source_len(tree.source().len()),
+    )
+    .unwrap();
     assert_eq!(tape.container_len(0), Some(3));
     assert_eq!(val_raw(&tape, 0, "x"), Some(b"1".as_slice()));
     assert_eq!(val_raw(&tape, 0, "y"), Some(b"20".as_slice()));
 
     // Same-mapping anchor shadowing an outer anchor must resolve the inner anchor, not outer.
     let stree = yaml_tree("outer: &b {x: 999}\nmap:\n  inner: &b {x: 1}\n  <<: *b\n");
-    let (stape, _, _) = project_yaml_tape(&stree).unwrap();
+    let (stape, _, _) = project_yaml_document_tape(
+        &stree,
+        0,
+        stury::formats::yaml::YamlReadOptions::for_source_len(stree.source().len()),
+    )
+    .unwrap();
     let map_idx = find_tape_member_val(&stape, 0, "map").unwrap();
     assert_eq!(val_raw(&stape, map_idx, "x"), Some(b"1".as_slice()));
 
     // Merge placed before a shadowing anchor still sees the outer anchor in document order.
     let mtree =
         yaml_tree("outer: &b {x: 999, z: 3}\nmap:\n  <<: *b\n  inner: &b {x: 1, w: 4}\n  <<: *b\n");
-    let (mtape, _, _) = project_yaml_tape(&mtree).unwrap();
+    let (mtape, _, _) = project_yaml_document_tape(
+        &mtree,
+        0,
+        stury::formats::yaml::YamlReadOptions::for_source_len(mtree.source().len()),
+    )
+    .unwrap();
     let mmap = find_tape_member_val(&mtape, 0, "map").unwrap();
     for &(key, want) in &[("x", b"999".as_slice()), ("z", b"3"), ("w", b"4")] {
         assert_eq!(val_raw(&mtape, mmap, key), Some(want));
@@ -1559,7 +1823,14 @@ fn yaml_same_mapping_anchor_merge_and_shadowing() {
         project_yaml_document_tape(
             &yaml_tree("base: &b {x: 1}\n<<: *b\nk: 1\nk: 2\n"),
             0,
-            DuplicateKeyPolicy::Refuse
+            stury::formats::yaml::YamlReadOptions {
+                dup_policy: DuplicateKeyPolicy::Refuse,
+                ..stury::formats::yaml::YamlReadOptions::for_source_len(
+                    yaml_tree("base: &b {x: 1}\n<<: *b\nk: 1\nk: 2\n")
+                        .source()
+                        .len()
+                )
+            }
         )
         .unwrap_err(),
         EditError::SyntaxError
@@ -1572,18 +1843,31 @@ fn yaml_exact_max_depth_consistency_between_parser_and_projector() {
         |n: usize| -> Vec<u8> { format!("{}1{}", "[".repeat(n), "]".repeat(n)).into_bytes() };
 
     let tree_128 = yaml_tree(make_flow_seq(128));
-    let (tape_128, _, _) = project_yaml_tape(&tree_128)
-        .expect("128 nested containers must project at default max_depth=128");
+    let (tape_128, _, _) = project_yaml_document_tape(
+        &tree_128,
+        0,
+        stury::formats::yaml::YamlReadOptions::for_source_len(tree_128.source().len()),
+    )
+    .expect("128 nested containers must project at default max_depth=128");
     assert_eq!(tape_128.nodes().len(), 129);
 
     let fail_129 = make_flow_seq(129);
     assert_eq!(
-        parse_yaml_cst(SourceBuf::from_utf8(fail_129.clone()).unwrap()).unwrap_err(),
+        parse_yaml_cst(
+            SourceBuf::from_utf8(fail_129.clone()).unwrap(),
+            stury::formats::yaml::DEFAULT_YAML_MAX_DEPTH
+        )
+        .unwrap_err(),
         EditError::Limit(CstLimitError::NodeLimitExceeded)
     );
-    let tree_129 = parse_yaml_cst_with_depth(SourceBuf::from_utf8(fail_129).unwrap(), 130).unwrap();
+    let tree_129 = parse_yaml_cst(SourceBuf::from_utf8(fail_129).unwrap(), 130).unwrap();
     assert_eq!(
-        project_yaml_tape(&tree_129).unwrap_err(),
+        project_yaml_document_tape(
+            &tree_129,
+            0,
+            stury::formats::yaml::YamlReadOptions::for_source_len(tree_129.source().len())
+        )
+        .unwrap_err(),
         EditError::Limit(CstLimitError::NodeLimitExceeded)
     );
 
@@ -1596,10 +1880,18 @@ fn yaml_exact_max_depth_consistency_between_parser_and_projector() {
         b"a:\n  b:\n    c:\n      d: 1\n",
         b"[a: [b: 1]]",
     ] {
-        let tree = parse_yaml_cst_with_depth(SourceBuf::from_utf8(ok_src.to_vec()).unwrap(), 4)
+        let tree = parse_yaml_cst(SourceBuf::from_utf8(ok_src.to_vec()).unwrap(), 4)
             .expect("exact max_depth=4 document must parse");
-        project_yaml_document_tape_with_limits(&tree, 0, DuplicateKeyPolicy::Last, limits_4)
-            .expect("exact max_depth=4 document must project");
+        project_yaml_document_tape(
+            &tree,
+            0,
+            stury::formats::yaml::YamlReadOptions {
+                dup_policy: DuplicateKeyPolicy::Last,
+                limits: limits_4,
+                ..stury::formats::yaml::YamlReadOptions::for_source_len(tree.source().len())
+            },
+        )
+        .expect("exact max_depth=4 document must project");
     }
 
     for over_src in [
@@ -1609,21 +1901,24 @@ fn yaml_exact_max_depth_consistency_between_parser_and_projector() {
         b"[a: [b: [c: 1]]]",
     ] {
         assert_eq!(
-            parse_yaml_cst_with_depth(SourceBuf::from_utf8(over_src.to_vec()).unwrap(), 4)
-                .unwrap_err(),
+            parse_yaml_cst(SourceBuf::from_utf8(over_src.to_vec()).unwrap(), 4).unwrap_err(),
             EditError::Limit(CstLimitError::NodeLimitExceeded),
             "depth > 4 must fail parser for {:?}",
             String::from_utf8_lossy(over_src)
         );
         let parsed_loose =
-            parse_yaml_cst_with_depth(SourceBuf::from_utf8(over_src.to_vec()).unwrap(), 16)
-                .unwrap();
+            parse_yaml_cst(SourceBuf::from_utf8(over_src.to_vec()).unwrap(), 16).unwrap();
         assert_eq!(
-            project_yaml_document_tape_with_limits(
+            project_yaml_document_tape(
                 &parsed_loose,
                 0,
-                DuplicateKeyPolicy::Last,
-                limits_4
+                stury::formats::yaml::YamlReadOptions {
+                    dup_policy: DuplicateKeyPolicy::Last,
+                    limits: limits_4,
+                    ..stury::formats::yaml::YamlReadOptions::for_source_len(
+                        parsed_loose.source().len()
+                    )
+                }
             )
             .unwrap_err(),
             EditError::Limit(CstLimitError::NodeLimitExceeded),
@@ -1719,7 +2014,12 @@ fn yaml_block_scalar_comments_merge_anchors_and_compact_seq() {
     let mut md = open_unshare("base: &b\n  k: 1\n  m: 2\nderived:\n  <<: *b\n  x: 3\n");
     md.del_p(&[k("derived"), k("k")]);
     let mdo_tree = yaml_tree(md.commit_unshare().bytes);
-    let (tape, _, _) = project_yaml_tape(&mdo_tree).unwrap();
+    let (tape, _, _) = project_yaml_document_tape(
+        &mdo_tree,
+        0,
+        stury::formats::yaml::YamlReadOptions::for_source_len(mdo_tree.source().len()),
+    )
+    .unwrap();
     let d_idx = find_tape_member_val(&tape, 0, "derived").unwrap();
     assert!(find_tape_member_val(&tape, d_idx, "k").is_none());
     assert!(find_tape_member_val(&tape, d_idx, "m").is_some());
@@ -1727,7 +2027,12 @@ fn yaml_block_scalar_comments_merge_anchors_and_compact_seq() {
     let mut mr = open_unshare("base: &b\n  k: 1\nderived:\n  <<: *b\n  x: 2\n");
     mr.ren_p(&[k("derived"), k("k")], "k2");
     let mro_tree = yaml_tree(mr.commit_unshare().bytes);
-    let (rtape, _, _) = project_yaml_tape(&mro_tree).unwrap();
+    let (rtape, _, _) = project_yaml_document_tape(
+        &mro_tree,
+        0,
+        stury::formats::yaml::YamlReadOptions::for_source_len(mro_tree.source().len()),
+    )
+    .unwrap();
     let rd = find_tape_member_val(&rtape, 0, "derived").unwrap();
     assert!(find_tape_member_val(&rtape, rd, "k").is_none());
     assert!(find_tape_member_val(&rtape, rd, "k2").is_some());
@@ -1781,7 +2086,12 @@ fn yaml_rollback_explicit_indent_projection_flow_and_merge_insert() {
     // 2. replace_raw explicit block-scalar indent (`|1`, `>1`) preserves exact leading spaces.
     let bio = edit_yaml("a: old\n", |bi| bi.rep_raw(&[k("a")], "|1\n hello\n"));
     let bio_tree = yaml_tree(&bio);
-    let (btape, _, _) = project_yaml_tape(&bio_tree).unwrap();
+    let (btape, _, _) = project_yaml_document_tape(
+        &bio_tree,
+        0,
+        stury::formats::yaml::YamlReadOptions::for_source_len(bio_tree.source().len()),
+    )
+    .unwrap();
     assert_eq!(
         decode_tape_str(&btape, find_tape_member_val(&btape, 0, "a").unwrap()),
         "hello\n"
@@ -1790,12 +2100,22 @@ fn yaml_rollback_explicit_indent_projection_flow_and_merge_insert() {
     // 3. Projection: same-mapping alias keys, `<<: *seq_of_maps`, nested alias provenance.
     for doc in [b"a: &k foo\n*k : 1\n".as_slice(), b"&k a: 1\n*k : 2\n"] {
         let t = yaml_tree(doc);
-        let (tape, _, _) = project_yaml_tape(&t).unwrap();
+        let (tape, _, _) = project_yaml_document_tape(
+            &t,
+            0,
+            stury::formats::yaml::YamlReadOptions::for_source_len(t.source().len()),
+        )
+        .unwrap();
         assert!(tape.container_len(0).unwrap() >= 1);
     }
 
     let smt = yaml_tree("bases: &bases\n  - x: 1\n  - y: 2\nderived:\n  <<: *bases\n");
-    let (sm_tape, _, _) = project_yaml_tape(&smt).unwrap();
+    let (sm_tape, _, _) = project_yaml_document_tape(
+        &smt,
+        0,
+        stury::formats::yaml::YamlReadOptions::for_source_len(smt.source().len()),
+    )
+    .unwrap();
     let drv = find_tape_member_val(&sm_tape, 0, "derived").unwrap();
     assert!(find_tape_member_val(&sm_tape, drv, "x").is_some());
     assert!(find_tape_member_val(&sm_tape, drv, "y").is_some());
@@ -1828,7 +2148,12 @@ fn yaml_rollback_explicit_indent_projection_flow_and_merge_insert() {
         s.block_to_flow(p(&[k("m")])).unwrap()
     });
     let bf2_tree = yaml_tree(&bf2_out);
-    let (bf2_tape, _, _) = project_yaml_tape(&bf2_tree).unwrap();
+    let (bf2_tape, _, _) = project_yaml_document_tape(
+        &bf2_tree,
+        0,
+        stury::formats::yaml::YamlReadOptions::for_source_len(bf2_tree.source().len()),
+    )
+    .unwrap();
     let m_idx = find_tape_member_val(&bf2_tape, 0, "m").unwrap();
     assert_eq!(
         decode_tape_str(
@@ -1852,7 +2177,12 @@ fn yaml_non_finite_float_and_null_keys_match_across_scalar_jq_and_sq() {
 
     let yaml = ".nan: 1\n.inf: 2\n-.inf: 3\nnull: 4\n";
     let tree = yaml_tree(yaml);
-    let (tape, _, _) = project_yaml_tape(&tree).unwrap();
+    let (tape, _, _) = project_yaml_document_tape(
+        &tree,
+        0,
+        stury::formats::yaml::YamlReadOptions::for_source_len(tree.source().len()),
+    )
+    .unwrap();
     let expected_json = r#"{"NaN":1,"Infinity":2,"-Infinity":3,"null":4}"#;
 
     // 1. `TreeTape::to_scalar` preserves non-finite float and null keys without collapsing to `""`.
@@ -1867,7 +2197,12 @@ fn yaml_non_finite_float_and_null_keys_match_across_scalar_jq_and_sq() {
     );
 
     let extra_tree = yaml_tree("~: 10\ntrue: 11\nfalse: 12\n42: 13\n1.5: 14\n");
-    let (extra_tape, _, _) = project_yaml_tape(&extra_tree).unwrap();
+    let (extra_tape, _, _) = project_yaml_document_tape(
+        &extra_tree,
+        0,
+        stury::formats::yaml::YamlReadOptions::for_source_len(extra_tree.source().len()),
+    )
+    .unwrap();
     assert_eq!(
         extra_tape.to_scalar(0),
         ScalarValue::Struct(vec![
@@ -1903,9 +2238,9 @@ fn yaml_non_finite_float_and_null_keys_match_across_scalar_jq_and_sq() {
         use stury::lang::jq::compile_jq;
 
         let eval_jq = |filter: &str| -> String {
-            let compiled = compile_jq(filter).unwrap();
+            let compiled = compile_jq(filter, &Default::default()).unwrap();
             let mut store = VmStore::new(tape.src());
-            let tid = store.attach_tape(&tape);
+            let tid = store.attach_tape(&tape, None);
             let mut hooks = JqRuntimeHooks::default();
             let out = eval_jq_program(
                 &compiled.program,

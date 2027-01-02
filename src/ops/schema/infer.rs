@@ -24,7 +24,7 @@ use crate::model::write::write_timestamp64_bytes;
 use crate::model::write::{write_date32_bytes, write_timestamp64_raw_bytes};
 use crate::model::{
     DemandSink, NodeKind as TapeKind, NodeRole, SinkAction, TreeTape, node_flags as tape_flags,
-    unescape_json_string,
+    unescape_json_string_append,
 };
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
@@ -331,7 +331,7 @@ impl PathStats {
     /// Returns the estimated distinct string cardinality from the embedded [`UltraLogLog`] sketch.
     #[cfg(test)]
     #[must_use]
-    pub fn estimated_distinct_strings(&self) -> f64 {
+    fn estimated_distinct_strings(&self) -> f64 {
         if self.type_counts[4] == 0 {
             0.0
         } else if (self.flags & F_TOPK_OVF) == 0 {
@@ -343,7 +343,7 @@ impl PathStats {
     /// Returns the approximate numeric quantile `q in [0.0, 1.0]` from the embedded sketches.
     #[cfg(test)]
     #[must_use]
-    pub fn numeric_quantile(&self, q: f64) -> Option<f64> {
+    fn numeric_quantile(&self, q: f64) -> Option<f64> {
         self.num_dd
             .as_ref()
             .filter(|d| d.count() > 0)
@@ -555,14 +555,14 @@ impl PathStats {
             }
         }
     }
-    fn insert_shape_no_trunc(&mut self, cl: ShapeCluster) {
+    fn insert_shape_no_trunc(&mut self, cl: &ShapeCluster) {
         if let Some(s) = self.shapes.iter_mut().find(|c| {
             c.key_counts.len() == cl.key_counts.len()
                 && c.key_counts.keys().eq(cl.key_counts.keys())
         }) {
-            s.merge_with(&cl);
+            s.merge_with(cl);
         } else {
-            self.shapes.push(cl);
+            self.shapes.push(cl.clone());
         }
     }
     fn finish_shapes(&mut self) {
@@ -573,7 +573,7 @@ impl PathStats {
         }
     }
     fn add_shape(&mut self, cl: ShapeCluster) {
-        self.insert_shape_no_trunc(cl);
+        self.insert_shape_no_trunc(&cl);
         self.finish_shapes();
     }
     /// Associatively and commutatively merges `other` into `self`.
@@ -626,9 +626,15 @@ impl PathStats {
                 let e = dst.entry(k.clone()).or_insert(0);
                 *e = e.saturating_add(c);
             }
-            while dst.len() > cap {
+            if dst.len() > cap {
                 *flags |= ovf;
-                let _ = evict_min_entry(dst);
+                let excess = dst.len() - cap;
+                let mut entries: Vec<(u64, String)> =
+                    dst.iter().map(|(k, &v)| (v, k.clone())).collect();
+                entries.sort_unstable_by(|(ca, ka), (cb, kb)| ca.cmp(cb).then_with(|| kb.cmp(ka)));
+                for (_, k) in entries.into_iter().take(excess) {
+                    dst.remove(&k);
+                }
             }
         };
         merge_counts(
@@ -647,7 +653,7 @@ impl PathStats {
             F_PROP_OVF,
         );
         for cl in &other.shapes {
-            self.insert_shape_no_trunc(cl.clone());
+            self.insert_shape_no_trunc(cl);
         }
         self.finish_shapes();
     }
@@ -684,7 +690,7 @@ impl SchemaInferrer {
     }
     #[cfg(test)]
     #[must_use]
-    pub(crate) fn active_path_count(&self) -> usize {
+    fn active_path_count(&self) -> usize {
         self.paths.len()
     }
     #[cfg(test)]
@@ -694,12 +700,12 @@ impl SchemaInferrer {
     }
     #[cfg(test)]
     #[must_use]
-    pub(crate) const fn collapsed_path_count(&self) -> u64 {
+    const fn collapsed_path_count(&self) -> u64 {
         self.collapsed_paths
     }
     #[cfg(test)]
     #[must_use]
-    pub(crate) fn path_stats(&self, path: &str) -> Option<&PathStats> {
+    fn path_stats(&self, path: &str) -> Option<&PathStats> {
         let key: PathKey = parse_ptr_segs(path)
             .into_iter()
             .map(|r| match r.as_str() {
@@ -896,10 +902,12 @@ impl SchemaInferrer {
             src,
             scratch: Vec::with_capacity(128),
         };
-        json::parse(src, &mut sink).map_err(|e| SchemaError::Syntax {
-            dialect: SchemaDialect::JsonDraft202012,
-            offset: usize::try_from(e.offset).unwrap_or(usize::MAX),
-            message: format!("{e}"),
+        json::parse(src, &mut sink, json::ParseOptions::default()).map_err(|e| {
+            SchemaError::Syntax {
+                dialect: SchemaDialect::JsonDraft202012,
+                offset: usize::try_from(e.offset).unwrap_or(usize::MAX),
+                message: format!("{e}"),
+            }
         })?;
         self.refresh_bytes();
         Ok(())
@@ -1053,7 +1061,7 @@ impl SchemaInferrer {
         copy.finish_two_pass_with(|doc| -> Result<Vec<String>, SchemaError> {
             let mut fails = BTreeSet::new();
             for &rec in inputs {
-                let r = validate_json_bytes(doc, rec, opts, &mut sc);
+                let r = validate_json_bytes(doc, rec, opts, &mut sc, None);
                 if r.valid || r.details.iter().any(|d| d.rule_id == "syntax") {
                     continue;
                 }
@@ -1455,10 +1463,13 @@ impl DemandSink for InferJsonSink<'_> {
                     self.obs.key = Some(KeyState::Oversized);
                     return ((), SinkAction::Continue);
                 }
-                let bytes = if (flags & tape_flags::NEEDS_DECODE) != 0
-                    && unescape_json_string(raw, &mut self.scratch).is_ok()
-                {
-                    self.scratch.as_slice()
+                let bytes = if (flags & tape_flags::NEEDS_DECODE) != 0 {
+                    self.scratch.clear();
+                    if unescape_json_string_append(raw, &mut self.scratch).is_ok() {
+                        self.scratch.as_slice()
+                    } else {
+                        raw
+                    }
                 } else {
                     raw
                 };
@@ -1517,18 +1528,20 @@ fn feed_tape_element(
     let (end, first_content) = xml_elem_bounds(tape, idx);
     let (mut attrs, mut children, mut all_text, mut non_ws_text) = (
         Vec::new(),
-        Vec::<(String, Vec<usize>)>::new(),
+        BTreeMap::<alloc::borrow::Cow<'_, str>, Vec<usize>>::new(),
         String::new(),
         String::new(),
     );
+    let mut key_buf = String::new();
     xml_for_each_attr(tape, idx, end, first_content, |ki, vi| {
-        let mut k = String::from("@");
-        k.push_str(&tape.decode_string_lossy(nodes[ki], sc));
+        key_buf.clear();
+        key_buf.push('@');
+        key_buf.push_str(&tape.decode_string_lossy(nodes[ki], sc));
         let v = tape
             .raw_bytes(nodes[vi])
-            .map(|b| String::from_utf8_lossy(b).into_owned())
+            .map(String::from_utf8_lossy)
             .unwrap_or_default();
-        attrs.push((k, v));
+        attrs.push((key_buf.clone(), v));
     });
     let mut cur = first_content;
     while cur < end {
@@ -1538,13 +1551,9 @@ fn feed_tape_element(
                 let tag = nodes
                     .get(cur + 1)
                     .and_then(|tn| tape.raw_bytes(*tn))
-                    .map(|b| String::from_utf8_lossy(b).into_owned())
+                    .map(String::from_utf8_lossy)
                     .unwrap_or_default();
-                if let Some((_, list)) = children.iter_mut().find(|(t, _)| *t == tag) {
-                    list.push(cur);
-                } else {
-                    children.push((tag, alloc::vec![cur]));
-                }
+                children.entry(tag).or_default().push(cur);
                 cur = tape.next_sibling(cur);
             }
             Some(TapeKind::Text) => {
@@ -2107,62 +2116,6 @@ impl Builder<'_> {
         Ok(Some(self.doc.push_list_node(nk, ST::OBJECT, &br)?))
     }
 }
-fn infer_with(
-    opts: InferOptions,
-    feed: impl FnOnce(&mut SchemaInferrer) -> Result<(), SchemaError>,
-) -> Result<SchemaDoc, SchemaError> {
-    let mut inf = SchemaInferrer::new(opts);
-    feed(&mut inf)?;
-    inf.finish()
-}
-/// Convenience helper inferring a compiled [`SchemaDoc`] directly from JSON bytes.
-pub fn infer_json(src: &[u8], opts: InferOptions) -> Result<SchemaDoc, SchemaError> {
-    infer_with(opts, |inf| inf.observe_json(src))
-}
-/// Infers a [`SchemaDoc`] from JSON bytes with two-pass validation widening.
-pub fn infer_json_two_pass(
-    src: &[u8],
-    opts: InferOptions,
-    val_opts: &ValidateOptions,
-) -> Result<SchemaDoc, SchemaError> {
-    let mut inf = SchemaInferrer::new(opts);
-    inf.observe_json(src)?;
-    inf.finish_two_pass_json(&[src], val_opts)
-}
-/// Infers a [`SchemaDoc`] from NDJSON records with two-pass validation widening.
-pub fn infer_ndjson_two_pass(
-    src: &[u8],
-    opts: InferOptions,
-    val_opts: &ValidateOptions,
-) -> Result<SchemaDoc, SchemaError> {
-    let (mut inf, mut recs) = (SchemaInferrer::new(opts), Vec::new());
-    for line in src
-        .split(|&b| b == b'\n')
-        .map(<[u8]>::trim_ascii)
-        .filter(|t| !t.is_empty())
-    {
-        inf.observe_json(line)?;
-        recs.push(line);
-    }
-    inf.finish_two_pass_json(&recs, val_opts)
-}
-/// Convenience helper inferring a compiled [`SchemaDoc`] from a [`TreeTape`].
-pub fn infer_tape(tape: &TreeTape<'_>, opts: InferOptions) -> Result<SchemaDoc, SchemaError> {
-    infer_with(opts, |inf| inf.observe_tape(tape))
-}
-/// Convenience helper inferring a compiled [`SchemaDoc`] from columnar [`VectorBatch`]es.
-#[cfg(feature = "__columnar")]
-pub fn infer_batches(
-    batches: &[VectorBatch<'_>],
-    col_names: &[&str],
-    opts: InferOptions,
-) -> Result<SchemaDoc, SchemaError> {
-    infer_with(opts, |inf| {
-        batches
-            .iter()
-            .try_for_each(|b| inf.observe_batch(b, col_names))
-    })
-}
 // MDL math, clustering, pointer parsing, and format detectors.
 fn format_path_key(key: &[PathSeg]) -> String {
     let mut out = String::new();
@@ -2556,7 +2509,11 @@ mod tests {
 
     #[test]
     fn infer_tape_ndjson_and_two_pass_widening() {
-        let tape = json::build(br#"{"code":"A","n":5}"#).unwrap();
+        let tape = json::build(
+            br#"{"code":"A","n":5}"#,
+            crate::formats::json::ParseOptions::default(),
+        )
+        .unwrap();
         let mut inf = SchemaInferrer::new(InferOptions::default());
         for _ in 0..10 {
             inf.observe_tape(&tape).unwrap();
@@ -2601,12 +2558,16 @@ mod tests {
                 .types
                 .contains(ST::JSON_NUM)
         );
-        assert!(
-            infer_json(br#"{"x":1}"#, InferOptions::default())
-                .unwrap()
-                .compiled
-        );
-        assert!(infer_tape(&tape, InferOptions::default()).unwrap().compiled);
+        assert!({
+            let mut inf = SchemaInferrer::new(InferOptions::default());
+            inf.observe_json(br#"{"x":1}"#).unwrap();
+            inf.finish().unwrap().compiled
+        });
+        assert!({
+            let mut inf = SchemaInferrer::new(InferOptions::default());
+            inf.observe_tape(&tape).unwrap();
+            inf.finish().unwrap().compiled
+        });
     }
 
     #[cfg(feature = "__columnar")]
@@ -2620,7 +2581,9 @@ mod tests {
             4,
             0,
         );
-        let doc = infer_batches(&[batch], &["count", "color"], InferOptions::default()).unwrap();
+        let mut inf = SchemaInferrer::new(InferOptions::default());
+        inf.observe_batch(&batch, &["count", "color"]).unwrap();
+        let doc = inf.finish().unwrap();
         let obj = root_obj(&doc);
         assert_eq!((obj.props.len(), obj.required.len()), (2, 2));
     }
@@ -2927,15 +2890,23 @@ mod tests {
         );
     }
 
+    fn infer_tape_test(tape: &TreeTape<'_>) -> SchemaDoc {
+        let mut inf = SchemaInferrer::new(InferOptions::default());
+        inf.observe_tape(tape).unwrap();
+        inf.finish().unwrap()
+    }
+
     #[test]
     fn feed_tape_depth_cap_bytes_and_xml() {
         let deep = format!("{}1{}", "[".repeat(200), "]".repeat(200));
         assert!(
-            infer_tape(
-                &json::build(deep.as_bytes()).unwrap(),
-                InferOptions::default()
+            infer_tape_test(
+                &json::build(
+                    deep.as_bytes(),
+                    crate::formats::json::ParseOptions::default()
+                )
+                .unwrap(),
             )
-            .unwrap()
             .compiled
         );
 
@@ -2953,7 +2924,7 @@ mod tests {
             Vec::new(),
             raw.len() as u64,
         );
-        let bdoc = infer_tape(&bytes_tape, InferOptions::default()).unwrap();
+        let bdoc = infer_tape_test(&bytes_tape);
         assert!(
             bdoc.node(bdoc.root).unwrap().types.contains(ST::BINARY)
                 && tu::check_tape(&bdoc, &bytes_tape).valid
@@ -2961,11 +2932,12 @@ mod tests {
 
         #[cfg(feature = "fmt-xml")]
         {
-            let (xtape, _) = crate::formats::xml::parse_xml_to_tape(
+            let (xtape, _) = crate::formats::xml::parse_xml_tape(
                 br#"<order id="42"><item>apple</item><item>banana</item></order>"#,
+                &crate::formats::xml::XmlReadOptions::default(),
             )
             .unwrap();
-            let xdoc = infer_tape(&xtape, InferOptions::default()).unwrap();
+            let xdoc = infer_tape_test(&xtape);
             let obj = root_obj(&xdoc);
             assert!(
                 xdoc.symbols
@@ -3023,7 +2995,7 @@ mod tests {
             variant_enc::encode_object(&mut obj_bytes, &[(0, fv.as_slice())]);
             vviews.push(StringView::try_new_inline(&obj_bytes).unwrap_or_else(|| {
                 let len = obj_bytes.len();
-                let bi = vbufs.push(BufferBacking::from_vec(obj_bytes));
+                let bi = vbufs.push(BufferBacking::from_vec(obj_bytes, None).unwrap());
                 StringView::new_outline(&vbufs.as_slice()[bi as usize].as_slice()[..len], bi, 0)
             }));
         }
@@ -3115,11 +3087,10 @@ mod tests {
 
     #[test]
     fn single_16_field_object_stays_fixed_struct() {
-        let doc = infer_json(
-            obj_kv(20, "field_", |i| format!("{i}")).as_bytes(),
-            InferOptions::default(),
-        )
-        .unwrap();
+        let mut inf = SchemaInferrer::new(InferOptions::default());
+        inf.observe_json(obj_kv(20, "field_", |i| format!("{i}")).as_bytes())
+            .unwrap();
+        let doc = inf.finish().unwrap();
         let obj = root_obj(&doc);
         assert!(obj.props.len() == 20 && obj.additional_props.is_none());
     }

@@ -271,10 +271,13 @@ pub(super) fn eval_logic_cols<'src>(
     })
 }
 
-fn col_row_utf8_bytes<'a>(col: &'a ColumnVector<'_>, row: usize) -> Option<&'a [u8]> {
-    match col.row_view(row) {
+fn col_row_utf8_bytes<'a>(
+    dec: &crate::model::columnar::DecodedSlice<'a>,
+    row: usize,
+) -> Option<&'a [u8]> {
+    match dec.row_view(row) {
         Some(crate::model::value_view::ValueView::Utf8(b)) => Some(b),
-        _ => match col.decode().row_variant_ref(row) {
+        _ => match dec.row_variant_ref(row) {
             Some(VariantRef::Str(b)) => Some(b),
             _ => None,
         },
@@ -308,13 +311,14 @@ pub(super) fn eval_regex_match<'src>(
         }
     };
     let (compiled, scratch) = cache.get_or_compile(spec)?;
+    let l_dec = lhs.decode();
     let (mut out, mut val_bm, mut abs_bm) = (Vec::with_capacity(len), None, None);
     for i in 0..len {
         let ok_res = if let Some(code) = l_err.code_at(i).or_else(|| r_err.code_at(i)) {
             Err(code)
         } else {
             match col_row_kind(lhs, i) {
-                RowKind::Valid => col_row_utf8_bytes(lhs, i)
+                RowKind::Valid => col_row_utf8_bytes(&l_dec, i)
                     .map(|b| Some(compiled.is_match(b, scratch)))
                     .ok_or(EvalErrorCode::TypeMismatch),
                 RowKind::Null | RowKind::Absent if dialect == EvalDialect::Jq2vl => {

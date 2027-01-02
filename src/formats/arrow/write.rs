@@ -40,8 +40,6 @@ pub struct ArrowWriteOptions {
     pub compression: ArrowCompression,
     /// Buffer alignment in bytes (`8` or `64`; default `8`).
     pub alignment: usize,
-    /// Emit `Utf8View`/`BinaryView` (`true`, default) or classic `Utf8`/`Binary` with `i32` offsets.
-    pub use_string_view: bool,
     /// Optional interned timezone name table resolving `tz_id >= 2` (`0` = naive, `1` = `"UTC"`).
     pub timezones: TimezoneTable,
 }
@@ -53,7 +51,6 @@ impl Default for ArrowWriteOptions {
             format: ArrowFormat::File,
             compression: ArrowCompression::None,
             alignment: 8,
-            use_string_view: true,
             timezones: TimezoneTable::new(),
         }
     }
@@ -114,15 +111,6 @@ impl ArrowBatchWriter {
         }
     }
 
-    /// Creates an [`ArrowBatchWriter`] with explicit [`ArrowFormat`] framing (`File` or `Stream`).
-    #[must_use]
-    pub fn with_format(format: ArrowFormat) -> Self {
-        Self::new(ArrowWriteOptions {
-            format,
-            ..ArrowWriteOptions::default()
-        })
-    }
-
     /// Creates an [`ArrowBatchWriter`] from generic [`WriteOptions`], selecting
     /// [`ArrowFormat::Stream`] when explicit record framing is requested and defaulting to
     /// [`ArrowFormat::File`].
@@ -131,7 +119,15 @@ impl ArrowBatchWriter {
             Some(RecordFraming::Newline | RecordFraming::RecordSeparator) => ArrowFormat::Stream,
             None => ArrowFormat::File,
         };
-        Ok(Self::with_format(format))
+        Ok(Self::new(ArrowWriteOptions {
+            format,
+            ..ArrowWriteOptions::default()
+        }))
+    }
+
+    pub(crate) fn with_timezones(mut self, timezones: TimezoneTable) -> Self {
+        self.opts.timezones = timezones;
+        self
     }
 
     /// Begins an Arrow IPC stream with an explicit [`ArrowSchema`].
@@ -217,7 +213,7 @@ impl ArrowBatchWriter {
             let eq = |a: &ColumnVector<'_>, b: &ColumnVector<'_>, n| {
                 (0..n).all(|i| a.slice_row_scalar(i) == b.slice_row_scalar(i))
             };
-            let owned = (**values).clone().into_owned();
+            let owned = (**values).clone().into_owned(None).unwrap();
             if let Some(prev) = batch_dicts.get(&de.id) {
                 return if prev.len() == owned.len() && eq(prev, &owned, owned.len()) {
                     Ok(())
@@ -287,40 +283,15 @@ fn write_buf(
     Ok(out)
 }
 
-/// Convenience helper serializing batches into an Arrow IPC File byte buffer.
-pub fn write_arrow_file(
+/// Convenience helper serializing batches into an Arrow IPC File or Stream byte buffer
+/// according to `o.format`.
+pub fn write_arrow(
     n: &[&str],
     s: &[LogicalType],
     bs: &[VectorBatch<'_>],
     o: ArrowWriteOptions,
 ) -> Result<Vec<u8>, WriteError> {
-    write_buf(
-        n,
-        s,
-        bs,
-        ArrowWriteOptions {
-            format: ArrowFormat::File,
-            ..o
-        },
-    )
-}
-
-/// Convenience helper serializing batches into an Arrow IPC Stream byte buffer.
-pub fn write_arrow_stream(
-    n: &[&str],
-    s: &[LogicalType],
-    bs: &[VectorBatch<'_>],
-    o: ArrowWriteOptions,
-) -> Result<Vec<u8>, WriteError> {
-    write_buf(
-        n,
-        s,
-        bs,
-        ArrowWriteOptions {
-            format: ArrowFormat::Stream,
-            ..o
-        },
-    )
+    write_buf(n, s, bs, o)
 }
 
 impl FormatBatchWriter for ArrowBatchWriter {
@@ -342,16 +313,9 @@ impl FormatBatchWriter for ArrowBatchWriter {
         let fields = names
             .iter()
             .zip(schema)
-            .map(|(&n, t)| {
-                to_field(
-                    n,
-                    t,
-                    self.opts.use_string_view,
-                    &self.opts.timezones,
-                    &mut did,
-                )
-            })
-            .collect();
+            .map(|(&n, t)| to_field(n, t, &self.opts.timezones, &mut did))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(err_to_write)?;
         self.begin_arrow_schema(
             ArrowSchema {
                 fields,
@@ -430,10 +394,9 @@ impl FormatBatchWriter for ArrowBatchWriter {
 fn to_field(
     name: &str,
     ty: &LogicalType,
-    view: bool,
     tzs: &TimezoneTable,
     did: &mut i64,
-) -> ArrowField {
+) -> Result<ArrowField, ArrowError> {
     let mut dictionary = None;
     let data_type = match ty {
         LogicalType::Dict {
@@ -449,7 +412,7 @@ fn to_field(
                 index_signed: true,
                 is_ordered: false,
             });
-            to_field(name, value_type, view, tzs, did).data_type
+            to_field(name, value_type, tzs, did)?.data_type
         }
         LogicalType::Null => ArrowType::Null,
         LogicalType::Bool => ArrowType::Bool,
@@ -458,62 +421,53 @@ fn to_field(
         LogicalType::UInt64 => ArrowType::UInt64,
         LogicalType::Float64 => ArrowType::Float64,
         LogicalType::Date32 => ArrowType::Date32,
-        LogicalType::Timestamp64 { unit, tz_id } => ArrowType::Timestamp {
-            unit: *unit,
-            timezone: tzs.resolve_or_utc(*tz_id).map(String::from),
-        },
+        LogicalType::Timestamp64 { unit, tz_id } => {
+            let timezone = if *tz_id == TimezoneTable::NAIVE {
+                None
+            } else {
+                let tz_name = tzs.resolve(*tz_id).ok_or(ArrowError::InvalidArgument(
+                    "unregistered timestamp tz_id in ArrowWriteOptions::timezones",
+                ))?;
+                Some(String::from(tz_name))
+            };
+            ArrowType::Timestamp {
+                unit: *unit,
+                timezone,
+            }
+        }
         LogicalType::Decimal { precision, scale } => ArrowType::Decimal128 {
             precision: *precision,
             scale: *scale,
         },
-        LogicalType::Utf8 => {
-            if view {
-                ArrowType::Utf8View
-            } else {
-                ArrowType::Utf8
-            }
-        }
-        LogicalType::Binary => {
-            if view {
-                ArrowType::BinaryView
-            } else {
-                ArrowType::Binary
-            }
-        }
-        LogicalType::Variant => {
-            let bin = if view {
-                ArrowType::BinaryView
-            } else {
-                ArrowType::Binary
-            };
-            ArrowType::Variant(alloc::vec![
-                ArrowField {
-                    name: String::from("metadata"),
-                    data_type: bin.clone(),
-                    nullable: false,
-                    dictionary: None,
-                },
-                ArrowField {
-                    name: String::from("value"),
-                    data_type: bin,
-                    nullable: false,
-                    dictionary: None,
-                },
-            ])
-        }
-        LogicalType::List(el) => ArrowType::List(Box::new(to_field("item", el, view, tzs, did))),
+        LogicalType::Utf8 => ArrowType::Utf8View,
+        LogicalType::Binary => ArrowType::BinaryView,
+        LogicalType::Variant => ArrowType::Variant(alloc::vec![
+            ArrowField {
+                name: String::from("metadata"),
+                data_type: ArrowType::BinaryView,
+                nullable: false,
+                dictionary: None,
+            },
+            ArrowField {
+                name: String::from("value"),
+                data_type: ArrowType::BinaryView,
+                nullable: false,
+                dictionary: None,
+            },
+        ]),
+        LogicalType::List(el) => ArrowType::List(Box::new(to_field("item", el, tzs, did)?)),
         LogicalType::Struct(fs) => ArrowType::Struct(
             fs.iter()
-                .map(|(n, t)| to_field(n, t, view, tzs, did))
-                .collect(),
+                .map(|(n, t)| to_field(n, t, tzs, did))
+                .collect::<Result<Vec<_>, _>>()?,
         ),
     };
-    ArrowField {
+    Ok(ArrowField {
         name: String::from(name),
         data_type,
         nullable: true,
         dictionary,
-    }
+    })
 }
 
 #[inline]
@@ -782,8 +736,9 @@ impl BatchBufs {
                 self.bufs.push(out);
             }
             ArrowType::Utf8 | ArrowType::Binary | ArrowType::LargeUtf8 | ArrowType::LargeBinary => {
-                let lg = matches!(f.data_type, ArrowType::LargeUtf8 | ArrowType::LargeBinary);
-                self.push_offset_bytes(lg, rows, |i, d| d.extend_from_slice(&row_bytes(col, i)))?;
+                return Err(ArrowError::Unsupported(
+                    "Arrow writer emits Utf8View/BinaryView; classic offset-based Utf8/Binary writing is unsupported",
+                ));
             }
             ArrowType::Utf8View | ArrowType::BinaryView => {
                 if let ColumnData::StringView { views, buffers } = &col.data {
@@ -867,6 +822,18 @@ impl BatchBufs {
     }
 
     #[inline]
+    fn push_variant_view(vb: &mut Vec<u8>, db: &mut Vec<u8>, b: &[u8]) {
+        let sv = if b.len() <= 12 {
+            StringView::new_inline(b)
+        } else {
+            let o = db.len() as u32;
+            db.extend_from_slice(b);
+            StringView::new_outline(b, 0, o)
+        };
+        Self::push_sv_words(vb, sv);
+    }
+
+    #[inline]
     fn push_views_from_iter<B: AsRef<[u8]>>(
         &mut self,
         rows: usize,
@@ -875,39 +842,9 @@ impl BatchBufs {
         let (mut vb, mut db) = (Vec::with_capacity(rows * 16), Vec::new());
         for i in 0..rows {
             let bytes = get_bytes(i);
-            let b = bytes.as_ref();
-            let sv = if b.len() <= 12 {
-                StringView::new_inline(b)
-            } else {
-                let o = db.len() as u32;
-                db.extend_from_slice(b);
-                StringView::new_outline(b, 0, o)
-            };
-            Self::push_sv_words(&mut vb, sv);
+            Self::push_variant_view(&mut vb, &mut db, bytes.as_ref());
         }
         self.push_view_bufs(vb, (!db.is_empty()).then_some(db).into_iter());
-    }
-
-    #[inline]
-    fn push_offset_bytes(
-        &mut self,
-        large: bool,
-        rows: usize,
-        mut append_row: impl FnMut(usize, &mut Vec<u8>),
-    ) -> Result<(), ArrowError> {
-        let (mut offs, mut data) = (Vec::new(), Vec::new());
-        for i in 0..=rows {
-            if i > 0 {
-                append_row(i - 1, &mut data);
-            }
-            if large {
-                offs.extend_from_slice(&(data.len() as i64).to_le_bytes());
-            } else {
-                push_i32(data.len(), &mut offs)?;
-            }
-        }
-        self.bufs.extend([offs, data]);
-        Ok(())
     }
 
     #[inline(always)]
@@ -939,67 +876,74 @@ impl BatchBufs {
         col: &ColumnVector<'_>,
         rows: usize,
     ) -> Result<(), ArrowError> {
-        let vc_opt = match &col.data {
-            ColumnData::Variant(vc) => Some(vc.as_ref()),
-            _ => None,
-        };
-        let owned_pairs: Vec<(Vec<u8>, Vec<u8>)> = if vc_opt.is_none() {
-            const NULL_VAL: [u8; 1] = [0];
-            (0..rows)
-                .map(|i| {
-                    if col.is_valid(i)
-                        && let ScalarValue::Variant(framed) = col.slice_row_scalar(i)
-                        && let Some((m, v)) = decode_variant_framed(&framed)
-                    {
-                        (m.to_vec(), v.to_vec())
-                    } else {
-                        (VARIANT_EMPTY_METADATA.to_vec(), NULL_VAL.to_vec())
-                    }
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
-        for cf in cfs {
-            let is_meta = cf.name == "metadata";
-            match &cf.data_type {
-                ArrowType::BinaryView => match vc_opt {
-                    Some(vc) if is_meta => match &vc.metadata {
+        if let ColumnData::Variant(vc) = &col.data {
+            for cf in cfs {
+                if !matches!(cf.data_type, ArrowType::BinaryView) {
+                    return Err(ArrowError::InvalidArgument(
+                        "variant child must be BinaryView",
+                    ));
+                }
+                if cf.name == "metadata" {
+                    match &vc.metadata {
                         VariantMeta::Shared(arc) => self.push_shared_view_child(arc.as_ref(), rows),
                         VariantMeta::PerRow { views, buffers } => {
                             self.push_nonnull_child_hdr(views.len());
                             self.push_views_from_slice(views, buffers.as_slice());
                         }
-                    },
-                    Some(vc) => {
-                        self.push_nonnull_child_hdr(vc.values.len());
-                        self.push_views_from_slice(&vc.values, vc.buffers.as_slice());
                     }
-                    None => {
-                        self.push_nonnull_child_hdr(rows);
-                        self.push_views_from_iter(rows, |i| {
-                            if is_meta {
-                                owned_pairs[i].0.as_slice()
-                            } else {
-                                owned_pairs[i].1.as_slice()
-                            }
-                        });
-                    }
-                },
-                ArrowType::Binary | ArrowType::LargeBinary => {
-                    let lg = matches!(cf.data_type, ArrowType::LargeBinary);
-                    self.push_nonnull_child_hdr(rows);
-                    self.push_offset_bytes(lg, rows, |i, d| {
-                        d.extend_from_slice(match vc_opt {
-                            Some(vc) if is_meta => vc.meta_for_row(i),
-                            Some(vc) => vc.raw_value(i),
-                            None if is_meta => owned_pairs[i].0.as_slice(),
-                            None => owned_pairs[i].1.as_slice(),
-                        });
-                    })?;
+                } else {
+                    self.push_nonnull_child_hdr(vc.values.len());
+                    self.push_views_from_slice(&vc.values, vc.buffers.as_slice());
                 }
-                _ => return Err(ArrowError::InvalidArgument("variant child must be binary")),
             }
+            return Ok(());
+        }
+        for cf in cfs {
+            if !matches!(cf.data_type, ArrowType::BinaryView) {
+                return Err(ArrowError::InvalidArgument(
+                    "variant child must be BinaryView",
+                ));
+            }
+        }
+        const NULL_VAL: [u8; 1] = [0];
+        let (mut meta_vb, mut meta_db) = (Vec::with_capacity(rows * 16), Vec::new());
+        let (mut val_vb, mut val_db) = (Vec::with_capacity(rows * 16), Vec::new());
+        for i in 0..rows {
+            if col.is_valid(i)
+                && let ScalarValue::Variant(framed) = col.slice_row_scalar(i)
+                && let Some((m, v)) = decode_variant_framed(&framed)
+            {
+                Self::push_variant_view(&mut meta_vb, &mut meta_db, m);
+                Self::push_variant_view(&mut val_vb, &mut val_db, v);
+            } else {
+                Self::push_variant_view(&mut meta_vb, &mut meta_db, &VARIANT_EMPTY_METADATA);
+                Self::push_variant_view(&mut val_vb, &mut val_db, &NULL_VAL);
+            }
+        }
+        let mut meta_pair = Some((meta_vb, meta_db));
+        let mut val_pair = Some((val_vb, val_db));
+        let meta_clone = if cfs.iter().filter(|cf| cf.name == "metadata").count() > 1 {
+            meta_pair.clone()
+        } else {
+            None
+        };
+        let val_clone = if cfs.iter().filter(|cf| cf.name != "metadata").count() > 1 {
+            val_pair.clone()
+        } else {
+            None
+        };
+        for cf in cfs {
+            self.push_nonnull_child_hdr(rows);
+            let (vb, db) = if cf.name == "metadata" {
+                meta_pair
+                    .take()
+                    .unwrap_or_else(|| meta_clone.clone().unwrap())
+            } else {
+                val_pair
+                    .take()
+                    .unwrap_or_else(|| val_clone.clone().unwrap())
+            };
+            self.push_view_bufs(vb, (!db.is_empty()).then_some(db).into_iter());
         }
         Ok(())
     }
@@ -1034,10 +978,26 @@ mod tests {
         batch: &VectorBatch<'_>,
         opts: ArrowWriteOptions,
     ) -> [(ArrowSchema, Vec<VectorBatch<'static>>); 2] {
-        let file_bytes =
-            write_arrow_file(names, schema, core::slice::from_ref(batch), opts.clone()).unwrap();
-        let stream_bytes =
-            write_arrow_stream(names, schema, core::slice::from_ref(batch), opts).unwrap();
+        let file_bytes = crate::formats::arrow::write_arrow(
+            names,
+            schema,
+            core::slice::from_ref(batch),
+            crate::formats::arrow::ArrowWriteOptions {
+                format: crate::formats::arrow::ArrowFormat::File,
+                ..(opts.clone())
+            },
+        )
+        .unwrap();
+        let stream_bytes = crate::formats::arrow::write_arrow(
+            names,
+            schema,
+            core::slice::from_ref(batch),
+            crate::formats::arrow::ArrowWriteOptions {
+                format: crate::formats::arrow::ArrowFormat::Stream,
+                ..(opts)
+            },
+        )
+        .unwrap();
         let rd = Arc::new(OwnedReadAt::new(Arc::from(file_bytes)));
         let f = read_arrow_file(
             rd,
@@ -1099,11 +1059,11 @@ mod tests {
         let v0 = if obj_val.len() <= 12 {
             StringView::new_inline(&obj_val)
         } else {
-            let bi = bufs.push(BufferBacking::from_vec(obj_val.clone()));
+            let bi = bufs.push(BufferBacking::from_vec(obj_val.clone(), None).unwrap());
             StringView::new_outline(&obj_val, bi, 0)
         };
         let v1 = StringView::new_inline(&[0]);
-        let bi2 = bufs.push(BufferBacking::from_vec(str_val.clone()));
+        let bi2 = bufs.push(BufferBacking::from_vec(str_val.clone(), None).unwrap());
         let v2 = StringView::new_outline(&str_val, bi2, 0);
         let vc = crate::model::columnar::VariantColumn::from_parts(
             meta.clone(),
@@ -1122,40 +1082,37 @@ mod tests {
             0,
         );
 
-        for use_string_view in [true, false] {
-            let opts = ArrowWriteOptions {
-                use_string_view,
-                ..Default::default()
+        for (sch, batches) in roundtrip_file_and_stream(
+            &["v"],
+            &[LogicalType::Variant],
+            &batch,
+            ArrowWriteOptions::default(),
+        ) {
+            assert!(matches!(sch.fields[0].data_type, ArrowType::Variant(_)));
+            assert_eq!(sch.logical_types(), alloc::vec![LogicalType::Variant]);
+            assert_eq!(batches.len(), 1);
+            let out_col = &batches[0].columns[0];
+            assert_eq!(out_col.logical_type, LogicalType::Variant);
+            assert!(out_col.is_valid(0));
+            assert!(!out_col.is_valid(1));
+            assert!(out_col.is_valid(2));
+            let ColumnData::Variant(out_vc) = &out_col.data else {
+                panic!("expected Variant column");
             };
-            for (sch, batches) in
-                roundtrip_file_and_stream(&["v"], &[LogicalType::Variant], &batch, opts)
-            {
-                assert!(matches!(sch.fields[0].data_type, ArrowType::Variant(_)));
-                assert_eq!(sch.logical_types(), alloc::vec![LogicalType::Variant]);
-                assert_eq!(batches.len(), 1);
-                let out_col = &batches[0].columns[0];
-                assert_eq!(out_col.logical_type, LogicalType::Variant);
-                assert!(out_col.is_valid(0));
-                assert!(!out_col.is_valid(1));
-                assert!(out_col.is_valid(2));
-                let ColumnData::Variant(out_vc) = &out_col.data else {
-                    panic!("expected Variant column");
-                };
-                assert_eq!(out_vc.meta_for_row(0), meta.as_slice());
-                assert_eq!(out_vc.raw_value(0), obj_val.as_slice());
-                assert_eq!(out_vc.raw_value(2), str_val.as_slice());
-            }
+            assert_eq!(out_vc.meta_for_row(0), meta.as_slice());
+            assert_eq!(out_vc.raw_value(0), obj_val.as_slice());
+            assert_eq!(out_vc.raw_value(2), str_val.as_slice());
         }
     }
 
     #[test]
     fn named_timezones_naive_and_utc_roundtrip_file_and_stream() {
         let mut tzs = TimezoneTable::new();
-        let tz_naive = tzs.intern(None);
-        let tz_utc = tzs.intern(Some("UTC"));
-        let tz_ny = tzs.intern(Some("America/New_York"));
-        let tz_zh = tzs.intern(Some("Europe/Zurich"));
-        let tz_ist = tzs.intern(Some("+05:30"));
+        let tz_naive = tzs.try_intern(None).unwrap();
+        let tz_utc = tzs.try_intern(Some("UTC")).unwrap();
+        let tz_ny = tzs.try_intern(Some("America/New_York")).unwrap();
+        let tz_zh = tzs.try_intern(Some("Europe/Zurich")).unwrap();
+        let tz_ist = tzs.try_intern(Some("+05:30")).unwrap();
         assert_eq!([tz_naive, tz_utc, tz_ny, tz_zh, tz_ist], [0, 1, 2, 3, 4]);
 
         let ts = |unit, tz_id| LogicalType::Timestamp64 { unit, tz_id };
@@ -1194,11 +1151,26 @@ mod tests {
             timezones: tzs.clone(),
             ..Default::default()
         };
-        let file_bytes =
-            write_arrow_file(&names, &schema, core::slice::from_ref(&batch), opts.clone()).unwrap();
-        let stream_bytes =
-            write_arrow_stream(&names, &schema, core::slice::from_ref(&batch), opts.clone())
-                .unwrap();
+        let file_bytes = crate::formats::arrow::write_arrow(
+            &names,
+            &schema,
+            core::slice::from_ref(&batch),
+            crate::formats::arrow::ArrowWriteOptions {
+                format: crate::formats::arrow::ArrowFormat::File,
+                ..(opts.clone())
+            },
+        )
+        .unwrap();
+        let stream_bytes = crate::formats::arrow::write_arrow(
+            &names,
+            &schema,
+            core::slice::from_ref(&batch),
+            crate::formats::arrow::ArrowWriteOptions {
+                format: crate::formats::arrow::ArrowFormat::Stream,
+                ..(opts.clone())
+            },
+        )
+        .unwrap();
 
         let rd: Arc<dyn crate::host::ReadAt> = Arc::new(OwnedReadAt::new(Arc::from(file_bytes)));
         let src = ArrowFileSource::new(rd, ArrowReadOptions::default()).unwrap();
@@ -1247,32 +1219,28 @@ mod tests {
             );
         }
 
-        // Legacy compatibility: writing tz_id >= 2 without a timezone table falls back to "UTC".
-        let legacy_ty = ts(TimeUnit::Microsecond, 2);
-        let legacy_batch = VectorBatch::dense(
+        // Strict timezone check: writing unregistered tz_id >= 2 without a TimezoneTable entry errors.
+        let unreg_ty = ts(TimeUnit::Microsecond, 2);
+        let unreg_batch = VectorBatch::dense(
             alloc::vec![ColumnVector::new(
-                legacy_ty.clone(),
+                unreg_ty.clone(),
                 ColumnData::FlatI64(alloc::vec![50]),
             )],
             1,
             0,
         );
-        let legacy_bytes = write_arrow_stream(
-            &["ny"],
-            &[legacy_ty],
-            &[legacy_batch],
-            ArrowWriteOptions::default(),
-        )
-        .unwrap();
-        let (lsch, _) =
-            read_arrow_stream(legacy_bytes.as_slice(), ArrowReadOptions::default()).unwrap();
-        assert_eq!(
-            lsch.fields[0].data_type,
-            ArrowType::Timestamp {
-                unit: TimeUnit::Microsecond,
-                timezone: Some(String::from("UTC")),
-            }
-        );
+        assert!(matches!(
+            crate::formats::arrow::write_arrow(
+                &["ny"],
+                &[unreg_ty],
+                &[unreg_batch],
+                crate::formats::arrow::ArrowWriteOptions {
+                    format: crate::formats::arrow::ArrowFormat::Stream,
+                    ..(ArrowWriteOptions::default())
+                }
+            ),
+            Err(WriteError::BadOption(_))
+        ));
     }
 
     #[test]

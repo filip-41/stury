@@ -15,10 +15,7 @@ use crate::model::format::Duplicates;
 
 #[doc(hidden)]
 pub use parse::decode_properties_text;
-pub use parse::{
-    parse_properties_cst, parse_properties_cst_with_options, project_properties_tape,
-    project_properties_tape_with_options,
-};
+pub use parse::{parse_properties_cst, project_properties_tape};
 pub(crate) use parse::{
     parse_properties_cst_with_options_offset, parse_properties_tape_with_options_offset,
     validate_properties_with_options_offset,
@@ -53,7 +50,7 @@ define_kv_format_adapter!(
         duplicates: Duplicates::Last,
         max_nodes: 0
     },
-    parse_properties_cst_with_options,
-    project_properties_tape_with_options,
+    parse_properties_cst,
+    project_properties_tape,
     root_value_node
 );

@@ -355,9 +355,9 @@ fn next_xml_tok<'a>(src: &'a str, pos: &mut usize) -> Result<Option<XmlTok<'a>>,
     }))
 }
 
-fn xml_unescape_attr(s: &str) -> String {
+fn xml_unescape_attr(s: &str) -> Result<String, String> {
     if !s.contains('&') {
-        return s.to_owned();
+        return Ok(s.to_owned());
     }
     let (mut out, mut rest) = (String::with_capacity(s.len()), s);
     while let Some(amp) = rest.find('&') {
@@ -379,13 +379,17 @@ fn xml_unescape_attr(s: &str) -> String {
                     .strip_prefix("#x")
                     .or_else(|| ent.strip_prefix("#X"))
                     .map_or((10, &ent[1..]), |h| (16, h));
-                u32::from_str_radix(d, r).ok().and_then(char::from_u32)
+                let ch = u32::from_str_radix(d, r)
+                    .ok()
+                    .and_then(char::from_u32)
+                    .ok_or_else(|| format!("invalid numeric character reference '&{ent};'"))?;
+                Some(ch)
             }
             _ => None,
         };
         if let Some(c) = decoded {
             out.push(c);
-        } else if !ent.starts_with('#') {
+        } else {
             out.push('&');
             out.push_str(ent);
             out.push(';');
@@ -393,7 +397,7 @@ fn xml_unescape_attr(s: &str) -> String {
         rest = &rest[semi + 1..];
     }
     out.push_str(rest);
-    out
+    Ok(out)
 }
 
 fn strip_xml_prolog(src: &str) -> &str {
@@ -473,7 +477,9 @@ fn find_tag_end(s: &str, start: usize) -> Option<usize> {
     None
 }
 
-fn parse_tag_attrs(tag_inner: &str) -> (&str, Vec<(String, String)>) {
+type ParsedTag<'a> = (&'a str, Vec<(String, String)>);
+
+fn parse_tag_attrs(tag_inner: &str) -> Result<ParsedTag<'_>, String> {
     let trimmed = tag_inner.trim();
     let name_end = trimmed
         .find(|c: char| c.is_ascii_whitespace() || matches!(c, '/' | '>'))
@@ -499,13 +505,13 @@ fn parse_tag_attrs(tag_inner: &str) -> (&str, Vec<(String, String)>) {
         if matches!(q, b'"' | b'\'')
             && let Some(ve) = rest[1..].find(q as char)
         {
-            attrs.push((key.to_owned(), xml_unescape_attr(&rest[1..1 + ve])));
+            attrs.push((key.to_owned(), xml_unescape_attr(&rest[1..1 + ve])?));
             rest = rest[2 + ve..].trim_start();
             continue;
         }
         break;
     }
-    (name, attrs)
+    Ok((name, attrs))
 }
 
 fn is_xi_element(qname: &str, local_want: &str, ns_stack: &[BTreeMap<String, String>]) -> bool {
@@ -547,7 +553,7 @@ fn find_matching_close<'a>(
             }
             XmlTok::StartTag {
                 body, self_closing, ..
-            } if !self_closing && parse_tag_attrs(body).0 == open_qname => depth += 1,
+            } if !self_closing && parse_tag_attrs(body)?.0 == open_qname => depth += 1,
             _ => {}
         }
     }
@@ -564,7 +570,7 @@ fn find_fallback_inner<'a>(
             XmlTok::StartTag {
                 body, self_closing, ..
             } => {
-                let (tname, attrs) = parse_tag_attrs(body);
+                let (tname, attrs) = parse_tag_attrs(body)?;
                 ns.push(extract_ns_frame(&attrs));
                 if child_depth == 0 && is_xi_element(tname, "fallback", &ns) {
                     return Ok(Some(if self_closing {
@@ -614,7 +620,7 @@ fn expand_doc(
                 body,
                 self_closing,
             } => {
-                let (tname, attrs) = parse_tag_attrs(body);
+                let (tname, attrs) = parse_tag_attrs(body)?;
                 ns_stack.push(extract_ns_frame(&attrs));
                 if !is_xi_element(tname, "include", &ns_stack) {
                     ctx.push_bounded(out, raw)?;
@@ -724,5 +730,14 @@ mod tests {
         };
         let err = maybe_expand_xinclude(src.to_vec(), None, FormatId::Xml, &o).unwrap_err();
         assert!(err.message.contains("forbidden"), "got: {}", err.message);
+    }
+
+    #[test]
+    fn xml_unescape_attr_rejects_invalid_numeric_refs() {
+        assert_eq!(xml_unescape_attr("a&#65;b&#x42;c").unwrap(), "aAbBc");
+        assert!(xml_unescape_attr("&#xZZ;").is_err());
+        assert!(xml_unescape_attr("&#x110000;").is_err());
+        assert!(xml_unescape_attr("&#xD800;").is_err());
+        assert!(xml_unescape_attr("&#;").is_err());
     }
 }

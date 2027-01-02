@@ -18,11 +18,10 @@ use crate::common::parquet_fixture::{
     ColChunkSpec, ColSchema, ColStats, ParquetFileBuilder, RowGroupSpec, ThriftWriter,
     build_indexed_i64_parquet, build_single_page_parquet, build_utf8_dict_parquet,
     data_page_v1_header, data_page_v2_header, dict_page_header, encode_plain_byte_array,
+    read_parquet_batches_result as read_pq, read_parquet_rows as read_pq_rows,
 };
 
-use stury::formats::parquet::{
-    ParquetError, ParquetReadOptions, ParquetSource, read_parquet_batches,
-};
+use stury::formats::parquet::{ParquetError, ParquetReadOptions, ParquetSource};
 use stury::host::{
     AtomicCancelToken, FileReadAt, InlineExecutor, IoError, NeverCancel, OwnedReadAt, ReadAt,
     ThreadPoolExecutor,
@@ -38,8 +37,20 @@ fn read_pq_reader(
     proj: Option<&[usize]>,
     preds: Vec<ScanPredicate>,
 ) -> Vec<OwnedBatch> {
-    read_parquet_batches(reader, proj, preds, &InlineExecutor, &NeverCancel)
-        .expect("read_parquet_batches")
+    stury::formats::parquet::ParquetSource::new(
+        reader,
+        None,
+        stury::formats::parquet::ParquetReadOptions {
+            projection: (proj).map(|__p: &[usize]| __p.to_vec()),
+            predicates: preds,
+            target_parallelism: stury::host::Executor::parallelism(&InlineExecutor),
+            ..Default::default()
+        },
+    )
+    .and_then(|__s| {
+        stury::formats::parquet::read_parquet_batches(&__s, &InlineExecutor, &NeverCancel)
+    })
+    .expect("read_parquet_batches")
 }
 
 fn duckdb_parquet_reader(
@@ -61,22 +72,8 @@ fn duckdb_parquet_reader(
     (tmp, reader)
 }
 
-fn read_pq(bytes: Vec<u8>, preds: Vec<ScanPredicate>) -> Result<Vec<OwnedBatch>, ParquetError> {
-    read_parquet_batches(
-        Arc::new(OwnedReadAt::from_vec(bytes)),
-        None,
-        preds,
-        &InlineExecutor,
-        &NeverCancel,
-    )
-}
-
 fn read_pq_ok(bytes: Vec<u8>, preds: Vec<ScanPredicate>) -> Vec<OwnedBatch> {
     read_pq(bytes, preds).expect("read_parquet_batches")
-}
-
-fn read_pq_rows(bytes: Vec<u8>, preds: Vec<ScanPredicate>) -> Vec<Vec<ScalarValue>> {
-    collect_rows(&read_pq_ok(bytes, preds))
 }
 
 fn read_pq_err(bytes: Vec<u8>, preds: Vec<ScanPredicate>) -> ParquetError {
@@ -122,8 +119,17 @@ fn all_codecs_and_all_types_match_duckdb() {
                 FROM range(500) t(i)",
                 &format!("COMPRESSION {codec}, PARQUET_VERSION V1"),
             );
-            let source =
-                ParquetSource::new(Arc::clone(&file_reader), None, Vec::new(), None).unwrap();
+            let source = ParquetSource::new(
+                Arc::clone(&file_reader),
+                None,
+                stury::formats::parquet::ParquetReadOptions {
+                    projection: None,
+                    predicates: Vec::new(),
+                    budget: None,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
             assert_eq!(source.num_rows(), 500);
             let logical = source.logical_schema();
             assert_eq!(logical[0], LogicalType::Int32);
@@ -410,12 +416,23 @@ fn delta_v2_and_parallel_threadpool_vs_inline_exact_parity() {
     let inline_batches = read_pq_reader(Arc::clone(&reader), None, vec![pred.clone()]);
 
     let pool = ThreadPoolExecutor::new(4);
-    let par_batches =
-        read_parquet_batches(Arc::clone(&reader), None, vec![pred], &pool, &NeverCancel).unwrap();
+    let par_batches = stury::formats::parquet::ParquetSource::new(
+        Arc::clone(&reader),
+        None,
+        stury::formats::parquet::ParquetReadOptions {
+            projection: None,
+            predicates: vec![pred],
+            target_parallelism: stury::host::Executor::parallelism(&pool),
+            ..Default::default()
+        },
+    )
+    .and_then(|__s| stury::formats::parquet::read_parquet_batches(&__s, &pool, &NeverCancel))
+    .unwrap();
 
     // Verify sub-morsels were actually created (>1 morsel on 1-RG 200k-row file).
-    let src_check = ParquetSource::with_options(
+    let src_check = ParquetSource::new(
         reader,
+        None,
         ParquetReadOptions {
             target_parallelism: 4,
             ..ParquetReadOptions::default()
@@ -506,7 +523,17 @@ fn page_index_between_prunes_over_90_percent_and_matches_duckdb() {
             hi_inclusive: true,
         },
     };
-    let source = ParquetSource::new(Arc::clone(&reader), None, vec![pred.clone()], None).unwrap();
+    let source = ParquetSource::new(
+        Arc::clone(&reader),
+        None,
+        stury::formats::parquet::ParquetReadOptions {
+            projection: None,
+            predicates: vec![pred.clone()],
+            budget: None,
+            ..Default::default()
+        },
+    )
+    .unwrap();
     let stats = source.stats();
     assert_eq!(stats.pages_total, 100);
     assert_eq!(
@@ -562,13 +589,21 @@ fn cancellation_and_budget_account_release() {
     let cancel = AtomicCancelToken::new();
     cancel.cancel();
     assert_eq!(
-        read_parquet_batches(
+        stury::formats::parquet::ParquetSource::new(
             Arc::clone(&reader),
             None,
-            Vec::new(),
+            stury::formats::parquet::ParquetReadOptions {
+                projection: None,
+                predicates: Vec::new(),
+                target_parallelism: stury::host::Executor::parallelism(&InlineExecutor),
+                ..Default::default()
+            }
+        )
+        .and_then(|__s| stury::formats::parquet::read_parquet_batches(
+            &__s,
             &InlineExecutor,
             &cancel
-        )
+        ))
         .unwrap_err(),
         ParquetError::Cancelled
     );
@@ -584,8 +619,12 @@ fn cancellation_and_budget_account_release() {
         let src = ParquetSource::new(
             freader,
             None,
-            Vec::new(),
-            Some(Arc::clone(&acct) as Arc<dyn BudgetAccount>),
+            stury::formats::parquet::ParquetReadOptions {
+                projection: None,
+                predicates: Vec::new(),
+                budget: Some(Arc::clone(&acct) as Arc<dyn BudgetAccount>),
+                ..Default::default()
+            },
         )
         .unwrap();
         let mut st = src.new_worker_state();
@@ -637,7 +676,17 @@ fn multi_row_group_pruning_and_nested_column_rejection() {
                 hi_inclusive: true,
             },
         };
-        let src = ParquetSource::new(Arc::clone(&reader), None, vec![pred.clone()], None).unwrap();
+        let src = ParquetSource::new(
+            Arc::clone(&reader),
+            None,
+            stury::formats::parquet::ParquetReadOptions {
+                projection: None,
+                predicates: vec![pred.clone()],
+                budget: None,
+                ..Default::default()
+            },
+        )
+        .unwrap();
         let st = src.stats();
         assert!(st.row_groups_total >= 10, "expected >=10 RGs, got {st:?}");
         assert!(
@@ -646,7 +695,18 @@ fn multi_row_group_pruning_and_nested_column_rejection() {
         );
 
         let pool = ThreadPoolExecutor::new(4);
-        let batches = read_parquet_batches(reader, None, vec![pred], &pool, &NeverCancel).unwrap();
+        let batches = stury::formats::parquet::ParquetSource::new(
+            reader,
+            None,
+            stury::formats::parquet::ParquetReadOptions {
+                projection: None,
+                predicates: vec![pred],
+                target_parallelism: stury::host::Executor::parallelism(&pool),
+                ..Default::default()
+            },
+        )
+        .and_then(|__s| stury::formats::parquet::read_parquet_batches(&__s, &pool, &NeverCancel))
+        .unwrap();
         assert_eq!(total_rows(&batches), expected_cnt);
         let got_sum: i64 = batches
             .iter()
@@ -774,8 +834,9 @@ fn malicious_huge_row_group_num_rows_caps_sub_morsels() {
     );
 
     let reader: Arc<dyn ReadAt> = Arc::new(OwnedReadAt::from_vec(file));
-    let source = ParquetSource::with_options(
+    let source = ParquetSource::new(
         Arc::clone(&reader),
+        None,
         ParquetReadOptions {
             target_parallelism: 2,
             ..ParquetReadOptions::default()
@@ -788,8 +849,20 @@ fn malicious_huge_row_group_num_rows_caps_sub_morsels() {
         source.num_morsels()
     );
 
-    let err =
-        read_parquet_batches(reader, None, Vec::new(), &InlineExecutor, &NeverCancel).unwrap_err();
+    let err = stury::formats::parquet::ParquetSource::new(
+        reader,
+        None,
+        stury::formats::parquet::ParquetReadOptions {
+            projection: None,
+            predicates: Vec::new(),
+            target_parallelism: stury::host::Executor::parallelism(&InlineExecutor),
+            ..Default::default()
+        },
+    )
+    .and_then(|__s| {
+        stury::formats::parquet::read_parquet_batches(&__s, &InlineExecutor, &NeverCancel)
+    })
+    .unwrap_err();
     assert!(
         matches!(err, ParquetError::Corrupt(_)),
         "expected Corrupt, got {err:?}"
@@ -878,8 +951,12 @@ fn dictionary_state_caches_arc_column_vector_across_batches() {
     let src = ParquetSource::new(
         Arc::new(OwnedReadAt::from_vec(file)),
         None,
-        Vec::new(),
-        None,
+        stury::formats::parquet::ParquetReadOptions {
+            projection: None,
+            predicates: Vec::new(),
+            budget: None,
+            ..Default::default()
+        },
     )
     .unwrap();
     let mut m = src.claim_morsel().unwrap();
@@ -925,7 +1002,6 @@ fn runtime_row_group_stats_retained_without_static_predicates_and_prunes_before_
                 null_count: Some(0),
                 max_value: Some(hi),
                 min_value: Some(lo),
-                ..Default::default()
             });
             RowGroupSpec {
                 columns: vec![cc],
@@ -964,8 +1040,12 @@ fn runtime_row_group_stats_retained_without_static_predicates_and_prunes_before_
     let src = ParquetSource::new(
         Arc::clone(&tracked) as Arc<dyn ReadAt>,
         None,
-        Vec::new(),
-        None,
+        stury::formats::parquet::ParquetReadOptions {
+            projection: None,
+            predicates: Vec::new(),
+            budget: None,
+            ..Default::default()
+        },
     )
     .unwrap();
     let st0 = src
@@ -1066,8 +1146,9 @@ fn dict_column_honors_dynamic_predicate_and_float_between_excludes_nan() {
         CmpOp::Eq,
         ScalarValue::Utf8("b".into()),
     )])));
-    let src = ParquetSource::with_options(
+    let src = ParquetSource::new(
         Arc::new(OwnedReadAt::from_vec(dict_file.clone())),
+        None,
         ParquetReadOptions {
             predicates: vec![pred_cmp(0, CmpOp::Ge, ScalarValue::Utf8("a".into()))],
             dynamic_filter: Some(Arc::clone(&slot)),
@@ -1105,7 +1186,6 @@ fn dict_column_honors_dynamic_predicate_and_float_between_excludes_nan() {
             null_count: Some(0),
             max_value: Some(&max_b),
             min_value: Some(&min_b),
-            ..Default::default()
         }),
     );
     assert_eq!(
@@ -1141,8 +1221,9 @@ fn dict_column_honors_dynamic_predicate_and_float_between_excludes_nan() {
 
     // 3. Mid-morsel `DynamicFilterSlot::publish_filters` applies cleanly.
     let mid_slot = Arc::new(DynamicFilterSlot::new());
-    let mid_src = ParquetSource::with_options(
+    let mid_src = ParquetSource::new(
         Arc::new(OwnedReadAt::from_vec(dict_file)),
+        None,
         ParquetReadOptions {
             predicates: vec![pred_cmp(0, CmpOp::Ge, ScalarValue::Utf8("a".into()))],
             dynamic_filter: Some(Arc::clone(&mid_slot)),
@@ -1174,8 +1255,9 @@ fn dict_column_honors_dynamic_predicate_and_float_between_excludes_nan() {
     );
     let gen_slot = Arc::new(DynamicFilterSlot::new());
     gen_slot.publish_filters(vec![make_utf8_df("a")]);
-    let gen_src = ParquetSource::with_options(
+    let gen_src = ParquetSource::new(
         Arc::new(OwnedReadAt::from_vec(dict2_file)),
+        None,
         ParquetReadOptions {
             predicates: vec![pred_cmp(0, CmpOp::Ge, ScalarValue::Utf8("a".into()))],
             dynamic_filter: Some(Arc::clone(&gen_slot)),
@@ -1248,7 +1330,6 @@ fn build_decimal_stats_parquet(
             null_count: Some(0),
             max_value: Some(&max_bytes),
             min_value: Some(&min_bytes),
-            ..Default::default()
         }),
     )
 }
@@ -1273,7 +1354,17 @@ fn decimal_stats_preserve_scale_for_pruning_and_between_tautology() {
                 },
             ),
         }];
-        let src_eq = ParquetSource::new(Arc::clone(&reader), None, eq_dec.clone(), None).unwrap();
+        let src_eq = ParquetSource::new(
+            Arc::clone(&reader),
+            None,
+            stury::formats::parquet::ParquetReadOptions {
+                projection: None,
+                predicates: eq_dec.clone(),
+                budget: None,
+                ..Default::default()
+            },
+        )
+        .unwrap();
         assert_eq!(src_eq.stats().row_groups_pruned, 0);
         let batches = read_pq_reader(Arc::clone(&reader), None, eq_dec);
         assert_eq!(total_rows(&batches), 1);
@@ -1293,7 +1384,17 @@ fn decimal_stats_preserve_scale_for_pruning_and_between_tautology() {
 
         // 3. `WHERE price = 1500` MUST prune the row group ([10.00, 20.00] excludes 1500).
         let eq_unscaled = vec![pred_cmp(0, CmpOp::Eq, ScalarValue::Int64(1500))];
-        let src_pruned = ParquetSource::new(Arc::clone(&reader), None, eq_unscaled, None).unwrap();
+        let src_pruned = ParquetSource::new(
+            Arc::clone(&reader),
+            None,
+            stury::formats::parquet::ParquetReadOptions {
+                projection: None,
+                predicates: eq_unscaled,
+                budget: None,
+                ..Default::default()
+            },
+        )
+        .unwrap();
         assert_eq!(src_pruned.stats().row_groups_pruned, 1);
 
         // 4. `WHERE price BETWEEN 100 AND 2000` must NOT be treated as a false tautology on
@@ -1377,7 +1478,6 @@ fn parquet_v2_rle_bool_decimals_oob_proj_all_null_delta1_and_legacy_ts() {
             null_count: Some(0),
             max_value: Some(max_v),
             min_value: Some(min_v),
-            ..Default::default()
         });
         build_single_page_parquet(
             schema,
@@ -1414,9 +1514,13 @@ fn parquet_v2_rle_bool_decimals_oob_proj_all_null_delta1_and_legacy_ts() {
     // 2. OOB projection `Some(&[usize::MAX])` returns InvalidArgument cleanly.
     let oob_res = ParquetSource::new(
         Arc::new(OwnedReadAt::from_vec(f_bool)),
-        Some(&[usize::MAX]),
-        vec![],
         None,
+        stury::formats::parquet::ParquetReadOptions {
+            projection: Some(vec![usize::MAX]),
+            predicates: vec![],
+            budget: None,
+            ..Default::default()
+        },
     );
     assert!(matches!(oob_res, Err(ParquetError::InvalidArgument(_))));
 
@@ -1508,8 +1612,12 @@ fn parquet_v2_rle_bool_decimals_oob_proj_all_null_delta1_and_legacy_ts() {
     let pruned_src = ParquetSource::new(
         ba_reader,
         None,
-        vec![pred_cmp(0, CmpOp::Gt, ScalarValue::Int64(50))],
-        None,
+        stury::formats::parquet::ParquetReadOptions {
+            projection: None,
+            predicates: vec![pred_cmp(0, CmpOp::Gt, ScalarValue::Int64(50))],
+            budget: None,
+            ..Default::default()
+        },
     )
     .unwrap();
     assert_eq!(pruned_src.stats().row_groups_pruned, 1);
@@ -1541,8 +1649,17 @@ fn parquet_v2_rle_bool_decimals_oob_proj_all_null_delta1_and_legacy_ts() {
         let ts_payload = 1_700_000_000_000i64.to_le_bytes();
         let ts_hdr = data_page_v1_header(8, 8, 1, 0);
         let f_ts = build_col(2, 0, Some(ct), None, None, 0, &ts_hdr, &ts_payload, 1, None);
-        let src =
-            ParquetSource::new(Arc::new(OwnedReadAt::from_vec(f_ts)), None, vec![], None).unwrap();
+        let src = ParquetSource::new(
+            Arc::new(OwnedReadAt::from_vec(f_ts)),
+            None,
+            stury::formats::parquet::ParquetReadOptions {
+                projection: None,
+                predicates: vec![],
+                budget: None,
+                ..Default::default()
+            },
+        )
+        .unwrap();
         assert_eq!(
             src.logical_schema()[0],
             LogicalType::Timestamp64 {
@@ -1573,7 +1690,6 @@ fn float_double_nan_zone_map_never_falsely_prunes_row_group() {
             null_count: Some(0),
             max_value: Some(&max_b),
             min_value: Some(&min_b),
-            ..Default::default()
         }),
     );
     let reader: Arc<dyn ReadAt> = Arc::new(OwnedReadAt::from_vec(file));
@@ -1588,8 +1704,12 @@ fn float_double_nan_zone_map_never_falsely_prunes_row_group() {
         let src = ParquetSource::new(
             Arc::clone(&reader),
             None,
-            vec![pred_cmp(0, op, ScalarValue::Float64(val))],
-            None,
+            stury::formats::parquet::ParquetReadOptions {
+                projection: None,
+                predicates: vec![pred_cmp(0, op, ScalarValue::Float64(val))],
+                budget: None,
+                ..Default::default()
+            },
         )
         .unwrap();
         assert_eq!(
@@ -1612,8 +1732,12 @@ fn float_double_nan_zone_map_never_falsely_prunes_row_group() {
     let eq_src = ParquetSource::new(
         Arc::clone(&reader),
         None,
-        vec![pred_cmp(0, CmpOp::Eq, ScalarValue::Float64(99.0))],
-        None,
+        stury::formats::parquet::ParquetReadOptions {
+            projection: None,
+            predicates: vec![pred_cmp(0, CmpOp::Eq, ScalarValue::Float64(99.0))],
+            budget: None,
+            ..Default::default()
+        },
     )
     .unwrap();
     assert_eq!(eq_src.stats().row_groups_pruned, 1);
@@ -1707,7 +1831,6 @@ fn parquet_algebraic_sbbf_prunes_eq_inlist_and_dynamic_filter_without_reading_pa
             null_count: Some(0),
             max_value: Some(&max_b),
             min_value: Some(&min_b),
-            ..Default::default()
         });
         cc.bloom_offset = Some(bloom_off);
         cc.bloom_length = Some(bloom_len);
@@ -1758,8 +1881,9 @@ fn parquet_algebraic_sbbf_prunes_eq_inlist_and_dynamic_filter_without_reading_pa
         None,
     );
     slot.publish_filters(vec![Arc::new(df)]);
-    let pq_df = ParquetSource::with_options(
+    let pq_df = ParquetSource::new(
         Arc::clone(&proof_reader),
+        None,
         ParquetReadOptions {
             dynamic_filter: Some(slot),
             ..Default::default()
@@ -1808,7 +1932,9 @@ fn deep_variant_json_and_csv_writers_avoid_stack_overflow_and_enforce_depth_limi
         StringView, VARIANT_EMPTY_METADATA, VariantColumn, VectorBatch,
     };
     use stury::model::format::FormatId;
-    use stury::model::write::{FormatBatchWriter, FormatWriter, WriteError, format_decimal128};
+    use stury::model::write::{
+        FormatBatchWriter, FormatWriter, WriteError, write_decimal128_bytes,
+    };
 
     fn build_nested_variant_object(depth: usize) -> (Vec<u8>, Vec<u8>) {
         // Metadata with 1 key "a": v1, off_size=1, dict_size=1, offsets=[0, 1], "a".
@@ -1844,7 +1970,7 @@ fn deep_variant_json_and_csv_writers_avoid_stack_overflow_and_enforce_depth_limi
 
     fn make_variant_batch(meta: Vec<u8>, val: Vec<u8>) -> VectorBatch<'static> {
         let mut bufs = BufferBackingList::new();
-        let _ = bufs.push(BufferBacking::from_vec(val.clone()));
+        let _ = bufs.push(BufferBacking::from_vec(val.clone(), None).unwrap());
         let view = StringView::try_from_slice(&val, 0, 0).unwrap();
         let vc = VariantColumn::from_parts(meta, vec![view], bufs);
         VectorBatch::dense(
@@ -1933,11 +2059,15 @@ fn deep_variant_json_and_csv_writers_avoid_stack_overflow_and_enforce_depth_limi
 
     // Decimal zero with negative scale must emit valid RFC 8259 JSON `"0"` across all writers.
     let mut dec_s = String::new();
-    format_decimal128(0, -2, &mut dec_s);
+    write_decimal128_bytes(0, -2, &mut dec_s);
     assert_eq!(dec_s, "0");
-    stury::formats::json::validate(dec_s.as_bytes()).unwrap();
+    stury::formats::json::validate(
+        dec_s.as_bytes(),
+        stury::formats::json::ParseOptions::default(),
+    )
+    .unwrap();
     dec_s.clear();
-    format_decimal128(0, 2, &mut dec_s);
+    write_decimal128_bytes(0, 2, &mut dec_s);
     assert_eq!(dec_s, "0.00");
 
     let dec_ty = LogicalType::Decimal {
@@ -1962,7 +2092,11 @@ fn deep_variant_json_and_csv_writers_avoid_stack_overflow_and_enforce_depth_limi
     let jb_str = std::str::from_utf8(&jb_out).unwrap();
     assert_eq!(jb_str, "{\"d\":0}\n{\"d\":500}\n{\"d\":-500}\n");
     for line in jb_str.lines() {
-        stury::formats::json::validate(line.as_bytes()).unwrap();
+        stury::formats::json::validate(
+            line.as_bytes(),
+            stury::formats::json::ParseOptions::default(),
+        )
+        .unwrap();
     }
 
     let mut cb_out = Vec::new();
@@ -1981,30 +2115,47 @@ fn deep_variant_json_and_csv_writers_avoid_stack_overflow_and_enforce_depth_limi
     jw.write_scalar(&dec4_sv, &mut vw_out).unwrap();
     jw.finish(&mut vw_out).unwrap();
     assert_eq!(std::str::from_utf8(&vw_out).unwrap(), "0\n");
-    stury::formats::json::validate(vw_out.trim_ascii()).unwrap();
+    stury::formats::json::validate(
+        vw_out.trim_ascii(),
+        stury::formats::json::ParseOptions::default(),
+    )
+    .unwrap();
 }
 
 #[cfg(all(feature = "fmt-json", feature = "fmt-yaml", feature = "cst"))]
 #[test]
 fn yaml_non_string_keys_render_consistently_across_json_writer_and_converter() {
     use stury::formats::json::write::JsonWriter;
-    use stury::formats::yaml::cst::convert_yaml_to_json;
     use stury::model::format::FormatId;
     use stury::model::write::{FormatWriter, WriteOptions};
     use stury::ops::edit::{EditSession, FormatId as CstFormatId};
 
     let yaml_src = b"null: from_null\n\"\": from_empty\nTrue: from_bool\nFalse: from_false\n";
     let session = EditSession::parse(yaml_src, CstFormatId::Yaml).unwrap();
-    let (conv_bytes, _) = convert_yaml_to_json(session.tree()).unwrap();
+    let mut conv_opts = WriteOptions::default();
+    conv_opts.compact = true;
+    let (conv_bytes, _) = stury::convert(
+        yaml_src,
+        FormatId::Yaml,
+        FormatId::Json,
+        None,
+        &conv_opts,
+        &stury::host::InlineExecutor,
+        &stury::host::NeverCancel,
+    )
+    .unwrap();
     let conv_str = std::str::from_utf8(&conv_bytes).unwrap();
-    stury::formats::json::validate(&conv_bytes).unwrap();
+    stury::formats::json::validate(
+        conv_str.trim().as_bytes(),
+        stury::formats::json::ParseOptions::default(),
+    )
+    .unwrap();
 
     let (tape, _, _) = session.project_tape().unwrap();
     for sort_keys in [false, true] {
         let mut out = Vec::new();
         let mut w = JsonWriter::new(FormatId::Json, {
-            let mut __o = WriteOptions::default();
-            __o.compact = true;
+            let mut __o = crate::common::compact_write_opts();
             __o.sort_keys = sort_keys;
             __o
         })
@@ -2012,7 +2163,11 @@ fn yaml_non_string_keys_render_consistently_across_json_writer_and_converter() {
         w.write_tree(&tape, None, &mut out).unwrap();
         w.finish(&mut out).unwrap();
         let got = std::str::from_utf8(&out).unwrap().trim();
-        stury::formats::json::validate(got.as_bytes()).unwrap();
+        stury::formats::json::validate(
+            got.as_bytes(),
+            stury::formats::json::ParseOptions::default(),
+        )
+        .unwrap();
         if !sort_keys {
             assert_eq!(
                 got,

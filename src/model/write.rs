@@ -28,9 +28,6 @@ use crate::model::columnar::{
 #[cfg(feature = "__columnar")]
 use crate::model::value_view::ValueView;
 
-#[cfg(feature = "__columnar")]
-#[doc(hidden)]
-pub use json::format_scalar_json;
 #[doc(hidden)]
 pub use json::write_tape_json_at;
 #[allow(unused_imports)]
@@ -38,6 +35,9 @@ pub(crate) use json::{
     CommentEmitFn, JsonSink, write_tape_json, write_tape_json_compact_at,
     write_tape_json_with_facts,
 };
+#[cfg(feature = "__columnar")]
+#[doc(hidden)]
+pub use json::{format_scalar_json, write_scalar_json_into};
 #[cfg(feature = "__columnar")]
 #[allow(unused_imports)]
 pub(crate) use json::{write_col_row_json, write_scalar_json, write_variant_ref_json};
@@ -279,7 +279,7 @@ fn put_16digits(x: u64, buf: &mut [u8], pos: usize) {
 }
 
 #[inline(never)]
-fn format_u64_buf(n: u64, buf: &mut [u8; 20]) -> &[u8] {
+pub(crate) fn format_u64_buf(n: u64, buf: &mut [u8; 20]) -> &[u8] {
     let start = if n < 100_000_000 {
         put_8digits_leading(n as u32, buf, 20)
     } else if n < 10_000_000_000_000_000 {
@@ -320,9 +320,14 @@ fn format_u128_buf(n: u128, buf: &mut [u8; 40]) -> &[u8] {
     &buf[start..]
 }
 
-pub(crate) trait AsciiSink {
+/// Internal ASCII output sink implemented by `Vec<u8>` and `String`.
+#[doc(hidden)]
+pub trait AsciiSink {
+    /// Appends one ASCII byte.
     fn push_ascii(&mut self, b: u8);
+    /// Appends a slice of ASCII/UTF-8 bytes.
     fn extend_ascii(&mut self, s: &[u8]);
+    /// Reserves capacity for at least `additional` more bytes.
     fn reserve_extra(&mut self, additional: usize);
     /// Appends `buf[..len]` (`len <= 32`) using a fixed-size copy when supported so LLVM emits
     /// inline SIMD stores instead of an external `memcpy` call.
@@ -638,18 +643,13 @@ fn format_decimal128_buf(value: i128, scale: i8, out: &mut StackFmtBuf<176>) {
     }
 }
 
-/// Appends a scaled `i128` decimal value without heap allocation.
+/// Appends a scaled `i128` decimal value without heap allocation or floating-point precision loss.
+#[doc(hidden)]
 #[inline]
-pub(crate) fn write_decimal128_bytes<S: AsciiSink>(value: i128, scale: i8, out: &mut S) {
+pub fn write_decimal128_bytes<S: AsciiSink>(value: i128, scale: i8, out: &mut S) {
     let mut sb = StackFmtBuf::<176>::new();
     format_decimal128_buf(value, scale, &mut sb);
     out.extend_ascii(sb.as_slice());
-}
-
-/// Formats a scaled `i128` decimal value without floating-point precision loss.
-#[doc(hidden)]
-pub fn format_decimal128(value: i128, scale: i8, out: &mut String) {
-    write_decimal128_bytes(value, scale, out);
 }
 
 /// Appends an IEEE-754 `f64` in canonical JSON/jq notation (zero heap alloc).
@@ -822,21 +822,16 @@ pub(crate) fn escape_html(
     Ok(())
 }
 
-/// Writes UTF-8 bytes `s` as a quoted string delimited by `quote` (`b'"'` or `b'\''`),
-/// escaping control characters (`< 0x20`, `0x7F`), backslashes, and optionally non-ASCII
-/// code points as `\uXXXX` / UTF-16 surrogate pairs when `ascii` is `true`.
-#[allow(dead_code)]
-pub(crate) fn write_quoted_escaped_str_sink<S: AsciiSink>(
+/// Writes UTF-8 bytes `s` as an escaped JSON/quoted string body (without outer quotes).
+pub(crate) fn write_escaped_str_body_sink<S: AsciiSink>(
     s: &[u8],
     quote: u8,
     ascii: bool,
     out: &mut S,
 ) {
-    out.push_ascii(quote);
     let mut i = crate::kern::write::find_json_escape_ascii(s, quote);
     if i == s.len() {
         out.extend_ascii(s);
-        out.push_ascii(quote);
         return;
     }
     out.reserve_extra(s.len().saturating_add(4));
@@ -856,13 +851,22 @@ pub(crate) fn write_quoted_escaped_str_sink<S: AsciiSink>(
                 out.extend_ascii(&s[start..i]);
             }
             write_escaped_non_ascii_tail(&s[i..], quote, ascii, out);
-            out.push_ascii(quote);
             return;
         }
     }
     if start < s.len() {
         out.extend_ascii(&s[start..]);
     }
+}
+
+/// Writes UTF-8 bytes `s` as a quoted string delimited by `quote` (`b'"'` or `b'\''`),
+/// escaping control characters (`< 0x20`, `0x7F`), backslashes, and optionally non-ASCII
+/// code points as `\uXXXX` / UTF-16 surrogate pairs when `ascii` is `true`.
+#[doc(hidden)]
+#[allow(dead_code)]
+pub fn write_quoted_escaped_str_sink<S: AsciiSink>(s: &[u8], quote: u8, ascii: bool, out: &mut S) {
+    out.push_ascii(quote);
+    write_escaped_str_body_sink(s, quote, ascii, out);
     out.push_ascii(quote);
 }
 
@@ -908,21 +912,6 @@ fn write_escaped_non_ascii_tail<S: AsciiSink>(tail: &[u8], quote: u8, ascii: boo
     }
 }
 
-/// Writes UTF-8 bytes `s` as a double-quoted RFC 8259 JSON string into `out`.
-#[doc(hidden)]
-#[inline]
-pub fn write_json_escaped_str(s: &[u8], ascii: bool, out: &mut Vec<u8>) {
-    write_quoted_escaped_str_sink(s, b'"', ascii, out);
-}
-
-/// Appends `s` as a double-quoted RFC 8259 JSON string directly into `out` (zero temp `Vec`).
-#[doc(hidden)]
-#[allow(dead_code)]
-#[inline]
-pub fn push_json_escaped_str(s: &str, out: &mut String) {
-    write_quoted_escaped_str_sink(s.as_bytes(), b'"', false, out);
-}
-
 #[inline]
 fn write_ctrl_escape<S: AsciiSink>(c: u8, quote: u8, out: &mut S) {
     match c {
@@ -950,28 +939,18 @@ fn write_hex4<S: AsciiSink>(v: u16, out: &mut S) {
     ]);
 }
 
-#[allow(dead_code)]
 pub(crate) const C_NULL: usize = 0;
-#[allow(dead_code)]
 pub(crate) const C_FALSE: usize = 1;
-#[allow(dead_code)]
 pub(crate) const C_TRUE: usize = 2;
-#[allow(dead_code)]
 pub(crate) const C_NUM: usize = 3;
-#[allow(dead_code)]
 pub(crate) const C_STR: usize = 4;
-#[allow(dead_code)]
 pub(crate) const C_ARR: usize = 5;
-#[allow(dead_code)]
 pub(crate) const C_OBJ: usize = 6;
-#[allow(dead_code)]
 pub(crate) const C_FIELD: usize = 7;
 
-#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub(crate) struct ColorPalette([String; 8]);
 
-#[allow(dead_code)]
 impl ColorPalette {
     const DEFAULTS: [&'static str; 8] = [
         "1;30", "0;39", "0;39", "0;39", "0;32", "1;39", "1;39", "1;34",
@@ -1003,7 +982,6 @@ const NL_TABS: [u8; 65] = {
 
 /// Shared buffered [`ByteWrite`] sink eliminating duplicated flush/indent/buffer loops across
 /// text, markup, and config writers.
-#[allow(dead_code)]
 pub(crate) struct BufferedWriteSink<'a> {
     out: &'a mut dyn ByteWrite,
     pub(crate) buf: Vec<u8>,
@@ -1155,7 +1133,6 @@ impl<'a> BufferedWriteSink<'a> {
     }
 }
 
-#[allow(dead_code)]
 #[inline]
 pub(crate) fn validate_indent(opts: &WriteOptions) -> Result<(), WriteError> {
     if opts.indent > 7 {
@@ -1221,16 +1198,6 @@ pub(crate) fn write_tape_to_writer<W: FormatWriter + ?Sized>(
         bytes_written: r1.bytes_written.max(r2.bytes_written),
         dropped_facts: r1.dropped_facts | r2.dropped_facts,
     })
-}
-#[allow(dead_code)]
-#[inline]
-pub(crate) fn write_single_doc(
-    mut writer: impl FormatWriter,
-    tape: &TreeTape<'_>,
-    facts: Option<&TreeFacts>,
-    out: &mut dyn ByteWrite,
-) -> Result<WriteReport, WriteError> {
-    write_tape_to_writer(tape, facts, &mut writer, out)
 }
 
 #[allow(dead_code)]
@@ -1511,7 +1478,6 @@ pub(crate) fn scalar_to_tape(
     enc.b.finish().map_err(|_| WriteError::OutOfMemory)
 }
 
-#[allow(dead_code)]
 #[inline]
 pub(crate) fn decode_tape_str_bytes<'a>(
     tape: &'a TreeTape<'_>,
@@ -1675,19 +1641,6 @@ pub(crate) fn collect_kv_entries<V>(
         crate::model::sort_by_cold(&mut entries, &mut |a, b| a.0.cmp(&b.0));
     }
     Ok(entries)
-}
-#[cfg(feature = "fmt-config")]
-#[allow(dead_code)]
-pub(crate) fn collect_tape_member_vals(
-    tape: &TreeTape<'_>,
-    obj_idx: usize,
-    sort_keys: bool,
-    scratch: &mut Vec<u8>,
-) -> Result<Vec<(String, usize)>, WriteError> {
-    Ok(collect_tape_members(tape, obj_idx, sort_keys, scratch)?
-        .into_iter()
-        .map(|(k, _, vi)| (k, vi))
-        .collect())
 }
 #[cfg(feature = "fmt-config")]
 #[allow(dead_code)]
@@ -2287,7 +2240,7 @@ mod tests {
             (i128::MIN, 0, "-170141183460469231731687303715884105728"),
         ] {
             s.clear();
-            format_decimal128(val, sc, &mut s);
+            write_decimal128_bytes(val, sc, &mut s);
             assert_eq!(s, want);
         }
 
@@ -2374,7 +2327,7 @@ mod tests {
 
         // 2. ColumnData::Variant via write_col_row_json (with sort_keys=true & false).
         let mut bufs = BufferBackingList::new();
-        let _ = bufs.push(BufferBacking::from_vec(val.clone()));
+        let _ = bufs.push(BufferBacking::from_vec(val.clone(), None).unwrap());
         let view = crate::model::columnar::StringView::try_from_slice(&val, 0, 0).unwrap();
         let vc = VariantColumn::from_parts(meta, alloc::vec![view], bufs);
         let col = ColumnVector::new(LogicalType::Variant, ColumnData::Variant(Box::new(vc)));

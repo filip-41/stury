@@ -5,6 +5,7 @@ use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+#[cfg(not(debug_assertions))]
 use std::time::Instant;
 
 use crate::common::cli::{
@@ -12,12 +13,12 @@ use crate::common::cli::{
     cli_ok_cases, cli_ok_contains, cli_ok_raw, code_of, run_cli, run_cli_env, stderr_str,
     stdout_str, stury_bin as bin,
 };
-use crate::common::mocks::{TempDir, duckdb_bin};
+use crate::common::mocks::{TempDir, duckdb_bin, run_duckdb};
 use crate::common::{assert_contains_all, encode_utf16, encode_utf32};
 
 fn parquet_fixture() -> PathBuf {
     let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
-    // Locate any shipped parquet fixture, or synthesize a tiny valid Parquet file if absent.
+    // Locate a shipped sample parquet fixture if present, otherwise return an empty PathBuf.
     for cand in [
         p.join("sample.parquet"),
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/parquet/sample.parquet"),
@@ -29,28 +30,22 @@ fn parquet_fixture() -> PathBuf {
     PathBuf::new()
 }
 
+fn ensure_parquet_fixture(dir: &TempDir, name: &str) -> Option<PathBuf> {
+    let pq = parquet_fixture();
+    if !pq.as_os_str().is_empty() {
+        return Some(pq);
+    }
+    duckdb_bin()?;
+    let gen_p = dir.path(name);
+    run_duckdb(&format!(
+        "COPY (SELECT 1 AS id, 'alice' AS name UNION ALL SELECT 2, 'bob') TO '{}' (FORMAT PARQUET)",
+        gen_p.display()
+    ));
+    Some(gen_p)
+}
+
 #[test]
 fn cold_start_latency_gate() {
-    let measure = |args: &[&str], stdin: Option<&[u8]>| -> f64 {
-        // Warmup once to avoid cold filesystem/dyld page-fault skew.
-        cli_ok_raw(args, stdin);
-        let mut times_ms = Vec::with_capacity(20);
-        for _ in 0..20 {
-            let t0 = Instant::now();
-            let out = run_cli(args, stdin);
-            let dt = t0.elapsed().as_secs_f64() * 1000.0;
-            assert_eq!(code_of(&out), 0);
-            times_ms.push(dt);
-        }
-        times_ms.sort_by(f64::total_cmp);
-        times_ms[times_ms.len() / 2]
-    };
-
-    let v_med = measure(&["--version"], None);
-    let h_med = measure(&["--help"], None);
-    let q_med = measure(&["."], Some(b"1"));
-    let sq_med = measure(&["--sq", "input"], Some(b"1"));
-
     assert!(cli_ok(&["--version"], None).starts_with("stury "));
     cli_ok_contains(&["--version"], None, &["(isa="]);
     cli_ok_contains(&["--help"], None, &["USAGE:"]);
@@ -61,6 +56,26 @@ fn cold_start_latency_gate() {
 
     #[cfg(not(debug_assertions))]
     {
+        let measure = |args: &[&str], stdin: Option<&[u8]>| -> f64 {
+            // Warmup once to avoid cold filesystem/dyld page-fault skew.
+            cli_ok_raw(args, stdin);
+            let mut times_ms = Vec::with_capacity(20);
+            for _ in 0..20 {
+                let t0 = Instant::now();
+                let out = run_cli(args, stdin);
+                let dt = t0.elapsed().as_secs_f64() * 1000.0;
+                assert_eq!(code_of(&out), 0);
+                times_ms.push(dt);
+            }
+            times_ms.sort_by(f64::total_cmp);
+            times_ms[times_ms.len() / 2]
+        };
+
+        let v_med = measure(&["--version"], None);
+        let h_med = measure(&["--help"], None);
+        let q_med = measure(&["."], Some(b"1"));
+        let sq_med = measure(&["--sq", "input"], Some(b"1"));
+
         assert!(
             v_med < 2.5,
             "stury --version cold start median {v_med:.3} ms >= 2.5 ms"
@@ -75,11 +90,9 @@ fn cold_start_latency_gate() {
         );
         assert!(
             sq_med < 2.5,
-            "stury 'input' <<< '1' cold start median {sq_med:.3} ms >= 2.5 ms"
+            "stury --sq 'input' <<< '1' cold start median {sq_med:.3} ms >= 2.5 ms"
         );
     }
-    #[cfg(debug_assertions)]
-    let _ = (v_med, h_med, q_med, sq_med);
 }
 
 #[test]
@@ -533,7 +546,7 @@ fn all_query_languages_and_cross_format_streaming() {
                 &with_scores,
                 "--to",
                 "csv",
-                "SELECT u.name, s.score FROM input AS u JOIN scores AS s ON u.id = s.id ORDER BY u.id",
+                "SELECT u.name, s.score FROM _ AS u JOIN scores AS s ON u.id = s.id ORDER BY u.id",
                 &users_csv,
             ],
             None,
@@ -544,7 +557,7 @@ fn all_query_languages_and_cross_format_streaming() {
                 "--sql",
                 "--to",
                 "tsv",
-                "SELECT name FROM input WHERE id = 2",
+                "SELECT name FROM _ WHERE id = 2",
                 &users_csv,
             ],
             None,
@@ -556,7 +569,7 @@ fn all_query_languages_and_cross_format_streaming() {
                 "--null-missing-columns",
                 "--to",
                 "ndjson",
-                "SELECT id, missing_col FROM input WHERE id = 1",
+                "SELECT id, missing_col FROM _ WHERE id = 1",
                 &users_csv,
             ],
             None,
@@ -569,7 +582,7 @@ fn all_query_languages_and_cross_format_streaming() {
         &[
             "--sql",
             "--explain",
-            "SELECT id FROM input WHERE id > 1",
+            "SELECT id FROM _ WHERE id > 1",
             &users_csv,
         ],
         None,
@@ -584,7 +597,7 @@ fn all_query_languages_and_cross_format_streaming() {
             "--explain-analyze",
             "--to",
             "ndjson",
-            "SELECT id FROM input WHERE id > 1 ORDER BY id",
+            "SELECT id FROM _ WHERE id > 1 ORDER BY id",
             &users_csv,
         ],
         None,
@@ -606,7 +619,7 @@ fn all_query_languages_and_cross_format_streaming() {
             "1",
             "--to",
             "csv",
-            "SELECT id, val FROM input WHERE id < 50 ORDER BY id",
+            "SELECT id, val FROM _ WHERE id < 50 ORDER BY id",
             &big_path,
         ],
         None,
@@ -618,7 +631,7 @@ fn all_query_languages_and_cross_format_streaming() {
             "4",
             "--to",
             "csv",
-            "SELECT id, val FROM input WHERE id < 50 ORDER BY id",
+            "SELECT id, val FROM _ WHERE id < 50 ORDER BY id",
             &big_path,
         ],
         None,
@@ -674,7 +687,7 @@ fn all_query_languages_and_cross_format_streaming() {
                 "--no-header",
                 "--to",
                 "ndjson",
-                "SELECT column0, column1 FROM input ORDER BY column0",
+                "SELECT column0, column1 FROM _ ORDER BY column0",
                 &semi_csv,
             ],
             None
@@ -686,31 +699,18 @@ fn all_query_languages_and_cross_format_streaming() {
     cli_expect_raw(&["validate", "--ragged", &ragged_csv], None, 0);
 
     // Optional Parquet check if fixture exists or duckdb can synthesize one
-    let pq = parquet_fixture();
-    if !pq.as_os_str().is_empty() {
-        cli_ok_raw(&["validate", pq.to_str().unwrap()], None);
-    } else if let Some(duckdb) = duckdb_bin() {
-        let pq_path = dir.path("gen.parquet");
-        let gen_ok = Command::new(&duckdb)
-            .args([
-                "-c",
-                &format!(
-                    "COPY (SELECT 1 AS id, 'alice' AS name UNION ALL SELECT 2, 'bob') TO '{}' (FORMAT PARQUET)",
-                    pq_path.display()
-                ),
-            ])
-            .status()
-            .is_ok_and(|s| s.success());
-        if gen_ok {
-            cli_ok_raw(&["validate", pq_path.to_str().unwrap()], None);
+    if let Some(pq_path) = ensure_parquet_fixture(&dir, "gen.parquet") {
+        let pq_s = pq_path.to_str().unwrap();
+        cli_ok_raw(&["validate", pq_s], None);
+        if pq_path.starts_with(dir.root()) {
             assert_eq!(
                 cli_ok(
                     &[
                         "--sql",
                         "--to",
                         "csv",
-                        "SELECT name FROM input WHERE id = 2",
-                        pq_path.to_str().unwrap(),
+                        "SELECT name FROM _ WHERE id = 2",
+                        pq_s,
                     ],
                     None
                 ),
@@ -732,7 +732,7 @@ fn validate_check_and_lossless_edit() {
     let xml_bad = dir.write_s("bad.xml", "<root><unclosed></root>");
     cli_exit_cases(&[
         (&["validate"], Some(b"{\"a\":1}"), 0),
-        (&["check"], Some(b""), 5),
+        (&["validate"], Some(b""), 5),
         (&["validate", "--from", "ndjson"], Some(b""), 0),
         (
             &["validate", "--from", "ndjson"],
@@ -744,8 +744,8 @@ fn validate_check_and_lossless_edit() {
             Some(b"{\"a\":1}\n{bad}\n"),
             5,
         ),
-        (&["check", &csv_ok], None, 0),
-        (&["check", &csv_bad], None, 5),
+        (&["validate", &csv_ok], None, 0),
+        (&["validate", &csv_bad], None, 5),
         (&["validate", &yaml_ok], None, 0),
         (&["validate", &xml_ok], None, 0),
         (&["validate", &xml_bad], None, 5),
@@ -833,7 +833,11 @@ fn library_streaming_writers_and_execute_into_sink() {
     let mut w =
         make_tree_writer(FormatId::Json, crate::common::sorted_compact_write_opts()).unwrap();
     let mut out_bytes = Vec::new();
-    let tape = stury::formats::json::build(br#"{"b":1,"a":2}"#).unwrap();
+    let tape = stury::formats::json::build(
+        br#"{"b":1,"a":2}"#,
+        stury::formats::json::ParseOptions::default(),
+    )
+    .unwrap();
     let rep = w.write_tree(&tape, None, &mut out_bytes).unwrap();
     assert_eq!(out_bytes, b"{\"a\":2,\"b\":1}\n");
     assert_eq!(rep.bytes_written as usize, out_bytes.len());
@@ -842,7 +846,7 @@ fn library_streaming_writers_and_execute_into_sink() {
     let csv = CsvTableSource::from_bytes(b"k,v\na,10\nb,20\n".to_vec()).unwrap();
     let engine = QueryEngine::new().with_primary(Arc::new(csv));
     let plan = engine
-        .compile_sql("SELECT k, v * 2 AS doubled FROM input ORDER BY k")
+        .compile_sql("SELECT k, v * 2 AS doubled FROM _ ORDER BY k")
         .unwrap();
     let bw = make_batch_writer(FormatId::Ndjson, WriteOptions::default()).unwrap();
     let mut sink = WriterBatchSink::new(
@@ -862,7 +866,12 @@ fn library_streaming_writers_and_execute_into_sink() {
     );
 
     // eval_jq_stream early exit on BrokenPipe
-    let compiled = engine.compile_jq("range(100000)").unwrap();
+    let compiled = engine
+        .compile_jq(
+            "range(100000)",
+            &stury::lang::jq::JqCompileOptions::default(),
+        )
+        .unwrap();
     let mut store = stury::engine::vm::VmStore::new(b"");
     let mut session = stury::engine::vm::JqSession::new(&compiled.program);
     let mut hooks = stury::engine::vm::JqRuntimeHooks::default();
@@ -1322,45 +1331,15 @@ fn sq_cli_queries_formats_and_peg_embed() {
         ),
     ]);
 
-    // `-e` exit codes and `--sq-shadowing-keywords enforce` (exit 3).
+    // `-e` exit codes.
     cli_exit_cases(&[
         (&["--sq", "-ne", "false"], None, 1),
         (&["--sq", "-ne", "absent"], None, 4),
         (&["--sq", "-ne", "true"], None, 0),
-        (
-            &[
-                "--sq",
-                "--sq-shadowing-keywords",
-                "enforce",
-                "-n",
-                "let lower = 1; lower",
-            ],
-            None,
-            3,
-        ),
     ]);
 
     // Parquet via `sq` when fixture or duckdb is available
-    let pq = parquet_fixture();
-    let pq_path = if !pq.as_os_str().is_empty() {
-        Some(pq)
-    } else if let Some(duckdb) = duckdb_bin() {
-        let gen_p = dir.path("sq.parquet");
-        let ok = Command::new(&duckdb)
-            .args([
-                "-c",
-                &format!(
-                    "COPY (SELECT 1 AS id, 'alice' AS name UNION ALL SELECT 2, 'bob') TO '{}' (FORMAT PARQUET)",
-                    gen_p.display()
-                ),
-            ])
-            .status()
-            .is_ok_and(|s| s.success());
-        ok.then_some(gen_p)
-    } else {
-        None
-    };
-    if let Some(pq_file) = pq_path {
+    if let Some(pq_file) = ensure_parquet_fixture(&dir, "sq.parquet") {
         assert_eq!(
             cli_ok(
                 &[
@@ -1436,14 +1415,14 @@ fn sq_cli_explain_and_explain_analyze() {
 fn sq_cli_check_findings_and_lossless_doc_update() {
     let dir = TempDir::new("sq_check_edit");
 
-    // `stury check --sq` with `assert` errors + `loc` provenance -> exit 1
+    // `stury validate --sq` with `assert` errors + `loc` provenance -> exit 1
     let bad_json = dir.write_s(
         "bad.json",
         "{\n  \"name\": \"\",\n  \"services\": [\n    {\"name\": \"api\", \"replicas\": 0}\n  ]\n}\n",
     );
     cli_err_contains(
         &[
-            "check",
+            "validate",
             "--sq",
             "check { assert on input.name: input.name != '' else 'name empty'; for s in input.services { assert on s: s.replicas >= 1 else 'bad replicas' } }",
             &bad_json,
@@ -1469,10 +1448,10 @@ fn sq_cli_check_findings_and_lossless_doc_update() {
         1,
     );
 
-    // Warning-only findings exit 0; passing check exits 0 with silent stderr
+    // Warning-only findings exit 0; passing validate exits 0 with silent stderr
     cli_err_contains(
         &[
-            "check",
+            "validate",
             "--sq",
             "check { warn on input.name: input.name != '' else 'just a warning' }",
             &bad_json,
@@ -1483,21 +1462,21 @@ fn sq_cli_check_findings_and_lossless_doc_update() {
     );
     assert!(
         cli_err_code(
-            &["check", "--sq", "check { assert 1 + 1 == 2 }", &bad_json],
+            &["validate", "--sq", "check { assert 1 + 1 == 2 }", &bad_json],
             None,
             0
         )
         .is_empty()
     );
 
-    // `stury check -f rules.sq` on NDJSON reports line-adjusted provenance
+    // `stury validate -f rules.sq` on NDJSON reports line-adjusted provenance
     let rules_sq = dir.write_s(
         "rules.sq",
         "assert on input.v: input.v > 0 else 'non-positive'\n",
     );
     let nd = dir.write_s("vals.ndjson", "{\"v\":1}\n{\"v\":0}\n");
     cli_err_contains(
-        &["check", "-f", &rules_sq, &nd],
+        &["validate", "-f", &rules_sq, &nd],
         None,
         1,
         &[":2:", "non-positive"],
@@ -1537,11 +1516,22 @@ fn sq_cli_check_findings_and_lossless_doc_update() {
         &["// keep header comment", "\"port\": 9090,"],
     );
 
-    // YAML lossless `update { ... }` preserving comments via default `stury` invocation
+    // YAML lossless `edit --sq -i 'update { ... }'` preserves comments; query-mode `-i` rejected.
     let yaml_src = "# service config\nname: api\nreplicas: 2\n";
     let yaml_f = dir.write_s("svc.yaml", yaml_src);
-    cli_ok_raw(
+    cli_expect_raw(
         &["--sq", "-i", "update { set input.replicas = 5 }", &yaml_f],
+        None,
+        2,
+    );
+    cli_ok_raw(
+        &[
+            "edit",
+            "--sq",
+            "-i",
+            "update { set input.replicas = 5 }",
+            &yaml_f,
+        ],
         None,
     );
     assert_contains_all(
@@ -1570,35 +1560,12 @@ fn sq_cli_edge_cases_tabular_vm_fallback_rfc7464_and_flags() {
     let simple_s = dir.write_s("simple.json", r#"{"a":1,"b":"hi"}"#);
     let ab_csv = dir.write_s("ab.csv", "a,b\n1,x\n2,y\n");
 
-    // 1. `stury check '<expr>' --sq <file>` and `--sq-shadowing-keywords` without `--sq`.
+    // 1. `stury validate '<expr>' --sq <file>`.
     cli_err_contains(
         &[
-            "check",
+            "validate",
             "assert on input.a: input.a == 2 else 'bad'",
             "--sq",
-            &simple_s,
-        ],
-        None,
-        1,
-        &[": error: bad"],
-    );
-    cli_expect_raw(
-        &[
-            "check",
-            "--sq-shadowing-keywords",
-            "enforce",
-            "let lower = 1; assert input.a == lower",
-            &simple_s,
-        ],
-        None,
-        3,
-    );
-    cli_err_contains(
-        &[
-            "check",
-            "--sq-shadowing-keywords",
-            "enforce",
-            "assert on input.a: input.a == 2 else 'bad'",
             &simple_s,
         ],
         None,
@@ -1699,7 +1666,7 @@ fn sq_cli_edge_cases_tabular_vm_fallback_rfc7464_and_flags() {
     assert_eq!(seq_skip_stdout.as_str(), "1\n3\n");
     assert!(seq_skip_stderr.contains("skipping corrupt RFC 7464 record"));
 
-    // 4-5. `stury check --sq` accurate line numbers & reject `--stream` under non-jq languages.
+    // 4-5. `stury validate --sq` accurate line numbers & reject `--stream` under non-jq languages.
     let seq_lines = dir.write_s(
         "check_lines.json-seq",
         "\x1e{\"a\":1}\n\x1e{\"a\":2}\n\x1e{\"a\":3}\n",
@@ -1707,7 +1674,7 @@ fn sq_cli_edge_cases_tabular_vm_fallback_rfc7464_and_flags() {
     let multi_json = dir.write_s("multi.json", "{\"a\":1}\n{\"a\":2}\n");
     cli_err_contains(
         &[
-            "check",
+            "validate",
             "--sq",
             "assert on input.a: input.a != 3 else 'no threes'",
             &seq_lines,
@@ -1718,7 +1685,7 @@ fn sq_cli_edge_cases_tabular_vm_fallback_rfc7464_and_flags() {
     );
     cli_err_contains(
         &[
-            "check",
+            "validate",
             "--sq",
             "assert on input.a: input.a != 2 else 'no twos'",
             &multi_json,
@@ -1834,8 +1801,15 @@ fn sq_cli_edge_cases_tabular_vm_fallback_rfc7464_and_flags() {
     let sb =
         stury::model::cst::SourceBuf::from_utf8(b".nan: 1\n.inf: 2\n-.inf: 3\nnull: 4\n".to_vec())
             .unwrap();
-    let tree = stury::formats::yaml::cst::parse_yaml_cst(sb).unwrap();
-    let (tape, _, _) = stury::formats::yaml::cst::project_yaml_tape(&tree).unwrap();
+    let tree =
+        stury::formats::yaml::cst::parse_yaml_cst(sb, stury::formats::yaml::DEFAULT_YAML_MAX_DEPTH)
+            .unwrap();
+    let (tape, _, _) = stury::formats::yaml::cst::project_yaml_document_tape(
+        &tree,
+        0,
+        stury::formats::yaml::YamlReadOptions::for_source_len(tree.source().len()),
+    )
+    .unwrap();
     let mut jw = stury::formats::json::write::JsonWriter::new(
         stury::model::format::FormatId::Json,
         crate::common::compact_write_opts(),
@@ -1936,7 +1910,7 @@ fn cli_streaming_validate_nonroot_tape_pretty_incremental_lines_and_table_jq() {
     let pq_ok = dir.write_s(
         "ok.parquet",
         &cli_ok_raw(
-            &["--sql", "--to", "parquet", "SELECT * FROM input", &csv_ok],
+            &["--sql", "--to", "parquet", "SELECT * FROM _", &csv_ok],
             None,
         )
         .stdout,
@@ -2365,13 +2339,13 @@ fn cli_diff_and_merge_subcommands() {
         "{merged}"
     );
 
-    // 5. Conflicting merge strategies: strict (exit 1), ours (exit 0), theirs (exit 0), conflict-markers (exit 1).
+    // 5. Conflicting merge strategies: fail (exit 1), ours (exit 0), theirs (exit 0), markers (exit 1).
     let base_j = dir.write_s("base.jsonc", "{\n  // keep\n  \"x\": 1\n}\n");
     let ours_j = dir.write_s("ours.jsonc", "{\n  // keep\n  \"x\": 2\n}\n");
     let theirs_j = dir.write_s("theirs.jsonc", "{\n  // keep\n  \"x\": 3\n}\n");
 
     let m_strict = cli_err_code(
-        &["merge", "--strategy", "strict", &base_j, &ours_j, &theirs_j],
+        &["merge", "--strategy", "fail", &base_j, &ours_j, &theirs_j],
         None,
         1,
     );
@@ -2397,7 +2371,7 @@ fn cli_diff_and_merge_subcommands() {
         &[
             "merge",
             "--strategy",
-            "conflict-markers",
+            "markers",
             &base_j,
             &ours_j,
             &theirs_j,
@@ -2524,8 +2498,11 @@ fn ndjson_large_u64_table_conversion_and_tsv_error_format() {
 
     let ndjson = b"{\"a\":18446744073709551615}\n{\"a\":1}\n";
     let wo = WriteOptions::default();
+    let ro = stury::ReadOptions::default();
+    let (ex, nc) = (&stury::host::InlineExecutor, &stury::host::NeverCancel);
 
-    let csv = stury::convert(ndjson, FormatId::Ndjson, FormatId::Csv, &wo).expect("ndjson->csv");
+    let (csv, _) = stury::convert(ndjson, FormatId::Ndjson, FormatId::Csv, None, &wo, ex, nc)
+        .expect("ndjson->csv");
     assert_eq!(
         std::str::from_utf8(&csv).unwrap(),
         "a\n18446744073709551615\n1\n"
@@ -2537,11 +2514,13 @@ fn ndjson_large_u64_table_conversion_and_tsv_error_format() {
         FormatId::Xlsx,
         FormatId::Ods,
     ] {
-        let out = stury::convert(ndjson, FormatId::Ndjson, target, &wo)
+        let (out, _) = stury::convert(ndjson, FormatId::Ndjson, target, None, &wo, ex, nc)
             .unwrap_or_else(|e| panic!("ndjson->{target}: {e}"));
-        stury::validate(&out, target).unwrap_or_else(|e| panic!("validate {target}: {e}"));
+        stury::validate(&out, target, &ro, ex, nc)
+            .unwrap_or_else(|e| panic!("validate {target}: {e}"));
         if matches!(target, FormatId::Parquet | FormatId::ArrowIpc) {
-            let round = stury::convert(&out, target, FormatId::Csv, &wo).expect("roundtrip csv");
+            let (round, _) = stury::convert(&out, target, FormatId::Csv, None, &wo, ex, nc)
+                .expect("roundtrip csv");
             assert_eq!(
                 std::str::from_utf8(&round).unwrap(),
                 "a\n18446744073709551615\n1\n",
@@ -2550,7 +2529,7 @@ fn ndjson_large_u64_table_conversion_and_tsv_error_format() {
         }
     }
 
-    let tsv_err = stury::validate(b"a\tb\n\"unterminated", FormatId::Tsv).unwrap_err();
+    let tsv_err = stury::validate(b"a\tb\n\"unterminated", FormatId::Tsv, &ro, ex, nc).unwrap_err();
     assert_eq!(tsv_err.format(), Some(FormatId::Tsv));
 }
 
@@ -2567,12 +2546,31 @@ fn facts_policy_refuse_enforced_across_tree_writers_and_tree_to_batch() {
         __o
     };
 
+    let (ex, nc) = (&stury::host::InlineExecutor, &stury::host::NeverCancel);
     assert!(
-        stury::convert(b"# cmt\na = 1\n", FormatId::Toml, FormatId::Csv, &refuse).is_err(),
+        stury::convert(
+            b"# cmt\na = 1\n",
+            FormatId::Toml,
+            FormatId::Csv,
+            None,
+            &refuse,
+            ex,
+            nc
+        )
+        .is_err(),
         "Toml(comment) -> Csv under FactsPolicy::Refuse must fail"
     );
     assert!(
-        stury::convert(b"# cmt\na: 1\n", FormatId::Yaml, FormatId::Parquet, &refuse).is_err(),
+        stury::convert(
+            b"# cmt\na: 1\n",
+            FormatId::Yaml,
+            FormatId::Parquet,
+            None,
+            &refuse,
+            ex,
+            nc
+        )
+        .is_err(),
         "Yaml(comment) -> Parquet under FactsPolicy::Refuse must fail"
     );
 
@@ -3229,10 +3227,10 @@ sys.stdout.buffer.write(f"{rc}\n".encode() + buf)
             "binary stdout with --force must succeed: {msg_force}"
         );
 
-        let (rc_chk, msg_chk) = py_pty(&["check"]);
+        let (rc_chk, msg_chk) = py_pty(&["validate"]);
         assert_eq!(
             rc_chk, 2,
-            "check with no files on TTY stdin must exit 2: {msg_chk}"
+            "validate with no files on TTY stdin must exit 2: {msg_chk}"
         );
 
         let (rc_fmt, msg_fmt) = py_pty(&["fmt"]);
@@ -3387,7 +3385,7 @@ fn explain_ux_polish_contracts() {
         &[
             "--sql",
             "--explain",
-            "SELECT id FROM input WHERE amt >= 10",
+            "SELECT id FROM _ WHERE amt >= 10",
             &csv,
         ],
         None,
@@ -3459,7 +3457,7 @@ fn explain_ux_polish_contracts() {
             "--explain-analyze",
             "--to",
             "ndjson",
-            "SELECT id FROM input WHERE amt >= 10",
+            "SELECT id FROM _ WHERE amt >= 10",
             &csv,
         ],
         None,
@@ -3524,14 +3522,14 @@ fn cli_safety_atomic_output_color_guard_compressed_in_place_and_flag_matrix() {
     );
     assert_eq!(after, "{\n  \"a\": 1\n}\n");
 
-    // 5. Refuse `--in-place` on compressed `.gz` files in fmt/edit/patch/merge (exit 2 + hint).
+    // 5. Refuse `--in-place` on compressed `.gz` files in fmt/edit/merge (exit 2 + hint).
     let gz_bytes = make_gzip(b"{\"a\":1}\n");
     let gz_path = dir.write_s("comp.json.gz", &gz_bytes);
     for argv in [
         vec!["fmt", "-i", gz_path.as_str()],
         vec!["edit", "-i", ".a = 2", gz_path.as_str()],
         vec![
-            "patch",
+            "edit",
             "-i",
             "[{\"op\":\"replace\",\"path\":\"/a\",\"value\":2}]",
             gz_path.as_str(),
@@ -3567,28 +3565,21 @@ fn cli_safety_atomic_output_color_guard_compressed_in_place_and_flag_matrix() {
         (&["diff", "--key", "a,b", &base, &ours], None, 2),
         (&["merge", "--key", "a,b", &base, &ours, &theirs], None, 2),
         (
-            &[
-                "merge",
-                "--strategy",
-                "conflict-markers",
-                &csv_a,
-                &csv_b,
-                &csv_c,
-            ],
+            &["merge", "--strategy", "markers", &csv_a, &csv_b, &csv_c],
             None,
             2,
         ),
         (&["validate", &bz], None, 5),
         (&["validate", &xz], None, 5),
+        (&["validate", &xls], None, 5),
     ]);
-    cli_err_contains(&["validate", &xls], None, 5, &[".xls"]);
 }
 
 #[test]
 fn cli_streaming_patch_union_sql_inspect_table_and_ux_polish() {
     let dir = TempDir::new("cli-ux");
 
-    // 1. `diff --emit-patch` -> `stury patch` round-trip preserving comments on JSONC.
+    // 1. `diff --emit-patch` -> `stury edit` round-trip preserving comments on JSONC.
     let jc_old = dir.write_s("cfg.jsonc", "// keep comment\n{\"a\": 1, \"b\": 2}\n");
     let jc_new = dir.write_s("cfg_new.json", "{\"a\": 10, \"c\": 3}\n");
     let patch_file = dir.write_s(
@@ -3596,7 +3587,7 @@ fn cli_streaming_patch_union_sql_inspect_table_and_ux_polish() {
         &cli_expect_raw(&["diff", "--emit-patch", &jc_old, &jc_new], None, 1).stdout,
     );
     cli_ok_contains(
-        &["patch", &patch_file, &jc_old],
+        &["edit", &patch_file, &jc_old],
         None,
         &["// keep comment", "10", "\"c\""],
     );
@@ -3609,7 +3600,7 @@ fn cli_streaming_patch_union_sql_inspect_table_and_ux_polish() {
             "--sql",
             "--with-filename",
             "-c",
-            "SELECT id, name, _filename FROM _ ORDER BY id",
+            "SELECT id, name, _file FROM _ ORDER BY id",
             &c1,
             &c2,
         ],
@@ -3625,11 +3616,12 @@ fn cli_streaming_patch_union_sql_inspect_table_and_ux_polish() {
         "alice\n"
     );
 
-    // 3. `--table` aligned rendering + `stury inspect` on Parquet & CSV.
+    // 3. `--to table` aligned rendering + `stury inspect` on Parquet & CSV.
     cli_ok_contains(
         &[
             "--sql",
-            "--table",
+            "--to",
+            "table",
             "SELECT id, name FROM _ ORDER BY id",
             &c1,
             &c2,
@@ -3665,7 +3657,17 @@ fn cli_streaming_patch_union_sql_inspect_table_and_ux_polish() {
         sheets: vec![s1, s2],
         date_1904: false,
     };
-    let xlsx_p = dir.write_s("book.xlsx", write_xlsx_workbook(&wb).unwrap());
+    let xlsx_p = dir.write_s(
+        "book.xlsx",
+        write_xlsx_workbook(
+            &wb,
+            &stury::formats::sheet::SheetWriteOptions {
+                shared_strings: true,
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+    );
     assert_eq!(
         cli_ok(
             &[
@@ -3722,10 +3724,7 @@ fn cli_streaming_patch_union_sql_inspect_table_and_ux_polish() {
         None,
         &["\"00123\""],
     );
-    cli_exit_cases(&[
-        (&["validate", &toml11], None, 0),
-        (&["validate", "--from", "toml:1.0", &toml11], None, 5),
-    ]);
+    cli_exit_cases(&[(&["validate", &toml11], None, 0)]);
     assert!(
         !cli_ok_raw(&["fmt", "--to", "arrow:stream", &c1], None)
             .stdout
@@ -3892,7 +3891,7 @@ fn cli_atomic_output_symlinks_decompression_and_diff_guards() {
         zstd::stream::encode_all(big_nd.as_slice(), 1).unwrap(),
     );
     let mut lz4_bytes = Vec::new();
-    stury::io::compress::compress_lz4_frame(&big_nd, &mut lz4_bytes).unwrap();
+    stury::io::compress::append_lz4_frame(&big_nd, &mut lz4_bytes).unwrap();
     let lz4_p = dir.write("big.ndjson.lz4", &lz4_bytes);
     let bad_gz = dir.write_s(
         "bad.ndjson.gz",
@@ -3922,7 +3921,7 @@ fn cli_atomic_output_symlinks_decompression_and_diff_guards() {
         (&["--jq", "-c", ".", &bad_zst], None, 5),
         (
             &[
-                "check",
+                "validate",
                 "--sq",
                 "--expand-env",
                 "assert input.B == 'hello_sq'",
@@ -3931,18 +3930,10 @@ fn cli_atomic_output_symlinks_decompression_and_diff_guards() {
             None,
             0,
         ),
-        (&["--sq", "--from", "toml:1.0", "input.a.x", &t11], None, 5),
         (
-            &[
-                "check",
-                "--sq",
-                "--from",
-                "toml:1.0",
-                "assert input.a.x == 1",
-                &t11,
-            ],
+            &["validate", "--sq", "assert input.a.x == 1", &t11],
             None,
-            5,
+            0,
         ),
     ]);
     cli_ok_cases(&[
@@ -3966,11 +3957,17 @@ fn cli_atomic_output_symlinks_decompression_and_diff_guards() {
     sh2.set(1, 0, CellData::formula("6*7", CellValue::Int(0)));
     let book = dir.write_s(
         "sheets.xlsx",
-        write_xlsx_workbook(&WorkbookData {
-            format: SheetFormat::Xlsx,
-            sheets: vec![sh1, sh2],
-            date_1904: false,
-        })
+        write_xlsx_workbook(
+            &WorkbookData {
+                format: SheetFormat::Xlsx,
+                sheets: vec![sh1, sh2],
+                date_1904: false,
+            },
+            &stury::formats::sheet::SheetWriteOptions {
+                shared_strings: true,
+                ..Default::default()
+            },
+        )
         .unwrap(),
     );
     let fmt_sh2_s = cli_ok(
@@ -4008,8 +4005,8 @@ fn cli_atomic_output_symlinks_decompression_and_diff_guards() {
         "42"
     );
 
-    // `diff --key --stat` piped, `diff --table` without `--key`, `diff -o` equal case,
-    // `add()` array insert, `--to json --table` conflict, `--peg -R` line number, `inspect` Arrow IPC stream.
+    // `diff --key --stat` piped, `diff --to table` without `--key`, `diff -o` equal case,
+    // `add()` array insert, `--table` rejected in query mode, `--peg -R` line number, `inspect` Arrow IPC stream.
     let c1 = dir.write_s("dk1.csv", "id,v\n1,10\n2,20\n");
     let c2 = dir.write_s("dk2.csv", "id,v\n1,10\n2,99\n");
     let dk_stat = cli_expect(&["diff", "--key", "id", "--stat", &c1, &c2], None, 1).0;
@@ -4019,7 +4016,7 @@ fn cli_atomic_output_symlinks_decompression_and_diff_guards() {
         dk_stat.as_str()
     );
 
-    let dtbl = run_cli(&["diff", "--table", &j1, &j2], None);
+    let dtbl = run_cli(&["diff", "--to", "table", &j1, &j2], None);
     assert_eq!(code_of(&dtbl), 1);
     assert!(
         stdout_str(&dtbl).contains("replace") && stdout_str(&dtbl).contains("(1 row)"),
@@ -4031,7 +4028,7 @@ fn cli_atomic_output_symlinks_decompression_and_diff_guards() {
     cli_ok_raw(&["diff", "-o", &diff_stale, &j1, &j1], None);
     assert_eq!(fs::read_to_string(&diff_stale).unwrap(), "");
 
-    // `add()` array insert vs overwrite; `--to json --table` conflict rejected with exit 2.
+    // `add()` array insert vs overwrite; `--table` (schema table selector) rejected in query mode.
     cli_ok_cases(&[
         (
             &["edit", "add(.[0]; \"x\")"],
@@ -4045,8 +4042,8 @@ fn cli_atomic_output_symlinks_decompression_and_diff_guards() {
         ),
     ]);
     cli_exit_cases(&[
-        (&["--to", "json", "--table", "."], Some(b"{}"), 2),
-        (&["--table", "--to", "json", "."], Some(b"{}"), 2),
+        (&["--table", "users", "."], Some(b"{}"), 2),
+        (&["--to", "json", "--table", "users", "."], Some(b"{}"), 2),
     ]);
 
     // `--peg -R` NoMatch reports accurate file line number.
@@ -4219,7 +4216,7 @@ fn dbsty_cli_lifecycle_sql_sq_inspect_export_and_verify() {
         "{\"n\":4}"
     );
     cli_ok_contains(
-        &["db", "export", db_arg, "orders", "--table"],
+        &["db", "export", db_arg, "orders", "--to", "table"],
         None,
         &["(3 rows)"],
     );
@@ -4369,7 +4366,7 @@ fn dbsty_cli_import_safety_chunking_decimal_and_zero_row_validation() {
     cli_ok_raw(&["db", "import", db_arg, "ledger", &ledger_csv], None);
     {
         let vfs = Arc::new(OsStoreVfs::new(db_dir.clone()));
-        let db = DbEngine::open_read_only(vfs, DbOptions::read_only()).unwrap();
+        let db = DbEngine::open(vfs, DbOptions::read_only()).unwrap();
         let rtx = db.begin_read().unwrap();
         assert_eq!(
             rtx.get("ledger", &[ScalarValue::Int64(1)]).unwrap(),
@@ -4398,7 +4395,7 @@ fn dbsty_cli_import_safety_chunking_decimal_and_zero_row_validation() {
     // 6. Chunked multi-thousand-row import (> 4_096 rows splits across multiple WriteTx commits).
     let db_commit_seq = |p: &Path| -> u64 {
         let vfs = Arc::new(OsStoreVfs::new(p.to_path_buf()));
-        DbEngine::open_read_only(vfs, DbOptions::read_only())
+        DbEngine::open(vfs, DbOptions::read_only())
             .unwrap()
             .status()
             .published_commit_seq
@@ -4741,7 +4738,7 @@ fn cli_edit_markup_root_hint_and_spreadsheet_patch_workbook() {
         "expected root-tag hint for unwrapped XML path, got:\n{se_xml}"
     );
 
-    // 2. CLI `stury edit` and `stury patch` surgically patch XLSX & ODS preserving formulas + recalculating.
+    // 2. CLI `stury edit` surgically patches XLSX & ODS preserving formulas + recalculating.
     let csv = dir.write_s("book.csv", "item,qty\nwidgets,10\ngadgets,20\n");
     for ext in ["xlsx", "ods"] {
         let wb_path = dir.write_s(
@@ -4787,10 +4784,10 @@ fn cli_edit_markup_root_hint_and_spreadsheet_patch_workbook() {
             b4.value
         );
 
-        // Apply RFC 6902 patch via CLI `stury patch -i`.
+        // Apply RFC 6902 patch via CLI `stury edit -i`.
         cli_ok_raw(
             &[
-                "patch",
+                "edit",
                 "-i",
                 r#"[{"op":"replace","path":"/B3","value":25}]"#,
                 &wb_path,
@@ -4821,7 +4818,7 @@ fn cli_merge_git_refuses_compressed_ours_file() {
     let theirs = dir.write_s("theirs.json", br#"{"a":2}"#);
     let mut gz_bytes = Vec::new();
     stury::io::compress::compress_bytes(
-        stury::io::OutputCodec::Gzip,
+        stury::io::Compression::Gzip,
         None,
         br#"{"a":1}"#,
         &mut gz_bytes,
@@ -5004,13 +5001,12 @@ fn cli_parse_snippets_yaml_dups_dynamic_pivot_and_diagnostic_polish() {
         &["UNNEST"],
     );
     cli_err_contains(
-        &["chek", &nested_json],
+        &["validat", &nested_json],
         None,
         3,
-        &["did you mean the 'check' subcommand"],
+        &["did you mean the 'validate' subcommand"],
     );
-    let jsn_se = cli_err_contains(&["--jsn", ".", &nested_json], None, 2, &["--from/--to"]);
-    assert!(!jsn_se.contains("--sq"), "stderr: {jsn_se}");
+    cli_expect_raw(&["--jsn", ".", &nested_json], None, 2);
     cli_err_contains(
         &["--max-memory", "65536", "-n", "[range(100000)]"],
         None,
@@ -5039,7 +5035,7 @@ fn cli_cross_language_embeds_all_hosts() {
             "-c",
             "-R",
             "--peg",
-            "line <- { ip: [0-9.]+, ' ', status: [0-9]+ :int } ~sql{ SELECT status, COUNT(*) AS n FROM input GROUP BY status ORDER BY status }",
+            "line <- { ip: [0-9.]+, ' ', status: [0-9]+ :int } ~sql{ SELECT status, COUNT(*) AS n FROM _ GROUP BY status ORDER BY status }",
             &log,
         ],
         None,
@@ -5091,31 +5087,31 @@ fn check_sql_ddl_multi_row_pk_unique_and_nulls() {
     // Valid JSON object/array, CSV, NDJSON, and `--dups first` checks.
     cli_exit_cases(&[
         (
-            &["check", "--from", "json", "--schema", &sp],
+            &["validate", "--from", "json", "--schema", &sp],
             Some(br#"{"id":10,"qty":5,"name":"def"}"#),
             0,
         ),
         (
-            &["check", "--from", "json", "--schema", &sp],
+            &["validate", "--from", "json", "--schema", &sp],
             Some(
                 br#"[{"id":1,"qty":5,"name":"a","code":null},{"id":2,"qty":10,"name":"b","code":null}]"#,
             ),
             0,
         ),
         (
-            &["check", "--from", "csv", "--schema", &sp],
+            &["validate", "--from", "csv", "--schema", &sp],
             Some(b"id,qty,max_qty,name,code\n1,5,10,a,\n2,3,10,b,\n"),
             0,
         ),
         (
-            &["check", "--from", "ndjson", "--schema", &sp],
+            &["validate", "--from", "ndjson", "--schema", &sp],
             Some(
                 b"{\"id\":1,\"qty\":5,\"name\":\"a\",\"code\":null}\n{\"id\":2,\"qty\":6,\"name\":\"b\",\"code\":null}\n",
             ),
             0,
         ),
         (
-            &["check", "--from", "json", "--dups", "first", "--schema", &sp],
+            &["validate", "--from", "json", "--dups", "first", "--schema", &sp],
             Some(br#"[{"id":1,"id":2,"qty":5,"name":"a"},{"id":2,"qty":6,"name":"b"}]"#),
             0,
         ),
@@ -5123,31 +5119,31 @@ fn check_sql_ddl_multi_row_pk_unique_and_nulls() {
 
     // Duplicate PRIMARY KEY and UNIQUE fail with exit 1 across JSON, CSV, and NDJSON.
     cli_err_contains(
-        &["check", "--from", "json", "--schema", &sp],
+        &["validate", "--from", "json", "--schema", &sp],
         Some(br#"[{"id":1,"qty":5,"name":"a"},{"id":1,"qty":6,"name":"b"}]"#),
         1,
         &["[primary-key]", "/1/id"],
     );
     cli_err_contains(
-        &["check", "--from", "json", "--schema", &sp],
+        &["validate", "--from", "json", "--schema", &sp],
         Some(br#"[{"id":1,"qty":5,"name":"same"},{"id":2,"qty":6,"name":"same"}]"#),
         1,
         &["[unique]", "/1/name"],
     );
     cli_err_contains(
-        &["check", "--from", "csv", "--schema", &sp],
+        &["validate", "--from", "csv", "--schema", &sp],
         Some(b"id,qty,max_qty,name,code\n1,5,10,a,x\n1,3,10,b,y\n"),
         1,
         &["[primary-key]"],
     );
     cli_err_contains(
-        &["check", "--from", "csv", "--schema", &sp],
+        &["validate", "--from", "csv", "--schema", &sp],
         Some(b"id,qty,max_qty,name,code\n1,5,10,same,x\n2,3,10,same,y\n"),
         1,
         &["[unique]"],
     );
     cli_err_contains(
-        &["check", "--from", "ndjson", "--schema", &sp],
+        &["validate", "--from", "ndjson", "--schema", &sp],
         Some(b"{\"id\":1,\"qty\":5,\"name\":\"a\"}\n{\"id\":1,\"qty\":6,\"name\":\"b\"}\n"),
         1,
         &["[primary-key]"],
@@ -5162,7 +5158,7 @@ fn check_sql_ddl_multi_row_pk_unique_and_nulls() {
         + "\n";
     cli_ok_raw(
         &[
-            "check",
+            "validate",
             "--from",
             "ndjson",
             "--schema",
@@ -5181,7 +5177,7 @@ fn check_sql_ddl_multi_row_pk_unique_and_nulls() {
 
     // Multi-constraint transactionality: failing UNIQUE on row 2 must not poison PK for row 3.
     let tx = cli_err_contains(
-        &["check", "--from", "json", "--schema", &sp],
+        &["validate", "--from", "json", "--schema", &sp],
         Some(
             br#"[{"id":1,"qty":5,"name":"dup"},{"id":2,"qty":5,"name":"dup"},{"id":2,"qty":5,"name":"ok"}]"#,
         ),

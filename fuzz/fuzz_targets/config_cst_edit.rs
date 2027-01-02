@@ -2,29 +2,25 @@
 
 use libfuzzer_sys::fuzz_target;
 use stury::formats::dotenv::{
-    self, DotenvCstAdapter, DotenvOptions, DotenvWriter, parse_dotenv_cst_with_options,
-    project_dotenv_tape_with_options,
+    self, DotenvCstAdapter, DotenvOptions, DotenvWriter, parse_dotenv_cst, project_dotenv_tape,
 };
 use stury::formats::hcl::{
-    self, HclAlignmentPolicy, HclCstAdapter, HclLimits, parse_hcl_cst_with_limits,
-    project_hcl_tape, write_hcl,
+    self, HclAlignmentPolicy, HclCstAdapter, HclLimits, parse_hcl_cst, project_hcl_tape, write_hcl,
 };
 use stury::formats::ini::{
-    self, IniCstAdapter, IniOptions, IniWriter, parse_ini_cst_with_options,
-    project_ini_tape_with_options,
+    self, IniCstAdapter, IniOptions, IniWriter, parse_ini_cst, project_ini_tape,
 };
 use stury::formats::lua::{
-    self, LuaCstAdapter, LuaOptions, LuaWriter, parse_lua_cst_with_options,
-    project_lua_tape_with_options,
+    self, LuaCstAdapter, LuaOptions, LuaWriter, parse_lua_cst, project_lua_tape,
 };
 use stury::formats::properties::{
-    self, PropertiesCstAdapter, PropertiesOptions, PropertiesWriter,
-    parse_properties_cst_with_options, project_properties_tape_with_options,
+    self, PropertiesCstAdapter, PropertiesOptions, PropertiesWriter, parse_properties_cst,
+    project_properties_tape,
 };
 use stury::formats::toml::{
-    self, TomlCstAdapter, TomlLimits, TomlSpec, parse_toml_cst_with_limits, project_toml_tape,
-    write_toml,
+    self, TomlCstAdapter, TomlLimits, TomlWriter, parse_toml_cst, project_toml_tape,
 };
+use stury::model::cst::driver::CstEditDriver;
 use stury::model::cst::{ChildId, SourceBuf};
 use stury::model::format::Duplicates;
 use stury::model::write::WriteOptions;
@@ -84,12 +80,18 @@ macro_rules! fuzz_path_config {
         let $ad = $adapter;
         let $val = make_value_spec($b1, false);
         if let Some(ref k) = key {
-            let $path = [EditStep::Key(k.as_str())];
-            $on_key;
-        } else {
-            let _ = $ad.insert_at(
+            let path = [EditStep::Key(k.as_str())];
+            if let Ok(nid) = $ad.resolve_path(&mut $tree, &path)
+                && let Ok($path) = ChildId::node(nid)
+            {
+                $on_key;
+            }
+        } else if let Some(root) = $ad.root_value_node(&$tree)
+            && let Ok(root_cid) = ChildId::node(root)
+        {
+            let _ = $ad.insert(
                 &mut $tree,
-                &[],
+                root_cid,
                 position_for_byte($b1),
                 InsertSpec::Member {
                     key: String::from($added_key),
@@ -172,60 +174,78 @@ fuzz_target!(|data: &[u8]| {
     let utf8_bytes = if core::str::from_utf8(payload).is_ok() {
         payload.to_vec()
     } else {
-        let _ = toml::validate(payload);
+        let _ = toml::validate(payload, &stury::formats::toml::TomlParseOptions::default());
         let _ = hcl::validate(payload);
-        let _ = ini::validate(payload);
-        let _ = dotenv::validate(payload);
-        let _ = properties::validate(payload);
-        let _ = lua::validate(payload);
+        let _ = ini::validate_with_options(payload, IniOptions::default());
+        let _ = dotenv::validate_with_options(payload, DotenvOptions::default());
+        let _ = properties::validate_with_options(payload, PropertiesOptions::default());
+        let _ = lua::validate_with_options(payload, LuaOptions::default());
         String::from_utf8_lossy(payload).into_owned().into_bytes()
     };
 
     match b0 % 8 {
         0 | 1 => {
-            let spec = if (b0 % 8) == 0 {
-                TomlSpec::V1_0
-            } else {
-                TomlSpec::V1_1
-            };
             let limits = TomlLimits {
                 max_depth: MAX_CONFIG_DEPTH,
                 max_nodes: MAX_CONFIG_NODES,
             };
             fuzz_path_config!(
-                format!("TOML ({spec:?})"),
+                "TOML",
                 utf8_bytes,
                 b1,
                 "added_key",
-                |b| toml::validate_with_spec(b, spec),
-                |s| parse_toml_cst_with_limits(s, spec, limits),
+                |b| toml::validate(b, &stury::formats::toml::TomlParseOptions::default()),
+                |s| parse_toml_cst(
+                    s,
+                    &stury::formats::toml::TomlParseOptions { limits, seed: None }
+                ),
                 project_toml_tape,
-                |t, f, o| write_toml(t, f, write_opts, o),
-                TomlCstAdapter::new(spec),
-                |tree, ad, path, val| match b1 % 5 {
+                |t, f, o: &mut Vec<u8>| {
+                    use stury::model::write::FormatWriter;
+                    let mut w = TomlWriter::new(write_opts)?;
+                    w.write_tree(t, f, &mut *o)?;
+                    w.finish(o)
+                },
+                TomlCstAdapter::new(),
+                |tree, ad, cid, val| match b1 % 5 {
                     0 => {
-                        let _ = ad.set_path(&mut tree, &path, val);
+                        let _ = ad.set(&mut tree, cid, val);
                     }
                     1 => {
-                        let _ =
-                            ad.delete_path(&mut tree, &path, comment_policy_for_bit((b1 & 1) != 0));
+                        let _ = ad.delete(&mut tree, cid, comment_policy_for_bit((b1 & 1) != 0));
                     }
                     2 => {
-                        let _ = ad.rename_path(&mut tree, &path, "renamed_key");
+                        let _ = ad.rename(&mut tree, cid, "renamed_key");
                     }
                     3 => {
-                        let _ = ad.append_at(&mut tree, &path, val);
+                        if let Some(root) = ad.root_value_node(&tree)
+                            && let Ok(rc) = ChildId::node(root)
+                        {
+                            let _ = ad.insert(
+                                &mut tree,
+                                rc,
+                                Position::Last,
+                                InsertSpec::Member {
+                                    key: String::from("appended_key"),
+                                    value: val,
+                                },
+                            );
+                        }
                     }
                     _ => {
-                        let _ = ad.insert_at(
-                            &mut tree,
-                            &[],
-                            position_for_byte(b1),
-                            InsertSpec::Member {
-                                key: String::from("added_key"),
-                                value: val,
-                            },
-                        );
+                        if let Some(root) = ad.root_value_node(&tree)
+                            && let Ok(rc) = ChildId::node(root)
+                        {
+                            let _ = ad.insert(
+                                &mut tree,
+                                rc,
+                                position_for_byte(b1),
+                                InsertSpec::Member {
+                                    key: String::from("added_key"),
+                                    value: val,
+                                },
+                            );
+                        }
                     }
                 }
             );
@@ -246,41 +266,44 @@ fuzz_target!(|data: &[u8]| {
                 b1,
                 "added_attr",
                 hcl::validate,
-                |s| parse_hcl_cst_with_limits(s, limits),
+                |s| parse_hcl_cst(s, limits),
                 project_hcl_tape,
                 |t, f, o| write_hcl(t, f, write_opts, o),
                 HclCstAdapter::new(policy),
-                |tree, ad, path, val| match b1 % 6 {
+                |tree, ad, cid, val| match b1 % 6 {
                     0 => {
-                        let _ = ad.set_path(&mut tree, &path, val);
+                        let _ = ad.set(&mut tree, cid, val);
                     }
                     1 => {
-                        let _ =
-                            ad.delete_path(&mut tree, &path, comment_policy_for_bit((b1 & 1) != 0));
+                        let _ = ad.delete(&mut tree, cid, comment_policy_for_bit((b1 & 1) != 0));
                     }
                     2 => {
-                        let _ = ad.rename_path(&mut tree, &path, "renamed_attr");
+                        let _ = ad.rename(&mut tree, cid, "renamed_attr");
                     }
                     3 => {
-                        let _ = ad.set_fact_at(
+                        let _ = ad.set_fact(
                             &mut tree,
-                            &path,
+                            cid,
                             FactEdit::HeadComment(String::from("fuzz comment")),
                         );
                     }
                     4 => {
-                        let _ = ad.delete_fact_at(&mut tree, &path, FactSelector::HeadComment);
+                        let _ = ad.delete_fact(&mut tree, cid, FactSelector::HeadComment);
                     }
                     _ => {
-                        let _ = ad.insert_at(
-                            &mut tree,
-                            &[],
-                            position_for_byte(b1),
-                            InsertSpec::Member {
-                                key: String::from("added_attr"),
-                                value: val,
-                            },
-                        );
+                        if let Some(root) = ad.root_value_node(&tree)
+                            && let Ok(rc) = ChildId::node(root)
+                        {
+                            let _ = ad.insert(
+                                &mut tree,
+                                rc,
+                                position_for_byte(b1),
+                                InsertSpec::Member {
+                                    key: String::from("added_attr"),
+                                    value: val,
+                                },
+                            );
+                        }
                     }
                 }
             );
@@ -295,8 +318,8 @@ fuzz_target!(|data: &[u8]| {
             write_opts,
             b1,
             ini::validate_with_options,
-            parse_ini_cst_with_options,
-            project_ini_tape_with_options,
+            parse_ini_cst,
+            project_ini_tape,
             IniWriter,
             IniCstAdapter,
             |v| InsertSpec::Member {
@@ -320,8 +343,8 @@ fuzz_target!(|data: &[u8]| {
                 write_opts,
                 b1,
                 dotenv::validate_with_options,
-                parse_dotenv_cst_with_options,
-                project_dotenv_tape_with_options,
+                parse_dotenv_cst,
+                project_dotenv_tape,
                 DotenvWriter,
                 DotenvCstAdapter,
                 |v| InsertSpec::Member {
@@ -343,8 +366,8 @@ fuzz_target!(|data: &[u8]| {
             write_opts,
             b1,
             properties::validate_with_options,
-            parse_properties_cst_with_options,
-            project_properties_tape_with_options,
+            parse_properties_cst,
+            project_properties_tape,
             PropertiesWriter,
             PropertiesCstAdapter,
             |v| InsertSpec::Member {
@@ -366,8 +389,8 @@ fuzz_target!(|data: &[u8]| {
             write_opts,
             b1,
             lua::validate_with_options,
-            parse_lua_cst_with_options,
-            project_lua_tape_with_options,
+            parse_lua_cst,
+            project_lua_tape,
             LuaWriter,
             LuaCstAdapter,
             |v| if (b1 & 16) == 0 {

@@ -107,9 +107,9 @@ impl crate::host::Executor for TwoWorkerExec {
 #[test]
 fn format_id_aliases_and_header_validation() {
     assert_eq!(FormatId::from_name("sqlite"), Some(FormatId::Sqlite));
-    assert_eq!(FormatId::from_name("sqlite3"), Some(FormatId::Sqlite));
-    assert_eq!(FormatId::from_name("sqlite-db"), Some(FormatId::Sqlite));
-    assert_eq!(FormatId::from_name("db"), Some(FormatId::Sqlite));
+    assert_eq!(FormatId::from_name("sqlite3"), None);
+    assert_eq!(FormatId::from_name("sqlite-db"), None);
+    assert_eq!(FormatId::from_name("db"), None);
     assert_eq!(FormatId::from_extension(".sqlite"), Some(FormatId::Sqlite));
     assert_eq!(FormatId::from_extension(".sqlite3"), Some(FormatId::Sqlite));
     assert_eq!(FormatId::from_extension(".db"), Some(FormatId::Sqlite));
@@ -864,7 +864,7 @@ fn read_ahead_slab_non_slice_hit_miss_eof_64k_error_and_retained() {
 
     let hdr = SqliteHeader::parse(&db).unwrap();
     let reader = CountingReadAt::new(db.clone());
-    let mut cur = OwnedBtreeCursor::open(&reader, hdr, 4, 2, false).unwrap();
+    let mut cur = BtreeCursor::open(&reader, hdr, 4, 2, false).unwrap();
     assert_eq!(reader.calls(), 1, "slab refill reads tail once");
     assert!(
         cur.retained_bytes() < 128 * 1024,
@@ -886,7 +886,7 @@ fn read_ahead_slab_non_slice_hit_miss_eof_64k_error_and_retained() {
     //    pages 3 and 4 (`visited = {3}`, page 4 is cached but unvisited). Resetting to page 1
     //    misses the slab and fails with an injected error, setting `valid_len = 0`; resetting to
     //    page 4 afterward must re-read from `reader` instead of serving stale slab bytes.
-    let mut cur_inv = OwnedBtreeCursor::open(&reader, hdr, 4, 3, false).unwrap();
+    let mut cur_inv = BtreeCursor::open(&reader, hdr, 4, 3, false).unwrap();
     let reads_before = reader.calls();
     assert_eq!(reads_before, 2);
     reader.set_fail_next(true);
@@ -908,7 +908,7 @@ fn read_ahead_slab_non_slice_hit_miss_eof_64k_error_and_retained() {
     write_table_leaf_cell(&mut db64, ps64, 2, 7, &[2, 9]);
     let hdr64 = SqliteHeader::parse(&db64).unwrap();
     let reader64 = CountingReadAt::new(db64);
-    let mut cur64 = OwnedBtreeCursor::open(&reader64, hdr64, 2, 2, false).unwrap();
+    let mut cur64 = BtreeCursor::open(&reader64, hdr64, 2, 2, false).unwrap();
     assert_eq!(cur64.next_cell_ref().unwrap().unwrap().rowid, Some(7));
     assert!(cur64.next_cell_ref().unwrap().is_none());
     assert_eq!(reader64.calls(), 1);
@@ -924,7 +924,7 @@ fn read_ahead_slab_non_slice_hit_miss_eof_64k_error_and_retained() {
     let mut db_tail = vec![0u8; db.len() + 256];
     db_tail[..db.len()].copy_from_slice(&db);
     let reader_tail = CountingReadAt::new(db_tail);
-    let mut cur_tail = OwnedBtreeCursor::open(&reader_tail, hdr, 4, 2, false).unwrap();
+    let mut cur_tail = BtreeCursor::open(&reader_tail, hdr, 4, 2, false).unwrap();
     assert_eq!(cur_tail.next_cell_ref().unwrap().unwrap().rowid, Some(1));
     assert_eq!(cur_tail.next_cell_ref().unwrap().unwrap().rowid, Some(2));
     assert!(cur_tail.next_cell_ref().unwrap().is_none());

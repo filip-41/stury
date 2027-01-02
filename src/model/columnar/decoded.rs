@@ -6,7 +6,6 @@
 #![allow(dead_code)]
 
 use alloc::borrow::Cow;
-#[allow(unused_imports)]
 use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -97,9 +96,6 @@ pub(crate) struct DecodedSlice<'a> {
     pub validity: Option<&'a ValidityBitmap>,
     /// Optional `Sq4vl` absence bitmap (`1` = absent).
     pub absent: Option<&'a ValidityBitmap>,
-    /// Logical row count.
-    #[allow(dead_code)]
-    pub len: usize,
 }
 
 macro_rules! impl_as_num_cow {
@@ -178,7 +174,6 @@ impl<'a> DecodedSlice<'a> {
             encoding,
             validity: col.validity(),
             absent: col.absent(),
-            len: col.len(),
         }
     }
 

@@ -3,10 +3,7 @@
 
 use std::path::Path;
 
-use stury::io::{
-    Compression, OutputCodec, compress_bytes, decompress_bz2, decompress_stream, decompress_with,
-    decompress_xz,
-};
+use stury::io::{Compression, compress_bytes, decompress_bz2, decompress_with, decompress_xz};
 
 use super::{fnv1a, push_case_note, read_fixture};
 use crate::model::CaseRecord;
@@ -35,7 +32,7 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
             }),
             measure_lib("stury-xz", Some(stury_ver), raw_len, cfg, || {
                 let mut out = Vec::with_capacity(raw.len());
-                decompress_xz(&xz, &mut out, max_out).expect("decompress_xz");
+                decompress_xz(&xz, &mut out, max_out, None).expect("decompress_xz");
                 ProbeOutcome::checksum(fnv1a(&out)).with_bytes(xz.len() as u64)
             }),
         ];
@@ -65,15 +62,15 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
     {
         let mut rt_entries = Vec::new();
         for (tool, codec) in [
-            ("stury-gzip", OutputCodec::Gzip),
-            ("stury-zstd", OutputCodec::Zstd),
-            ("stury-lz4", OutputCodec::Lz4),
+            ("stury-gzip", Compression::Gzip),
+            ("stury-zstd", Compression::Zstd),
+            ("stury-lz4", Compression::Lz4),
         ] {
             rt_entries.push(measure_lib(tool, Some(stury_ver), raw_len, cfg, || {
                 let mut comp = Vec::with_capacity(raw.len() / 4);
                 compress_bytes(codec, None, &raw, &mut comp).expect("compress");
                 let mut out = Vec::with_capacity(raw.len());
-                decompress_stream(codec, &comp, &mut out, max_out).expect("decompress");
+                decompress_with(codec, &comp, &mut out, max_out).expect("decompress");
                 ProbeOutcome::checksum(fnv1a(&out)).with_bytes(comp.len() as u64)
             }));
         }

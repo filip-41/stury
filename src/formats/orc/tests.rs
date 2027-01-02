@@ -29,9 +29,10 @@ use super::proto::{
 };
 use super::rle::{
     bits_to_fb, decode_bool_rle, decode_byte_rle, decode_rle_v1, decode_rle_v2, encode_bool_rle,
-    encode_byte_rle, encode_rle_v2, fb_to_bits, write_varint_u64, zigzag_encode_i64,
+    encode_byte_rle, encode_rle_v2, fb_to_bits,
 };
-use super::{OrcBatchWriter, OrcError, OrcSource, OrcWriteOptions, read_orc_batches};
+use super::{OrcBatchWriter, OrcError, OrcSource, OrcWriteOptions};
+use crate::model::wire::{write_uleb128, zigzag_encode_64};
 
 fn write_orc_batches(
     names: &[&str],
@@ -39,7 +40,7 @@ fn write_orc_batches(
     batches: &[VectorBatch<'static>],
     opts: OrcWriteOptions,
 ) -> Vec<u8> {
-    let mut w = OrcBatchWriter::with_options(opts).unwrap();
+    let mut w = OrcBatchWriter::new(opts).unwrap();
     let mut out = Vec::new();
     w.begin(names, schema, &mut out).unwrap();
     for b in batches {
@@ -57,7 +58,16 @@ fn read_orc_proj(
     ra: Arc<dyn ReadAt>,
     proj: Option<Vec<usize>>,
 ) -> Result<Vec<VectorBatch<'static>>, OrcError> {
-    read_orc_batches(ra, proj, Vec::new(), &InlineExecutor, &NeverCancel)
+    crate::formats::orc::OrcSource::new(
+        ra,
+        None,
+        crate::formats::orc::OrcReadOptions {
+            projection: proj,
+            predicates: Vec::new(),
+            ..Default::default()
+        },
+    )
+    .and_then(|__s| crate::formats::orc::read_orc_batches(&__s, &InlineExecutor, &NeverCancel))
 }
 
 fn orc_prim(kind: OrcTypeKind) -> OrcType {
@@ -189,10 +199,10 @@ fn byte_and_bool_rle_roundtrip() {
 #[test]
 fn rle_v1_signed_and_unsigned_runs_and_literals() {
     let mut buf = vec![2u8, 3u8];
-    write_varint_u64(10, &mut buf);
+    write_uleb128(&mut buf, 10);
     buf.push((256 - 3) as u8);
     for v in [100u64, 200, 300] {
-        write_varint_u64(v, &mut buf);
+        write_uleb128(&mut buf, v);
     }
     assert_eq!(
         decode_rle_v1(&buf, 8, false).unwrap(),
@@ -200,10 +210,10 @@ fn rle_v1_signed_and_unsigned_runs_and_literals() {
     );
 
     let mut sbuf = vec![1u8, (-2i8) as u8];
-    write_varint_u64(zigzag_encode_i64(-5), &mut sbuf);
+    write_uleb128(&mut sbuf, zigzag_encode_64(-5));
     sbuf.push((256 - 2) as u8);
     for v in [-1000i64, 1000] {
-        write_varint_u64(zigzag_encode_i64(v), &mut sbuf);
+        write_uleb128(&mut sbuf, zigzag_encode_64(v));
     }
     assert_eq!(
         decode_rle_v1(&sbuf, 6, true).unwrap(),
@@ -257,8 +267,8 @@ fn rle_v2_all_four_subencodings_and_edge_widths() {
         (100, -5, (3u8 << 4) | 7u8, vec![100, 95, 92, 85]),
     ] {
         let mut d = vec![0b1100_0110, 3u8];
-        write_varint_u64(base, &mut d);
-        write_varint_u64(zigzag_encode_i64(db), &mut d);
+        write_uleb128(&mut d, base);
+        write_uleb128(&mut d, zigzag_encode_64(db));
         d.push(packed);
         assert_eq!(decode_rle_v2(&d, 4, false).unwrap(), expected);
     }
@@ -494,9 +504,9 @@ fn zone_map_pruning_and_projection_pushdown_skip_bytes() {
         col: 0,
         op: PredicateOp::Cmp(CmpOp::Eq, ScalarValue::Int64(1050)),
     };
-    let src = OrcSource::with_file_meta(
+    let src = OrcSource::new(
         Arc::clone(&counter) as Arc<dyn ReadAt>,
-        Arc::clone(&meta),
+        Some(Arc::clone(&meta)),
         super::OrcReadOptions {
             projection: Some(vec![0]),
             predicates: vec![pred],
@@ -672,13 +682,20 @@ fn adversarial_safety_and_detection() {
         OrcWriteOptions::default(),
     );
     assert!(matches!(
-        read_orc_batches(
+        crate::formats::orc::OrcSource::new(
             Arc::new(OwnedReadAt::from_vec(ok_bytes)),
             None,
-            Vec::new(),
+            crate::formats::orc::OrcReadOptions {
+                projection: None,
+                predicates: Vec::new(),
+                ..Default::default()
+            }
+        )
+        .and_then(|__s| crate::formats::orc::read_orc_batches(
+            &__s,
             &InlineExecutor,
             &cancel
-        ),
+        )),
         Err(OrcError::Cancelled)
     ));
 }
@@ -926,7 +943,7 @@ fn writer_rejects_uint64_overflow_and_variant_and_extra_adversarial_checks() {
         1,
         0,
     );
-    let mut w = OrcBatchWriter::with_options(OrcWriteOptions::default()).unwrap();
+    let mut w = OrcBatchWriter::new(OrcWriteOptions::default()).unwrap();
     let mut out = Vec::new();
     w.begin(&["u"], &[LogicalType::UInt64], &mut out).unwrap();
     assert!(w.write_batch(&ub, &mut out).is_err());
@@ -987,7 +1004,7 @@ fn writer_rejects_uint64_overflow_and_variant_and_extra_adversarial_checks() {
             ..Default::default()
         },
     ] {
-        assert!(OrcBatchWriter::with_options(opts).is_err());
+        assert!(OrcBatchWriter::new(opts).is_err());
     }
 
     // 6) Huge OrcColumnStats metadata bomb degrades gracefully without unbounded allocation.
@@ -999,13 +1016,13 @@ fn writer_rejects_uint64_overflow_and_variant_and_extra_adversarial_checks() {
     assert!(decoded_bomb.stripe_stats.len() <= super::proto::MAX_TOTAL_STRIPE_STATS);
 
     // 6b) Variant rejected at begin() and extreme Decimal scale diff rejected without panic.
-    let mut vw = OrcBatchWriter::with_options(OrcWriteOptions::default()).unwrap();
+    let mut vw = OrcBatchWriter::new(OrcWriteOptions::default()).unwrap();
     assert!(
         vw.begin(&["v"], &[LogicalType::Variant], &mut Vec::new())
             .is_err()
     );
 
-    let mut dw = OrcBatchWriter::with_options(OrcWriteOptions::default()).unwrap();
+    let mut dw = OrcBatchWriter::new(OrcWriteOptions::default()).unwrap();
     let mut dout = Vec::new();
     dw.begin(
         &["d"],
@@ -1065,7 +1082,19 @@ fn writer_rejects_uint64_overflow_and_variant_and_extra_adversarial_checks() {
     sel_batch.sel = Some(vec![0, 1, 2]);
     let sbytes = write_orc_batches(&["st"], &[st_lt], &[sel_batch], OrcWriteOptions::default());
     let sra: Arc<dyn ReadAt> = Arc::new(OwnedReadAt::from_vec(sbytes));
-    assert!(OrcSource::new(Arc::clone(&sra), Some(vec![9]), Vec::new(), None).is_err());
+    assert!(
+        OrcSource::new(
+            Arc::clone(&sra),
+            None,
+            crate::formats::orc::OrcReadOptions {
+                projection: Some(vec![9]),
+                predicates: Vec::new(),
+                dynamic_filter: None,
+                ..Default::default()
+            }
+        )
+        .is_err()
+    );
     let empty_proj = read_orc_proj(Arc::clone(&sra), Some(vec![])).unwrap();
     assert!(empty_proj.iter().all(|b| b.columns.is_empty()));
     let dup_proj = read_orc_proj(sra, Some(vec![0, 0])).unwrap();
@@ -1149,9 +1178,9 @@ fn oversized_stripe_row_count_int_sum_and_budget_lease() {
 
     // 3) BudgetAccount exhaustion returns `OutOfMemory` and releases all bytes on drop.
     let tiny = TestBudget::with_limit(4);
-    let src_fail = OrcSource::with_file_meta(
+    let src_fail = OrcSource::new(
         Arc::clone(&ira),
-        Arc::clone(&imeta),
+        Some(Arc::clone(&imeta)),
         super::OrcReadOptions {
             budget: Some(tiny.as_account()),
             ..Default::default()
@@ -1168,9 +1197,9 @@ fn oversized_stripe_row_count_int_sum_and_budget_lease() {
     assert_eq!(tiny.used(), 0);
 
     let ample = TestBudget::with_limit(64 * 1024);
-    let src_ok = OrcSource::with_file_meta(
+    let src_ok = OrcSource::new(
         ira,
-        imeta,
+        Some(imeta),
         super::OrcReadOptions {
             budget: Some(ample.as_account()),
             ..Default::default()

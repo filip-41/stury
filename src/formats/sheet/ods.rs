@@ -18,13 +18,13 @@ use crate::model::columnar::{BATCH_SIZE, OwnedBatch};
 use super::dates::{OdsDuration, parse_iso_date_or_datetime, parse_ods_time_duration_days_checked};
 use super::formula::normalize_formula;
 use super::{
-    CellCoord, CellData, CellValue, FastCol, SheetData, SheetError, SheetInfo, SheetLimits,
-    SheetParseFlags, SheetSchema, apply_merge_ranges, charge_sheet_bytes, compact_hidden_ranges,
-    finalize_fast_schema, scan_xml, scan_xml_filtered, sheet_to_batches_with_header_row,
+    CELL_OVERHEAD_BYTES, CellCoord, CellData, CellValue, FastCol, SheetData, SheetError, SheetInfo,
+    SheetLimits, SheetParseFlags, SheetSchema, apply_merge_ranges, charge_sheet_bytes,
+    compact_hidden_ranges, finalize_fast_schema, scan_xml, scan_xml_filtered,
+    sheet_to_batches_with_header_row,
 };
 
 const MAX_SPACE_REPEAT: usize = 4096;
-const CELL_OVERHEAD_BYTES: usize = 112;
 
 fn charge_ods_bytes(total: &mut usize, add: usize, limit: usize) -> Result<(), SheetError> {
     charge_sheet_bytes(total, add, limit, "ODS expansion exceeds budget")
@@ -72,7 +72,7 @@ fn check_ods_repeat(
 
 fn read_content_xml(archive: &ZipArchive<'_>, limits: &SheetLimits) -> Result<Vec<u8>, SheetError> {
     archive
-        .read_entry_by_name_bounded("content.xml", limits.max_uncompressed_bytes)?
+        .read_entry_by_name("content.xml", Some(limits.max_uncompressed_bytes))?
         .ok_or(SheetError::InvalidFormat("ODS archive missing content.xml"))
 }
 

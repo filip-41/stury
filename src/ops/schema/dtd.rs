@@ -19,11 +19,11 @@ use super::ir::{
 use super::parse_xsd::{Particle, ParticleKind as Pk, compile_particle_automaton};
 use super::validate::cancelled_report;
 use super::{
-    ExecTier, SchemaDialect as Dia, SchemaError as Err, SchemaLoadOptions, ValidateOptions,
-    ValidateScratch, ValidationReport, validate_xml_bytes_with_cancel,
+    ExecTier, SchemaDialect as Dia, SchemaError, SchemaLoadOptions, ValidateOptions,
+    ValidateScratch, ValidationReport, validate_xml_bytes,
 };
 
-type Res<T> = Result<T, Err>;
+type Res<T> = Result<T, SchemaError>;
 type DtSpan = (usize, usize, (usize, usize), Option<(usize, usize)>, bool);
 const MAX_PE_DEPTH: usize = 32;
 const MAX_DTD_STEPS: usize = 2_000_000;
@@ -38,25 +38,25 @@ macro_rules! ensure {
 const fn is_ws(b: u8) -> bool {
     matches!(b, b' ' | b'\t' | b'\r' | b'\n')
 }
-fn syn(m: impl Into<String>) -> Err {
-    Err::Syntax {
+fn syn(m: impl Into<String>) -> SchemaError {
+    SchemaError::Syntax {
         dialect: Dia::XmlDtd,
         offset: 0,
         message: m.into(),
     }
 }
-fn lim(limit: &'static str) -> Err {
-    Err::LimitExceeded { limit }
+fn lim(limit: &'static str) -> SchemaError {
+    SchemaError::LimitExceeded { limit }
 }
-fn unsup(f: &'static str, d: impl Into<String>) -> Err {
-    Err::UnsupportedDialectFeature {
+fn unsup(f: &'static str, d: impl Into<String>) -> SchemaError {
+    SchemaError::UnsupportedDialectFeature {
         dialect: Dia::XmlDtd,
         feature: f,
         detail: d.into(),
     }
 }
-fn unres(uri: String) -> Err {
-    Err::UnresolvedRef { uri }
+fn unres(uri: String) -> SchemaError {
+    SchemaError::UnresolvedRef { uri }
 }
 fn part(min: u32, max: Option<u32>, kind: Pk) -> Particle {
     Particle { min, max, kind }
@@ -382,7 +382,10 @@ impl Dtd {
             (cx.is_mixed, cx.content_kind) = (m, if m { Cm::Mixed } else { Cm::ElementOnly });
         }
         let nid = self.slot(&name, false)?;
-        ensure!(self.elems[&name].1.is_none(), Err::invalid(name, "dup"));
+        ensure!(
+            self.elems[&name].1.is_none(),
+            SchemaError::invalid(name, "dup")
+        );
         self.doc.check_node_budget(self.limits.1)?;
         let cxi = self.doc.xsd_complex.len();
         let default_type = self.doc.push_xsd_complex(Ty::XML_ELEM, cx)?;
@@ -446,7 +449,10 @@ impl Dtd {
         loop {
             self.ws(false)?;
             let item = self.tok(!names, "token")?;
-            ensure!(seen.insert(item.clone()), Err::invalid(item, "dup token"));
+            ensure!(
+                seen.insert(item.clone()),
+                SchemaError::invalid(item, "dup token")
+            );
             out.push(item);
             self.ws(false)?;
             if !self.eat(b'|')? {
@@ -528,9 +534,9 @@ impl Dtd {
                 if !cd {
                     v = v.split_whitespace().collect::<Vec<_>>().join(" ");
                 }
-                ensure!(!id, Err::invalid(&aname, "ID cannot have default"));
+                ensure!(!id, SchemaError::invalid(&aname, "ID cannot have default"));
                 let ok = evs.as_ref().is_none_or(|vs| vs.contains(&v));
-                ensure!(ok, Err::invalid(&aname, "not in enum"));
+                ensure!(ok, SchemaError::invalid(&aname, "not in enum"));
                 if is_fix {
                     fixed_val = Some(self.doc.intern(&v));
                 }
@@ -581,11 +587,11 @@ impl Dtd {
 
 /// Parses and compiles a standalone W3C XML 1.0 DTD (or `<!DOCTYPE root [...]>` block) into a
 /// compiled [`SchemaDoc`].
-pub fn parse_dtd(src: &[u8], opts: &SchemaLoadOptions) -> Res<SchemaDoc> {
+pub(crate) fn parse_dtd(src: &[u8], opts: &SchemaLoadOptions) -> Res<SchemaDoc> {
     let (body, root_name) = if let Some((_, _, (r0, r1), sub, ext)) = find_doctype_span(src) {
         let Some((s, e)) = sub else {
             ensure!(!ext, unsup("external-dtd", "external DTD"));
-            return Err(Err::invalid("DOCTYPE", "no subset"));
+            return Err(SchemaError::invalid("DOCTYPE", "no subset"));
         };
         let rn = core::str::from_utf8(&src[r0..r1]).map_err(|_| syn("UTF-8"))?;
         (&src[s..e], Some(rn))
@@ -606,7 +612,10 @@ pub fn parse_dtd(src: &[u8], opts: &SchemaLoadOptions) -> Res<SchemaDoc> {
     d.empty_sym = d.doc.intern("");
     d.pcdata_ty = d.doc.push_xsd_simple(Ty::STRING, Default::default())?;
     d.parse_all()?;
-    ensure!(!d.elems.is_empty(), Err::invalid("DTD", "no <!ELEMENT>"));
+    ensure!(
+        !d.elems.is_empty(),
+        SchemaError::invalid("DTD", "no <!ELEMENT>")
+    );
     for n in &d.not_refs {
         ensure!(d.notations.contains(n), unres(n.into()));
     }
@@ -618,7 +627,7 @@ pub fn parse_dtd(src: &[u8], opts: &SchemaLoadOptions) -> Res<SchemaDoc> {
     }
     d.doc.root = if let Some(w) = root_name {
         let r = d.elems.get(w).and_then(|s| s.1.map(|_| s.0));
-        r.ok_or_else(|| Err::invalid(w, "DOCTYPE root undeclared"))?
+        r.ok_or_else(|| SchemaError::invalid(w, "DOCTYPE root undeclared"))?
     } else {
         let mut u: Vec<_> = d.elems.values().filter(|s| !s.2).map(|s| s.0).collect();
         if u.is_empty() {
@@ -646,11 +655,11 @@ pub fn validate_xml_internal_dtd_with_options_and_cancel(
         return Ok(cancelled_report(ExecTier::Tier2TapeVec));
     }
     let Some((s, e, _, _, _)) = find_doctype_span(xml) else {
-        return Err(Err::invalid("DOCTYPE", "no <!DOCTYPE> found"));
+        return Err(SchemaError::invalid("DOCTYPE", "no <!DOCTYPE> found"));
     };
     let doc = parse_dtd(&xml[s..e], load_opts)?;
     let mut sc = ValidateScratch::new();
-    Ok(validate_xml_bytes_with_cancel(
+    Ok(validate_xml_bytes(
         &doc,
         xml,
         validate_opts,
@@ -667,10 +676,7 @@ mod tests {
 
     fn validate_with(dtd: &[u8], xml: &[u8]) -> ValidationReport {
         let doc = tu::dtd_doc(dtd);
-        assert_eq!(
-            (doc.dialect, doc.dialect.as_str()),
-            (Dia::XmlDtd, "xml-dtd")
-        );
+        assert_eq!((doc.dialect, doc.dialect.as_str()), (Dia::XmlDtd, "dtd"));
         tu::check_xml(&doc, xml)
     }
 
@@ -795,7 +801,7 @@ mod tests {
         ] {
             assert!(matches!(
                 parse_dtd(ext, &SchemaLoadOptions::default()),
-                Err(Err::UnsupportedDialectFeature {
+                Err(SchemaError::UnsupportedDialectFeature {
                     dialect: Dia::XmlDtd,
                     feature: "external-entity",
                     ..
@@ -813,7 +819,7 @@ mod tests {
         bomb.push_str("<!ELEMENT a EMPTY>");
         assert!(matches!(
             parse_dtd(bomb.as_bytes(), &SchemaLoadOptions::default()),
-            Err(Err::LimitExceeded { .. })
+            Err(SchemaError::LimitExceeded { .. })
         ));
 
         let deep = format!("<!ELEMENT a {}a{}>", "(".repeat(80), ")".repeat(80));
@@ -823,7 +829,7 @@ mod tests {
         };
         assert!(matches!(
             parse_dtd(deep.as_bytes(), &opts),
-            Err(Err::LimitExceeded { .. })
+            Err(SchemaError::LimitExceeded { .. })
         ));
 
         let wide = format!(
@@ -838,7 +844,7 @@ mod tests {
         );
         assert!(matches!(
             parse_dtd(wide.as_bytes(), &SchemaLoadOptions::default()),
-            Err(Err::LimitExceeded { .. })
+            Err(SchemaError::LimitExceeded { .. })
         ));
 
         for bad in [

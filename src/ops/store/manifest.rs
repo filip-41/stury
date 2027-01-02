@@ -6,7 +6,7 @@ use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::host::{ReadAt, StoreFile, StoreVfs};
+use crate::host::{ReadAt, StoreFile, StoreVfs, SyncLock};
 use crate::io::checksum::{Crc32c, mask_crc32c};
 
 use super::wal::{BlockLogWriter, WAL_BLOCK_SIZE, scan_block_log};
@@ -17,12 +17,11 @@ use super::wire::{
 };
 use super::{
     CURRENT_FILE_NAME, CommitSeq, DbError, IndexDef, IndexId, SegmentId, SegmentKind, TableDef,
-    TableId, ensure, parse_segment_name, validate_segment_name,
+    TableId, ensure, parse_segment_name,
 };
 
 const MANIFEST_BATCH_MAGIC: [u8; 4] = *b"MNFE";
 const MANIFEST_BATCH_VERSION: u16 = 1;
-const MANIFEST_TAG_IGNORABLE_BIT: u16 = 0x8000;
 const EDIT_TAG_SNAPSHOT: u16 = 1;
 const EDIT_TAG_CREATE_TABLE: u16 = 2;
 const EDIT_TAG_DROP_TABLE: u16 = 3;
@@ -64,7 +63,6 @@ pub(crate) struct StySegmentMeta {
     pub max_user_key: Vec<u8>,
     pub min_seq: CommitSeq,
     pub max_seq: CommitSeq,
-    pub bound_sidx_id: SegmentId,
     pub deleted_bitmap: Vec<u8>,
 }
 
@@ -240,13 +238,7 @@ impl VersionEdit {
             let tag = match edit {
                 Self::Snapshot(s) => (encode_catalog_state(s, &mut b)?, EDIT_TAG_SNAPSHOT).1,
                 Self::CreateTable(d) => (encode_table_def(d, &mut b)?, EDIT_TAG_CREATE_TABLE).1,
-                Self::DropTable(t, rseq) => {
-                    push_le!(b, *t);
-                    if *rseq > 0 {
-                        push_le!(b, *rseq);
-                    }
-                    EDIT_TAG_DROP_TABLE
-                }
+                Self::DropTable(t, rseq) => (push_le!(b, *t, *rseq), EDIT_TAG_DROP_TABLE).1,
                 Self::AddSegment(m) => (encode_segment_meta(m, &mut b)?, EDIT_TAG_ADD_SEGMENT).1,
                 Self::RetireSegment(id, s) => (push_le!(b, *id, *s), EDIT_TAG_RETIRE_SEGMENT).1,
                 Self::UpdateSegmentDeletes(id, bm) => {
@@ -278,7 +270,7 @@ impl VersionEdit {
         Ok(())
     }
 
-    /// Decodes an `MNFE` batch payload, cleanly skipping unknown ignorable tags (`tag & 0x8000 != 0`).
+    /// Decodes an `MNFE` batch payload.
     fn decode_batch(bytes: &[u8]) -> Result<Vec<Self>, DbError> {
         let mut c = LeCursor::new(bytes, DbError::CorruptManifest);
         ensure!(
@@ -298,11 +290,7 @@ impl VersionEdit {
             let edit = match tag {
                 EDIT_TAG_SNAPSHOT => Self::Snapshot(decode_catalog_state(&mut bc)?),
                 EDIT_TAG_CREATE_TABLE => Self::CreateTable(decode_table_def(&mut bc)?),
-                EDIT_TAG_DROP_TABLE => {
-                    let tid = bc.u32("tid")?;
-                    let rseq = if bc.is_empty() { 0 } else { bc.u64("rseq")? };
-                    Self::DropTable(tid, rseq)
-                }
+                EDIT_TAG_DROP_TABLE => Self::DropTable(bc.u32("tid")?, bc.u64("rseq")?),
                 EDIT_TAG_ADD_SEGMENT => Self::AddSegment(decode_segment_meta(&mut bc)?),
                 EDIT_TAG_RETIRE_SEGMENT => Self::RetireSegment(bc.u64("sid")?, bc.u64("rseq")?),
                 EDIT_TAG_UPDATE_SEGMENT_DELETES => {
@@ -317,7 +305,6 @@ impl VersionEdit {
                 EDIT_TAG_DROP_INDEX => Self::DropIndex(bc.u32("iid")?),
                 EDIT_TAG_ADD_SIDX => Self::AddSidx(decode_sidx_meta(&mut bc)?),
                 EDIT_TAG_RETIRE_SIDX => Self::RetireSidx(bc.u64("sidx_id")?, bc.u64("rseq")?),
-                t if t & MANIFEST_TAG_IGNORABLE_BIT != 0 => continue,
                 _ => return Err(DbError::CorruptManifest("unknown edit tag")),
             };
             ensure!(
@@ -391,14 +378,7 @@ fn encode_segment_meta(meta: &StySegmentMeta, out: &mut Vec<u8>) -> Result<(), D
     try_reserve_exact_checked(out, 52)?;
     push_le!(out, meta.seg_id, meta.table_id);
     out.extend_from_slice(&[meta.level, 0, 0, 0]);
-    push_le!(
-        out,
-        meta.row_count,
-        meta.min_seq,
-        meta.max_seq,
-        meta.bound_sidx_id,
-        0u32
-    );
+    push_le!(out, meta.row_count, meta.min_seq, meta.max_seq, 0u64, 0u32);
     let big = DbError::InvalidArgument("StySegmentMeta field overflow");
     push_len_bytes(out, &meta.min_user_key, false, big.clone())?;
     push_len_bytes(out, &meta.max_user_key, false, big.clone())?;
@@ -409,7 +389,7 @@ fn decode_segment_meta(c: &mut LeCursor<'_>) -> Result<StySegmentMeta, DbError> 
     let (seg_id, table_id, level) = (c.u64("seg_id")?, c.u32("table_id")?, c.u8("level")?);
     ensure!(level <= 3, DbError::CorruptManifest("StySegmentMeta level"));
     c.check_zeros(3, "StySegmentMeta pad")?;
-    let (row_count, min_seq, max_seq, bound_sidx_id) = (
+    let (row_count, min_seq, max_seq, _reserved_sidx) = (
         c.u64("rc")?,
         c.u64("min_seq")?,
         c.u64("max_seq")?,
@@ -425,7 +405,6 @@ fn decode_segment_meta(c: &mut LeCursor<'_>) -> Result<StySegmentMeta, DbError> 
         max_user_key: c.bytes_u16("max_uk")?,
         min_seq,
         max_seq,
-        bound_sidx_id,
         deleted_bitmap: c.bytes_u32("del_bm")?,
     })
 }
@@ -489,7 +468,6 @@ fn encode_catalog_state(s: &CatalogState, out: &mut Vec<u8>) -> Result<(), DbErr
         s.retired_files.len(),
         &s.retired_files,
         |(seq, n), o| {
-            validate_segment_name(n)?;
             ensure!(
                 is_retirable_segment(n),
                 DbError::InvalidSegmentName(n.clone())
@@ -509,9 +487,7 @@ fn encode_catalog_state(s: &CatalogState, out: &mut Vec<u8>) -> Result<(), DbErr
     s.sidx_segments
         .values()
         .for_each(|m| encode_sidx_meta(m, out));
-    if s.next_index_id > 1 || !s.indexes.is_empty() || !s.sidx_segments.is_empty() {
-        push_le!(out, s.next_index_id);
-    }
+    push_le!(out, s.next_index_id);
     Ok(())
 }
 
@@ -542,7 +518,7 @@ fn decode_catalog_state(c: &mut LeCursor<'_>) -> Result<CatalogState, DbError> {
     for _ in 0..rcount {
         let (seq, name) = (c.u64("rseq")?, c.str_u16("rname")?);
         ensure!(
-            validate_segment_name(&name).is_ok() && is_retirable_segment(&name),
+            is_retirable_segment(&name),
             DbError::CorruptManifest("retired")
         );
         state.retired_files.push((seq, name));
@@ -558,10 +534,8 @@ fn decode_catalog_state(c: &mut LeCursor<'_>) -> Result<CatalogState, DbError> {
         let m = decode_sidx_meta(c)?;
         Ok((m.sidx_id, m))
     })?;
-    if !c.is_empty() {
-        let saved_next_iid = c.u32("next_index_id")?;
-        state.next_index_id = state.next_index_id.max(saved_next_iid);
-    }
+    let saved_next_iid = c.u32("next_index_id")?;
+    state.next_index_id = state.next_index_id.max(saved_next_iid);
     Ok(state)
 }
 
@@ -624,9 +598,14 @@ pub(crate) fn bootstrap_current_file_opt_sync(
     Ok(file)
 }
 
-fn hash_file_range(file: &dyn ReadAt, end: u64, crc: &mut Crc32c) -> Result<(), DbError> {
+fn hash_file_range(
+    file: &dyn ReadAt,
+    start: u64,
+    end: u64,
+    crc: &mut Crc32c,
+) -> Result<(), DbError> {
     let mut buf = vec_zeroed(WAL_BLOCK_SIZE)?;
-    let mut pos = 0u64;
+    let mut pos = start;
     while pos < end {
         let take = ((end - pos).min(WAL_BLOCK_SIZE as u64)) as usize;
         file.read_exact_at(pos, &mut buf[..take])?;
@@ -636,20 +615,49 @@ fn hash_file_range(file: &dyn ReadAt, end: u64, crc: &mut Crc32c) -> Result<(), 
     Ok(())
 }
 
-struct PrefixReadAt<'a>(&'a dyn ReadAt, u64);
-impl ReadAt for PrefixReadAt<'_> {
+struct HashingPrefixReadAt<'a> {
+    inner: &'a dyn ReadAt,
+    limit: u64,
+    state: SyncLock<(u64, Crc32c)>,
+}
+
+impl<'a> HashingPrefixReadAt<'a> {
+    fn new(inner: &'a dyn ReadAt, limit: u64) -> Self {
+        Self {
+            inner,
+            limit,
+            state: SyncLock::new((0, Crc32c::new())),
+        }
+    }
+    fn finish(&self) -> Result<Crc32c, DbError> {
+        let (pos, mut crc) = self.state.with(|st| *st);
+        if pos < self.limit {
+            hash_file_range(self.inner, pos, self.limit, &mut crc)?;
+        }
+        Ok(crc)
+    }
+}
+
+impl ReadAt for HashingPrefixReadAt<'_> {
     #[inline]
     fn len(&self) -> u64 {
-        self.0.len().min(self.1)
+        self.inner.len().min(self.limit)
     }
     fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), crate::host::IoError> {
         let end = offset
             .checked_add(buf.len() as u64)
             .ok_or(crate::host::IoError::UnexpectedEof)?;
-        if end > self.1 {
+        if end > self.limit {
             return Err(crate::host::IoError::UnexpectedEof);
         }
-        self.0.read_exact_at(offset, buf)
+        self.inner.read_exact_at(offset, buf)?;
+        self.state.with(|(pos, crc)| {
+            if offset == *pos {
+                crc.update(buf);
+                *pos = end;
+            }
+        });
+        Ok(())
     }
 }
 
@@ -707,21 +715,17 @@ impl ManifestLog {
             file_len >= expected_valid_len,
             DbError::CorruptManifest("MANIFEST too short")
         );
-        let mut prefix_crc = Crc32c::new();
-        hash_file_range(reader, expected_valid_len, &mut prefix_crc)?;
+        let hashing = HashingPrefixReadAt::new(reader, expected_valid_len);
+        let scan_res = scan_block_log(&hashing, manifest_id, false, true).map_err(|e| match e {
+            DbError::CorruptWalInterior(m) => DbError::CorruptManifest(m),
+            other => other,
+        });
+        let prefix_crc = hashing.finish()?;
         ensure!(
             mask_crc32c(prefix_crc.finalize()) == expected_prefix_crc,
             DbError::ChecksumMismatch("MANIFEST prefix CRC")
         );
-        let scan = scan_block_log(
-            &PrefixReadAt(reader, expected_valid_len),
-            manifest_id,
-            false,
-        )
-        .map_err(|e| match e {
-            DbError::CorruptWalInterior(m) => DbError::CorruptManifest(m),
-            other => other,
-        })?;
+        let scan = scan_res?;
         ensure!(
             scan.valid_len == expected_valid_len,
             DbError::CorruptManifest("MANIFEST boundary mismatch")
@@ -854,8 +858,8 @@ mod tests {
             min_live_wal_id: 3,
             index_file_id: 2,
             index_allocated_pages: 5,
-            root_pages: [1, 2, 0, 3, 4],
-            root_crcs: [11, 22, 0, 33, 44],
+            root_pages: [1, 2, 3, 4],
+            root_crcs: [11, 22, 33, 44],
             logical_clock_watermark: 100,
             live_rows: 50,
         }
@@ -897,7 +901,7 @@ mod tests {
     }
 
     #[test]
-    fn manifest_snapshot_delta_future_tag_skip_torn_tail_and_oom_bounds() {
+    fn manifest_snapshot_delta_unknown_tag_reject_torn_tail_and_oom_bounds() {
         let vfs = MemStoreVfs::new();
         let init = CatalogState {
             next_table_id: 1,
@@ -929,7 +933,6 @@ mod tests {
                 max_user_key: b"z".to_vec(),
                 min_seq: 1,
                 max_seq: 10,
-                bound_sidx_id: 0,
                 deleted_bitmap: vec![0x01],
             }),
             VersionEdit::AddVLog(VLogFileMeta {
@@ -1009,10 +1012,10 @@ mod tests {
         batch_bytes[8..12].copy_from_slice(&2u32.to_le_bytes());
         push_le!(batch_bytes, 0x8001u16, 5u32);
         batch_bytes.extend_from_slice(b"hello");
-        assert_eq!(
-            VersionEdit::decode_batch(&batch_bytes).unwrap(),
-            vec![VersionEdit::SetMinLiveWal(9)]
-        );
+        assert!(matches!(
+            VersionEdit::decode_batch(&batch_bytes),
+            Err(DbError::CorruptManifest(_))
+        ));
 
         let mut bad_batch = Vec::new();
         VersionEdit::encode_batch(&[], &mut bad_batch).unwrap();
@@ -1025,7 +1028,7 @@ mod tests {
     }
 
     #[test]
-    fn manifest_indexes_sidx_cascades_and_v1_wire_compat() {
+    fn manifest_indexes_sidx_cascades_and_wire_layout() {
         let empty = CatalogState {
             next_table_id: 1,
             next_index_id: 1,
@@ -1033,7 +1036,7 @@ mod tests {
             ..CatalogState::default()
         };
         let (raw, _) = roundtrip_cat(&empty);
-        assert_eq!((raw.len(), &raw[12..20]), (36, &[0u8; 8][..]));
+        assert_eq!((raw.len(), &raw[12..20]), (40, &[0u8; 8][..]));
 
         let edits = vec![
             VersionEdit::CreateTable(TableDef {
@@ -1071,7 +1074,6 @@ mod tests {
                 max_user_key: vec![5],
                 min_seq: 1,
                 max_seq: 5,
-                bound_sidx_id: 20,
                 deleted_bitmap: Vec::new(),
             }),
             VersionEdit::AddSidx(SidxSegmentMeta {
@@ -1092,14 +1094,7 @@ mod tests {
         for e in edits {
             st.apply_edit(e).unwrap();
         }
-        assert_eq!(
-            (
-                st.indexes.len(),
-                st.sidx_segments.len(),
-                st.segments[&10].bound_sidx_id
-            ),
-            (2, 1, 20)
-        );
+        assert_eq!((st.indexes.len(), st.sidx_segments.len()), (2, 1));
         assert!(is_retirable_segment(&SegmentKind::Search.file_name(20)));
         roundtrip_cat(&st);
 

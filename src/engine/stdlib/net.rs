@@ -62,6 +62,15 @@ pub(crate) fn parse_url(input: &str) -> Result<ParsedUrl, &'static str> {
             Some((u, hp)) => (Some(String::from(u)), hp),
             None => (None, authority),
         };
+        let parse_port = |p: &str| -> Result<Option<u16>, &'static str> {
+            if p.is_empty() {
+                Ok(None)
+            } else {
+                p.parse::<u16>()
+                    .map(Some)
+                    .map_err(|_| "parse_url: invalid port")
+            }
+        };
         let (host_str, port) = if let Some(after_open) = hostport.strip_prefix('[') {
             let close = after_open
                 .find(']')
@@ -69,11 +78,7 @@ pub(crate) fn parse_url(input: &str) -> Result<ParsedUrl, &'static str> {
             let h = &after_open[..close];
             let tail = &after_open[close + 1..];
             let port = if let Some(p) = tail.strip_prefix(':') {
-                if p.is_empty() {
-                    None
-                } else {
-                    Some(p.parse::<u16>().map_err(|_| "parse_url: invalid port")?)
-                }
+                parse_port(p)?
             } else if tail.is_empty() {
                 None
             } else {
@@ -81,12 +86,7 @@ pub(crate) fn parse_url(input: &str) -> Result<ParsedUrl, &'static str> {
             };
             (h, port)
         } else if let Some((h, p)) = hostport.rsplit_once(':') {
-            let port = if p.is_empty() {
-                None
-            } else {
-                Some(p.parse::<u16>().map_err(|_| "parse_url: invalid port")?)
-            };
-            (h, port)
+            (h, parse_port(p)?)
         } else {
             (hostport, None)
         };
@@ -107,6 +107,9 @@ pub(crate) fn parse_url(input: &str) -> Result<ParsedUrl, &'static str> {
 }
 
 fn decode_query_component(raw: &str) -> String {
+    if !raw.as_bytes().iter().any(|&b| b == b'+' || b == b'%') {
+        return String::from(raw);
+    }
     let plus_spaces: Vec<u8> = raw
         .bytes()
         .map(|b| if b == b'+' { b' ' } else { b })

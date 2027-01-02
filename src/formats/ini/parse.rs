@@ -101,13 +101,8 @@ pub(crate) fn is_ini_number(b: &[u8]) -> Option<u16> {
         .flatten()
 }
 
-/// Parses `src` into a lossless INI [`CstTree`] with default options.
-pub fn parse_ini_cst(src: SourceBuf) -> Result<CstTree, EE> {
-    parse_ini_cst_with_options(src, IniOptions::default())
-}
-
 /// Parses `src` into a lossless INI [`CstTree`] under `opts`.
-pub fn parse_ini_cst_with_options(src: SourceBuf, opts: IniOptions) -> Result<CstTree, EE> {
+pub fn parse_ini_cst(src: SourceBuf, opts: IniOptions) -> Result<CstTree, EE> {
     parse_ini_cst_with_options_offset(src, opts).map_err(|(e, _)| e)
 }
 
@@ -515,15 +510,8 @@ fn parse_ini_direct<'a, const VALIDATE_ONLY: bool>(
     .map(Some)
 }
 
-/// Projects a [`TreeTape`], optional [`TreeFacts`], and provenance map from an INI [`CstTree`].
-pub fn project_ini_tape(
-    tree: &CstTree,
-) -> Result<(TreeTape<'_>, Option<TreeFacts>, Vec<TapeProvenance>), EE> {
-    project_ini_tape_with_options(tree, IniOptions::default())
-}
-
 /// Projects a [`TreeTape`], optional [`TreeFacts`], and provenance map from an INI [`CstTree`] under `opts`.
-pub fn project_ini_tape_with_options(
+pub fn project_ini_tape(
     tree: &CstTree,
     opts: IniOptions,
 ) -> Result<(TreeTape<'_>, Option<TreeFacts>, Vec<TapeProvenance>), EE> {

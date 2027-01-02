@@ -16,6 +16,8 @@ mod jq_wire;
 mod sources;
 mod sq_update;
 mod sq_wire;
+#[doc(hidden)]
+pub mod table_func;
 
 #[cfg(feature = "fmt-json")]
 pub use crate::formats::json::stream::{fromstream_json_truncated, stream_json_zero_dom};
@@ -43,8 +45,6 @@ pub use sources::NdjsonTableSource;
 pub use sources::OrcTableSource;
 #[cfg(feature = "fmt-parquet")]
 pub use sources::ParquetTableSource;
-#[doc(hidden)]
-pub use sources::RowLookup;
 #[cfg(feature = "fmt-sheet")]
 pub use sources::SheetTableSource;
 #[cfg(feature = "fmt-sqlite")]
@@ -53,13 +53,15 @@ pub use sources::SqliteTableSource;
 pub use sources::StyTableSource;
 pub(crate) use sources::reconcile_batch_types;
 pub use sources::{
-    BatchTableSource, ScanHint, TableSource, TextSearchHint, UnionTableSource,
-    table_source_from_bytes, table_source_from_read_at,
+    BatchTableSource, DocTableSource, FileMetaMode, FileMetaTableSource, ScanHint, TableSource,
+    TextSearchHint, UnionTableSource, table_source_from_read_at,
 };
 #[cfg(feature = "dbsty")]
 pub(crate) use sources::{
     ConcatMorselSource, DynFilterWorkerState, RowCountMorselSource, column_stats_from_sty_meta,
 };
+#[doc(hidden)]
+pub use sources::{RowLookup, doc_schema, is_reserved_doc_col};
 pub use sq_wire::{SqCheckResult, SqFinding, SqLoc, SqQueryResult, SqRunOptions, SqSeverity};
 
 use alloc::collections::BTreeMap;
@@ -78,7 +80,9 @@ use crate::engine::{
 };
 use crate::host::{CancelToken, Clock, Executor, InlineExecutor, NeverCancel, NoopClock};
 use crate::ir::PlanArena;
-use crate::lang::sql::{CompiledSql, SqlCatalog, SqlError, SqlOptions, compile_sql_with_options};
+use crate::lang::sql::{
+    CompiledSql, SqlCatalog, SqlError, SqlOptions, compile_sql_with_options_and_params,
+};
 use crate::model::columnar::{LogicalType, OwnedBatch, ScalarValue, VectorBatch};
 
 /// Unified error returned by [`QueryEngine`] compilation or execution.
@@ -307,16 +311,26 @@ impl QueryResult {
     }
 
     /// Converts all output rows into [`ScalarValue::Struct`] objects keyed by
-    /// [`Self::column_names`] (falling back to `"col_<i>"` for empty names).
-    #[must_use]
-    pub fn to_struct_scalars(&self) -> Vec<ScalarValue> {
-        let mut out = Vec::with_capacity(self.row_count());
+    /// [`Self::column_names`] with cooperative cancellation and an optional cumulative byte cap.
+    pub fn to_struct_scalars_bounded(
+        &self,
+        max_bytes: Option<usize>,
+        cancel: &dyn CancelToken,
+    ) -> Result<Vec<ScalarValue>, EngineError> {
+        if cancel.is_cancelled() {
+            return Err(EngineError::Cancelled);
+        }
+        let mut out = Vec::with_capacity(self.row_count().min(1024));
+        let mut used = 0usize;
         for b in &self.batches {
             let ncols = b.columns.len().max(self.column_names.len());
             let keys: Vec<alloc::boxed::Box<str>> = (0..ncols)
                 .map(|i| col_name(&self.column_names, i).into_boxed_str())
                 .collect();
             for r in 0..b.len() {
+                if (r & 63) == 0 && cancel.is_cancelled() {
+                    return Err(EngineError::Cancelled);
+                }
                 let phys = b.sel.as_ref().map_or(r, |s| s[r] as usize);
                 let fields = (0..ncols)
                     .map(|ci| {
@@ -327,19 +341,18 @@ impl QueryResult {
                         (keys[ci].clone(), val)
                     })
                     .collect();
-                out.push(ScalarValue::Struct(fields));
+                let row = ScalarValue::Struct(fields);
+                if let Some(limit) = max_bytes {
+                    used = used.saturating_add(row.heap_size());
+                    if used > limit {
+                        return Err(EngineError::OutOfMemory);
+                    }
+                }
+                out.push(row);
             }
         }
-        out
+        Ok(out)
     }
-
-    /// Consumes this [`QueryResult`] and converts all output rows into [`ScalarValue::Struct`]
-    /// objects keyed by [`Self::column_names`].
-    #[must_use]
-    pub fn into_struct_scalars(self) -> Vec<ScalarValue> {
-        self.to_struct_scalars()
-    }
-
     /// Formats a clean `--explain-analyze` report combining the optimized plan and `QueryProfile`.
     #[must_use]
     pub fn format_explain_analyze(&self, plan: &QueryPlan) -> String {
@@ -470,6 +483,13 @@ impl QueryEngine {
         self
     }
 
+    /// Returns the map of bound scalar `$param` values.
+    #[inline]
+    #[must_use]
+    pub fn params(&self) -> &BTreeMap<String, ScalarValue> {
+        &self.params
+    }
+
     pub(super) fn build_catalog_and_opt_cfg(&self) -> (SqlCatalog, OptimizerConfig) {
         let (mut cat, mut opt) = (SqlCatalog::new(), self.options.optimizer.clone());
         let mut register = |name: &str, src: &dyn TableSource| {
@@ -501,7 +521,11 @@ impl QueryEngine {
             output_names,
             output_schema,
             param_names,
-        } = compile_sql_with_options(sql, &catalog, &self.options.sql)?;
+        } = compile_sql_with_options_and_params(sql, &catalog, &self.options.sql, &self.params)
+            .map_err(|e| match e.missing_param {
+                Some(name) => QueryError::MissingParam(name),
+                None => QueryError::Sql(e),
+            })?;
         let optimized = optimize_plan(logical_plan.clone(), &opt_cfg)?;
         Ok(QueryPlan {
             logical_plan,
@@ -683,7 +707,7 @@ mod stream_schema_tests {
             Vec::new(),
         );
         let eng = QueryEngine::new().with_primary(Arc::new(src));
-        let plan = eng.compile_sql("SELECT id, val FROM input").unwrap();
+        let plan = eng.compile_sql("SELECT id, val FROM _").unwrap();
 
         let b_i32 = VectorBatch::dense(
             vec![
@@ -781,7 +805,7 @@ mod stream_schema_tests {
         let src = Arc::new(NdjsonTableSource::from_bytes(ndjson).unwrap());
         assert!(src.may_drift_schema());
         let eng = QueryEngine::new().with_primary(Arc::clone(&src) as Arc<dyn TableSource>);
-        let plan = eng.compile_sql("SELECT k, v FROM input").unwrap();
+        let plan = eng.compile_sql("SELECT k, v FROM _").unwrap();
         let res = eng
             .execute(&plan, &InlineExecutor, &NeverCancel, &NoopClock)
             .unwrap();

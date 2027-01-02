@@ -58,8 +58,7 @@ pub(super) fn build_code_actions(
         if let Some(comma_off) = find_trailing_comma(&doc.text) {
             let mut patched = doc.text.clone();
             patched.remove(comma_off);
-            if fjson::build_with_options(patched.as_bytes(), fjson::ParseOptions::default()).is_ok()
-            {
+            if fjson::build(patched.as_bytes(), fjson::ParseOptions::default()).is_ok() {
                 let (sl, sc) = idx.to_position(&doc.text, comma_off, enc);
                 let (el, ec) = idx.to_position(&doc.text, comma_off + 1, enc);
                 let edit = s_obj(vec![
@@ -79,8 +78,7 @@ pub(super) fn build_code_actions(
         if let Some((start, end, replacement)) = find_unquoted_or_single_quoted_key(&doc.text) {
             let mut patched = doc.text.clone();
             patched.replace_range(start..end, &replacement);
-            if fjson::build_with_options(patched.as_bytes(), fjson::ParseOptions::default()).is_ok()
-            {
+            if fjson::build(patched.as_bytes(), fjson::ParseOptions::default()).is_ok() {
                 let (sl, sc) = idx.to_position(&doc.text, start, enc);
                 let (el, ec) = idx.to_position(&doc.text, end, enc);
                 let edit = s_obj(vec![
@@ -408,7 +406,7 @@ fn add_schema_quick_fixes(
 fn is_rfc8259_number(s: &str) -> bool {
     matches!(s.as_bytes().first(), Some(b'-' | b'0'..=b'9'))
         && s.as_bytes().last().is_some_and(u8::is_ascii_digit)
-        && fjson::validate(s.as_bytes()).is_ok()
+        && fjson::validate(s.as_bytes(), fjson::ParseOptions::default()).is_ok()
 }
 
 /// Validates canonical RFC 8259 integer grammar `-?(0|[1-9][0-9]*)`.

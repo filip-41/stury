@@ -39,7 +39,9 @@ pub use ops::jq_equal;
 pub(crate) use ops::{
     cmp_jq_checked, deep_merge_objects_iter, eval_binop_dialect, eval_jq_binop, eval_neg_dialect,
 };
-pub(crate) use paths::{eval_delpaths, eval_getpath, eval_jq_index, eval_jq_slice, eval_setpath};
+pub(crate) use paths::{
+    eval_delpaths, eval_getpath, eval_jq_index, eval_jq_slice, eval_setpath, resolve_set_array_idx,
+};
 
 pub(crate) const MAX_GENERATED_STR_BYTES: usize = 16 * 1024 * 1024;
 pub(crate) const MAX_BUILTIN_WORK: usize = 4_000_000;

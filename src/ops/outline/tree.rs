@@ -1,5 +1,6 @@
 //! Breadth-first budget-constrained [`TreeTape`] structural summarizer.
 
+use alloc::borrow::Cow;
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::format;
 use alloc::string::String;
@@ -22,7 +23,7 @@ fn is_ident(s: &str) -> bool {
         && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
-pub(crate) fn root_path(style: PathStyle) -> String {
+fn root_path(style: PathStyle) -> String {
     match style {
         PathStyle::Jq => String::from("."),
         PathStyle::Sq => String::from("input"),
@@ -30,25 +31,16 @@ pub(crate) fn root_path(style: PathStyle) -> String {
     }
 }
 
-pub(crate) fn join_key(parent: &str, key: &str, style: PathStyle) -> String {
+fn join_key(parent: &str, key: &str, style: PathStyle) -> String {
     let mut out = String::with_capacity(parent.len() + key.len() + 4);
     match style {
-        PathStyle::Jq => {
-            if parent == "." {
+        PathStyle::Jq | PathStyle::Sq => {
+            if style == PathStyle::Jq && parent == "." {
                 out.push('.');
             } else {
                 out.push_str(parent);
                 out.push('.');
             }
-            if is_ident(key) {
-                out.push_str(key);
-            } else {
-                push_json_str(&mut out, key);
-            }
-        }
-        PathStyle::Sq => {
-            out.push_str(parent);
-            out.push('.');
             if is_ident(key) {
                 out.push_str(key);
             } else {
@@ -63,14 +55,14 @@ pub(crate) fn join_key(parent: &str, key: &str, style: PathStyle) -> String {
     out
 }
 
-pub(crate) fn join_index(parent: &str, idx: usize, style: PathStyle) -> String {
+fn join_index(parent: &str, idx: usize, style: PathStyle) -> String {
     match style {
         PathStyle::Jq | PathStyle::Sq => format!("{parent}[{idx}]"),
         PathStyle::JsonPointer => format!("{parent}/{idx}"),
     }
 }
 
-pub(crate) fn node_type_name(node: Node) -> &'static str {
+fn node_type_name(node: Node) -> &'static str {
     match node.kind() {
         Some(NodeKind::Null) => "null",
         Some(NodeKind::True | NodeKind::False) => "bool",
@@ -92,6 +84,11 @@ pub(crate) fn node_type_name(node: Node) -> &'static str {
         Some(NodeKind::Doctype) => "doctype",
         None => "unknown",
     }
+}
+
+#[inline]
+fn quote_preview(s: &str, max_bytes: usize) -> String {
+    format!("\"{}\"", sanitize_preview(s, max_bytes.saturating_sub(2)))
 }
 
 fn scalar_preview(
@@ -124,18 +121,12 @@ fn scalar_preview(
         }
         NodeKind::String => {
             let s = tape.decode_string_lossy(node, scratch);
-            Some(format!(
-                "\"{}\"",
-                sanitize_preview(&s, max_bytes.saturating_sub(2))
-            ))
+            Some(quote_preview(&s, max_bytes))
         }
         NodeKind::Text | NodeKind::Attr => {
             let raw = tape.raw_bytes(node)?;
             let s = String::from_utf8_lossy(raw);
-            Some(format!(
-                "\"{}\"",
-                sanitize_preview(&s, max_bytes.saturating_sub(2))
-            ))
+            Some(quote_preview(&s, max_bytes))
         }
         NodeKind::Bytes => {
             let len = tape.raw_bytes(node).map_or(0, <[u8]>::len);
@@ -164,6 +155,19 @@ fn decode_key_text(tape: &TreeTape<'_>, node: Node, scratch: &mut Vec<u8>) -> St
             .map(|b| String::from_utf8_lossy(b).into_owned())
             .unwrap_or_default(),
     }
+}
+
+#[inline]
+fn decode_key_cow<'a>(tape: &'a TreeTape<'_>, node: Node, scratch: &mut Vec<u8>) -> Cow<'a, str> {
+    if node.kind() == Some(NodeKind::String)
+        && (node.flags() & crate::model::node_flags::NEEDS_DECODE) == 0
+        && let Some(raw) = tape
+            .raw_bytes(node)
+            .and_then(|b| core::str::from_utf8(b).ok())
+    {
+        return Cow::Borrowed(raw);
+    }
+    Cow::Owned(decode_key_text(tape, node, scratch))
 }
 
 #[inline]
@@ -358,29 +362,29 @@ struct QueueItem {
 #[must_use]
 pub fn outline_tape(format: &str, tape: &TreeTape<'_>, opts: &OutlineOptions) -> OutlineReport {
     let nodes = tape.nodes();
-    let Some(root_idx) = find_doc_root(tape) else {
-        return OutlineReport {
-            byte_len: Some(tape.src().len() as u64),
-            record_count: Some(0),
-            root_type: Some(String::from("empty")),
-            ..OutlineReport::empty(format, OutlineKind::Tree)
-        };
+    let empty_report = || OutlineReport {
+        byte_len: Some(tape.src().len() as u64),
+        record_count: Some(0),
+        root_type: Some(String::from("empty")),
+        ..OutlineReport::empty(format, OutlineKind::Tree)
+    };
+    let Some(&first_node) = nodes.first() else {
+        return empty_report();
     };
     let budget = opts.effective_budget_bytes();
     let max_entries = (budget / 12).clamp(16, 1024);
     let max_children_per_container = (budget / 16).clamp(8, 256);
 
-    let root_node = nodes[root_idx];
-    let mut root_kind = String::from(node_type_name(root_node));
+    let mut root_kind = String::from(node_type_name(first_node));
     let mut entries = Vec::new();
     let mut queue = VecDeque::new();
     let mut scratch = Vec::new();
     let mut omitted = 0u64;
     let mut truncated = false;
 
-    if root_node.kind() == Some(NodeKind::Document) {
+    if first_node.kind() == Some(NodeKind::Document) {
         match inspect_document_root(tape, max_children_per_container) {
-            DocumentRoot::Empty => {}
+            DocumentRoot::Empty => return empty_report(),
             DocumentRoot::SingleElement(elem_idx) => {
                 root_kind = String::from(node_type_name(nodes[elem_idx]));
                 queue.push_back(QueueItem {
@@ -435,13 +439,13 @@ pub fn outline_tape(format: &str, tape: &TreeTape<'_>, opts: &OutlineOptions) ->
                     preview: None,
                     samples: Vec::new(),
                     omitted_children: doc_omitted,
-                    node_idx: root_idx,
+                    node_idx: 0,
                 });
             }
         }
     } else {
         queue.push_back(QueueItem {
-            idx: root_idx,
+            idx: 0,
             path: root_path(opts.path_style),
             depth: 0,
         });
@@ -480,7 +484,7 @@ pub fn outline_tape(format: &str, tape: &TreeTape<'_>, opts: &OutlineOptions) ->
                             truncated = true;
                             break;
                         }
-                        let key = decode_key_text(tape, nodes[ki], &mut scratch);
+                        let key = decode_key_cow(tape, nodes[ki], &mut scratch);
                         let child_path = join_key(&item.path, &key, opts.path_style);
                         queue.push_back(QueueItem {
                             idx: vi,
@@ -576,28 +580,21 @@ pub fn outline_tape(format: &str, tape: &TreeTape<'_>, opts: &OutlineOptions) ->
                 );
                 let total = (children.len() as u64).saturating_add(skipped_children);
                 let mut entry_omitted = skipped_children;
-                let preview = text.map(|t| {
-                    format!(
-                        "\"{}\"",
-                        sanitize_preview(&t, opts.max_preview_bytes.saturating_sub(2))
-                    )
-                });
+                let preview = text.map(|t| quote_preview(&t, opts.max_preview_bytes));
                 if depth_allowed {
-                    let mut tag_totals: BTreeMap<&str, usize> = BTreeMap::new();
+                    let mut tag_counts: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
                     for (name, _) in &children {
-                        *tag_totals.entry(name.as_str()).or_insert(0) += 1;
+                        tag_counts.entry(name.as_str()).or_insert((0, 0)).0 += 1;
                     }
-                    let mut seen_tags: BTreeMap<&str, usize> = BTreeMap::new();
                     for (shown, (name, cidx)) in children.iter().enumerate() {
                         if entries.len() + queue.len() + 1 >= max_entries {
                             entry_omitted = total.saturating_sub(shown as u64);
                             truncated = true;
                             break;
                         }
-                        let is_repeated = tag_totals.get(name.as_str()).is_some_and(|&c| c > 1);
-                        let seen = seen_tags.entry(name.as_str()).or_insert(0);
+                        let (tag_total, seen) = tag_counts.entry(name.as_str()).or_insert((0, 0));
                         let mut cpath = join_key(&item.path, name, opts.path_style);
-                        if is_repeated {
+                        if *tag_total > 1 {
                             cpath = join_index(&cpath, *seen, opts.path_style);
                         }
                         *seen += 1;
@@ -751,19 +748,7 @@ impl StreamMerger {
             if vi >= end {
                 break;
             }
-            let kn = nodes[ki];
-            let raw_key = if kn.kind() == Some(NodeKind::String)
-                && (kn.flags() & crate::model::node_flags::NEEDS_DECODE) == 0
-            {
-                tape.raw_bytes(kn)
-                    .and_then(|b| core::str::from_utf8(b).ok())
-            } else {
-                None
-            };
-            let key: alloc::borrow::Cow<'_, str> = raw_key.map_or_else(
-                || alloc::borrow::Cow::Owned(decode_key_text(tape, kn, &mut self.scratch)),
-                alloc::borrow::Cow::Borrowed,
-            );
+            let key = decode_key_cow(tape, nodes[ki], &mut self.scratch);
             let st = if let Some(existing) = self.fields.get_mut(key.as_ref()) {
                 existing
             } else if self.fields.len() >= self.max_fields {
@@ -771,7 +756,7 @@ impl StreamMerger {
                     if !self.omitted_keys.contains(key.as_ref()) {
                         self.omitted_keys.insert(key.into_owned());
                     }
-                } else if !self.omitted_keys.contains(key.as_ref()) {
+                } else if !self.omitted_overflow && !self.omitted_keys.contains(key.as_ref()) {
                     self.omitted_overflow = true;
                 }
                 ki = tape.next_sibling(vi);

@@ -1,4 +1,4 @@
-//! Zero-DOM JSON `--stream` driver directly over [`crate::formats::json::parse_with_options`] and
+//! Zero-DOM JSON `--stream` driver directly over [`crate::formats::json::parse`] and
 //! [`crate::model::stream::StreamSink`], bounded-RAM [`fromstream_json_truncated`], and
 //! pull-based [`JsonStreamPull`].
 
@@ -16,14 +16,14 @@ use crate::model::stream::{
     FusedFromStream, JsonStreamConfig, StreamEvent, StreamPathStep, StreamSink,
     decode_scalar_number,
 };
-use crate::model::{MAX_SCALAR_LEN, NodeKind, ParseErrorKind, unescape_json_string};
+use crate::model::{MAX_SCALAR_LEN, NodeKind, ParseErrorKind, unescape_json_string_append};
 
 use super::{
     ParseOptions, common, cursor_scan_literal, cursor_scan_number, cursor_scan_string,
     parser::parse_with_options_cold,
 };
 
-/// Zero-DOM JSON `--stream` driver directly over [`crate::formats::json::parse_with_options`] and
+/// Zero-DOM JSON `--stream` driver directly over [`crate::formats::json::parse`] and
 /// [`crate::model::DemandSink`] — allocates zero `TreeTape` nodes.
 #[inline]
 pub fn stream_json_zero_dom<F>(
@@ -51,6 +51,7 @@ fn for_each_concat_doc(
         max_depth: cfg.max_depth,
         allow_bom: false,
         allow_trailing: true,
+        ..Default::default()
     };
     loop {
         while pos < src.len() && common::is_ws(src[pos]) {
@@ -426,10 +427,13 @@ impl<R: ByteRead> JsonStreamPull<R> {
     ) -> Result<String, String> {
         match unescaped {
             Some(s) => Ok(String::from(s)),
-            None => match unescape_json_string(&raw[1..end_pos], unesc_buf) {
-                Ok(()) => Ok(String::from(core::str::from_utf8(unesc_buf).unwrap_or(""))),
-                Err(k) => Err(Self::fmt_parse_err(start, 1, k)),
-            },
+            None => {
+                unesc_buf.clear();
+                match unescape_json_string_append(&raw[1..end_pos], unesc_buf) {
+                    Ok(()) => Ok(String::from(core::str::from_utf8(unesc_buf).unwrap_or(""))),
+                    Err(k) => Err(Self::fmt_parse_err(start, 1, k)),
+                }
+            }
         }
     }
 

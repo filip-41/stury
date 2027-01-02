@@ -34,28 +34,15 @@ macro_rules! ban {
     }};
 }
 
-fn promote_mode(
-    active: bool,
-    target: Subcommand,
-    flag: &str,
-    sub: &mut Subcommand,
-) -> Result<(), CliError> {
-    if active {
-        if *sub == Subcommand::Query {
-            *sub = target;
-        } else if *sub != target {
-            return Err(uerr(format!(
-                "{flag} cannot be combined with another subcommand"
-            )));
-        }
-    }
-    Ok(())
-}
-
 pub(crate) fn validate_option_matrix(o: &mut CliOptions) -> Result<(), CliError> {
-    promote_mode(o.repl, Subcommand::Repl, "--repl", &mut o.subcommand)?;
-    promote_mode(o.mcp, Subcommand::Mcp, "--mcp", &mut o.subcommand)?;
-
+    if let Some(ref raw) = o.schema_convert_to
+        && !matches!(
+            o.subcommand,
+            Subcommand::Schema(Some(SchemaSubcmd::Convert))
+        )
+    {
+        return Err(uerr(format!("unknown --to format '{raw}'")));
+    }
     conflicts! {
         o.in_place && o.check => ("--in-place", "--check");
         o.in_place && o.output_file.is_some() => ("--in-place", "--output");
@@ -65,31 +52,46 @@ pub(crate) fn validate_option_matrix(o: &mut CliOptions) -> Result<(), CliError>
     }
 
     match o.subcommand {
-        Subcommand::Validate => {
-            let sq_check = (o.filter_file.is_some() || o.explicit_lang) && o.lang == QueryLang::Sq;
-            ban!("'validate'/'check'":
-                o.in_place => "--in-place";
-                o.check => "--check";
-                o.output_file.is_some() && o.schema_path.is_none() && o.report.is_none() => "--output";
-            );
-            deny! {
-                sq_check && o.schema_path.is_some() => "--schema cannot be combined with 'check --sq'";
-                o.null_input && o.schema_path.is_some() => "-n/--null-input is not supported with 'check --schema'";
-                o.cli_set.max_steps && !sq_check && o.schema_path.is_none() => "--max-steps is only supported with 'check --sq'";
-            }
-        }
-        Subcommand::Diff => ban!("'diff'":
+        Subcommand::Query => ban!("query mode (use 'stury edit -i' or 'stury edit --check')":
             o.in_place => "--in-place";
-            o.check => "--check";
-        ),
-        Subcommand::Rewrite => ban!("'rewrite'":
             o.check => "--check";
             o.diff_preview => "--diff";
         ),
+        Subcommand::Config(_) => ban!("'config' (use 'stury config validate')":
+            o.in_place => "--in-place";
+            o.check => "--check";
+            o.diff_preview => "--diff";
+        ),
+        Subcommand::Edit | Subcommand::Fmt => {}
+        Subcommand::Rewrite | Subcommand::Merge => {
+            deny! {
+                o.check => "--check is only supported with 'edit' or 'fmt'";
+                o.diff_preview => "--diff is only supported with 'edit' or 'fmt'";
+            }
+        }
+        _ => {
+            deny! {
+                o.in_place => "--in-place is only supported with 'edit', 'fmt', 'rewrite', or 'merge'";
+                o.check => "--check is only supported with 'edit' or 'fmt'";
+                o.diff_preview => "--diff is only supported with 'edit' or 'fmt'";
+            }
+        }
+    }
+
+    match o.subcommand {
+        Subcommand::Validate => {
+            let sq_check = (o.filter_file.is_some() || o.explicit_lang) && o.lang == QueryLang::Sq;
+            ban!("'validate'":
+                o.output_file.is_some() && o.schema_path.is_none() && o.report.is_none() => "--output";
+            );
+            deny! {
+                sq_check && o.schema_path.is_some() => "--schema cannot be combined with 'validate --sq'";
+                o.null_input && o.schema_path.is_some() => "-n/--null-input is not supported with 'validate --schema'";
+                o.cli_set.max_steps && !sq_check && o.schema_path.is_none() => "--max-steps is only supported with 'validate --sq'";
+            }
+        }
         Subcommand::Merge => {
             ban!("'merge'":
-                o.check => "--check";
-                o.diff_preview => "--diff";
                 o.keys.len() > 1 => "composite --key with multiple columns";
             );
             deny! {
@@ -127,9 +129,6 @@ pub(crate) fn validate_option_matrix(o: &mut CliOptions) -> Result<(), CliError>
         ),
         Subcommand::Outline => {
             ban!("'outline'":
-                o.in_place => "--in-place";
-                o.check => "--check";
-                o.diff_preview => "--diff";
                 o.explain || o.explain_analyze => "--explain";
             );
             if let Some(to) = o.to
@@ -140,22 +139,7 @@ pub(crate) fn validate_option_matrix(o: &mut CliOptions) -> Result<(), CliError>
                 ));
             }
         }
-        Subcommand::Anonymize => {
-            ban!("'anonymize'":
-                o.in_place => "--in-place";
-                o.check => "--check";
-                o.diff_preview => "--diff";
-            );
-            deny! {
-                o.anon_emit_map => "--emit-map is refused: reversible mapping vaults are not supported by stury anonymize";
-            }
-        }
         Subcommand::Synth => {
-            ban!("'synth'":
-                o.in_place => "--in-place";
-                o.check => "--check";
-                o.diff_preview => "--diff";
-            );
             conflicts! {
                 o.schema_path.is_some() && o.synth_sketch.is_some() => ("--schema", "--sketch");
                 o.schema_path.is_some() && o.synth_sample.is_some() => ("--schema", "--sample");
@@ -164,11 +148,6 @@ pub(crate) fn validate_option_matrix(o: &mut CliOptions) -> Result<(), CliError>
                 o.synth_emit_sketch.is_some() && o.synth_sketch.is_some() => ("--emit-sketch", "--sketch");
             }
         }
-        Subcommand::Pipeline => ban!("'pipeline'":
-            o.in_place => "--in-place";
-            o.check => "--check";
-            o.diff_preview => "--diff";
-        ),
         Subcommand::Db(None) => {
             return Err(uerr(
                 "db requires a subcommand (init, import, export, search, get, delete, drop, compact, verify, status, index)",
@@ -177,21 +156,13 @@ pub(crate) fn validate_option_matrix(o: &mut CliOptions) -> Result<(), CliError>
         Subcommand::Db(Some(DbSubcmd::Index(None))) => {
             return Err(uerr("db index requires a subcommand (create, list, drop)"));
         }
-        Subcommand::Db(Some(_)) => ban!("'db'":
-            o.in_place => "--in-place";
-            o.check => "--check";
-            o.diff_preview => "--diff";
-        ),
         Subcommand::Schema(None) => {
             return Err(uerr(
                 "schema requires: infer, impact, migrate, codegen, or convert",
             ));
         }
         Subcommand::Schema(Some(sub)) => {
-            deny! {
-                o.in_place || o.check || o.diff_preview => "--in-place/--check/--diff not supported with 'schema'";
-            }
-            let (name, is_inf, is_imp, is_cg, is_cvt) = (
+            let (name, is_inf, is_imp, is_mig, is_cg, is_cvt) = (
                 match sub {
                     SchemaSubcmd::Infer => "infer",
                     SchemaSubcmd::Impact => "impact",
@@ -201,9 +172,16 @@ pub(crate) fn validate_option_matrix(o: &mut CliOptions) -> Result<(), CliError>
                 },
                 sub == SchemaSubcmd::Infer,
                 sub == SchemaSubcmd::Impact,
+                sub == SchemaSubcmd::Migrate,
                 sub == SchemaSubcmd::Codegen,
                 sub == SchemaSubcmd::Convert,
             );
+            deny! {
+                (is_inf || is_cg) && o.to.is_some()
+                    => format!("--to is not supported with 'schema {name}'");
+                (is_imp || is_mig) && o.to.is_some_and(|t| t != OutputFormat::Format(FormatId::Json))
+                    => format!("'schema {name}' only supports '--to json'");
+            }
             let rules = [
                 (o.schema_dialect.is_some(), "--dialect", is_inf),
                 (o.schema_two_pass, "--two-pass", is_inf),
@@ -211,13 +189,8 @@ pub(crate) fn validate_option_matrix(o: &mut CliOptions) -> Result<(), CliError>
                 (o.schema_table.is_some(), "--table", !is_imp),
                 (o.schema_target.is_some(), "--target", is_cg),
                 (o.schema_name.is_some(), "--name", is_inf || is_cg || is_cvt),
-                (o.schema_serde.is_some(), "--serde/--no-serde", is_cg),
+                (o.schema_serde, "--serde", is_cg),
                 (o.schema_python_style.is_some(), "--python-style", is_cg),
-                (
-                    o.schema_json.is_some(),
-                    "--format",
-                    !is_inf && !is_cg && !is_cvt,
-                ),
             ];
             if let Some(&(_, flag, _)) = rules.iter().find(|&&(set, _, ok)| set && !ok) {
                 return Err(uerr(format!(
@@ -227,26 +200,25 @@ pub(crate) fn validate_option_matrix(o: &mut CliOptions) -> Result<(), CliError>
         }
         Subcommand::Completions(None) => {
             return Err(uerr(
-                "completions requires a shell argument (bash, zsh, fish, powershell, elvish)",
+                "completions requires a shell argument (bash, zsh, fish, pwsh, elvish)",
             ));
         }
         Subcommand::Serve => deny! {
-            o.in_place || o.check || o.diff_preview => "--in-place/--check/--diff not supported with 'serve'";
             o.serve_stdio && o.serve_socket.is_some() => "--stdio and --socket cannot be combined";
             !o.serve_stdio && o.serve_socket.is_none() => "serve requires either --stdio or --socket PATH";
         },
         Subcommand::Mcp => deny! {
-            o.in_place || o.check || o.diff_preview || o.follow || o.every_ns.is_some() || o.repl => "--in-place/--check/--diff/--follow/--every/--repl not supported with 'mcp'";
+            o.follow || o.every_ns.is_some() => "--follow/--every not supported with 'mcp'";
             o.serve_socket.is_some() => "--socket is not supported with 'mcp' (use stdio or --http ADDR)";
             o.serve_db.is_some() => "--db is not supported with 'mcp'";
             o.serve_stdio && o.serve_http.is_some() => "--stdio and --http cannot be combined";
         },
         Subcommand::Lsp => deny! {
-            o.in_place || o.check || o.diff_preview || o.follow || o.repl || o.mcp => "--in-place/--check/--diff/--follow/--repl/--mcp not supported with 'lsp'";
+            o.follow => "--follow not supported with 'lsp'";
             o.serve_socket.is_some() || o.serve_http.is_some() || o.serve_db.is_some() => "--socket/--http/--db not supported with 'lsp' (use --stdio)";
         },
         Subcommand::Repl => deny! {
-            o.in_place || o.check || o.diff_preview || o.follow || o.every_ns.is_some() || o.mcp => "--in-place/--check/--diff/--follow/--every/--mcp not supported with 'repl'";
+            o.follow || o.every_ns.is_some() => "--follow/--every not supported with 'repl'";
             o.files.len() > 1 => "repl accepts at most one initial FILE (use :load inside REPL to switch files)";
         },
         _ => {}
@@ -284,21 +256,21 @@ pub(crate) fn validate_option_matrix(o: &mut CliOptions) -> Result<(), CliError>
             => "--ignore-path is only supported with 'diff'";
         o.subcommand != Subcommand::Merge && (o.merge_diff3 || o.merge_base_label.is_some()
             || o.merge_ours_label.is_some() || o.merge_theirs_label.is_some()
-            || o.merge_marker_size.is_some() || o.merge_favor.is_some() || o.merge_git
+            || o.merge_marker_size.is_some() || o.merge_git
             || o.merge_install_git || o.merge_uninstall_git || o.merge_global
-            || o.merge_repo_attributes || (o.merge_dry_run && o.subcommand != Subcommand::Pipeline) || o.merge_enable_xml
+            || o.merge_repo_attributes || o.merge_dry_run || o.merge_enable_xml
             || o.merge_enable_lua || o.merge_formats.is_some() || o.merge_driver_name.is_some()
             || o.merge_stury_bin.is_some())
-            => "--diff3/--base-label/--ours-label/--theirs-label/--marker-size/--ours/--theirs/--git/--install-git/--uninstall-git/--global/--repo-attributes/--dry-run/--enable-xml/--enable-lua/--formats/--driver-name/--stury-bin are only supported with 'merge'";
+            => "--diff3/--base-label/--ours-label/--theirs-label/--marker-size/--git/--install-git/--uninstall-git/--global/--repo-attributes/--dry-run/--enable-xml/--enable-lua/--formats/--driver-name/--stury-bin are only supported with 'merge'";
         o.subcommand != Subcommand::Anonymize && (o.anon_key_env.is_some()
             || o.anon_key_file.is_some() || o.anon_secret_key.is_some()
             || o.anon_salt_key.is_some() || !o.anon_rules.is_empty()
             || o.anon_rules_file.is_some() || o.anon_per_field
             || o.anon_preserve_prefix.is_some() || o.anon_full_ip_space
             || o.anon_phone_full_hash || o.anon_per_entity_shift.is_some()
-            || o.anon_detect || o.anon_detect_only || o.anon_emit_map
+            || o.anon_detect || o.anon_detect_only
             || o.anon_report_file.is_some())
-            => "--key-env/--key-file/--secret-key/--salt-key/--rule/--rules/--per-field/--preserve-prefix/--full-ip-space/--phone-full-hash/--per-entity-shift/--detect/--detect-only/--emit-map/--report-file are only supported with 'anonymize'";
+            => "--key-env/--key-file/--secret-key/--salt-key/--rule/--rules/--per-field/--preserve-prefix/--full-ip-space/--phone-full-hash/--per-entity-shift/--detect/--detect-only/--report-file are only supported with 'anonymize'";
         o.subcommand != Subcommand::Synth && (o.synth_sample.is_some()
             || o.synth_sketch.is_some() || o.synth_emit_sketch.is_some()
             || o.synth_include_kll || o.synth_include_categories
@@ -312,15 +284,15 @@ pub(crate) fn validate_option_matrix(o: &mut CliOptions) -> Result<(), CliError>
             && o.seed.is_some()
             => "--seed is only supported with 'anonymize' or 'synth'";
         o.canonical_jcs && o.to.is_some_and(|t| t != OutputFormat::Format(FormatId::Json))
-            => "--canonical-jcs requires JSON output (--to json or --to json:jcs)";
+            => "--canonical-jcs requires JSON output (--to json)";
         o.all_sheets && o.sheet.is_some() => "--all-sheets and --sheet cannot be combined";
         o.compress_level.is_some() && o.compress.is_none() => "--compress-level requires --compress";
         o.compress.is_some() && (o.writes_in_place() || o.check || o.diff_preview)
             => "--compress cannot be combined with --in-place, --atomic, --check, or --diff";
         o.schema_dtd && o.subcommand != Subcommand::Validate
-            => "--dtd is only supported with 'check'/'validate'";
+            => "--dtd is only supported with 'validate'";
         o.schema_draft.is_some() && !matches!(o.subcommand, Subcommand::Validate | Subcommand::Schema(Some(_)))
-            => "--schema-draft requires 'check --schema' or 'schema'";
+            => "--schema-draft requires 'validate --schema' or 'schema'";
         o.proto_message.is_some()
             && o.proto_file.is_none()
             && o.schema_path.is_none()
@@ -358,9 +330,9 @@ pub(crate) fn validate_option_matrix(o: &mut CliOptions) -> Result<(), CliError>
         if o.subcommand != Subcommand::Query {
             return Err(uerr(format!("{flag} cannot be combined with subcommands")));
         }
-        if o.slurp || o.null_input || o.stream || o.in_place || o.check || o.diff_preview {
+        if o.slurp || o.null_input || o.stream {
             return Err(uerr(format!(
-                "{flag} cannot be combined with --slurp, --null-input, --stream, --in-place, --check, or --diff"
+                "{flag} cannot be combined with --slurp, --null-input, or --stream"
             )));
         }
         if let Some(OutputFormat::Format(f)) = o.to
@@ -433,10 +405,11 @@ pub(crate) fn validate_option_matrix(o: &mut CliOptions) -> Result<(), CliError>
     let has_sf = o.schema_dialect.is_some()
         || o.schema_two_pass
         || o.schema_mode.is_some()
-        || (o.schema_table.is_some() && o.schema_path.is_none())
+        || (o.schema_table.is_some()
+            && !(o.subcommand == Subcommand::Validate && o.schema_path.is_some()))
         || o.schema_target.is_some()
         || o.schema_name.is_some()
-        || o.schema_serde.is_some()
+        || o.schema_serde
         || o.schema_python_style.is_some();
     let is_idx_create = matches!(
         o.subcommand,
@@ -445,19 +418,15 @@ pub(crate) fn validate_option_matrix(o: &mut CliOptions) -> Result<(), CliError>
     deny! {
         o.schema_path.is_some()
             && !matches!(o.subcommand, Subcommand::Validate | Subcommand::Lsp | Subcommand::Anonymize | Subcommand::Synth)
-            => "--schema is only supported with 'check'/'validate', 'lsp', 'anonymize', or 'synth'";
+            => "--schema is only supported with 'validate', 'lsp', 'anonymize', or 'synth'";
         !is_schema && has_sf => "schema option requires 'stury schema <subcmd>'";
-        o.schema_json.is_some()
-            && !(is_schema || (o.subcommand == Subcommand::Validate && o.schema_path.is_some()))
-            => "--format requires 'check --schema' or 'schema'";
-        o.budget_bytes.is_some() && !matches!(o.subcommand, Subcommand::Db(Some(DbSubcmd::Compact)) | Subcommand::Outline) => "--budget/--budget-bytes is only supported with 'outline' or 'db compact'";
+        o.budget_bytes.is_some() && !matches!(o.subcommand, Subcommand::Db(Some(DbSubcmd::Compact)) | Subcommand::Outline) => "--budget-bytes is only supported with 'outline' or 'db compact'";
         (o.search_limit.is_some() || o.search_require_all) && !matches!(o.subcommand, Subcommand::Db(Some(DbSubcmd::Search))) => "--limit/--require-all are only supported with 'db search'";
         o.budget_tokens.is_some() && o.subcommand != Subcommand::Outline => "--budget-tokens is only supported with 'outline'";
-        o.outline_json && o.subcommand != Subcommand::Outline => "--json is only supported with 'outline'";
         o.outline_path_style.is_some() && o.subcommand != Subcommand::Outline => "--path-style is only supported with 'outline'";
         (o.atomic || o.verify_schema.is_some() || o.verify_query.is_some() || o.verify_lang.is_some())
-            && !matches!(o.subcommand, Subcommand::Edit | Subcommand::Patch)
-            => "--atomic/--verify-schema/--verify-query/--verify-lang require 'edit' or 'patch'";
+            && o.subcommand != Subcommand::Edit
+            => "--atomic/--verify-schema/--verify-query/--verify-lang require 'edit'";
         o.verify_lang.is_some() && o.verify_query.is_none() => "--verify-lang requires --verify-query";
         o.atomic && o.check => "--atomic and --check cannot be combined";
         o.atomic && o.output_file.is_some() => "--atomic and --output cannot be combined";
@@ -480,21 +449,22 @@ pub(crate) fn validate_option_matrix(o: &mut CliOptions) -> Result<(), CliError>
     }
     deny! {
         o.xinclude_base.is_some() && !o.xinclude => "--xinclude-base requires --xinclude";
-        o.xinclude && matches!(
+        (o.xinclude || o.xinclude_base.is_some()) && matches!(
             o.subcommand,
             Subcommand::Edit
-                | Subcommand::Patch
                 | Subcommand::Diff
                 | Subcommand::Merge
                 | Subcommand::Inspect
                 | Subcommand::Config(_)
-        ) => "--xinclude is not supported with 'edit', 'patch', 'diff', 'merge', 'inspect', or 'config'";
+                | Subcommand::Serve
+                | Subcommand::Mcp
+        ) => "--xinclude/--xinclude-base is not supported with 'edit', 'diff', 'merge', 'inspect', 'config', 'serve', or 'mcp'";
         o.emit_merge_patch && o.subcommand != Subcommand::Diff => "--emit-merge-patch is only supported with 'diff'";
     }
 
     if o.merge_patch.is_some() {
         deny! {
-            !matches!(o.subcommand, Subcommand::Edit | Subcommand::Patch) => "--merge-patch is only supported with 'edit' or 'patch'";
+            o.subcommand != Subcommand::Edit => "--merge-patch is only supported with 'edit'";
             o.filter_file.is_some() => "--merge-patch cannot be combined with -f/--from-file";
         }
         // If a positional FILE appeared before `--merge-patch`, treat it as an input file.
@@ -522,8 +492,6 @@ pub(crate) fn validate_option_matrix(o: &mut CliOptions) -> Result<(), CliError>
             o.subcommand != Subcommand::Query => "--partition-by is only supported in query mode";
             o.lang != QueryLang::Sql => "--partition-by is only supported with --sql";
             o.compress.is_some() => "--partition-by cannot be combined with --compress";
-            o.in_place => "--partition-by cannot be combined with --in-place";
-            o.check => "--partition-by cannot be combined with --check";
             o.each => "--partition-by cannot be combined with --each";
             o.stream => "--partition-by cannot be combined with --stream";
             o.follow || o.every_ns.is_some() => "--partition-by cannot be combined with --follow";
@@ -574,7 +542,7 @@ pub(crate) fn validate_option_matrix(o: &mut CliOptions) -> Result<(), CliError>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cli::args::OutputCodec;
+    use crate::cli::args::Compression;
 
     #[test]
     fn validate_rejects_atomic_compress_follow_container_and_xinclude_diff_merge() {
@@ -582,7 +550,7 @@ mod tests {
         let mut o = CliOptions {
             subcommand: Subcommand::Edit,
             atomic: true,
-            compress: Some(OutputCodec::Gzip),
+            compress: Some(Compression::Gzip),
             ..CliOptions::default()
         };
         let e = validate_option_matrix(&mut o).expect_err("--atomic + --compress must fail");
@@ -598,16 +566,35 @@ mod tests {
         let ef = validate_option_matrix(&mut f).expect_err("--follow --to parquet must fail");
         assert!(ef.message.contains("--follow"), "{}", ef.message);
 
-        // --xinclude on diff and merge must be rejected.
-        for sub in [Subcommand::Diff, Subcommand::Merge] {
+        // --xinclude on diff, merge, serve, and mcp must be rejected.
+        for sub in [
+            Subcommand::Diff,
+            Subcommand::Merge,
+            Subcommand::Serve,
+            Subcommand::Mcp,
+        ] {
             let mut x = CliOptions {
                 subcommand: sub,
                 xinclude: true,
+                serve_stdio: matches!(sub, Subcommand::Serve),
                 ..CliOptions::default()
             };
-            let ex =
-                validate_option_matrix(&mut x).expect_err("--xinclude must fail on diff/merge");
+            let ex = validate_option_matrix(&mut x)
+                .expect_err("--xinclude must fail on diff/merge/serve/mcp");
             assert!(ex.message.contains("--xinclude"), "{}", ex.message);
+        }
+
+        // --xinclude-base alone (without --xinclude) must be rejected on query, serve, and mcp.
+        for sub in [Subcommand::Query, Subcommand::Serve, Subcommand::Mcp] {
+            let mut xb = CliOptions {
+                subcommand: sub,
+                xinclude_base: Some(".".into()),
+                serve_stdio: matches!(sub, Subcommand::Serve),
+                ..CliOptions::default()
+            };
+            let exb = validate_option_matrix(&mut xb)
+                .expect_err("--xinclude-base without --xinclude must fail");
+            assert!(exb.message.contains("--xinclude-base"), "{}", exb.message);
         }
     }
 }

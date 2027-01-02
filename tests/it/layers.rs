@@ -2,6 +2,7 @@
 
 use std::fs;
 use std::path::Path;
+use std::sync::OnceLock;
 
 use crate::scan_util::{collect_rs, compute_test_mask, line_at, strip_comments_and_strings};
 
@@ -157,56 +158,136 @@ fn is_root_or_word_boundary_before(clean: &str, abs: usize) -> bool {
     abs >= 2 && &clean.as_bytes()[abs - 2..abs] == b"::" && is_ident_boundary_before(clean, abs - 2)
 }
 
-/// Computes inline `mod <name> { ... }` stack at `target_pos` so `super::` inside inline modules
-/// resolves to the true module path rather than the enclosing file path.
-fn inline_mod_segments_at(clean: &str, file_segs: &[String], target_pos: usize) -> Vec<String> {
-    let bytes = clean.as_bytes();
-    let mut brace_depth = 0usize;
-    let mut mod_stack: Vec<(String, usize)> = Vec::new();
-    let mut i = 0usize;
-    let limit = target_pos.min(bytes.len());
-    while i < limit {
-        match bytes[i] {
-            b'{' => {
-                brace_depth += 1;
-                i += 1;
-            }
-            b'}' => {
-                brace_depth = brace_depth.saturating_sub(1);
-                while mod_stack.last().is_some_and(|&(_, d)| d == brace_depth) {
-                    mod_stack.pop();
-                }
-                i += 1;
-            }
-            b'm' if clean[i..].starts_with("mod")
-                && is_ident_boundary_before(clean, i)
-                && bytes.get(i + 3).is_some_and(|b| b.is_ascii_whitespace()) =>
-            {
-                let mut j = i + 3;
-                while j < limit && bytes[j].is_ascii_whitespace() {
-                    j += 1;
-                }
-                let (name, rest) = take_ident(&clean[j..]);
-                let after_name = j + name.len();
-                if !name.is_empty() && rest.trim_start().starts_with('{') {
-                    let open_brace = after_name + (rest.len() - rest.trim_start().len());
-                    if open_brace < limit {
-                        mod_stack.push((name.to_owned(), brace_depth));
-                        brace_depth += 1;
-                        i = open_brace + 1;
-                        continue;
-                    }
-                }
-                i += 3;
-            }
-            _ => i += 1,
+/// Incremental inline `mod <name> { ... }` stack scanner so resolving all `super::` paths in a
+/// file stays linear in file length.
+struct InlineModScanner<'a> {
+    clean: &'a str,
+    cursor: usize,
+    brace_depth: usize,
+    mod_stack: Vec<(String, usize)>,
+}
+
+impl<'a> InlineModScanner<'a> {
+    fn new(clean: &'a str) -> Self {
+        Self {
+            clean,
+            cursor: 0,
+            brace_depth: 0,
+            mod_stack: Vec::new(),
         }
     }
-    let mut full = file_segs.to_vec();
-    for (name, _) in mod_stack {
-        full.push(name);
+
+    fn segments_at(&mut self, file_segs: &[String], target_pos: usize) -> Vec<String> {
+        let bytes = self.clean.as_bytes();
+        let limit = target_pos.min(bytes.len());
+        while self.cursor < limit {
+            match bytes[self.cursor] {
+                b'{' => {
+                    self.brace_depth += 1;
+                    self.cursor += 1;
+                }
+                b'}' => {
+                    self.brace_depth = self.brace_depth.saturating_sub(1);
+                    while self
+                        .mod_stack
+                        .last()
+                        .is_some_and(|&(_, d)| d == self.brace_depth)
+                    {
+                        self.mod_stack.pop();
+                    }
+                    self.cursor += 1;
+                }
+                b'm' if self.clean[self.cursor..].starts_with("mod")
+                    && is_ident_boundary_before(self.clean, self.cursor)
+                    && bytes
+                        .get(self.cursor + 3)
+                        .is_some_and(|b| b.is_ascii_whitespace()) =>
+                {
+                    let mut j = self.cursor + 3;
+                    while j < limit && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    let (name, rest) = take_ident(&self.clean[j..]);
+                    let after_name = j + name.len();
+                    if !name.is_empty() && rest.trim_start().starts_with('{') {
+                        let open_brace = after_name + (rest.len() - rest.trim_start().len());
+                        if open_brace < limit {
+                            self.mod_stack.push((name.to_owned(), self.brace_depth));
+                            self.brace_depth += 1;
+                            self.cursor = open_brace + 1;
+                            continue;
+                        }
+                    }
+                    self.cursor += 3;
+                }
+                _ => self.cursor += 1,
+            }
+        }
+        let mut full = file_segs.to_vec();
+        for (name, _) in &self.mod_stack {
+            full.push(name.clone());
+        }
+        full
     }
-    full
+}
+
+fn has_word_boundary_at(haystack: &str, start: usize, len: usize, require_end: bool) -> bool {
+    let b = haystack.as_bytes();
+    let prev_ok = start == 0 || !(b[start - 1].is_ascii_alphanumeric() || b[start - 1] == b'_');
+    let next_ok = !require_end
+        || start + len == b.len()
+        || !(b[start + len].is_ascii_alphanumeric() || b[start + len] == b'_');
+    prev_ok && next_ok
+}
+
+fn find_word(haystack: &str, needle: &str, require_end: bool) -> bool {
+    let b = haystack.as_bytes();
+    let n = needle.as_bytes();
+    let mut i = 0;
+    while i + n.len() <= b.len() {
+        if &b[i..i + n.len()] == n {
+            if has_word_boundary_at(haystack, i, n.len(), require_end) {
+                return true;
+            }
+            i += n.len();
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
+fn has_word_boundary(haystack: &str, needle: &str) -> bool {
+    find_word(haystack, needle, true)
+}
+
+fn has_word_prefix(haystack: &str, needle: &str) -> bool {
+    find_word(haystack, needle, false)
+}
+
+struct ScannedFile {
+    rel: String,
+    raw: String,
+    clean: String,
+}
+
+fn scanned_src_files() -> &'static [ScannedFile] {
+    static FILES: OnceLock<Vec<ScannedFile>> = OnceLock::new();
+    FILES.get_or_init(|| {
+        let src_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut paths = Vec::new();
+        collect_rs(&src_root, &mut paths);
+        paths.sort();
+        paths
+            .into_iter()
+            .map(|path| {
+                let rel = normalize_rel(path.strip_prefix(&src_root).unwrap());
+                let raw = fs::read_to_string(&path).expect("read src file");
+                let clean = strip_comments_and_strings(&raw);
+                ScannedFile { rel, raw, clean }
+            })
+            .collect()
+    })
 }
 
 /// Normalizes a `src/`-relative path to forward slashes so checks behave identically on Windows.
@@ -276,9 +357,7 @@ fn is_forbidden_std_path(path: &[String]) -> bool {
 }
 
 /// Checks a single source file's content against the module DAG, ambient-I/O ban, and global-state rules.
-fn check_source_file(rel: &Path, raw: &str, violations: &mut Vec<String>) {
-    let rel_norm = normalize_rel(rel);
-    let rel_str = rel_norm.as_str();
+fn check_source_file_clean(rel_str: &str, raw: &str, clean: &str, violations: &mut Vec<String>) {
     let is_main = rel_str == "main.rs";
     let is_lib = rel_str == "lib.rs";
     let segs = module_segments(rel_str);
@@ -297,8 +376,7 @@ fn check_source_file(rel: &Path, raw: &str, violations: &mut Vec<String>) {
         }
     }
 
-    let clean = strip_comments_and_strings(raw);
-    let test_mask = compute_test_mask(&clean);
+    let test_mask = compute_test_mask(clean);
 
     // 0b. Ban `#[path = ...]` and `extern crate self` DAG bypasses outside `#[cfg(test)]`.
     {
@@ -314,7 +392,7 @@ fn check_source_file(rel: &Path, raw: &str, violations: &mut Vec<String>) {
                     {
                         violations.push(format!(
                             "{rel_str}:{}: forbidden `#[path = ...]` module bypass",
-                            line_at(&clean, abs)
+                            line_at(clean, abs)
                         ));
                     }
                 }
@@ -324,7 +402,7 @@ fn check_source_file(rel: &Path, raw: &str, violations: &mut Vec<String>) {
         let mut pos = 0;
         while let Some(rel_pos) = clean[pos..].find("extern") {
             let abs = pos + rel_pos;
-            if !test_mask[abs] && is_ident_boundary_before(&clean, abs) {
+            if !test_mask[abs] && is_ident_boundary_before(clean, abs) {
                 let r1 = clean[abs + 6..].trim_start();
                 if let Some(r2) = r1.strip_prefix("crate")
                     && r2.starts_with(char::is_whitespace)
@@ -332,7 +410,7 @@ fn check_source_file(rel: &Path, raw: &str, violations: &mut Vec<String>) {
                 {
                     violations.push(format!(
                         "{rel_str}:{}: forbidden `extern crate self` DAG bypass",
-                        line_at(&clean, abs)
+                        line_at(clean, abs)
                     ));
                 }
             }
@@ -359,11 +437,11 @@ fn check_source_file(rel: &Path, raw: &str, violations: &mut Vec<String>) {
         let mut pos = 0;
         while let Some(rel_pos) = clean[pos..].find("crate::") {
             let abs = pos + rel_pos;
-            if is_ident_boundary_before(&clean, abs) {
+            if is_ident_boundary_before(clean, abs) {
                 let mut paths = Vec::new();
                 let mut ovf = false;
                 expand_path_tree(&clean[abs + 7..], &[], &mut paths, &mut ovf);
-                let line = line_at(&clean, abs);
+                let line = line_at(clean, abs);
                 for path in paths {
                     check_resolved_path(&ctx, line, &path, "import", violations);
                 }
@@ -372,15 +450,16 @@ fn check_source_file(rel: &Path, raw: &str, violations: &mut Vec<String>) {
         }
 
         // 1b. `super::...` escapes (tracking inline `mod` nesting and nested `super::` inside braces).
+        let mut mod_scan = InlineModScanner::new(clean);
         let mut pos = 0;
         while let Some(rel_pos) = clean[pos..].find("super::") {
             let abs = pos + rel_pos;
-            if is_ident_boundary_before(&clean, abs) {
-                let eff_segs = inline_mod_segments_at(&clean, &segs, abs);
+            if is_ident_boundary_before(clean, abs) {
+                let eff_segs = mod_scan.segments_at(&segs, abs);
                 let mut paths = Vec::new();
                 let mut ovf = false;
                 expand_path_tree(&clean[abs..], &eff_segs, &mut paths, &mut ovf);
-                let line = line_at(&clean, abs);
+                let line = line_at(clean, abs);
                 if ovf {
                     violations.push(format!(
                         "{rel_str}:{line}: `super::` depth exceeds module depth ({})",
@@ -401,11 +480,11 @@ fn check_source_file(rel: &Path, raw: &str, violations: &mut Vec<String>) {
         let mut pos = 0;
         while let Some(r) = clean[pos..].find("std::") {
             let abs = pos + r;
-            if !test_mask[abs] && is_root_or_word_boundary_before(&clean, abs) {
+            if !test_mask[abs] && is_root_or_word_boundary_before(clean, abs) {
                 let mut paths = Vec::new();
                 let mut ovf = false;
                 expand_path_tree(&clean[abs + 5..], &[], &mut paths, &mut ovf);
-                let line = line_at(&clean, abs);
+                let line = line_at(clean, abs);
                 for path in paths {
                     if is_forbidden_std_path(&path) {
                         violations.push(format!(
@@ -423,7 +502,7 @@ fn check_source_file(rel: &Path, raw: &str, violations: &mut Vec<String>) {
             let abs = pos + r;
             let after = clean.as_bytes().get(abs + 3).copied().unwrap_or(0);
             if !test_mask[abs]
-                && is_root_or_word_boundary_before(&clean, abs)
+                && is_root_or_word_boundary_before(clean, abs)
                 && !(after.is_ascii_alphanumeric() || after == b'_' || after == b':')
             {
                 let before = clean[..abs].trim_end();
@@ -433,7 +512,7 @@ fn check_source_file(rel: &Path, raw: &str, violations: &mut Vec<String>) {
                 {
                     violations.push(format!(
                         "{rel_str}:{}: forbidden `std` crate import/alias outside `host`/`cli`",
-                        line_at(&clean, abs)
+                        line_at(clean, abs)
                     ));
                 }
             }
@@ -445,12 +524,12 @@ fn check_source_file(rel: &Path, raw: &str, violations: &mut Vec<String>) {
             while let Some(r) = clean[pos..].find(mac) {
                 let abs = pos + r;
                 if !test_mask[abs]
-                    && is_root_or_word_boundary_before(&clean, abs)
+                    && is_root_or_word_boundary_before(clean, abs)
                     && clean[abs + mac.len()..].trim_start().starts_with('!')
                 {
                     violations.push(format!(
                         "{rel_str}:{}: forbidden ambient stdio macro (`{mac}!`) outside `host`/`cli`",
-                        line_at(&clean, abs)
+                        line_at(clean, abs)
                     ));
                 }
                 pos = abs + mac.len();
@@ -471,7 +550,7 @@ fn check_source_file(rel: &Path, raw: &str, violations: &mut Vec<String>) {
             if !test_mask[abs] && prev_ok && clean[abs + 12..].trim_start().starts_with('!') {
                 violations.push(format!(
                     "{rel_str}:{}: forbidden global/thread-local mutable state (`thread_local!`)",
-                    line_at(&clean, abs)
+                    line_at(clean, abs)
                 ));
             }
             p = abs + 12;
@@ -493,7 +572,7 @@ fn check_source_file(rel: &Path, raw: &str, violations: &mut Vec<String>) {
                 {
                     violations.push(format!(
                         "{rel_str}:{}: forbidden global mutable state (`static mut`)",
-                        line_at(&clean, abs)
+                        line_at(clean, abs)
                     ));
                 }
                 let stmt = rest.split(';').next().unwrap_or("");
@@ -512,10 +591,15 @@ fn check_source_file(rel: &Path, raw: &str, violations: &mut Vec<String>) {
                     "Cell",
                     "SyncLock",
                 ] {
-                    if stmt.contains(bad) {
+                    let matched = if bad == "Atomic" {
+                        has_word_prefix(stmt, bad)
+                    } else {
+                        has_word_boundary(stmt, bad)
+                    };
+                    if matched {
                         violations.push(format!(
                             "{rel_str}:{}: forbidden mutable `static` using `{bad}`",
-                            line_at(&clean, abs)
+                            line_at(clean, abs)
                         ));
                     }
                 }
@@ -570,19 +654,21 @@ fn check_source_file(rel: &Path, raw: &str, violations: &mut Vec<String>) {
     }
 }
 
+#[cfg(test)]
+fn check_source_file(rel: &Path, raw: &str, violations: &mut Vec<String>) {
+    let rel_norm = normalize_rel(rel);
+    let clean = strip_comments_and_strings(raw);
+    check_source_file_clean(&rel_norm, raw, &clean, violations);
+}
+
 #[test]
 fn enforce_module_dag_and_hygiene() {
-    let src_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut files = Vec::new();
-    collect_rs(&src_root, &mut files);
-    files.sort();
+    let files = scanned_src_files();
     assert!(!files.is_empty());
 
     let mut violations = Vec::new();
-    for path in files {
-        let rel = path.strip_prefix(&src_root).unwrap();
-        let raw = fs::read_to_string(&path).expect("read src file");
-        check_source_file(rel, &raw, &mut violations);
+    for f in files {
+        check_source_file_clean(&f.rel, &f.raw, &f.clean, &mut violations);
     }
 
     assert!(
@@ -783,46 +869,14 @@ const UNSAFE_ALLOWLIST: &[&str] = &[
     "model/tape_sink.rs",
 ];
 
-fn contains_unsafe_keyword(stripped: &str) -> bool {
-    let b = stripped.as_bytes();
-    let needle = b"unsafe";
-    let mut i = 0;
-    while i + needle.len() <= b.len() {
-        if &b[i..i + needle.len()] == needle {
-            let prev_ok = i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_');
-            let next_ok = i + needle.len() == b.len()
-                || !(b[i + needle.len()].is_ascii_alphanumeric() || b[i + needle.len()] == b'_');
-            if prev_ok && next_ok {
-                return true;
-            }
-            i += needle.len();
-        } else {
-            i += 1;
-        }
-    }
-    false
-}
-
 #[test]
 fn enforce_unsafe_allowlist() {
     let src_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut files = Vec::new();
-    collect_rs(&src_root, &mut files);
-    files.sort();
-
-    let mut actual: Vec<String> = Vec::new();
-    for path in &files {
-        let rel = path
-            .strip_prefix(&src_root)
-            .unwrap()
-            .to_string_lossy()
-            .replace('\\', "/");
-        let raw = fs::read_to_string(path).unwrap();
-        let stripped = strip_comments_and_strings(&raw);
-        if contains_unsafe_keyword(&stripped) {
-            actual.push(rel);
-        }
-    }
+    let mut actual: Vec<String> = scanned_src_files()
+        .iter()
+        .filter(|f| has_word_boundary(&f.clean, "unsafe"))
+        .map(|f| f.rel.clone())
+        .collect();
     actual.sort();
 
     let allowed: Vec<String> = UNSAFE_ALLOWLIST.iter().map(|s| (*s).to_owned()).collect();

@@ -16,15 +16,11 @@ use crate::model::binary_codec::{epoch_to_timestamp64, impl_binary_error};
 use crate::model::facts::TreeFacts;
 use crate::model::{ParseError, TreeTape};
 
-pub use decode::{
-    parse, parse_stream, parse_stream_each, parse_stream_each_with_options,
-    parse_stream_with_options, parse_with_options, validate, validate_stream,
-    validate_stream_with_options, validate_with_options,
-};
+pub use decode::{parse, parse_stream, parse_stream_each, validate, validate_stream};
 #[doc(hidden)]
 pub use transcode::MsgPackEncodeSink;
 pub use transcode::{msgpack_to_ndjson_parallel, msgpack_to_ndjson_stream};
-pub use write::{MsgPackWriteOptions, MsgPackWriter, to_bytes, to_bytes_with_options};
+pub use write::{MsgPackWriteOptions, MsgPackWriter, to_bytes};
 
 /// Default maximum container nesting depth for MessagePack decoding.
 const DEFAULT_MAX_DEPTH: usize = 256;
@@ -168,6 +164,6 @@ fn encode_timestamp(sec: i64, nsec: u32, out: &mut Vec<u8>) {
 
 /// Converts `(sec, nsec)` into `(ticks: i64, unit_code: u32, tz_id: u16)` for `Timestamp64`.
 #[inline]
-pub(crate) fn timestamp_to_node_parts(sec: i64, nsec: u32) -> (i64, u32, u16) {
+pub(super) fn timestamp_to_node_parts(sec: i64, nsec: u32) -> (i64, u32, u16) {
     epoch_to_timestamp64(i128::from(sec), nsec).unwrap_or((sec, 0, 1))
 }

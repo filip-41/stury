@@ -145,7 +145,7 @@ pub fn dict_page_header(uncomp: i32, comp: i32, num_values: i32) -> Vec<u8> {
 }
 
 /// Encodes a Thrift `ColumnIndex`.
-pub fn encode_column_index(
+fn encode_column_index(
     null_pages: &[bool],
     mins: &[Vec<u8>],
     maxs: &[Vec<u8>],
@@ -184,7 +184,7 @@ pub fn encode_column_index(
 }
 
 /// Encodes a Thrift `OffsetIndex` from `(offset, compressed_page_size, first_row_index)` tuples.
-pub fn encode_offset_index(locs: &[(i64, i32, i64)]) -> Vec<u8> {
+fn encode_offset_index(locs: &[(i64, i32, i64)]) -> Vec<u8> {
     let mut oi = ThriftWriter::new();
     let mut ol = 0i16;
     oi.field(&mut ol, 1, 9); // page_locations
@@ -281,8 +281,6 @@ pub fn encode_plain_byte_array(entries: &[&[u8]]) -> Vec<u8> {
 /// Optional `Statistics` metadata on a `ColumnMetaData`.
 #[derive(Clone, Copy, Default)]
 pub struct ColStats<'a> {
-    pub legacy_max: Option<&'a [u8]>,
-    pub legacy_min: Option<&'a [u8]>,
     pub null_count: Option<i64>,
     pub max_value: Option<&'a [u8]>,
     pub min_value: Option<&'a [u8]>,
@@ -343,7 +341,7 @@ pub struct RowGroupSpec<'a> {
 }
 
 /// Appends a Thrift Compact `FileMetaData`, 4-byte footer length, and trailing `PAR1` magic.
-pub fn finish_parquet(
+fn finish_parquet(
     file: &mut Vec<u8>,
     schema: &[ColSchema<'_>],
     row_groups: &[RowGroupSpec<'_>],
@@ -420,12 +418,6 @@ pub fn finish_parquet(
                 if let Some(st) = cc.stats {
                     fm.field(&mut ml, 12, 12); // Statistics
                     let mut stl = 0i16;
-                    if let Some(v) = st.legacy_max {
-                        fm.field_bytes(&mut stl, 1, v);
-                    }
-                    if let Some(v) = st.legacy_min {
-                        fm.field_bytes(&mut stl, 2, v);
-                    }
                     if let Some(nc) = st.null_count {
                         fm.field_i64(&mut stl, 3, nc);
                     }
@@ -468,7 +460,7 @@ pub fn finish_parquet(
 }
 
 /// Convenience wrapper for single-column, single-RowGroup Parquet fixtures.
-pub fn finish_single_col_parquet(
+fn finish_single_col_parquet(
     file: &mut Vec<u8>,
     schema: ColSchema<'_>,
     cc: ColChunkSpec<'_>,
@@ -492,7 +484,7 @@ pub fn build_indexed_i64_parquet(
     rows_per_page: usize,
     val_fn: impl Fn(usize, i64) -> i64,
 ) -> Vec<u8> {
-    let mut file = b"PAR1".to_vec();
+    let mut b = ParquetFileBuilder::new();
     let rows_per_rg = (pages_per_rg * rows_per_page) as i64;
     let total_rows = (n_rgs as i64) * rows_per_rg;
     let mut rg_specs = Vec::with_capacity(n_rgs);
@@ -514,7 +506,7 @@ pub fn build_indexed_i64_parquet(
         let rg_base = (rg_i as i64) * rows_per_rg;
         let mut cols = Vec::with_capacity(2);
         for col_id in 0..2 {
-            let data_offset = file.len() as i64;
+            let data_offset = b.pos();
             let (mut locs, mut mins, mut maxs) = (Vec::new(), Vec::new(), Vec::new());
             let (mut rg_min, mut rg_max) = (i64::MAX, i64::MIN);
             for p in 0..pages_per_rg {
@@ -531,21 +523,13 @@ pub fn build_indexed_i64_parquet(
                 rg_min = rg_min.min(pmin);
                 rg_max = rg_max.max(pmax);
 
-                let page_offset = file.len() as i64;
-                let ph = data_page_v1_header(
-                    payload.len() as i32,
-                    payload.len() as i32,
-                    rows_per_page as i32,
-                    0,
-                );
-                let total_page_bytes = (ph.len() + payload.len()) as i32;
-                file.extend_from_slice(&ph);
-                file.extend_from_slice(&payload);
+                let (page_offset, total_page_bytes) =
+                    b.push_v1_page(&payload, rows_per_page as i32, 0);
                 locs.push((page_offset, total_page_bytes, first_row));
                 mins.push(pmin.to_le_bytes().to_vec());
                 maxs.push(pmax.to_le_bytes().to_vec());
             }
-            let total_bytes = file.len() as i64 - data_offset;
+            let total_bytes = b.pos() - data_offset;
             cols.push(BuiltCol {
                 data_offset,
                 total_bytes,
@@ -561,14 +545,8 @@ pub fn build_indexed_i64_parquet(
         for col in &mut cols {
             let null_pages = vec![false; col.locs.len()];
             let null_counts = vec![0i64; col.locs.len()];
-            let ci_bytes =
-                encode_column_index(&null_pages, &col.mins, &col.maxs, 1, Some(&null_counts));
-            col.ci = (file.len() as i64, ci_bytes.len() as i32);
-            file.extend_from_slice(&ci_bytes);
-
-            let oi_bytes = encode_offset_index(&col.locs);
-            col.oi = (file.len() as i64, oi_bytes.len() as i32);
-            file.extend_from_slice(&oi_bytes);
+            col.ci = b.push_column_index(&null_pages, &col.mins, &col.maxs, 1, Some(&null_counts));
+            col.oi = b.push_offset_index(&col.locs);
         }
         all_built.push(cols);
     }
@@ -589,7 +567,6 @@ pub fn build_indexed_i64_parquet(
                 null_count: Some(0),
                 max_value: Some(&col.rg_max),
                 min_value: Some(&col.rg_min),
-                ..Default::default()
             });
             cc.offset_index = Some(col.oi);
             cc.column_index = Some(col.ci);
@@ -606,8 +583,7 @@ pub fn build_indexed_i64_parquet(
         ColSchema::req(col_names[0], 2),
         ColSchema::req(col_names[1], 2),
     ];
-    finish_parquet(&mut file, &schema, &rg_specs, total_rows);
-    file
+    b.finish(&schema, &rg_specs, total_rows)
 }
 
 /// Builds a single-column REQUIRED INT64 Parquet file with an arbitrary `declared_num_rows` in
@@ -617,35 +593,22 @@ pub fn build_i64_parquet_with_meta_rows(
     values: &[i64],
     declared_num_rows: i64,
 ) -> Vec<u8> {
-    let mut file = b"PAR1".to_vec();
-    let data_offset = file.len() as i64;
+    let mut b = ParquetFileBuilder::new();
     let mut payload = Vec::with_capacity(values.len() * 8);
     for &v in values {
         payload.extend_from_slice(&v.to_le_bytes());
     }
-    let ph = data_page_v1_header(
-        payload.len() as i32,
-        payload.len() as i32,
-        values.len() as i32,
-        0,
-    );
-    file.extend_from_slice(&ph);
-    file.extend_from_slice(&payload);
-    let total_bytes = file.len() as i64 - data_offset;
-    let schema = [ColSchema::req(col_name, 2)];
-    let rg = [RowGroupSpec {
-        columns: vec![ColChunkSpec::plain(
-            col_name,
-            2,
-            values.len() as i64,
-            data_offset,
-            total_bytes,
-        )],
-        total_byte_size: total_bytes,
-        num_rows: values.len() as i64,
-    }];
-    finish_parquet(&mut file, &schema, &rg, declared_num_rows);
-    file
+    let (data_offset, total_bytes) = b.push_v1_page(&payload, values.len() as i32, 0);
+    let total_bytes = i64::from(total_bytes);
+    let n = values.len() as i64;
+    let cc = ColChunkSpec::plain(col_name, 2, n, data_offset, total_bytes);
+    b.finish_single_col(
+        ColSchema::req(col_name, 2),
+        cc,
+        total_bytes,
+        n,
+        declared_num_rows,
+    )
 }
 
 /// Fluent builder for synthesizing Apache Parquet files in integration tests without repeating
@@ -691,17 +654,6 @@ impl ParquetFileBuilder {
             num_values,
             encoding,
         );
-        self.push_page(&hdr, payload)
-    }
-
-    pub fn push_v1_page_sized(
-        &mut self,
-        uncomp: i32,
-        payload: &[u8],
-        num_values: i32,
-        encoding: i32,
-    ) -> (i64, i32) {
-        let hdr = data_page_v1_header(uncomp, payload.len() as i32, num_values, encoding);
         self.push_page(&hdr, payload)
     }
 
@@ -846,4 +798,55 @@ pub fn build_utf8_dict_parquet(
     cc.file_offset = dict_off;
     cc.dict_page_offset = Some(dict_off);
     b.finish_single_col(ColSchema::utf8(col_name, 0), cc, total, num_rows, num_rows)
+}
+
+#[cfg(feature = "fmt-parquet")]
+pub fn write_parquet_batch(
+    path: &std::path::Path,
+    names: &[&str],
+    schema: &[stury::model::columnar::LogicalType],
+    batch: &stury::model::columnar::VectorBatch<'static>,
+) {
+    use stury::formats::parquet::{ParquetBatchWriter, ParquetWriteOptions};
+    use stury::model::write::FormatBatchWriter;
+
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut w = ParquetBatchWriter::new(ParquetWriteOptions::default()).unwrap();
+    let mut buf = Vec::new();
+    w.begin(names, schema, &mut buf).unwrap();
+    w.write_batch(batch, &mut buf).unwrap();
+    w.finish(&mut buf).unwrap();
+    std::fs::write(path, buf).unwrap();
+}
+
+#[cfg(feature = "fmt-parquet")]
+pub fn read_parquet_batches_result(
+    bytes: Vec<u8>,
+    preds: Vec<stury::model::columnar::ScanPredicate>,
+) -> Result<Vec<stury::model::columnar::OwnedBatch>, stury::formats::parquet::ParquetError> {
+    use std::sync::Arc;
+    use stury::host::{Executor, InlineExecutor, NeverCancel, OwnedReadAt};
+
+    stury::formats::parquet::ParquetSource::new(
+        Arc::new(OwnedReadAt::from_vec(bytes)),
+        None,
+        stury::formats::parquet::ParquetReadOptions {
+            projection: None,
+            predicates: preds,
+            target_parallelism: InlineExecutor.parallelism(),
+            ..Default::default()
+        },
+    )
+    .and_then(|src| {
+        stury::formats::parquet::read_parquet_batches(&src, &InlineExecutor, &NeverCancel)
+    })
+}
+
+#[cfg(feature = "fmt-parquet")]
+pub fn read_parquet_rows(
+    bytes: Vec<u8>,
+    preds: Vec<stury::model::columnar::ScanPredicate>,
+) -> Vec<Vec<stury::model::columnar::ScalarValue>> {
+    let batches = read_parquet_batches_result(bytes, preds).expect("read_parquet_batches");
+    crate::common::columnar::collect_rows(&batches)
 }

@@ -123,7 +123,7 @@ pub(crate) fn validate_utf8_ascii(raw: &[u8]) -> Result<u16, ParseErrorKind> {
 /// `=`, or `"`).
 #[inline]
 #[must_use]
-pub fn is_valid_logfmt_key(key: &[u8]) -> bool {
+pub(crate) fn is_valid_logfmt_key(key: &[u8]) -> bool {
     !key.is_empty()
         && key
             .iter()
@@ -135,7 +135,7 @@ pub fn is_valid_logfmt_key(key: &[u8]) -> bool {
 /// `007`, no `+` sign, no trailing decimal point, no hex/Inf/NaN).
 #[inline]
 #[must_use]
-pub fn is_strict_json_number(tok: &[u8]) -> bool {
+pub(crate) fn is_strict_json_number(tok: &[u8]) -> bool {
     crate::model::num::classify_strict_json_number(tok).is_some()
 }
 
@@ -754,33 +754,150 @@ pub(super) fn close_obj<S: DemandSink>(
     }
 }
 
+struct SeenOverflow {
+    slots: Vec<u32>,
+    entries: Vec<(usize, usize, usize, u64)>,
+    seed: u64,
+    map: Option<BTreeMap<Vec<u8>, usize>>,
+}
+
+impl SeenOverflow {
+    const EMPTY: u32 = u32::MAX;
+    const MAX_PROBE: usize = 64;
+
+    #[inline]
+    fn is_active(&self) -> bool {
+        !self.slots.is_empty() || self.map.is_some()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn clear(&mut self) {
+        self.slots.clear();
+        self.entries.clear();
+        self.seed = 0;
+        self.map = None;
+    }
+
+    #[inline]
+    fn rehash(&mut self, cap: usize) {
+        self.slots.clear();
+        self.slots.resize(cap, Self::EMPTY);
+        let mask = cap - 1;
+        for (i, &(_, _, _, h)) in self.entries.iter().enumerate() {
+            let mut p = (h as usize) & mask;
+            while self.slots[p] != Self::EMPTY {
+                p = (p + 1) & mask;
+            }
+            self.slots[p] = i as u32;
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn get(&self, line: &[u8], key: &[u8]) -> Option<usize> {
+        if let Some(m) = &self.map {
+            return m.get(key).copied();
+        }
+        let h = SeenKeys::hash_key(key, self.seed);
+        let mask = self.slots.len() - 1;
+        let mut p = (h as usize) & mask;
+        loop {
+            let raw = self.slots[p];
+            if raw == Self::EMPTY {
+                return None;
+            }
+            let &(lo, len, idx, eh) = &self.entries[raw as usize];
+            if eh == h && &line[lo..lo + len] == key {
+                return Some(idx);
+            }
+            p = (p + 1) & mask;
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn insert(&mut self, line: &[u8], lo: usize, len: usize, idx: usize) {
+        if let Some(m) = &mut self.map {
+            m.insert(line[lo..lo + len].to_vec(), idx);
+            return;
+        }
+        if (self.entries.len() + 1) * 10 >= self.slots.len() * 7 {
+            self.rehash(self.slots.len() * 2);
+        }
+        let key = &line[lo..lo + len];
+        let h = SeenKeys::hash_key(key, self.seed);
+        let mask = self.slots.len() - 1;
+        let (mut p, mut probes) = ((h as usize) & mask, 0usize);
+        loop {
+            let raw = self.slots[p];
+            if raw == Self::EMPTY {
+                if probes > Self::MAX_PROBE {
+                    let mut m = BTreeMap::new();
+                    for &(olo, olen, oidx, _) in &self.entries {
+                        m.insert(line[olo..olo + olen].to_vec(), oidx);
+                    }
+                    m.insert(key.to_vec(), idx);
+                    self.entries.clear();
+                    self.slots.clear();
+                    self.map = Some(m);
+                    return;
+                }
+                let pos = self.entries.len() as u32;
+                self.entries.push((lo, len, idx, h));
+                self.slots[p] = pos;
+                return;
+            }
+            let &(olo, olen, _, eh) = &self.entries[raw as usize];
+            if eh == h && &line[olo..olo + olen] == key {
+                self.entries[raw as usize].2 = idx;
+                return;
+            }
+            p = (p + 1) & mask;
+            probes += 1;
+        }
+    }
+}
+
 /// Reusable lifetime-free duplicate-key lookup storing `(lo, len)` offsets into the active line:
-/// linear scan up to 32 keys, then a `BTreeMap` fallback (rebuilt per line via `clear()`).
+/// linear scan up to 32 keys, then a boxed open-addressed hash table over `line` spans (zero
+/// per-key heap allocations) with a `BTreeMap` fallback only when probing exceeds `MAX_PROBE`.
 struct SeenKeys {
     inline: Vec<(usize, usize, usize)>,
-    map: Option<BTreeMap<Vec<u8>, usize>>,
+    overflow: Option<alloc::boxed::Box<SeenOverflow>>,
 }
 
 impl SeenKeys {
     fn new() -> Self {
         Self {
             inline: Vec::new(),
-            map: None,
+            overflow: None,
         }
+    }
+
+    #[inline]
+    fn hash_key(bytes: &[u8], seed: u64) -> u64 {
+        let mut h = seed ^ (bytes.len() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        for &b in bytes {
+            h = (h ^ u64::from(b)).wrapping_mul(0x1000_0000_01b3);
+        }
+        h ^ (h >> 33)
     }
 
     #[inline]
     fn clear(&mut self) {
         self.inline.clear();
-        if let Some(m) = &mut self.map {
-            m.clear();
+        if let Some(ov) = &mut self.overflow {
+            ov.clear();
         }
     }
 
     #[inline]
     fn get(&self, line: &[u8], key: &[u8]) -> Option<usize> {
-        if let Some(m) = &self.map {
-            m.get(key).copied()
+        if let Some(ov) = &self.overflow
+            && ov.is_active()
+        {
+            ov.get(line, key)
         } else {
             self.inline
                 .iter()
@@ -791,19 +908,39 @@ impl SeenKeys {
 
     #[inline]
     fn insert(&mut self, line: &[u8], lo: usize, len: usize, idx: usize) {
-        if let Some(m) = &mut self.map {
-            m.insert(line[lo..lo + len].to_vec(), idx);
+        if let Some(ov) = &mut self.overflow
+            && ov.is_active()
+        {
+            ov.insert(line, lo, len, idx);
         } else if self.inline.len() < 32 {
             self.inline.push((lo, len, idx));
         } else {
-            let mut m = BTreeMap::new();
-            for &(olo, olen, oidx) in &self.inline {
-                m.insert(line[olo..olo + olen].to_vec(), oidx);
-            }
-            m.insert(line[lo..lo + len].to_vec(), idx);
-            self.inline.clear();
-            self.map = Some(m);
+            self.insert_overflow(line, lo, len, idx);
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn insert_overflow(&mut self, line: &[u8], lo: usize, len: usize, idx: usize) {
+        let seed = (line.as_ptr() as usize as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            ^ (line.len() as u64);
+        let ov = self.overflow.get_or_insert_with(|| {
+            alloc::boxed::Box::new(SeenOverflow {
+                slots: Vec::new(),
+                entries: Vec::with_capacity(48),
+                seed: 0,
+                map: None,
+            })
+        });
+        ov.seed = seed;
+        ov.entries.clear();
+        for &(olo, olen, oidx) in &self.inline {
+            let h = Self::hash_key(&line[olo..olo + olen], seed);
+            ov.entries.push((olo, olen, oidx, h));
+        }
+        self.inline.clear();
+        ov.rehash(64);
+        ov.insert(line, lo, len, idx);
     }
 }
 
@@ -1068,13 +1205,13 @@ pub(super) struct RawValSpan {
 }
 
 impl RawValSpan {
-    pub const LEN_MASK: u32 = 0x1FFF_FFFF;
-    pub const QUOTED: u32 = 1 << 29;
-    pub const ESCAPED: u32 = 1 << 30;
-    pub const BARE: u32 = 1 << 31;
+    pub(super) const LEN_MASK: u32 = 0x1FFF_FFFF;
+    pub(super) const QUOTED: u32 = 1 << 29;
+    pub(super) const ESCAPED: u32 = 1 << 30;
+    pub(super) const BARE: u32 = 1 << 31;
 
     #[inline(always)]
-    pub const fn new(offset: usize, len: usize, flags: u32) -> Self {
+    pub(super) const fn new(offset: usize, len: usize, flags: u32) -> Self {
         debug_assert!(offset <= u32::MAX as usize);
         debug_assert!(len <= Self::LEN_MASK as usize);
         debug_assert!((flags & Self::LEN_MASK) == 0);
@@ -1085,32 +1222,32 @@ impl RawValSpan {
     }
 
     #[inline(always)]
-    pub const fn len(self) -> usize {
+    pub(super) const fn len(self) -> usize {
         (self.meta & Self::LEN_MASK) as usize
     }
 
     #[inline(always)]
-    pub const fn is_quoted(self) -> bool {
+    pub(super) const fn is_quoted(self) -> bool {
         (self.meta & Self::QUOTED) != 0
     }
 
     #[inline(always)]
-    pub const fn has_escape(self) -> bool {
+    pub(super) const fn has_escape(self) -> bool {
         (self.meta & Self::ESCAPED) != 0
     }
 
     #[inline(always)]
-    pub const fn is_bare(self) -> bool {
+    pub(super) const fn is_bare(self) -> bool {
         (self.meta & Self::BARE) != 0
     }
 
     #[inline(always)]
-    pub const fn start(self) -> usize {
+    pub(super) const fn start(self) -> usize {
         self.offset as usize
     }
 
     #[inline(always)]
-    pub const fn end(self) -> usize {
+    pub(super) const fn end(self) -> usize {
         (self.offset as usize) + self.len()
     }
 }
@@ -2100,23 +2237,13 @@ fn for_each_content_line<'a, E: From<ParseError>>(
 }
 
 /// Streams every non-blank, non-comment record in `input` directly into `sink` without building a
-/// DOM or [`TreeTape`]. Strips a leading UTF-8 BOM.
+/// DOM or [`TreeTape`]. Strips a leading UTF-8 BOM when `opts.strip_bom` is `true`.
 pub fn stream_logfmt_zero_dom<S: DemandSink>(
     input: &[u8],
     opts: LogfmtOptions,
     sink: &mut S,
 ) -> Result<usize, ParseError> {
-    stream_logfmt_zero_dom_with_bom(input, opts, true, sink)
-}
-
-/// Like [`stream_logfmt_zero_dom`], but strips a leading UTF-8 BOM only when `strip_bom` is `true`
-/// (use `false` for stream chunks after offset `0`).
-pub fn stream_logfmt_zero_dom_with_bom<S: DemandSink>(
-    input: &[u8],
-    opts: LogfmtOptions,
-    strip_bom: bool,
-    sink: &mut S,
-) -> Result<usize, ParseError> {
+    let strip_bom = opts.strip_bom;
     let mut regs = sink.init_regs();
     let mut stopped_at = None;
     let start = if strip_bom && input.starts_with(b"\xEF\xBB\xBF") {
@@ -2195,21 +2322,13 @@ pub fn parse_logfmt_tape(input: &[u8], opts: LogfmtOptions) -> Result<TreeTape<'
 }
 
 /// Streams every non-blank, non-comment record in `input` as a zero-copy [`TreeTape`].
+/// Strips a leading UTF-8 BOM when `opts.strip_bom` is `true`.
 pub fn for_each_logfmt_tape<E: From<SourceError>>(
     input: &[u8],
     opts: LogfmtOptions,
-    f: impl FnMut(&TreeTape<'_>) -> Result<(), E>,
-) -> Result<(), E> {
-    for_each_logfmt_tape_with_bom(input, opts, true, f)
-}
-
-/// Like [`for_each_logfmt_tape`], stripping a leading UTF-8 BOM only when `strip_bom` is `true`.
-pub fn for_each_logfmt_tape_with_bom<E: From<SourceError>>(
-    input: &[u8],
-    opts: LogfmtOptions,
-    strip_bom: bool,
     mut f: impl FnMut(&TreeTape<'_>) -> Result<(), E>,
 ) -> Result<(), E> {
+    let strip_bom = opts.strip_bom;
     enum Step<E> {
         Parse(ParseError),
         User(E),
@@ -2236,24 +2355,10 @@ pub fn for_each_logfmt_tape_with_bom<E: From<SourceError>>(
     }
 }
 
-/// Validates `input` as `logfmt` (with default [`LogfmtOptions`]).
-pub fn validate_logfmt(input: &[u8]) -> Result<(), SourceError> {
-    validate_logfmt_with_options(input, LogfmtOptions::default())
-}
-
 /// Validates `input` as `logfmt` or CLF using zero-allocation [`ValidateSink`].
-pub fn validate_logfmt_with_options(input: &[u8], opts: LogfmtOptions) -> Result<(), SourceError> {
-    validate_logfmt_with_bom(input, opts, true)
-}
-
-/// Like [`validate_logfmt_with_options`], stripping a leading UTF-8 BOM only when `strip_bom` is `true`.
-pub fn validate_logfmt_with_bom(
-    input: &[u8],
-    opts: LogfmtOptions,
-    strip_bom: bool,
-) -> Result<(), SourceError> {
+pub fn validate_logfmt(input: &[u8], opts: LogfmtOptions) -> Result<(), SourceError> {
     let mut sink = ValidateSink;
-    stream_logfmt_zero_dom_with_bom(input, opts, strip_bom, &mut sink)
+    stream_logfmt_zero_dom(input, opts, &mut sink)
         .map(|_| ())
         .map_err(parse_err_to_source)
 }
@@ -2641,7 +2746,7 @@ mod tests {
             "clean CRLF tail must stay on the fast path"
         );
         scan_lines(short_crlf, |lex, _| assert!(!lex.has_block_anomaly()));
-        validate_logfmt(short_crlf).unwrap();
+        validate_logfmt(short_crlf, crate::formats::logfmt::LogfmtOptions::default()).unwrap();
 
         // 2. Multi-block input with `\r\n` straddling byte 63/64 and a clean CRLF `< 64`-byte tail.
         let mut straddle_crlf = Vec::new();
@@ -2651,7 +2756,11 @@ mod tests {
         straddle_crlf.extend_from_slice(b"\r\nnext=val\r\n");
         assert!(!FunnelLexer128::new(&straddle_crlf, 0).has_block_anomaly());
         scan_lines(&straddle_crlf, |lex, _| assert!(!lex.has_block_anomaly()));
-        validate_logfmt(&straddle_crlf).unwrap();
+        validate_logfmt(
+            &straddle_crlf,
+            crate::formats::logfmt::LogfmtOptions::default(),
+        )
+        .unwrap();
 
         // 3. Quoted string spanning block 0 -> tail (`prev_in_quote == u64::MAX` entering tail)
         //    closing before clean `\r\n` in the tail.
@@ -2667,7 +2776,11 @@ mod tests {
         assert!(lex3.next_pair_fast().unwrap().is_some());
         assert!(lex3.next_pair_fast().unwrap().is_some());
         assert!(!lex3.has_block_anomaly());
-        validate_logfmt(&quoted_span).unwrap();
+        validate_logfmt(
+            &quoted_span,
+            crate::formats::logfmt::LogfmtOptions::default(),
+        )
+        .unwrap();
 
         // 4. Bare `\r`, trailing `\r`, quoted `\r`, quoted `\r\n`, and quoted `\t` in `< 64`-byte
         //    tails MUST still flag `has_block_anomaly()`.

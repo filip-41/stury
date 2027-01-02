@@ -528,9 +528,22 @@ fn validate_arrow_field(f: &ArrowField, depth: u8) -> Result<(), ArrowError> {
             )?;
             validate_arrow_field(entries, depth + 1)
         }
-        ArrowType::Struct(cs) | ArrowType::Variant(cs) => cs
+        ArrowType::Utf8 | ArrowType::Binary | ArrowType::LargeUtf8 | ArrowType::LargeBinary => {
+            Err(unsup(
+                "Arrow writer emits Utf8View/BinaryView; classic offset-based Utf8/Binary writing is unsupported",
+            ))
+        }
+        ArrowType::Struct(cs) => cs
             .iter()
             .try_for_each(|c| validate_arrow_field(c, depth + 1)),
+        ArrowType::Variant(cs) => cs.iter().try_for_each(|c| {
+            if !matches!(c.data_type, ArrowType::BinaryView) {
+                return Err(unsup(
+                    "Arrow Variant writer supports BinaryView children only",
+                ));
+            }
+            validate_arrow_field(c, depth + 1)
+        }),
         ArrowType::Union {
             type_ids, fields, ..
         } => {

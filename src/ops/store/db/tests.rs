@@ -40,7 +40,7 @@ fn setup_ro_fixture(
     let rw = DbEngine::open(vfs.clone(), opts).unwrap();
     seed_user_table(&rw, tbl, rows);
     rw.flush_and_checkpoint().unwrap();
-    let ro = DbEngine::open_read_only(vfs.clone(), DbOptions::read_only()).unwrap();
+    let ro = DbEngine::open(vfs.clone(), DbOptions::read_only()).unwrap();
     (vfs, rw, ro)
 }
 

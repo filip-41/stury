@@ -99,10 +99,42 @@ pub(crate) fn is_terminated() -> bool {
 /// Never clears a pending `SIGTERM`.
 #[inline]
 pub(crate) fn reset() {
-    #[cfg(all(any(unix, windows), not(test)))]
+    #[cfg(any(unix, windows))]
     {
-        let _ =
-            SIGNAL_EXIT_CODE.compare_exchange(EXIT_SIGINT, 0, Ordering::AcqRel, Ordering::Acquire);
+        #[cfg(not(test))]
+        let clear_sigint = || {
+            let _ = SIGNAL_EXIT_CODE.compare_exchange(
+                EXIT_SIGINT,
+                0,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+        };
+        #[cfg(test)]
+        let clear_sigint = || {
+            TEST_SIGNAL_EXIT_CODE.with(|c| {
+                if c.get() == EXIT_SIGINT {
+                    c.set(0);
+                }
+            });
+        };
+        #[cfg(not(test))]
+        let clear_count = || {
+            #[allow(deprecated)] // MSRV 1.89: AtomicUsize::try_update was added after 1.89
+            let _ = SIGNAL_COUNT.fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| {
+                (!is_terminated() && c > 0).then_some(0)
+            });
+        };
+        #[cfg(test)]
+        let clear_count = || {
+            TEST_SIGNAL_COUNT.with(|c| {
+                if !is_terminated() && c.get() > 0 {
+                    c.set(0);
+                }
+            });
+        };
+
+        clear_sigint();
         if is_terminated() {
             CANCEL.cancel();
             return;
@@ -112,35 +144,7 @@ pub(crate) fn reset() {
             CANCEL.cancel();
             return;
         }
-        #[allow(deprecated)] // MSRV 1.89: AtomicUsize::try_update was added after 1.89
-        let _ = SIGNAL_COUNT.fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| {
-            (!is_terminated() && c > 0).then_some(0)
-        });
-        if is_terminated() {
-            CANCEL.cancel();
-        }
-    }
-    #[cfg(all(any(unix, windows), test))]
-    {
-        TEST_SIGNAL_EXIT_CODE.with(|c| {
-            if c.get() == EXIT_SIGINT {
-                c.set(0);
-            }
-        });
-        if is_terminated() {
-            CANCEL.cancel();
-            return;
-        }
-        CANCEL.reset();
-        if is_terminated() {
-            CANCEL.cancel();
-            return;
-        }
-        TEST_SIGNAL_COUNT.with(|c| {
-            if !is_terminated() && c.get() > 0 {
-                c.set(0);
-            }
-        });
+        clear_count();
         if is_terminated() {
             CANCEL.cancel();
         }
@@ -170,6 +174,16 @@ pub(crate) fn check_cancelled() -> Result<(), CliError> {
     } else {
         Ok(())
     }
+}
+
+/// Checks both the process-wide signal token and a caller-supplied cooperative [`CancelToken`].
+#[inline]
+pub(crate) fn check_cancel_tok(tok: &dyn CancelToken) -> Result<(), CliError> {
+    check_cancelled()?;
+    if tok.is_cancelled() {
+        return Err(CliError::runtime("stury: operation cancelled"));
+    }
+    Ok(())
 }
 
 /// Canonical CLI error for SIGINT (130) or SIGTERM (143) cancellation.

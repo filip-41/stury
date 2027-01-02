@@ -14,22 +14,13 @@ mod tape;
 #[doc(hidden)]
 pub mod write;
 
-use crate::model::diag::EditError;
-
+pub use cst::MAX_XML_DEPTH;
 #[cfg(feature = "cst")]
 pub use cst::{parse_xml_cst, project_xml_tape};
 #[cfg(feature = "schema-validate")]
 pub(crate) use tape::parse_xml_to_tape_with_limits_offset;
-pub use tape::{
-    XmlMixedMode, XmlReadOptions, parse_xml_tape_with_options, parse_xml_to_tape,
-    parse_xml_to_tape_with_depth, validate_xml, validate_xml_with_depth,
-};
-pub(crate) use tape::{parse_xml_to_tape_with_depth_offset, validate_xml_with_depth_offset};
+pub use tape::{XmlMixedMode, XmlReadOptions, parse_xml_tape, validate};
+pub(crate) use tape::{parse_xml_to_tape_with_depth_offset, validate_offset};
 #[cfg(feature = "__columnar")]
 pub use write::XmlBatchWriter;
 pub use write::{XmlWriteOptions, XmlWriter};
-
-/// Validates raw UTF-8 bytes as well-formed, namespace-valid XML 1.0.
-pub fn validate(src: &[u8]) -> Result<(), EditError> {
-    validate_xml(src)
-}

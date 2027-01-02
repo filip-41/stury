@@ -647,24 +647,31 @@ fn parse_where(cur: &mut Cursor, semi_only: bool) -> Vec<String> {
         .collect()
 }
 
-fn collect_lts(toks: &[TokenTree], decl: &[String], out: &mut Vec<String>) {
-    let mut i = 0;
-    while i < toks.len() {
-        match (&toks[i], toks.get(i + 1)) {
-            (t, Some(TokenTree::Ident(id))) if is_p(t, '\'') => {
-                let s = format!("'{id}");
-                if decl.contains(&s) && !out.contains(&s) {
-                    out.push(s);
+fn collect_lts_iter(
+    iter: impl IntoIterator<Item = TokenTree>,
+    decl: &[String],
+    out: &mut Vec<String>,
+) {
+    let mut it = iter.into_iter().peekable();
+    while let Some(tok) = it.next() {
+        match tok {
+            t if is_p(&t, '\'') => {
+                if let Some(TokenTree::Ident(id)) = it.peek() {
+                    let s = format!("'{id}");
+                    if decl.contains(&s) && !out.contains(&s) {
+                        out.push(s);
+                    }
+                    it.next();
                 }
-                i += 2;
             }
-            (TokenTree::Group(g), _) => {
-                collect_lts(&g.stream().into_iter().collect::<Vec<_>>(), decl, out);
-                i += 1;
-            }
-            _ => i += 1,
+            TokenTree::Group(g) => collect_lts_iter(g.stream(), decl, out),
+            _ => {}
         }
     }
+}
+
+fn collect_lts(toks: &[TokenTree], decl: &[String], out: &mut Vec<String>) {
+    collect_lts_iter(toks.iter().cloned(), decl, out);
 }
 
 fn check_borrows(

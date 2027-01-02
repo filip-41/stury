@@ -13,7 +13,7 @@ use stury::engine::auto::RegexScratch;
 use stury::model::columnar::TimezoneTable;
 use stury::model::format_validate::valid_format_name;
 
-use super::errors::{ErrorCollector, LocSegment, py_preview, validation_error_cls};
+use super::errors::{ErrorCollector, LocSegment, py_preview};
 use super::hooks::{_CompiledModel, _ModelBase};
 use super::input::{AliasLookup, EitherStr, Exactness, InputKind, SeqTarget, ValInput};
 use super::plan::{
@@ -26,6 +26,7 @@ use super::spec::{
 use crate::convert::{
     DATETIME_MOD, DECIMAL_CLS, UUID_CLS, cached_import, date32_to_py, split_decimal_str, ts64_to_py,
 };
+use crate::error::validation_error_cls;
 
 /// Owned, format-agnostic captured value used by `DemandSink` `CaptureMode`, `TreeTape`,
 /// `VectorBatch` complex columns, `AliasPath`, `SmartUnion`, and `DiscriminatedUnion`.
@@ -352,16 +353,12 @@ fn parse_iso_temporal<'py>(
     py: Python<'py>,
     cls: &str,
     s: &str,
-    norm_z: bool,
     err_msg: &'static str,
 ) -> Result<Bound<'py, PyAny>, &'static str> {
     let dt =
         cached_import(py, &DATETIME_MOD, "datetime", None).map_err(|_| "datetime import failed")?;
-    let norm = norm_z
-        .then(|| s.strip_suffix(['Z', 'z']).map(|p| format!("{p}+00:00")))
-        .flatten();
     dt.getattr(cls)
-        .and_then(|c| c.call_method1("fromisoformat", (norm.as_deref().unwrap_or(s),)))
+        .and_then(|c| c.call_method1("fromisoformat", (s,)))
         .map_err(|_| err_msg)
 }
 
@@ -371,19 +368,30 @@ pub fn parse_date_py<'py>(py: Python<'py>, s: &str) -> Result<Bound<'py, PyAny>,
         py,
         "date",
         s,
-        false,
         "Input should be a valid date in the format YYYY-MM-DD",
     )
 }
 
-/// Constructs `datetime.datetime` from ISO-8601 (normalizing trailing `Z` for Python 3.9/3.10 `abi3-py39`).
+/// Constructs `datetime.datetime` from ISO-8601.
 pub fn parse_datetime_py<'py>(py: Python<'py>, s: &str) -> Result<Bound<'py, PyAny>, &'static str> {
-    parse_iso_temporal(py, "datetime", s, true, "Input should be a valid datetime")
+    let norm = s.strip_suffix('z').map(|p| format!("{p}Z"));
+    parse_iso_temporal(
+        py,
+        "datetime",
+        norm.as_deref().unwrap_or(s),
+        "Input should be a valid datetime",
+    )
 }
 
-/// Constructs `datetime.time` from ISO-8601 (normalizing trailing `Z` for Python 3.9/3.10 `abi3-py39`).
+/// Constructs `datetime.time` from ISO-8601.
 pub fn parse_time_py<'py>(py: Python<'py>, s: &str) -> Result<Bound<'py, PyAny>, &'static str> {
-    parse_iso_temporal(py, "time", s, true, "Input should be a valid time")
+    let norm = s.strip_suffix('z').map(|p| format!("{p}Z"));
+    parse_iso_temporal(
+        py,
+        "time",
+        norm.as_deref().unwrap_or(s),
+        "Input should be a valid time",
+    )
 }
 
 /// Parses an ISO-8601 duration (`P[nD]T[nH][nM][nS]`) or numeric seconds into `datetime.timedelta`.
@@ -1221,9 +1229,10 @@ pub const MAX_MODEL_DEPTH: usize = 512;
 
 /// Returns `true` for fatal interpreter or resource-limit exceptions that validators MUST propagate verbatim.
 #[inline]
-fn is_fatal_py_err(py: Python<'_>, err: &PyErr) -> bool {
+pub(super) fn is_fatal_py_err(py: Python<'_>, err: &PyErr) -> bool {
     err.is_instance_of::<pyo3::exceptions::PyKeyboardInterrupt>(py)
         || err.is_instance_of::<pyo3::exceptions::PySystemExit>(py)
+        || err.is_instance_of::<pyo3::exceptions::PyMemoryError>(py)
         || err.is_instance_of::<crate::error::SturyLimitError>(py)
 }
 

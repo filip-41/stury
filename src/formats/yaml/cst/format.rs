@@ -1,4 +1,4 @@
-//! YAML 1.2 layout converters (`flow_to_block`, `block_to_flow`) and cross-spec JSON exporter.
+//! YAML 1.2 layout converters (`flow_to_block`, `block_to_flow`).
 
 #![forbid(unsafe_code)]
 
@@ -7,7 +7,7 @@ use alloc::{vec, vec::Vec};
 use super::build::{
     MAX_BUILD_DEPTH, clone_node_decorations, is_block_scalar_node, shift_multiline_scalars,
 };
-use super::project::{decode_scalar_token, project_yaml_tape};
+use super::project::decode_scalar_token;
 use super::scalar::{QuotingPolicy, YamlScalarStyle as YSS, format_double_quoted, needs_quoting};
 use super::{
     detect_token_style, ensure_sep_nl_with_inline, entry_key_node, entry_nodes, entry_sep_token,
@@ -18,15 +18,14 @@ use super::{
 };
 use crate::model::cst::editor::BatchEditor;
 use crate::model::cst::helpers::{
-    clone_subtree, collect_subtree_tokens, detect_newline_with_ancestors, emit_tape_json,
-    ends_with_nl_byte, has_comment, has_nl, node_parent_and_slot,
+    clone_subtree, collect_subtree_tokens, detect_newline_with_ancestors, ends_with_nl_byte,
+    has_comment, has_nl, node_parent_and_slot,
 };
 use crate::model::cst::layout::{DelimitedFlow as DF, EditError as EE, IndentedBlock as IB};
 use crate::model::cst::tree::{
     ChildId, CstTree, NodeId, TriviaKind as TrK, TriviaPiece, node_flags as NF, token_flags as TF,
 };
 use crate::model::cst::{CstLimitError, SyntaxKind as SK, TokenKind as TK};
-use crate::model::facts::FactMask;
 
 fn push_indented_comments(
     ed: &mut BatchEditor<'_>,
@@ -474,12 +473,4 @@ pub(super) fn build_flow_from_node(
         }
         _ => Err(EE::InvalidTarget),
     }
-}
-
-/// Converts a YAML [`CstTree`] to strict RFC 8259 JSON bytes, returning `(json_bytes, dropped_facts)`.
-pub fn convert_yaml_to_json(tree: &CstTree) -> Result<(Vec<u8>, FactMask), EE> {
-    let (tape, facts, _) = project_yaml_tape(tree)?;
-    let mut out = Vec::with_capacity(tree.source().len());
-    emit_tape_json(&tape, &mut out)?;
-    Ok((out, facts.map_or(FactMask::NONE, |f| f.mask())))
 }

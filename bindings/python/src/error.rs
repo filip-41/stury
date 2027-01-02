@@ -131,15 +131,19 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     Ok(())
 }
 
-/// Builds a Python `SturyValidationError(message, errors)` instance (cached in `PyOnceLock`),
-/// falling back to `SturySchemaError` if `_errors.py` cannot be imported.
-pub fn validation_err(py: Python<'_>, msg: String, findings: &[(String, String, String)]) -> PyErr {
-    let cls_res = VALIDATION_ERROR_CLS.get_or_try_init(py, || -> PyResult<Py<PyType>> {
+/// Returns the cached `stury._errors.SturyValidationError` Python exception type.
+pub(crate) fn validation_error_cls(py: Python<'_>) -> PyResult<&'static Py<PyType>> {
+    VALIDATION_ERROR_CLS.get_or_try_init(py, || -> PyResult<Py<PyType>> {
         let mod_obj = py.import("stury._errors")?;
         let cls = mod_obj.getattr("SturyValidationError")?;
         Ok(cls.cast::<PyType>()?.clone().unbind())
-    });
-    let Ok(cls) = cls_res else {
+    })
+}
+
+/// Builds a Python `SturyValidationError(message, errors)` instance (cached in `PyOnceLock`),
+/// falling back to `SturySchemaError` if `_errors.py` cannot be imported.
+pub fn validation_err(py: Python<'_>, msg: String, findings: &[(String, String, String)]) -> PyErr {
+    let Ok(cls) = validation_error_cls(py) else {
         return SturySchemaError::new_err(msg);
     };
     let list = PyList::empty(py);
@@ -173,27 +177,10 @@ fn attach_meta(
 
 /// Maps a unified [`stury::Error`] into the appropriate Python exception subclass.
 pub fn stury_err(py: Python<'_>, err: stury::Error) -> PyErr {
-    let msg = err.to_string();
     let kind = err.kind();
-    let py_err = match kind {
-        ErrorKind::Syntax => SturySyntaxError::new_err(msg),
-        ErrorKind::Query => SturyQueryError::new_err(msg),
-        ErrorKind::Schema => SturySchemaError::new_err(msg),
-        ErrorKind::Io => SturyIoError::new_err(msg),
-        ErrorKind::UnsupportedFormat | ErrorKind::UnsupportedFeature => {
-            SturyUnsupportedError::new_err(msg)
-        }
-        ErrorKind::InvalidOption => SturyInvalidOptionError::new_err(msg),
-        ErrorKind::TypeMismatch => SturyTypeError::new_err(msg),
-        ErrorKind::LimitExceeded => SturyLimitError::new_err(msg),
-        ErrorKind::Cancelled => SturyCancelledError::new_err(msg),
-        ErrorKind::Diff => SturyDiffError::new_err(msg),
-        ErrorKind::Edit => SturyEditError::new_err(msg),
-        ErrorKind::Storage => SturyStorageError::new_err(msg),
-        _ => SturyError::new_err(msg),
-    };
     let fmt_name = err.format().map(|f| f.name());
     let off = err.offset();
+    let py_err = stury_err_detached(err);
     attach_meta(py, py_err, &format!("{kind:?}"), fmt_name, off)
 }
 

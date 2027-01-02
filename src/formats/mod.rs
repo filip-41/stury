@@ -72,7 +72,7 @@ pub mod sqlite;
 /// Native `.sty` (`STYF v1.0`) single-file columnar binary container reader and writer.
 #[cfg(feature = "fmt-sty")]
 pub mod sty;
-/// TOML 1.0/1.1 lossless Concrete Syntax Tree (CST) parser, tape projector, edit driver, and streaming writer.
+/// TOML 1.1 lossless Concrete Syntax Tree (CST) parser, tape projector, edit driver, and streaming writer.
 #[cfg(feature = "fmt-config")]
 pub mod toml;
 /// XML 1.0 + Namespaces lossless Concrete Syntax Tree (CST) parser, tape projector, and edit driver.
@@ -82,8 +82,8 @@ pub mod xml;
 #[cfg(feature = "fmt-yaml")]
 pub mod yaml;
 
-#[doc(hidden)]
-pub use dispatch::make_tree_writer;
 #[cfg(feature = "__columnar")]
 #[doc(hidden)]
-pub use dispatch::{make_batch_writer, serialize_batches};
+pub use dispatch::make_batch_writer;
+#[doc(hidden)]
+pub use dispatch::make_tree_writer;

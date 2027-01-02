@@ -9,12 +9,10 @@ mod schema;
 #[cfg(test)]
 mod tests;
 
-pub use morsel::{
-    read_logfmt_table_batches, read_logfmt_table_batches_parallel,
-    read_logfmt_table_batches_parallel_with_budget,
-};
+pub use morsel::read_logfmt_table_batches;
 pub use project::{LogfmtProjectedCursor, LogfmtProjectedReader};
-pub use schema::{sniff_logfmt_schema, supports_raw_byte_predicate};
+pub use schema::sniff_logfmt_schema;
+pub(crate) use schema::supports_raw_byte_predicate;
 
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -250,7 +248,7 @@ fn flush_pack_buf(
     budget: Option<&Arc<dyn BudgetAccount>>,
 ) -> Option<()> {
     let data = core::mem::take(pack);
-    let backing = BufferBacking::from_vec_with_budget(data, budget)?;
+    let backing = BufferBacking::from_vec(data, budget)?;
     let idx = buffers.push(backing);
     *buf_idx = idx.checked_add(1)?;
     Some(())
@@ -272,7 +270,7 @@ fn pack_string_view_large(
     let mut owned = Vec::new();
     owned.try_reserve_exact(bytes.len()).ok()?;
     owned.extend_from_slice(bytes);
-    let backing = BufferBacking::from_vec_with_budget(owned, budget)?;
+    let backing = BufferBacking::from_vec(owned, budget)?;
     let pushed_idx = buffers.push(backing);
     debug_assert_eq!(pushed_idx, next_idx);
     *buf_idx = pushed_idx.checked_add(1)?;

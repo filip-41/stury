@@ -18,23 +18,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let tiers_csv = b"team_id,tier\n10,gold\n20,silver\n";
 
     // Build real Parquet, ORC, and Avro payloads in memory using stury's writers.
-    let teams_parquet = convert(
+    let (teams_parquet, _) = convert(
         teams_csv,
         FormatId::Csv,
         FormatId::Parquet,
+        None,
         &WriteOptions::default(),
+        &stury::host::InlineExecutor,
+        &stury::host::NeverCancel,
     )?;
-    let regions_orc = convert(
+    let (regions_orc, _) = convert(
         regions_csv,
         FormatId::Csv,
         FormatId::Orc,
+        None,
         &WriteOptions::default(),
+        &stury::host::InlineExecutor,
+        &stury::host::NeverCancel,
     )?;
-    let tiers_avro = convert(
+    let (tiers_avro, _) = convert(
         tiers_csv,
         FormatId::Csv,
         FormatId::Avro,
+        None,
         &WriteOptions::default(),
+        &stury::host::InlineExecutor,
+        &stury::host::NeverCancel,
     )?;
 
     let engine = QueryEngine::new()

@@ -1,7 +1,6 @@
 //! Unified multi-format schema loading, validation, inference, and impact driver (`no_std + alloc`).
 
 #![forbid(unsafe_code)]
-#![allow(dead_code)]
 
 use alloc::{format, string::String, vec::Vec};
 
@@ -15,40 +14,19 @@ use crate::model::diag::{SqCheckResult, SqFinding, SqLoc, SqSeverity};
 use crate::model::format::FormatId;
 use crate::model::{SourceError, SourceErrorKind};
 
-#[cfg(all(feature = "schema-tools", feature = "__columnar"))]
-use super::infer_batches;
 #[cfg(feature = "__columnar")]
-use super::validate_batch_named_with_cancel;
+use super::validate_batch_named;
 #[cfg(feature = "fmt-xml")]
-use super::validate_xml_bytes_with_cancel;
+use super::validate_xml_bytes;
 #[cfg(all(feature = "schema-tools", feature = "cst"))]
 use super::{CompatMode, ImpactReport, SubsumptionOptions, analyze_impact, is_subschema};
 use super::{
     ExecTier, SchemaDialect, SchemaDoc, SchemaError, SchemaLoadOptions, SchemaResolver,
     ValidateOptions, ValidateScratch, ValidationDetail, ValidationReport, ValidationStats,
-    load_json_schema, load_schema, sniff_schema_dialect, validate_json_bytes_with_cancel,
-    validate_tape_with_cancel,
+    load_schema, sniff_schema_dialect, validate_json_bytes, validate_tape,
 };
 #[cfg(feature = "schema-tools")]
-use super::{InferOptions, SchemaInferrer, infer_json, infer_ndjson_two_pass};
-
-#[cfg(feature = "__columnar")]
-#[inline]
-const fn is_tabular_format(f: FormatId) -> bool {
-    matches!(
-        f,
-        FormatId::Csv
-            | FormatId::Tsv
-            | FormatId::Parquet
-            | FormatId::Orc
-            | FormatId::ArrowIpc
-            | FormatId::Avro
-            | FormatId::Sty
-            | FormatId::Sqlite
-            | FormatId::Xlsx
-            | FormatId::Ods
-    )
-}
+use super::{InferOptions, SchemaInferrer};
 
 /// Auto-detects or parses a schema dialect (stripping UTF-8 BOM) and compiles `src` into a [`SchemaDoc`].
 pub fn load_schema_auto(
@@ -64,16 +42,9 @@ pub fn load_schema_auto(
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"));
     let (dialect, pin_draft) = if let Some(name) = trimmed {
         let d = SchemaDialect::from_name(name).ok_or_else(|| {
-            SchemaError::invalid("#", format!("unsupported schema dialect '{name}' (expected json, ddl, xsd, dtd, proto, or avro)"))
+            SchemaError::invalid("#", format!("unsupported schema dialect '{name}' (expected json-schema, sql-ddl, xsd, dtd, proto, or avro)"))
         })?;
-        (
-            d,
-            d.is_json()
-                && !matches!(
-                    name.to_ascii_lowercase().as_str(),
-                    "json" | "json-schema" | "jsonschema"
-                ),
-        )
+        (d, d.is_json() && !name.eq_ignore_ascii_case("json-schema"))
     } else {
         let sniffed = sniff_schema_dialect(src, path_hint);
         let is_avsc = path_hint
@@ -91,9 +62,7 @@ pub fn load_schema_auto(
             _ => (sniffed, false),
         }
     };
-    let doc = if dialect.is_json() && !pin_draft && opts.dialect.is_none() {
-        load_json_schema(src, opts, resolver)?
-    } else if pin_draft {
+    let doc = if pin_draft {
         let mut merged = opts.clone();
         merged.dialect = Some(dialect);
         load_schema(src, dialect, &merged, resolver)?
@@ -102,6 +71,12 @@ pub fn load_schema_auto(
     };
     let resolved = doc.dialect;
     Ok((doc, resolved))
+}
+
+/// Returns a cancelled [`ValidationReport`] marked truncated at `max_tier_used`.
+#[must_use]
+pub fn cancelled_report(max_tier_used: ExecTier) -> ValidationReport {
+    super::validate::cancelled_report(max_tier_used)
 }
 
 fn empty_report(valid: bool, tier: ExecTier, truncated: bool, cancelled: bool) -> ValidationReport {
@@ -116,16 +91,13 @@ fn empty_report(valid: bool, tier: ExecTier, truncated: bool, cancelled: bool) -
     }
 }
 
-fn source_error_report(
+/// Classifies a parser [`SourceError`] into `(rule_id, message, truncated)` for validation reports.
+#[must_use]
+pub fn classify_source_error(
     fmt: FormatId,
     e: &SourceError,
     eff_nodes: Option<usize>,
-    opts: &ValidateOptions,
-    cancel: Option<&dyn CancelToken>,
-) -> ValidationReport {
-    if e.kind == SourceErrorKind::Cancelled || cancel.is_some_and(CancelToken::is_cancelled) {
-        return empty_report(false, ExecTier::Tier2TapeVec, true, true);
-    }
+) -> (&'static str, String, bool) {
     const DEPTH_PATS: &[&str] = &[
         "depth exceeded",
         "depth limit",
@@ -147,7 +119,7 @@ fn source_error_report(
     let is_node = NODE_PATS.iter().any(|p| e.message.contains(p))
         || (matches!(fmt, FormatId::Cbor | FormatId::MsgPack)
             && e.message.contains("limit exceeded"));
-    let (rule_id, message, trunc) = if is_depth {
+    if is_depth {
         ("max-depth", format!("{} {}", fmt.name(), e.message), true)
     } else if e.kind == SourceErrorKind::OutOfMemory && eff_nodes.is_some() && is_node {
         ("max-nodes", format!("{} {}", fmt.name(), e.message), true)
@@ -157,7 +129,21 @@ fn source_error_report(
             format!("{} syntax error: {}", fmt.name(), e.message),
             false,
         )
-    };
+    }
+}
+
+#[doc(hidden)]
+pub fn source_error_report(
+    fmt: FormatId,
+    e: &SourceError,
+    eff_nodes: Option<usize>,
+    opts: &ValidateOptions,
+    cancel: Option<&dyn CancelToken>,
+) -> ValidationReport {
+    if e.kind == SourceErrorKind::Cancelled || cancel.is_some_and(CancelToken::is_cancelled) {
+        return cancelled_report(ExecTier::Tier2TapeVec);
+    }
+    let (rule_id, message, trunc) = classify_source_error(fmt, e, eff_nodes);
     let loc = e
         .offset
         .and_then(|o| usize::try_from(o).ok())
@@ -263,11 +249,11 @@ pub fn validate_bytes(
     (ro_eff.max_depth, ro_eff.max_nodes, ro_eff.preserve_facts) =
         (Some(eff_depth), eff_nodes, false);
     match format {
-        FormatId::Json => validate_json_bytes_with_cancel(doc, bytes, &vo_eff, scratch, cancel),
+        FormatId::Json => validate_json_bytes(doc, bytes, &vo_eff, scratch, cancel),
         #[cfg(feature = "fmt-xml")]
-        FormatId::Xml => validate_xml_bytes_with_cancel(doc, bytes, &vo_eff, scratch, cancel),
+        FormatId::Xml => validate_xml_bytes(doc, bytes, &vo_eff, scratch, cancel),
         #[cfg(feature = "__columnar")]
-        f if is_tabular_format(f) => {
+        f if f.is_columnar_table_format() => {
             let tb = match read_table_batches(
                 bytes,
                 f,
@@ -282,7 +268,7 @@ pub fn validate_bytes(
             let mut acc = empty_report(true, ExecTier::Tier1Stream, false, false);
             for batch in &tb.batches {
                 if step_validate(&mut acc, &vo_eff, cancel, |vo| {
-                    validate_batch_named_with_cancel(doc, batch, &names, vo, scratch, cancel)
+                    validate_batch_named(doc, batch, &names, vo, scratch, cancel)
                 }) {
                     break;
                 }
@@ -302,7 +288,7 @@ pub fn validate_bytes(
             let mut acc = empty_report(true, ExecTier::Tier1Stream, false, false);
             let res = for_each_doc_tape::<Stop>(bytes, other, &ro_eff, |tape, _| {
                 if step_validate(&mut acc, &vo_eff, cancel, |vo| {
-                    validate_tape_with_cancel(doc, tape, vo, scratch, cancel)
+                    validate_tape(doc, tape, vo, scratch, cancel)
                 }) {
                     return Err(Stop::Early);
                 }
@@ -346,10 +332,25 @@ pub fn infer_bytes(
         return Err(SchemaError::LimitExceeded { limit: "cancelled" });
     }
     match format {
-        FormatId::Json => infer_json(bytes, infer_opts),
-        FormatId::Ndjson => infer_ndjson_two_pass(bytes, infer_opts, &ValidateOptions::default()),
+        FormatId::Json => {
+            let mut inf = SchemaInferrer::new(infer_opts);
+            inf.observe_json(bytes)?;
+            inf.finish()
+        }
+        FormatId::Ndjson => {
+            let (mut inf, mut recs) = (SchemaInferrer::new(infer_opts), Vec::new());
+            for line in bytes
+                .split(|&b| b == b'\n')
+                .map(<[u8]>::trim_ascii)
+                .filter(|t| !t.is_empty())
+            {
+                inf.observe_json(line)?;
+                recs.push(line);
+            }
+            inf.finish_two_pass_json(&recs, &ValidateOptions::default())
+        }
         #[cfg(feature = "__columnar")]
-        f if is_tabular_format(f) => {
+        f if f.is_columnar_table_format() => {
             let tb = read_table_batches(
                 bytes,
                 f,
@@ -362,7 +363,11 @@ pub fn infer_bytes(
                 return Err(SchemaError::LimitExceeded { limit: "cancelled" });
             }
             let names: Vec<&str> = tb.names.iter().map(String::as_str).collect();
-            infer_batches(&tb.batches, &names, infer_opts)
+            let mut inf = SchemaInferrer::new(infer_opts);
+            for b in &tb.batches {
+                inf.observe_batch(b, &names)?;
+            }
+            inf.finish()
         }
         other => {
             enum Stop {
@@ -422,9 +427,30 @@ pub fn analyze_impact_with_subsumption(
     mode: CompatMode,
     sub_opts: &SubsumptionOptions,
 ) -> ImpactWithSubsumption {
+    let report = analyze_impact(old, new, mode, sub_opts);
+    let (backward_compatible, forward_compatible) = match mode {
+        CompatMode::Backward => (
+            report.overall.is_yes(),
+            is_subschema(new, old, sub_opts).is_yes(),
+        ),
+        CompatMode::Forward => (
+            is_subschema(old, new, sub_opts).is_yes(),
+            report.overall.is_yes(),
+        ),
+        CompatMode::Full => {
+            if report.overall.is_yes() {
+                (true, true)
+            } else {
+                (
+                    is_subschema(old, new, sub_opts).is_yes(),
+                    is_subschema(new, old, sub_opts).is_yes(),
+                )
+            }
+        }
+    };
     ImpactWithSubsumption {
-        report: analyze_impact(old, new, mode, sub_opts),
-        backward_compatible: is_subschema(old, new, sub_opts).is_yes(),
-        forward_compatible: is_subschema(new, old, sub_opts).is_yes(),
+        report,
+        backward_compatible,
+        forward_compatible,
     }
 }

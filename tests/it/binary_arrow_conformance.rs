@@ -13,12 +13,13 @@ use crate::common::columnar::{
     col_utf8_opt as make_sv_col, collect_rows, validity_from_bools,
 };
 use crate::common::mocks::run_ref_stury;
+use crate::common::{encode_utf16, encode_utf32};
 
 use stury::engine::{EngineError, MorselSource, PipelineGraph};
 use stury::formats::arrow::{
     ArrowBatchWriter, ArrowCompression, ArrowDictEncoding, ArrowError, ArrowField, ArrowFileSource,
     ArrowFormat, ArrowReadOptions, ArrowSchema, ArrowStreamReader, ArrowType, ArrowWriteOptions,
-    read_arrow_file, read_arrow_stream, write_arrow_file, write_arrow_stream,
+    read_arrow_file, read_arrow_stream,
 };
 use stury::formats::cbor::{
     self, CborError, CborOptions, CborWriteOptions, CborWriter, encode_cbor_float_deterministic,
@@ -175,26 +176,43 @@ fn cbor_rfc8949_appendix_a_vectors_and_f16() {
     ];
     for &(h, expected) in int_cases {
         let raw = hex(h);
-        let doc = cbor::parse(&raw).unwrap_or_else(|e| panic!("failed {h}: {e}"));
+        let doc = cbor::parse(&raw, stury::formats::cbor::CborOptions::default())
+            .unwrap_or_else(|e| panic!("failed {h}: {e}"));
         let n = doc.tape.nodes()[0];
         assert_eq!(n.kind(), Some(NodeKind::Int), "case {h}");
         assert_eq!(n.lo() as i64, expected, "case {h}");
-        let re = cbor::to_bytes(&doc.tape, Some(&doc.facts), true).unwrap();
+        let re = cbor::to_bytes(
+            &doc.tape,
+            Some(&doc.facts),
+            stury::formats::cbor::CborWriteOptions {
+                deterministic: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
         assert_eq!(re, raw, "deterministic round-trip mismatch on {h}");
     }
 
     // u64::MAX and -2^64 (below i64::MIN).
     let umax_raw = hex("1b ff ff ff ff ff ff ff ff");
-    let umax = cbor::parse(&umax_raw).unwrap();
+    let umax = cbor::parse(&umax_raw, stury::formats::cbor::CborOptions::default()).unwrap();
     assert_eq!(umax.tape.nodes()[0].kind(), Some(NodeKind::Uint));
     assert_eq!(umax.tape.nodes()[0].lo(), u64::MAX);
     assert_eq!(
-        cbor::to_bytes(&umax.tape, Some(&umax.facts), true).unwrap(),
+        cbor::to_bytes(
+            &umax.tape,
+            Some(&umax.facts),
+            stury::formats::cbor::CborWriteOptions {
+                deterministic: true,
+                ..Default::default()
+            }
+        )
+        .unwrap(),
         umax_raw
     );
 
     let nmin_raw = hex("3b ff ff ff ff ff ff ff ff");
-    let nmin = cbor::parse(&nmin_raw).unwrap();
+    let nmin = cbor::parse(&nmin_raw, stury::formats::cbor::CborOptions::default()).unwrap();
     assert_eq!(nmin.tape.nodes()[0].kind(), Some(NodeKind::Number));
     assert_eq!(node_str(&nmin.tape, 0), "-18446744073709551616");
 
@@ -217,19 +235,35 @@ fn cbor_rfc8949_appendix_a_vectors_and_f16() {
         assert_eq!(decoded.to_bits(), val.to_bits(), "f16 decode {bits:#06x}");
         assert_eq!(f64_to_f16_rne(val.to_bits()), bits, "f16 encode {val}");
         let wire = [0xF9, (bits >> 8) as u8, bits as u8];
-        let doc = cbor::parse(&wire).unwrap();
+        let doc = cbor::parse(&wire, stury::formats::cbor::CborOptions::default()).unwrap();
         assert_eq!(doc.tape.nodes()[0].lo(), val.to_bits());
         assert_eq!(
-            cbor::to_bytes(&doc.tape, Some(&doc.facts), true).unwrap(),
+            cbor::to_bytes(
+                &doc.tape,
+                Some(&doc.facts),
+                stury::formats::cbor::CborWriteOptions {
+                    deterministic: true,
+                    ..Default::default()
+                }
+            )
+            .unwrap(),
             wire
         );
     }
     // f16 NaN canonicalizes to 0x7E00 in deterministic encoding; 1.1 uses f64 (9 bytes).
     let nan_raw = hex("f9 7e 01");
-    let nan_doc = cbor::parse(&nan_raw).unwrap();
+    let nan_doc = cbor::parse(&nan_raw, stury::formats::cbor::CborOptions::default()).unwrap();
     assert!(f64::from_bits(nan_doc.tape.nodes()[0].lo()).is_nan());
     assert_eq!(
-        cbor::to_bytes(&nan_doc.tape, Some(&nan_doc.facts), true).unwrap(),
+        cbor::to_bytes(
+            &nan_doc.tape,
+            Some(&nan_doc.facts),
+            stury::formats::cbor::CborWriteOptions {
+                deterministic: true,
+                ..Default::default()
+            }
+        )
+        .unwrap(),
         hex("f9 7e 00")
     );
     let mut enc = Vec::new();
@@ -249,17 +283,17 @@ fn cbor_rfc8949_appendix_a_vectors_and_f16() {
 fn cbor_tags_indefinite_non_string_keys_multidoc_and_deterministic_writer() {
     // Tag 0: RFC 3339 date-time (incl. leap second :60).
     let t0 = hex("c0 74 32 30 31 33 2d 30 33 2d 32 31 54 32 30 3a 30 34 3a 30 30 5a");
-    let d0 = cbor::parse(&t0).unwrap();
+    let d0 = cbor::parse(&t0, stury::formats::cbor::CborOptions::default()).unwrap();
     assert_eq!(d0.tape.nodes()[0].kind(), Some(NodeKind::Timestamp64));
     assert_eq!(cbor_tags(&d0.facts, 0), vec![0]);
 
     let leap = hex("c0 74 32 30 31 36 2d 31 32 2d 33 31 54 32 33 3a 35 39 3a 36 30 5a");
-    let dl = cbor::parse(&leap).unwrap();
+    let dl = cbor::parse(&leap, stury::formats::cbor::CborOptions::default()).unwrap();
     assert_eq!(dl.tape.nodes()[0].kind(), Some(NodeKind::Timestamp64));
 
     // Tag 1: epoch integer + fractional float.
     let t1_int = hex("c1 1a 51 4b 67 b0");
-    let d1 = cbor::parse(&t1_int).unwrap();
+    let d1 = cbor::parse(&t1_int, stury::formats::cbor::CborOptions::default()).unwrap();
     assert_eq!(d1.tape.nodes()[0].kind(), Some(NodeKind::Timestamp64));
     assert_eq!(
         d1.tape.nodes()[0].lo() as i64,
@@ -267,12 +301,12 @@ fn cbor_tags_indefinite_non_string_keys_multidoc_and_deterministic_writer() {
     );
 
     let t1_flt = hex("c1 fb 41 d4 52 d9 ec 20 00 00");
-    let d1f = cbor::parse(&t1_flt).unwrap();
+    let d1f = cbor::parse(&t1_flt, stury::formats::cbor::CborOptions::default()).unwrap();
     assert_eq!(d1f.tape.nodes()[0].kind(), Some(NodeKind::Timestamp64));
 
     // Tag 2/3: bignums (including empty h'' -> -1 and > u64::MAX).
     let t2 = hex("c2 49 01 00 00 00 00 00 00 00 00");
-    let d2 = cbor::parse(&t2).unwrap();
+    let d2 = cbor::parse(&t2, stury::formats::cbor::CborOptions::default()).unwrap();
     assert_eq!(node_str(&d2.tape, 0), "18446744073709551616");
     assert!(
         d2.facts
@@ -280,15 +314,26 @@ fn cbor_tags_indefinite_non_string_keys_multidoc_and_deterministic_writer() {
             .iter()
             .any(|e| matches!(e.kind, FactKind::RawBigInt(_)))
     );
-    assert_eq!(cbor::to_bytes(&d2.tape, Some(&d2.facts), true).unwrap(), t2);
+    assert_eq!(
+        cbor::to_bytes(
+            &d2.tape,
+            Some(&d2.facts),
+            stury::formats::cbor::CborWriteOptions {
+                deterministic: true,
+                ..Default::default()
+            }
+        )
+        .unwrap(),
+        t2
+    );
 
     let t3_empty = hex("c3 40");
-    let d3e = cbor::parse(&t3_empty).unwrap();
+    let d3e = cbor::parse(&t3_empty, stury::formats::cbor::CborOptions::default()).unwrap();
     assert_eq!(node_str(&d3e.tape, 0), "-1");
 
     // Tag 4: decimal fraction [exp=-2, mant=27315] -> 273.15.
     let t4 = hex("c4 82 21 19 6a b3");
-    let d4 = cbor::parse(&t4).unwrap();
+    let d4 = cbor::parse(&t4, stury::formats::cbor::CborOptions::default()).unwrap();
     assert_eq!(d4.tape.nodes()[0].kind(), Some(NodeKind::Decimal64));
     assert!(
         d4.facts
@@ -296,58 +341,80 @@ fn cbor_tags_indefinite_non_string_keys_multidoc_and_deterministic_writer() {
             .iter()
             .any(|e| matches!(e.kind, FactKind::RawDecimal(_)))
     );
-    assert_eq!(cbor::to_bytes(&d4.tape, Some(&d4.facts), true).unwrap(), t4);
+    assert_eq!(
+        cbor::to_bytes(
+            &d4.tape,
+            Some(&d4.facts),
+            stury::formats::cbor::CborWriteOptions {
+                deterministic: true,
+                ..Default::default()
+            }
+        )
+        .unwrap(),
+        t4
+    );
 
     // Tag 24: embedded CBOR (valid passes, invalid inner CBOR fails).
     let t24_ok = hex("d8 18 43 82 01 02");
-    let d24 = cbor::parse(&t24_ok).unwrap();
+    let d24 = cbor::parse(&t24_ok, stury::formats::cbor::CborOptions::default()).unwrap();
     assert_eq!(d24.tape.nodes()[0].kind(), Some(NodeKind::Bytes));
     assert_eq!(node_bytes(&d24.tape, 0), &[0x82, 0x01, 0x02]);
     assert_eq!(cbor_tags(&d24.facts, 0), vec![24]);
 
     let t24_bad = hex("d8 18 42 82 01");
     assert!(matches!(
-        cbor::parse(&t24_bad),
+        cbor::parse(&t24_bad, stury::formats::cbor::CborOptions::default()),
         Err(CborError::InvalidTagContent(_, _))
     ));
 
     // Nested tag chain: Tag 55799 wrapping Tag 0.
     let mut t55799 = hex("d9 d9 f7");
     t55799.extend_from_slice(&t0);
-    let d55 = cbor::parse(&t55799).unwrap();
+    let d55 = cbor::parse(&t55799, stury::formats::cbor::CborOptions::default()).unwrap();
     assert_eq!(cbor_tags(&d55.facts, 0), vec![55799, 0]);
 
     // Indefinite byte string, UTF-8 string, array, map.
     let indef_bytes = hex("5f 42 01 02 43 03 04 05 ff");
-    let dib = cbor::parse(&indef_bytes).unwrap();
+    let dib = cbor::parse(&indef_bytes, stury::formats::cbor::CborOptions::default()).unwrap();
     assert_eq!(node_bytes(&dib.tape, 0), &[1, 2, 3, 4, 5]);
 
     let indef_str = hex("7f 65 73 74 72 65 61 64 6d 69 6e 67 ff");
-    let dis = cbor::parse(&indef_str).unwrap();
+    let dis = cbor::parse(&indef_str, stury::formats::cbor::CborOptions::default()).unwrap();
     assert_eq!(node_str(&dis.tape, 0), "streaming");
 
     // UTF-8 split across indefinite text chunks MUST be rejected per RFC 8949 §3.2.3.
     let bad_utf8_chunk = hex("7f 61 c3 61 bc ff");
     assert!(matches!(
-        cbor::parse(&bad_utf8_chunk),
+        cbor::parse(
+            &bad_utf8_chunk,
+            stury::formats::cbor::CborOptions::default()
+        ),
         Err(CborError::InvalidUtf8(_))
     ));
 
     // Non-string map keys: integer key & array key preserve NodeRole::Key.
     let non_str_map = hex("a2 01 61 61 82 02 03 61 62");
-    let dmap = cbor::parse(&non_str_map).unwrap();
+    let dmap = cbor::parse(&non_str_map, stury::formats::cbor::CborOptions::default()).unwrap();
     assert_eq!(dmap.tape.nodes()[0].kind(), Some(NodeKind::Object));
     assert_eq!(dmap.tape.nodes()[1].role(), Some(NodeRole::Key));
     assert_eq!(dmap.tape.nodes()[3].kind(), Some(NodeKind::Array));
     assert_eq!(dmap.tape.nodes()[3].role(), Some(NodeRole::Key));
     assert_eq!(
-        cbor::to_bytes(&dmap.tape, Some(&dmap.facts), true).unwrap(),
+        cbor::to_bytes(
+            &dmap.tape,
+            Some(&dmap.facts),
+            stury::formats::cbor::CborWriteOptions {
+                deterministic: true,
+                ..Default::default()
+            }
+        )
+        .unwrap(),
         non_str_map
     );
 
     // Multi-document stream (RFC 8742).
     let seq = hex("01 62 68 69 81 02");
-    let docs = cbor::parse_stream(&seq).unwrap();
+    let docs = cbor::parse_stream(&seq, stury::formats::cbor::CborOptions::default()).unwrap();
     assert_eq!(docs.len(), 3);
     assert_eq!(docs[0].tape.nodes()[0].lo() as i64, 1);
     assert_eq!(node_str(&docs[1].tape, 0), "hi");
@@ -355,7 +422,7 @@ fn cbor_tags_indefinite_non_string_keys_multidoc_and_deterministic_writer() {
 
     // Deterministic §4.2.1 sorting + duplicate-key rejection via FormatWriter::write_tree.
     let unsorted = hex("a3 62 7a 7a 01 61 61 02 62 61 61 03"); // {"zz":1,"a":2,"aa":3}
-    let du = cbor::parse(&unsorted).unwrap();
+    let du = cbor::parse(&unsorted, stury::formats::cbor::CborOptions::default()).unwrap();
     let mut out = Vec::new();
     let mut w = CborWriter::new(CborWriteOptions {
         deterministic: true,
@@ -368,7 +435,7 @@ fn cbor_tags_indefinite_non_string_keys_multidoc_and_deterministic_writer() {
 
     // Duplicate key rejected in deterministic mode.
     let dup = hex("a2 61 6b 01 61 6b 02"); // {"k":1,"k":2}
-    let ddup = cbor::parse(&dup).unwrap();
+    let ddup = cbor::parse(&dup, stury::formats::cbor::CborOptions::default()).unwrap();
     let mut dup_out = Vec::new();
     let mut wd = CborWriter::new(CborWriteOptions {
         deterministic: true,
@@ -390,25 +457,49 @@ fn cbor_tags_indefinite_non_string_keys_multidoc_and_deterministic_writer() {
 
 #[test]
 fn cbor_adversarial_dos_and_malformed() {
-    assert!(matches!(cbor::parse(&[]), Err(CborError::Empty)));
+    assert!(matches!(
+        cbor::parse(&[], stury::formats::cbor::CborOptions::default()),
+        Err(CborError::Empty)
+    ));
     for bad in [&[0x1Cu8][..], &[0x1D], &[0x1E], &[0xF8, 0x1F], &[0xFF]] {
-        assert!(cbor::parse(bad).is_err(), "expected error for {bad:02x?}");
+        assert!(
+            cbor::parse(bad, stury::formats::cbor::CborOptions::default()).is_err(),
+            "expected error for {bad:02x?}"
+        );
     }
     // Length bombs MUST fail immediately with zero OOM.
-    assert!(cbor::parse(&hex("5b ff ff ff ff ff ff ff ff")).is_err());
-    assert!(cbor::parse(&hex("9b ff ff ff ff ff ff ff ff")).is_err());
-    assert!(cbor::parse(&hex("bb ff ff ff ff ff ff ff ff")).is_err());
+    assert!(
+        cbor::parse(
+            &hex("5b ff ff ff ff ff ff ff ff"),
+            stury::formats::cbor::CborOptions::default()
+        )
+        .is_err()
+    );
+    assert!(
+        cbor::parse(
+            &hex("9b ff ff ff ff ff ff ff ff"),
+            stury::formats::cbor::CborOptions::default()
+        )
+        .is_err()
+    );
+    assert!(
+        cbor::parse(
+            &hex("bb ff ff ff ff ff ff ff ff"),
+            stury::formats::cbor::CborOptions::default()
+        )
+        .is_err()
+    );
     // Depth limit.
     let deep = vec![0x81u8; 300];
     assert!(matches!(
-        cbor::parse(&deep),
+        cbor::parse(&deep, stury::formats::cbor::CborOptions::default()),
         Err(CborError::DepthExceeded(_))
     ));
     // Tag chain limit.
     let mut tags = vec![0xC6u8; 32];
     tags.push(0x00);
     assert!(matches!(
-        cbor::parse(&tags),
+        cbor::parse(&tags, stury::formats::cbor::CborOptions::default()),
         Err(CborError::TagChainExceeded(_))
     ));
     // Excessive empty chunks limit in indefinite string.
@@ -420,7 +511,7 @@ fn cbor_adversarial_dos_and_malformed() {
         ..CborOptions::default()
     };
     assert!(matches!(
-        cbor::parse_with_options(&chunks, opts),
+        cbor::parse(&chunks, opts),
         Err(CborError::ExcessiveEmptyChunks(_))
     ));
     // Deeply nested Tag 24 inside Tag 24 MUST hit DepthExceeded (not stack overflow!).
@@ -439,14 +530,20 @@ fn cbor_adversarial_dos_and_malformed() {
         wrap.extend_from_slice(&nested);
         nested = wrap;
     }
-    assert!(cbor::parse(&nested).is_err());
+    assert!(cbor::parse(&nested, stury::formats::cbor::CborOptions::default()).is_err());
     // Tag 1 rejects NaN/Inf.
     assert!(matches!(
-        cbor::parse(&hex("c1 f9 7e 00")),
+        cbor::parse(
+            &hex("c1 f9 7e 00"),
+            stury::formats::cbor::CborOptions::default()
+        ),
         Err(CborError::InvalidTagContent(_, _))
     ));
     assert!(matches!(
-        cbor::parse(&hex("c1 f9 7c 00")),
+        cbor::parse(
+            &hex("c1 f9 7c 00"),
+            stury::formats::cbor::CborOptions::default()
+        ),
         Err(CborError::InvalidTagContent(_, _))
     ));
 }
@@ -457,8 +554,17 @@ fn cbor_external_differential() {
     let Some(ref_cbor) = run_ref_stury(&["--to", "cbor"], json) else {
         return;
     };
-    let doc = cbor::parse(&ref_cbor).expect("Rust CBOR failed to parse reference CBOR output");
-    let rust_cbor = cbor::to_bytes(&doc.tape, Some(&doc.facts), true).unwrap();
+    let doc = cbor::parse(&ref_cbor, stury::formats::cbor::CborOptions::default())
+        .expect("Rust CBOR failed to parse reference CBOR output");
+    let rust_cbor = cbor::to_bytes(
+        &doc.tape,
+        Some(&doc.facts),
+        stury::formats::cbor::CborWriteOptions {
+            deterministic: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
     let ref_back = run_ref_stury(&["--from", "cbor", "-S", "-c", "."], &rust_cbor).unwrap();
     let ref_orig = run_ref_stury(&["--from", "cbor", "-S", "-c", "."], &ref_cbor).unwrap();
     assert_eq!(
@@ -475,14 +581,19 @@ fn cbor_external_differential() {
 fn msgpack_roundtrip_timestamps_ext_bin_str_and_multidoc() {
     // 32-bit, 64-bit, and 96-bit ext -1 timestamps.
     let ts32 = hex("d6 ff 51 4b 67 b0");
-    let d32 = msgpack::parse(&ts32).unwrap();
+    let d32 = msgpack::parse(&ts32, stury::formats::msgpack::MsgPackOptions::default()).unwrap();
     assert_eq!(d32.tape.nodes()[0].kind(), Some(NodeKind::Timestamp64));
     assert_eq!(
         d32.tape.nodes()[0].lo() as i64,
         1_363_896_240i64 * 1_000_000_000
     );
     assert_eq!(
-        msgpack::to_bytes(&d32.tape, Some(&d32.facts)).unwrap(),
+        msgpack::to_bytes(
+            &d32.tape,
+            Some(&d32.facts),
+            stury::formats::msgpack::MsgPackWriteOptions::default()
+        )
+        .unwrap(),
         ts32
     );
 
@@ -490,14 +601,19 @@ fn msgpack_roundtrip_timestamps_ext_bin_str_and_multidoc() {
     let packed64: u64 = (123_456_789u64 << 34) | 1_700_000_000u64;
     let mut ts64 = vec![0xD7, 0xFF];
     ts64.extend_from_slice(&packed64.to_be_bytes());
-    let d64 = msgpack::parse(&ts64).unwrap();
+    let d64 = msgpack::parse(&ts64, stury::formats::msgpack::MsgPackOptions::default()).unwrap();
     assert_eq!(d64.tape.nodes()[0].kind(), Some(NodeKind::Timestamp64));
     assert_eq!(
         d64.tape.nodes()[0].lo() as i64,
         1_700_000_000i64 * 1_000_000_000 + 123_456_789
     );
     assert_eq!(
-        msgpack::to_bytes(&d64.tape, Some(&d64.facts)).unwrap(),
+        msgpack::to_bytes(
+            &d64.tape,
+            Some(&d64.facts),
+            stury::formats::msgpack::MsgPackWriteOptions::default()
+        )
+        .unwrap(),
         ts64
     );
 
@@ -505,20 +621,26 @@ fn msgpack_roundtrip_timestamps_ext_bin_str_and_multidoc() {
     let mut ts96 = vec![0xC7, 12, 0xFF];
     ts96.extend_from_slice(&500_000_000u32.to_be_bytes());
     ts96.extend_from_slice(&(-10i64).to_be_bytes());
-    let d96 = msgpack::parse(&ts96).unwrap();
+    let d96 = msgpack::parse(&ts96, stury::formats::msgpack::MsgPackOptions::default()).unwrap();
     assert_eq!(d96.tape.nodes()[0].kind(), Some(NodeKind::Timestamp64));
     assert_eq!(
         d96.tape.nodes()[0].lo() as i64,
         -10i64 * 1_000_000_000 + 500_000_000
     );
     assert_eq!(
-        msgpack::to_bytes(&d96.tape, Some(&d96.facts)).unwrap(),
+        msgpack::to_bytes(
+            &d96.tape,
+            Some(&d96.facts),
+            stury::formats::msgpack::MsgPackWriteOptions::default()
+        )
+        .unwrap(),
         ts96
     );
 
     // Arbitrary application ext (type 7, payload 3 bytes) preserved via TreeFacts.
     let app_ext = hex("c7 03 07 aa bb cc");
-    let dext = msgpack::parse(&app_ext).unwrap();
+    let dext =
+        msgpack::parse(&app_ext, stury::formats::msgpack::MsgPackOptions::default()).unwrap();
     assert_eq!(dext.tape.nodes()[0].kind(), Some(NodeKind::Bytes));
     assert!(
         dext.facts
@@ -527,7 +649,12 @@ fn msgpack_roundtrip_timestamps_ext_bin_str_and_multidoc() {
             .any(|e| matches!(e.kind, FactKind::MsgPackExt { ext_type: 7, .. }))
     );
     assert_eq!(
-        msgpack::to_bytes(&dext.tape, Some(&dext.facts)).unwrap(),
+        msgpack::to_bytes(
+            &dext.tape,
+            Some(&dext.facts),
+            stury::formats::msgpack::MsgPackWriteOptions::default()
+        )
+        .unwrap(),
         app_ext
     );
 
@@ -537,7 +664,8 @@ fn msgpack_roundtrip_timestamps_ext_bin_str_and_multidoc() {
          a3 62 69 6e c4 03 00 ff 80 \
          a3 75 36 34 cf ff ff ff ff ff ff ff ff \
          a3 6e 65 67 d3 80 00 00 00 00 00 00 00");
-    let doc0 = msgpack::parse(&raw_map).unwrap();
+    let doc0 =
+        msgpack::parse(&raw_map, stury::formats::msgpack::MsgPackOptions::default()).unwrap();
     let mut out = Vec::new();
     let mut w = MsgPackWriter::new(MsgPackWriteOptions::default());
     w.write_tree(&doc0.tape, Some(&doc0.facts), &mut out)
@@ -545,7 +673,7 @@ fn msgpack_roundtrip_timestamps_ext_bin_str_and_multidoc() {
     w.finish(&mut out).unwrap();
     assert_eq!(out, raw_map);
 
-    let doc = msgpack::parse(&out).unwrap();
+    let doc = msgpack::parse(&out, stury::formats::msgpack::MsgPackOptions::default()).unwrap();
     assert_eq!(doc.tape.nodes()[2].kind(), Some(NodeKind::String));
     assert_eq!(node_str(&doc.tape, 2), "hello");
     assert_eq!(doc.tape.nodes()[4].kind(), Some(NodeKind::Bytes));
@@ -557,17 +685,27 @@ fn msgpack_roundtrip_timestamps_ext_bin_str_and_multidoc() {
 
     // Non-string array key parses and round-trips cleanly preserving NodeRole::Key.
     let arr_key_map = hex("81 92 01 02 a1 76");
-    let dak = msgpack::parse(&arr_key_map).unwrap();
+    let dak = msgpack::parse(
+        &arr_key_map,
+        stury::formats::msgpack::MsgPackOptions::default(),
+    )
+    .unwrap();
     assert_eq!(dak.tape.nodes()[1].kind(), Some(NodeKind::Array));
     assert_eq!(dak.tape.nodes()[1].role(), Some(NodeRole::Key));
     assert_eq!(
-        msgpack::to_bytes(&dak.tape, Some(&dak.facts)).unwrap(),
+        msgpack::to_bytes(
+            &dak.tape,
+            Some(&dak.facts),
+            stury::formats::msgpack::MsgPackWriteOptions::default()
+        )
+        .unwrap(),
         arr_key_map
     );
 
     // Multi-document stream.
     let stream = hex("01 a2 6f 6b c3");
-    let docs = msgpack::parse_stream(&stream).unwrap();
+    let docs =
+        msgpack::parse_stream(&stream, stury::formats::msgpack::MsgPackOptions::default()).unwrap();
     assert_eq!(docs.len(), 3);
     assert_eq!(docs[0].tape.nodes()[0].lo() as i64, 1);
     assert_eq!(node_str(&docs[1].tape, 0), "ok");
@@ -576,35 +714,68 @@ fn msgpack_roundtrip_timestamps_ext_bin_str_and_multidoc() {
 
 #[test]
 fn msgpack_adversarial_and_external_diff() {
-    assert!(matches!(msgpack::parse(&[]), Err(MsgPackError::Empty)));
     assert!(matches!(
-        msgpack::parse(&[0xC1]),
+        msgpack::parse(&[], stury::formats::msgpack::MsgPackOptions::default()),
+        Err(MsgPackError::Empty)
+    ));
+    assert!(matches!(
+        msgpack::parse(&[0xC1], stury::formats::msgpack::MsgPackOptions::default()),
         Err(MsgPackError::ReservedByte(0))
     ));
     // Invalid timestamp ext -1 lengths and nsec >= 1e9.
     assert!(matches!(
-        msgpack::parse(&hex("d4 ff 00")),
+        msgpack::parse(
+            &hex("d4 ff 00"),
+            stury::formats::msgpack::MsgPackOptions::default()
+        ),
         Err(MsgPackError::InvalidTimestamp(0))
     ));
     let mut bad_ns = vec![0xD7, 0xFF];
     bad_ns.extend_from_slice(&(1_000_000_000u64 << 34).to_be_bytes());
     assert!(matches!(
-        msgpack::parse(&bad_ns),
+        msgpack::parse(&bad_ns, stury::formats::msgpack::MsgPackOptions::default()),
         Err(MsgPackError::InvalidTimestamp(0))
     ));
     // DoS length/count bombs & depth limit.
-    assert!(msgpack::parse(&hex("dd ff ff ff ff")).is_err());
-    assert!(msgpack::parse(&hex("df ff ff ff ff")).is_err());
-    assert!(msgpack::parse(&hex("db ff ff ff ff")).is_err());
-    assert!(msgpack::parse(&hex("c6 ff ff ff ff")).is_err());
+    assert!(
+        msgpack::parse(
+            &hex("dd ff ff ff ff"),
+            stury::formats::msgpack::MsgPackOptions::default()
+        )
+        .is_err()
+    );
+    assert!(
+        msgpack::parse(
+            &hex("df ff ff ff ff"),
+            stury::formats::msgpack::MsgPackOptions::default()
+        )
+        .is_err()
+    );
+    assert!(
+        msgpack::parse(
+            &hex("db ff ff ff ff"),
+            stury::formats::msgpack::MsgPackOptions::default()
+        )
+        .is_err()
+    );
+    assert!(
+        msgpack::parse(
+            &hex("c6 ff ff ff ff"),
+            stury::formats::msgpack::MsgPackOptions::default()
+        )
+        .is_err()
+    );
     let deep = vec![0x91u8; 300];
     assert!(matches!(
-        msgpack::parse_with_options(&deep, MsgPackOptions::default()),
+        msgpack::parse(&deep, MsgPackOptions::default()),
         Err(MsgPackError::DepthExceeded(_))
     ));
     // Invalid UTF-8 in str.
     assert!(matches!(
-        msgpack::parse(&hex("a2 ff fe")),
+        msgpack::parse(
+            &hex("a2 ff fe"),
+            stury::formats::msgpack::MsgPackOptions::default()
+        ),
         Err(MsgPackError::InvalidUtf8(_))
     ));
 
@@ -613,8 +784,14 @@ fn msgpack_adversarial_and_external_diff() {
     let Some(ref_mp) = run_ref_stury(&["--to", "msgpack"], json) else {
         return;
     };
-    let doc = msgpack::parse(&ref_mp).expect("Rust MsgPack failed to parse reference output");
-    let rust_mp = msgpack::to_bytes(&doc.tape, Some(&doc.facts)).unwrap();
+    let doc = msgpack::parse(&ref_mp, stury::formats::msgpack::MsgPackOptions::default())
+        .expect("Rust MsgPack failed to parse reference output");
+    let rust_mp = msgpack::to_bytes(
+        &doc.tape,
+        Some(&doc.facts),
+        stury::formats::msgpack::MsgPackWriteOptions::default(),
+    )
+    .unwrap();
     let ref_back = run_ref_stury(&["--from", "msgpack", "-c", "."], &rust_mp).unwrap();
     let ref_orig = run_ref_stury(&["--from", "msgpack", "-c", "."], &ref_mp).unwrap();
     assert_eq!(
@@ -643,11 +820,8 @@ fn build_all_types_batch() -> (ArrowSchema, VectorBatch<'static>) {
             arrow_field("c_u64", ArrowType::UInt64),
             arrow_field("c_f32", ArrowType::Float32),
             arrow_field("c_f64", ArrowType::Float64),
-            arrow_field("c_utf8", ArrowType::Utf8),
-            arrow_field("c_lutf8", ArrowType::LargeUtf8),
             arrow_field("c_uview", ArrowType::Utf8View),
-            arrow_field("c_bin", ArrowType::Binary),
-            arrow_field("c_lbin", ArrowType::LargeBinary),
+            arrow_field("c_bview", ArrowType::BinaryView),
             arrow_field("c_date", ArrowType::Date32),
             arrow_field(
                 "c_ts",
@@ -671,7 +845,7 @@ fn build_all_types_batch() -> (ArrowSchema, VectorBatch<'static>) {
                 "c_struct",
                 ArrowType::Struct(vec![
                     arrow_field("a", ArrowType::Int64),
-                    arrow_field("b", ArrowType::Utf8),
+                    arrow_field("b", ArrowType::Utf8View),
                 ]),
             ),
         ],
@@ -764,16 +938,6 @@ fn build_all_types_batch() -> (ArrowSchema, VectorBatch<'static>) {
                 Some(null_mid.clone()),
             ),
             make_sv_col(&[
-                Some("short"),
-                None,
-                Some("a string longer than twelve bytes"),
-            ]),
-            make_sv_col(&[
-                Some("large-1"),
-                None,
-                Some("another string exceeding twelve bytes"),
-            ]),
-            make_sv_col(&[
                 Some("view-inline"),
                 None,
                 Some("outline utf8 view buffer slice!"),
@@ -785,10 +949,6 @@ fn build_all_types_batch() -> (ArrowSchema, VectorBatch<'static>) {
                     None,
                     Some(b"0123456789abcdef_binary"),
                 ],
-            ),
-            col_bytes_view(
-                LogicalType::Binary,
-                &[Some(b"\xFE\xFF"), None, Some(b"large_binary_payload_12345")],
             ),
             ColumnVector::with_validity(
                 LogicalType::Date32,
@@ -854,31 +1014,40 @@ fn arrow_compression_lz4_and_zstd_plus_dictionary_delta_and_factory() {
     let names = ["id", "msg"];
     let ltypes = [LogicalType::Int64, LogicalType::Utf8];
 
-    let raw_file = write_arrow_file(
+    let raw_file = stury::formats::arrow::write_arrow(
         &names,
         &ltypes,
         std::slice::from_ref(&batch),
-        ArrowWriteOptions::default(),
+        stury::formats::arrow::ArrowWriteOptions {
+            format: stury::formats::arrow::ArrowFormat::File,
+            ..(ArrowWriteOptions::default())
+        },
     )
     .unwrap();
     for comp in [ArrowCompression::Lz4Frame, ArrowCompression::Zstd] {
-        let f_bytes = write_arrow_file(
+        let f_bytes = stury::formats::arrow::write_arrow(
             &names,
             &ltypes,
             std::slice::from_ref(&batch),
-            ArrowWriteOptions {
-                compression: comp,
-                ..ArrowWriteOptions::default()
+            stury::formats::arrow::ArrowWriteOptions {
+                format: stury::formats::arrow::ArrowFormat::File,
+                ..(ArrowWriteOptions {
+                    compression: comp,
+                    ..ArrowWriteOptions::default()
+                })
             },
         )
         .unwrap();
-        let s_bytes = write_arrow_stream(
+        let s_bytes = stury::formats::arrow::write_arrow(
             &names,
             &ltypes,
             std::slice::from_ref(&batch),
-            ArrowWriteOptions {
-                compression: comp,
-                ..ArrowWriteOptions::default()
+            stury::formats::arrow::ArrowWriteOptions {
+                format: stury::formats::arrow::ArrowFormat::Stream,
+                ..(ArrowWriteOptions {
+                    compression: comp,
+                    ..ArrowWriteOptions::default()
+                })
             },
         )
         .unwrap();
@@ -909,7 +1078,7 @@ fn arrow_compression_lz4_and_zstd_plus_dictionary_delta_and_factory() {
     // Dictionary batches with growing delta (`isDelta = true`) across 2 batches.
     let dict_schema = ArrowSchema {
         big_endian: false,
-        fields: vec![arrow_dict_field("cat", ArrowType::Utf8, 7, 32, true)],
+        fields: vec![arrow_dict_field("cat", ArrowType::Utf8View, 7, 32, true)],
     };
     let d1 = Arc::new(col_utf8(&["alpha", "beta_long_string_value"]));
     let d2 = Arc::new(col_utf8(&[
@@ -1004,7 +1173,16 @@ fn arrow_zero_copy_tracked_buf_parallel_projection_and_sql_table_source() {
         ));
     }
     let file_bytes: Arc<[u8]> = Arc::from(
-        write_arrow_file(&names, &ltypes, &batches, ArrowWriteOptions::default()).unwrap(),
+        stury::formats::arrow::write_arrow(
+            &names,
+            &ltypes,
+            &batches,
+            stury::formats::arrow::ArrowWriteOptions {
+                format: stury::formats::arrow::ArrowFormat::File,
+                ..(ArrowWriteOptions::default())
+            },
+        )
+        .unwrap(),
     );
     let base_addr = file_bytes.as_ptr() as usize;
     let end_addr = base_addr + file_bytes.len();
@@ -1187,7 +1365,6 @@ fn arrow_external_differential_and_malformed() {
     assert_eq!(rows.len(), 2);
     assert_eq!(sch.fields.len(), 2);
 
-    // Write with classic Utf8 (for widest tool compatibility) and feed back to reference stury.
     let mut rust_arrow = Vec::new();
     let mut w = ArrowBatchWriter::new(ArrowWriteOptions {
         format: if ref_arrow.starts_with(b"ARROW1\0\0") {
@@ -1195,7 +1372,6 @@ fn arrow_external_differential_and_malformed() {
         } else {
             ArrowFormat::Stream
         },
-        use_string_view: false,
         ..ArrowWriteOptions::default()
     });
     w.begin(
@@ -1285,17 +1461,11 @@ fn detect_magic_compression_archive_bom_and_text_formats() {
         (Some(FormatId::Json), TextEncoding::Utf8Bom)
     );
 
-    let mut u16le = vec![0xFF, 0xFE];
-    for ch in "{\"k\":1}".encode_utf16() {
-        u16le.extend_from_slice(&ch.to_le_bytes());
-    }
+    let u16le = encode_utf16("{\"k\":1}", false, true);
     assert_eq!(sniff_bytes(&u16le).encoding, TextEncoding::Utf16Le);
     assert_eq!(sniff_bytes(&u16le).format, Some(FormatId::Json));
 
-    let mut u32be = vec![0x00, 0x00, 0xFE, 0xFF];
-    for ch in "{\"k\":1}".chars() {
-        u32be.extend_from_slice(&(ch as u32).to_be_bytes());
-    }
+    let u32be = encode_utf32("{\"k\":1}", true, true);
     assert_eq!(sniff_bytes(&u32be).encoding, TextEncoding::Utf32Be);
     assert_eq!(sniff_bytes(&u32be).format, Some(FormatId::Json));
 
@@ -1564,13 +1734,16 @@ fn arrow_dependent_lz4_blocks_and_external_250_rows() {
         4,
         0,
     );
-    let base_stream = write_arrow_stream(
+    let base_stream = stury::formats::arrow::write_arrow(
         &["x"],
         &[LogicalType::Int64],
         std::slice::from_ref(&batch),
-        ArrowWriteOptions {
-            compression: ArrowCompression::Lz4Frame,
-            ..ArrowWriteOptions::default()
+        stury::formats::arrow::ArrowWriteOptions {
+            format: stury::formats::arrow::ArrowFormat::Stream,
+            ..(ArrowWriteOptions {
+                compression: ArrowCompression::Lz4Frame,
+                ..ArrowWriteOptions::default()
+            })
         },
     )
     .unwrap();
@@ -1653,13 +1826,13 @@ fn detect_xml_multibyte_char_at_512_boundary() {
 fn arrow_rejects_oom_bombs_missing_validity_and_length_mismatch() {
     let make_utf8_stream = |vals: &[Option<&str>]| {
         let batch = VectorBatch::dense(vec![make_sv_col(vals)], vals.len(), 0);
-        write_arrow_stream(
+        stury::formats::arrow::write_arrow(
             &["s"],
             &[LogicalType::Utf8],
             std::slice::from_ref(&batch),
-            ArrowWriteOptions {
-                use_string_view: false,
-                ..ArrowWriteOptions::default()
+            stury::formats::arrow::ArrowWriteOptions {
+                format: stury::formats::arrow::ArrowFormat::Stream,
+                ..(ArrowWriteOptions::default())
             },
         )
         .unwrap()
@@ -1721,11 +1894,14 @@ fn arrow_rejects_oom_bombs_missing_validity_and_length_mismatch() {
         4,
         0,
     );
-    let mut mismatch = write_arrow_stream(
+    let mut mismatch = stury::formats::arrow::write_arrow(
         &["a", "b"],
         &[LogicalType::Int64, LogicalType::Int64],
         std::slice::from_ref(&batch2),
-        ArrowWriteOptions::default(),
+        stury::formats::arrow::ArrowWriteOptions {
+            format: stury::formats::arrow::ArrowFormat::Stream,
+            ..(ArrowWriteOptions::default())
+        },
     )
     .unwrap();
     let (mr, _) = find_stream_rb_ranges(&mismatch);
@@ -1758,41 +1934,15 @@ fn arrow_rejects_oom_bombs_missing_validity_and_length_mismatch() {
 }
 
 #[test]
-fn arrow_utf8_rejects_mid_codepoint_offset_split() {
-    // Write two valid rows ["é", ""] -> data = [0xC3, 0xA9], offsets = [0, 2, 2].
-    // Patch offsets[1] from 2 to 1 so row 0 = [0xC3] and row 1 = [0xA9] (mid-codepoint split!).
-    let batch = VectorBatch::dense(vec![make_sv_col(&[Some("é"), Some("")])], 2, 0);
-    let mut stream = write_arrow_stream(
-        &["u"],
-        &[LogicalType::Utf8],
-        std::slice::from_ref(&batch),
-        ArrowWriteOptions {
-            use_string_view: false,
-            ..ArrowWriteOptions::default()
-        },
-    )
-    .unwrap();
-    let (_, brange) = find_stream_rb_ranges(&stream);
-    let body = &mut stream[brange];
-    let want: [u8; 12] = [0, 0, 0, 0, 2, 0, 0, 0, 2, 0, 0, 0];
-    let pos = body.windows(12).position(|w| w == want).unwrap();
-    body[pos + 4..pos + 8].copy_from_slice(&1i32.to_le_bytes());
-    assert!(matches!(
-        read_arrow_stream(stream.as_slice(), ArrowReadOptions::default()),
-        Err(ArrowError::Corrupt(_))
-    ));
-}
-
-#[test]
 fn arrow_utf8_view_null_row_sanitizes_untrusted_view() {
     let batch = VectorBatch::dense(vec![make_sv_col(&[Some("hello"), None])], 2, 0);
-    let mut stream = write_arrow_stream(
+    let mut stream = stury::formats::arrow::write_arrow(
         &["v"],
         &[LogicalType::Utf8],
         std::slice::from_ref(&batch),
-        ArrowWriteOptions {
-            use_string_view: true,
-            ..ArrowWriteOptions::default()
+        stury::formats::arrow::ArrowWriteOptions {
+            format: stury::formats::arrow::ArrowFormat::Stream,
+            ..(ArrowWriteOptions::default())
         },
     )
     .unwrap();
@@ -1860,18 +2010,24 @@ fn arrow_multibatch_dictionary_replacement_and_nested_dictionaries() {
     ];
     for fmt in [ArrowFormat::File, ArrowFormat::Stream] {
         let bytes = match fmt {
-            ArrowFormat::File => write_arrow_file(
+            ArrowFormat::File => stury::formats::arrow::write_arrow(
                 &["fruit"],
                 std::slice::from_ref(&lt_dict),
                 &[b1.clone(), b2.clone(), b3.clone(), b4.clone()],
-                ArrowWriteOptions::default(),
+                stury::formats::arrow::ArrowWriteOptions {
+                    format: stury::formats::arrow::ArrowFormat::File,
+                    ..(ArrowWriteOptions::default())
+                },
             )
             .unwrap(),
-            ArrowFormat::Stream => write_arrow_stream(
+            ArrowFormat::Stream => stury::formats::arrow::write_arrow(
                 &["fruit"],
                 std::slice::from_ref(&lt_dict),
                 &[b1.clone(), b2.clone(), b3.clone(), b4.clone()],
-                ArrowWriteOptions::default(),
+                stury::formats::arrow::ArrowWriteOptions {
+                    format: stury::formats::arrow::ArrowFormat::Stream,
+                    ..(ArrowWriteOptions::default())
+                },
             )
             .unwrap(),
         };
@@ -1933,18 +2089,24 @@ fn arrow_multibatch_dictionary_replacement_and_nested_dictionaries() {
     );
     for fmt in [ArrowFormat::File, ArrowFormat::Stream] {
         let bytes = match fmt {
-            ArrowFormat::File => write_arrow_file(
+            ArrowFormat::File => stury::formats::arrow::write_arrow(
                 &["ls", "st"],
                 &[list_ty.clone(), struct_ty.clone()],
                 &[nb1.clone(), nb2.clone()],
-                ArrowWriteOptions::default(),
+                stury::formats::arrow::ArrowWriteOptions {
+                    format: stury::formats::arrow::ArrowFormat::File,
+                    ..(ArrowWriteOptions::default())
+                },
             )
             .unwrap(),
-            ArrowFormat::Stream => write_arrow_stream(
+            ArrowFormat::Stream => stury::formats::arrow::write_arrow(
                 &["ls", "st"],
                 &[list_ty.clone(), struct_ty.clone()],
                 &[nb1.clone(), nb2.clone()],
-                ArrowWriteOptions::default(),
+                stury::formats::arrow::ArrowWriteOptions {
+                    format: stury::formats::arrow::ArrowFormat::Stream,
+                    ..(ArrowWriteOptions::default())
+                },
             )
             .unwrap(),
         };
@@ -1981,11 +2143,14 @@ fn arrow_16bit_dictionary_above_32767_and_8_64bit_dict_indices() {
         5,
         0,
     );
-    let fbytes = write_arrow_file(
+    let fbytes = stury::formats::arrow::write_arrow(
         &["big_dict"],
         &[lt],
         std::slice::from_ref(&batch),
-        ArrowWriteOptions::default(),
+        stury::formats::arrow::ArrowWriteOptions {
+            format: stury::formats::arrow::ArrowFormat::File,
+            ..(ArrowWriteOptions::default())
+        },
     )
     .unwrap();
     let (_, got) = read_arrow_file(
@@ -2010,7 +2175,7 @@ fn arrow_16bit_dictionary_above_32767_and_8_64bit_dict_indices() {
     for (bw, signed) in [(8, true), (8, false), (64, true), (64, false)] {
         let sch = ArrowSchema {
             big_endian: false,
-            fields: vec![arrow_dict_field("c", ArrowType::Utf8, 1, bw, signed)],
+            fields: vec![arrow_dict_field("c", ArrowType::Utf8View, 1, bw, signed)],
         };
         let dv = Arc::new(col_utf8(&["zero", "one", "two"]));
         let b = VectorBatch::dense(
@@ -2046,19 +2211,19 @@ fn cbor_rejects_outer_semantic_tag_wrapping_another_tag() {
     // Tag 2 (positive bignum) wrapping Tag 0 (RFC 3339 date-time) MUST fail.
     let t2_t0 = hex("c2 c0 74 32 30 31 33 2d 30 33 2d 32 31 54 32 30 3a 30 34 3a 30 30 5a");
     assert!(matches!(
-        cbor::parse(&t2_t0),
+        cbor::parse(&t2_t0, stury::formats::cbor::CborOptions::default()),
         Err(CborError::InvalidTagContent(_, _))
     ));
     // Tag 24 (embedded CBOR) wrapping Tag 2 MUST fail.
     let t24_t2 = hex("d8 18 c2 41 01");
     assert!(matches!(
-        cbor::parse(&t24_t2),
+        cbor::parse(&t24_t2, stury::formats::cbor::CborOptions::default()),
         Err(CborError::InvalidTagContent(_, _))
     ));
     // Tag 0 wrapping Tag 24 MUST fail.
     let t0_t24 = hex("c0 d8 18 41 00");
     assert!(matches!(
-        cbor::parse(&t0_t24),
+        cbor::parse(&t0_t24, stury::formats::cbor::CborOptions::default()),
         Err(CborError::InvalidTagContent(_, _))
     ));
 }
@@ -2067,14 +2232,30 @@ fn cbor_rejects_outer_semantic_tag_wrapping_another_tag() {
 fn cbor_deterministic_writer_canonicalizes_indefinite_tag4_decimal() {
     // Indefinite Tag 4 decimal: c4 9f 21 19 6a b3 ff -> canonical definite c4 82 21 19 6a b3.
     let indef_t4 = hex("c4 9f 21 19 6a b3 ff");
-    let doc = cbor::parse(&indef_t4).unwrap();
-    let det = cbor::to_bytes(&doc.tape, Some(&doc.facts), true).unwrap();
+    let doc = cbor::parse(&indef_t4, stury::formats::cbor::CborOptions::default()).unwrap();
+    let det = cbor::to_bytes(
+        &doc.tape,
+        Some(&doc.facts),
+        stury::formats::cbor::CborWriteOptions {
+            deterministic: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
     assert_eq!(det, hex("c4 82 21 19 6a b3"));
 
     // Huge indefinite bignum Tag 4 decimal -> canonical definite array + definite bignum bytes.
     let huge_indef = hex("c4 9f 21 c2 5f 45 01 00 00 00 00 44 00 00 00 00 ff ff");
-    let hdoc = cbor::parse(&huge_indef).unwrap();
-    let hdet = cbor::to_bytes(&hdoc.tape, Some(&hdoc.facts), true).unwrap();
+    let hdoc = cbor::parse(&huge_indef, stury::formats::cbor::CborOptions::default()).unwrap();
+    let hdet = cbor::to_bytes(
+        &hdoc.tape,
+        Some(&hdoc.facts),
+        stury::formats::cbor::CborWriteOptions {
+            deterministic: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
     assert_eq!(hdet, hex("c4 82 21 c2 49 01 00 00 00 00 00 00 00 00"));
 }
 
@@ -2151,8 +2332,8 @@ fn detect_peek_reader_refills_after_partial_read_and_empty_read() {
 #[test]
 fn msgpack_sort_keys_matches_utf8_order_and_external() {
     let raw = hex("82 a1 62 01 a2 61 61 02"); // {"b":1,"aa":2}
-    let doc = msgpack::parse(&raw).unwrap();
-    let sorted = msgpack::to_bytes_with_options(
+    let doc = msgpack::parse(&raw, stury::formats::msgpack::MsgPackOptions::default()).unwrap();
+    let sorted = msgpack::to_bytes(
         &doc.tape,
         Some(&doc.facts),
         MsgPackWriteOptions {
@@ -2198,13 +2379,16 @@ fn arrow_compression_rejects_corrupt_zstd_lz4_bombs_dictid_trailing() {
     );
 
     // 1. Corrupt Zstd buffer claiming 256 MiB uncompressed fails fast without OOM.
-    let zstd_base = write_arrow_stream(
+    let zstd_base = stury::formats::arrow::write_arrow(
         &["x"],
         &[LogicalType::Int64],
         std::slice::from_ref(&batch),
-        ArrowWriteOptions {
-            compression: ArrowCompression::Zstd,
-            ..ArrowWriteOptions::default()
+        stury::formats::arrow::ArrowWriteOptions {
+            format: stury::formats::arrow::ArrowFormat::Stream,
+            ..(ArrowWriteOptions {
+                compression: ArrowCompression::Zstd,
+                ..ArrowWriteOptions::default()
+            })
         },
     )
     .unwrap();
@@ -2215,13 +2399,16 @@ fn arrow_compression_rejects_corrupt_zstd_lz4_bombs_dictid_trailing() {
     ));
 
     // 2. LZ4 bad magic (must NOT fall back to raw LZ4!), DictID flag, and trailing bytes.
-    let lz4_base = write_arrow_stream(
+    let lz4_base = stury::formats::arrow::write_arrow(
         &["x"],
         &[LogicalType::Int64],
         std::slice::from_ref(&batch),
-        ArrowWriteOptions {
-            compression: ArrowCompression::Lz4Frame,
-            ..ArrowWriteOptions::default()
+        stury::formats::arrow::ArrowWriteOptions {
+            format: stury::formats::arrow::ArrowFormat::Stream,
+            ..(ArrowWriteOptions {
+                compression: ArrowCompression::Lz4Frame,
+                ..ArrowWriteOptions::default()
+            })
         },
     )
     .unwrap();
@@ -2258,8 +2445,19 @@ fn arrow_compression_rejects_corrupt_zstd_lz4_bombs_dictid_trailing() {
 fn binary_and_detect_edge_cases() {
     // CBOR NodeKind::Number (-9223372036854775809) without facts emits exact MT 1 (no float loss).
     let raw_neg = hex("3b 80 00 00 00 00 00 00 00");
-    let doc_neg = cbor::parse(&raw_neg).unwrap();
-    assert_eq!(cbor::to_bytes(&doc_neg.tape, None, false).unwrap(), raw_neg);
+    let doc_neg = cbor::parse(&raw_neg, stury::formats::cbor::CborOptions::default()).unwrap();
+    assert_eq!(
+        cbor::to_bytes(
+            &doc_neg.tape,
+            None,
+            stury::formats::cbor::CborWriteOptions {
+                deterministic: false,
+                ..Default::default()
+            }
+        )
+        .unwrap(),
+        raw_neg
+    );
     // ScalarValue::Int128 in u64 range emits MT 0 even when !deterministic.
     let mut w = CborWriter::new(CborWriteOptions::default());
     let mut out = Vec::new();
@@ -2272,7 +2470,7 @@ fn binary_and_detect_edge_cases() {
     let mut t24_deep = vec![0xD8, 0x18, 0x40 | deep_inner.len() as u8];
     t24_deep.extend_from_slice(&deep_inner);
     assert!(matches!(
-        cbor::parse_with_options(
+        cbor::parse(
             &t24_deep,
             CborOptions {
                 max_depth: 4,
@@ -2290,7 +2488,10 @@ fn binary_and_detect_edge_cases() {
         let mut buf = vec![0xC0, 0x60 | bad_ts.len() as u8];
         buf.extend_from_slice(bad_ts);
         assert!(
-            matches!(cbor::parse(&buf), Err(CborError::InvalidTagContent(_, _))),
+            matches!(
+                cbor::parse(&buf, stury::formats::cbor::CborOptions::default()),
+                Err(CborError::InvalidTagContent(_, _))
+            ),
             "expected Tag 0 rejection for {:?}",
             String::from_utf8_lossy(bad_ts)
         );
@@ -2298,17 +2499,14 @@ fn binary_and_detect_edge_cases() {
     // Valid UTC 23:59:60 expressed in +01:00 offset (00:59:60+01:00) must pass.
     let mut good_leap = vec![0xC0, 0x78, 25];
     good_leap.extend_from_slice(b"2017-01-01T00:59:60+01:00");
-    assert!(cbor::parse(&good_leap).is_ok());
+    assert!(cbor::parse(&good_leap, stury::formats::cbor::CborOptions::default()).is_ok());
 
     // detect.rs XML leading comment, UTF-16 surrogate pair, binary FF FE, deflated XLSX.
     assert_eq!(
         sniff_bytes(b"<!-- header comment -->\n<root><a/></root>").format,
         Some(FormatId::Xml)
     );
-    let mut u16_emoji = vec![0xFF, 0xFE];
-    for unit in "{\"e\":\"😀\"}".encode_utf16() {
-        u16_emoji.extend_from_slice(&unit.to_le_bytes());
-    }
+    let u16_emoji = encode_utf16("{\"e\":\"😀\"}", false, true);
     let re = sniff_bytes(&u16_emoji);
     assert_eq!(
         (re.format, re.encoding),
@@ -2375,13 +2573,16 @@ fn detect_deep_binary_and_arrow_zstd_shared_dict_guards() {
         4,
         0,
     );
-    let mut stream = write_arrow_stream(
+    let mut stream = stury::formats::arrow::write_arrow(
         &["x"],
         &[LogicalType::Int64],
         std::slice::from_ref(&batch),
-        ArrowWriteOptions {
-            compression: ArrowCompression::Zstd,
-            ..ArrowWriteOptions::default()
+        stury::formats::arrow::ArrowWriteOptions {
+            format: stury::formats::arrow::ArrowFormat::Stream,
+            ..(ArrowWriteOptions {
+                compression: ArrowCompression::Zstd,
+                ..ArrowWriteOptions::default()
+            })
         },
     )
     .unwrap();
@@ -2407,8 +2608,8 @@ fn detect_deep_binary_and_arrow_zstd_shared_dict_guards() {
     let shared_dict_schema = ArrowSchema {
         big_endian: false,
         fields: vec![
-            arrow_dict_field("c1", ArrowType::Utf8, 1, 32, true),
-            arrow_dict_field("c2", ArrowType::Utf8, 1, 32, true),
+            arrow_dict_field("c1", ArrowType::Utf8View, 1, 32, true),
+            arrow_dict_field("c2", ArrowType::Utf8View, 1, 32, true),
         ],
     };
     let conflict_batch = VectorBatch::dense(
@@ -2523,21 +2724,39 @@ fn cbor_and_msgpack_parse_stream_each_parity_and_errors() {
         &cbor_seq,
         0x1C,
         &[true, false, false, false, true],
-        |b, cb| cbor::parse_stream_each(b, cb),
+        |b, cb| cbor::parse_stream_each(b, stury::formats::cbor::CborOptions::default(), cb),
         |b| {
-            Ok(cbor::parse_stream(b)?
-                .iter()
-                .map(|d| {
-                    cbor::to_bytes(&d.tape, (!d.facts.is_empty()).then_some(&d.facts), false)
+            Ok(
+                cbor::parse_stream(b, stury::formats::cbor::CborOptions::default())?
+                    .iter()
+                    .map(|d| {
+                        cbor::to_bytes(
+                            &d.tape,
+                            (!d.facts.is_empty()).then_some(&d.facts),
+                            stury::formats::cbor::CborWriteOptions {
+                                deterministic: false,
+                                ..Default::default()
+                            },
+                        )
                         .unwrap()
-                })
-                .collect())
+                    })
+                    .collect(),
+            )
         },
-        |t, f| cbor::to_bytes(t, f, false),
-        |b, cb| cbor::parse_stream_each(b, cb),
+        |t, f| {
+            cbor::to_bytes(
+                t,
+                f,
+                stury::formats::cbor::CborWriteOptions {
+                    deterministic: false,
+                    ..Default::default()
+                },
+            )
+        },
+        |b, cb| cbor::parse_stream_each(b, stury::formats::cbor::CborOptions::default(), cb),
     );
     let mut count = 0usize;
-    let err = cbor::parse_stream_each_with_options::<CborError>(
+    let err = cbor::parse_stream_each::<CborError>(
         &hex("01 81 81 81 00"),
         CborOptions {
             max_depth: 2,
@@ -2570,22 +2789,39 @@ fn cbor_and_msgpack_parse_stream_each_parity_and_errors() {
         &mp_seq,
         0xC1,
         &[true, false, false, false, true],
-        |b, cb| msgpack::parse_stream_each(b, cb),
-        |b| {
-            Ok(msgpack::parse_stream(b)?
-                .iter()
-                .map(|d| {
-                    msgpack::to_bytes(&d.tape, (!d.facts.is_empty()).then_some(&d.facts)).unwrap()
-                })
-                .collect())
+        |b, cb| {
+            msgpack::parse_stream_each(b, stury::formats::msgpack::MsgPackOptions::default(), cb)
         },
-        msgpack::to_bytes,
-        |b, cb| msgpack::parse_stream_each(b, cb),
+        |b| {
+            Ok(
+                msgpack::parse_stream(b, stury::formats::msgpack::MsgPackOptions::default())?
+                    .iter()
+                    .map(|d| {
+                        msgpack::to_bytes(
+                            &d.tape,
+                            (!d.facts.is_empty()).then_some(&d.facts),
+                            stury::formats::msgpack::MsgPackWriteOptions::default(),
+                        )
+                        .unwrap()
+                    })
+                    .collect(),
+            )
+        },
+        |t, f| {
+            msgpack::to_bytes(
+                t,
+                f,
+                stury::formats::msgpack::MsgPackWriteOptions::default(),
+            )
+        },
+        |b, cb| {
+            msgpack::parse_stream_each(b, stury::formats::msgpack::MsgPackOptions::default(), cb)
+        },
     );
     assert!(matches!(mp_err, MsgPackError::ReservedByte(_)));
 
     let mut count = 0usize;
-    let err = msgpack::parse_stream_each_with_options::<MsgPackError>(
+    let err = msgpack::parse_stream_each::<MsgPackError>(
         &[0x01, 0x91, 0x91, 0x91, 0x00],
         MsgPackOptions {
             max_depth: 2,
@@ -2606,13 +2842,16 @@ fn arrow_ipc_security_caps_and_non_aliasing_guards() {
     // 1. Cumulative materialized bytes across columns enforce `max_buffer_bytes` per batch.
     let n = 1024usize;
     let batch = OwnedBatch::dense((0..4).map(|_| col_i64(vec![7i64; n])).collect(), n, 0);
-    let stream = write_arrow_stream(
+    let stream = stury::formats::arrow::write_arrow(
         &["c0", "c1", "c2", "c3"],
         &[const { LogicalType::Int64 }; 4],
         &[batch],
-        ArrowWriteOptions {
-            compression: ArrowCompression::Lz4Frame,
-            ..Default::default()
+        stury::formats::arrow::ArrowWriteOptions {
+            format: stury::formats::arrow::ArrowFormat::Stream,
+            ..(ArrowWriteOptions {
+                compression: ArrowCompression::Lz4Frame,
+                ..Default::default()
+            })
         },
     )
     .unwrap();
@@ -2625,14 +2864,17 @@ fn arrow_ipc_security_caps_and_non_aliasing_guards() {
     // 2. Shared dict_id with conflicting data_type across two fields is rejected.
     let dict_str_col = col_dict_u32(vec![0], Arc::new(col_utf8(&["hi"])));
     let dict_i32_col = col_dict_u32(vec![0], Arc::new(col_i32(vec![42])));
-    let mut mixed_dict_stream = write_arrow_stream(
+    let mut mixed_dict_stream = stury::formats::arrow::write_arrow(
         &["a", "b"],
         &[
             dict_str_col.logical_type.clone(),
             dict_i32_col.logical_type.clone(),
         ],
         &[OwnedBatch::dense(vec![dict_str_col, dict_i32_col], 1, 0)],
-        ArrowWriteOptions::default(),
+        stury::formats::arrow::ArrowWriteOptions {
+            format: stury::formats::arrow::ArrowFormat::Stream,
+            ..(ArrowWriteOptions::default())
+        },
     )
     .unwrap();
     // Mutate the second field's DictionaryEncoding.id from 1i64 to 0i64 inside the Schema message
@@ -2666,17 +2908,22 @@ fn arrow_ipc_security_caps_and_non_aliasing_guards() {
             LogicalType::Utf8,
             ColumnData::StringView {
                 views: all_views.clone(),
-                buffers: BufferBackingList::One(BufferBacking::from_vec(all_slab.clone())),
+                buffers: BufferBackingList::One(
+                    BufferBacking::from_vec(all_slab.clone(), None).unwrap(),
+                ),
             },
         ));
         let col = col_dict_u32((0..64u32).collect(), dvals);
         dict_batches.push(OwnedBatch::dense(vec![col], 64, b as u64));
     }
-    let dict_stream = write_arrow_stream(
+    let dict_stream = stury::formats::arrow::write_arrow(
         &["s"],
         &dict_schema,
         &dict_batches,
-        ArrowWriteOptions::default(),
+        stury::formats::arrow::ArrowWriteOptions {
+            format: stury::formats::arrow::ArrowFormat::Stream,
+            ..(ArrowWriteOptions::default())
+        },
     )
     .unwrap();
     assert!(matches!(
@@ -2693,21 +2940,21 @@ fn arrow_ipc_security_caps_and_non_aliasing_guards() {
             LogicalType::Utf8,
             ColumnData::StringView {
                 views: vec![sv; view_rows],
-                buffers: BufferBackingList::One(BufferBacking::from_vec(
-                    big_str.as_bytes().to_vec(),
-                )),
+                buffers: BufferBackingList::One(
+                    BufferBacking::from_vec(big_str.as_bytes().to_vec(), None).unwrap(),
+                ),
             },
         )],
         view_rows,
         0,
     );
-    let view_stream = write_arrow_stream(
+    let view_stream = stury::formats::arrow::write_arrow(
         &["v"],
         &[LogicalType::Utf8],
         &[view_batch],
-        ArrowWriteOptions {
-            use_string_view: true,
-            ..Default::default()
+        stury::formats::arrow::ArrowWriteOptions {
+            format: stury::formats::arrow::ArrowFormat::Stream,
+            ..(ArrowWriteOptions::default())
         },
     )
     .unwrap();
@@ -2718,11 +2965,14 @@ fn arrow_ipc_security_caps_and_non_aliasing_guards() {
 
     // 5. Overlapping Footer::batches blocks in an Arrow IPC File are rejected.
     let b1 = OwnedBatch::dense(vec![col_i32(vec![1, 2])], 2, 0);
-    let mut file_bytes = write_arrow_file(
+    let mut file_bytes = stury::formats::arrow::write_arrow(
         &["x"],
         &[LogicalType::Int32],
         &[b1.clone(), b1],
-        ArrowWriteOptions::default(),
+        stury::formats::arrow::ArrowWriteOptions {
+            format: stury::formats::arrow::ArrowFormat::File,
+            ..(ArrowWriteOptions::default())
+        },
     )
     .unwrap();
     // Corrupt the second IpcBlock in the Footer to duplicate the first IpcBlock's exact 24 bytes.
@@ -2753,7 +3003,7 @@ fn arrow_ipc_security_caps_and_non_aliasing_guards() {
 #[test]
 fn cbor_and_msgpack_parse_stream_enforces_cumulative_budget_without_amplification() {
     let tiny_items = vec![0x00u8; 50_000];
-    let cbor_err = cbor::parse_stream_with_options(
+    let cbor_err = cbor::parse_stream(
         &tiny_items,
         CborOptions {
             max_bytes: 512 * 1024,
@@ -2763,7 +3013,7 @@ fn cbor_and_msgpack_parse_stream_enforces_cumulative_budget_without_amplificatio
     .unwrap_err();
     assert!(matches!(cbor_err, CborError::LimitExceeded(_)));
 
-    let mp_err = msgpack::parse_stream_with_options(
+    let mp_err = msgpack::parse_stream(
         &tiny_items,
         MsgPackOptions {
             max_bytes: 512 * 1024,
@@ -2775,8 +3025,9 @@ fn cbor_and_msgpack_parse_stream_enforces_cumulative_budget_without_amplificatio
 
     // Small stream parses cleanly with exact 1-node tapes.
     let small = vec![0x00u8; 64];
-    let cdocs = cbor::parse_stream(&small).unwrap();
-    let mdocs = msgpack::parse_stream(&small).unwrap();
+    let cdocs = cbor::parse_stream(&small, stury::formats::cbor::CborOptions::default()).unwrap();
+    let mdocs =
+        msgpack::parse_stream(&small, stury::formats::msgpack::MsgPackOptions::default()).unwrap();
     assert_eq!(cdocs.len(), 64);
     assert_eq!(mdocs.len(), 64);
     assert!(cdocs.iter().all(|d| d.tape.nodes().len() == 1));
@@ -2954,9 +3205,9 @@ fn arrow_utf8_view_aliased_variadic_buffers_validate_once() {
     let small_str = "0123456789abcdef"; // 16 bytes outline string
     let k = 2_000usize;
     let mut buffers = BufferBackingList::new();
-    let _ = buffers.push(BufferBacking::from_vec(big_str.as_bytes().to_vec()));
+    let _ = buffers.push(BufferBacking::from_vec(big_str.as_bytes().to_vec(), None).unwrap());
     for _ in 1..k {
-        let _ = buffers.push(BufferBacking::from_vec(small_str.as_bytes().to_vec()));
+        let _ = buffers.push(BufferBacking::from_vec(small_str.as_bytes().to_vec(), None).unwrap());
     }
     let mut views = Vec::with_capacity(k);
     views.push(StringView::try_new_outline(big_str.as_bytes(), 0, 0).unwrap());
@@ -2971,13 +3222,13 @@ fn arrow_utf8_view_aliased_variadic_buffers_validate_once() {
         k,
         0,
     );
-    let mut stream = write_arrow_stream(
+    let mut stream = stury::formats::arrow::write_arrow(
         &["v"],
         &[LogicalType::Utf8],
         &[batch],
-        ArrowWriteOptions {
-            use_string_view: true,
-            ..Default::default()
+        stury::formats::arrow::ArrowWriteOptions {
+            format: stury::formats::arrow::ArrowFormat::Stream,
+            ..(ArrowWriteOptions::default())
         },
     )
     .unwrap();
@@ -3073,13 +3324,21 @@ fn arrow_utf8_view_aliased_variadic_buffers_validate_once() {
 fn xml_and_html_tapes_project_into_cbor_and_msgpack_matching_json() {
     use stury::formats::html::parse_html;
     use stury::formats::json::write::JsonWriter;
-    use stury::formats::xml::parse_xml_to_tape;
+    use stury::formats::xml::parse_xml_tape;
     use stury::model::format::FormatId;
     use stury::model::write::FormatWriter;
 
-    let (xml_tape, _) =
-        parse_xml_to_tape(br#"<root id="1"><item>a</item><item>b</item></root>"#).unwrap();
-    let (html_tape, _) = parse_html(b"<!DOCTYPE html><p class=\"hi\">hello</p>").unwrap();
+    let (xml_tape, _) = parse_xml_tape(
+        br#"<root id="1"><item>a</item><item>b</item></root>"#,
+        &stury::formats::xml::XmlReadOptions::default(),
+    )
+    .unwrap();
+    let html_doc = parse_html(
+        b"<!DOCTYPE html><p class=\"hi\">hello</p>",
+        &stury::formats::html::HtmlParseOptions::default(),
+    )
+    .unwrap();
+    let html_tape = html_doc.tape;
 
     for tape in [&xml_tape, &html_tape] {
         let mut expected_json = Vec::new();
@@ -3092,7 +3351,8 @@ fn xml_and_html_tapes_project_into_cbor_and_msgpack_matching_json() {
         cw.write_tree(tape, None, &mut cbor_bytes).unwrap();
         cw.finish(&mut cbor_bytes).unwrap();
         assert_ne!(cbor_bytes, [0xF6], "CBOR must not emit silent null");
-        let cbor_rt = cbor::parse(&cbor_bytes).unwrap();
+        let cbor_rt =
+            cbor::parse(&cbor_bytes, stury::formats::cbor::CborOptions::default()).unwrap();
         let mut cbor_json = Vec::new();
         let mut jw2 = JsonWriter::new(FormatId::Json, crate::common::compact_write_opts()).unwrap();
         jw2.write_tree(&cbor_rt.tape, None, &mut cbor_json).unwrap();
@@ -3104,7 +3364,11 @@ fn xml_and_html_tapes_project_into_cbor_and_msgpack_matching_json() {
         mw.write_tree(tape, None, &mut mp_bytes).unwrap();
         mw.finish(&mut mp_bytes).unwrap();
         assert_ne!(mp_bytes, [0xC0], "MsgPack must not emit silent null");
-        let mp_rt = msgpack::parse(&mp_bytes).unwrap();
+        let mp_rt = msgpack::parse(
+            &mp_bytes,
+            stury::formats::msgpack::MsgPackOptions::default(),
+        )
+        .unwrap();
         let mut mp_json = Vec::new();
         let mut jw3 = JsonWriter::new(FormatId::Json, crate::common::compact_write_opts()).unwrap();
         jw3.write_tree(&mp_rt.tape, None, &mut mp_json).unwrap();
@@ -3189,11 +3453,14 @@ fn arrow_scattered_projection_avoids_unprojected_reads_and_late_materializes_pre
     };
     let input_batches = vec![make_batch(0), make_batch(1), make_batch(2)];
     let file_bytes: Arc<[u8]> = Arc::from(
-        write_arrow_file(
+        stury::formats::arrow::write_arrow(
             &names,
             &ltypes,
             &input_batches,
-            ArrowWriteOptions::default(),
+            stury::formats::arrow::ArrowWriteOptions {
+                format: stury::formats::arrow::ArrowFormat::File,
+                ..(ArrowWriteOptions::default())
+            },
         )
         .unwrap(),
     );
@@ -3288,14 +3555,16 @@ fn arrow_scattered_projection_avoids_unprojected_reads_and_late_materializes_pre
 
     // 3. Late materialization over Utf8View + LZ4 compression.
     let view_bytes: Arc<[u8]> = Arc::from(
-        write_arrow_file(
+        stury::formats::arrow::write_arrow(
             &names,
             &ltypes,
             &input_batches,
-            ArrowWriteOptions {
-                use_string_view: true,
-                compression: ArrowCompression::Lz4Frame,
-                ..ArrowWriteOptions::default()
+            stury::formats::arrow::ArrowWriteOptions {
+                format: stury::formats::arrow::ArrowFormat::File,
+                ..(ArrowWriteOptions {
+                    compression: ArrowCompression::Lz4Frame,
+                    ..ArrowWriteOptions::default()
+                })
             },
         )
         .unwrap(),
@@ -3379,10 +3648,17 @@ fn cbor_zero_tape_stream_and_parallel_transcode_parity_and_dos() {
         let mut cw = CborWriter::new(wopts);
         let mut sink = CborEncodeSink::new(&[], wopts);
         for line in ndjson.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
-            let tape = stury::formats::json::build(line).unwrap();
+            let tape =
+                stury::formats::json::build(line, stury::formats::json::ParseOptions::default())
+                    .unwrap();
             cw.write_tree(&tape, None, &mut ref_cbor).unwrap();
             sink.reset_for_next(line);
-            stury::formats::json::parse(line, &mut sink).unwrap();
+            stury::formats::json::parse(
+                line,
+                &mut sink,
+                stury::formats::json::ParseOptions::default(),
+            )
+            .unwrap();
         }
         cw.finish(&mut ref_cbor).unwrap();
         assert_eq!(
@@ -3396,7 +3672,7 @@ fn cbor_zero_tape_stream_and_parallel_transcode_parity_and_dos() {
         };
         assert_zero_tape_ndjson_parity::<CborError>(
             &ref_cbor,
-            |b, cb| cbor::parse_stream_each(b, cb),
+            |b, cb| cbor::parse_stream_each(b, stury::formats::cbor::CborOptions::default(), cb),
             |b, out| cbor::cbor_to_ndjson_stream(b, CborOptions::default(), out),
             Some(&par_fn),
         );
@@ -3418,7 +3694,7 @@ fn cbor_zero_tape_stream_and_parallel_transcode_parity_and_dos() {
     }
     assert_zero_tape_ndjson_parity::<CborError>(
         &special,
-        |b, cb| cbor::parse_stream_each(b, cb),
+        |b, cb| cbor::parse_stream_each(b, stury::formats::cbor::CborOptions::default(), cb),
         |b, out| cbor::cbor_to_ndjson_stream(b, CborOptions::default(), out),
         None,
     );
@@ -3437,7 +3713,11 @@ fn cbor_zero_tape_stream_and_parallel_transcode_parity_and_dos() {
             ..CborWriteOptions::default()
         },
     );
-    let _ = stury::formats::json::parse(dup, &mut dup_sink);
+    let _ = stury::formats::json::parse(
+        dup,
+        &mut dup_sink,
+        stury::formats::json::ParseOptions::default(),
+    );
     assert!(matches!(
         dup_sink.finish(),
         Err(CborError::DuplicateCanonicalKey)
@@ -3449,7 +3729,11 @@ fn cbor_zero_tape_stream_and_parallel_transcode_parity_and_dos() {
             ..CborWriteOptions::default()
         },
     );
-    let _ = stury::formats::json::parse(b"[[[1]]]", &mut shallow_sink);
+    let _ = stury::formats::json::parse(
+        b"[[[1]]]",
+        &mut shallow_sink,
+        stury::formats::json::ParseOptions::default(),
+    );
     assert!(matches!(
         shallow_sink.finish(),
         Err(CborError::DepthExceeded(_))
@@ -3496,10 +3780,17 @@ fn msgpack_zero_tape_stream_and_parallel_transcode_parity_and_dos() {
         let mut mw = MsgPackWriter::new(wopts);
         let mut sink = MsgPackEncodeSink::new(&[], wopts);
         for line in ndjson.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
-            let tape = stury::formats::json::build(line).unwrap();
+            let tape =
+                stury::formats::json::build(line, stury::formats::json::ParseOptions::default())
+                    .unwrap();
             mw.write_tree(&tape, None, &mut ref_mp).unwrap();
             sink.reset_for_next(line);
-            stury::formats::json::parse(line, &mut sink).unwrap();
+            stury::formats::json::parse(
+                line,
+                &mut sink,
+                stury::formats::json::ParseOptions::default(),
+            )
+            .unwrap();
         }
         mw.finish(&mut ref_mp).unwrap();
         assert_eq!(
@@ -3519,7 +3810,13 @@ fn msgpack_zero_tape_stream_and_parallel_transcode_parity_and_dos() {
         };
         assert_zero_tape_ndjson_parity::<MsgPackError>(
             &ref_mp,
-            |b, cb| msgpack::parse_stream_each(b, cb),
+            |b, cb| {
+                msgpack::parse_stream_each(
+                    b,
+                    stury::formats::msgpack::MsgPackOptions::default(),
+                    cb,
+                )
+            },
             |b, out| msgpack::msgpack_to_ndjson_stream(b, MsgPackOptions::default(), out),
             Some(&par_fn),
         );
@@ -3538,7 +3835,9 @@ fn msgpack_zero_tape_stream_and_parallel_transcode_parity_and_dos() {
     }
     assert_zero_tape_ndjson_parity::<MsgPackError>(
         &special,
-        |b, cb| msgpack::parse_stream_each(b, cb),
+        |b, cb| {
+            msgpack::parse_stream_each(b, stury::formats::msgpack::MsgPackOptions::default(), cb)
+        },
         |b, out| msgpack::msgpack_to_ndjson_stream(b, MsgPackOptions::default(), out),
         None,
     );
@@ -3560,7 +3859,11 @@ fn msgpack_zero_tape_stream_and_parallel_transcode_parity_and_dos() {
             ..MsgPackWriteOptions::default()
         },
     );
-    let _ = stury::formats::json::parse(b"[[[1]]]", &mut shallow_sink);
+    let _ = stury::formats::json::parse(
+        b"[[[1]]]",
+        &mut shallow_sink,
+        stury::formats::json::ParseOptions::default(),
+    );
     assert!(matches!(
         shallow_sink.finish(),
         Err(MsgPackError::DepthExceeded(_))
@@ -3583,7 +3886,9 @@ fn msgpack_zero_tape_stream_and_parallel_transcode_parity_and_dos() {
 fn cbor_rfc8949_appendix_a_full_82_vectors() {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/cbor/appendix_a.json");
     let raw_json = std::fs::read(&fixture).expect("read tests/fixtures/cbor/appendix_a.json");
-    let tape = stury::formats::json::build(&raw_json).expect("parse appendix_a.json");
+    let tape =
+        stury::formats::json::build(&raw_json, stury::formats::json::ParseOptions::default())
+            .expect("parse appendix_a.json");
     let root = tape.to_scalar(0);
     let ScalarValue::List(entries) = root else {
         panic!("appendix_a.json must be a JSON array");
@@ -3613,37 +3918,56 @@ fn cbor_rfc8949_appendix_a_full_82_vectors() {
         // is a known RFC 7049 erratum in `appendix_a.json` and is NOT well-formed CBOR in RFC 8949.
         if hex_str == "f818" {
             assert!(
-                cbor::validate(&raw).is_err() && cbor::parse(&raw).is_err(),
+                cbor::validate(&raw, stury::formats::cbor::CborOptions::default()).is_err()
+                    && cbor::parse(&raw, stury::formats::cbor::CborOptions::default()).is_err(),
                 "RFC 8949 Appendix F requires rejecting non-well-formed two-byte simple(24) (f818)"
             );
             passed += 1;
             continue;
         }
 
-        cbor::validate(&raw).unwrap_or_else(|e| {
+        cbor::validate(&raw, stury::formats::cbor::CborOptions::default()).unwrap_or_else(|e| {
             panic!("RFC 8949 Appendix A vector #{idx} ({hex_str}) validate failed: {e}")
         });
-        let doc = cbor::parse(&raw).unwrap_or_else(|e| {
-            panic!("RFC 8949 Appendix A vector #{idx} ({hex_str}) parse failed: {e}")
-        });
+        let doc =
+            cbor::parse(&raw, stury::formats::cbor::CborOptions::default()).unwrap_or_else(|e| {
+                panic!("RFC 8949 Appendix A vector #{idx} ({hex_str}) parse failed: {e}")
+            });
         assert!(
             !doc.tape.nodes().is_empty(),
             "vector #{idx} ({hex_str}) produced empty tape"
         );
 
         // Deterministic re-encoding must always succeed and re-parse cleanly.
-        let re = cbor::to_bytes(&doc.tape, Some(&doc.facts), true).unwrap_or_else(|e| {
+        let re = cbor::to_bytes(
+            &doc.tape,
+            Some(&doc.facts),
+            stury::formats::cbor::CborWriteOptions {
+                deterministic: true,
+                ..Default::default()
+            },
+        )
+        .unwrap_or_else(|e| {
             panic!("RFC 8949 Appendix A vector #{idx} ({hex_str}) to_bytes failed: {e}")
         });
-        cbor::validate(&re).unwrap_or_else(|e| {
+        cbor::validate(&re, stury::formats::cbor::CborOptions::default()).unwrap_or_else(|e| {
             panic!("RFC 8949 Appendix A vector #{idx} ({hex_str}) re-encoded validate failed: {e}")
         });
-        let doc2 = cbor::parse(&re).unwrap_or_else(|e| {
-            panic!("RFC 8949 Appendix A vector #{idx} ({hex_str}) re-encoded parse failed: {e}")
-        });
+        let doc2 =
+            cbor::parse(&re, stury::formats::cbor::CborOptions::default()).unwrap_or_else(|e| {
+                panic!("RFC 8949 Appendix A vector #{idx} ({hex_str}) re-encoded parse failed: {e}")
+            });
 
         // Verify deterministic re-encode stability: re-encoding twice must be byte-identical.
-        let re2 = cbor::to_bytes(&doc2.tape, Some(&doc2.facts), true).unwrap();
+        let re2 = cbor::to_bytes(
+            &doc2.tape,
+            Some(&doc2.facts),
+            stury::formats::cbor::CborWriteOptions {
+                deterministic: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
         assert_eq!(
             re, re2,
             "vector #{idx} ({hex_str}) deterministic encoding not idempotent"
@@ -3665,7 +3989,10 @@ fn cbor_rfc8949_appendix_a_full_82_vectors() {
             if jw
                 .write_tree(&doc.tape, Some(&doc.facts), &mut jout)
                 .is_ok()
-                && let Ok(jtape) = stury::formats::json::build(&jout)
+                && let Ok(jtape) = stury::formats::json::build(
+                    &jout,
+                    stury::formats::json::ParseOptions::default(),
+                )
             {
                 let actual = jtape.to_scalar(0);
                 // Compare scalars when both are plain JSON numbers/strings/bools/null/arrays/objects

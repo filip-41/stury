@@ -129,7 +129,7 @@ const MONTH_NAMES: [&[u8; 3]; 12] = [
 
 /// Validates the Apache CLF timestamp body `dd/Mon/yyyy:hh:mm:ss ±zzzz`.
 #[must_use]
-pub fn is_clf_timestamp(s: &[u8]) -> bool {
+fn is_clf_timestamp(s: &[u8]) -> bool {
     if s.len() != 26 {
         return false;
     }

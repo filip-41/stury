@@ -14,79 +14,6 @@ mod ods;
 mod write;
 mod xlsx;
 
-/// Streaming ZIP / ZIP64 archive reader and writer backed by [`crate::io::zip`].
-#[doc(hidden)]
-pub mod zip {
-    use alloc::vec::Vec;
-
-    pub use crate::io::zip::{METHOD_STORE, ZipEntry, crc32_ieee};
-
-    use super::{SheetError, SheetLimits};
-
-    /// Validated zero-copy ZIP / ZIP64 archive reader with spreadsheet error mapping.
-    pub struct ZipArchive<'a>(pub(crate) crate::io::zip::ZipArchive<'a>);
-    impl<'a> core::ops::Deref for ZipArchive<'a> {
-        type Target = crate::io::zip::ZipArchive<'a>;
-        #[inline]
-        fn deref(&self) -> &Self::Target {
-            &self.0
-        }
-    }
-    impl<'a> ZipArchive<'a> {
-        /// Opens and validates a ZIP or ZIP64 archive in `src` under `limits`.
-        pub fn open(src: &'a [u8], limits: &SheetLimits) -> Result<Self, SheetError> {
-            Ok(Self(crate::io::zip::ZipArchive::open(
-                src,
-                limits.zip_limits(),
-            )?))
-        }
-        /// Reads, decompresses, and CRC-32-verifies `entry` under the archive budget.
-        pub fn read_entry(&self, entry: &ZipEntry) -> Result<Vec<u8>, SheetError> {
-            Ok(self.0.read_entry(entry)?)
-        }
-        /// Reads an entry by path name, returning `Ok(None)` if absent.
-        pub fn read_entry_by_name(&self, name: &str) -> Result<Option<Vec<u8>>, SheetError> {
-            Ok(self.0.read_entry_by_name(name)?)
-        }
-    }
-
-    /// Streaming ZIP / ZIP64 archive writer with spreadsheet error mapping.
-    #[derive(Default)]
-    pub struct ZipWriter(crate::io::zip::ZipWriter);
-    impl ZipWriter {
-        /// Creates a new empty [`ZipWriter`].
-        #[must_use]
-        pub fn new() -> Self {
-            Self::default()
-        }
-        /// Creates a new [`ZipWriter`] with pre-allocated output capacity.
-        #[must_use]
-        pub fn with_capacity(cap: usize) -> Self {
-            Self(crate::io::zip::ZipWriter::with_capacity(cap))
-        }
-        /// Appends an uncompressed (`STORED`) entry.
-        pub fn add_stored(&mut self, name: &str, data: &[u8]) -> Result<(), SheetError> {
-            Ok(self.0.add_stored(name, data)?)
-        }
-        /// Appends a raw-DEFLATE compressed entry.
-        pub fn add_deflated(&mut self, name: &str, data: &[u8]) -> Result<(), SheetError> {
-            Ok(self.0.add_deflated(name, data)?)
-        }
-        /// Copies an untouched entry from `archive` byte-for-byte.
-        pub fn copy_raw_entry(
-            &mut self,
-            archive: &ZipArchive<'_>,
-            e: &ZipEntry,
-        ) -> Result<(), SheetError> {
-            Ok(self.0.copy_raw_entry(&archive.0, e)?)
-        }
-        /// Finalizes the ZIP archive and returns the finished bytes.
-        pub fn finish(self) -> Result<Vec<u8>, SheetError> {
-            Ok(self.0.finish()?)
-        }
-    }
-}
-
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -111,7 +38,7 @@ use crate::model::{
     TreeTape,
 };
 
-use dates::{format_date32_iso, format_timestamp_us_iso};
+use crate::model::datetime::{format_date32_iso, format_timestamp_us_iso};
 use formula::recalculate_workbook;
 use ods::{open_ods_content, parse_ods_content_xml, read_ods_batches_bytes_checked};
 use xlsx::{parse_workbook_meta, read_xlsx_single_sheet, read_xlsx_workbook};
@@ -120,10 +47,8 @@ pub use formula::{BinaryOp, CellRef, Expr, UnaryOp, eval_expr, parse_formula};
 #[cfg(feature = "__columnar")]
 pub use write::parse_cell_edits_scalars;
 pub use write::{
-    CellEdit, PatchOptions, SheetBatchWriter, SheetTarget, SheetWriteOptions, XlsxWriteOptions,
-    patch_ods, patch_workbook, patch_xlsx, patch_xlsx_with_strip_signatures, write_ods_batches,
-    write_ods_batches_with_options, write_ods_workbook, write_xlsx_batches,
-    write_xlsx_batches_with_options, write_xlsx_workbook, write_xlsx_workbook_with_options,
+    CellEdit, PatchOptions, SheetBatchWriter, SheetTarget, SheetWriteOptions, patch_ods,
+    patch_workbook, patch_xlsx, write_ods_workbook, write_sheet_batches, write_xlsx_workbook,
 };
 
 /// Default cumulative decompression budget (`256 MiB`).
@@ -142,6 +67,8 @@ const DEFAULT_MAX_REPEAT_CELLS: usize = 65_536;
 const DEFAULT_MAX_FORMULA_DEPTH: usize = 64;
 /// Default maximum dense cells materialized during batch / tree-tape projection (`16_777_216`).
 const DEFAULT_MAX_DENSE_CELLS: usize = 16_777_216;
+/// Estimated per-cell `BTreeMap<CellCoord, CellData>` node memory overhead in bytes.
+pub(super) const CELL_OVERHEAD_BYTES: usize = 112;
 
 /// Error returned while reading, evaluating, patching, or writing `.xlsx`/`.xlsm`/`.ods` files.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -582,7 +509,7 @@ impl FastCol {
                     let buffers = match (used_sst, sst_bk, slab_vec.is_empty()) {
                         (true, Some(sb), true) => BufferBackingList::One(sb.clone()),
                         (false, _, false) => {
-                            BufferBackingList::One(BufferBacking::from_vec(slab_vec))
+                            BufferBackingList::One(BufferBacking::from_vec(slab_vec, None).unwrap())
                         }
                         _ => BufferBackingList::Empty,
                     };
@@ -1164,6 +1091,38 @@ impl<'a> SheetReader<'a> {
         }
     }
 
+    fn read_sheet_batches_at(
+        &self,
+        idx: usize,
+        opts: &SheetReadOptions,
+        flags: SheetParseFlags,
+    ) -> Result<(SheetSchema, Vec<OwnedBatch>), SheetError> {
+        match self.format {
+            SheetFormat::Xlsx => xlsx::read_xlsx_batches(
+                &self.archive,
+                &self.sheets[idx],
+                opts.date_1904_override.unwrap_or(self.date_1904),
+                opts.has_header,
+                opts.header_row,
+                flags,
+                &opts.limits,
+            ),
+            SheetFormat::Ods => {
+                let bytes = self.ods_content_checked(&opts.limits)?;
+                read_ods_batches_bytes_checked(
+                    bytes,
+                    idx,
+                    &self.sheets[idx].name,
+                    opts.has_header,
+                    opts.header_row,
+                    flags,
+                    &opts.limits,
+                    true,
+                )
+            }
+        }
+    }
+
     /// Reads the selected worksheet directly into inferred [`SheetSchema`] + Arrow [`OwnedBatch`]es.
     pub fn read_batches(
         &self,
@@ -1172,32 +1131,7 @@ impl<'a> SheetReader<'a> {
         if !opts.evaluate_formulas || opts.values_only {
             let idx = self.resolve_sheet_inner(&opts.sheet, opts.skip_hidden_sheets)?;
             let flags = SheetParseFlags::from_opts(opts);
-            match self.format {
-                SheetFormat::Xlsx => {
-                    return xlsx::read_xlsx_batches(
-                        &self.archive,
-                        &self.sheets[idx],
-                        opts.date_1904_override.unwrap_or(self.date_1904),
-                        opts.has_header,
-                        opts.header_row,
-                        flags,
-                        &opts.limits,
-                    );
-                }
-                SheetFormat::Ods => {
-                    let bytes = self.ods_content_checked(&opts.limits)?;
-                    return read_ods_batches_bytes_checked(
-                        bytes,
-                        idx,
-                        &self.sheets[idx].name,
-                        opts.has_header,
-                        opts.header_row,
-                        flags,
-                        &opts.limits,
-                        true,
-                    );
-                }
-            }
+            return self.read_sheet_batches_at(idx, opts, flags);
         }
         let sheet = self.read_sheet(opts)?;
         sheet_to_batches_with_options(&sheet, opts)
@@ -1225,32 +1159,7 @@ impl<'a> SheetReader<'a> {
             if opts.skip_hidden_sheets && info.hidden {
                 continue;
             }
-            match self.format {
-                SheetFormat::Xlsx => {
-                    xlsx::read_xlsx_batches(
-                        &self.archive,
-                        info,
-                        opts.date_1904_override.unwrap_or(self.date_1904),
-                        opts.has_header,
-                        opts.header_row,
-                        flags,
-                        &opts.limits,
-                    )?;
-                }
-                SheetFormat::Ods => {
-                    let bytes = self.ods_content_checked(&opts.limits)?;
-                    read_ods_batches_bytes_checked(
-                        bytes,
-                        idx,
-                        &info.name,
-                        opts.has_header,
-                        opts.header_row,
-                        flags,
-                        &opts.limits,
-                        true,
-                    )?;
-                }
-            }
+            self.read_sheet_batches_at(idx, opts, flags)?;
         }
         Ok(())
     }
@@ -1936,7 +1845,14 @@ mod tests {
         wb.sheets.push(s2);
 
         match fmt {
-            SheetFormat::Xlsx => write_xlsx_workbook(&wb).unwrap(),
+            SheetFormat::Xlsx => write_xlsx_workbook(
+                &wb,
+                &crate::formats::sheet::SheetWriteOptions {
+                    shared_strings: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
             SheetFormat::Ods => write_ods_workbook(&wb).unwrap(),
         }
     }
@@ -2104,7 +2020,7 @@ mod tests {
         styles_xml: Option<&[u8]>,
         sheets: &[(&str, &[u8])],
     ) -> Vec<u8> {
-        let mut zw = zip::ZipWriter::new();
+        let mut zw = crate::io::zip::ZipWriter::new();
         let mut ct = String::from(
             r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>"#,
         );
@@ -2136,7 +2052,7 @@ mod tests {
     }
 
     fn build_raw_ods(content_xml: &[u8]) -> Vec<u8> {
-        let mut zw = zip::ZipWriter::new();
+        let mut zw = crate::io::zip::ZipWriter::new();
         zw.add_stored(
             "mimetype",
             b"application/vnd.oasis.opendocument.spreadsheet",

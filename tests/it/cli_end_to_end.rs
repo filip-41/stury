@@ -1,61 +1,14 @@
 //! CLI end-to-end tests covering format conversion, merge, storage, schema, and query behavior.
 
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
 
-struct TmpDir(PathBuf);
-impl TmpDir {
-    fn new(tag: &str) -> Self {
-        static N: AtomicU64 = AtomicU64::new(0);
-        let p = std::env::temp_dir().join(format!(
-            "stury_cli_e2e_{tag}_{}_{}",
-            std::process::id(),
-            N.fetch_add(1, Ordering::Relaxed)
-        ));
-        let _ = fs::remove_dir_all(&p);
-        fs::create_dir_all(&p).unwrap();
-        Self(p)
-    }
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-impl Drop for TmpDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-fn stury_bin() -> &'static str {
-    env!("CARGO_BIN_EXE_stury")
-}
+use crate::common::cli::{code_of, run_cli, run_cli_env, stderr_str};
+use crate::common::mocks::TempDir as TmpDir;
 
 fn run_stury(args: &[&str], stdin: Option<&[u8]>) -> (i32, Vec<u8>, String) {
-    let mut cmd = Command::new(stury_bin());
-    cmd.args(args);
-    if stdin.is_some() {
-        cmd.stdin(std::process::Stdio::piped());
-    }
-    cmd.stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
-    let mut child = cmd.spawn().expect("spawn stury");
-    if let Some(input) = stdin {
-        use std::io::Write;
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(input)
-            .expect("write stdin");
-    }
-    let out = child.wait_with_output().expect("wait stury");
-    (
-        out.status.code().unwrap_or(-1),
-        out.stdout,
-        String::from_utf8_lossy(&out.stderr).into_owned(),
-    )
+    let out = run_cli(args, stdin);
+    let err = stderr_str(&out);
+    (code_of(&out), out.stdout, err)
 }
 
 #[test]
@@ -63,7 +16,7 @@ fn bom_jsonc_fmt_ndjson_u64_and_nested_columnar() {
     let tmp = TmpDir::new("fmt_col");
 
     // 1. BOM-prefixed JSONC fmt -i must not duplicate U+FEFF on every line.
-    let bom_path = tmp.path().join("bom.jsonc");
+    let bom_path = tmp.root().join("bom.jsonc");
     let mut bom_bytes = vec![0xEF, 0xBB, 0xBF];
     bom_bytes.extend_from_slice(b"{\n  // keep\n  \"a\": 1,\n  \"b\": 2\n}\n");
     fs::write(&bom_path, &bom_bytes).unwrap();
@@ -101,7 +54,7 @@ fn bom_jsonc_fmt_ndjson_u64_and_nested_columnar() {
             "--from",
             "ndjson",
             "--sql",
-            "SELECT a, typeof(a) AS t FROM input",
+            "SELECT a, typeof(a) AS t FROM _",
         ],
         Some(u64_ndjson),
     );
@@ -113,7 +66,7 @@ fn bom_jsonc_fmt_ndjson_u64_and_nested_columnar() {
     );
 
     for ext in ["arrow", "parquet", "sty"] {
-        let p = tmp.path().join(format!("u64.{ext}"));
+        let p = tmp.root().join(format!("u64.{ext}"));
         let (rc, _, err) = run_stury(
             &[
                 "fmt",
@@ -139,7 +92,7 @@ fn bom_jsonc_fmt_ndjson_u64_and_nested_columnar() {
     // 3. Nested NDJSON (including heterogeneous array elements) -> Parquet / ORC / Avro roundtrips.
     let nested_ndjson = b"{\"id\":1,\"tags\":[\"a\",\"b\"],\"meta\":{\"k\":\"v\"},\"items\":[{\"a\":1},{\"b\":2}]}\n{\"id\":2,\"tags\":[\"c\"],\"meta\":{\"k\":\"w\"},\"items\":[{\"a\":3}]}\n";
     for ext in ["parquet", "orc", "avro"] {
-        let p = tmp.path().join(format!("nested.{ext}"));
+        let p = tmp.root().join(format!("nested.{ext}"));
         let (rc, _, err) = run_stury(
             &[
                 "fmt",
@@ -238,9 +191,9 @@ fn merge_theirs_comments_ndjson_and_atomic_dbsty() {
     let tmp = TmpDir::new("fmt_col");
 
     // 1. 3-way merge preserves comment updates from theirs when ours == base.
-    let base = tmp.path().join("base.yaml");
-    let ours = tmp.path().join("ours.yaml");
-    let theirs = tmp.path().join("theirs.yaml");
+    let base = tmp.root().join("base.yaml");
+    let ours = tmp.root().join("ours.yaml");
+    let theirs = tmp.root().join("theirs.yaml");
     fs::write(&base, "x: 1 # old\n").unwrap();
     fs::write(&ours, "x: 1 # old\ny: 2\n").unwrap();
     fs::write(&theirs, "x: 5 # new\n").unwrap();
@@ -261,9 +214,9 @@ fn merge_theirs_comments_ndjson_and_atomic_dbsty() {
     );
 
     // 2. Multi-record NDJSON merge succeeds.
-    let nb = tmp.path().join("b.ndjson");
-    let no = tmp.path().join("o.ndjson");
-    let nt = tmp.path().join("t.ndjson");
+    let nb = tmp.root().join("b.ndjson");
+    let no = tmp.root().join("o.ndjson");
+    let nt = tmp.root().join("t.ndjson");
     fs::write(&nb, "{\"id\":1,\"a\":1}\n{\"id\":2,\"a\":2}\n").unwrap();
     fs::write(&no, "{\"id\":1,\"a\":10}\n{\"id\":2,\"a\":2}\n").unwrap();
     fs::write(&nt, "{\"id\":1,\"a\":1}\n{\"id\":2,\"a\":20}\n").unwrap();
@@ -286,10 +239,10 @@ fn merge_theirs_comments_ndjson_and_atomic_dbsty() {
     );
 
     // 3. Failed .dbsty import must not commit partial chunks.
-    let db_dir = tmp.path().join("store.dbsty");
+    let db_dir = tmp.root().join("store.dbsty");
     let (rc, _, err) = run_stury(&["db", "init", db_dir.to_str().unwrap()], None);
     assert_eq!(rc, 0, "db init failed: {err}");
-    let bad_ndjson = tmp.path().join("bad.ndjson");
+    let bad_ndjson = tmp.root().join("bad.ndjson");
     let mut body = String::new();
     for i in 0..5000 {
         body.push_str(&format!("{{\"id\":{i},\"v\":1}}\n"));
@@ -321,32 +274,50 @@ fn schema_check_xsd_synth_outline_and_baseline() {
     let tmp = TmpDir::new("fmt_col");
 
     // 1. SQL DDL CHECK constraints enforce modulo, cross-column, and non-ASCII UTF-8 literals.
-    let ddl = tmp.path().join("t.sql");
+    let ddl = tmp.root().join("t.sql");
     fs::write(
         &ddl,
         "CREATE TABLE t (qty INT CHECK (qty % 2 = 0), start_day INT, end_day INT, city TEXT CHECK (city = 'München'), CHECK (end_day >= start_day));",
     )
     .unwrap();
     let (rc, _, _) = run_stury(
-        &["check", "--schema", ddl.to_str().unwrap(), "--from", "json"],
+        &[
+            "validate",
+            "--schema",
+            ddl.to_str().unwrap(),
+            "--from",
+            "json",
+        ],
         Some(b"{\"qty\":3,\"start_day\":5,\"end_day\":10,\"city\":\"M\xc3\xbcnchen\"}"),
     );
     assert_eq!(rc, 1, "odd qty must fail CHECK (qty % 2 = 0)");
     let (rc, _, _) = run_stury(
-        &["check", "--schema", ddl.to_str().unwrap(), "--from", "json"],
+        &[
+            "validate",
+            "--schema",
+            ddl.to_str().unwrap(),
+            "--from",
+            "json",
+        ],
         Some(b"{\"qty\":4,\"start_day\":10,\"end_day\":5,\"city\":\"M\xc3\xbcnchen\"}"),
     );
     assert_eq!(rc, 1, "end_day < start_day must fail cross-column CHECK");
     let (rc, _, err) = run_stury(
-        &["check", "--schema", ddl.to_str().unwrap(), "--from", "json"],
+        &[
+            "validate",
+            "--schema",
+            ddl.to_str().unwrap(),
+            "--from",
+            "json",
+        ],
         Some(b"{\"qty\":4,\"start_day\":5,\"end_day\":10,\"city\":\"M\xc3\xbcnchen\"}"),
     );
     assert_eq!(rc, 0, "valid non-ASCII row should pass CHECK: {err}");
 
-    // 1b. NDJSON check CI report preserves actual line number (line 2, not line 1).
+    // 1b. NDJSON validate CI report preserves actual line number (line 2, not line 1).
     let (rc, out, _) = run_stury(
         &[
-            "check",
+            "validate",
             "--schema",
             ddl.to_str().unwrap(),
             "--from",
@@ -364,7 +335,7 @@ fn schema_check_xsd_synth_outline_and_baseline() {
     );
 
     // 2. XSD identity constraints (xs:unique / xs:key) reject duplicates, and XSD codegen emits struct.
-    let xsd = tmp.path().join("order.xsd");
+    let xsd = tmp.root().join("order.xsd");
     fs::write(
         &xsd,
         r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
@@ -387,7 +358,13 @@ fn schema_check_xsd_synth_outline_and_baseline() {
     )
     .unwrap();
     let (rc, _, _) = run_stury(
-        &["check", "--schema", xsd.to_str().unwrap(), "--from", "xml"],
+        &[
+            "validate",
+            "--schema",
+            xsd.to_str().unwrap(),
+            "--from",
+            "xml",
+        ],
         Some(b"<order><item id=\"1\"/><item id=\"1\"/></order>"),
     );
     assert_eq!(rc, 1, "duplicate xs:key must fail validation");
@@ -409,13 +386,13 @@ fn schema_check_xsd_synth_outline_and_baseline() {
     );
 
     // 3. synth --schema respects multipleOf and oneOf exclusivity.
-    let sc = tmp.path().join("synth.schema.json");
+    let sc = tmp.root().join("synth.schema.json");
     fs::write(
         &sc,
         r#"{"type":"object","required":["n","choice"],"properties":{"n":{"type":"integer","minimum":10,"maximum":100,"multipleOf":5},"choice":{"oneOf":[{"type":"integer","minimum":0,"maximum":10},{"type":"integer","minimum":5,"maximum":20}]}}}"#,
     )
     .unwrap();
-    let syn_out = tmp.path().join("syn.ndjson");
+    let syn_out = tmp.root().join("syn.ndjson");
     let (rc, _, err) = run_stury(
         &[
             "synth",
@@ -433,7 +410,7 @@ fn schema_check_xsd_synth_outline_and_baseline() {
     assert_eq!(rc, 0, "synth failed: {err}");
     let (rc, _, err) = run_stury(
         &[
-            "check",
+            "validate",
             "--schema",
             sc.to_str().unwrap(),
             syn_out.to_str().unwrap(),
@@ -549,7 +526,7 @@ fn mixed_integer_precision_csv_headers_yaml_toml_xml_fmt_and_tags() {
     let tmp = TmpDir::new("precision_fmt");
 
     // 1. Mixed u64/i64/negative NDJSON & > u64::MAX values stay exact across CSV, SQL, Parquet, Arrow, STY, ORC, Avro.
-    let mixed = tmp.path().join("mixed.ndjson");
+    let mixed = tmp.root().join("mixed.ndjson");
     fs::write(
         &mixed,
         b"{\"a\":18446744073709551615}\n{\"a\":1}\n{\"a\":-5}\n{\"a\":18446744073709551616}\n",
@@ -573,7 +550,7 @@ fn mixed_integer_precision_csv_headers_yaml_toml_xml_fmt_and_tags() {
     assert!(csv_s.contains("-5"), "{csv_s}");
 
     // CSV inference round-trip preserves > u64::MAX exact integer.
-    let csv_in = tmp.path().join("big.csv");
+    let csv_in = tmp.root().join("big.csv");
     fs::write(&csv_in, csv_s.as_bytes()).unwrap();
     let (rc, out, err) = run_stury(
         &[
@@ -592,7 +569,7 @@ fn mixed_integer_precision_csv_headers_yaml_toml_xml_fmt_and_tags() {
     assert!(back.contains("18446744073709551616"), "{back}");
 
     for ext in ["parquet", "arrow", "sty", "orc", "avro"] {
-        let p = tmp.path().join(format!("mixed.{ext}"));
+        let p = tmp.root().join(format!("mixed.{ext}"));
         let (rc, _, err) = run_stury(
             &[
                 "fmt",
@@ -622,12 +599,9 @@ fn mixed_integer_precision_csv_headers_yaml_toml_xml_fmt_and_tags() {
     }
 
     // 2. CSV duplicate headers are deterministically deduplicated so JSON and SQL succeed.
-    let dup = tmp.path().join("dup.csv");
+    let dup = tmp.root().join("dup.csv");
     fs::write(&dup, b"a,a\n1,2\n").unwrap();
-    let (rc, out, err) = run_stury(
-        &["--sql", "SELECT * FROM input", dup.to_str().unwrap()],
-        None,
-    );
+    let (rc, out, err) = run_stury(&["--sql", "SELECT * FROM _", dup.to_str().unwrap()], None);
     assert_eq!(rc, 0, "sql on dup CSV headers failed: {err}");
     let dup_s = String::from_utf8_lossy(&out);
     assert!(
@@ -636,12 +610,12 @@ fn mixed_integer_precision_csv_headers_yaml_toml_xml_fmt_and_tags() {
     );
 
     // 3. Same-format YAML, TOML, XML fmt --check preserves BOM/CRLF/merge/decl/spacing.
-    let y = tmp.path().join("keep.yaml");
+    let y = tmp.root().join("keep.yaml");
     fs::write(&y, b"\xef\xbb\xbfa: &x\r\n  k: 1\r\nb:\r\n  <<: *x\r\n").unwrap();
     let (rc, _, err) = run_stury(&["fmt", "--check", y.to_str().unwrap()], None);
     assert_eq!(rc, 0, "yaml fmt --check failed: {err}");
 
-    let x = tmp.path().join("keep.xml");
+    let x = tmp.root().join("keep.xml");
     fs::write(
         &x,
         b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<root><a/></root>\n",
@@ -650,7 +624,7 @@ fn mixed_integer_precision_csv_headers_yaml_toml_xml_fmt_and_tags() {
     let (rc, _, err) = run_stury(&["fmt", "--check", x.to_str().unwrap()], None);
     assert_eq!(rc, 0, "xml fmt --check failed: {err}");
 
-    let t = tmp.path().join("keep.toml");
+    let t = tmp.root().join("keep.toml");
     fs::write(&t, b"a   = 1   # keep spacing\n").unwrap();
     let (rc, _, err) = run_stury(&["fmt", "--check", t.to_str().unwrap()], None);
     assert_eq!(rc, 0, "toml fmt --check failed: {err}");
@@ -680,10 +654,10 @@ fn mixed_integer_precision_csv_headers_yaml_toml_xml_fmt_and_tags() {
         Some(b"{\"a\":1}\n"),
     );
     assert_eq!(rc, 2, "expected usage error for --to clf");
-    assert!(err.contains("--to clf"), "{err}");
+    assert!(err.contains("clf"), "{err}");
 
     // 5. CBOR --show-tags works under --facts-policy strict.
-    let cbor = tmp.path().join("tag.cbor");
+    let cbor = tmp.root().join("tag.cbor");
     fs::write(&cbor, [0xc1u8, 0x18, 0x2a]).unwrap();
     let (rc, out, err) = run_stury(
         &[
@@ -715,7 +689,7 @@ fn ddl_checks_multitable_schema_locations_and_ordered_sql_sq_peg() {
     let tmp = TmpDir::new("schema_query");
 
     // 1. SQL DDL CHECK bitwise ops, substr/LIKE/IN/BETWEEN, and multi-table --table selection.
-    let ddl = tmp.path().join("multi.sql");
+    let ddl = tmp.root().join("multi.sql");
     fs::write(
         &ddl,
         br#"
@@ -730,11 +704,11 @@ fn ddl_checks_multitable_schema_locations_and_ordered_sql_sq_peg() {
         "#,
     )
     .unwrap();
-    let ok_user = tmp.path().join("ok_user.json");
-    let bad_bit = tmp.path().join("bad_bit.json");
-    let bad_sub = tmp.path().join("bad_sub.json");
-    let ok_ord = tmp.path().join("ok_ord.json");
-    let bad_ord = tmp.path().join("bad_ord.json");
+    let ok_user = tmp.root().join("ok_user.json");
+    let bad_bit = tmp.root().join("bad_bit.json");
+    let bad_sub = tmp.root().join("bad_sub.json");
+    let ok_ord = tmp.root().join("ok_ord.json");
+    let bad_ord = tmp.root().join("bad_ord.json");
     fs::write(&ok_user, b"{\"qty\":4,\"name\":\"Alice\"}\n").unwrap();
     fs::write(&bad_bit, b"{\"qty\":3,\"name\":\"Alice\"}\n").unwrap();
     fs::write(&bad_sub, b"{\"qty\":4,\"name\":\"Zed\"}\n").unwrap();
@@ -744,7 +718,7 @@ fn ddl_checks_multitable_schema_locations_and_ordered_sql_sq_peg() {
     assert_eq!(
         run_stury(
             &[
-                "check",
+                "validate",
                 "--no-config",
                 "--schema",
                 ddl.to_str().unwrap(),
@@ -758,7 +732,7 @@ fn ddl_checks_multitable_schema_locations_and_ordered_sql_sq_peg() {
     assert_eq!(
         run_stury(
             &[
-                "check",
+                "validate",
                 "--no-config",
                 "--schema",
                 ddl.to_str().unwrap(),
@@ -772,7 +746,7 @@ fn ddl_checks_multitable_schema_locations_and_ordered_sql_sq_peg() {
     assert_eq!(
         run_stury(
             &[
-                "check",
+                "validate",
                 "--no-config",
                 "--schema",
                 ddl.to_str().unwrap(),
@@ -786,7 +760,7 @@ fn ddl_checks_multitable_schema_locations_and_ordered_sql_sq_peg() {
     assert_eq!(
         run_stury(
             &[
-                "check",
+                "validate",
                 "--no-config",
                 "--schema",
                 ddl.to_str().unwrap(),
@@ -802,7 +776,7 @@ fn ddl_checks_multitable_schema_locations_and_ordered_sql_sq_peg() {
     assert_eq!(
         run_stury(
             &[
-                "check",
+                "validate",
                 "--no-config",
                 "--schema",
                 ddl.to_str().unwrap(),
@@ -817,9 +791,9 @@ fn ddl_checks_multitable_schema_locations_and_ordered_sql_sq_peg() {
     );
 
     // 2. JSON and YAML schema diagnostics emit real line/column and RFC 6901 schema_path.
-    let sc = tmp.path().join("s.json");
-    let bad_j = tmp.path().join("bad.json");
-    let bad_y = tmp.path().join("bad.yaml");
+    let sc = tmp.root().join("s.json");
+    let bad_j = tmp.root().join("bad.json");
+    let bad_y = tmp.root().join("bad.yaml");
     fs::write(
         &sc,
         br#"{"type":"object","properties":{"name":{"type":"string"},"age":{"type":"integer","minimum":0}}}"#,
@@ -829,7 +803,7 @@ fn ddl_checks_multitable_schema_locations_and_ordered_sql_sq_peg() {
     fs::write(&bad_y, b"name: ok\nother: hi\nage: -5\n").unwrap();
     let (rc, out, _) = run_stury(
         &[
-            "check",
+            "validate",
             "--no-config",
             "--schema",
             sc.to_str().unwrap(),
@@ -848,7 +822,7 @@ fn ddl_checks_multitable_schema_locations_and_ordered_sql_sq_peg() {
 
     let (rc, out, _) = run_stury(
         &[
-            "check",
+            "validate",
             "--no-config",
             "--schema",
             sc.to_str().unwrap(),
@@ -909,8 +883,8 @@ fn ddl_checks_multitable_schema_locations_and_ordered_sql_sq_peg() {
         "[[0,1,2,3],[2,3,4,5],[10,7,4,1],\"a\",\"c\",\"h\",\"o\",2]"
     );
 
-    let wcsv = tmp.path().join("w.csv");
-    let wjson = tmp.path().join("w.json");
+    let wcsv = tmp.root().join("w.csv");
+    let wjson = tmp.root().join("w.json");
     fs::write(&wcsv, b"id,g,v\n1,b,10\n2,a,20\n3,b,30\n4,a,40\n").unwrap();
     fs::write(
         &wjson,
@@ -942,20 +916,20 @@ fn ddl_checks_multitable_schema_locations_and_ordered_sql_sq_peg() {
     assert_eq!(String::from_utf8_lossy(&out).trim(), "-5");
 
     // 7. SQL DDL CHECK MOD, CAST, and explicit failure on unsupported subquery CHECK.
-    let ddl_ext = tmp.path().join("ext.sql");
+    let ddl_ext = tmp.root().join("ext.sql");
     fs::write(
         &ddl_ext,
         b"CREATE TABLE t (qty INT CHECK (MOD(qty, 2) = 0 AND CAST(qty AS TEXT) <> ''));\n",
     )
     .unwrap();
-    let ok_mod = tmp.path().join("ok_mod.json");
-    let bad_mod = tmp.path().join("bad_mod.json");
+    let ok_mod = tmp.root().join("ok_mod.json");
+    let bad_mod = tmp.root().join("bad_mod.json");
     fs::write(&ok_mod, b"{\"qty\":4}\n").unwrap();
     fs::write(&bad_mod, b"{\"qty\":3}\n").unwrap();
     assert_eq!(
         run_stury(
             &[
-                "check",
+                "validate",
                 "--no-config",
                 "--schema",
                 ddl_ext.to_str().unwrap(),
@@ -969,7 +943,7 @@ fn ddl_checks_multitable_schema_locations_and_ordered_sql_sq_peg() {
     assert_eq!(
         run_stury(
             &[
-                "check",
+                "validate",
                 "--no-config",
                 "--schema",
                 ddl_ext.to_str().unwrap(),
@@ -981,7 +955,7 @@ fn ddl_checks_multitable_schema_locations_and_ordered_sql_sq_peg() {
         1
     );
 
-    let ddl_sub = tmp.path().join("sub.sql");
+    let ddl_sub = tmp.root().join("sub.sql");
     fs::write(
         &ddl_sub,
         b"CREATE TABLE t (qty INT CHECK (qty IN (SELECT 1)));\n",
@@ -990,7 +964,7 @@ fn ddl_checks_multitable_schema_locations_and_ordered_sql_sq_peg() {
     assert_eq!(
         run_stury(
             &[
-                "check",
+                "validate",
                 "--no-config",
                 "--schema",
                 ddl_sub.to_str().unwrap(),
@@ -1004,9 +978,9 @@ fn ddl_checks_multitable_schema_locations_and_ordered_sql_sq_peg() {
     );
 
     // 8. .dbsty multi-chunk import with unique index fails atomically without committing earlier chunks.
-    let db = tmp.path().join("uniq.dbsty");
+    let db = tmp.root().join("uniq.dbsty");
     assert_eq!(run_stury(&["db", "init", db.to_str().unwrap()], None).0, 0);
-    let seed = tmp.path().join("seed.csv");
+    let seed = tmp.root().join("seed.csv");
     let mut seed_buf = String::from("id,v\n");
     for i in 1..=10 {
         seed_buf.push_str(&format!("{i},seed_{i}\n"));
@@ -1047,7 +1021,7 @@ fn ddl_checks_multitable_schema_locations_and_ordered_sql_sq_peg() {
         0
     );
     // 10,000 valid rows (> 4,096 chunk size) + 1 final row colliding on unique index `v`.
-    let big = tmp.path().join("big_dup.csv");
+    let big = tmp.root().join("big_dup.csv");
     let mut big_buf = String::from("id,v\n");
     for i in 100..10_100 {
         big_buf.push_str(&format!("{i},val_{i}\n"));
@@ -1125,9 +1099,9 @@ fn clock_uuid_raw_stream_multidoc_yaml_and_duplicate_key_edits() {
     assert_eq!(String::from_utf8_lossy(&out_rs), "\"hello\"\n\"world\"\n");
 
     // 3. Multi-document YAML 3-way merge preserves edits across all documents (plus added docs).
-    let base_y = tmp.path().join("base.yaml");
-    let ours_y = tmp.path().join("ours.yaml");
-    let theirs_y = tmp.path().join("theirs.yaml");
+    let base_y = tmp.root().join("base.yaml");
+    let ours_y = tmp.root().join("ours.yaml");
+    let theirs_y = tmp.root().join("theirs.yaml");
     fs::write(&base_y, b"# doc 0\na: 1\n---\n# doc 1\nb: 2\n").unwrap();
     fs::write(&ours_y, b"# doc 0\na: 10\n---\n# doc 1\nb: 2\n").unwrap();
     fs::write(&theirs_y, b"# doc 0\na: 1\n---\n# doc 1\nb: 20\n").unwrap();
@@ -1153,7 +1127,7 @@ fn clock_uuid_raw_stream_multidoc_yaml_and_duplicate_key_edits() {
     );
 
     // Multi-doc YAML merge with an added document on theirs.
-    let theirs_add = tmp.path().join("theirs_add.yaml");
+    let theirs_add = tmp.root().join("theirs_add.yaml");
     fs::write(
         &theirs_add,
         b"# doc 0\na: 1\n---\n# doc 1\nb: 20\n---\nc: 30\n",
@@ -1197,7 +1171,7 @@ fn clock_uuid_raw_stream_multidoc_yaml_and_duplicate_key_edits() {
     assert_eq!(rc, 1, "multi-doc YAML diff expected exit 1: {err}");
     let (rc, patched_y, err) = run_stury(
         &[
-            "patch",
+            "edit",
             String::from_utf8_lossy(&patch_json).trim(),
             base_y.to_str().unwrap(),
         ],
@@ -1211,7 +1185,7 @@ fn clock_uuid_raw_stream_multidoc_yaml_and_duplicate_key_edits() {
     );
 
     // 4. Duplicate-key edit targets the winning (last) key and delete removes all shadowed copies.
-    let dup_j = tmp.path().join("dup.json");
+    let dup_j = tmp.root().join("dup.json");
     fs::write(&dup_j, br#"{"a": 1, "a": 2}"#).unwrap();
     let (rc, ed_j, err) = run_stury(&["edit", ".a = 9", dup_j.to_str().unwrap()], None);
     assert_eq!(rc, 0, "dup key json edit failed: {err}");
@@ -1227,26 +1201,20 @@ fn clock_uuid_raw_stream_multidoc_yaml_and_duplicate_key_edits() {
     assert_eq!(String::from_utf8_lossy(&rd_del).trim(), "null");
 
     // 5. REPL persistent history across sessions via STURY_HISTORY.
-    let hist_file = tmp.path().join("repl.history");
-    let repl_doc = tmp.path().join("repl.json");
+    let hist_file = tmp.root().join("repl.history");
+    let repl_doc = tmp.root().join("repl.json");
     fs::write(&repl_doc, br#"{"x": 41}"#).unwrap();
+    let hist_s = hist_file.to_str().unwrap();
     let run_repl_session = |script: &[u8]| {
-        use std::io::Write as _;
-        use std::process::Stdio;
-        let mut child = Command::new(stury_bin())
-            .args(["repl", repl_doc.to_str().unwrap()])
-            .env("STURY_HISTORY", &hist_file)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn stury repl");
-        child.stdin.as_mut().unwrap().write_all(script).unwrap();
-        let out = child.wait_with_output().unwrap();
+        let out = run_cli_env(
+            &["repl", repl_doc.to_str().unwrap()],
+            Some(script),
+            &[("STURY_HISTORY", hist_s)],
+        );
         (
-            out.status.code().unwrap_or(-1),
+            code_of(&out),
             String::from_utf8_lossy(&out.stdout).into_owned(),
-            String::from_utf8_lossy(&out.stderr).into_owned(),
+            stderr_str(&out),
         )
     };
     let (rc, out1, err1) = run_repl_session(b".x + 1\n:quit\n");

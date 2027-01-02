@@ -21,7 +21,7 @@ use crate::model::cst::{CstLimitError, SyntaxKind as SK, TokenKind as TK};
 use crate::model::facts::{FactKind, FactStyle, TreeFacts};
 use crate::model::{
     DEFAULT_MAX_DEPTH, NodeKind as NK, NodeRole as NR, TreeTape, hex_nibble,
-    node_flags as tape_flags, unescape_json_string,
+    node_flags as tape_flags, unescape_json_string_append,
 };
 
 /// Parses `src` into a lossless [`CstTree`] under `dialect` with [`DEFAULT_MAX_DEPTH`].
@@ -694,7 +694,7 @@ pub(super) fn decode_json_string_or_ident_checked(
                 return Ok(inner.to_vec());
             }
             let mut out = Vec::with_capacity(inner.len());
-            unescape_json_string(inner, &mut out).map_err(|_| EE::SyntaxError)?;
+            unescape_json_string_append(inner, &mut out).map_err(|_| EE::SyntaxError)?;
             return Ok(out);
         }
         return decode_json5_string_inner(inner);
@@ -778,7 +778,7 @@ fn decode_json5_string_inner(inner: &[u8]) -> Result<Vec<u8>, EE> {
 }
 
 /// Normalizes a JSON5 number token into canonical strict-JSON bytes.
-pub(crate) fn normalize_json_number(raw: &[u8], out: &mut Vec<u8>) -> Result<bool, EE> {
+pub(super) fn normalize_json_number(raw: &[u8], out: &mut Vec<u8>) -> Result<bool, EE> {
     let s = core::str::from_utf8(raw).map_err(|_| EE::SyntaxError)?;
     let (neg, body) = s
         .strip_prefix('-')

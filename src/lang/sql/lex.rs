@@ -60,6 +60,7 @@ pub(crate) enum Tok {
     IntDiv,
     Arrow1,
     Arrow2,
+    FatArrow,
     Concat,
     DoubleColon,
     BinOp(LexBinOp),
@@ -181,7 +182,7 @@ fn tokenize_inner(src: &str, ddl: bool, _max_depth: usize) -> Result<Vec<Token>,
                 // Positional/named `$param` (including `$1`, `$foo`).
                 scan_while(bytes, &mut i, is_ident_cont);
                 if i == pstart {
-                    Tok::Ident(String::from("$"))
+                    return Err(syn(start, "expected parameter name after '$'"));
                 } else {
                     Tok::Param(String::from(&src[pstart..i]))
                 }
@@ -230,6 +231,7 @@ fn tokenize_inner(src: &str, ddl: bool, _max_depth: usize) -> Result<Vec<Token>,
                 (b'<', b'=') => (Tok::BinOp(LexBinOp::Le), 2),
                 (b'>', b'=') => (Tok::BinOp(LexBinOp::Ge), 2),
                 (b'=', b'=') => (Tok::BinOp(LexBinOp::Eq), 2),
+                (b'=', b'>') => (Tok::FatArrow, 2),
                 (b'(', _) => (Tok::LParen, 1),
                 (b')', _) => (Tok::RParen, 1),
                 (b'[', _) => (Tok::LBracket, 1),

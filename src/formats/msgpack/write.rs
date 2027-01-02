@@ -48,11 +48,6 @@ define_binary_writer!(
     "MessagePack"
 );
 
-/// Serializes `tape` (and optional `facts`) into an owned MessagePack byte buffer.
-pub fn to_bytes(tape: &TreeTape<'_>, facts: Option<&TreeFacts>) -> Result<Vec<u8>, MsgPackError> {
-    to_bytes_with_options(tape, facts, MsgPackWriteOptions::default())
-}
-
 #[inline(always)]
 fn write_len(
     len: usize,
@@ -216,9 +211,15 @@ impl BinaryCodec for MsgPackCodec {
         if n <= 15 {
             out[hp] = (if m { 0x80 } else { 0x90 }) | n as u8;
         } else {
-            let mut h = Vec::with_capacity(5);
-            Self::write_container_head(m, n, &mut h)?;
-            out.splice(hp..=hp, h);
+            let len = u32::try_from(n).map_err(|_| MsgPackError::LimitExceeded(0))?;
+            let b = len.to_be_bytes();
+            let (tag16, tag32) = if m { (0xDE, 0xDF) } else { (0xDC, 0xDD) };
+            let (h, hlen) = if len <= 0xFFFF {
+                ([tag16, b[2], b[3], 0, 0], 3)
+            } else {
+                ([tag32, b[0], b[1], b[2], b[3]], 5)
+            };
+            out.splice(hp..=hp, h[..hlen].iter().copied());
         }
         Ok(())
     }

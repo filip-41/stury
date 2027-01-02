@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+use alloc::collections::BTreeSet;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -288,7 +289,7 @@ fn eval_xpath_func(
             _ => Err(NavError::TypeError("function requires a node-set")),
         },
         XPathFunc::Id => {
-            let mut ids: Vec<String> = Vec::new();
+            let mut ids: BTreeSet<String> = BTreeSet::new();
             let mut push = |s: &str| {
                 ids.extend(
                     s.split(is_xml_ws)
@@ -311,8 +312,9 @@ fn eval_xpath_func(
                     }
                     let v = idx.element_view(i as u32);
                     if [b"id".as_slice(), b"xml:id"].iter().any(|a| {
-                        v.attr_value(a, false)
-                            .is_some_and(|val| ids.iter().any(|w| w.as_bytes() == val))
+                        v.attr_value(a, false).is_some_and(|val| {
+                            core::str::from_utf8(val).is_ok_and(|s| ids.contains(s))
+                        })
                     }) {
                         out.push(i as u32);
                     }
@@ -386,8 +388,34 @@ fn eval_xpath_func(
         )),
         XPathFunc::Translate => {
             let s = ev(c, n, p, l, &args[0])?.to_string(idx);
-            let from: Vec<char> = ev(c, n, p, l, &args[1])?.to_string(idx).chars().collect();
-            let to: Vec<char> = ev(c, n, p, l, &args[2])?.to_string(idx).chars().collect();
+            let from_s = ev(c, n, p, l, &args[1])?.to_string(idx);
+            let to_s = ev(c, n, p, l, &args[2])?.to_string(idx);
+            if s.is_ascii() && from_s.is_ascii() && to_s.is_ascii() {
+                // 0..127 = mapped byte, 0xFF = deleted
+                let mut map = [0u8; 128];
+                for (i, slot) in map.iter_mut().enumerate() {
+                    *slot = i as u8;
+                }
+                let mut seen = [false; 128];
+                let to_b = to_s.as_bytes();
+                for (i, &fb) in from_s.as_bytes().iter().enumerate() {
+                    let k = fb as usize;
+                    if !seen[k] {
+                        seen[k] = true;
+                        map[k] = to_b.get(i).copied().unwrap_or(0xFF);
+                    }
+                }
+                let mut out = Vec::with_capacity(s.len());
+                for &b in s.as_bytes() {
+                    let m = map[b as usize];
+                    if m != 0xFF {
+                        out.push(m);
+                    }
+                }
+                return Ok(XPathVal::Str(String::from_utf8(out).unwrap_or_default()));
+            }
+            let from: Vec<char> = from_s.chars().collect();
+            let to: Vec<char> = to_s.chars().collect();
             Ok(XPathVal::Str(
                 s.chars()
                     .filter_map(|ch| {
@@ -468,18 +496,33 @@ fn cmp_xpath(
     let cmp_str = |a: &str, b: &str| (a == b) == (op == NavCmpOp::Eq);
     match (lhs, rhs) {
         (XPathVal::NodeSet(ls), XPathVal::NodeSet(rs)) => {
-            for &a in ls {
-                let sa = ctx.idx.xpath_string_value(a);
-                let na = if is_eq { 0.0 } else { parse_xpath_number(&sa) };
-                for &b in rs {
-                    ctx.charge_step()?;
-                    let sb = ctx.idx.xpath_string_value(b);
-                    if if is_eq {
-                        cmp_str(&sa, &sb)
-                    } else {
-                        cmp_num(op, na, parse_xpath_number(&sb))
-                    } {
-                        return Ok(true);
+            if ls.is_empty() || rs.is_empty() {
+                return Ok(false);
+            }
+            if is_eq {
+                let mut r_strs: Vec<Option<String>> = alloc::vec![None; rs.len()];
+                for &a in ls {
+                    let sa = ctx.idx.xpath_string_value(a);
+                    for (j, &b) in rs.iter().enumerate() {
+                        ctx.charge_step()?;
+                        let sb = r_strs[j].get_or_insert_with(|| ctx.idx.xpath_string_value(b));
+                        if cmp_str(&sa, sb) {
+                            return Ok(true);
+                        }
+                    }
+                }
+            } else {
+                let mut r_nums: Vec<Option<f64>> = alloc::vec![None; rs.len()];
+                for &a in ls {
+                    let na = parse_xpath_number(&ctx.idx.xpath_string_value(a));
+                    for (j, &b) in rs.iter().enumerate() {
+                        ctx.charge_step()?;
+                        let nb = *r_nums[j].get_or_insert_with(|| {
+                            parse_xpath_number(&ctx.idx.xpath_string_value(b))
+                        });
+                        if cmp_num(op, na, nb) {
+                            return Ok(true);
+                        }
                     }
                 }
             }

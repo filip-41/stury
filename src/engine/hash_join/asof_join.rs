@@ -20,7 +20,6 @@ use crate::model::columnar::{
 
 use super::super::EngineError;
 use super::super::budget::{BudgetPool, MemoryReservation, logical_type_row_width};
-use super::super::eval_ops::cmp_scalars;
 use super::super::pipeline::BatchSink;
 use super::super::row_store::MultiplexedSpillAppender;
 use super::super::spill::{SPILL_BLOCK_BYTES, SpillSegment};
@@ -28,8 +27,8 @@ use super::super::unwrap_dict_type;
 use super::super::window::shift_nanos_by_interval;
 use super::asof_keys::{
     ArenaGatherCache, AsOfEntry16, AsOfEntry24, AsOfEntry32, AsOfGenericEntry24, AsOfKeyEntry,
-    EqKeyTier, NANOS_PER_DAY, OrderKeyCategory, PackedRowRef, PairSink, PhysicalKeyDomain,
-    PinnedBatchArena, ScaledTolerance, SplitPairSink, build_left_residual_gate,
+    EqKeyTier, HasHashKey, NANOS_PER_DAY, OrderKeyCategory, PackedRowRef, PairSink,
+    PhysicalKeyDomain, PinnedBatchArena, ScaledTolerance, build_left_residual_gate,
     build_qualified_mask, classify_eq_key_tier, cmp_eq_rows_exact, col_row_null_absent,
     encode_eq32, encode_eq64, encode_order_key_u64, encode_order_key_u128, encode_utf8_prefix8,
     for_each_disqualified_left_row, for_each_matched_hash_group, gallop_advance_ge,
@@ -182,31 +181,11 @@ impl<'a> AsofExecCtx<'a> {
         seq: &mut u64,
         sink: &mut dyn BatchSink,
     ) -> Result<(), EngineError> {
-        let mut l_buf = Vec::with_capacity(BATCH_SIZE.min(pairs.len()));
-        let mut r_buf = Vec::with_capacity(BATCH_SIZE.min(pairs.len()));
-        for chunk in pairs.chunks(BATCH_SIZE) {
-            if self.cancel.is_cancelled() {
-                return Err(EngineError::Cancelled);
-            }
-            l_buf.clear();
-            r_buf.clear();
-            for &(l, r) in chunk {
-                l_buf.push(l);
-                r_buf.push(r);
-            }
-            let batch = gather_packed_pairs(
-                self.l_cache,
-                self.l_schema,
-                &l_buf,
-                self.r_cache,
-                self.r_schema,
-                &r_buf,
-                *seq,
-                self.acct,
-            )?;
-            *seq += 1;
-            sink.push_batch(batch)?;
-        }
+        let mut emit = self.new_emitter();
+        emit.seq = *seq;
+        emit.flush_pairs(pairs, self.cancel, sink)?;
+        emit.flush(self.cancel, sink)?;
+        *seq = emit.seq;
         Ok(())
     }
 }
@@ -536,6 +515,157 @@ fn reset_pair_buf<T>(buf: &mut Vec<T>, is_last: bool) {
 
 /// Shared parallel partition-stealing driver, result draining, and unmatched-left emission for
 /// tiered ASOF joins (`AsOfEntry16`/`24`/`32`).
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn resolve_pair_collisions<T: HasHashKey>(
+    lp: &mut [T],
+    rp: &mut [T],
+    l_arena: &PinnedBatchArena<'_>,
+    r_arena: &PinnedBatchArena<'_>,
+    spec: &JoinSpec,
+) -> (bool, bool) {
+    let cmp_mode = spec.dialect.cmp_mode();
+    (
+        resolve_hash_collisions(lp, l_arena, &spec.left_keys, &spec.null_eq, cmp_mode),
+        resolve_hash_collisions(rp, r_arena, &spec.right_keys, &spec.null_eq, cmp_mode),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reserve_asof_scratch<E>(
+    l_parts: &[Vec<E>],
+    r_parts: &[Vec<E>],
+    workers: usize,
+    avg_part_rows: usize,
+    entry_sz: usize,
+    res: &MemoryReservation,
+) -> Result<usize, EngineError> {
+    let mut scratch_reserved = workers
+        .saturating_mul(avg_part_rows)
+        .saturating_mul(entry_sz);
+    let actual_scratch_bytes = worst_case_scratch_bytes(
+        l_parts.iter().zip(r_parts).map(|(lp, rp)| {
+            if lp.is_empty() || rp.is_empty() {
+                0
+            } else {
+                lp.len().max(rp.len())
+            }
+        }),
+        workers,
+        entry_sz,
+    );
+    if actual_scratch_bytes > scratch_reserved {
+        res.try_reserve(actual_scratch_bytes - scratch_reserved)?;
+        scratch_reserved = actual_scratch_bytes;
+    } else if actual_scratch_bytes < scratch_reserved {
+        res.release(scratch_reserved - actual_scratch_bytes);
+        scratch_reserved = actual_scratch_bytes;
+    }
+    Ok(scratch_reserved)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_seq_asof_partitions<E>(
+    ctx: AsofExecCtx<'_>,
+    mut l_parts: Vec<Vec<E>>,
+    mut r_parts: Vec<Vec<E>>,
+    unmatched_left: Vec<PackedRowRef>,
+    unmatched_held: usize,
+    scratch_reserved: usize,
+    scratch_cap_limit: usize,
+    res: &MemoryReservation,
+    sink: &mut dyn BatchSink,
+    row_ref: impl Fn(&E) -> PackedRowRef + Copy,
+    mut sort_part: impl FnMut(&mut Vec<E>, &mut Vec<E>, &mut Vec<E>),
+    mut merge_part: impl FnMut(&mut [E], &mut [E], &mut Vec<(PackedRowRef, PackedRowRef)>),
+) -> Result<(), EngineError> {
+    let num_parts = l_parts.len();
+    debug_assert!(num_parts >= 1);
+    let entry_sz = core::mem::size_of::<E>();
+    let pair_sz = core::mem::size_of::<(PackedRowRef, PackedRowRef)>();
+    let is_left = ctx.is_left;
+    let cancel = ctx.cancel;
+    let mut scratch = Vec::new();
+    let mut out_pairs = Vec::with_capacity(BATCH_SIZE);
+    let mut emit = ctx.new_emitter();
+    for p in 0..num_parts {
+        if cancel.is_cancelled() {
+            return Err(EngineError::Cancelled);
+        }
+        let is_last = p + 1 == num_parts;
+        let mut lp = core::mem::take(&mut l_parts[p]);
+        let mut rp = core::mem::take(&mut r_parts[p]);
+        let part_bytes = lp.len().saturating_add(rp.len()).saturating_mul(entry_sz);
+        if lp.is_empty() {
+            drop(lp);
+            drop(rp);
+            res.release(part_bytes);
+            if is_last {
+                scratch = Vec::new();
+                out_pairs = Vec::new();
+                res.release(scratch_reserved);
+            }
+            continue;
+        }
+        if rp.is_empty() {
+            drop(rp);
+            if is_left {
+                out_pairs.clear();
+                out_pairs.extend(lp.iter().map(|l| (row_ref(l), PackedRowRef::UNMATCHED)));
+            }
+            drop(lp);
+            let pair_bytes = if is_left {
+                out_pairs.len().saturating_mul(pair_sz)
+            } else {
+                0
+            };
+            let held = pair_bytes.min(part_bytes);
+            res.release(part_bytes - held);
+            if is_last {
+                scratch = Vec::new();
+                res.release(scratch_reserved);
+            }
+            if is_left {
+                emit.flush_pairs(&out_pairs, cancel, sink)?;
+            }
+            reset_pair_buf(&mut out_pairs, is_last);
+            res.release(held);
+            continue;
+        }
+        sort_part(&mut lp, &mut rp, &mut scratch);
+        if is_last {
+            scratch = Vec::new();
+            res.release(scratch_reserved);
+        } else if scratch.capacity() > scratch_cap_limit {
+            scratch = Vec::new();
+        }
+        out_pairs.clear();
+        merge_part(&mut lp, &mut rp, &mut out_pairs);
+        drop(lp);
+        drop(rp);
+        let pair_bytes = out_pairs.len().saturating_mul(pair_sz);
+        let held = pair_bytes.min(part_bytes);
+        res.release(part_bytes - held);
+        emit.flush_pairs(&out_pairs, cancel, sink)?;
+        reset_pair_buf(&mut out_pairs, is_last);
+        res.release(held);
+    }
+    drop(l_parts);
+    drop(r_parts);
+    drop(out_pairs);
+    drop(scratch);
+    if is_left {
+        for l in unmatched_left {
+            emit.push(l, PackedRowRef::UNMATCHED, cancel, sink)?;
+        }
+    } else {
+        drop(unmatched_left);
+    }
+    res.release(unmatched_held);
+    debug_assert_eq!(res.used(), 0);
+    emit.flush(cancel, sink)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_parallel_asof_partitions<E: Send>(
     ctx: AsofExecCtx<'_>,
@@ -947,9 +1077,9 @@ fn execute_asof_tier16(
         Ok((sb.finish(), unmatched))
     };
 
-    let (mut l_parts, unmatched_left) =
+    let (l_parts, unmatched_left) =
         ingest_side(l_batches, &spec.left_keys, asof.left_col, l_gate, is_left)?;
-    let (mut r_parts, _) = ingest_side(r_batches, &spec.right_keys, asof.right_col, None, false)?;
+    let (r_parts, _) = ingest_side(r_batches, &spec.right_keys, asof.right_col, None, false)?;
 
     if cancel.is_cancelled() {
         return Err(EngineError::Cancelled);
@@ -968,133 +1098,47 @@ fn execute_asof_tier16(
     let workers = exec.parallelism().min(num_parts).max(1);
     let avg_part_rows = total.div_ceil(num_parts);
     let scratch_cap_limit = avg_part_rows.max(BATCH_SIZE);
-    let mut scratch_reserved = workers
-        .saturating_mul(avg_part_rows)
-        .saturating_mul(entry_sz);
-    let actual_scratch_bytes = worst_case_scratch_bytes(
-        l_parts.iter().zip(&r_parts).map(|(lp, rp)| {
-            if lp.is_empty() || rp.is_empty() {
-                0
-            } else {
-                lp.len().max(rp.len())
+    let scratch_reserved =
+        match reserve_asof_scratch(&l_parts, &r_parts, workers, avg_part_rows, entry_sz, res) {
+            Ok(v) => v,
+            Err(err) => {
+                drop((l_parts, r_parts, unmatched_left));
+                return if can_spill {
+                    Ok(AsofTierOutcome::NeedSpill)
+                } else {
+                    Err(err)
+                };
             }
-        }),
-        workers,
-        entry_sz,
-    );
-    if actual_scratch_bytes > scratch_reserved {
-        let delta = actual_scratch_bytes - scratch_reserved;
-        if let Err(err) = res.try_reserve(delta) {
-            drop(l_parts);
-            drop(r_parts);
-            drop(unmatched_left);
-            return if can_spill {
-                Ok(AsofTierOutcome::NeedSpill)
-            } else {
-                Err(err)
-            };
-        }
-        scratch_reserved = actual_scratch_bytes;
-    } else if actual_scratch_bytes < scratch_reserved {
-        res.release(scratch_reserved - actual_scratch_bytes);
-        scratch_reserved = actual_scratch_bytes;
-    }
+        };
 
     if workers <= 1 || num_parts == 1 {
-        debug_assert!(num_parts >= 1);
-        let pair_sz = core::mem::size_of::<(PackedRowRef, PackedRowRef)>();
-        let mut scratch = Vec::new();
-        let mut out_pairs = Vec::with_capacity(BATCH_SIZE);
-        let mut emit = ctx.new_emitter();
-        for p in 0..num_parts {
-            if cancel.is_cancelled() {
-                return Err(EngineError::Cancelled);
-            }
-            let is_last = p + 1 == num_parts;
-            let mut lp = core::mem::take(&mut l_parts[p]);
-            let mut rp = core::mem::take(&mut r_parts[p]);
-            let part_bytes = lp.len().saturating_add(rp.len()).saturating_mul(entry_sz);
-            if lp.is_empty() {
-                drop(lp);
-                drop(rp);
-                res.release(part_bytes);
-                if is_last {
-                    scratch = Vec::new();
-                    out_pairs = Vec::new();
-                    res.release(scratch_reserved);
-                }
-                continue;
-            }
-            if rp.is_empty() {
-                drop(rp);
-                if is_left {
-                    out_pairs.clear();
-                    out_pairs.extend(lp.iter().map(|l| (l.row_ref, PackedRowRef::UNMATCHED)));
-                }
-                drop(lp);
-                let pair_bytes = if is_left {
-                    out_pairs.len().saturating_mul(pair_sz)
-                } else {
-                    0
-                };
-                let held = pair_bytes.min(part_bytes);
-                res.release(part_bytes - held);
-                if is_last {
-                    scratch = Vec::new();
-                    res.release(scratch_reserved);
-                }
-                if is_left {
-                    emit.flush_pairs(&out_pairs, cancel, sink)?;
-                }
-                reset_pair_buf(&mut out_pairs, is_last);
-                res.release(held);
-                continue;
-            }
-            lsd_radix_sort_16(&mut rp, &mut scratch);
-            lsd_radix_sort_16(&mut lp, &mut scratch);
-            if is_last {
-                scratch = Vec::new();
-                res.release(scratch_reserved);
-            } else if scratch.capacity() > scratch_cap_limit {
-                scratch = Vec::new();
-            }
-            debug_assert!(rp.windows(2).all(|w| {
-                (w[0].eq_key32, w[0].order_key, w[0].row_ref.0)
-                    <= (w[1].eq_key32, w[1].order_key, w[1].row_ref.0)
-            }));
-            out_pairs.clear();
-            dispatch_asof_flags!(asof.cmp, is_left, {
-                merge_asof_u64_slice::<AsOfEntry16, _, ALLOW_EQ, INV_DIR, IS_LEFT>(
-                    &lp,
-                    &rp,
-                    tol,
-                    domain,
-                    &mut out_pairs,
-                );
-            });
-            drop(lp);
-            drop(rp);
-            let pair_bytes = out_pairs.len().saturating_mul(pair_sz);
-            let held = pair_bytes.min(part_bytes);
-            res.release(part_bytes - held);
-            emit.flush_pairs(&out_pairs, cancel, sink)?;
-            reset_pair_buf(&mut out_pairs, is_last);
-            res.release(held);
-        }
-        drop(l_parts);
-        drop(r_parts);
-        drop(out_pairs);
-        drop(scratch);
-        if is_left {
-            for l in unmatched_left {
-                emit.push(l, PackedRowRef::UNMATCHED, cancel, sink)?;
-            }
-        } else {
-            drop(unmatched_left);
-        }
-        res.release(unmatched_held);
-        debug_assert_eq!(res.used(), 0);
-        emit.flush(cancel, sink)?;
+        run_seq_asof_partitions(
+            ctx,
+            l_parts,
+            r_parts,
+            unmatched_left,
+            unmatched_held,
+            scratch_reserved,
+            scratch_cap_limit,
+            res,
+            sink,
+            |e| e.row_ref,
+            |lp, rp, scratch| {
+                lsd_radix_sort_16(rp, scratch);
+                lsd_radix_sort_16(lp, scratch);
+                debug_assert!(rp.windows(2).all(|w| {
+                    (w[0].eq_key32, w[0].order_key, w[0].row_ref.0)
+                        <= (w[1].eq_key32, w[1].order_key, w[1].row_ref.0)
+                }));
+            },
+            |lp, rp, out_pairs| {
+                dispatch_asof_flags!(asof.cmp, is_left, {
+                    merge_asof_u64_slice::<AsOfEntry16, _, ALLOW_EQ, INV_DIR, IS_LEFT>(
+                        lp, rp, tol, domain, out_pairs,
+                    );
+                });
+            },
+        )?;
         return Ok(AsofTierOutcome::Done);
     }
 
@@ -1170,7 +1214,7 @@ fn execute_asof_tier24(
         ..
     } = ctx;
     let inv_dir = matches!(asof.cmp, AsofCmp::Le | AsofCmp::Lt);
-    let cmp_mode = spec.dialect.cmp_mode();
+    let _cmp_mode = spec.dialect.cmp_mode();
     let total = l_arena.total_rows().max(r_arena.total_rows());
     let num_parts = choose_partition_count(total, true);
     let l_batches = l_arena.batches();
@@ -1319,9 +1363,9 @@ fn execute_asof_tier24(
         Ok((sb.finish(), unmatched))
     };
 
-    let (mut l_parts, unmatched_left) =
+    let (l_parts, unmatched_left) =
         ingest_side(l_batches, &spec.left_keys, asof.left_col, l_gate, is_left)?;
-    let (mut r_parts, _) = ingest_side(r_batches, &spec.right_keys, asof.right_col, None, false)?;
+    let (r_parts, _) = ingest_side(r_batches, &spec.right_keys, asof.right_col, None, false)?;
 
     if cancel.is_cancelled() {
         return Err(EngineError::Cancelled);
@@ -1340,213 +1384,56 @@ fn execute_asof_tier24(
     let workers = exec.parallelism().min(num_parts).max(1);
     let avg_part_rows = total.div_ceil(num_parts);
     let scratch_cap_limit = avg_part_rows.max(BATCH_SIZE);
-    let mut scratch_reserved = workers
-        .saturating_mul(avg_part_rows)
-        .saturating_mul(entry_sz);
-    let actual_scratch_bytes = worst_case_scratch_bytes(
-        l_parts.iter().zip(&r_parts).map(|(lp, rp)| {
-            if lp.is_empty() || rp.is_empty() {
-                0
-            } else {
-                lp.len().max(rp.len())
+    let scratch_reserved =
+        match reserve_asof_scratch(&l_parts, &r_parts, workers, avg_part_rows, entry_sz, res) {
+            Ok(v) => v,
+            Err(err) => {
+                drop((l_parts, r_parts, unmatched_left));
+                return if can_spill {
+                    Ok(AsofTierOutcome::NeedSpill)
+                } else {
+                    Err(err)
+                };
             }
-        }),
-        workers,
-        entry_sz,
-    );
-    if actual_scratch_bytes > scratch_reserved {
-        let delta = actual_scratch_bytes - scratch_reserved;
-        if let Err(err) = res.try_reserve(delta) {
-            drop(l_parts);
-            drop(r_parts);
-            drop(unmatched_left);
-            return if can_spill {
-                Ok(AsofTierOutcome::NeedSpill)
-            } else {
-                Err(err)
-            };
-        }
-        scratch_reserved = actual_scratch_bytes;
-    } else if actual_scratch_bytes < scratch_reserved {
-        res.release(scratch_reserved - actual_scratch_bytes);
-        scratch_reserved = actual_scratch_bytes;
-    }
+        };
 
     if workers <= 1 || num_parts == 1 {
-        debug_assert!(num_parts >= 1);
-        let pair_sz = core::mem::size_of::<(PackedRowRef, PackedRowRef)>();
-        let mut scratch = Vec::new();
-        let mut emit = ctx.new_emitter();
-        let mut out_l = Vec::new();
-        let mut out_r = Vec::new();
-        let mut out_pairs = Vec::new();
-        for p in 0..num_parts {
-            if cancel.is_cancelled() {
-                return Err(EngineError::Cancelled);
-            }
-            let is_last = p + 1 == num_parts;
-            let mut lp = core::mem::take(&mut l_parts[p]);
-            let mut rp = core::mem::take(&mut r_parts[p]);
-            let part_bytes = lp.len().saturating_add(rp.len()).saturating_mul(entry_sz);
-            if lp.is_empty() {
-                drop(lp);
-                drop(rp);
-                res.release(part_bytes);
-                if is_last {
-                    scratch = Vec::new();
-                    out_pairs = Vec::new();
-                    out_l = Vec::new();
-                    out_r = Vec::new();
-                    res.release(scratch_reserved);
-                }
-                continue;
-            }
-            if rp.is_empty() {
-                drop(rp);
-                if is_left {
-                    out_pairs.clear();
-                    out_pairs.extend(lp.iter().map(|l| (l.row_ref, PackedRowRef::UNMATCHED)));
-                }
-                drop(lp);
-                let pair_bytes = if is_left {
-                    out_pairs.len().saturating_mul(pair_sz)
+        run_seq_asof_partitions(
+            ctx,
+            l_parts,
+            r_parts,
+            unmatched_left,
+            unmatched_held,
+            scratch_reserved,
+            scratch_cap_limit,
+            res,
+            sink,
+            |e| e.row_ref,
+            |lp, rp, scratch| {
+                lsd_radix_sort_24(rp, scratch);
+                lsd_radix_sort_24(lp, scratch);
+                debug_assert!(rp.windows(2).all(|w| {
+                    (w[0].eq_key_or_hash, w[0].order_key, w[0].row_ref.0)
+                        <= (w[1].eq_key_or_hash, w[1].order_key, w[1].row_ref.0)
+                }));
+            },
+            |lp, rp, out_pairs| {
+                if is_hashed {
+                    let (lc, rc) = resolve_pair_collisions(lp, rp, l_arena, r_arena, spec);
+                    dispatch_asof_flags!(asof.cmp, is_left, {
+                        merge_slice_24_hashed::<ALLOW_EQ, INV_DIR, IS_LEFT>(
+                            lp, rp, l_arena, r_arena, spec, tol, domain, lc, rc, out_pairs,
+                        );
+                    });
                 } else {
-                    0
-                };
-                let held = pair_bytes.min(part_bytes);
-                res.release(part_bytes - held);
-                if is_last {
-                    scratch = Vec::new();
-                    out_l = Vec::new();
-                    out_r = Vec::new();
-                    res.release(scratch_reserved);
+                    dispatch_asof_flags!(asof.cmp, is_left, {
+                        merge_asof_u64_slice::<AsOfEntry24, _, ALLOW_EQ, INV_DIR, IS_LEFT>(
+                            lp, rp, tol, domain, out_pairs,
+                        );
+                    });
                 }
-                if is_left {
-                    emit.flush_pairs(&out_pairs, cancel, sink)?;
-                }
-                reset_pair_buf(&mut out_pairs, is_last);
-                res.release(held);
-                continue;
-            }
-            lsd_radix_sort_24(&mut rp, &mut scratch);
-            lsd_radix_sort_24(&mut lp, &mut scratch);
-            if is_last {
-                scratch = Vec::new();
-                res.release(scratch_reserved);
-            } else if scratch.capacity() > scratch_cap_limit {
-                scratch = Vec::new();
-            }
-            debug_assert!(rp.windows(2).all(|w| {
-                (w[0].eq_key_or_hash, w[0].order_key, w[0].row_ref.0)
-                    <= (w[1].eq_key_or_hash, w[1].order_key, w[1].row_ref.0)
-            }));
-            if is_hashed {
-                out_pairs.clear();
-                let lc = resolve_hash_collisions(
-                    &mut lp,
-                    l_arena,
-                    &spec.left_keys,
-                    &spec.null_eq,
-                    cmp_mode,
-                );
-                let rc = resolve_hash_collisions(
-                    &mut rp,
-                    r_arena,
-                    &spec.right_keys,
-                    &spec.null_eq,
-                    cmp_mode,
-                );
-                dispatch_asof_flags!(asof.cmp, is_left, {
-                    merge_slice_24_hashed::<ALLOW_EQ, INV_DIR, IS_LEFT>(
-                        &lp,
-                        &rp,
-                        l_arena,
-                        r_arena,
-                        spec,
-                        tol,
-                        domain,
-                        lc,
-                        rc,
-                        &mut out_pairs,
-                    );
-                });
-                drop(lp);
-                drop(rp);
-                let pair_bytes = out_pairs.len().saturating_mul(pair_sz);
-                let held = pair_bytes.min(part_bytes);
-                res.release(part_bytes - held);
-                if is_last {
-                    out_l = Vec::new();
-                    out_r = Vec::new();
-                }
-                emit.flush_pairs(&out_pairs, cancel, sink)?;
-                reset_pair_buf(&mut out_pairs, is_last);
-                res.release(held);
-            } else {
-                out_l.clear();
-                out_r.clear();
-                let mut split = SplitPairSink {
-                    l: &mut out_l,
-                    r: &mut out_r,
-                };
-                dispatch_asof_flags!(asof.cmp, is_left, {
-                    merge_asof_u64_slice::<AsOfEntry24, _, ALLOW_EQ, INV_DIR, IS_LEFT>(
-                        &lp, &rp, tol, domain, &mut split,
-                    );
-                });
-                drop(lp);
-                drop(rp);
-                debug_assert_eq!(out_l.len(), out_r.len());
-                let pair_bytes = out_l.len().saturating_mul(pair_sz);
-                let held = pair_bytes.min(part_bytes);
-                res.release(part_bytes - held);
-                if is_last {
-                    out_pairs = Vec::new();
-                }
-                for (lc, rc) in out_l.chunks(BATCH_SIZE).zip(out_r.chunks(BATCH_SIZE)) {
-                    if cancel.is_cancelled() {
-                        return Err(EngineError::Cancelled);
-                    }
-                    if lc.len() == BATCH_SIZE && emit.l_refs.is_empty() {
-                        let batch = gather_packed_pairs(
-                            ctx.l_cache,
-                            ctx.l_schema,
-                            lc,
-                            ctx.r_cache,
-                            ctx.r_schema,
-                            rc,
-                            emit.seq,
-                            ctx.acct,
-                        )?;
-                        emit.seq += 1;
-                        sink.push_batch(batch)?;
-                    } else {
-                        for (&lr, &rr) in lc.iter().zip(rc) {
-                            emit.push(lr, rr, cancel, sink)?;
-                        }
-                    }
-                }
-                reset_pair_buf(&mut out_l, is_last);
-                reset_pair_buf(&mut out_r, is_last);
-                res.release(held);
-            }
-        }
-        drop(l_parts);
-        drop(r_parts);
-        drop(out_pairs);
-        drop(out_l);
-        drop(out_r);
-        drop(scratch);
-        if is_left {
-            for l in unmatched_left {
-                emit.push(l, PackedRowRef::UNMATCHED, cancel, sink)?;
-            }
-        } else {
-            drop(unmatched_left);
-        }
-        res.release(unmatched_held);
-        debug_assert_eq!(res.used(), 0);
-        emit.flush(cancel, sink)?;
+            },
+        )?;
         return Ok(AsofTierOutcome::Done);
     }
 
@@ -1572,10 +1459,7 @@ fn execute_asof_tier24(
                     <= (w[1].eq_key_or_hash, w[1].order_key, w[1].row_ref.0)
             }));
             if is_hashed {
-                let lc =
-                    resolve_hash_collisions(lp, l_arena, &spec.left_keys, &spec.null_eq, cmp_mode);
-                let rc =
-                    resolve_hash_collisions(rp, r_arena, &spec.right_keys, &spec.null_eq, cmp_mode);
+                let (lc, rc) = resolve_pair_collisions(lp, rp, l_arena, r_arena, spec);
                 dispatch_asof_flags!(asof.cmp, is_left, {
                     merge_slice_24_hashed::<ALLOW_EQ, INV_DIR, IS_LEFT>(
                         lp,
@@ -1631,7 +1515,7 @@ fn execute_asof_tier32(
         ..
     } = ctx;
     let inv_dir = matches!(asof.cmp, AsofCmp::Le | AsofCmp::Lt);
-    let cmp_mode = spec.dialect.cmp_mode();
+    let _cmp_mode = spec.dialect.cmp_mode();
     let has_eq = eq_tier != EqKeyTier::None;
     let is_hashed = eq_tier == EqKeyTier::Hashed;
     let total = l_arena.total_rows().max(r_arena.total_rows());
@@ -1715,7 +1599,7 @@ fn execute_asof_tier32(
         Ok((sb.finish(), unmatched))
     };
 
-    let (mut l_parts, unmatched_left) = ingest_side(
+    let (l_parts, unmatched_left) = ingest_side(
         l_arena.batches(),
         &spec.left_keys,
         asof.left_col,
@@ -1723,7 +1607,7 @@ fn execute_asof_tier32(
         l_gate,
         is_left,
     )?;
-    let (mut r_parts, _) = ingest_side(
+    let (r_parts, _) = ingest_side(
         r_arena.batches(),
         &spec.right_keys,
         asof.right_col,
@@ -1749,156 +1633,48 @@ fn execute_asof_tier32(
     let workers = exec.parallelism().min(num_parts).max(1);
     let avg_part_rows = total.div_ceil(num_parts);
     let scratch_cap_limit = avg_part_rows.max(BATCH_SIZE);
-    let mut scratch_reserved = workers
-        .saturating_mul(avg_part_rows)
-        .saturating_mul(entry_sz);
-    let actual_scratch_bytes = worst_case_scratch_bytes(
-        l_parts.iter().zip(&r_parts).map(|(lp, rp)| {
-            if lp.is_empty() || rp.is_empty() {
-                0
-            } else {
-                lp.len().max(rp.len())
+    let scratch_reserved =
+        match reserve_asof_scratch(&l_parts, &r_parts, workers, avg_part_rows, entry_sz, res) {
+            Ok(v) => v,
+            Err(err) => {
+                drop((l_parts, r_parts, unmatched_left));
+                return Err(err);
             }
-        }),
-        workers,
-        entry_sz,
-    );
-    if actual_scratch_bytes > scratch_reserved {
-        let delta = actual_scratch_bytes - scratch_reserved;
-        if let Err(err) = res.try_reserve(delta) {
-            drop(l_parts);
-            drop(r_parts);
-            drop(unmatched_left);
-            return Err(err);
-        }
-        scratch_reserved = actual_scratch_bytes;
-    } else if actual_scratch_bytes < scratch_reserved {
-        res.release(scratch_reserved - actual_scratch_bytes);
-        scratch_reserved = actual_scratch_bytes;
-    }
+        };
 
     if workers <= 1 || num_parts == 1 {
-        debug_assert!(num_parts >= 1);
-        let pair_sz = core::mem::size_of::<(PackedRowRef, PackedRowRef)>();
-        let mut scratch = Vec::new();
-        let mut out_pairs = Vec::with_capacity(BATCH_SIZE);
-        let mut emit = ctx.new_emitter();
-        for p in 0..num_parts {
-            if cancel.is_cancelled() {
-                return Err(EngineError::Cancelled);
-            }
-            let is_last = p + 1 == num_parts;
-            let mut lp = core::mem::take(&mut l_parts[p]);
-            let mut rp = core::mem::take(&mut r_parts[p]);
-            let part_bytes = lp.len().saturating_add(rp.len()).saturating_mul(entry_sz);
-            if lp.is_empty() {
-                drop(lp);
-                drop(rp);
-                res.release(part_bytes);
-                if is_last {
-                    scratch = Vec::new();
-                    out_pairs = Vec::new();
-                    res.release(scratch_reserved);
-                }
-                continue;
-            }
-            if rp.is_empty() {
-                drop(rp);
-                if is_left {
-                    out_pairs.clear();
-                    out_pairs.extend(lp.iter().map(|l| (l.row_ref, PackedRowRef::UNMATCHED)));
-                }
-                drop(lp);
-                let pair_bytes = if is_left {
-                    out_pairs.len().saturating_mul(pair_sz)
+        return run_seq_asof_partitions(
+            ctx,
+            l_parts,
+            r_parts,
+            unmatched_left,
+            unmatched_held,
+            scratch_reserved,
+            scratch_cap_limit,
+            res,
+            sink,
+            |e| e.row_ref,
+            |lp, rp, scratch| {
+                lsd_radix_sort_32(rp, scratch);
+                lsd_radix_sort_32(lp, scratch);
+                debug_assert!(rp.windows(2).all(|w| {
+                    (w[0].eq_u64, w[0].order_hi, w[0].order_lo, w[0].row_ref.0)
+                        <= (w[1].eq_u64, w[1].order_hi, w[1].order_lo, w[1].row_ref.0)
+                }));
+            },
+            |lp, rp, out_pairs| {
+                let (lc, rc) = if is_hashed {
+                    resolve_pair_collisions(lp, rp, l_arena, r_arena, spec)
                 } else {
-                    0
+                    (false, false)
                 };
-                let held = pair_bytes.min(part_bytes);
-                res.release(part_bytes - held);
-                if is_last {
-                    scratch = Vec::new();
-                    res.release(scratch_reserved);
-                }
-                if is_left {
-                    emit.flush_pairs(&out_pairs, cancel, sink)?;
-                }
-                reset_pair_buf(&mut out_pairs, is_last);
-                res.release(held);
-                continue;
-            }
-            lsd_radix_sort_32(&mut rp, &mut scratch);
-            lsd_radix_sort_32(&mut lp, &mut scratch);
-            if is_last {
-                scratch = Vec::new();
-                res.release(scratch_reserved);
-            } else if scratch.capacity() > scratch_cap_limit {
-                scratch = Vec::new();
-            }
-            debug_assert!(rp.windows(2).all(|w| {
-                (w[0].eq_u64, w[0].order_hi, w[0].order_lo, w[0].row_ref.0)
-                    <= (w[1].eq_u64, w[1].order_hi, w[1].order_lo, w[1].row_ref.0)
-            }));
-            let (lc, rc) = if is_hashed {
-                (
-                    resolve_hash_collisions(
-                        &mut lp,
-                        l_arena,
-                        &spec.left_keys,
-                        &spec.null_eq,
-                        cmp_mode,
-                    ),
-                    resolve_hash_collisions(
-                        &mut rp,
-                        r_arena,
-                        &spec.right_keys,
-                        &spec.null_eq,
-                        cmp_mode,
-                    ),
-                )
-            } else {
-                (false, false)
-            };
-            out_pairs.clear();
-            dispatch_asof_flags!(asof.cmp, is_left, {
-                merge_slice_32::<ALLOW_EQ, INV_DIR, IS_LEFT>(
-                    &lp,
-                    &rp,
-                    l_arena,
-                    r_arena,
-                    spec,
-                    asof,
-                    tol,
-                    is_hashed,
-                    lc,
-                    rc,
-                    &mut out_pairs,
-                );
-            });
-            drop(lp);
-            drop(rp);
-            let pair_bytes = out_pairs.len().saturating_mul(pair_sz);
-            let held = pair_bytes.min(part_bytes);
-            res.release(part_bytes - held);
-            emit.flush_pairs(&out_pairs, cancel, sink)?;
-            reset_pair_buf(&mut out_pairs, is_last);
-            res.release(held);
-        }
-        drop(l_parts);
-        drop(r_parts);
-        drop(out_pairs);
-        drop(scratch);
-        if is_left {
-            for l in unmatched_left {
-                emit.push(l, PackedRowRef::UNMATCHED, cancel, sink)?;
-            }
-        } else {
-            drop(unmatched_left);
-        }
-        res.release(unmatched_held);
-        debug_assert_eq!(res.used(), 0);
-        emit.flush(cancel, sink)?;
-        return Ok(());
+                dispatch_asof_flags!(asof.cmp, is_left, {
+                    merge_slice_32::<ALLOW_EQ, INV_DIR, IS_LEFT>(
+                        lp, rp, l_arena, r_arena, spec, asof, tol, is_hashed, lc, rc, out_pairs,
+                    );
+                });
+            },
+        );
     }
 
     run_parallel_asof_partitions(
@@ -1923,10 +1699,7 @@ fn execute_asof_tier32(
                     <= (w[1].eq_u64, w[1].order_hi, w[1].order_lo, w[1].row_ref.0)
             }));
             let (lc, rc) = if is_hashed {
-                (
-                    resolve_hash_collisions(lp, l_arena, &spec.left_keys, &spec.null_eq, cmp_mode),
-                    resolve_hash_collisions(rp, r_arena, &spec.right_keys, &spec.null_eq, cmp_mode),
-                )
+                resolve_pair_collisions(lp, rp, l_arena, r_arena, spec)
             } else {
                 (false, false)
             };
@@ -2108,6 +1881,23 @@ fn execute_asof_generic(
     }
 
     let ord_key = SortKey::asc(0);
+    let cmp_ord = |a_ar: &PinnedBatchArena<'_>,
+                   a_r: PackedRowRef,
+                   a_col: usize,
+                   b_ar: &PinnedBatchArena<'_>,
+                   b_r: PackedRowRef,
+                   b_col: usize| {
+        let (ab, ap) = a_r.unpack();
+        let (bb, bp) = b_r.unpack();
+        super::super::sort::cmp_col_rows_across(
+            &a_ar.batch(ab).columns[a_col],
+            ap,
+            &b_ar.batch(bb).columns[b_col],
+            bp,
+            &ord_key,
+            CmpMode::Sql3vl,
+        )
+    };
     sort_generic_24(
         &mut l_entries,
         |a, b| {
@@ -2118,11 +1908,14 @@ fn execute_asof_generic(
             }
         },
         |a, b| {
-            let (ab, ap) = a.row_ref.unpack();
-            let (bb, bp) = b.row_ref.unpack();
-            let av = l_arena.batch(ab).columns[asof.left_col].slice_row_typed_scalar(ap);
-            let bv = l_arena.batch(bb).columns[asof.left_col].slice_row_typed_scalar(bp);
-            cmp_scalars(&av, &bv, &ord_key, CmpMode::Sql3vl)
+            cmp_ord(
+                l_arena,
+                a.row_ref,
+                asof.left_col,
+                l_arena,
+                b.row_ref,
+                asof.left_col,
+            )
         },
     );
     sort_generic_24(
@@ -2135,11 +1928,14 @@ fn execute_asof_generic(
             }
         },
         |a, b| {
-            let (ab, ap) = a.row_ref.unpack();
-            let (bb, bp) = b.row_ref.unpack();
-            let av = r_arena.batch(ab).columns[asof.right_col].slice_row_typed_scalar(ap);
-            let bv = r_arena.batch(bb).columns[asof.right_col].slice_row_typed_scalar(bp);
-            cmp_scalars(&av, &bv, &ord_key, CmpMode::Sql3vl)
+            cmp_ord(
+                r_arena,
+                a.row_ref,
+                asof.right_col,
+                r_arena,
+                b.row_ref,
+                asof.right_col,
+            )
         },
     );
 
@@ -2188,19 +1984,30 @@ fn execute_asof_generic(
                 return Ok(());
             };
             let mut rp = 0usize;
-            let r_val = |idx: usize| -> ScalarValue {
-                let (rb, rpi) = r_grp[idx].row_ref.unpack();
-                r_arena.batch(rb).columns[asof.right_col].slice_row_typed_scalar(rpi)
+            let has_tol = asof.tolerance.is_some();
+            let pair_tol_ok = |l_ref: PackedRowRef, r_ref: PackedRowRef| -> bool {
+                if !has_tol {
+                    return true;
+                }
+                let (lb, lp) = l_ref.unpack();
+                let (rb, rpi) = r_ref.unpack();
+                let lv = l_arena.batch(lb).columns[asof.left_col].slice_row_typed_scalar(lp);
+                let rv = r_arena.batch(rb).columns[asof.right_col].slice_row_typed_scalar(rpi);
+                if inv_dir {
+                    tol_ok(&rv, &lv)
+                } else {
+                    tol_ok(&lv, &rv)
+                }
             };
+            let mut cached_rp;
+            let mut cached_ord = Ordering::Equal;
             for (idx, l) in l_grp.iter().enumerate() {
                 if (idx & 1023) == 0 && cancel.is_cancelled() {
                     return Err(EngineError::Cancelled);
                 }
-                let (lb, lp) = l.row_ref.unpack();
-                let lv = l_arena.batch(lb).columns[asof.left_col].slice_row_typed_scalar(lp);
+                cached_rp = usize::MAX;
                 let matched = if !inv_dir {
-                    let qualifies = |rv: &ScalarValue| {
-                        let ord = cmp_scalars(rv, &lv, &ord_key, CmpMode::Sql3vl);
+                    let qualifies_ord = |ord: Ordering| {
                         if allow_eq {
                             ord != Ordering::Greater
                         } else {
@@ -2211,20 +2018,49 @@ fn execute_asof_generic(
                         if (rp & 1023) == 0 && cancel.is_cancelled() {
                             return Err(EngineError::Cancelled);
                         }
-                        if qualifies(&r_val(rp + 1)) {
+                        let next_ord = cmp_ord(
+                            r_arena,
+                            r_grp[rp + 1].row_ref,
+                            asof.right_col,
+                            l_arena,
+                            l.row_ref,
+                            asof.left_col,
+                        );
+                        if qualifies_ord(next_ord) {
                             rp += 1;
+                            cached_rp = rp;
+                            cached_ord = next_ord;
                         } else {
                             break;
                         }
                     }
-                    let rv = r_val(rp);
-                    (qualifies(&rv) && tol_ok(&lv, &rv)).then_some(r_grp[rp].row_ref)
+                    let ord = if cached_rp == rp {
+                        cached_ord
+                    } else {
+                        cmp_ord(
+                            r_arena,
+                            r_grp[rp].row_ref,
+                            asof.right_col,
+                            l_arena,
+                            l.row_ref,
+                            asof.left_col,
+                        )
+                    };
+                    (qualifies_ord(ord) && pair_tol_ok(l.row_ref, r_grp[rp].row_ref))
+                        .then_some(r_grp[rp].row_ref)
                 } else {
                     while rp < r_grp.len() {
                         if (rp & 1023) == 0 && cancel.is_cancelled() {
                             return Err(EngineError::Cancelled);
                         }
-                        let ord = cmp_scalars(&r_val(rp), &lv, &ord_key, CmpMode::Sql3vl);
+                        let ord = cmp_ord(
+                            r_arena,
+                            r_grp[rp].row_ref,
+                            asof.right_col,
+                            l_arena,
+                            l.row_ref,
+                            asof.left_col,
+                        );
                         if if allow_eq {
                             ord == Ordering::Less
                         } else {
@@ -2235,7 +2071,8 @@ fn execute_asof_generic(
                             break;
                         }
                     }
-                    (rp < r_grp.len() && tol_ok(&r_val(rp), &lv)).then(|| r_grp[rp].row_ref)
+                    (rp < r_grp.len() && pair_tol_ok(l.row_ref, r_grp[rp].row_ref))
+                        .then(|| r_grp[rp].row_ref)
                 };
                 if let Some(rr) = matched {
                     emit.push(l.row_ref, rr, cancel, sink)?;
@@ -2643,7 +2480,8 @@ fn execute_asof_spilled(
 
     let mut cur_r_eq: Option<u64> = None;
     let mut best_r_ok: u64 = 0;
-    let mut best_r_vals: Option<Vec<ScalarValue>> = None;
+    let mut has_best_r = false;
+    let mut best_r_vals: Vec<ScalarValue> = Vec::with_capacity(r_schema.len());
     let extract_keys =
         |b: &OwnedBatch, r: usize, eq_c: Option<usize>, ord_c: usize| -> (u64, u64) {
             let ek = eq_c.map_or(0, |c| encode_spill_eq(&b.columns[c], r, eq_tier));
@@ -2661,7 +2499,7 @@ fn execute_asof_spilled(
         let (l_ek, l_ok) = extract_keys(lb, lr, l_eq_c, asof.left_col);
         if cur_r_eq != Some(l_ek) {
             cur_r_eq = Some(l_ek);
-            best_r_vals = None;
+            has_best_r = false;
         }
         let mut r_steps = 0usize;
         while !r_heap.heap.is_empty() {
@@ -2683,26 +2521,30 @@ fn execute_asof_spilled(
             if !qualifies {
                 break;
             }
-            if !inv_dir || best_r_vals.is_none() || r_ok > best_r_ok {
+            if !inv_dir || !has_best_r || r_ok > best_r_ok {
                 best_r_ok = r_ok;
-                best_r_vals = Some(
-                    (0..r_schema.len())
-                        .map(|c| rb.columns[c].slice_row_typed_scalar(rr))
-                        .collect(),
-                );
+                best_r_vals.clear();
+                best_r_vals
+                    .extend((0..r_schema.len()).map(|c| rb.columns[c].slice_row_typed_scalar(rr)));
+                has_best_r = true;
             }
             r_heap.advance_root(&mut r_cursors)?;
         }
 
-        let matched = best_r_vals.as_ref().filter(|_| {
-            if inv_dir {
+        let matched = has_best_r
+            && if inv_dir {
                 within_tol_u64::<true>(l_ok, best_r_ok, tol, domain)
             } else {
                 within_tol_u64::<false>(l_ok, best_r_ok, tol, domain)
-            }
-        });
-        if matched.is_some() || is_left {
-            out.push_row(lb, lr, l_schema.len(), matched.map(Vec::as_slice), sink)?;
+            };
+        if matched || is_left {
+            out.push_row(
+                lb,
+                lr,
+                l_schema.len(),
+                matched.then_some(best_r_vals.as_slice()),
+                sink,
+            )?;
         }
         l_heap.advance_root(&mut l_cursors)?;
     }
@@ -3025,9 +2867,7 @@ pub(crate) fn merge_slice_32_for_test(
 ) {
     let mut lp = left.to_vec();
     let mut rp = right.to_vec();
-    let cmp_mode = spec.dialect.cmp_mode();
-    let lc = resolve_hash_collisions(&mut lp, l_arena, &spec.left_keys, &spec.null_eq, cmp_mode);
-    let rc = resolve_hash_collisions(&mut rp, r_arena, &spec.right_keys, &spec.null_eq, cmp_mode);
+    let (lc, rc) = resolve_pair_collisions(&mut lp, &mut rp, l_arena, r_arena, spec);
     merge_slice_32::<true, false, false>(
         &lp,
         &rp,

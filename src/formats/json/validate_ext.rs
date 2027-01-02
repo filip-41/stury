@@ -335,22 +335,14 @@ fn normalize_json5_num_into(raw: &[u8], out: &mut Vec<u8>) -> u16 {
         if neg {
             out.push(b'-');
         }
-        let nz = hex.iter().position(|&b| b != b'0').unwrap_or(hex.len());
-        let mut digits = alloc::vec![0u8];
-        for &b in &hex[nz..] {
-            let mut carry = u32::from(hex_nibble(b));
-            for d in &mut digits {
-                let v = u32::from(*d) * 16 + carry;
-                *d = (v % 10) as u8;
-                carry = v / 10;
-            }
-            while carry > 0 {
-                digits.push((carry % 10) as u8);
-                carry /= 10;
-            }
-        }
         let s0 = out.len();
-        out.extend(digits.iter().rev().map(|&d| b'0' + d));
+        let nz = hex.iter().position(|&b| b != b'0').unwrap_or(hex.len());
+        let trimmed = &hex[nz..];
+        if trimmed.is_empty() {
+            out.push(b'0');
+        } else {
+            let _ = crate::model::diag::radix_to_decimal(trimmed, 16, out);
+        }
         return if out.len() - s0 <= 18 {
             node_flags::INT_FAST
         } else {

@@ -1,7 +1,6 @@
 //! Trivia policies, 4-zone comment ownership classification, and interior-only layout queries.
 
 #![forbid(unsafe_code)]
-#![allow(dead_code)]
 
 use alloc::format;
 use alloc::vec;
@@ -38,8 +37,6 @@ pub(crate) struct LeadingSplit {
 /// Classification of a token's trailing trivia (Zone 3) for separator splicing and deletion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct TrailingSplit {
-    /// Index in `trailing` where a comma/separator splices (before any Zone 3 inline comment).
-    pub splice_point: usize,
     /// Index of the first same-line comment piece, if any.
     pub inline_comment_start: Option<usize>,
     /// Index of the first [`TriviaKind::Newline`], or `trailing.len()`.
@@ -99,7 +96,6 @@ pub(crate) fn classify_inline_trailing(trailing: &[TriviaPiece]) -> TrailingSpli
         .iter()
         .position(|p| p.kind().is_comment());
     TrailingSplit {
-        splice_point: 0,
         inline_comment_start,
         first_newline,
     }
@@ -123,6 +119,7 @@ trivia_fns!(
     /// Detects the line-ending style (`b"\r\n"` vs `b"\n"`) strictly from interior tokens/trivia of `container`.
     pub(crate) fn detect_newline_style_opt(tree: &CstTree, container: NodeId) -> Option<&'static [u8]> = find_interior_nl(tree, container, false);
     /// Detects the line-ending style (`b"\r\n"` vs `b"\n"`) strictly from interior tokens/trivia of `container` (defaults to `b"\n"`).
+    #[allow(dead_code)]
     pub(crate) fn detect_newline_style(tree: &CstTree, container: NodeId) -> &'static [u8] = detect_newline_style_opt(tree, container).unwrap_or(b"\n");
     fn find_newline_in_bytes(bytes: &[u8]) -> Option<&'static [u8]> = bytes.iter().position(|&b| b == b'\n').map(|p| if p > 0 && bytes[p - 1] == b'\r' { b"\r\n".as_slice() } else { b"\n".as_slice() });
     fn leading_starts_at_line_start(leading: &[TriviaPiece], prev_had_nl: bool) -> bool = leading.iter().rev().find(|p| !p.kind().is_horizontal_ws()).map_or(prev_had_nl, |p| p.kind() == TriviaKind::Newline);
@@ -266,6 +263,7 @@ pub(crate) struct CommentStyle {
     pub pad_block_spaces: bool,
 }
 
+#[allow(dead_code)]
 impl CommentStyle {
     /// C-style comments (`// ...` and `/* ... */`) for JSONC / JSON5.
     pub(crate) const C_STYLE: Self = Self {
@@ -529,10 +527,7 @@ mod tests {
 
         let tr = classify_inline_trailing(&[sp, c2, nl3]);
         assert!(
-            tr.has_inline_comment()
-                && tr.splice_point == 0
-                && tr.inline_comment_start == Some(1)
-                && tr.first_newline == 2
+            tr.has_inline_comment() && tr.inline_comment_start == Some(1) && tr.first_newline == 2
         );
         let no_inline = classify_inline_trailing(&[nl1, c2]);
         assert!(!no_inline.has_inline_comment() && no_inline.first_newline == 0);

@@ -44,7 +44,7 @@ impl CstEditDriver for JsonCstAdapter {
     impl_driver_delegates!(
         fn parse(&self, src: SourceBuf) -> Result<CstTree, EE> = parse_json_cst(src, self.dialect());
         fn validate_bytes(&self, bytes: &[u8]) -> Result<(), EE> = match self.dialect() {
-            JsonDialect::Json => crate::formats::json::validate(bytes).map_err(|_| EE::InvalidResult),
+            JsonDialect::Json => crate::formats::json::validate(bytes, crate::formats::json::ParseOptions::default()).map_err(|_| EE::InvalidResult),
             d => validate_cst_bytes(bytes, |s| parse_json_cst(s, d), |t| project_json_tape(t).map(|_| ())),
         };
         fn project_tape<'t>(&self, tree: &'t CstTree) -> Result<(TreeTape<'t>, Option<TreeFacts>, Vec<TapeProvenance>), EE> = project_json_tape(tree);

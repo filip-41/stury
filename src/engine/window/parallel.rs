@@ -91,7 +91,7 @@ impl ChunkVecPool {
 
 #[inline]
 fn is_flat_non_null_col(col: &ColumnVector<'_>) -> bool {
-    col.is_fast_all_valid() && col.is_flat_fixed()
+    col.is_fast_all_valid() && col.absent().is_none() && col.is_flat_fixed()
 }
 
 #[inline]
@@ -147,7 +147,7 @@ pub(super) fn copy_input_columns_range(
         .columns
         .iter()
         .map(|col| {
-            if is_flat_non_null_col(col) && col.absent().is_none() {
+            if is_flat_non_null_col(col) {
                 return Ok(copy_or_gather_flat_col(col, full_order, start, end, None));
             }
             let mut dst = ColumnVector::new_empty(unwrap_dict_type(&col.logical_type), block_len);
@@ -203,6 +203,7 @@ pub(super) fn eval_single_partition_parallel(
     order: Option<&[u32]>,
     spec: &WindowSpec,
     cmp_mode: CmpMode,
+    hash_seed: u64,
     exec: &dyn Executor,
     cancel: &dyn CancelToken,
 ) -> Result<Vec<OwnedBatch>, EngineError> {
@@ -231,7 +232,7 @@ pub(super) fn eval_single_partition_parallel(
         });
 
     if workers <= 1 || has_non_par_ops || (small_bounded_rows.is_none() && !unbounded_prefix_rows) {
-        return build_partition_batches_auto(combined, order, spec, cmp_mode, None);
+        return build_partition_batches_auto(combined, order, spec, cmp_mode, hash_seed, None);
     }
 
     let block_size = n.div_ceil(workers);
@@ -241,7 +242,16 @@ pub(super) fn eval_single_partition_parallel(
             .next_multiple_of(BATCH_SIZE);
         let results = run_blocks_parallel(n.div_ceil(b_sz), workers, exec, cancel, |b_idx| {
             let range = (b_idx * b_sz, ((b_idx + 1) * b_sz).min(n));
-            eval_bounded_block_split(combined, order, range, span, cmp_mode, &spec.funcs, None)
+            eval_bounded_block_split(
+                combined,
+                order,
+                range,
+                span,
+                cmp_mode,
+                hash_seed,
+                &spec.funcs,
+                None,
+            )
         })?;
         let mut out_batches = Vec::with_capacity(n.div_ceil(BATCH_SIZE));
         for res in results {
@@ -266,12 +276,14 @@ pub(super) fn eval_single_partition_parallel(
 }
 
 /// Evaluates a bounded `ROWS` block directly into `BATCH_SIZE` [`OwnedBatch`]es.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn eval_bounded_block_split(
     combined: &OwnedBatch,
     full_order: Option<&[u32]>,
     (start, end): (usize, usize),
     span: (usize, usize),
     cmp_mode: CmpMode,
+    hash_seed: u64,
     funcs: &[WindowOp],
     mut pool: Option<&mut ChunkVecPool>,
 ) -> Result<Vec<OwnedBatch>, EngineError> {
@@ -289,16 +301,18 @@ pub(super) fn eval_bounded_block_split(
         halo_end - halo_start,
     );
     let halo_ord = full_order.map(|o| &o[halo_start..halo_end]);
+    enum WinCol {
+        Col(ColumnVector<'static>),
+        RowNumber,
+    }
+
     let mut gathered_f64: Vec<(usize, Vec<f64>)> = Vec::new();
-    let mut win_cols = Vec::with_capacity(funcs.len());
+    let mut win_cols: Vec<WinCol> = Vec::with_capacity(funcs.len());
     let mut lazy_fallback = None;
 
     for op in funcs {
         let col = match *op {
-            WindowOp::RowNumber => ColumnVector::new(
-                LogicalType::Int64,
-                ColumnData::FlatI64(((start + 1) as i64..=end as i64).collect()),
-            ),
+            WindowOp::RowNumber => WinCol::RowNumber,
             WindowOp::Sum(c) | WindowOp::Min(c) | WindowOp::Max(c)
                 if combined.columns[c].is_fast_all_valid()
                     && matches!(combined.columns[c].data, ColumnData::FlatF64(_)) =>
@@ -319,7 +333,7 @@ pub(super) fn eval_bounded_block_split(
                 } else {
                     &vals[halo_start..halo_end]
                 };
-                if matches!(op, WindowOp::Sum(_)) {
+                WinCol::Col(if matches!(op, WindowOp::Sum(_)) {
                     eval_bounded_f64_sum_direct(src, local, span)
                 } else {
                     eval_bounded_f64_minmax_direct(
@@ -329,7 +343,7 @@ pub(super) fn eval_bounded_block_split(
                         cmp_mode,
                         matches!(op, WindowOp::Max(_)),
                     )
-                }
+                })
             }
             WindowOp::Lag {
                 col,
@@ -342,7 +356,7 @@ pub(super) fn eval_bounded_block_split(
                 offset,
                 ref default,
                 ..
-            } => eval_lag_lead_slice(
+            } => WinCol::Col(eval_lag_lead_slice(
                 &combined.columns[col],
                 full_order,
                 n,
@@ -350,7 +364,7 @@ pub(super) fn eval_bounded_block_split(
                 offset,
                 matches!(op, WindowOp::Lag { .. }),
                 default.as_ref(),
-            )?,
+            )?),
             ref other => {
                 let needs_slice = local != (0, sub_len);
                 let (sub_order, sub_bounds, slice_sel) = lazy_fallback.get_or_insert_with(|| {
@@ -384,22 +398,63 @@ pub(super) fn eval_bounded_block_split(
                     bounds: sub_bounds,
                     kind: FrameKind::Rows,
                     exclude: FrameExclude::NoOthers,
+                    hash_seed,
                 };
                 let mut full_sub = eval_op_on_partition(combined, pf, cmp_mode, other)?;
                 if needs_slice {
                     full_sub.compact_by_sel(slice_sel);
                 }
-                full_sub
+                WinCol::Col(full_sub)
             }
         };
         win_cols.push(col);
     }
 
+    let make_row_numbers = |s: usize, e: usize, pool: Option<&mut ChunkVecPool>| {
+        let mut v = take_vec(pool.map(|p| &mut p.i64s), e - s);
+        v.extend((s + 1) as i64..=e as i64);
+        ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(v))
+    };
+
     if combined.columns.iter().all(is_flat_non_null_col)
-        && win_cols.iter().all(is_flat_non_null_col)
+        && win_cols.iter().all(|w| match w {
+            WinCol::Col(c) => is_flat_non_null_col(c),
+            WinCol::RowNumber => true,
+        })
     {
         let num_chunks = block_len.div_ceil(BATCH_SIZE);
         let mut out_batches = Vec::with_capacity(num_chunks);
+        if num_chunks == 1 {
+            let mut cols = Vec::with_capacity(combined.columns.len() + win_cols.len());
+            for (c_idx, col) in combined.columns.iter().enumerate() {
+                if let Some((_, gvals)) = gathered_f64.iter().find(|(c, _)| *c == c_idx) {
+                    let data = ColumnData::FlatF64(copy_flat_range(
+                        gvals,
+                        local,
+                        pool.as_deref_mut().map(|p| &mut p.f64s),
+                    ));
+                    cols.push(ColumnVector::new(LogicalType::Float64, data));
+                } else {
+                    cols.push(copy_or_gather_flat_col(
+                        col,
+                        full_order,
+                        start,
+                        end,
+                        pool.as_deref_mut(),
+                    ));
+                }
+            }
+            for wcol in win_cols {
+                match wcol {
+                    WinCol::Col(c) => cols.push(c),
+                    WinCol::RowNumber => {
+                        cols.push(make_row_numbers(start, end, pool.as_deref_mut()))
+                    }
+                }
+            }
+            out_batches.push(VectorBatch::dense(cols, block_len, 0));
+            return Ok(out_batches);
+        }
         for chunk_idx in 0..num_chunks {
             let (lo, hi) = (
                 chunk_idx * BATCH_SIZE,
@@ -425,13 +480,24 @@ pub(super) fn eval_bounded_block_split(
                 }
             }
             for wcol in &win_cols {
-                cols.push(copy_or_gather_flat_col(
-                    wcol,
-                    None,
-                    lo,
-                    hi,
-                    pool.as_deref_mut(),
-                ));
+                match wcol {
+                    WinCol::Col(c) => {
+                        cols.push(copy_or_gather_flat_col(
+                            c,
+                            None,
+                            lo,
+                            hi,
+                            pool.as_deref_mut(),
+                        ));
+                    }
+                    WinCol::RowNumber => {
+                        cols.push(make_row_numbers(
+                            start + lo,
+                            start + hi,
+                            pool.as_deref_mut(),
+                        ));
+                    }
+                }
             }
             out_batches.push(VectorBatch::dense(cols, hi - lo, 0));
         }
@@ -439,7 +505,10 @@ pub(super) fn eval_bounded_block_split(
     }
 
     let mut out_cols = copy_input_columns_range(combined, full_order, start, end)?;
-    out_cols.extend(win_cols);
+    out_cols.extend(win_cols.into_iter().map(|w| match w {
+        WinCol::Col(c) => c,
+        WinCol::RowNumber => make_row_numbers(start, end, None),
+    }));
     split_dense_owned_batch(VectorBatch::dense(out_cols, block_len, 0))
 }
 
@@ -697,11 +766,39 @@ fn eval_unbounded_prefix_parallel(
         .into_iter()
         .map(IntoIterator::into_iter)
         .collect();
+    let inputs_flat_non_null = combined.columns.iter().all(is_flat_non_null_col);
     for b in 0..num_blocks {
         let (s, e) = (b * block_size, ((b + 1) * block_size).min(n));
-        let mut cols = copy_input_columns_range(combined, order, s, e)?;
-        cols.extend(iters.iter_mut().map(|it| it.next().unwrap()));
-        out_batches.extend(split_dense_owned_batch(VectorBatch::dense(cols, e - s, 0))?);
+        let block_len = e - s;
+        let num_chunks = block_len.div_ceil(BATCH_SIZE);
+        let wcols: Vec<ColumnVector<'static>> =
+            iters.iter_mut().map(|it| it.next().unwrap()).collect();
+        if num_chunks == 1 {
+            let mut cols = copy_input_columns_range(combined, order, s, e)?;
+            cols.extend(wcols);
+            out_batches.push(VectorBatch::dense(cols, block_len, 0));
+        } else if inputs_flat_non_null && wcols.iter().all(is_flat_non_null_col) {
+            for chunk_idx in 0..num_chunks {
+                let (lo, hi) = (
+                    chunk_idx * BATCH_SIZE,
+                    ((chunk_idx + 1) * BATCH_SIZE).min(block_len),
+                );
+                let mut cols = Vec::with_capacity(combined.columns.len() + wcols.len());
+                for col in &combined.columns {
+                    cols.push(copy_or_gather_flat_col(col, order, s + lo, s + hi, None));
+                }
+                for wcol in &wcols {
+                    cols.push(copy_or_gather_flat_col(wcol, None, lo, hi, None));
+                }
+                out_batches.push(VectorBatch::dense(cols, hi - lo, 0));
+            }
+        } else {
+            let mut cols = copy_input_columns_range(combined, order, s, e)?;
+            cols.extend(wcols);
+            out_batches.extend(split_dense_owned_batch(VectorBatch::dense(
+                cols, block_len, 0,
+            ))?);
+        }
     }
     for (seq, b) in out_batches.iter_mut().enumerate() {
         b.batch_seq = seq as u64;

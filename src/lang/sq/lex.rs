@@ -98,16 +98,10 @@ pub(crate) enum TokKind {
 }
 
 const HARD_KW: &str = "absent and def elif else false for group if in input is let match not null or same then true where with yield";
-const CTX_KW: &str = "order limit offset by into on before after join left_join right_join full_join semi_join anti_join shape source import include as update check nulls asc desc from to set drop rename insert append prepend move merge assert warn over partition rows range groups between unbounded preceding following current row exclude ties no others ignore respect rollup cube grouping_sets";
 
 /// Hard keywords reserved in expression positions (usable after `.` and as object/shape keys).
 pub(crate) fn is_hard_keyword(s: &str) -> bool {
     HARD_KW.split(' ').any(|k| k == s)
-}
-
-/// Contextual keywords (clause heads, declarations, update/check verbs).
-pub(crate) fn is_contextual_keyword(s: &str) -> bool {
-    CTX_KW.split(' ').any(|k| k == s)
 }
 
 /// Tokenizes `src` into a token vector ending with [`TokKind::Eof`].

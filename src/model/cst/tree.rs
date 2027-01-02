@@ -399,17 +399,6 @@ impl ContainerHashIndex {
         child_idx: u32::MAX,
     };
 
-    /// Builds an open-addressed hash index for `count` children using `seed`.
-    #[inline]
-    #[must_use]
-    pub(crate) fn build<'a, F: FnMut(usize) -> Option<&'a [u8]>>(
-        count: usize,
-        seed: u64,
-        key_at: F,
-    ) -> Self {
-        Self::build_by(count, seed, true, key_at)
-    }
-
     /// Builds an open-addressed hash index for `count` children from arbitrary byte-slice keys.
     /// When `last_wins` is `true`, duplicate keys resolve to the last child; otherwise the first.
     #[must_use]
@@ -453,17 +442,6 @@ impl ContainerHashIndex {
         /// Returns `true` when empty.
         fn is_empty(&self) -> bool = self.len == 0;
     );
-
-    /// Finds the last matching child index for `key` (matching last-wins reader semantics).
-    #[inline]
-    #[must_use]
-    pub(crate) fn find<'a, F: FnMut(usize) -> Option<&'a [u8]>>(
-        &self,
-        key: &[u8],
-        key_at: F,
-    ) -> Option<usize> {
-        self.find_by(key, key_at)
-    }
 
     /// Finds the last matching child index for `key` using arbitrary byte-slice keys.
     #[must_use]
@@ -769,11 +747,21 @@ impl CstTree {
     #[must_use]
     pub(crate) fn find_token_parent(&self, tid: TokenId) -> Option<NodeId> {
         let target = ChildId::token(tid).ok()?;
-        if self.token(tid).is_none() || self.root.is_none() {
+        let tok = self.token(tid)?;
+        if self.root.is_none() {
             return None;
         }
+        let clean_span = (!tok.span.is_synth()
+            && (tok.flags & (token_flags::DIRTY | token_flags::SYNTHETIC)) == 0)
+            .then(|| (tok.span.offset() as usize, tok.span.end()));
         let mut stack = vec![self.root];
         while let Some(nid) = stack.pop() {
+            if let Some((t_lo, t_hi)) = clean_span
+                && let Some(range) = self.clean_subtree_origin_range(nid)
+                && (t_lo < range.start || t_hi > range.end)
+            {
+                continue;
+            }
             let kids = self.children_of(nid);
             if kids.contains(&target) {
                 return Some(nid);
@@ -1122,7 +1110,6 @@ impl CstBuilder {
     }
 
     tree_items! {
-        #[inline] #[must_use] #[allow(dead_code)] pub(crate) fn index_seed(&self) -> u64 { self.tree.index_seed }
         #[inline] #[allow(dead_code)] pub(crate) fn snapshot(&self) -> CstSnapshot { let t = &self.tree; CstSnapshot([t.nodes.len(), t.tokens.len(), t.children.len(), t.trivia.len(), t.trivia_overflow.len(), self.open.len(), self.pending_children.len()], self.open.last().and_then(|f| f.origin_lo), self.last_comment_end) }
         #[inline] #[allow(dead_code)] pub(crate) fn rollback(&mut self, CstSnapshot(l, lo, lce): CstSnapshot) { let t = &mut self.tree; t.nodes.truncate(l[0]); t.tokens.truncate(l[1]); t.children.truncate(l[2]); t.trivia.truncate(l[3]); t.trivia_overflow.truncate(l[4]); self.open.truncate(l[5]); self.pending_children.truncate(l[6]); self.last_comment_end = lce; if let Some(top) = self.open.last_mut() { top.origin_lo = lo; } }
         #[inline(always)] #[allow(dead_code)] pub(crate) fn push_src_trivia(&mut self, kind: TriviaKind, offset: usize, len: usize) -> Result<(), CstLimitError> { if len <= TriviaPiece::MAX_LEN && self.tree.trivia.len() < u32::MAX as usize { self.tree.trivia.push(TriviaPiece::from_src_parts(kind, offset as u32, len as u32)); if kind.is_comment() { self.last_comment_end = self.tree.trivia.len() as u32; } return Ok(()); } self.push_src_trivia_cold(kind, offset, len) }
@@ -1602,7 +1589,7 @@ mod tests {
         let member_10 = tree.children_of(root)[11].as_node().unwrap();
         let key_10 = tree.first_token(member_10).unwrap();
         {
-            let mut ed = crate::model::cst::BatchEditor::new(&mut tree);
+            let mut ed = crate::model::cst::editor::BatchEditor::new(&mut tree);
             ed.replace_token_bytes_in(member_10, key_10, b"\"renamed_k10\"".to_vec());
             ed.commit().unwrap();
         }
@@ -1618,7 +1605,7 @@ mod tests {
 
         // Second rename while `root` already has `SUBTREE_DIRTY` set must also invalidate!
         {
-            let mut ed = crate::model::cst::BatchEditor::new(&mut tree);
+            let mut ed = crate::model::cst::editor::BatchEditor::new(&mut tree);
             ed.replace_token_bytes_in(member_10, key_10, b"\"renamed_again\"".to_vec());
             ed.commit().unwrap();
         }

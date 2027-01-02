@@ -36,22 +36,22 @@ pub enum CoerceKind {
     Timestamp = 5,
     /// Explicit null coercion (`:null`).
     Null = 6,
-    /// Explicit string coercion (`:str`).
+    /// Explicit string coercion (`:string`).
     Str = 7,
 }
 
 impl CoerceKind {
-    /// Parses a coercion type name from `~peg` or Grok syntax.
+    /// Parses a canonical coercion type name from `~peg` or Grok syntax.
     #[must_use]
     pub(crate) fn from_name(name: &str) -> Option<Self> {
         Some(match name {
-            "int" | "i64" => Self::Int,
-            "float" | "f64" => Self::Float,
+            "int" => Self::Int,
+            "float" => Self::Float,
             "bool" => Self::Bool,
             "date" => Self::Date,
-            "timestamp" | "ts" => Self::Timestamp,
+            "timestamp" => Self::Timestamp,
             "null" => Self::Null,
-            "str" | "string" => Self::Str,
+            "string" => Self::Str,
             _ => return None,
         })
     }

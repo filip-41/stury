@@ -9,7 +9,7 @@ use super::build::{
     XmlBuildCtx, build_xml_element, build_xml_member_elements, child_outer_trivia,
     clone_parsed_xml_element, ensure_open_tag_newline, ensure_prev_child_newline,
     expand_if_self_closing, format_xml_scalar_for_text, parse_raw_xml_body, parse_raw_xml_element,
-    set_or_insert_attrs_on_tag, shift_xml_subtree_indent, xml_spec_scalar_str,
+    set_or_insert_attrs_on_tag, shift_xml_subtree_indent, xml_spec_items, xml_spec_scalar_str,
 };
 use super::facts::{
     delete_attr_node, delete_xml_attr_fact, delete_xml_pi_fact, mutate_xml_comment,
@@ -54,8 +54,8 @@ use crate::model::facts::{NamespaceTable, TreeFacts};
 
 impl CstEditDriver for XmlCstAdapter {
     impl_driver_delegates!(
-        fn parse(&self, src: SourceBuf) -> Result<CstTree, EE> = parse_xml_cst(src);
-        fn validate_bytes(&self, bytes: &[u8]) -> Result<(), EE> = validate_cst_bytes(bytes, parse_xml_cst, |t| project_xml_tape(t).map(|_| ()));
+        fn parse(&self, src: SourceBuf) -> Result<CstTree, EE> = parse_xml_cst(src, MAX_XML_DEPTH);
+        fn validate_bytes(&self, bytes: &[u8]) -> Result<(), EE> = validate_cst_bytes(bytes, |s| parse_xml_cst(s, MAX_XML_DEPTH), |t| project_xml_tape(t).map(|_| ()));
         fn project_tape<'t>(&self, tree: &'t CstTree) -> Result<(TreeTape<'t>, Option<TreeFacts>, Vec<TapeProvenance>), EE> = project_xml_tape(tree);
         fn root_value_node(&self, tree: &CstTree) -> Option<NodeId> = { let root = tree.root(); tree.is_kind(root, SK::XML_DOCUMENT).then_some(root) };
         fn move_node(&self, tree: &mut CstTree, src: ChildId, dst_container: ChildId, pos: Position, policy: CommentPolicy) -> Result<DeleteOutcome, EE> = move_xml_element(tree, src, dst_container, pos, policy);
@@ -860,8 +860,7 @@ fn move_xml_element(
         Ok(moved)
     })?;
 
-    let final_dst_scope = effective_scope_at(tree, dst_elem, true)?;
-    validate_subtree_namespaces(tree, moved_elem, &final_dst_scope, dst_depth + 1)?;
+    validate_subtree_namespaces(tree, moved_elem, &dst_scope, dst_depth + 1)?;
     Ok(DeleteOutcome {
         deleted_first_token,
         hoisted,
@@ -878,21 +877,19 @@ fn xml_patch_step<'s>(t: &CstTree, cur: NodeId, seg: &'s str) -> Option<PatchSte
     })?
 }
 
-fn xml_spec_items(val: &VS) -> Result<&[VS], EE> {
-    match val {
-        VS::Array(xs) if xs.is_empty() => Err(EE::EmptyMarkupArray),
-        VS::Array(xs) => Ok(xs),
-        other => Ok(core::slice::from_ref(other)),
-    }
-}
-
 fn render_xml_spec_string(t: &CstTree, nid: NodeId, val: &VS) -> Result<String, EE> {
     let (tag, scope, pres) = (
         elem_tag_str(t, nid)?,
         effective_scope_at(t, nid, false)?,
         XmlElement::has_xml_space_preserve(t, nid),
     );
-    let mut tmp = parse_xml_cst(SourceBuf::from_utf8(b"<_/>".to_vec())?)?;
+    let mut b = crate::model::cst::tree::CstBuilder::new(
+        crate::model::format::FormatId::Xml,
+        SourceBuf::from_utf8(Vec::new())?,
+    );
+    b.start_node(SK::XML_DOCUMENT, 0, 0)?;
+    b.finish_node()?;
+    let mut tmp = b.finish()?;
     let ctx = XmlBuildCtx {
         indent: Vec::new(),
         step: b"  ".to_vec(),

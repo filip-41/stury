@@ -102,15 +102,14 @@ pub(crate) fn try_format_json_cst(
         && let Some(drv) = cst_driver(from)
     {
         // Always run full semantic validation (duplicate keys, YAML alias/depth caps,
-        // TOML 1.0 vs 1.1 rules, XML namespaces/entities) before returning preserved bytes.
+        // TOML 1.1 rules, XML namespaces/entities) before returning preserved bytes.
         with_doc_tape::<(), SourceError>(bytes, from, ro, |_, _| Ok(()))?;
-        let src = source_buf(from, bytes).map_err(CstFormatError::Source)?;
-        let _tree = drv.parse(src).map_err(|e| CstFormatError::Edit(from, e))?;
         if opts.indent == 2 && !opts.tab {
             return Ok(Some(bytes.to_vec()));
         }
         if matches!(from, F::Yaml | F::Xml) {
-            let mut tree = _tree;
+            let src = source_buf(from, bytes).map_err(CstFormatError::Source)?;
+            let mut tree = drv.parse(src).map_err(|e| CstFormatError::Edit(from, e))?;
             match drv.reflow_root(&mut tree, opts.indent as usize, opts.tab) {
                 Ok(()) => return Ok(Some(render_cst_with_trailing_nl(&tree))),
                 Err(EditError::LayoutConflict) if opts.facts_policy != FactsPolicy::Refuse => {

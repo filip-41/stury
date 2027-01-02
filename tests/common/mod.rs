@@ -122,11 +122,11 @@ pub fn encode_utf32(s: &str, be: bool, with_bom: bool) -> Vec<u8> {
 
 #[cfg(all(feature = "std", feature = "fmt-json"))]
 mod json_find_key {
-    use stury::formats::json::{ParseOptions, parse_with_tier};
+    use stury::formats::json::{ParseOptions, parse};
     use stury::kern::{IsaTier, detect_tier};
     use stury::model::{
         DemandSink, NodeKind, NodeRole, ParseError, ParseErrorKind, SinkAction, node_flags,
-        unescape_json_string,
+        unescape_json_string_append,
     };
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -187,7 +187,8 @@ mod json_find_key {
                     self.matched_key = if (flags & node_flags::NEEDS_DECODE) == 0 {
                         raw == self.key
                     } else {
-                        if unescape_json_string(raw, &mut self.decode_buf).is_err() {
+                        self.decode_buf.clear();
+                        if unescape_json_string_append(raw, &mut self.decode_buf).is_err() {
                             self.oom = true;
                             return ((), SinkAction::Abort);
                         }
@@ -245,7 +246,7 @@ mod json_find_key {
         opts: ParseOptions,
     ) -> Result<Option<FoundSpan>, ParseError> {
         let mut sink = FindFirstKeySink::new(src, key);
-        match parse_with_tier(src, &mut sink, tier, opts) {
+        match parse(src, &mut sink, opts.with_tier(tier)) {
             Ok(_) => Ok(sink.found),
             Err(e) if e.kind == ParseErrorKind::SinkAborted && sink.oom => {
                 Err(ParseError::from_u64(e.offset, ParseErrorKind::OutOfMemory))

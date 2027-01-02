@@ -445,9 +445,7 @@ fn jq_uses_hooks(p: &stury::ir::JqProgram, vars: &BTreeMap<String, ScalarValue>)
         }),
         stury::ir::Op::CallBuiltin => matches!(
             p.builtin_name(*i),
-            Some(
-                "input_filename" | "input_line_number" | "debug" | "stderr" | "modulemeta" | "env"
-            )
+            Some("input_filename" | "input_line_number" | "debug" | "stderr" | "modulemeta")
         ),
         _ => false,
     })
@@ -488,7 +486,7 @@ fn compile_jq_cli(
         loader: (!(sr.is_empty() && o.filter_file.is_none())).then_some(&loader),
         enable_hybrid_split: hybrid,
     };
-    stury::lang::jq::compile_jq_with_options(flt, &copts).map_err(|e| {
+    stury::lang::jq::compile_jq(flt, &copts).map_err(|e| {
         let mut err = E::compile(format!("{e}"), Some(flt), Some(e.offset));
         if let Some(h) = cross_dialect_hint(o, flt, super::args::QueryLang::Jq) {
             err = err.with_hint(h);
@@ -611,7 +609,7 @@ impl ReusableVmStore {
         let mut st = self
             .take_prepared(sess)
             .detach_and_rebind_with_visitor(src, |v| sess.visit_cached_roots(v));
-        let h = ValueHandle::from_tree_node(st.attach_tape_with_facts(tape, facts), 0);
+        let h = ValueHandle::from_tree_node(st.attach_tape(tape, facts), 0);
         (st, h)
     }
 
@@ -748,7 +746,7 @@ impl LazyJsonState {
                 continue;
             }
             let sl = &self.buf[self.pos..];
-            match fjson::build_with_options(sl, self.po) {
+            match fjson::build(sl, self.po) {
                 Ok(t) => {
                     let consumed = (t.root_close() as usize).max(1);
                     let self_delim = matches!(
@@ -943,7 +941,7 @@ fn step_lazy_ndjson(
                 Err(_) => {}
             }
         }
-        let t = fjson::build_with_options(b, po).map_err(|e| {
+        let t = fjson::build(b, po).map_err(|e| {
             let err = if cancel::is_cancelled() {
                 cancel::cancelled_error()
             } else {
@@ -1135,7 +1133,7 @@ impl<'a> CliLazyInputStream<'a> {
                 let mut r = into_br(src);
                 let mut items = VecDeque::new();
                 for_each_rs_stream(&mut *r, &name, eff.max_memory, true, |_, _, seg| {
-                    match fjson::build_with_options(seg, po) {
+                    match fjson::build(seg, po) {
                         Ok(t) => {
                             check_tape_node_cap(&name, eff.max_nodes, &t)?;
                             items.push_back(if eff.dups != CliDupsPolicy::Default {
@@ -1695,7 +1693,10 @@ fn parse_json_str_prefix(s: &str) -> Option<(String, &str)> {
         } else if b[i] == b'\\' {
             esc = true;
         } else if b[i] == b'"' {
-            let ScalarValue::Utf8(val) = fjson::build(&b[..=i]).ok()?.to_scalar(0) else {
+            let ScalarValue::Utf8(val) = fjson::build(&b[..=i], fjson::ParseOptions::default())
+                .ok()?
+                .to_scalar(0)
+            else {
                 return None;
             };
             return Some((val, s[i + 1..].trim_start()));
@@ -2361,7 +2362,7 @@ fn try_run_ndjson_jq_parallel(
                                     continue;
                                 }
                                 inputs += 1;
-                                let tape = match fjson::build_with_options(line, po) {
+                                let tape = match fjson::build(line, po) {
                                     Ok(t) => t,
                                     Err(e) => {
                                         stop_rel.fetch_min(rel, Ordering::Relaxed);
@@ -2685,8 +2686,7 @@ pub(crate) fn run_jq(o: &CliOptions, project_cfg: Option<&ProjectConfig>) -> Res
             let mut idx = 0i64;
             let eff = resolve_opt_for_file(o, project_cfg, (ctx.0 != "<stdin>").then_some(ctx.0));
             let ro = read_opts_from_cli(&eff)?;
-            let bypass_cst =
-                (f == F::Dotenv && eff.expand_env) || (f == F::Toml && eff.toml_spec == Some(0));
+            let bypass_cst = f == F::Dotenv && eff.expand_env;
             let enforce_facts = matches!(
                 eff.facts_policy,
                 super::args::CliFactsPolicy::Strict | super::args::CliFactsPolicy::Warn
@@ -2735,9 +2735,14 @@ pub(crate) fn run_jq(o: &CliOptions, project_cfg: Option<&ProjectConfig>) -> Res
                     let dup_policy = to_yaml_dup_policy(eff.dups);
                     for doc_idx in 0..docs.len() {
                         idx += 1;
+                        let mut yopts = stury::formats::yaml::YamlReadOptions::for_source_len(
+                            tree.source().len(),
+                        );
+                        (yopts.dup_policy, yopts.limits, yopts.schema) =
+                            (dup_policy, limits, schema);
                         let (tape, facts, _) =
-                            stury::formats::yaml::cst::project_yaml_document_tape_with_limits_and_schema(
-                                tree, doc_idx, dup_policy, limits, schema,
+                            stury::formats::yaml::cst::project_yaml_document_tape(
+                                tree, doc_idx, yopts,
                             )
                             .map_err(|e| E::rt_at(ctx.0, e))?;
                         check_tape_node_cap(ctx.0, eff.max_nodes, &tape)?;
@@ -2926,12 +2931,11 @@ mod tests {
 
     #[test]
     fn reusable_vm_store_invalidates_after_oversized_chunk_and_reuses_normal() {
-        let c = stury::lang::jq::compile_jq_with_options(".a + \"_suffix\"", &Default::default())
-            .unwrap();
+        let c = stury::lang::jq::compile_jq(".a + \"_suffix\"", &Default::default()).unwrap();
         let mut sess = JqSession::from_owned(Arc::new(c.program));
         let mut rstore = ReusableVmStore::new();
         let src = br#"{"a":"hello_world_long_string"}"#;
-        let tape = fjson::build(src).unwrap();
+        let tape = fjson::build(src, stury::formats::json::ParseOptions::default()).unwrap();
         // Normal doc reuses watermark across rows.
         let (mut st, h) = rstore.bind_tape(&mut sess, src, &tape);
         let _ = st.alloc_owned_str(b"row_scratch_payload_1234567890");
@@ -2949,7 +2953,7 @@ mod tests {
         // Next row prepares cleanly and allocates/flushes scratch without panicking.
         let mut st3 = rstore.take_prepared(&mut sess);
         let s = st3.alloc_owned_str(b"next_row_after_oversized_doc");
-        st3.flush_active_scratch();
+        st3.flush_active_scratch(None).unwrap();
         assert_eq!(st3.str_bytes(&s), b"next_row_after_oversized_doc");
         rstore.put(st3);
     }

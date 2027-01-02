@@ -24,8 +24,10 @@ pub const ARROW_FLAG_MAP_KEYS_SORTED: i64 = 4;
 
 /// POSIX errno constants returned by `ArrowArrayStream` callbacks.
 pub const ERRNO_EIO: c_int = 5;
-pub const ERRNO_ENOMEM: c_int = 12;
 pub const ERRNO_EINVAL: c_int = 22;
+
+pub(super) const VARIANT_EXT_NAME_KEY: &str = "ARROW:extension:name";
+pub(super) const VARIANT_EXT_NAME_VAL: &str = "arrow.parquet.variant";
 
 /// Apache Arrow C Data Interface `ArrowSchema` struct (`#[repr(C)]`).
 #[repr(C)]

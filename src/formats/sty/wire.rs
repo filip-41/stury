@@ -4,9 +4,7 @@
 
 use alloc::vec::Vec;
 
-#[cfg(test)]
-pub(crate) use crate::io::checksum::xxh64;
-pub(crate) use crate::io::checksum::{compute_masked_crc, xxh64_seed0};
+pub(crate) use crate::io::checksum::{compute_masked_crc, xxh64};
 use crate::io::compress::{BlockDecompressor, Codec};
 use crate::model::columnar::encoding::{self as col_enc, EncodingError};
 use crate::model::columnar::{BufferBacking, StringView, TimeUnit, ValidityBitmap};

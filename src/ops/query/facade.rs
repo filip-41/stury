@@ -18,12 +18,10 @@ use crate::engine::vm::{
 use crate::formats::dispatch::{ReadOptions, for_each_doc_tape, make_tree_writer, with_doc_tape};
 use crate::host::{CancelToken, Clock, Executor, NoopClock};
 use crate::ir::nav::{DisplaySuffix, NavPlan};
-use crate::lang::jq::{
-    CompiledJq, DEFAULT_MAX_JQ_DEPTH, JqCompileOptions, compile_jq_with_options,
-};
+use crate::lang::jq::{CompiledJq, DEFAULT_MAX_JQ_DEPTH, JqCompileOptions, compile_jq};
 use crate::lang::peg;
-use crate::lang::sq::{CompiledSq, ShadowingPolicy, SqCompileOptions, compile_sq_with_options};
-use crate::lang::sql::{ColumnDef, SqlCatalog, SqlOptions, TableSchema, compile_sql_with_options};
+use crate::lang::sq::{CompiledSq, SqCompileOptions, compile_sq};
+use crate::lang::sql::{ColumnDef, SqlCatalog, SqlOptions, TableSchema, compile_sql};
 use crate::lang::{CompileErrorKind, DEFAULT_MAX_QUERY_DEPTH};
 use crate::model::columnar::{
     ColumnVector, LogicalType, OwnedBatch, ScalarValue, widen_logical_type,
@@ -33,7 +31,7 @@ use crate::model::write::{WriteError, WriteOptions};
 use crate::model::{NodeKind, SourceError, TreeTape};
 
 use super::embed::EmbedRegistry;
-use super::sources::{BatchTableSource, TableSource, table_source_from_bytes};
+use super::sources::{BatchTableSource, TableSource, table_source_from_read_at};
 use super::sq_wire::SqRunOptions;
 use super::{QueryEngine, QueryError, QueryPlan};
 
@@ -85,12 +83,6 @@ impl QueryLang {
             Self::Peg => "peg",
         }
     }
-    /// Returns `true` for tree-navigation languages (`JsonPath`, `XPath`, `Css`).
-    #[inline]
-    #[must_use]
-    pub const fn is_nav(self) -> bool {
-        matches!(self, Self::JsonPath | Self::XPath | Self::Css)
-    }
 }
 
 impl fmt::Display for QueryLang {
@@ -131,8 +123,6 @@ pub struct QueryCompileOptions {
     pub max_depth: Option<usize>,
     /// Require strict RFC 8259 JSON semantics when parsing JSON inputs.
     pub strict_json: bool,
-    /// Variable/builtin shadowing policy for `sq`.
-    pub sq_shadowing: ShadowingPolicy,
     /// Pre-declared external variable names for `jq`.
     pub jq_variables: Vec<String>,
     /// Eagerly validate SQL syntax and depth during [`CompiledQuery::compile`].
@@ -145,7 +135,6 @@ impl Default for QueryCompileOptions {
             xpath_ns: Vec::new(),
             max_depth: None,
             strict_json: true,
-            sq_shadowing: ShadowingPolicy::default(),
             jq_variables: Vec::new(),
             validate_sql_syntax: true,
         }
@@ -390,15 +379,12 @@ impl CompiledQuery {
         let em = |e: &dyn fmt::Display| QueryError::Embed(format!("{e}"));
         let inner = match lang {
             QueryLang::Sq => {
-                let mut o = SqCompileOptions {
-                    shadowing_policy: opts.sq_shadowing,
-                    ..Default::default()
-                };
+                let mut o = SqCompileOptions::default();
                 if let Some(d) = opts.max_depth {
                     o.max_depth = d;
                 }
                 CompiledInner::Sq {
-                    compiled: Arc::new(compile_sq_with_options(expr, &o).map_err(QueryError::Sq)?),
+                    compiled: Arc::new(compile_sq(expr, &o).map_err(QueryError::Sq)?),
                     src: Arc::from(expr),
                 }
             }
@@ -409,9 +395,7 @@ impl CompiledQuery {
                     variables: &vars,
                     ..Default::default()
                 };
-                CompiledInner::Jq(Arc::new(
-                    compile_jq_with_options(expr, &o).map_err(|e| em(&e))?,
-                ))
+                CompiledInner::Jq(Arc::new(compile_jq(expr, &o).map_err(|e| em(&e))?))
             }
             QueryLang::Sql => {
                 if opts.validate_sql_syntax {
@@ -419,7 +403,7 @@ impl CompiledQuery {
                     if let Some(d) = opts.max_depth {
                         o.max_depth = d;
                     }
-                    if let Err(e) = compile_sql_with_options(expr, &SqlCatalog::new(), &o)
+                    if let Err(e) = compile_sql(expr, &SqlCatalog::new(), &o)
                         && matches!(e.kind, CompileErrorKind::Syntax | CompileErrorKind::Depth)
                     {
                         return Err(QueryError::Sql(e));
@@ -431,10 +415,17 @@ impl CompiledQuery {
                 }
             }
             QueryLang::JsonPath => CompiledInner::Nav(Arc::new(
-                crate::lang::jsonpath::compile_with_depth(expr, md).map_err(|e| em(&e))?,
+                crate::lang::jsonpath::compile(
+                    expr,
+                    &crate::lang::jsonpath::JsonPathOptions {
+                        max_depth: md,
+                        ..Default::default()
+                    },
+                )
+                .map_err(|e| em(&e))?,
             )),
             QueryLang::XPath => CompiledInner::Nav(Arc::new(
-                crate::lang::xpath::compile_with_options(
+                crate::lang::xpath::compile(
                     expr,
                     &crate::lang::xpath::XPathOptions {
                         namespaces: opts.xpath_ns.clone(),
@@ -444,7 +435,7 @@ impl CompiledQuery {
                 .map_err(|e| em(&e))?,
             )),
             QueryLang::Css => CompiledInner::Nav(Arc::new(
-                crate::lang::css::compile_with_options(
+                crate::lang::css::compile(
                     expr,
                     &crate::lang::css::CssOptions {
                         namespaces: opts.xpath_ns.clone(),
@@ -455,7 +446,8 @@ impl CompiledQuery {
                 .map_err(|e| em(&e))?,
             )),
             QueryLang::Peg => {
-                let prog = peg::compile(expr).map_err(|e| em(&e))?;
+                let prog =
+                    peg::compile(expr, &peg::PegCompileOptions::default()).map_err(|e| em(&e))?;
                 CompiledInner::Peg(Arc::new(PegEngine::new(prog).map_err(|e| em(&e))?))
             }
         };
@@ -525,7 +517,7 @@ impl CompiledQuery {
         let values = match &self.inner {
             CompiledInner::Sql { sql, .. } => eng
                 .execute(&eng.compile_sql(sql)?, exec, cancel, clock)?
-                .into_struct_scalars(),
+                .to_struct_scalars_bounded(opts.max_output_bytes, cancel)?,
             CompiledInner::Jq(c) => {
                 let res = eng.query_jq_table(c, make_jq_cfg(opts), exec, cancel, clock)?;
                 if let Some(err) = res.error {
@@ -534,7 +526,7 @@ impl CompiledQuery {
                 res.values
             }
             CompiledInner::Sq { src, .. } => {
-                eng.query_sq_with_options(src, &make_sq_opts(opts, exec, cancel, clock))?
+                eng.query_sq(src, &make_sq_opts(opts, exec, cancel, clock))?
                     .values
             }
             CompiledInner::Nav(_) => {
@@ -574,13 +566,8 @@ impl CompiledQuery {
                 .values
             }
             CompiledInner::Jq(c) => {
-                let res = eng.eval_jq_scalar_with_runtime(
-                    c,
-                    input,
-                    make_jq_cfg(opts),
-                    Some(clock),
-                    Some(cancel),
-                );
+                let res =
+                    eng.eval_jq_scalar(c, input, make_jq_cfg(opts), Some(clock), Some(cancel));
                 if let Some(err) = res.error {
                     return Err(jq_err_to_query(err));
                 }
@@ -624,19 +611,20 @@ impl CompiledQuery {
         if let Some(mn) = opts.max_nodes {
             ro.max_nodes = Some(mn);
         }
-        if matches!(&self.inner, CompiledInner::Sql { .. })
-            || (is_tabular_format(format)
-                && matches!(&self.inner, CompiledInner::Jq(_) | CompiledInner::Sq { .. }))
-        {
-            return self.eval_tabular_source(
-                table_source_from_bytes(bytes.to_vec(), format, &ro)?,
-                opts,
-                exec,
-                cancel,
-            );
-        }
+        let open_tabular = || -> Result<Arc<dyn TableSource>, QueryError> {
+            Ok(table_source_from_read_at(
+                Arc::new(crate::host::OwnedReadAt::from_vec(bytes.to_vec())),
+                format,
+                &ro,
+            )?)
+        };
         match &self.inner {
-            CompiledInner::Sql { .. } => unreachable!(),
+            CompiledInner::Sql { .. } => {
+                self.eval_tabular_source(open_tabular()?, opts, exec, cancel)
+            }
+            CompiledInner::Jq(_) | CompiledInner::Sq { .. } if is_tabular_format(format) => {
+                self.eval_tabular_source(open_tabular()?, opts, exec, cancel)
+            }
             CompiledInner::Jq(compiled) => {
                 let (eng, cfg) = (self.build_engine(opts), make_jq_cfg(opts));
                 let (byte_lim, _, work_lim) = super::jq_wire::wire_limits(cfg);
@@ -646,7 +634,7 @@ impl CompiledQuery {
                         return Err(FacadeErr::Query(QueryError::Engine(EngineError::Cancelled)));
                     }
                     let mut store = VmStore::new(tape.src());
-                    let tid = store.attach_tape_with_facts(tape, facts);
+                    let tid = store.attach_tape(tape, facts);
                     let (mut session, mut cap_err) = (JqSession::new(&compiled.program), None);
                     let mut hooks = JqRuntimeHooks {
                         clock: Some(clock),
@@ -733,11 +721,12 @@ impl CompiledQuery {
                     }
                     if let Some(h) = hook.as_mut() {
                         out.extend(
-                            eng.eval_nav_on_tape_with_hook(tape, plan, &nopts, h)
+                            eng.eval_nav_on_tape(tape, plan, &nopts, None, None, Some(h))
                                 .map_err(FacadeErr::Query)?,
                         );
                     } else {
-                        let nr = eval_plan(tape, plan, &nopts)
+                        let idx = crate::engine::nav::TapeIndex::new(tape);
+                        let nr = eval_plan(&idx, plan, &nopts)
                             .map_err(|e| FacadeErr::Query(QueryError::Nav(e)))?;
                         collect_nav_result(&nr, tape, opts.raw_nav_elements, &mut out, cancel)?;
                     }
@@ -756,7 +745,13 @@ impl CompiledQuery {
                     limits.max_depth = d;
                 }
                 let values = if !peg.program().has_embeds() {
-                    match peg.parse_to_tape(bytes, opts.peg_allow_partial, &limits, &mut scratch) {
+                    match peg.parse_to_tape(
+                        bytes,
+                        None,
+                        opts.peg_allow_partial,
+                        &limits,
+                        &mut scratch,
+                    ) {
                         Ok(tr) if !tr.tape.nodes().is_empty() => vec![tr.tape.to_scalar(0)],
                         Ok(tr) => vec![ScalarValue::Utf8(
                             String::from_utf8_lossy(&bytes[..tr.end_pos]).into_owned(),
@@ -818,11 +813,10 @@ pub enum BatchStreamPlan {
     Batches(Vec<String>, Vec<LogicalType>, Vec<OwnedBatch>),
 }
 
-/// Column names, schema, and materialized batches returned by [`scalars_to_single_col_batches`].
-pub type MaterializedBatches = (Vec<String>, Vec<LogicalType>, Vec<OwnedBatch>);
+type MaterializedBatches = (Vec<String>, Vec<LogicalType>, Vec<OwnedBatch>);
 
 /// Packs `vals` into a single-column batch (`col_name`), falling back to compact JSON strings.
-pub fn scalars_to_single_col_batches(
+fn scalars_to_single_col_batches(
     col_name: &str,
     vals: Vec<ScalarValue>,
 ) -> Result<MaterializedBatches, QueryError> {
@@ -849,10 +843,11 @@ pub fn scalars_to_single_col_batches(
         ..Default::default()
     };
     let mut json_vals = Vec::with_capacity(vals.len());
+    let mut buf = Vec::new();
     for v in &vals {
+        buf.clear();
         let mut w = make_tree_writer(FormatId::Json, wo.clone())
             .map_err(|e| QueryError::Embed(format!("{e}")))?;
-        let mut buf = Vec::new();
         w.write_scalar(v, &mut buf)
             .and_then(|_| w.finish(&mut buf))
             .map_err(|e| QueryError::Embed(format!("{e}")))?;
@@ -937,22 +932,22 @@ pub fn prepare_bytes_stream(
     cancel: &dyn CancelToken,
 ) -> Result<BatchStreamPlan, QueryError> {
     match lang {
-        QueryLang::Sql => prepare_tabular_stream(
-            table_source_from_bytes(bytes, format, read_opts)?,
-            lang,
-            expr,
-            exec,
-            cancel,
-        ),
-        QueryLang::Sq if is_tabular_format(format) => prepare_tabular_stream(
-            table_source_from_bytes(bytes, format, read_opts)?,
-            lang,
-            expr,
-            exec,
-            cancel,
-        ),
+        QueryLang::Sql | QueryLang::Sq if lang == QueryLang::Sql || is_tabular_format(format) => {
+            prepare_tabular_stream(
+                table_source_from_read_at(
+                    Arc::new(crate::host::OwnedReadAt::from_vec(bytes)),
+                    format,
+                    read_opts,
+                )?,
+                lang,
+                expr,
+                exec,
+                cancel,
+            )
+        }
         QueryLang::Peg => {
-            let prog = peg::compile(expr).map_err(|e| QueryError::Embed(format!("{e}")))?;
+            let prog = peg::compile(expr, &peg::PegCompileOptions::default())
+                .map_err(|e| QueryError::Embed(format!("{e}")))?;
             let names: Vec<String> = prog.fields.iter().map(|c| c.name.clone()).collect();
             let eng = PegEngine::new(prog).map_err(|e| QueryError::Embed(format!("{e}")))?;
             let (schema, mut sc) = (eng.batch_schema(false), PegScratch::new());
@@ -960,7 +955,7 @@ pub fn prepare_bytes_stream(
                 .parse_lines_to_batches(&bytes, &PegBatchOptions::default(), &mut sc)
                 .map_err(|e| QueryError::Embed(format!("{e}")))?
                 .into_iter()
-                .map(crate::model::columnar::VectorBatch::into_owned)
+                .map(|b| b.into_owned(None).unwrap())
                 .collect();
             let names = if names.len() == schema.len() {
                 names
@@ -983,5 +978,38 @@ pub fn prepare_bytes_stream(
             let (n, s, b) = scalars_to_single_col_batches("value", vals)?;
             Ok(BatchStreamPlan::Batches(n, s, b))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compiled_query_sql_allows_parameterized_tvf_and_rejects_bad_syntax() {
+        let opts = QueryCompileOptions {
+            validate_sql_syntax: true,
+            ..Default::default()
+        };
+        assert!(
+            CompiledQuery::compile(
+                QueryLang::Sql,
+                "SELECT * FROM read_csv($p, header = true)",
+                &opts,
+            )
+            .is_ok()
+        );
+        assert!(
+            CompiledQuery::compile(QueryLang::Sql, "SELECT * FROM read_csv([$p1, $p2])", &opts,)
+                .is_ok()
+        );
+        assert!(
+            CompiledQuery::compile(
+                QueryLang::Sql,
+                "SELECT * FROM read_csv('a.csv', header = true,)",
+                &opts,
+            )
+            .is_err()
+        );
     }
 }

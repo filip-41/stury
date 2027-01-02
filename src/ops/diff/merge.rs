@@ -15,26 +15,13 @@ use crate::model::cst::editor::{TapeProvenance, TextEdit};
 use crate::model::cst::source::{SourceBuf, SourceEncoding};
 use crate::model::cst::tree::{ChildId, CstTree};
 use crate::ops::diff::patch::{
-    PatchOptions, apply_patch_to_session_with_options, apply_patch_value_with_options,
-    resolve_cst_steps,
+    PatchOptions, apply_patch_to_session, apply_patch_value, resolve_cst_steps,
 };
 use crate::ops::diff::{
     DEFAULT_MAX_DEPTH, DiffOp, DiffValue, IndexTable, KeyedIndex, MergeError, decode_pointer,
-    encode_pointer, join_pointer, parse_rfc6901_index,
+    encode_pointer, join_pointer, parse_array_index,
 };
 use crate::ops::edit::{EditOptions, EditSession, FormatId, driver_for_format};
-
-/// Conflict auto-resolution preference (`--ours` / `--theirs`), overriding [`ConflictStrategy`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum MergeFavor {
-    /// No automatic preference; defer to [`MergeOptions::strategy`].
-    #[default]
-    None,
-    /// Resolve conflicts automatically in favor of `ours`.
-    Ours,
-    /// Resolve conflicts automatically in favor of `theirs`.
-    Theirs,
-}
 
 /// Strategy controlling how detected 3-way merge conflicts are resolved.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -51,15 +38,15 @@ pub enum ConflictStrategy {
 }
 
 impl ConflictStrategy {
-    /// Parses a case-insensitive conflict strategy name (`fail`/`strict`, `ours`, `theirs`,
-    /// `markers`/`conflict-markers`).
+    /// Parses a canonical case-insensitive conflict strategy name (`fail`, `ours`, `theirs`,
+    /// `markers`).
     #[must_use]
     pub fn from_name(name: &str) -> Option<Self> {
         match name.trim().to_ascii_lowercase().as_str() {
-            "fail" | "strict" => Some(Self::Fail),
+            "fail" => Some(Self::Fail),
             "ours" => Some(Self::Ours),
             "theirs" => Some(Self::Theirs),
-            "markers" | "conflict-markers" => Some(Self::Markers),
+            "markers" => Some(Self::Markers),
             _ => None,
         }
     }
@@ -102,8 +89,6 @@ pub struct MergeConflict {
 pub struct MergeOptions<'a> {
     /// Conflict resolution strategy (default: [`ConflictStrategy::Fail`]).
     pub strategy: ConflictStrategy,
-    /// Conflict auto-resolution preference (default: [`MergeFavor::None`]).
-    pub favor: MergeFavor,
     /// Emit git `diff3` base section (`||||||| <base_label>`) inside conflict markers.
     pub diff3: bool,
     /// Custom label for the `base` section in `diff3` conflict markers (default: `"base"`).
@@ -133,7 +118,6 @@ impl Default for MergeOptions<'_> {
     fn default() -> Self {
         Self {
             strategy: ConflictStrategy::Fail,
-            favor: MergeFavor::None,
             diff3: false,
             base_label: None,
             ours_label: None,
@@ -145,17 +129,6 @@ impl Default for MergeOptions<'_> {
             edit_options: EditOptions::default(),
             max_depth: DEFAULT_MAX_DEPTH,
             max_nodes: PatchOptions::default().max_nodes,
-        }
-    }
-}
-
-impl MergeOptions<'_> {
-    #[inline]
-    const fn effective_strategy(&self) -> ConflictStrategy {
-        match self.favor {
-            MergeFavor::None => self.strategy,
-            MergeFavor::Ours => ConflictStrategy::Ours,
-            MergeFavor::Theirs => ConflictStrategy::Theirs,
         }
     }
 }
@@ -259,15 +232,12 @@ pub fn merge_values(
     }
     let mut plan = MergePlan::new(opts);
     plan.merge_node("", Some(base), Some(ours), Some(theirs), 0)?;
-    let (ops, unresolved, _) = plan.finalize(opts.effective_strategy());
+    let (ops, unresolved, _) = plan.finalize(opts.strategy);
     let popts = PatchOptions {
         max_nodes: opts.max_nodes,
         max_depth: opts.max_depth,
     };
-    Ok((
-        apply_patch_value_with_options(ours, &ops, &popts)?,
-        unresolved,
-    ))
+    Ok((apply_patch_value(ours, &ops, &popts)?, unresolved))
 }
 
 /// Performs a guarded, lossless semistructured 3-way CST merge of `(base, ours, theirs)`.
@@ -351,7 +321,7 @@ pub fn merge_cst(
         }
     }
 
-    let strategy = opts.effective_strategy();
+    let strategy = opts.strategy;
     let mut plan = MergePlan::new(opts);
     plan.merge_node("", Some(&base_v), Some(&ours_v), Some(&theirs_v), 0)?;
     let (ops, unresolved, touched) = plan.finalize(strategy);
@@ -413,7 +383,7 @@ pub fn merge_cst(
             .caps()
             .native_facts
             .contains(crate::model::facts::FactMask::COMMENT);
-    let comment_triples = if track_comments {
+    let comment_triples = if track_comments && tree_has_comments(theirs_s.tree()) {
         let bc = collect_session_comments(&mut base_s, &base_v, opts.max_depth);
         let oc = collect_session_comments(&mut ours_s, &ours_v, opts.max_depth);
         let tc = collect_session_comments(&mut theirs_s, &theirs_v, opts.max_depth);
@@ -421,7 +391,7 @@ pub fn merge_cst(
     } else {
         None
     };
-    apply_patch_to_session_with_options(&mut ours_s, &ops, &popts)?;
+    apply_patch_to_session(&mut ours_s, &ops, &popts)?;
     if let Some((bc, oc, tc)) = comment_triples {
         reconcile_theirs_comments(&mut ours_s, &bc, &oc, &tc, &unresolved, &ops);
     }
@@ -500,46 +470,17 @@ fn format_doc_conflict_block(
     theirs: Option<&[u8]>,
     opts: &MergeOptions<'_>,
 ) -> Vec<u8> {
-    let m = opts.marker_size.clamp(1, 64);
-    let ol = opts.ours_label.unwrap_or("ours");
-    let tl = opts.theirs_label.unwrap_or("theirs");
-    let bl = opts.base_label.unwrap_or("base");
-    let mut out = Vec::new();
-    let push_section = |out: &mut Vec<u8>, bytes: &[u8]| {
-        out.extend_from_slice(bytes);
-        if !bytes.is_empty() && !bytes.ends_with(b"\n") {
-            out.push(b'\n');
-        }
-    };
-    out.resize(m, b'<');
-    out.push(b' ');
-    out.extend_from_slice(ol.as_bytes());
-    out.push(b'\n');
-    if let Some(o) = ours {
-        push_section(&mut out, o);
-    }
-    if opts.diff3 {
-        let start = out.len();
-        out.resize(start + m, b'|');
-        out.push(b' ');
-        out.extend_from_slice(bl.as_bytes());
-        out.push(b'\n');
-        if let Some(b) = base {
-            push_section(&mut out, b);
-        }
-    }
-    let eq_start = out.len();
-    out.resize(eq_start + m, b'=');
-    out.push(b'\n');
-    if let Some(t) = theirs {
-        push_section(&mut out, t);
-    }
-    let gt_start = out.len();
-    out.resize(gt_start + m, b'>');
-    out.push(b' ');
-    out.extend_from_slice(tl.as_bytes());
-    out.push(b'\n');
-    out
+    format_marker_sections(
+        opts.marker_size.clamp(1, 64),
+        opts.diff3,
+        (opts.ours_label.unwrap_or("ours"), ""),
+        opts.base_label.unwrap_or("base"),
+        opts.theirs_label.unwrap_or("theirs"),
+        (ours.unwrap_or(&[]), None),
+        (base.unwrap_or(&[]), None),
+        (theirs.unwrap_or(&[]), None),
+        FormatId::Yaml,
+    )
 }
 
 #[cfg(feature = "fmt-yaml")]
@@ -561,10 +502,18 @@ fn lcs_match_docs(base: &[DiffValue], side: &[DiffValue]) -> Vec<Option<usize>> 
     let Some(cells) = (n + 1).checked_mul(m + 1).filter(|&c| c <= MAX_LCS_CELLS) else {
         return (0..n).map(|i| (i < m).then_some(i)).collect();
     };
+    let bh: Vec<u64> = base
+        .iter()
+        .map(|v| v.content_hash(DEFAULT_HASH_SEED))
+        .collect();
+    let sh: Vec<u64> = side
+        .iter()
+        .map(|v| v.content_hash(DEFAULT_HASH_SEED))
+        .collect();
     let mut dp = vec![0u32; cells];
     for i in (0..n).rev() {
         for j in (0..m).rev() {
-            dp[i * (m + 1) + j] = if base[i].semantically_eq(&side[j]) {
+            dp[i * (m + 1) + j] = if bh[i] == sh[j] && base[i].semantically_eq(&side[j]) {
                 dp[(i + 1) * (m + 1) + (j + 1)] + 1
             } else {
                 dp[(i + 1) * (m + 1) + j].max(dp[i * (m + 1) + (j + 1)])
@@ -574,7 +523,7 @@ fn lcs_match_docs(base: &[DiffValue], side: &[DiffValue]) -> Vec<Option<usize>> 
     let mut map = vec![None; n];
     let (mut i, mut j) = (0, 0);
     while i < n && j < m {
-        if base[i].semantically_eq(&side[j]) {
+        if bh[i] == sh[j] && base[i].semantically_eq(&side[j]) {
             map[i] = Some(j);
             i += 1;
             j += 1;
@@ -628,7 +577,7 @@ fn merge_yaml_multi_doc(
 
     let mut merged_slices: Vec<Vec<u8>> = Vec::new();
     let mut all_conflicts: Vec<MergeConflict> = Vec::new();
-    let strategy = opts.effective_strategy();
+    let strategy = opts.strategy;
 
     if opts.array_key.is_none()
         && b_slices.len() == o_slices.len()
@@ -662,20 +611,43 @@ fn merge_yaml_multi_doc(
                 && t_vals.iter().all(|v| extract_yaml_doc_key(v, k).is_some())
         });
         if keyed_ok && let Some(key) = opts.array_key {
+            fn build_doc_idx<'a>(
+                vals: &'a [DiffValue],
+                key: &str,
+            ) -> Option<KeyedIndex<&'a DiffValue>> {
+                KeyedIndex::build_with(
+                    vals,
+                    |v| {
+                        let kv = extract_yaml_doc_key(v, key)?;
+                        Some((kv, kv.content_hash(DEFAULT_HASH_SEED)))
+                    },
+                    DiffValue::semantically_eq,
+                )
+            }
+            let o_idx_opt = build_doc_idx(&o_vals, key);
+            let t_idx_opt = build_doc_idx(&t_vals, key);
             let mut o_used = vec![false; o_vals.len()];
             let mut t_used = vec![false; t_vals.len()];
-            let find_key =
-                |vals: &[DiffValue], used: &[bool], target: &DiffValue| -> Option<usize> {
-                    vals.iter().enumerate().position(|(idx, v)| {
-                        !used[idx]
-                            && extract_yaml_doc_key(v, key)
-                                .is_some_and(|kv| kv.semantically_eq(target))
-                    })
-                };
+            let find_key = |vals: &[DiffValue],
+                            kidx: Option<&KeyedIndex<&DiffValue>>,
+                            used: &[bool],
+                            target: &DiffValue|
+             -> Option<usize> {
+                if let Some(ki) = kidx {
+                    let h = target.content_hash(DEFAULT_HASH_SEED);
+                    return ki
+                        .find_with(h, |ek| ek.semantically_eq(target))
+                        .filter(|&i| !used[i]);
+                }
+                vals.iter().enumerate().position(|(idx, v)| {
+                    !used[idx]
+                        && extract_yaml_doc_key(v, key).is_some_and(|kv| kv.semantically_eq(target))
+                })
+            };
             for (bi, bv) in b_vals.iter().enumerate() {
                 let bk = extract_yaml_doc_key(bv, key).unwrap();
-                let oi = find_key(&o_vals, &o_used, bk);
-                let ti = find_key(&t_vals, &t_used, bk);
+                let oi = find_key(&o_vals, o_idx_opt.as_ref(), &o_used, bk);
+                let ti = find_key(&t_vals, t_idx_opt.as_ref(), &t_used, bk);
                 if let Some(i) = oi {
                     o_used[i] = true;
                 }
@@ -690,7 +662,7 @@ fn merge_yaml_multi_doc(
                 }
                 o_used[oi] = true;
                 let ok = extract_yaml_doc_key(&o_vals[oi], key).unwrap();
-                let ti = find_key(&t_vals, &t_used, ok);
+                let ti = find_key(&t_vals, t_idx_opt.as_ref(), &t_used, ok);
                 if let Some(i) = ti {
                     t_used[i] = true;
                 }
@@ -887,17 +859,8 @@ struct MergeArrState {
 }
 
 #[inline]
-fn fmt_usize(mut n: usize, buf: &mut [u8; 20]) -> &str {
-    if n == 0 {
-        return "0";
-    }
-    let mut p = buf.len();
-    while n > 0 {
-        p -= 1;
-        buf[p] = b'0' + (n % 10) as u8;
-        n /= 10;
-    }
-    core::str::from_utf8(&buf[p..]).unwrap_or("0")
+fn fmt_usize(n: usize, buf: &mut [u8; 20]) -> &str {
+    core::str::from_utf8(crate::model::write::format_u64_buf(n as u64, buf)).unwrap_or("0")
 }
 
 impl super::TapeVisitHook for MergeCheckHook<'_> {
@@ -1092,7 +1055,7 @@ impl<'a> MergePlan<'a> {
                     for (parent, r_idx) in &rems {
                         if segs.len() > parent.len()
                             && segs.starts_with(parent)
-                            && let Some(idx) = parse_rfc6901_index(&segs[parent.len()])
+                            && let Some(idx) = parse_array_index(&segs[parent.len()])
                             && idx > *r_idx
                         {
                             segs[parent.len()] = format!("{}", idx - 1);
@@ -1550,27 +1513,20 @@ fn render_conflict_markers(
     let use_native_branch_lines = !cross_spec
         && opts.array_key.is_none()
         && !matches!(format, FormatId::Json | FormatId::Jsonc | FormatId::Json5);
-    let base_bytes = if use_native_branch_lines && opts.diff3 {
-        base_s.tree().source().as_bytes().to_vec()
-    } else {
-        Vec::new()
-    };
-    let theirs_bytes = if use_native_branch_lines {
-        theirs_s.tree().source().as_bytes().to_vec()
-    } else {
-        Vec::new()
-    };
+    let mut base_bytes: Option<Vec<u8>> = None;
+    let mut theirs_bytes: Option<Vec<u8>> = None;
     let mut base_offsets: Option<Vec<(usize, usize)>> = None;
     let mut ours_offsets: Option<Vec<(usize, usize)>> = None;
     let mut theirs_offsets: Option<Vec<(usize, usize)>> = None;
     let branch_slice = |sess: &mut EditSession,
-                        bytes: &[u8],
+                        bytes_slot: &mut Option<Vec<u8>>,
                         cache: &mut Option<Vec<(usize, usize)>>,
                         path: &str|
      -> Vec<u8> {
         if !use_native_branch_lines {
             return Vec::new();
         }
+        let bytes = bytes_slot.get_or_insert_with(|| sess.tree().source().as_bytes().to_vec());
         locate_conflict_line_range(sess, bytes, &[], cache, path)
             .map(|(s, e)| bytes[s..e].to_vec())
             .unwrap_or_default()
@@ -1584,12 +1540,12 @@ fn render_conflict_markers(
         };
         let slice_native = placed.is_some() || c.ours.is_none();
         let mut base_sl = if opts.diff3 && slice_native {
-            branch_slice(base_s, &base_bytes, &mut base_offsets, &c.path)
+            branch_slice(base_s, &mut base_bytes, &mut base_offsets, &c.path)
         } else {
             Vec::new()
         };
         let mut theirs_sl = if slice_native {
-            branch_slice(theirs_s, &theirs_bytes, &mut theirs_offsets, &c.path)
+            branch_slice(theirs_s, &mut theirs_bytes, &mut theirs_offsets, &c.path)
         } else {
             Vec::new()
         };
@@ -1670,6 +1626,16 @@ fn render_conflict_markers(
     out
 }
 
+#[inline]
+fn entry_or_self(tree: &CstTree, cur: crate::model::cst::NodeId) -> crate::model::cst::NodeId {
+    let p = tree.parent_of(cur);
+    if !p.is_none() && tree.kind_of(p).is_some_and(SyntaxKind::is_entry_or_item) {
+        p
+    } else {
+        cur
+    }
+}
+
 fn locate_conflict_line_range(
     session: &mut EditSession,
     src: &[u8],
@@ -1678,12 +1644,8 @@ fn locate_conflict_line_range(
     pointer: &str,
 ) -> Option<(usize, usize)> {
     let (_, cur) = resolve_cst_steps(session, &decode_pointer(pointer).ok()?, pointer).ok()?;
-    let (t, p) = (session.tree(), session.tree().parent_of(cur));
-    let target = if !p.is_none() && t.kind_of(p).is_some_and(SyntaxKind::is_entry_or_item) {
-        p
-    } else {
-        cur
-    };
+    let t = session.tree();
+    let target = entry_or_self(t, cur);
     let (ft, lt) = (t.first_token(target)?, t.last_token(target)?);
     let (lo, hi) = (t.token(ft)?.span, t.token(lt)?.span);
     let (s, e) = if !lo.is_synth()
@@ -1776,17 +1738,22 @@ fn strip_comment_delim(raw: &[u8]) -> Option<String> {
     Some(String::from(body))
 }
 
+fn tree_has_comments(tree: &CstTree) -> bool {
+    (0..tree.tokens().len() as u32).any(|i| {
+        let tid = crate::model::cst::tree::TokenId(i);
+        tree.leading_trivia(tid)
+            .iter()
+            .chain(tree.trailing_trivia(tid))
+            .any(|p| p.kind().is_comment())
+    })
+}
+
 fn extract_node_comments(
     tree: &CstTree,
     cur: crate::model::cst::NodeId,
 ) -> (Option<String>, Option<String>) {
     use crate::model::cst::trivia::{classify_inline_trailing, classify_item_leading};
-    let p = tree.parent_of(cur);
-    let target = if !p.is_none() && tree.kind_of(p).is_some_and(SyntaxKind::is_entry_or_item) {
-        p
-    } else {
-        cur
-    };
+    let target = entry_or_self(tree, cur);
     let head = tree.first_token(target).and_then(|ft| {
         let lead = tree.leading_trivia(ft);
         let sp = classify_item_leading(lead);
@@ -1818,15 +1785,25 @@ fn collect_session_comments(
     max_depth: usize,
 ) -> CommentMap {
     let mut map = CommentMap::new();
-    let mut stack: Vec<(String, &DiffValue, usize)> = vec![(String::new(), val, 0)];
-    while let Some((path, v, depth)) = stack.pop() {
+    if !tree_has_comments(session.tree()) {
+        return map;
+    }
+    let Ok(driver) = driver_for_format(session.format()) else {
+        return map;
+    };
+    let Ok(root_nid) = session.resolve(crate::ops::edit::EditTarget::Path(&[])) else {
+        return map;
+    };
+    let Some(root_nid) = root_nid.as_node() else {
+        return map;
+    };
+    let mut stack: Vec<(String, crate::model::cst::NodeId, &DiffValue, usize)> =
+        vec![(String::new(), root_nid, val, 0)];
+    while let Some((path, nid, v, depth)) = stack.pop() {
         if depth > max_depth {
             continue;
         }
-        if !path.is_empty()
-            && let Ok(segs) = decode_pointer(&path)
-            && let Ok((_, nid)) = resolve_cst_steps(session, &segs, &path)
-        {
+        if !path.is_empty() {
             let c = extract_node_comments(session.tree(), nid);
             if c.0.is_some() || c.1.is_some() {
                 map.insert(path.clone(), c);
@@ -1835,17 +1812,23 @@ fn collect_session_comments(
         match v {
             DiffValue::Object(entries) => {
                 for (k, cv) in entries {
-                    let mut np = path.clone();
-                    push_seg(&mut np, k);
-                    stack.push((np, cv, depth + 1));
+                    let step = crate::ops::edit::EditStep::Key(k.as_str());
+                    if let Ok(cnid) = driver.resolve_step(session.tree_mut(), nid, step) {
+                        let mut np = path.clone();
+                        push_seg(&mut np, k);
+                        stack.push((np, cnid, cv, depth + 1));
+                    }
                 }
             }
             DiffValue::Array(items) => {
                 let mut ibuf = [0u8; 20];
                 for (i, cv) in items.iter().enumerate() {
-                    let mut np = path.clone();
-                    push_seg(&mut np, fmt_usize(i, &mut ibuf));
-                    stack.push((np, cv, depth + 1));
+                    let step = crate::ops::edit::EditStep::Index(i);
+                    if let Ok(cnid) = driver.resolve_step(session.tree_mut(), nid, step) {
+                        let mut np = path.clone();
+                        push_seg(&mut np, fmt_usize(i, &mut ibuf));
+                        stack.push((np, cnid, cv, depth + 1));
+                    }
                 }
             }
             _ => {}
@@ -1948,15 +1931,19 @@ fn format_conflict_value(v: &DiffValue, format: FormatId) -> Vec<u8> {
     out
 }
 
-fn format_marker_block(
-    c: &MergeConflict,
-    base_slice: &[u8],
-    ours_slice: &[u8],
-    theirs_slice: &[u8],
+#[allow(clippy::too_many_arguments)]
+fn format_marker_sections(
+    n: usize,
+    diff3: bool,
+    (ours_label, ours_path): (&str, &str),
+    base_label: &str,
+    theirs_label: &str,
+    (ours_slice, ours_val): (&[u8], Option<&DiffValue>),
+    (base_slice, base_val): (&[u8], Option<&DiffValue>),
+    (theirs_slice, theirs_val): (&[u8], Option<&DiffValue>),
     format: FormatId,
-    opts: &MergeOptions<'_>,
 ) -> Vec<u8> {
-    let (mut b, n) = (Vec::new(), opts.marker_size.clamp(1, 64));
+    let mut b = Vec::new();
     let push_section = |out: &mut Vec<u8>, slice: &[u8], val: Option<&DiffValue>| {
         if !slice.is_empty() {
             out.extend_from_slice(slice);
@@ -1980,16 +1967,37 @@ fn format_marker_block(
         }
         out.push(b'\n');
     };
-    push_hdr(&mut b, b'<', opts.ours_label.unwrap_or("ours"), &c.path);
-    push_section(&mut b, ours_slice, c.ours.as_ref());
-    if opts.diff3 {
-        push_hdr(&mut b, b'|', opts.base_label.unwrap_or("base"), "");
-        push_section(&mut b, base_slice, c.base.as_ref());
+    push_hdr(&mut b, b'<', ours_label, ours_path);
+    push_section(&mut b, ours_slice, ours_val);
+    if diff3 {
+        push_hdr(&mut b, b'|', base_label, "");
+        push_section(&mut b, base_slice, base_val);
     }
     push_hdr(&mut b, b'=', "", "");
-    push_section(&mut b, theirs_slice, c.theirs.as_ref());
-    push_hdr(&mut b, b'>', opts.theirs_label.unwrap_or("theirs"), "");
+    push_section(&mut b, theirs_slice, theirs_val);
+    push_hdr(&mut b, b'>', theirs_label, "");
     b
+}
+
+fn format_marker_block(
+    c: &MergeConflict,
+    base_slice: &[u8],
+    ours_slice: &[u8],
+    theirs_slice: &[u8],
+    format: FormatId,
+    opts: &MergeOptions<'_>,
+) -> Vec<u8> {
+    format_marker_sections(
+        opts.marker_size.clamp(1, 64),
+        opts.diff3,
+        (opts.ours_label.unwrap_or("ours"), &c.path),
+        opts.base_label.unwrap_or("base"),
+        opts.theirs_label.unwrap_or("theirs"),
+        (ours_slice, c.ours.as_ref()),
+        (base_slice, c.base.as_ref()),
+        (theirs_slice, c.theirs.as_ref()),
+        format,
+    )
 }
 
 #[cfg(all(test, feature = "fmt-json"))]
@@ -2098,12 +2106,7 @@ mod tests {
     fn resolve_target_spans(session: &mut EditSession, ptr: &str) -> (bool, bool) {
         let (_, cur) = resolve_cst_steps(session, &decode_pointer(ptr).unwrap(), ptr).unwrap();
         let t = session.tree();
-        let p = t.parent_of(cur);
-        let target = if !p.is_none() && t.kind_of(p).is_some_and(SyntaxKind::is_entry_or_item) {
-            p
-        } else {
-            cur
-        };
+        let target = entry_or_self(t, cur);
         let lo = t.token(t.first_token(target).unwrap()).unwrap().span;
         let hi = t.token(t.last_token(target).unwrap()).unwrap().span;
         (lo.is_synth(), hi.is_synth())
@@ -2271,12 +2274,11 @@ mod tests {
         );
 
         let favor_ours = MergeOptions {
-            favor: MergeFavor::Ours,
+            strategy: ConflictStrategy::Ours,
             ..marker_opts(false)
         };
         let favor_theirs = MergeOptions {
-            strategy: ConflictStrategy::Fail,
-            favor: MergeFavor::Theirs,
+            strategy: ConflictStrategy::Theirs,
             ..MergeOptions::default()
         };
         assert_eq!(

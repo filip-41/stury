@@ -5,12 +5,8 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 
-use crate::common::cli::run_cli_in;
+use crate::common::cli::{cli_expect_raw, run_cli, run_cli_in};
 use crate::common::mocks::TempDir;
-
-fn run_stury(cwd: Option<&PathBuf>, args: &[&str]) -> Output {
-    run_cli_in(cwd.map(PathBuf::as_path), args, None)
-}
 
 fn run_git(cwd: &PathBuf, args: &[&str]) -> Output {
     Command::new("git")
@@ -40,7 +36,7 @@ fn merge_install_git_dry_run_install_uninstall_and_preserves_user_rules() {
     fs::write(&info_attr, "*.json merge=custom\n*.md text\n").unwrap();
 
     // --dry-run does not mutate files or git config.
-    let dry = run_stury(
+    let dry = run_cli_in(
         Some(&repo),
         &[
             "merge",
@@ -49,6 +45,7 @@ fn merge_install_git_dry_run_install_uninstall_and_preserves_user_rules() {
             "--enable-xml",
             "--enable-lua",
         ],
+        None,
     );
     assert_eq!(
         dry.status.code(),
@@ -68,9 +65,10 @@ fn merge_install_git_dry_run_install_uninstall_and_preserves_user_rules() {
     );
 
     // Real install preserves user *.json rule and adds managed block.
-    let inst = run_stury(
+    let inst = run_cli_in(
         Some(&repo),
         &["merge", "--install-git", "--enable-xml", "--enable-lua"],
+        None,
     );
     assert_eq!(
         inst.status.code(),
@@ -100,7 +98,7 @@ fn merge_install_git_dry_run_install_uninstall_and_preserves_user_rules() {
     );
 
     // Uninstall strips managed block and removes git config section.
-    let un = run_stury(Some(&repo), &["merge", "--uninstall-git"]);
+    let un = run_cli_in(Some(&repo), &["merge", "--uninstall-git"], None);
     assert_eq!(
         un.status.code(),
         Some(0),
@@ -132,7 +130,7 @@ fn merge_install_git_works_in_linked_worktree() {
         .success()
     );
 
-    let inst = run_stury(Some(&wt), &["merge", "--install-git"]);
+    let inst = run_cli_in(Some(&wt), &["merge", "--install-git"], None);
     assert_eq!(
         inst.status.code(),
         Some(0),
@@ -160,9 +158,10 @@ fn merge_install_git_refuses_symlink_attributes_file() {
     let repo_attr = repo.join(".gitattributes");
     symlink(&victim, &repo_attr).unwrap();
 
-    let out = run_stury(
+    let out = run_cli_in(
         Some(&repo),
         &["merge", "--install-git", "--repo-attributes"],
+        None,
     );
     assert_ne!(out.status.code(), Some(0));
     let err = String::from_utf8_lossy(&out.stderr);
@@ -174,110 +173,41 @@ fn merge_install_git_refuses_symlink_attributes_file() {
 fn merge_git_hardening_refuses_zip_ooxml_and_compressed_and_widens_json() {
     let tmp = TempDir::new("harden");
 
-    // 1. Refuse .docx extension on any of the three inputs with exit 2.
+    // 1. Refuse .docx extension, ZIP magic, OOXML marker XML, and compressed inputs with exit 2.
     let ok = tmp.write("ok.json", r#"{"a":1}"#);
     let docx = tmp.write("doc.docx", b"PK\x03\x04fake");
-    for args in [
-        vec![
-            "merge",
-            "--git",
-            docx.to_str().unwrap(),
-            ok.to_str().unwrap(),
-            ok.to_str().unwrap(),
-        ],
-        vec![
-            "merge",
-            "--git",
-            ok.to_str().unwrap(),
-            docx.to_str().unwrap(),
-            ok.to_str().unwrap(),
-        ],
-        vec![
-            "merge",
-            "--git",
-            ok.to_str().unwrap(),
-            ok.to_str().unwrap(),
-            docx.to_str().unwrap(),
-        ],
-    ] {
-        let out = run_stury(None, &args);
-        assert_eq!(
-            out.status.code(),
-            Some(2),
-            "args={args:?} stderr={}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
-
-    // 2. Refuse ZIP magic even without packaged extension on THEIRS input.
     let zip_noext = tmp.write("blob.dat", b"PK\x03\x04\x14\x00\x00\x00");
-    let out = run_stury(
-        None,
-        &[
-            "merge",
-            "--git",
-            ok.to_str().unwrap(),
-            ok.to_str().unwrap(),
-            zip_noext.to_str().unwrap(),
-        ],
-    );
-    assert_eq!(
-        out.status.code(),
-        Some(2),
-        "stderr={}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-
-    // 3. Refuse OOXML marker XML under --git.
     let ooxml_xml = tmp.write(
         "sheet.xml",
         br#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"/>"#,
     );
-    let out = run_stury(
-        None,
-        &[
-            "merge",
-            "--git",
-            ooxml_xml.to_str().unwrap(),
-            ooxml_xml.to_str().unwrap(),
-            ooxml_xml.to_str().unwrap(),
-        ],
-    );
-    assert_eq!(
-        out.status.code(),
-        Some(2),
-        "stderr={}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-
-    // 4. Refuse compressed input on BASE or THEIRS pre-decompression.
     let gz = tmp.write("a.json.gz", b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\xff");
-    let out = run_stury(
-        None,
-        &[
-            "merge",
-            "--git",
-            gz.to_str().unwrap(),
-            ok.to_str().unwrap(),
-            ok.to_str().unwrap(),
-        ],
+    let (ok_s, docx_s, zip_s, ooxml_s, gz_s) = (
+        ok.to_str().unwrap(),
+        docx.to_str().unwrap(),
+        zip_noext.to_str().unwrap(),
+        ooxml_xml.to_str().unwrap(),
+        gz.to_str().unwrap(),
     );
-    assert_eq!(
-        out.status.code(),
-        Some(2),
-        "stderr={}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    for args in [
+        ["merge", "--git", docx_s, ok_s, ok_s],
+        ["merge", "--git", ok_s, docx_s, ok_s],
+        ["merge", "--git", ok_s, ok_s, docx_s],
+        ["merge", "--git", ok_s, ok_s, zip_s],
+        ["merge", "--git", ooxml_s, ooxml_s, ooxml_s],
+        ["merge", "--git", gz_s, ok_s, ok_s],
+    ] {
+        cli_expect_raw(&args, None, 2);
+    }
 
-    // 5. Extensionless 3-buffer sniffing widens Json + Jsonc -> Jsonc cleanly.
+    // 2. Extensionless 3-buffer sniffing widens Json + Jsonc -> Jsonc cleanly.
     let b = tmp.write("base", b"{\n  \"a\": 1,\n  \"b\": 2\n}\n");
     let o = tmp.write(
         "ours",
         b"{\n  // our comment\n  \"a\": 10,\n  \"b\": 2\n}\n",
     );
     let t = tmp.write("theirs", b"{\n  \"a\": 1,\n  \"b\": 20\n}\n");
-    let out = run_stury(
-        None,
+    let out = run_cli(
         &[
             "merge",
             "--git",
@@ -286,6 +216,7 @@ fn merge_git_hardening_refuses_zip_ooxml_and_compressed_and_widens_json() {
             o.to_str().unwrap(),
             t.to_str().unwrap(),
         ],
+        None,
     );
     assert_eq!(
         out.status.code(),

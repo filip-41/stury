@@ -56,7 +56,9 @@ fn anonymize_hmac_referential_preservation_and_per_field_isolation() {
     };
     let mut anon = Anonymizer::new(TEST_KEY, AnonMode::Pseudonymize, opts.clone()).unwrap();
     let src = br#"{"primary_email":"alice@secret.org","backup_email":"alice@secret.org"}"#;
-    let (out, _) = anon.anonymize_ndjson(src, false).unwrap();
+    let (out, _) = anon
+        .anonymize_line_stream(src, false, false, false)
+        .unwrap();
     let parsed = String::from_utf8(out).unwrap();
     // Both fields share the same pseudonym when per_field == false.
     let v1 = json_str_val(&parsed, "primary_email");
@@ -67,7 +69,9 @@ fn anonymize_hmac_referential_preservation_and_per_field_isolation() {
     let mut opts_pf = opts;
     opts_pf.per_field = true;
     let mut anon_pf = Anonymizer::new(TEST_KEY, AnonMode::Pseudonymize, opts_pf).unwrap();
-    let (out_pf, _) = anon_pf.anonymize_ndjson(src, false).unwrap();
+    let (out_pf, _) = anon_pf
+        .anonymize_line_stream(src, false, false, false)
+        .unwrap();
     let parsed_pf = String::from_utf8(out_pf).unwrap();
     assert_ne!(
         json_str_val(&parsed_pf, "primary_email"),
@@ -442,7 +446,7 @@ fn detect_json_csv_rfc4180_ipv6_drop_redact_and_debug_redact() {
     // 7. RFC 7464 json-seq preserves 0x1e RS prefix on read/write.
     let mut seq_anon = mk_anon(&["email=email"]);
     let (seq_out, seq_rep) = seq_anon
-        .anonymize_rfc7464(b"\x1e{\"email\":\"a@secret.org\"}\n", false)
+        .anonymize_line_stream(b"\x1e{\"email\":\"a@secret.org\"}\n", false, true, true)
         .unwrap();
     assert_eq!(seq_out.first().copied(), Some(0x1e));
     assert_eq!(seq_rep.records_processed, 1);
@@ -453,7 +457,7 @@ fn detect_json_csv_rfc4180_ipv6_drop_redact_and_debug_redact() {
     // 8. NDJSON array-element Drop omits dropped items and counts them.
     let mut arr_anon = mk_anon(&["tags.*=drop"]);
     let (arr_out, arr_rep) = arr_anon
-        .anonymize_ndjson(br#"{"tags":["a","b"]}"#, false)
+        .anonymize_line_stream(br#"{"tags":["a","b"]}"#, false, false, false)
         .unwrap();
     assert_eq!(String::from_utf8(arr_out).unwrap(), "{\"tags\":[]}\n");
     assert!(arr_rep.fields.iter().any(|f| f.dropped == 2));
@@ -462,7 +466,7 @@ fn detect_json_csv_rfc4180_ipv6_drop_redact_and_debug_redact() {
     let mut tok_anon = mk_anon(&["obj=token"]);
     assert!(
         tok_anon
-            .anonymize_ndjson(br#"{"obj":{"a":1}}"#, false)
+            .anonymize_line_stream(br#"{"obj":{"a":1}}"#, false, false, false)
             .is_err()
     );
     assert!(
@@ -623,7 +627,7 @@ fn redact_synth_edge_cases_and_format_guards() {
     let mut keep_anon = mk_anon(&["meta=keep"]);
     assert!(
         keep_anon
-            .anonymize_ndjson(br#"{"meta":{"a":1,"a":2}}"#, true)
+            .anonymize_line_stream(br#"{"meta":{"a":1,"a":2}}"#, true, false, false)
             .is_err()
     );
     assert!(
@@ -649,9 +653,15 @@ fn redact_synth_edge_cases_and_format_guards() {
     let mut ent_anon_ptr = mk_ent("/user/id");
     let rec_a = br#"{"user":{"id":"u1"},"dt":"2024-06-01"}"#;
     let rec_b = br#"{"user":{"id":"u2"},"dt":"2024-06-01"}"#;
-    let (out_a, _) = ent_anon.anonymize_ndjson(rec_a, false).unwrap();
-    let (out_a_ptr, _) = ent_anon_ptr.anonymize_ndjson(rec_a, false).unwrap();
-    let (out_b, _) = ent_anon.anonymize_ndjson(rec_b, false).unwrap();
+    let (out_a, _) = ent_anon
+        .anonymize_line_stream(rec_a, false, false, false)
+        .unwrap();
+    let (out_a_ptr, _) = ent_anon_ptr
+        .anonymize_line_stream(rec_a, false, false, false)
+        .unwrap();
+    let (out_b, _) = ent_anon
+        .anonymize_line_stream(rec_b, false, false, false)
+        .unwrap();
     assert_eq!(out_a, out_a_ptr);
     assert_ne!(
         String::from_utf8_lossy(&out_a)
@@ -772,7 +782,7 @@ fn rfc7464_limits_pointer_dups_toml_pattern_and_rules() {
     assert!(!rule_ptr.matches(&[String::from("a"), String::from("b")]));
     let mut ptr_anon = mk_anon(&["/a~1b/c~0d=redact"]);
     let (ptr_out, _) = ptr_anon
-        .anonymize_ndjson(br#"{"a/b":{"c~d":"secret"}}"#, false)
+        .anonymize_line_stream(br#"{"a/b":{"c~d":"secret"}}"#, false, false, false)
         .unwrap();
     assert!(
         String::from_utf8(ptr_out)
@@ -784,7 +794,10 @@ fn rfc7464_limits_pointer_dups_toml_pattern_and_rules() {
     let dup_payload = br#"{"dropme":{"k":1,"k":2},"ok":true}"#;
     for rule in ["dropme=drop", "dropme=redact"] {
         let mut a = mk_anon(&[rule]);
-        assert!(a.anonymize_ndjson(dup_payload, true).is_err());
+        assert!(
+            a.anonymize_line_stream(dup_payload, true, false, false)
+                .is_err()
+        );
         assert!(a.anonymize_cst(dup_payload, FormatId::Json, true).is_err());
     }
 
@@ -818,14 +831,14 @@ fn rfc7464_limits_pointer_dups_toml_pattern_and_rules() {
 
     // 7. parse_rules_toml rejects empty path and trailing junk; handles basic escapes.
     for bad in [
-        "[[rule]]\npath = \"\"\nclass = \"redact\"\n",
-        "[[rule]]\npath = \"a\" + \"b\"\nclass = \"redact\"\n",
-        "[[rule]]\npath = 'a' extra\nclass = \"redact\"\n",
+        "[[rules]]\npath = \"\"\nclass = \"redact\"\n",
+        "[[rules]]\npath = \"a\" + \"b\"\nclass = \"redact\"\n",
+        "[[rules]]\npath = 'a' extra\nclass = \"redact\"\n",
     ] {
         assert!(parse_rules_toml(bad).is_err(), "{bad}");
     }
     let parsed_rules =
-        parse_rules_toml("[[rule]]\npath = \"a\\\"b\\\\c\"\nclass = \"redact\"\n").unwrap();
+        parse_rules_toml("[[rules]]\npath = \"a\\\"b\\\\c\"\nclass = \"redact\"\n").unwrap();
     assert_eq!(parsed_rules[0].pattern, "a\"b\\c");
 
     // 8. Empty CSV emits salt_tag warning on stderr.
@@ -975,14 +988,14 @@ fn dup_cst_detect_ptr_synth_bounds_privacy_flags_and_strict_params() {
         assert!(AnonClass::parse(bad).is_err(), "{bad}");
     }
     for bad_toml in [
-        "[[rule]]\npath = \"a\"\nclass = \"email\"\nwidth = 10\n",
-        "[[rule]]\npath = \"a\"\nclass = \"email\"\nrel = 0.1\n",
-        "[[rule]]\npath = \"a\"\nclass = \"redact\"\nmax_days = 7\n",
-        "[[rule]]\npath = \"a\"\nclass = \"email\"\npreserve_prefix = 16\n",
-        "[[rule]]\npath = \"a\"\nclass = \"email\"\nfull_ip_space = true\n",
-        "[[rule]]\npath = \"a\"\nclass = \"email\"\nphone_full_hash = true\n",
+        "[[rules]]\npath = \"a\"\nclass = \"email\"\nwidth = 10\n",
+        "[[rules]]\npath = \"a\"\nclass = \"email\"\nrel = 0.1\n",
+        "[[rules]]\npath = \"a\"\nclass = \"redact\"\nmax_days = 7\n",
+        "[[rules]]\npath = \"a\"\nclass = \"email\"\npreserve_prefix = 16\n",
+        "[[rules]]\npath = \"a\"\nclass = \"email\"\nfull_ip_space = true\n",
+        "[[rules]]\npath = \"a\"\nclass = \"email\"\nphone_full_hash = true\n",
         // Single-quoted literal TOML string rejects unescaped control characters.
-        "[[rule]]\npath = 'a\x01b'\nclass = \"redact\"\n",
+        "[[rules]]\npath = 'a\x01b'\nclass = \"redact\"\n",
     ] {
         assert!(parse_rules_toml(bad_toml).is_err(), "{bad_toml}");
     }
@@ -997,7 +1010,7 @@ fn dup_cst_detect_ptr_synth_bounds_privacy_flags_and_strict_params() {
 
     let mut empty_ptr_anon = mk_anon(&["/=redact", "/a//b=redact"]);
     let (ep_out, _) = empty_ptr_anon
-        .anonymize_ndjson(br#"{"":"s1","a":{"":{"b":"s2"}}}"#, false)
+        .anonymize_line_stream(br#"{"":"s1","a":{"":{"b":"s2"}}}"#, false, false, false)
         .unwrap();
     let ep_s = String::from_utf8(ep_out).unwrap();
     assert!(!ep_s.contains("s1") && !ep_s.contains("s2"), "{ep_s}");
@@ -1018,10 +1031,10 @@ fn dup_cst_detect_ptr_synth_bounds_privacy_flags_and_strict_params() {
         .unwrap()
     };
     let (o1, _) = mk_salt("a|b")
-        .anonymize_ndjson(br#"{"c":"v"}"#, false)
+        .anonymize_line_stream(br#"{"c":"v"}"#, false, false, false)
         .unwrap();
     let (o2, _) = mk_salt("a")
-        .anonymize_ndjson(br#"{"b|c":"v"}"#, false)
+        .anonymize_line_stream(br#"{"b|c":"v"}"#, false, false, false)
         .unwrap();
     let (t1, t2) = (
         String::from_utf8(o1).unwrap(),
@@ -1069,20 +1082,20 @@ fn lua_dups_toml_bool_overrides_zero_exclusive_max_ipv6_and_paths() {
     // 2. parse_rules_toml tracks full_ip_space / phone_full_hash as Option<bool>
     //    and unquote_toml_str rejects DEL (0x7f).
     for bad in [
-        "[[rule]]\npath = \"a\"\nclass = \"email\"\nfull_ip_space = false\n",
-        "[[rule]]\npath = \"a\"\nclass = \"email\"\nphone_full_hash = false\n",
-        "[[rule]]\npath = 'a\x7fb'\nclass = \"redact\"\n",
-        "[[rule]]\npath = \"a\x7fb\"\nclass = \"redact\"\n",
+        "[[rules]]\npath = \"a\"\nclass = \"email\"\nfull_ip_space = false\n",
+        "[[rules]]\npath = \"a\"\nclass = \"email\"\nphone_full_hash = false\n",
+        "[[rules]]\npath = 'a\x7fb'\nclass = \"redact\"\n",
+        "[[rules]]\npath = \"a\x7fb\"\nclass = \"redact\"\n",
     ] {
         assert!(parse_rules_toml(bad).is_err(), "{bad}");
     }
     let phone_rules = parse_rules_toml(
-        "[[rule]]\npath = \"tel\"\nclass = \"phone-full\"\nphone_full_hash = false\n",
+        "[[rules]]\npath = \"tel\"\nclass = \"phone-full\"\nphone_full_hash = false\n",
     )
     .unwrap();
     assert_eq!(phone_rules[0].class, AnonClass::Phone { full_hash: false });
     let ip_rules =
-        parse_rules_toml("[[rule]]\npath = \"ip\"\nclass = \"ipv4\"\nfull_ip_space = false\n")
+        parse_rules_toml("[[rules]]\npath = \"ip\"\nclass = \"ipv4\"\nfull_ip_space = false\n")
             .unwrap();
     assert_eq!(
         ip_rules[0].class,
@@ -1169,7 +1182,7 @@ fn lua_dups_toml_bool_overrides_zero_exclusive_max_ipv6_and_paths() {
     // 5. format_rule_path used consistently for FieldReport and DuplicateKey paths.
     let mut ptr_anon = mk_anon(&["/a.b=email"]);
     let (_, rep_nd) = ptr_anon
-        .anonymize_ndjson(br#"{"a.b":"alice@corp.com"}"#, false)
+        .anonymize_line_stream(br#"{"a.b":"alice@corp.com"}"#, false, false, false)
         .unwrap();
     assert_eq!(rep_nd.fields[0].path, "/a.b");
     let (_, rep_cst) = ptr_anon
@@ -1177,7 +1190,7 @@ fn lua_dups_toml_bool_overrides_zero_exclusive_max_ipv6_and_paths() {
         .unwrap();
     assert_eq!(rep_cst.fields[0].path, "/a.b");
     assert_eq!(
-        ptr_anon.anonymize_ndjson(br#"{"a.b":"x@y.com","a.b":"z@w.com"}"#, true),
+        ptr_anon.anonymize_line_stream(br#"{"a.b":"x@y.com","a.b":"z@w.com"}"#, true, false, false),
         Err(AnonymizeError::DuplicateKey(String::from("/a.b")))
     );
     assert_eq!(

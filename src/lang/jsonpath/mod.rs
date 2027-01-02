@@ -38,22 +38,28 @@ enum ExprType {
     Nodes,
 }
 
-/// Compiles an RFC 9535 JSONPath query string into a [`NavPlan`].
-pub fn compile(src: &str) -> Result<NavPlan, CompileError> {
-    compile_inner(src, false, DEFAULT_MAX_QUERY_DEPTH)
+/// Compilation options for RFC 9535 JSONPath queries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JsonPathOptions {
+    /// Enable RFC 9535 §2.7 normalized path tracking alongside matched nodes.
+    pub track_normalized_paths: bool,
+    /// Maximum query nesting depth.
+    pub max_depth: usize,
 }
 
-/// Compiles an RFC 9535 JSONPath query string with §2.7 normalized path tracking enabled.
-pub fn compile_with_paths(src: &str) -> Result<NavPlan, CompileError> {
-    compile_inner(src, true, DEFAULT_MAX_QUERY_DEPTH)
+impl Default for JsonPathOptions {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            track_normalized_paths: false,
+            max_depth: DEFAULT_MAX_QUERY_DEPTH,
+        }
+    }
 }
 
-/// Compiles an RFC 9535 JSONPath query string enforcing an explicit maximum nesting depth.
-pub fn compile_with_depth(input: &str, max_depth: usize) -> Result<NavPlan, CompileError> {
-    compile_inner(input, false, max_depth)
-}
-
-fn compile_inner(src: &str, track_paths: bool, max_depth: usize) -> Result<NavPlan, CompileError> {
+/// Compiles an RFC 9535 JSONPath query string into a [`NavPlan`] with explicit [`JsonPathOptions`].
+pub fn compile(src: &str, opts: &JsonPathOptions) -> Result<NavPlan, CompileError> {
+    let (track_paths, max_depth) = (opts.track_normalized_paths, opts.max_depth);
     let mut p = Parser {
         src,
         bytes: src.as_bytes(),
@@ -780,8 +786,16 @@ mod tests {
 
     #[test]
     fn jsonpath_compile_with_depth_enforces_custom_limit() {
-        assert!(compile_with_depth("$.a.b", 8).is_ok());
-        let err = compile_with_depth("$[?(((@.a == 1)))]", 2).unwrap_err();
+        let o8 = JsonPathOptions {
+            max_depth: 8,
+            ..Default::default()
+        };
+        let o2 = JsonPathOptions {
+            max_depth: 2,
+            ..Default::default()
+        };
+        assert!(compile("$.a.b", &o8).is_ok());
+        let err = compile("$[?(((@.a == 1)))]", &o2).unwrap_err();
         assert_eq!(err.kind, CompileErrorKind::Depth);
     }
 
@@ -792,6 +806,6 @@ mod tests {
             q.push_str(" && @.a == 1");
         }
         q.push(']');
-        assert!(compile(&q).is_ok());
+        assert!(compile(&q, &JsonPathOptions::default()).is_ok());
     }
 }

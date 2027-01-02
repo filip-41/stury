@@ -775,7 +775,7 @@ impl CsvReadAtSource {
             reader.read_exact_at(data_start as u64, &mut buf)?;
             let has_quotes = scan_csv_quote_parity_clamped(&buf, quote, tier) > 0;
             ReadAtMode::SmallOwned {
-                buf: Arc::new(TrackedBuf::new(buf)),
+                buf: Arc::new(TrackedBuf::new(buf, None)),
                 data_start,
                 has_quotes,
             }
@@ -1410,28 +1410,6 @@ impl CsvReadAtSource {
     }
 }
 
-/// Sniffs `src` and reads all matching rows into deterministically ordered [`VectorBatch`]es.
-pub fn read_csv_batches<'src>(
-    src: &'src [u8],
-    opts: CsvOptions,
-    projection: Option<&[usize]>,
-    predicates: Vec<ScanPredicate>,
-    exec: &dyn Executor,
-    cancel: &dyn CancelToken,
-) -> Result<(CsvSchema, Vec<VectorBatch<'src>>), CsvError> {
-    let schema = sniff_csv(src, &opts)?;
-    let batches = read_csv_batches_with_schema(
-        src,
-        schema.clone(),
-        opts,
-        projection,
-        predicates,
-        exec,
-        cancel,
-    )?;
-    Ok((schema, batches))
-}
-
 macro_rules! run_csv_source {
     ($source:expr, $exec:expr, $cancel:expr, |$m:ident, $s:ident, $b:ident| $next:expr) => {
         <dyn DynMorselSource<'static>>::drain_parallel(
@@ -1447,18 +1425,32 @@ macro_rules! run_csv_source {
     };
 }
 
-/// Reads all matching rows of `src` using an explicit [`CsvSchema`] in parallel on `exec`.
-pub fn read_csv_batches_with_schema<'src>(
+/// Reads all matching rows of `src` into deterministically ordered [`VectorBatch`]es in parallel
+/// on `exec`, sniffing the [`CsvSchema`] when `schema` is `None`.
+pub fn read_csv_batches<'src>(
     src: &'src [u8],
-    schema: CsvSchema,
+    schema: Option<CsvSchema>,
     opts: CsvOptions,
     projection: Option<&[usize]>,
     predicates: Vec<ScanPredicate>,
     exec: &dyn Executor,
     cancel: &dyn CancelToken,
-) -> Result<Vec<VectorBatch<'src>>, CsvError> {
-    let source = CsvSource::new(src, schema, opts, projection, predicates, exec, cancel)?;
-    run_csv_source!(source, exec, cancel, |m, s, b| source.next_batch(m, s, b))
+) -> Result<(CsvSchema, Vec<VectorBatch<'src>>), CsvError> {
+    let schema = match schema {
+        Some(s) => s,
+        None => sniff_csv(src, &opts)?,
+    };
+    let source = CsvSource::new(
+        src,
+        schema.clone(),
+        opts,
+        projection,
+        predicates,
+        exec,
+        cancel,
+    )?;
+    let batches = run_csv_source!(source, exec, cancel, |m, s, b| source.next_batch(m, s, b))?;
+    Ok((schema, batches))
 }
 
 /// Sniffs `reader` and reads all matching rows into deterministically ordered [`OwnedBatch`]es

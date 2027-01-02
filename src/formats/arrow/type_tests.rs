@@ -484,7 +484,7 @@ fn fixed_size_list_and_nested_roundtrip() {
     let fsl = |name, ty, n| ArrowType::FixedSizeList(Box::new(field(name, ty)), n);
     let sch = schema(vec![
         field("f3", fsl("item", ArrowType::Int32, 3)),
-        field("f0", fsl("item", ArrowType::Utf8, 0)),
+        field("f0", fsl("item", ArrowType::Utf8View, 0)),
         field("fnest", fsl("inner", fsl("el", ArrowType::Int64, 2), 2)),
     ]);
 
@@ -535,7 +535,7 @@ fn map_sorted_and_unsorted_roundtrip() {
     let sch = schema(vec![
         field(
             "m_unsorted",
-            map_ty(ArrowType::Utf8, ArrowType::Int64, false),
+            map_ty(ArrowType::Utf8View, ArrowType::Int64, false),
         ),
         field(
             "m_sorted",
@@ -543,7 +543,7 @@ fn map_sorted_and_unsorted_roundtrip() {
                 ArrowType::Int32,
                 ArrowType::Struct(vec![
                     field("ok", ArrowType::Bool),
-                    field("tag", ArrowType::Utf8),
+                    field("tag", ArrowType::Utf8View),
                 ]),
                 true,
             ),
@@ -626,7 +626,7 @@ fn map_sorted_and_unsorted_roundtrip() {
 fn union_sparse_and_dense_custom_type_ids_and_nested_roundtrip() {
     let union_fields = vec![
         field("i", ArrowType::Int32),
-        field("s", ArrowType::Utf8),
+        field("s", ArrowType::Utf8View),
         field("f", ArrowType::Float64),
         field(
             "st",
@@ -764,7 +764,7 @@ fn run_end_encoded_i16_i32_i64_and_nested_roundtrip() {
     };
     let sch = schema(vec![
         field("ree16_i64", ree(ArrowType::Int16, ArrowType::Int64)),
-        field("ree32_str", ree(ArrowType::Int32, ArrowType::Utf8)),
+        field("ree32_str", ree(ArrowType::Int32, ArrowType::Utf8View)),
         field("ree64_f64", ree(ArrowType::Int64, ArrowType::Float64)),
         field(
             "ree32_list",
@@ -779,7 +779,7 @@ fn run_end_encoded_i16_i32_i64_and_nested_roundtrip() {
                 ArrowType::Int32,
                 ArrowType::Struct(vec![
                     field("k", ArrowType::Int32),
-                    field("v", ArrowType::Utf8),
+                    field("v", ArrowType::Utf8View),
                 ]),
             ),
         ),

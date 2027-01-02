@@ -28,7 +28,6 @@ const WAL_OP_PUT_INLINE: u8 = 1;
 const WAL_OP_PUT_VLOG_PTR: u8 = 2;
 const WAL_OP_DELETE_KEY: u8 = 3;
 const WAL_OP_DDL: u8 = 4;
-const WAL_OP_IGNORABLE_BIT: u8 = 0x80;
 const WAL_DDL_CREATE_TABLE: u8 = 1;
 const WAL_DDL_DROP_TABLE: u8 = 2;
 const WAL_DDL_CREATE_INDEX: u8 = 3;
@@ -345,17 +344,10 @@ fn has_later_valid_record(
 }
 
 /// Scans a 32 KiB block-framed WAL or MANIFEST file from offset `0`.
+///
+/// Pass `check_interior_after_bad = false` when recovering the active tail WAL of a
+/// [`crate::ops::store::Durability::Buffered`] database.
 pub(crate) fn scan_block_log(
-    file: &dyn ReadAt,
-    expected_seg_id: SegmentId,
-    allow_torn_tail: bool,
-) -> Result<BlockScanResult, DbError> {
-    scan_block_log_with_mode(file, expected_seg_id, allow_torn_tail, true)
-}
-
-/// Variant of [`scan_block_log`] allowing `check_interior_after_bad = false` when recovering the
-/// active tail WAL of a [`crate::ops::store::Durability::Buffered`] database.
-pub(crate) fn scan_block_log_with_mode(
     file: &dyn ReadAt,
     expected_seg_id: SegmentId,
     allow_torn_tail: bool,
@@ -692,7 +684,7 @@ impl WalBatchEncoder {
 }
 
 impl WalCommitBatch {
-    /// Decodes a `WBTX` commit batch, safely skipping reserved future ops (`op_tag & 0x80 != 0`).
+    /// Decodes a `WBTX` commit batch, rejecting unknown `op_tag` values.
     pub(crate) fn decode(bytes: &[u8]) -> Result<Self, DbError> {
         let mut c = LeCursor::new(bytes, DbError::CorruptWalInterior);
         ensure!(
@@ -765,7 +757,6 @@ impl WalCommitBatch {
                     ensure!(dc.is_empty(), DbError::CorruptWalInterior("trailing DDL"));
                     ops.push(ddl_op);
                 }
-                t if t & WAL_OP_IGNORABLE_BIT != 0 => {}
                 _ => return Err(DbError::CorruptWalInterior("unknown WAL op_tag")),
             }
         }
@@ -869,7 +860,7 @@ mod tests {
         drop(w);
 
         let ro = vfs.open_read_only(&name).unwrap();
-        let scan = scan_block_log(ro.as_ref(), 7, false).unwrap();
+        let scan = scan_block_log(ro.as_ref(), 7, false, true).unwrap();
         assert!(!scan.had_torn_tail && scan.valid_len == expected_len && scan.records.len() == 3);
         assert_eq!(
             (&scan.records[0].0, &scan.records[1].0, &scan.records[2].0),
@@ -892,14 +883,14 @@ mod tests {
         let check_torn = |bytes: Vec<u8>, exp_len: u64, exp_cnt: usize| {
             vfs.overwrite_raw(&name, bytes);
             let ro = vfs.open_read_only(&name).unwrap();
-            let s = scan_block_log(ro.as_ref(), 10, true).unwrap();
+            let s = scan_block_log(ro.as_ref(), 10, true, true).unwrap();
             assert!(s.had_torn_tail && s.valid_len == exp_len && s.records.len() == exp_cnt);
         };
 
         check_torn(full[..full.len() - 4].to_vec(), end2, 2);
         let ro = vfs.open_read_only(&name).unwrap();
         assert!(matches!(
-            scan_block_log(ro.as_ref(), 10, false),
+            scan_block_log(ro.as_ref(), 10, false, true),
             Err(DbError::CorruptWalInterior(_))
         ));
 
@@ -923,13 +914,13 @@ mod tests {
         vfs.overwrite_raw(&name, interior);
         let ro = vfs.open_read_only(&name).unwrap();
         assert!(matches!(
-            scan_block_log(ro.as_ref(), 10, true),
+            scan_block_log(ro.as_ref(), 10, true, true),
             Err(DbError::CorruptWalInterior(_))
         ));
     }
 
     #[test]
-    fn wal_commit_batch_roundtrip_ddl_future_tag_skip_and_rollover() {
+    fn wal_commit_batch_roundtrip_ddl_unknown_tag_reject_and_rollover() {
         let def = TableDef {
             table_id: 1,
             name: String::from("users"),
@@ -1010,10 +1001,10 @@ mod tests {
             write_wal_op_envelope(&mut b, tag, tid, pk, pay).unwrap();
             b
         };
-        assert_eq!(
-            WalCommitBatch::decode(&with_extra(0x81, 99, b"fpk", b"future-payload")).unwrap(),
-            batch
-        );
+        assert!(matches!(
+            WalCommitBatch::decode(&with_extra(0x81, 99, b"fpk", b"future-payload")),
+            Err(DbError::CorruptWalInterior(_))
+        ));
         assert!(matches!(
             WalCommitBatch::decode(&with_extra(0x7F, 1, b"", b"")),
             Err(DbError::CorruptWalInterior(_))
@@ -1022,7 +1013,7 @@ mod tests {
         let (vfs, wname) = (MemStoreVfs::new(), SegmentKind::Wal.file_name(3));
         let mut ww = BlockLogWriter::create(&vfs, &wname, 3).unwrap();
         let s_empty =
-            scan_block_log(vfs.open_read_only(&wname).unwrap().as_ref(), 3, false).unwrap();
+            scan_block_log(vfs.open_read_only(&wname).unwrap().as_ref(), 3, false, true).unwrap();
         assert!(s_empty.records.is_empty() && s_empty.valid_len == 0 && !s_empty.had_torn_tail);
 
         ww.append_encoded_batch(&enc_init, has_vlog, true, false)
@@ -1030,7 +1021,7 @@ mod tests {
         ww.append_encoded_batch(&enc_init, has_vlog, true, true)
             .unwrap();
         let scanned =
-            scan_block_log(vfs.open_read_only(&wname).unwrap().as_ref(), 3, false).unwrap();
+            scan_block_log(vfs.open_read_only(&wname).unwrap().as_ref(), 3, false, true).unwrap();
         assert_eq!(scanned.records.len(), 2);
         assert_eq!(
             WalCommitBatch::decode(&scanned.records[0].0).unwrap(),

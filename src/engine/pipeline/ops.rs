@@ -267,10 +267,7 @@ impl VmPushOp {
         if !self.has_active_input {
             return Ok(OpStatus::NeedMoreInput);
         }
-        if let Some(out_batch) = self
-            .vm
-            .get_output_with_cancel(self.reservation.as_mut(), cancel)?
-        {
+        if let Some(out_batch) = self.vm.get_output(self.reservation.as_mut(), cancel)? {
             *output = Some(out_batch);
             return Ok(OpStatus::HaveMoreOutput);
         }

@@ -15,16 +15,16 @@ use super::OrcError;
 const MAX_PB_DEPTH: usize = 32;
 
 /// Maximum permitted `types` entries inside a single ORC `Footer`.
-pub(crate) const MAX_ORC_TYPES: usize = 16_384;
+pub(super) const MAX_ORC_TYPES: usize = 16_384;
 
 /// Maximum permitted `stripes` entries inside a single ORC `Footer`.
-pub(crate) const MAX_ORC_STRIPES: usize = 1_048_576;
+const MAX_ORC_STRIPES: usize = 1_048_576;
 
 /// Maximum permitted cumulative `ColumnStatistics` entries across all stripes in `Metadata`.
-pub(crate) const MAX_TOTAL_STRIPE_STATS: usize = 65_536;
+pub(super) const MAX_TOTAL_STRIPE_STATS: usize = 65_536;
 
 /// Maximum permitted `streams` or `columns` entries inside a single `StripeFooter`.
-pub(crate) const MAX_ORC_STRIPE_ENTRIES: usize = 131_072;
+const MAX_ORC_STRIPE_ENTRIES: usize = 131_072;
 
 /// ORC compression codec identifier from `orc_proto.CompressionKind`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -207,7 +207,7 @@ impl ColumnEncodingKind {
 
 /// Parsed ORC `PostScript` message.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OrcPostScript {
+pub(super) struct OrcPostScript {
     /// Compressed byte length of the `Footer` section.
     pub footer_length: u64,
     /// Compression codec used across metadata and stripe streams.
@@ -406,7 +406,7 @@ pub struct OrcFooter {
 
 /// Parsed ORC `Metadata` message (per-stripe column statistics).
 #[derive(Debug, Clone, Default, PartialEq)]
-pub struct OrcMetadata {
+pub(super) struct OrcMetadata {
     /// Per-stripe vectors of column statistics indexed by `[stripe_idx][type_id]`.
     pub stripe_stats: Vec<Vec<OrcColumnStats>>,
 }
@@ -507,26 +507,6 @@ impl<'a> PbReader<'a> {
     }
 
     #[inline]
-    fn read_packed_u32(
-        &mut self,
-        wire: u8,
-        out: &mut Vec<u32>,
-        cap: usize,
-    ) -> Result<(), OrcError> {
-        self.read_packed_varint(wire, out, cap, "invalid protobuf uint32")
-    }
-
-    #[inline]
-    fn read_packed_u64(
-        &mut self,
-        wire: u8,
-        out: &mut Vec<u64>,
-        cap: usize,
-    ) -> Result<(), OrcError> {
-        self.read_packed_varint(wire, out, cap, "invalid protobuf uint64")
-    }
-
-    #[inline]
     fn skip_field(&mut self, wire: u8, field: u32) -> Result<(), OrcError> {
         self.0
             .skip_field(wire, field, MAX_PB_DEPTH)
@@ -564,17 +544,17 @@ macro_rules! pb_decode {
     }};
 }
 
-pub(crate) struct PbWriter {
-    pub(crate) buf: Vec<u8>,
+struct PbWriter {
+    buf: Vec<u8>,
 }
 
 impl PbWriter {
-    pub(crate) const fn new() -> Self {
+    const fn new() -> Self {
         Self { buf: Vec::new() }
     }
 
     #[inline]
-    pub(crate) fn write_varint(&mut self, v: u64) {
+    fn write_varint(&mut self, v: u64) {
         write_uleb128(&mut self.buf, v);
     }
 
@@ -583,85 +563,85 @@ impl PbWriter {
         self.write_varint((u64::from(field) << 3) | u64::from(wire));
     }
 
-    pub(crate) fn write_u64(&mut self, field: u32, v: u64) {
+    fn write_u64(&mut self, field: u32, v: u64) {
         self.write_tag(field, 0);
         self.write_varint(v);
     }
 
-    pub(crate) fn write_u32(&mut self, field: u32, v: u32) {
+    fn write_u32(&mut self, field: u32, v: u32) {
         self.write_u64(field, u64::from(v));
     }
 
-    pub(crate) fn write_bool(&mut self, field: u32, v: bool) {
+    fn write_bool(&mut self, field: u32, v: bool) {
         self.write_u64(field, u64::from(v));
     }
 
-    pub(crate) fn write_sint64(&mut self, field: u32, v: i64) {
+    fn write_sint64(&mut self, field: u32, v: i64) {
         self.write_u64(field, zigzag_encode_64(v));
     }
 
-    pub(crate) fn write_sint32(&mut self, field: u32, v: i32) {
+    fn write_sint32(&mut self, field: u32, v: i32) {
         self.write_sint64(field, i64::from(v));
     }
 
-    pub(crate) fn write_f64(&mut self, field: u32, v: f64) {
+    fn write_f64(&mut self, field: u32, v: f64) {
         self.write_tag(field, 1);
         self.buf.extend_from_slice(&v.to_le_bytes());
     }
 
-    pub(crate) fn write_bytes(&mut self, field: u32, b: &[u8]) {
+    fn write_bytes(&mut self, field: u32, b: &[u8]) {
         self.write_tag(field, 2);
         self.write_varint(b.len() as u64);
         self.buf.extend_from_slice(b);
     }
 
-    pub(crate) fn write_string(&mut self, field: u32, s: &str) {
+    fn write_string(&mut self, field: u32, s: &str) {
         self.write_bytes(field, s.as_bytes());
     }
 
-    pub(crate) fn write_opt_u64(&mut self, field: u32, v: Option<u64>) {
+    fn write_opt_u64(&mut self, field: u32, v: Option<u64>) {
         if let Some(v) = v {
             self.write_u64(field, v);
         }
     }
 
-    pub(crate) fn write_opt_u32(&mut self, field: u32, v: Option<u32>) {
+    fn write_opt_u32(&mut self, field: u32, v: Option<u32>) {
         if let Some(v) = v {
             self.write_u32(field, v);
         }
     }
 
-    pub(crate) fn write_opt_sint64(&mut self, field: u32, v: Option<i64>) {
+    fn write_opt_sint64(&mut self, field: u32, v: Option<i64>) {
         if let Some(v) = v {
             self.write_sint64(field, v);
         }
     }
 
-    pub(crate) fn write_opt_sint32(&mut self, field: u32, v: Option<i32>) {
+    fn write_opt_sint32(&mut self, field: u32, v: Option<i32>) {
         if let Some(v) = v {
             self.write_sint32(field, v);
         }
     }
 
-    pub(crate) fn write_opt_f64(&mut self, field: u32, v: Option<f64>) {
+    fn write_opt_f64(&mut self, field: u32, v: Option<f64>) {
         if let Some(v) = v {
             self.write_f64(field, v);
         }
     }
 
-    pub(crate) fn write_opt_str(&mut self, field: u32, v: Option<&str>) {
+    fn write_opt_str(&mut self, field: u32, v: Option<&str>) {
         if let Some(v) = v {
             self.write_string(field, v);
         }
     }
 
-    pub(crate) fn write_msg(&mut self, field: u32, f: impl FnOnce(&mut PbWriter)) {
+    fn write_msg(&mut self, field: u32, f: impl FnOnce(&mut PbWriter)) {
         let mut sub = PbWriter::new();
         f(&mut sub);
         self.write_bytes(field, &sub.buf);
     }
 
-    pub(crate) fn write_packed_u32(&mut self, field: u32, vals: &[u32]) {
+    fn write_packed_u32(&mut self, field: u32, vals: &[u32]) {
         if vals.is_empty() {
             return;
         }
@@ -672,7 +652,7 @@ impl PbWriter {
         });
     }
 
-    pub(crate) fn write_packed_u64(&mut self, field: u32, vals: &[u64]) {
+    fn write_packed_u64(&mut self, field: u32, vals: &[u64]) {
         if vals.is_empty() {
             return;
         }
@@ -702,7 +682,7 @@ pub(crate) fn decode_postscript(bytes: &[u8]) -> Result<OrcPostScript, OrcError>
                 .ok_or(OrcError::Unsupported("unknown ORC compression codec"))?;
         },
         3 => 0 => ps.compression_block_size = r.read_varint()?,
-        4 => _ => r.read_packed_u32(wire, &mut ps.version, 16)?,
+        4 => _ => r.read_packed_varint(wire, &mut ps.version, 16, "invalid protobuf uint32")?,
         5 => 0 => ps.metadata_length = r.read_varint()?,
         6 => 0 => ps.writer_version = r.read_u32_checked("writer_version overflow")?,
         7 => 0 => ps.stripe_statistics_length = r.read_varint()?,
@@ -771,7 +751,7 @@ fn decode_type(bytes: &[u8]) -> Result<OrcType, OrcError> {
                     .ok_or(OrcError::Unsupported("unknown ORC type kind"))?,
             );
         },
-        2 => _ => r.read_packed_u32(wire, &mut subtypes, MAX_ORC_TYPES)?,
+        2 => _ => r.read_packed_varint(wire, &mut subtypes, MAX_ORC_TYPES, "invalid protobuf uint32")?,
         3 => 2 => {
             if field_names.len() >= MAX_ORC_TYPES {
                 return Err(OrcError::Corrupt("ORC struct field count exceeds limit"));
@@ -839,7 +819,7 @@ fn decode_string_stats(bytes: &[u8]) -> Result<OrcStringStats, OrcError> {
 fn decode_bucket_stats(bytes: &[u8]) -> Result<OrcBucketStats, OrcError> {
     let mut counts = Vec::new();
     pb_decode!(bytes, |r, wire| {
-        1 => _ => r.read_packed_u64(wire, &mut counts, 16)?,
+        1 => _ => r.read_packed_varint(wire, &mut counts, 16, "invalid protobuf uint64")?,
     });
     Ok(OrcBucketStats {
         true_count: counts.first().copied(),
@@ -884,10 +864,7 @@ fn decode_timestamp_stats(bytes: &[u8]) -> Result<OrcTimestampStats, OrcError> {
     Ok(s)
 }
 
-fn decode_column_stats(bytes: &[u8], depth: usize) -> Result<OrcColumnStats, OrcError> {
-    if depth > MAX_PB_DEPTH {
-        return Err(OrcError::Corrupt("ORC protobuf nesting exceeds limit"));
-    }
+fn decode_column_stats(bytes: &[u8]) -> Result<OrcColumnStats, OrcError> {
     let mut s = OrcColumnStats::default();
     pb_decode!(bytes, |r| {
         1 => 0 => s.number_of_values = Some(r.read_varint()?),
@@ -997,7 +974,7 @@ pub(crate) fn decode_footer(bytes: &[u8]) -> Result<OrcFooter, OrcError> {
             if f.statistics.len() >= MAX_ORC_TYPES {
                 return Err(OrcError::Corrupt("ORC footer stats count exceeds limit"));
             }
-            f.statistics.push(decode_column_stats(r.read_bytes()?, 1)?);
+            f.statistics.push(decode_column_stats(r.read_bytes()?)?);
         },
         8 => 0 => f.row_index_stride = r.read_u32_checked("row_index_stride overflow")?,
         9 => 0 => f.writer = r.read_u32_checked("writer overflow")?,
@@ -1057,7 +1034,7 @@ pub(crate) fn decode_metadata_bounded(
                         return Err(OrcError::Corrupt("ORC stripe column stats exceeds limit"));
                     }
                     total_stats += 1;
-                    cols.push(decode_column_stats(sr.read_bytes()?, 1)?);
+                    cols.push(decode_column_stats(sr.read_bytes()?)?);
                 },
             });
             meta.stripe_stats.push(cols);

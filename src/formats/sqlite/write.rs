@@ -80,38 +80,45 @@ impl Default for SqliteWriteOptions {
     }
 }
 
-/// Encodes `v` as a 1–9 byte SQLite 3 big-endian Huffman varint into `out`.
+/// Encodes `v` as a 1–9 byte SQLite 3 big-endian Huffman varint into `out`, returning byte length.
 #[inline]
-pub(crate) fn write_varint(v: u64, out: &mut Vec<u8>) {
+fn encode_varint_buf(v: u64, out: &mut [u8; 9]) -> usize {
     if v < 0x80 {
-        out.push(v as u8);
-        return;
+        out[0] = v as u8;
+        return 1;
     }
     if v >= (1u64 << 56) {
-        let mut buf = [0u8; 9];
-        buf[8] = (v & 0xFF) as u8;
+        out[8] = (v & 0xFF) as u8;
         let mut rem = v >> 8;
         for i in (0..8).rev() {
-            buf[i] = ((rem & 0x7F) as u8) | 0x80;
+            out[i] = ((rem & 0x7F) as u8) | 0x80;
             rem >>= 7;
         }
-        out.extend_from_slice(&buf);
-        return;
+        return 9;
     }
-    let mut buf = [0u8; 8];
+    let mut rev = [0u8; 8];
     let mut n = 0usize;
     let mut rem = v;
-    buf[0] = (rem & 0x7F) as u8;
+    rev[0] = (rem & 0x7F) as u8;
     rem >>= 7;
     n += 1;
     while rem > 0 {
-        buf[n] = ((rem & 0x7F) as u8) | 0x80;
+        rev[n] = ((rem & 0x7F) as u8) | 0x80;
         rem >>= 7;
         n += 1;
     }
-    for i in (0..n).rev() {
-        out.push(buf[i]);
+    for i in 0..n {
+        out[i] = rev[n - 1 - i];
     }
+    n
+}
+
+/// Encodes `v` as a 1–9 byte SQLite 3 big-endian Huffman varint into `out`.
+#[inline]
+pub(crate) fn write_varint(v: u64, out: &mut Vec<u8>) {
+    let mut buf = [0u8; 9];
+    let n = encode_varint_buf(v, &mut buf);
+    out.extend_from_slice(&buf[..n]);
 }
 
 /// Returns the encoded byte length (`1..=9`) of `v` as a SQLite 3 varint.
@@ -405,6 +412,25 @@ struct LeafPageBuilder {
     max_rowid: i64,
 }
 
+fn write_btree_page_header(
+    page: &mut [u8],
+    h: usize,
+    page_type: u8,
+    cell_count: usize,
+    content_start: usize,
+) {
+    page[h] = page_type;
+    page[h + 1..h + 3].copy_from_slice(&0u16.to_be_bytes());
+    page[h + 3..h + 5].copy_from_slice(&(cell_count as u16).to_be_bytes());
+    let raw_start: u16 = if content_start >= 65_536 {
+        0
+    } else {
+        content_start as u16
+    };
+    page[h + 5..h + 7].copy_from_slice(&raw_start.to_be_bytes());
+    page[h + 7] = 0;
+}
+
 impl LeafPageBuilder {
     fn new(page_size: usize, hdr_off: usize) -> Self {
         Self {
@@ -449,16 +475,13 @@ impl LeafPageBuilder {
 
     fn finalize_into(&mut self, dst: &mut [u8]) -> i64 {
         let h = self.hdr_off;
-        self.buf[h] = PAGE_LEAF_TABLE;
-        self.buf[h + 1..h + 3].copy_from_slice(&0u16.to_be_bytes());
-        self.buf[h + 3..h + 5].copy_from_slice(&(self.cell_ptrs.len() as u16).to_be_bytes());
-        let raw_start: u16 = if self.content_start >= 65_536 {
-            0
-        } else {
-            self.content_start as u16
-        };
-        self.buf[h + 5..h + 7].copy_from_slice(&raw_start.to_be_bytes());
-        self.buf[h + 7] = 0;
+        write_btree_page_header(
+            &mut self.buf,
+            h,
+            PAGE_LEAF_TABLE,
+            self.cell_ptrs.len(),
+            self.content_start,
+        );
         let ptr_base = h + 8;
         for (i, &ptr) in self.cell_ptrs.iter().enumerate() {
             let off = ptr_base + i * 2;
@@ -480,34 +503,22 @@ fn build_interior_page_into(page: &mut [u8], children: &[(u32, i64)]) {
     let right_child = children[cell_count].0;
 
     let mut content_start = page_size;
-    let mut ptrs = Vec::with_capacity(cell_count);
-    let mut cell_buf = Vec::with_capacity(13);
-
-    for &(left_child, key_rowid) in &children[..cell_count] {
-        cell_buf.clear();
-        cell_buf.extend_from_slice(&left_child.to_be_bytes());
-        write_varint(key_rowid as u64, &mut cell_buf);
-        content_start -= cell_buf.len();
-        page[content_start..content_start + cell_buf.len()].copy_from_slice(&cell_buf);
-        ptrs.push(content_start as u16);
+    let mut cell_buf = [0u8; 13];
+    for (i, &(left_child, key_rowid)) in children[..cell_count].iter().enumerate() {
+        cell_buf[..4].copy_from_slice(&left_child.to_be_bytes());
+        let mut vbuf = [0u8; 9];
+        let vlen = encode_varint_buf(key_rowid as u64, &mut vbuf);
+        cell_buf[4..4 + vlen].copy_from_slice(&vbuf[..vlen]);
+        let cell_len = 4 + vlen;
+        content_start -= cell_len;
+        debug_assert!(12 + (i + 1) * 2 <= content_start);
+        page[content_start..content_start + cell_len].copy_from_slice(&cell_buf[..cell_len]);
+        let ptr_off = 12 + i * 2;
+        page[ptr_off..ptr_off + 2].copy_from_slice(&(content_start as u16).to_be_bytes());
     }
 
-    page[0] = PAGE_INTERIOR_TABLE;
-    page[1..3].copy_from_slice(&0u16.to_be_bytes());
-    page[3..5].copy_from_slice(&(cell_count as u16).to_be_bytes());
-    let raw_start: u16 = if content_start >= 65_536 {
-        0
-    } else {
-        content_start as u16
-    };
-    page[5..7].copy_from_slice(&raw_start.to_be_bytes());
-    page[7] = 0;
+    write_btree_page_header(page, 0, PAGE_INTERIOR_TABLE, cell_count, content_start);
     page[8..12].copy_from_slice(&right_child.to_be_bytes());
-
-    for (i, &ptr) in ptrs.iter().enumerate() {
-        let off = 12 + i * 2;
-        page[off..off + 2].copy_from_slice(&ptr.to_be_bytes());
-    }
 }
 
 /// Flat chunked page slab store packing completed SQLite pages into contiguous `1 MiB` slabs

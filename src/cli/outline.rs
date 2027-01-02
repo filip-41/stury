@@ -48,8 +48,8 @@ pub(crate) fn build_outline_options(
 }
 
 /// Builds [`OutlineOptions`] from CLI flags or MCP arguments.
-pub(crate) fn outline_options_from_cli(o: &CliOptions) -> OutlineOptions {
-    let want_json = o.outline_json || matches!(o.to, Some(OutputFormat::Format(F::Json)));
+fn outline_options_from_cli(o: &CliOptions) -> OutlineOptions {
+    let want_json = matches!(o.to, Some(OutputFormat::Format(F::Json)));
     build_outline_options(
         o.budget_bytes,
         o.budget_tokens,
@@ -60,7 +60,7 @@ pub(crate) fn outline_options_from_cli(o: &CliOptions) -> OutlineOptions {
     )
 }
 
-pub(crate) fn fit_multi_output(mut out: String, budget: usize, json: bool) -> String {
+fn fit_multi_output(mut out: String, budget: usize, json: bool) -> String {
     if out.len() <= budget {
         return out;
     }
@@ -172,11 +172,7 @@ pub(crate) fn outline_single_with_meta(
 
 /// Outlines a single file, stdin, or `.dbsty/` directory with an explicit byte budget.
 #[cfg(test)]
-pub(crate) fn outline_single(
-    fp: Option<&str>,
-    o: &CliOptions,
-    opts: &OutlineOptions,
-) -> Result<String, E> {
+fn outline_single(fp: Option<&str>, o: &CliOptions, opts: &OutlineOptions) -> Result<String, E> {
     outline_single_with_meta(fp, o, opts).map(|(s, _)| s)
 }
 
@@ -272,18 +268,21 @@ mod tests {
         .unwrap();
         fs::write(&cpath, "id,name,score\n1,ada,95\n2,,80\n3,bob,70\n").unwrap();
 
-        let pq_bytes = stury::convert(
+        let (pq_bytes, _) = stury::convert(
             b"team,cost\ninfra,120\nml,340\n",
             F::Csv,
             F::Parquet,
+            None,
             &stury::model::write::WriteOptions::default(),
+            &stury::host::InlineExecutor,
+            &stury::host::NeverCancel,
         )
         .unwrap();
         fs::write(&pqpath, pq_bytes).unwrap();
 
         let o_json = CliOptions {
             budget_bytes: Some(160),
-            outline_json: true,
+            to: Some(OutputFormat::Format(F::Json)),
             ..Default::default()
         };
         let opts_json = outline_options_from_cli(&o_json);
@@ -293,7 +292,11 @@ mod tests {
             "json len {} > 160: {out_j}",
             out_j.len()
         );
-        stury::formats::json::validate(out_j.as_bytes()).expect("valid JSON outline");
+        stury::formats::json::validate(
+            out_j.as_bytes(),
+            stury::formats::json::ParseOptions::default(),
+        )
+        .expect("valid JSON outline");
 
         let o_nd = CliOptions {
             budget_tokens: Some(128),
@@ -337,14 +340,18 @@ mod tests {
         // Empty dbsty with quote/backslash in path -> valid escaped JSON.
         db.close().unwrap();
         let o_empty = CliOptions {
-            outline_json: true,
+            to: Some(OutputFormat::Format(F::Json)),
             budget_bytes: Some(256),
             ..Default::default()
         };
         let empty_out =
             outline_single(Some(&db_s), &o_empty, &outline_options_from_cli(&o_empty)).unwrap();
         assert!(empty_out.len() <= 256, "{empty_out}");
-        stury::formats::json::validate(empty_out.as_bytes()).expect("valid escaped dbsty JSON");
+        stury::formats::json::validate(
+            empty_out.as_bytes(),
+            stury::formats::json::ParseOptions::default(),
+        )
+        .expect("valid escaped dbsty JSON");
 
         // Multi-table dbsty under tight budget -> valid JSON and <= budget.
         let vfs2 = std::sync::Arc::new(stury::host::OsStoreVfs::new(db_dir.clone()));
@@ -365,14 +372,18 @@ mod tests {
 
         for budget in [30usize, 80, 256] {
             let o_tight = CliOptions {
-                outline_json: true,
+                to: Some(OutputFormat::Format(F::Json)),
                 budget_bytes: Some(budget),
                 ..Default::default()
             };
             let out =
                 outline_single(Some(&db_s), &o_tight, &outline_options_from_cli(&o_tight)).unwrap();
             assert!(out.len() <= budget, "len {} > {budget}: {out}", out.len());
-            stury::formats::json::validate(out.as_bytes()).expect("valid multi-table dbsty JSON");
+            stury::formats::json::validate(
+                out.as_bytes(),
+                stury::formats::json::ParseOptions::default(),
+            )
+            .expect("valid multi-table dbsty JSON");
         }
     }
 }

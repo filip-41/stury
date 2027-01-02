@@ -48,7 +48,7 @@ fn load_test_schema(json: &str) -> SchemaDoc {
 }
 
 fn parse_resp(raw: &str) -> SV {
-    fjson::build_with_options(raw.as_bytes(), fjson::ParseOptions::default())
+    fjson::build(raw.as_bytes(), fjson::ParseOptions::default())
         .expect("json")
         .to_scalar(0)
 }
@@ -367,8 +367,7 @@ fn cancelled_ids_fifo_capped_and_sort_keys_skips_duplicates() {
 
 #[test]
 fn find_node_at_offset_skips_inline_typed_arena_and_zero_len_nodes() {
-    let tape = fjson::build_with_options(br#"{"a":123,"b":"hi"}"#, fjson::ParseOptions::default())
-        .unwrap();
+    let tape = fjson::build(br#"{"a":123,"b":"hi"}"#, fjson::ParseOptions::default()).unwrap();
     assert!(find_node_at_offset(&tape, 6).is_some());
     if let Ok(yt) = stury::formats::dispatch::with_doc_tape::<_, SourceError>(
         b"k: 'hello\\nworld'\n",
@@ -388,7 +387,7 @@ fn find_node_at_offset_skips_inline_typed_arena_and_zero_len_nodes() {
             assert_eq!(hit, Some((0, ".".into(), want_kind, None)));
         }
     }
-    let root_str = fjson::build_with_options(br#""hi""#, fjson::ParseOptions::default()).unwrap();
+    let root_str = fjson::build(br#""hi""#, fjson::ParseOptions::default()).unwrap();
     assert_eq!(
         find_node_at_offset(&root_str, 0),
         Some((0, ".".into(), "string", None))
@@ -1244,7 +1243,7 @@ fn nav_rename_correctness_json_escapes_xml_attrs_hcl_directives_yaml_multidoc() 
     let mut st_esc = new_state_with_doc("file:///esc.json", F::Json, esc_doc, None);
     let (_, esc_out) = apply_rename(&mut st_esc, "file:///esc.json", 5, 30, "Account", esc_doc);
     assert!(
-        fjson::build_with_options(esc_out.as_bytes(), fjson::ParseOptions::default()).is_ok(),
+        fjson::build(esc_out.as_bytes(), fjson::ParseOptions::default()).is_ok(),
         "{esc_out}"
     );
     assert!(
@@ -1300,7 +1299,7 @@ fn xml_cst_element_path_markdown_format_and_utf8_diag_span() {
         st_fmt.resolve_format("file:///a", Some("markdown")),
         F::Markdown
     );
-    assert_eq!(st_fmt.resolve_format("file:///a", Some("md")), F::Markdown);
+    assert_eq!(st_fmt.resolve_format("file:///a.md", None), F::Markdown);
 
     let mut st_diag = new_state_with_doc("file:///bad.json", F::Json, "é", None);
     let notif = parse_resp(

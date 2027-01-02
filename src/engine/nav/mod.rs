@@ -1,7 +1,7 @@
 //! Unified preorder-tape tree navigation engine (`no_std + alloc`, zero global state).
 //!
 //! Executes dialect-neutral [`crate::ir::nav::NavPlan`]s compiled by JSONPath (RFC 9535),
-//! XPath 1.0, and CSS Selectors Level 4 directly over immutable [`TreeTape`]s with:
+//! XPath 1.0, and CSS Selectors Level 4 directly over immutable [`crate::model::TreeTape`]s with:
 //! - Lazy `4 B/node` parent sidecar (`0 B` on forward-only queries) and Rightmost-Spine Climbing
 //!   `prev_sibling`.
 //! - Virtual XML namespace handles (`0x8000_0000 | vns_id`) and single-`u64` W3C document order.
@@ -27,7 +27,6 @@ use alloc::vec::Vec;
 use core::fmt::{self, Write as _};
 
 use crate::ir::nav::{DisplaySuffix, NavOp, NavPlan, NavPred, NodeTest};
-use crate::model::TreeTape;
 
 #[cfg(feature = "__columnar")]
 pub use display::{extract_display_node, node_pup_json};
@@ -144,30 +143,9 @@ pub trait NavEmbedHook {
     ) -> Result<Vec<crate::model::columnar::ScalarValue>, String>;
 }
 
-/// Evaluates `plan` against an immutable [`TreeTape`] with the given [`NavOptions`].
-pub fn eval_plan(
-    tape: &TreeTape<'_>,
-    plan: &NavPlan,
-    opts: &NavOptions,
-) -> Result<NavResult, NavError> {
-    eval_plan_indexed(&TapeIndex::new(tape), plan, opts)
-}
-
-/// Evaluates `plan` against an immutable [`TreeTape`] with an optional [`NavEmbedHook`].
-#[cfg(feature = "__columnar")]
-pub fn eval_plan_with_embed(
-    tape: &TreeTape<'_>,
-    plan: &NavPlan,
-    opts: &NavOptions,
-    embed_hook: Option<&mut dyn NavEmbedHook>,
-) -> Result<NavResult, NavError> {
-    let idx = TapeIndex::new(tape);
-    eval::execute_plan(&idx, plan, opts, embed_hook)
-}
-
 /// Evaluates `plan` against a reusable [`TapeIndex`] (preserving its lazy parent sidecar across
 /// multiple queries on the same tape).
-pub fn eval_plan_indexed(
+pub fn eval_plan(
     idx: &TapeIndex<'_, '_>,
     plan: &NavPlan,
     opts: &NavOptions,
@@ -182,18 +160,22 @@ pub fn eval_plan_indexed(
     }
 }
 
+/// Evaluates `plan` against a reusable [`TapeIndex`] with an optional [`NavEmbedHook`].
+#[cfg(feature = "__columnar")]
+pub fn eval_plan_with_embed(
+    idx: &TapeIndex<'_, '_>,
+    plan: &NavPlan,
+    opts: &NavOptions,
+    embed_hook: Option<&mut dyn NavEmbedHook>,
+) -> Result<NavResult, NavError> {
+    eval::execute_plan(idx, plan, opts, embed_hook)
+}
+
 /// Returns `true` when `plan` contains any inline [`NavPred::Embed`] or trailing `post_embeds`.
 #[inline]
 #[must_use]
 pub fn plan_has_embeds(plan: &NavPlan) -> bool {
     plan.has_embeds || !plan.post_embeds_slice().is_empty()
-}
-
-/// Convenience wrapper evaluating `plan` with default options and returning matched node handles.
-pub fn eval_nodes(tape: &TreeTape<'_>, plan: &NavPlan) -> Result<Vec<u32>, NavError> {
-    Ok(eval_plan(tape, plan, &NavOptions::default())?
-        .value
-        .into_nodes())
 }
 
 fn css_pseudo_s(cp: &crate::ir::nav::CssPseudo, d: usize) -> String {

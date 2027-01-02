@@ -329,16 +329,10 @@ impl IndexDef {
         Ok(())
     }
 
-    /// Converts this index definition into a [`ScalarValue::Struct`].
-    #[must_use]
-    pub fn to_scalar(&self) -> ScalarValue {
-        self.to_scalar_with_table(None)
-    }
-
     /// Converts this index definition into a [`ScalarValue::Struct`], resolving table and column
     /// names when `table` is provided.
     #[must_use]
-    pub fn to_scalar_with_table(&self, table: Option<&TableDef>) -> ScalarValue {
+    pub fn to_scalar(&self, table: Option<&TableDef>) -> ScalarValue {
         let mut fields = vec![
             sf("index_id", ScalarValue::UInt64(u64::from(self.index_id))),
             sf("table_id", ScalarValue::UInt64(u64::from(self.table_id))),
@@ -488,20 +482,10 @@ impl TableDef {
         Ok(out)
     }
 
-    /// Converts a positional row vector into a [`ScalarValue::Struct`] keyed by column name.
-    #[must_use]
-    pub fn row_to_scalar_obj(&self, row: Vec<ScalarValue>) -> ScalarValue {
-        self.row_to_scalar_obj_with_score(row, None)
-    }
-
     /// Converts a positional row vector into a [`ScalarValue::Struct`] keyed by column name,
     /// prepending `"_score"` when `score` is `Some`.
     #[must_use]
-    pub fn row_to_scalar_obj_with_score(
-        &self,
-        row: Vec<ScalarValue>,
-        score: Option<f64>,
-    ) -> ScalarValue {
+    pub fn row_to_scalar_obj(&self, row: Vec<ScalarValue>, score: Option<f64>) -> ScalarValue {
         let mut fields = Vec::with_capacity(self.columns.len() + usize::from(score.is_some()));
         if let Some(s) = score {
             fields.push((alloc::boxed::Box::from("_score"), ScalarValue::Float64(s)));
@@ -512,10 +496,40 @@ impl TableDef {
         ScalarValue::Struct(fields)
     }
 
-    /// Decodes a borrowed [`ScalarValue`] (list or struct) into a coerced row vector matching
-    /// `self.columns`, enforcing non-nullability.
+    /// Decodes a borrowed [`ScalarValue`] (list in column order or struct/object keyed by column
+    /// name) into a coerced row vector matching `self.columns`, enforcing non-nullability.
     pub fn decode_row_scalar(&self, raw: &ScalarValue) -> Result<Vec<ScalarValue>, DbError> {
-        decode_row_scalar(self, raw.clone(), true)
+        match raw {
+            ScalarValue::List(xs) => {
+                ensure!(
+                    xs.len() == self.columns.len(),
+                    DbError::SchemaMismatch(format!(
+                        "row array length {} != table columns {}",
+                        xs.len(),
+                        self.columns.len()
+                    ))
+                );
+                xs.iter()
+                    .zip(&self.columns)
+                    .map(|(v, c)| coerce_scalar_to_col(v.clone(), c, true))
+                    .collect()
+            }
+            ScalarValue::Struct(fields) => self
+                .columns
+                .iter()
+                .map(|col| {
+                    let found = fields
+                        .iter()
+                        .rev()
+                        .find(|(k, _)| k.as_ref() == col.name.as_str())
+                        .map_or(ScalarValue::Null, |(_, v)| v.clone());
+                    coerce_scalar_to_col(found, col, true)
+                })
+                .collect(),
+            _ => Err(DbError::InvalidArgument(
+                "row must be a mapping/object or sequence/array",
+            )),
+        }
     }
 }
 
@@ -581,9 +595,13 @@ pub(crate) fn validate_row_against_cols(
 }
 
 /// Losslessly rescales a signed 128-bit decimal value into `(prec, dst_scale)`.
-#[doc(hidden)]
 #[must_use]
-pub fn rescale_decimal(val: i128, src_scale: i8, prec: u8, dst_scale: i8) -> Option<ScalarValue> {
+pub(crate) fn rescale_decimal(
+    val: i128,
+    src_scale: i8,
+    prec: u8,
+    dst_scale: i8,
+) -> Option<ScalarValue> {
     if prec == 0 || prec > 38 {
         return None;
     }
@@ -711,12 +729,10 @@ pub fn coerce_scalar_to_col(
 }
 
 /// Decodes a single scalar or list value into coerced key column values for a PK or index.
-#[doc(hidden)]
-pub fn decode_key_scalar(
+fn decode_key_scalar(
     def: &TableDef,
     col_idxs: &[usize],
     raw: ScalarValue,
-    enforce_not_null: bool,
 ) -> Result<Vec<ScalarValue>, DbError> {
     let elems = match raw {
         ScalarValue::List(xs) => xs,
@@ -734,11 +750,7 @@ pub fn decode_key_scalar(
     }
     let mut key = Vec::with_capacity(elems.len());
     for (val, &col_idx) in elems.into_iter().zip(col_idxs) {
-        key.push(coerce_scalar_to_col(
-            val,
-            &def.columns[col_idx],
-            enforce_not_null,
-        )?);
+        key.push(coerce_scalar_to_col(val, &def.columns[col_idx], true)?);
     }
     Ok(key)
 }
@@ -746,7 +758,7 @@ pub fn decode_key_scalar(
 /// Decodes a single scalar or list value into coerced primary-key column values for `def`,
 /// enforcing non-nullability.
 pub fn decode_pk_scalar(def: &TableDef, raw: &ScalarValue) -> Result<Vec<ScalarValue>, DbError> {
-    decode_key_scalar(def, &def.pk_cols, raw.clone(), true)
+    decode_key_scalar(def, &def.pk_cols, raw.clone())
 }
 
 /// Decodes a single scalar or list value into coerced index-key column values for `col_idxs`
@@ -762,7 +774,7 @@ pub fn decode_index_key_scalar(
             DbError::InvalidArgument("index column out of bounds")
         );
     }
-    decode_key_scalar(def, col_idxs, raw.clone(), true)
+    decode_key_scalar(def, col_idxs, raw.clone())
 }
 
 /// Formats a 16-byte database UUID as a 32-character lowercase hexadecimal string.
@@ -771,46 +783,6 @@ pub fn format_uuid_hex(bytes: &[u8; 16]) -> String {
     let mut out = String::with_capacity(32);
     crate::model::write::encode_hex_lower_sink(bytes, &mut out);
     out
-}
-
-/// Decodes a [`ScalarValue`] (list in column order or struct/object keyed by column name) into a
-/// coerced row vector matching `def.columns`.
-pub fn decode_row_scalar(
-    def: &TableDef,
-    raw: ScalarValue,
-    enforce_not_null: bool,
-) -> Result<Vec<ScalarValue>, DbError> {
-    match raw {
-        ScalarValue::List(xs) => {
-            ensure!(
-                xs.len() == def.columns.len(),
-                DbError::SchemaMismatch(format!(
-                    "row array length {} != table columns {}",
-                    xs.len(),
-                    def.columns.len()
-                ))
-            );
-            xs.into_iter()
-                .zip(&def.columns)
-                .map(|(v, c)| coerce_scalar_to_col(v, c, enforce_not_null))
-                .collect()
-        }
-        ScalarValue::Struct(fields) => def
-            .columns
-            .iter()
-            .map(|col| {
-                let found = fields
-                    .iter()
-                    .rev()
-                    .find(|(k, _)| k.as_ref() == col.name.as_str())
-                    .map_or(ScalarValue::Null, |(_, v)| v.clone());
-                coerce_scalar_to_col(found, col, enforce_not_null)
-            })
-            .collect(),
-        _ => Err(DbError::InvalidArgument(
-            "row must be a mapping/object or sequence/array",
-        )),
-    }
 }
 
 /// Configuration options for opening or bootstrapping a `.dbsty/` database.
@@ -1156,7 +1128,7 @@ impl DbStatus {
                     .iter()
                     .find(|t| t.def.table_id == idx.table_id)
                     .map(|t| &t.def);
-                idx.to_scalar_with_table(tbl)
+                idx.to_scalar(tbl)
             })
             .collect();
         ScalarValue::Struct(vec![
@@ -1281,20 +1253,6 @@ impl SegmentKind {
         let (p, s, _) = SEG_SPECS.iter().find(|&&(_, _, k)| k == self).unwrap();
         format!("{p}{id:016x}{s}")
     }
-}
-
-pub(crate) fn validate_segment_name(name: &str) -> Result<(), DbError> {
-    let ok = !name.is_empty()
-        && name.len() <= 32
-        && !name.starts_with('.')
-        && !name.ends_with('.')
-        && !name.contains("..")
-        && !crate::host::is_windows_reserved_name(name)
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
-    ensure!(ok, DbError::InvalidSegmentName(String::from(name)));
-    Ok(())
 }
 
 #[must_use]
@@ -1555,41 +1513,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn segment_name_validation_and_parsing() {
-        for ok in [
-            LOCK_FILE_NAME,
-            CURRENT_FILE_NAME,
-            &SegmentKind::Manifest.file_name(1),
-            &SegmentKind::Wal.file_name(0x00ab_cdef_1234_5678),
-            &SegmentKind::VLog.file_name(4),
-            &SegmentKind::Index.file_name(2),
-            &SegmentKind::Sty.file_name(9),
-        ] {
-            validate_segment_name(ok).unwrap();
-        }
-        for bad in [
-            "",
-            ".",
-            "..",
-            ".hidden",
-            "trailing.",
-            "CON",
-            "nul.txt",
-            "com1",
-            "LPT9.dat",
-            "a..b",
-            "a/b",
-            "a\\b",
-            "a\0b",
-            "C:foo",
-            "space name",
-            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
-        ] {
-            assert!(
-                validate_segment_name(bad).is_err(),
-                "expected {bad:?} rejected"
-            );
-        }
+    fn segment_name_parsing() {
         assert_eq!(
             parse_segment_name(&SegmentKind::Wal.file_name(0x00ab_cdef_1234_5678)),
             Some((SegmentKind::Wal, 0x00ab_cdef_1234_5678))
@@ -1597,6 +1521,9 @@ mod tests {
         assert_eq!(parse_segment_name("WAL-000000000000000A.wal"), None);
         assert_eq!(parse_segment_name("WAL-1234.wal"), None);
         assert_eq!(parse_segment_name(CURRENT_FILE_NAME), None);
+        assert_eq!(parse_segment_name(LOCK_FILE_NAME), None);
+        assert_eq!(parse_segment_name("a..b"), None);
+        assert_eq!(parse_segment_name("../WAL-0000000000000001.wal"), None);
     }
 
     #[test]

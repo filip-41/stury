@@ -1283,7 +1283,7 @@ impl GeneralAggTable {
             .iter()
             .any(|ka| matches!(ka, KeyArenaCol::Bytes(_, _, false)))
             && !str_arena.is_empty())
-        .then(|| BufferBacking::from_tracked(Arc::new(TrackedBuf::new(str_arena.to_vec()))));
+        .then(|| BufferBacking::from_tracked(Arc::new(TrackedBuf::new(str_arena.to_vec(), None))));
         key_arena
             .into_iter()
             .zip(key_types)
@@ -1879,8 +1879,7 @@ impl StringAggTable {
         rows: usize,
     ) -> Result<(), EngineError> {
         const CHUNK: usize = 64;
-        const TAG_LONG: u8 = 126;
-        const TAG_NULL: u8 = 127;
+        use super::{STR_TAG_LONG as TAG_LONG, STR_TAG_NULL as TAG_NULL};
 
         if rows == 0 {
             return Ok(());
@@ -1987,7 +1986,7 @@ impl StringAggTable {
         let buffers = if str_arena.is_empty() {
             BufferBackingList::Empty
         } else {
-            BufferBackingList::One(BufferBacking::from_vec(str_arena))
+            BufferBackingList::One(BufferBacking::from_vec(str_arena, None).unwrap())
         };
         ColumnVector::with_validity(
             self.key_type.clone(),
@@ -2352,7 +2351,9 @@ mod tests {
                     LogicalType::Utf8,
                     ColumnData::StringView {
                         views: views.clone(),
-                        buffers: BufferBackingList::One(BufferBacking::from_vec(arena.clone())),
+                        buffers: BufferBackingList::One(
+                            BufferBacking::from_vec(arena.clone(), None).unwrap(),
+                        ),
                     },
                 ),
                 col_i64(vals.clone()),
@@ -2386,7 +2387,9 @@ mod tests {
                     LogicalType::Utf8,
                     ColumnData::StringView {
                         views,
-                        buffers: BufferBackingList::One(BufferBacking::from_vec(arena)),
+                        buffers: BufferBackingList::One(
+                            BufferBacking::from_vec(arena, None).unwrap(),
+                        ),
                     },
                     Some(bm),
                 ),

@@ -20,6 +20,20 @@ pub struct ParseOptions {
     /// When `true`, stops immediately after the first root value instead of rejecting trailing
     /// non-whitespace bytes (useful for concatenated JSON streams). Defaults to `false`.
     pub allow_trailing: bool,
+    /// Optional explicit ISA tier override for conformance/parity testing (`None` auto-detects).
+    #[doc(hidden)]
+    pub tier: Option<crate::kern::IsaTier>,
+}
+
+impl ParseOptions {
+    /// Overrides the SIMD/scalar ISA tier used during parsing (for parity tests and benchmarks).
+    #[doc(hidden)]
+    #[inline]
+    #[must_use]
+    pub const fn with_tier(mut self, tier: crate::kern::IsaTier) -> Self {
+        self.tier = Some(tier);
+        self
+    }
 }
 
 impl Default for ParseOptions {
@@ -29,6 +43,7 @@ impl Default for ParseOptions {
             max_depth: DEFAULT_MAX_DEPTH,
             allow_bom: true,
             allow_trailing: false,
+            tier: None,
         }
     }
 }

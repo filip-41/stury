@@ -468,20 +468,10 @@ impl JqVm<'_, '_, '_, '_, '_> {
                     } else {
                         self.array_slot_len(container.arena_slot().unwrap())
                     };
-                    let adj = if raw_idx < 0 {
-                        raw_idx + len as i64
-                    } else {
-                        raw_idx
+                    let u = match super::super::jq::resolve_set_array_idx(raw_idx, len) {
+                        Ok(u) => u,
+                        Err(msg) => return Ok(Some(self.throw_msg(String::from(msg))?)),
                     };
-                    if adj < 0 {
-                        return Ok(Some(
-                            self.throw_msg(String::from("Out of bounds negative array index"))?,
-                        ));
-                    }
-                    if adj > 1_000_000 {
-                        return Ok(Some(self.throw_msg(String::from("Array index too large"))?));
-                    }
-                    let u = adj as usize;
                     if is_null {
                         let mut v = vec![VH::NULL; u + 1];
                         v[u] = child;
@@ -598,7 +588,7 @@ impl JqVm<'_, '_, '_, '_, '_> {
         let steps = array_elements(pp, self.store).unwrap_or_default();
         let work = core::cell::Cell::new(0usize);
         let lim = make_limits(self.cfg, self.s.st.steps, self.hooks.cancel, Some(&work));
-        let res = eval_getpath(tgt, pp, self.store, lim);
+        let res = eval_getpath(tgt, &steps, self.store, lim);
         self.s.st.steps = self.s.st.steps.saturating_add(work.get() as u64);
         let v = match res {
             Ok(v) => v,

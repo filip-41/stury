@@ -9,7 +9,9 @@ use super::anchors::enclosing_document;
 use super::build::is_block_scalar_node;
 use super::edit::ensure_node_ends_with_nl;
 use super::project::decode_scalar_token;
-use super::scalar::{YamlScalarStyle as YSS, parse_block_scalar_header, resolve_yaml_scalar};
+use super::scalar::{
+    YamlScalarStyle as YSS, parse_block_scalar_header, resolve_yaml_scalar_with_schema,
+};
 use super::{
     IB, YamlCstAdapter, block_indent_col, child_slot, entry_colon_token, entry_key_node,
     entry_sep_token, entry_value_node, is_block_container, is_compact_in_seq_item,
@@ -17,6 +19,7 @@ use super::{
     parent_dash_token, prepend_first_token_indent, prepend_lead, push_spaces_trivia,
     scalar_payload_token, token_style,
 };
+use crate::formats::yaml::YamlSchema;
 use crate::model::cst::driver::FactSelector as FS;
 use crate::model::cst::editor::BatchEditor;
 use crate::model::cst::helpers::{
@@ -74,7 +77,7 @@ pub(super) fn check_scalar_tag_compat(
     } else {
         return Ok(());
     };
-    resolve_yaml_scalar(Cow::Owned(decoded), style, Some(norm))
+    resolve_yaml_scalar_with_schema(Cow::Owned(decoded), style, Some(norm), YamlSchema::Core)
         .map_err(|_| EE::UnspellableValue)?;
     Ok(())
 }

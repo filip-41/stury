@@ -464,12 +464,26 @@ class ServeClient:
                 return {"ok": False, "error": {"code": "PROTOCOL_ERROR", "message": msg}}, msg
             return resp, None
 
-    def request(self, req: dict[str, Any], timeout: Optional[float] = None) -> dict[str, Any]:
+    def request(
+        self,
+        method: str | dict[str, Any],
+        params: Optional[dict[str, Any]] = None,
+        timeout: Optional[float] = None,
+    ) -> dict[str, Any]:
         with self._lock:
             rid = self._next_id
             self._next_id += 1
-        obj = {"id": rid}
-        obj.update(req)
+        if isinstance(method, dict):
+            req_method = method.get("method") or method.get("op")
+            req_params = (
+                method["params"]
+                if "params" in method
+                else {k: v for k, v in method.items() if k not in ("op", "method")}
+            )
+        else:
+            req_method = method
+            req_params = {} if params is None else params
+        obj = {"jsonrpc": "2.0", "id": rid, "method": req_method, "params": req_params}
         resp, _ = self.request_raw(json.dumps(obj, ensure_ascii=False), timeout=timeout, expected_id=rid)
         return resp
 

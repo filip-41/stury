@@ -1160,7 +1160,7 @@ mod tests {
             _: &dyn CancelToken,
         ) -> Option<Result<OpStatus, EngineError>> {
             self.0.fetch_add(1, Ordering::Relaxed);
-            *output = Some(batch.clone().into_owned());
+            *output = Some(batch.clone().into_owned(None).unwrap());
             Some(Ok(OpStatus::NeedMoreInput))
         }
         fn execute(
@@ -1211,7 +1211,7 @@ mod tests {
             }))
             .with_sink(Sink::Collect);
 
-        let src = BatchSliceSource::from_batches(&batches);
+        let src = BatchSliceSource::new(&batches, None);
         let mut sink = StreamingRecorderSink {
             seen_seqs: Vec::new(),
             finished: false,

@@ -1046,7 +1046,7 @@ fn emit_tape_encode_into(o: &mut String, item: &DeriveItem, p: &Paths) {
     ));
     w!(
         o,
-        "fn encode_tape(&self,__b:&mut {tm}::TapeBuilder){{let __j={root}::formats::json::to_json_vec(self);if let ::core::result::Result::Ok(__t)={root}::formats::json::build(&__j){{{tm}::copy_tape_into(&__t,__b);}}}}\n}}"
+        "fn encode_tape(&self,__b:&mut {tm}::TapeBuilder){{let __j={root}::formats::json::to_json_vec(self);if let ::core::result::Result::Ok(__t)={root}::formats::json::build(&__j,<{root}::formats::json::ParseOptions as ::core::default::Default>::default()){{{tm}::copy_tape_into(&__t,__b);}}}}\n}}"
     );
 }
 
@@ -1054,7 +1054,12 @@ fn emit_tape_decode_into(o: &mut String, item: &DeriveItem, p: &Paths) {
     if !item.borrowed_lifetimes.is_empty() {
         return;
     }
-    let (cur, model, tm) = (p.cur.as_str(), p.model.as_str(), p.tm.as_str());
+    let (root, cur, model, tm) = (
+        p.root.as_str(),
+        p.cur.as_str(),
+        p.model.as_str(),
+        p.tm.as_str(),
+    );
     let b = format!("for<'__de> {cur}::SturyDecode<'__de>");
     o.push_str(&impl_open_trait(
         item,
@@ -1064,7 +1069,7 @@ fn emit_tape_decode_into(o: &mut String, item: &DeriveItem, p: &Paths) {
     ));
     w!(
         o,
-        "fn decode_tape(__t:&{model}::TreeTape<'_>,__i:usize)->::core::result::Result<Self,{model}::ParseError>{{let __j={tm}::tape_node_to_compact_json(__t,__i);let mut __c={cur}::JsonCursor::new(__j.as_bytes());let __v=<Self as {cur}::SturyDecode<'_>>::decode_json(&mut __c)?;__c.finish()?;::core::result::Result::Ok(__v)}}\n}}"
+        "fn decode_tape(__t:&{model}::TreeTape<'_>,__i:usize)->::core::result::Result<Self,{model}::ParseError>{{let __j={tm}::tape_node_to_compact_json(__t,__i);let mut __c={cur}::JsonCursor::new(__j.as_bytes(),<{root}::formats::json::ParseOptions as ::core::default::Default>::default());let __v=<Self as {cur}::SturyDecode<'_>>::decode_json(&mut __c)?;__c.finish()?;::core::result::Result::Ok(__v)}}\n}}"
     );
 }
 
@@ -1145,7 +1150,8 @@ fn emit_field_checks(
         if let Some(seg) = seg {
             w!(
                 o,
-                "{{let __fp_s={tm}::join_pointer({base_p},{});let __fp=__fp_s.as_str();{b}}}",
+                "{{let __fp_s={}::pointer::join({base_p},{});let __fp=__fp_s.as_str();{b}}}",
+                p.model,
                 q(seg)
             );
         } else {
@@ -1157,12 +1163,12 @@ fn emit_field_checks(
 /// Emits the `SturyModel` implementation for `item`.
 pub(crate) fn emit_model(item: &DeriveItem) -> Result<TokenStream, Error> {
     let p = Paths::new(item.crate_path.as_deref());
-    let (model, tm) = (p.model.as_str(), p.tm.as_str());
+    let (root, model, tm) = (p.root.as_str(), p.model.as_str(), p.tm.as_str());
     let mut buf = impl_open_trait(item, &format!("{tm}::SturyModel"), false, None);
     let (o, mut red, mut defs) = (&mut buf, Vec::new(), Vec::new());
     w!(
         o,
-        "{AW} fn validate_into(&self,__p:&str,__out:&mut {tm}::IssueList){{"
+        "{AW} fn validate_into(&self,__p:&str,__out:&mut {root}::alloc::vec::Vec<{tm}::ValidationIssue>){{"
     );
     match &item.body {
         ItemBody::Struct(Fields::Named(fs)) => {
@@ -1199,14 +1205,16 @@ pub(crate) fn emit_model(item: &DeriveItem) -> Result<TokenStream, Error> {
         }
         ItemBody::Enum(vs) => {
             o.push_str("match *self{\n");
-            let emit_variant_ptr_base = |o: &mut String, v: &Variant| -> &'static str {
-                let seg = match &item.tagging {
+            fn variant_seg<'a>(tagging: &'a EnumTagging, v: &'a Variant) -> Option<&'a str> {
+                match tagging {
                     EnumTagging::External => Some(v.wire_name.as_str()),
                     EnumTagging::Adjacent { content, .. } => Some(content.as_str()),
                     EnumTagging::Internal { .. } | EnumTagging::Untagged => None,
-                };
-                if let Some(s) = seg {
-                    w!(o, "let __vp={tm}::join_pointer(__p,{});", q(s));
+                }
+            }
+            let emit_variant_ptr_base = |o: &mut String, v: &Variant| -> &'static str {
+                if let Some(s) = variant_seg(&item.tagging, v) {
+                    w!(o, "let __vp={model}::pointer::join(__p,{});", q(s));
                     "__vp.as_str()"
                 } else {
                     "__p"
@@ -1237,21 +1245,12 @@ pub(crate) fn emit_model(item: &DeriveItem) -> Result<TokenStream, Error> {
                             if act.iter().any(|&i| has_field_checks(&fs[i])) {
                                 if act.len() == 1 {
                                     let i = act[0];
-                                    let seg = match &item.tagging {
-                                        EnumTagging::External => Some(v.wire_name.as_str()),
-                                        EnumTagging::Adjacent { content, .. } => {
-                                            Some(content.as_str())
-                                        }
-                                        EnumTagging::Internal { .. } | EnumTagging::Untagged => {
-                                            None
-                                        }
-                                    };
                                     emit_field_checks(
                                         o,
                                         &p,
                                         &format!("__f{i}"),
                                         "__p",
-                                        seg,
+                                        variant_seg(&item.tagging, v),
                                         &fs[i],
                                     );
                                 } else {
@@ -1280,7 +1279,7 @@ pub(crate) fn emit_model(item: &DeriveItem) -> Result<TokenStream, Error> {
     for af in &item.after {
         w!(
             o,
-            "if __p.is_empty(){{({af})(self,__out);}}else{{let mut __sub={tm}::IssueList::new();({af})(self,&mut __sub);for mut __i in __sub{{__i.pointer={tm}::prefix_pointer(__p,&__i.pointer);__out.push(__i);}}}}"
+            "if __p.is_empty(){{({af})(self,__out);}}else{{let mut __sub={root}::alloc::vec::Vec::<{tm}::ValidationIssue>::new();({af})(self,&mut __sub);for mut __i in __sub{{__i.pointer={tm}::prefix_pointer(__p,&__i.pointer);__out.push(__i);}}}}"
         );
     }
     o.push_str("}\n");

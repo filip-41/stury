@@ -20,19 +20,6 @@ pub(crate) fn parse_program(
     Parser::init(src, file, 0, max_depth.max(8))?.parse_program_inner(wrap_mode)
 }
 
-fn parse_expr_fragment_at(
-    src: &str,
-    file: &str,
-    depth: usize,
-    max_depth: usize,
-) -> Result<Expr, SqError> {
-    let mut p = Parser::init(src, file, depth, max_depth)?;
-    let expr = p.parse_expr()?;
-    p.skip_semis();
-    p.fail_if(!p.is_eof(), "unexpected trailing tokens in expression")?;
-    Ok(expr)
-}
-
 struct Parser<'a> {
     src: &'a str,
     file: &'a str,
@@ -72,9 +59,27 @@ impl<'a> Parser<'a> {
         matches!(self.peek().kind, TokKind::Eof)
     }
 
+    fn skip(&mut self) {
+        self.pos = (self.pos + 1).min(self.tokens.len() - 1);
+    }
+
+    fn take_tok(&mut self) -> Token {
+        let idx = self.pos.min(self.tokens.len() - 1);
+        let tok = &mut self.tokens[idx];
+        let kind = core::mem::replace(&mut tok.kind, TokKind::Eof);
+        let out = Token {
+            kind,
+            span: tok.span,
+            adjacent: tok.adjacent,
+            newline_before: tok.newline_before,
+        };
+        self.pos = (self.pos + 1).min(self.tokens.len() - 1);
+        out
+    }
+
     fn advance(&mut self) -> Token {
         let tok = self.peek().clone();
-        self.pos = (self.pos + 1).min(self.tokens.len() - 1);
+        self.skip();
         tok
     }
 
@@ -90,7 +95,11 @@ impl<'a> Parser<'a> {
     }
 
     fn eat_kw(&mut self, k: &str) -> bool {
-        self.at_kw(k).then(|| self.advance()).is_some()
+        let ok = self.at_kw(k);
+        if ok {
+            self.skip();
+        }
+        ok
     }
 
     fn eat_pair(&mut self, a: &str, b: &str) -> bool {
@@ -102,9 +111,11 @@ impl<'a> Parser<'a> {
     }
 
     fn eat(&mut self, kind: &TokKind) -> bool {
-        (&self.peek().kind == kind)
-            .then(|| self.advance())
-            .is_some()
+        let ok = &self.peek().kind == kind;
+        if ok {
+            self.skip();
+        }
+        ok
     }
 
     fn need(&mut self, kind: TokKind) -> Result<Token, SqError> {
@@ -248,10 +259,21 @@ impl<'a> Parser<'a> {
         if next_depth >= self.max_depth {
             return Err(self.depth_err(offset));
         }
-        parse_expr_fragment_at(src, self.file, next_depth, self.max_depth).map_err(|mut e| {
+        let mut p = Parser::init(src, self.file, next_depth, self.max_depth).map_err(|mut e| {
             e.offset += offset;
             e
-        })
+        })?;
+        let expr = p.parse_expr().map_err(|mut e| {
+            e.offset += offset;
+            e
+        })?;
+        p.skip_semis();
+        p.fail_if(!p.is_eof(), "unexpected trailing tokens in expression")
+            .map_err(|mut e| {
+                e.offset += offset;
+                e
+            })?;
+        Ok(expr)
     }
 
     fn let_parts(&mut self) -> Result<(Pattern, Option<TypeExpr>, Expr, usize), SqError> {
@@ -805,23 +827,28 @@ impl<'a> Parser<'a> {
     }
 
     fn try_eat_pat_lit(&mut self) -> Result<Option<(PatternLit, Span)>, SqError> {
-        let tok = self.peek().clone();
-        let pl = match tok.kind {
-            TokKind::Regex { body, flags } => {
-                mk!(PatternLit::Regex, source: body, flags, typed_captures: Vec::new())
+        match &self.peek().kind {
+            TokKind::Regex { .. } | TokKind::Glob(_) | TokKind::Peg { .. } => {
+                let tok = self.take_tok();
+                let p = match tok.kind {
+                    TokKind::Regex { body, flags } => {
+                        mk!(PatternLit::Regex, source: body, flags, typed_captures: Vec::new())
+                    }
+                    TokKind::Glob(body) => PatternLit::Glob(body),
+                    TokKind::Peg { body, raw } => mk!(PatternLit::Peg, source: body, raw),
+                    _ => unreachable!(),
+                };
+                Ok(Some((p, tok.span)))
             }
-            TokKind::Glob(body) => PatternLit::Glob(body),
-            TokKind::Peg { body, raw } => mk!(PatternLit::Peg, source: body, raw),
             TokKind::StructPatPrefix => {
-                self.advance();
-                let pat = self.parse_struct_pattern_body(tok.span.start)?;
+                let start = self.peek().span.start;
+                self.skip();
+                let pat = self.parse_struct_pattern_body(start)?;
                 let sp = pat.span;
-                return Ok(Some((PatternLit::Struct(Box::new(pat)), sp)));
+                Ok(Some((PatternLit::Struct(Box::new(pat)), sp)))
             }
-            _ => return Ok(None),
-        };
-        self.advance();
-        Ok(Some((pl, tok.span)))
+            _ => Ok(None),
+        }
     }
 
     fn parse_primary_expr(&mut self) -> Result<Expr, SqError> {
@@ -833,22 +860,25 @@ impl<'a> Parser<'a> {
         if let Some((pl, sp)) = self.try_eat_pat_lit()? {
             return Ok(Expr::new(EK::PatternLit(pl), sp));
         }
+        if matches!(self.peek().kind, T::FStr(_)) {
+            let tok = self.take_tok();
+            let T::FStr(raw_parts) = tok.kind else {
+                unreachable!();
+            };
+            let mut parts = Vec::with_capacity(raw_parts.len());
+            for rp in raw_parts {
+                parts.push(match rp {
+                    RawFStrPart::Lit(s) => FStrPart::Lit(s),
+                    RawFStrPart::Expr { src, offset } => {
+                        FStrPart::Expr(self.sub_expr(&src, offset)?)
+                    }
+                });
+            }
+            return Ok(Expr::new(EK::FStr(parts), tok.span));
+        }
         let tok = self.peek().clone();
         let start = tok.span.start;
         match tok.kind {
-            T::FStr(raw_parts) => {
-                self.advance();
-                let mut parts = Vec::with_capacity(raw_parts.len());
-                for rp in raw_parts {
-                    parts.push(match rp {
-                        RawFStrPart::Lit(s) => FStrPart::Lit(s),
-                        RawFStrPart::Expr { src, offset } => {
-                            FStrPart::Expr(self.sub_expr(&src, offset)?)
-                        }
-                    });
-                }
-                Ok(Expr::new(EK::FStr(parts), tok.span))
-            }
             T::Embed {
                 lang,
                 target,

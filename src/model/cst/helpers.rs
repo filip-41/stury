@@ -121,7 +121,7 @@ crate_helpers!(
     fn node_outer_trivia(tree: &CstTree, nid: NodeId) -> (Vec<TriviaPiece>, Vec<TriviaPiece>) = (tree.first_token(nid).map(|t| tree.leading_trivia(t).to_vec()).unwrap_or_default(), tree.last_token(nid).map(|t| tree.trailing_trivia(t).to_vec()).unwrap_or_default());
     #[cfg(any(feature = "fmt-json", feature = "fmt-xml"))]
     #[inline] fn make_indent_step(indent: usize, tab: bool) -> Vec<u8> = if tab { b"\t".to_vec() } else { vec![b' '; indent.max(1)] };
-    #[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-config", feature = "fmt-protobuf"))]
+    #[cfg(any(feature = "fmt-json", feature = "fmt-config", feature = "fmt-protobuf"))]
     #[inline] fn validate_comment_ctrl(body: &str) -> Result<(), EE> = if body.bytes().any(|b| b < 0x20 && !matches!(b, b'\t' | b'\r' | b'\n')) { Err(EE::UnspellableValue) } else { Ok(()) };
     #[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-config", feature = "fmt-protobuf"))]
     #[inline] fn record_token_comments_to_facts(tree: &CstTree, facts: &mut TreeFacts, tid: TokenId, tape_idx: u32) = if tree.token(tid).is_some_and(|t| t.has_comment()) { record_token_comments_to_facts_cold(tree, facts, tid, tape_idx); };
@@ -762,7 +762,7 @@ fn record_token_comments_to_facts_cold(
     record_trivia_comments_to_facts(tree, facts, tree.trailing_trivia(tid), tape_idx);
 }
 
-/// Serializes any projected [`TreeTape`] (JSON, YAML, or XML) into strict JSON bytes.
+/// Serializes any projected [`TreeTape`] (YAML or XML) into strict JSON bytes.
 #[cfg(any(feature = "fmt-yaml", feature = "fmt-xml"))]
 pub(crate) fn emit_tape_json(tape: &TreeTape<'_>, out: &mut Vec<u8>) -> Result<(), EE> {
     let mut sink = JsonSink::compact_to(out, true);

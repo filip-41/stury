@@ -98,7 +98,7 @@ fn reopen_rw(vfs: &Arc<SimVfs>, mut opts: DbOptions) -> Result<Arc<DbEngine>, Db
 }
 
 fn open_ro(vfs: &Arc<SimVfs>) -> Result<Arc<DbEngine>, DbError> {
-    DbEngine::open_read_only(Arc::clone(vfs) as Arc<dyn StoreVfs>, DbOptions::read_only())
+    DbEngine::open(Arc::clone(vfs) as Arc<dyn StoreVfs>, DbOptions::read_only())
 }
 
 fn with_write(db: &Arc<DbEngine>, f: impl FnOnce(&mut WriteTx)) -> CommitSeq {

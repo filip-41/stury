@@ -76,6 +76,8 @@ pub struct OrderedStream<T, O, K = (u64, u32), R = NoopUsageHook> {
     wait_mu: std::sync::Mutex<u64>,
     #[cfg(feature = "std")]
     wait_cv: std::sync::Condvar,
+    #[cfg(feature = "std")]
+    waiters: core::sync::atomic::AtomicUsize,
 }
 
 impl<T, O, K, R> OrderedStream<T, O, K, R> {
@@ -99,6 +101,8 @@ impl<T, O, K, R> OrderedStream<T, O, K, R> {
             wait_mu: std::sync::Mutex::new(0),
             #[cfg(feature = "std")]
             wait_cv: std::sync::Condvar::new(),
+            #[cfg(feature = "std")]
+            waiters: core::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -106,6 +110,9 @@ impl<T, O, K, R> OrderedStream<T, O, K, R> {
     fn notify_waiters(&self) {
         #[cfg(feature = "std")]
         {
+            if self.waiters.load(core::sync::atomic::Ordering::SeqCst) == 0 {
+                return;
+            }
             let mut epoch = self.wait_mu.lock().unwrap_or_else(|e| e.into_inner());
             *epoch = epoch.wrapping_add(1);
             self.wait_cv.notify_all();
@@ -256,11 +263,30 @@ impl<T, O, K: OrderedKey, R> OrderedStream<T, O, K, R> {
     where
         R: OrderedUsageHook<E>,
     {
+        #[cfg(feature = "std")]
+        struct WaiterGuard<'a>(&'a core::sync::atomic::AtomicUsize);
+        #[cfg(feature = "std")]
+        impl Drop for WaiterGuard<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, core::sync::atomic::Ordering::SeqCst);
+            }
+        }
         let nf = item.as_ref().map_or(u64::MAX, |x| x.1);
         let mut spins = 0u32;
+        #[cfg(feature = "std")]
+        let mut _waiter_guard: Option<WaiterGuard<'_>> = None;
         loop {
             #[cfg(feature = "std")]
-            let epoch = self.wait_epoch();
+            let epoch = if spins >= 8 {
+                if _waiter_guard.is_none() {
+                    self.waiters
+                        .fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+                    _waiter_guard = Some(WaiterGuard(&self.waiters));
+                }
+                self.wait_epoch()
+            } else {
+                0
+            };
             let (ready, over, advanced) = self.state.with(|s| -> Result<_, E> {
                 let mut advanced = false;
                 if let Some((seq, f, val, est)) = item.take() {

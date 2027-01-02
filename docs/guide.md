@@ -173,7 +173,7 @@ match merge(base, ours, theirs, FormatId::Jsonc, &MergeOptions::default())? {
 
 ## Querying with `QueryEngine`
 
-`QueryEngine` runs `sq`, SQL, `jq`, JSONPath, XPath, CSS, and `~peg` queries over any `TableSource` (`CsvTableSource`, `ParquetTableSource`, `ArrowTableSource`, `NdjsonTableSource`, `StyTableSource`, `SheetTableSource`, `BatchTableSource`, `UnionTableSource`, or `.dbsty/` tables) or structured `ScalarValue`s.
+`QueryEngine` runs `sq`, SQL, `jq`, JSONPath, XPath, CSS, and `~peg` queries over any `TableSource` (`CsvTableSource`, `ParquetTableSource`, `ArrowTableSource`, `NdjsonTableSource`, `StyTableSource`, `SheetTableSource`, `BatchTableSource`, `UnionTableSource`, `FileMetaTableSource`, `DocTableSource`, or `.dbsty/` tables) or structured `ScalarValue`s.
 
 ### SQL over tabular formats
 
@@ -185,7 +185,7 @@ use stury::ops::query::{CsvTableSource, QueryEngine};
 let csv = CsvTableSource::from_bytes(b"team,pts\na,10\nb,25\na,15\n".to_vec())?;
 let res = QueryEngine::new()
     .with_primary(Arc::new(csv))
-    .query_sql_serial("SELECT team, MAX(pts) FROM input GROUP BY team ORDER BY team")?;
+    .query_sql_serial("SELECT team, MAX(pts) FROM _ GROUP BY team ORDER BY team")?;
 
 assert_eq!(
     res.rows(),

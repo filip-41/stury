@@ -16,7 +16,7 @@ use super::args::ColorMode;
 pub(crate) const EXIT_OK: u8 = 0;
 pub(crate) const EXIT_FALSE_OR_DIRTY: u8 = 1;
 pub(crate) const EXIT_USAGE: u8 = 2;
-pub(crate) const EXIT_COMPILE: u8 = 3;
+const EXIT_COMPILE: u8 = 3;
 pub(crate) const EXIT_NO_OUTPUT: u8 = 4;
 pub(crate) const EXIT_RUNTIME: u8 = 5;
 pub(crate) const EXIT_SIGINT: u8 = 130;
@@ -110,7 +110,7 @@ pub(crate) fn line_col(src: &[u8], offset: usize) -> (usize, usize) {
 
 /// Unified color precedence:
 /// `-C`/`-M`/`--color` > `NO_COLOR` > `CLICOLOR_FORCE` > `CLICOLOR` > `is_terminal()`.
-pub(crate) fn should_color_stream(mode: ColorMode, is_tty: bool) -> bool {
+fn should_color_stream(mode: ColorMode, is_tty: bool) -> bool {
     match mode {
         ColorMode::Always => true,
         ColorMode::Never => false,
@@ -189,24 +189,50 @@ pub(crate) fn auto_detect_hint(
     }
     if fmt == FormatId::Json {
         let head = &raw[..raw.len().min(64 * 1024)];
-        if head.windows(2).any(|w| w == b"//" || w == b"/*") {
-            return Some("input contains comments; try --from jsonc or --from json5".to_owned());
-        }
-        let mut i = 0;
-        while i + 1 < head.len() {
-            if head[i] == b',' {
+        let (mut i, mut in_str, mut esc) = (0usize, false, false);
+        let mut saw_comment = false;
+        let mut saw_trailing_comma = false;
+        while i < head.len() {
+            let b = head[i];
+            if in_str {
+                if esc {
+                    esc = false;
+                } else if b == b'\\' {
+                    esc = true;
+                } else if b == b'"' {
+                    in_str = false;
+                }
+                i += 1;
+                continue;
+            }
+            if b == b'"' {
+                in_str = true;
+                i += 1;
+                continue;
+            }
+            if b == b'/' && matches!(head.get(i + 1), Some(b'/' | b'*')) {
+                saw_comment = true;
+                break;
+            }
+            if b == b',' && !saw_trailing_comma {
                 let mut j = i + 1;
                 while j < head.len() && head[j].is_ascii_whitespace() {
                     j += 1;
                 }
                 if matches!(head.get(j), Some(b'}' | b']')) {
-                    return Some(
-                        "input appears to contain trailing commas; try --from jsonc or --from json5"
-                            .to_owned(),
-                    );
+                    saw_trailing_comma = true;
                 }
             }
             i += 1;
+        }
+        if saw_comment {
+            return Some("input contains comments; try --from jsonc or --from json5".to_owned());
+        }
+        if saw_trailing_comma {
+            return Some(
+                "input appears to contain trailing commas; try --from jsonc or --from json5"
+                    .to_owned(),
+            );
         }
     }
     if let Some(s) = sniff
@@ -240,7 +266,7 @@ pub(crate) fn format_snippet(src: &[u8], at: usize, max_cols: usize) -> Option<S
     format_snippet_with_line(src, at, max_cols, 1)
 }
 
-pub(crate) fn format_snippet_with_line(
+fn format_snippet_with_line(
     src: &[u8],
     at: usize,
     max_cols: usize,
@@ -375,45 +401,32 @@ pub(crate) fn format_snippet_with_line(
 }
 
 fn decode_for_diff(bytes: &[u8]) -> std::borrow::Cow<'_, str> {
-    if let Some((rest, le)) = bytes
-        .strip_prefix(b"\xFF\xFE\x00\x00")
-        .map(|r| (r, true))
-        .or_else(|| bytes.strip_prefix(b"\x00\x00\xFE\xFF").map(|r| (r, false)))
+    use stury::io::stream::{TextEncoding, TranscodePolicy, transcode_all};
+    if !bytes.starts_with(b"\xEF\xBB\xBF")
+        && !bytes.starts_with(b"\xFF\xFE")
+        && !bytes.starts_with(b"\xFE\xFF")
+        && !bytes.starts_with(b"\x00\x00\xFE\xFF")
+        && let Ok(s) = core::str::from_utf8(bytes)
     {
-        return std::borrow::Cow::Owned(
-            rest.as_chunks::<4>()
-                .0
-                .iter()
-                .map(|&w| {
-                    char::from_u32(if le {
-                        u32::from_le_bytes(w)
-                    } else {
-                        u32::from_be_bytes(w)
-                    })
-                    .unwrap_or(char::REPLACEMENT_CHARACTER)
-                })
-                .collect(),
-        );
+        return std::borrow::Cow::Borrowed(s);
     }
-    if let Some((rest, le)) = bytes
-        .strip_prefix(b"\xFF\xFE")
-        .map(|r| (r, true))
-        .or_else(|| bytes.strip_prefix(b"\xFE\xFF").map(|r| (r, false)))
-    {
-        let units = rest.as_chunks::<2>().0.iter().map(|&w| {
-            if le {
-                u16::from_le_bytes(w)
-            } else {
-                u16::from_be_bytes(w)
-            }
-        });
-        return std::borrow::Cow::Owned(
-            char::decode_utf16(units)
-                .map(|r| r.unwrap_or(char::REPLACEMENT_CHARACTER))
-                .collect(),
-        );
+    match transcode_all(bytes, TextEncoding::Auto, TranscodePolicy::Lossy) {
+        Ok(utf8) => std::borrow::Cow::Owned(String::from_utf8(utf8).unwrap_or_default()),
+        Err(_) => String::from_utf8_lossy(bytes),
     }
-    String::from_utf8_lossy(bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes))
+}
+
+fn split_lines_visible_cr(s: &str) -> Vec<String> {
+    let body = s.strip_suffix('\n').unwrap_or(s);
+    if body.is_empty() {
+        return Vec::new();
+    }
+    body.split('\n')
+        .map(|line| match line.strip_suffix('\r') {
+            Some(stripped) => format!("{stripped}\\r"),
+            None => line.to_owned(),
+        })
+        .collect()
 }
 
 /// Renders a compact unified diff between `old` and `new` with 3 lines of context (optional ANSI
@@ -426,8 +439,21 @@ pub(crate) fn format_unified_diff(label: &str, old: &[u8], new: &[u8], color: bo
     let new_s = decode_for_diff(new);
     let old_nl = old_s.ends_with('\n');
     let new_nl = new_s.ends_with('\n');
-    let a: Vec<&str> = old_s.lines().collect();
-    let b: Vec<&str> = new_s.lines().collect();
+    let raw_a: Vec<&str> = old_s.lines().collect();
+    let raw_b: Vec<&str> = new_s.lines().collect();
+    let cr_only = raw_a == raw_b && old_nl == new_nl && old_s != new_s;
+    let owned_a: Vec<String>;
+    let owned_b: Vec<String>;
+    let (a, b): (Vec<&str>, Vec<&str>) = if cr_only {
+        owned_a = split_lines_visible_cr(&old_s);
+        owned_b = split_lines_visible_cr(&new_s);
+        (
+            owned_a.iter().map(String::as_str).collect(),
+            owned_b.iter().map(String::as_str).collect(),
+        )
+    } else {
+        (raw_a, raw_b)
+    };
     let mut out = String::new();
     if color {
         let _ = writeln!(out, "\x1b[1m--- {label}\x1b[0m");
@@ -519,5 +545,18 @@ mod tests {
             du.contains("-{\"a\":1}") && du.contains("+{\"a\":2}"),
             "{du}"
         );
+
+        let crlf = format_unified_diff("eol.txt", b"a\r\nb\n", b"a\nb\n", false);
+        assert!(crlf.contains("-a\\r\n") && crlf.contains("+a\n"), "{crlf}");
+    }
+
+    #[test]
+    fn auto_detect_hint_ignores_markers_inside_json_strings() {
+        let s = br#"{"url":"https://example.com","note":"/* not a comment */ ,}"}"#;
+        assert_eq!(auto_detect_hint(None, None, s, FormatId::Json), None);
+        let c = br#"{"a":1} // real comment"#;
+        assert!(auto_detect_hint(None, None, c, FormatId::Json).is_some());
+        let tc = br#"{"a":1,}"#;
+        assert!(auto_detect_hint(None, None, tc, FormatId::Json).is_some());
     }
 }

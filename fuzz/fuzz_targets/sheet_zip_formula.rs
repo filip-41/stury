@@ -5,13 +5,13 @@ use libfuzzer_sys::fuzz_target;
 use stury::formats::sheet::formula::{
     eval_expr, normalize_formula, parse_formula, recalculate_workbook,
 };
-use stury::formats::sheet::zip::ZipArchive;
 use stury::formats::sheet::{
     CellCoord, CellData, CellEdit, CellValue, PatchOptions, SheetData, SheetFormat, SheetLimits,
     SheetReadOptions, SheetReader, SheetSelector, SheetTarget, WorkbookData, letters_to_col,
     parse_a1, patch_ods, patch_workbook, patch_xlsx, sheet_to_batches, workbook_to_tree_tape,
     write_ods_workbook, write_xlsx_workbook,
 };
+use stury::io::zip::{ZipArchive, ZipLimits};
 use stury_fuzz::truncate_utf8;
 
 const MAX_FUZZ_INPUT: usize = 65_536;
@@ -119,9 +119,13 @@ impl FuzzEditSpec {
 
 fn exercise_archive_bytes(bytes: &[u8], flags: u8, edits: &[CellEdit]) {
     // 1. Direct ZIP64 archive opening + bounded entry decompression.
-    if let Ok(archive) = ZipArchive::open(bytes, &FUZZ_SHEET_LIMITS) {
+    let zip_limits = ZipLimits {
+        max_uncompressed_bytes: FUZZ_SHEET_LIMITS.max_uncompressed_bytes,
+        max_entries: FUZZ_SHEET_LIMITS.max_entries,
+    };
+    if let Ok(archive) = ZipArchive::open(bytes, zip_limits) {
         for entry in archive.entries().iter().take(8) {
-            let _ = archive.read_entry(entry);
+            let _ = archive.read_entry(entry, None);
         }
     }
 
@@ -163,6 +167,7 @@ fn exercise_archive_bytes(bytes: &[u8], flags: u8, edits: &[CellEdit]) {
     let patch_opts = PatchOptions {
         recalculate: (flags & 4) != 0,
         limits: FUZZ_SHEET_LIMITS,
+        strip_signatures: false,
     };
     if let Ok(patched) = patch_xlsx(bytes, edits, &patch_opts) {
         let _ = SheetReader::open_with_limits(&patched, FUZZ_SHEET_LIMITS);
@@ -274,7 +279,13 @@ fuzz_target!(|data: &[u8]| {
     // Emit valid XLSX or ODS bytes, optionally flip a few bytes to hit corrupt-archive corners,
     // and exercise SheetReader + patch_xlsx / patch_ods end-to-end.
     let generated = match fmt {
-        SheetFormat::Xlsx => write_xlsx_workbook(&wb),
+        SheetFormat::Xlsx => write_xlsx_workbook(
+            &wb,
+            &stury::formats::sheet::SheetWriteOptions {
+                shared_strings: true,
+                ..Default::default()
+            },
+        ),
         SheetFormat::Ods => write_ods_workbook(&wb),
     };
     if let Ok(mut archive_bytes) = generated

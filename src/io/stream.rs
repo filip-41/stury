@@ -44,9 +44,6 @@ pub enum TextEncoding {
     Windows1252,
 }
 
-/// Alias for [`TextEncoding`] used by streaming I/O consumers.
-pub type StreamEncoding = TextEncoding;
-
 impl TextEncoding {
     /// Parses a standard encoding name or common alias (ASCII case-insensitive, trimmed).
     ///
@@ -272,18 +269,6 @@ impl ChunkTranscoder {
     pub const fn with_policy(mut self, policy: TranscodePolicy) -> Self {
         self.policy = policy;
         self
-    }
-
-    /// Convenience toggle for [`Self::with_policy`]: `true` replaces invalid sequences with
-    /// `U+FFFD` (`EF BF BD`), `false` rejects them strictly.
-    #[inline]
-    #[must_use]
-    pub const fn with_lossy(self, lossy: bool) -> Self {
-        self.with_policy(if lossy {
-            TranscodePolicy::Lossy
-        } else {
-            TranscodePolicy::Strict
-        })
     }
 
     /// Returns the resolved concrete encoding once BOM detection has completed.
@@ -649,17 +634,12 @@ fn transcode_single_byte<const CP1252: bool>(input: &[u8], out: &mut Vec<u8>) {
     }
 }
 
-/// Convenience helper transcoding an entire byte slice into UTF-8 using [`ChunkTranscoder`].
-pub fn transcode_all(encoding: TextEncoding, input: &[u8]) -> Result<Vec<u8>, TranscodeError> {
-    transcode_all_with_policy(encoding, TranscodePolicy::Strict, input)
-}
-
 /// Convenience helper transcoding an entire byte slice into UTF-8 with an explicit
 /// [`TranscodePolicy`] (`Strict` or `Lossy`).
-pub fn transcode_all_with_policy(
+pub fn transcode_all(
+    input: &[u8],
     encoding: TextEncoding,
     policy: TranscodePolicy,
-    input: &[u8],
 ) -> Result<Vec<u8>, TranscodeError> {
     let mut tx = ChunkTranscoder::new(encoding).with_policy(policy);
     let mut out = Vec::with_capacity(input.len());
@@ -709,15 +689,6 @@ impl<R: ByteRead> TranscodingReader<R> {
     #[must_use]
     pub fn with_policy(mut self, policy: TranscodePolicy) -> Self {
         self.transcoder = self.transcoder.with_policy(policy);
-        self
-    }
-
-    /// Convenience toggle for [`Self::with_policy`]: `true` replaces invalid sequences with
-    /// `U+FFFD` (`EF BF BD`) instead of returning [`IoError::Corrupt`].
-    #[inline]
-    #[must_use]
-    pub fn with_lossy(mut self, lossy: bool) -> Self {
-        self.transcoder = self.transcoder.with_lossy(lossy);
         self
     }
 
@@ -804,7 +775,12 @@ mod tests {
         input: &[u8],
         chunk_size: usize,
     ) -> Result<Vec<u8>, TranscodeError> {
-        let mut tx = ChunkTranscoder::new(enc).with_lossy(lossy);
+        let pol = if lossy {
+            TranscodePolicy::Lossy
+        } else {
+            TranscodePolicy::Strict
+        };
+        let mut tx = ChunkTranscoder::new(enc).with_policy(pol);
         let mut out = Vec::new();
         for ch in input.chunks(chunk_size) {
             tx.push_chunk(ch, &mut out)?;
@@ -820,7 +796,12 @@ mod tests {
         in_chunk: usize,
         read_chunk: usize,
     ) -> Result<Vec<u8>, IoError> {
-        let tx = ChunkTranscoder::new(enc).with_lossy(lossy);
+        let pol = if lossy {
+            TranscodePolicy::Lossy
+        } else {
+            TranscodePolicy::Strict
+        };
+        let tx = ChunkTranscoder::new(enc).with_policy(pol);
         let mut r = TranscodingReader::with_chunk_size(input, tx, in_chunk);
         let mut out = Vec::new();
         let mut buf = vec![0u8; read_chunk];
@@ -870,16 +851,16 @@ mod tests {
             ("win-1252", TextEncoding::Windows1252),
         ];
         for &(name, expected) in cases {
-            assert_eq!(StreamEncoding::parse(name), Some(expected), "name={name:?}");
+            assert_eq!(TextEncoding::parse(name), Some(expected), "name={name:?}");
             assert_eq!(
-                StreamEncoding::parse(expected.canonical_name()),
+                TextEncoding::parse(expected.canonical_name()),
                 Some(expected)
             );
             assert_eq!(expected.to_string(), expected.canonical_name());
         }
-        assert_eq!(StreamEncoding::parse(""), None);
-        assert_eq!(StreamEncoding::parse("shift-jis"), None);
-        assert_eq!(StreamEncoding::parse("utf-16"), None);
+        assert_eq!(TextEncoding::parse(""), None);
+        assert_eq!(TextEncoding::parse("shift-jis"), None);
+        assert_eq!(TextEncoding::parse("utf-16"), None);
     }
 
     #[test]
@@ -931,7 +912,8 @@ mod tests {
         ];
         assert_eq!(specials.len(), 27);
         for &(byte, expected_ch) in specials {
-            let out = transcode_all(TextEncoding::Windows1252, &[byte]).unwrap();
+            let out =
+                transcode_all(&[byte], TextEncoding::Windows1252, TranscodePolicy::Strict).unwrap();
             assert_eq!(
                 core::str::from_utf8(&out).unwrap(),
                 expected_ch.encode_utf8(&mut [0; 4]),
@@ -940,7 +922,8 @@ mod tests {
         }
         // The 5 undefined WHATWG Windows-1252 slots map directly to U+0081/8D/8F/90/9D.
         for &c1 in &[0x81u8, 0x8D, 0x8F, 0x90, 0x9D] {
-            let out = transcode_all(TextEncoding::Windows1252, &[c1]).unwrap();
+            let out =
+                transcode_all(&[c1], TextEncoding::Windows1252, TranscodePolicy::Strict).unwrap();
             assert_eq!(
                 core::str::from_utf8(&out).unwrap(),
                 char::from(c1).encode_utf8(&mut [0; 4]),
@@ -949,7 +932,12 @@ mod tests {
         }
         // Full 0x00..=0xFF table across 1, 3, 7 byte chunk boundaries.
         let all_bytes: Vec<u8> = (0u8..=255).collect();
-        let expected_full = transcode_all(TextEncoding::Windows1252, &all_bytes).unwrap();
+        let expected_full = transcode_all(
+            &all_bytes,
+            TextEncoding::Windows1252,
+            TranscodePolicy::Strict,
+        )
+        .unwrap();
         for &chunk in &[1usize, 3, 7] {
             let out = stream_transcode_chunks(TextEncoding::Windows1252, false, &all_bytes, chunk)
                 .unwrap();
@@ -1094,7 +1082,8 @@ mod tests {
             );
         }
 
-        let mut r = TranscodingReader::new(&b"ok\xFF!"[..], TextEncoding::Utf8).with_lossy(true);
+        let mut r = TranscodingReader::new(&b"ok\xFF!"[..], TextEncoding::Utf8)
+            .with_policy(TranscodePolicy::Lossy);
         let (mut got, mut tmp) = (Vec::new(), [0u8; 3]);
         loop {
             let n = r.read(&mut tmp).unwrap();

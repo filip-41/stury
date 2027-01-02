@@ -20,7 +20,7 @@ use crate::model::sketches::UltraLogLog;
 use super::StyError;
 use super::alp;
 use super::footer::PhysicalType;
-use super::stats::{DenseUll12, ZoneMapAccum, build_sbbf_parquet, xxh64_seed0_fast};
+use super::stats::{DenseUll12, ZoneMapAccum, build_sbbf_parquet};
 use super::variant_shred::{
     self, ResidualColumn, ShredConfig, ShredKind, ShredPrimType, ShredSchema, ShredTypedData,
     ShreddedNode, ShreddedVariant, TypedPrimBuf, TypedPrimValues, VarBytesBuf,
@@ -34,6 +34,7 @@ use super::wire::{
     try_alloc_vec, try_alloc_zeroed, try_bitmap_filled, try_reserve_bytes, try_vec,
     unpack_u32_groups, unpack_u64_groups, verify_masked_crc, wire_len_to_usize,
 };
+use crate::io::checksum::xxh64;
 
 const MAX_DICT_CARDINALITY: usize = 1_048_576;
 const MAX_CONTAINER_DEPTH: usize = 64;
@@ -871,10 +872,10 @@ fn for_each_varbytes_hash4<S>(
         let o4 = u32::from_le_bytes([ch[12], ch[13], ch[14], ch[15]]) as usize;
         on4(
             state,
-            xxh64_seed0_fast(&pay[o0..o1]),
-            xxh64_seed0_fast(&pay[o1..o2]),
-            xxh64_seed0_fast(&pay[o2..o3]),
-            xxh64_seed0_fast(&pay[o3..o4]),
+            xxh64(&pay[o0..o1], 0),
+            xxh64(&pay[o1..o2], 0),
+            xxh64(&pay[o2..o3], 0),
+            xxh64(&pay[o3..o4], 0),
         );
         o0 = o4;
         i += 4;
@@ -887,7 +888,7 @@ fn for_each_varbytes_hash4<S>(
             off_bytes[p + 2],
             off_bytes[p + 3],
         ]) as usize;
-        on1(state, xxh64_seed0_fast(&pay[o0..o1]));
+        on1(state, xxh64(&pay[o0..o1], 0));
         o0 = o1;
         i += 1;
     }
@@ -1264,7 +1265,7 @@ fn encode_data_page_into(
                     fs.hashed += slices.len();
                     if fs.ull.is_some() || fs.sbbf.is_some() {
                         for &b in slices {
-                            let h = xxh64_seed0_fast(b);
+                            let h = xxh64(b, 0);
                             if let Some(u) = fs.ull.as_mut() {
                                 u.insert_hash(h);
                             }
@@ -1460,7 +1461,7 @@ pub(crate) fn flatten_dict_slice(
     let ColumnData::Dictionary { keys, values } = &col.data else {
         let mut c = col.clone();
         c.compact_by_sel(&(start as u32..end as u32).collect::<Vec<_>>());
-        return Ok(c.into_owned());
+        return Ok(c.into_owned(None).unwrap());
     };
     let mut val_bm = col
         .validity()
@@ -1501,7 +1502,7 @@ pub(crate) fn flatten_dict_slice(
     let mut flat = (**values).clone();
     flat.compact_by_sel(&sel);
     flat.set_validity_and_absent(val_bm, abs_bm.map(Box::new));
-    Ok(flat.into_owned())
+    Ok(flat.into_owned(None).unwrap())
 }
 
 // ============================================================================
@@ -2465,8 +2466,7 @@ fn decode_plain_varbytes(
     let buf_idx = if needs_buf {
         let mut owned = try_alloc_zeroed(payload.len())?;
         owned.copy_from_slice(payload);
-        buffers
-            .push(BufferBacking::from_vec_with_budget(owned, budget).ok_or(StyError::OutOfMemory)?)
+        buffers.push(BufferBacking::from_vec(owned, budget).ok_or(StyError::OutOfMemory)?)
     } else {
         0
     };

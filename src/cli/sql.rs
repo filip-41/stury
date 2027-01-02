@@ -1,5 +1,5 @@
 //! SQL execution (`execute_into_sink` + `CliBatchSink`) with multi-file `UnionTableSource`,
-//! `-r`/`--to raw`/`--table` rendering, and missing-parameter hints.
+//! `-r`/`--to raw`/`--to table` rendering, and missing-parameter hints.
 
 #![forbid(unsafe_code)]
 
@@ -15,7 +15,7 @@ use super::args::{CliOptions, OutputFormat};
 use super::cancel;
 use super::config::ProjectConfig;
 use super::diag::{CliError as E, EXIT_OK, line_col};
-use super::glob::resolve_sql_globs;
+use super::glob::resolve_sql_sources;
 use super::input::{
     Res, attach_dbsty_files, attach_sqlite_tables, existing_file_filter_hint, exit_status,
     prepare_engine, probe_primary, resolve_filter,
@@ -99,14 +99,15 @@ pub(crate) fn run_sql(o: &CliOptions, cfg: Option<&ProjectConfig>) -> Res {
     let eng0 = prepare_engine(o)?;
     let db_att = attach_dbsty_files(o, eng0)?;
     let eng_sq = attach_sqlite_tables(o, db_att.eng)?;
-    let (mut eng, globs_attached) = resolve_sql_globs(&sql, eng_sq, o, None)?;
+    let resolved = resolve_sql_sources(&sql, eng_sq, o, None, None, cancel::token())?;
+    let mut eng = resolved.eng;
     let pt = if db_att.attached_any && db_att.remaining_files.is_empty() {
         None
     } else if db_att.attached_any {
         let mut o_rem = o.clone();
         o_rem.files = db_att.remaining_files;
         probe_primary(&o_rem, false, cfg)?
-    } else if globs_attached && o.files.is_empty() {
+    } else if resolved.attached && o.files.is_empty() && !resolved.references_primary {
         None
     } else {
         probe_primary(o, false, cfg)?
@@ -131,6 +132,14 @@ pub(crate) fn run_sql(o: &CliOptions, cfg: Option<&ProjectConfig>) -> Res {
             }
             err
         }
+        QueryError::MissingParam(name) => E::compile(
+            format!("stury: missing query parameter binding: '${name}'"),
+            Some(&sql),
+            None,
+        )
+        .with_hint(format!(
+            "bind '${name}' with --arg {name} VALUE or --argjson {name} JSON"
+        )),
         other => E::compile(format!("stury: {other}"), Some(&sql), None),
     })?;
     if o.explain && !o.explain_analyze {

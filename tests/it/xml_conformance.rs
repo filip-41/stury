@@ -2,22 +2,17 @@
 
 use crate::common::cst::make_xml_doctype_tree;
 use stury::formats::xml::cst::project_xml_tape;
-use stury::formats::xml::parse_xml_to_tape;
+use stury::formats::xml::parse_xml_tape;
 use stury::formats::xml::write::{XmlWriteOptions, XmlWriter};
 use stury::model::cst::{FormatId, SourceBuf};
-use stury::model::write::{FormatWriter, WriteError, WriteOptions};
+use stury::model::write::{FormatWriter, WriteError};
 use stury::ops::edit::{EditOptions, EditSession, EditStep, EditTarget, Position};
 
 fn write_xml_compact(
     tape: &stury::model::TreeTape<'_>,
     facts: Option<&stury::model::facts::TreeFacts>,
 ) -> Vec<u8> {
-    let mut w = XmlWriter::new({
-        let mut __o = WriteOptions::default();
-        __o.compact = true;
-        __o
-    })
-    .unwrap();
+    let mut w = XmlWriter::new(crate::common::compact_write_opts().into()).unwrap();
     let mut out = Vec::new();
     w.write_tree(tape, facts, &mut out).unwrap();
     w.finish(&mut out).unwrap();
@@ -35,7 +30,11 @@ fn xml_writer_many_attributes_and_namespaces_linear_scaling() {
     }
     xml.push_str("><child/></root>");
 
-    let (tape, facts) = parse_xml_to_tape(xml.as_bytes()).expect("parse wide xml");
+    let (tape, facts) = parse_xml_tape(
+        xml.as_bytes(),
+        &stury::formats::xml::XmlReadOptions::default(),
+    )
+    .expect("parse wide xml");
     let facts = facts.expect("namespace facts");
     let active = facts.namespaces().in_scope_namespaces(1);
     assert!(active.len() >= 1025);
@@ -63,7 +62,7 @@ fn xml_writer_doctype_rejects_angle_brackets_bad_pi_and_entity_subsets() {
     ] {
         let tree = make_xml_doctype_tree(bad, b"root", true);
         let (tape, facts, _) = project_xml_tape(&tree).expect("project");
-        let mut writer = XmlWriter::with_options(XmlWriteOptions::default()).unwrap();
+        let mut writer = XmlWriter::new(XmlWriteOptions::default()).unwrap();
         let mut out = Vec::new();
         assert!(
             matches!(
@@ -82,7 +81,7 @@ fn xml_writer_doctype_rejects_angle_brackets_bad_pi_and_entity_subsets() {
     ] {
         let tree = make_xml_doctype_tree(good, b"root", true);
         let (tape, facts, _) = project_xml_tape(&tree).expect("project");
-        let mut writer = XmlWriter::with_options(XmlWriteOptions::default()).unwrap();
+        let mut writer = XmlWriter::new(XmlWriteOptions::default()).unwrap();
         let mut out = Vec::new();
         writer
             .write_tree(&tape, facts.as_ref(), &mut out)
@@ -118,7 +117,7 @@ fn xml_cst_move_with_many_local_namespaces_linear_scaling() {
 #[test]
 fn xml_direct_tape_swar_and_leaf_element_edge_cases_match_cst() {
     use stury::formats::xml::cst::{parse_xml_cst, project_xml_tape};
-    use stury::formats::xml::parse_xml_to_tape;
+    use stury::formats::xml::parse_xml_tape;
 
     let valid: &[&[u8]] = &[
         // Boundary lengths (7, 8, 9, 16, 32) across SWAR chunks in text & attrs
@@ -129,8 +128,13 @@ fn xml_direct_tape_swar_and_leaf_element_edge_cases_match_cst() {
         b"<r><t>plain_lead<b>child</b></t><t>plain_lead<!--c-->more</t><t>plain_lead<![CDATA[cd]]>more</t><t>plain_lead\r\nnext</t><t>\n  indented</t></r>",
     ];
     for &xml in valid {
-        let (direct, dfacts) = parse_xml_to_tape(xml).expect("direct parse");
-        let cst = parse_xml_cst(SourceBuf::from_utf8(xml.to_vec()).unwrap()).expect("cst parse");
+        let (direct, dfacts) = parse_xml_tape(xml, &stury::formats::xml::XmlReadOptions::default())
+            .expect("direct parse");
+        let cst = parse_xml_cst(
+            SourceBuf::from_utf8(xml.to_vec()).unwrap(),
+            stury::formats::xml::MAX_XML_DEPTH,
+        )
+        .expect("cst parse");
         let (projected, pfacts, _) = project_xml_tape(&cst).expect("project");
         assert_eq!(direct.nodes().len(), projected.nodes().len());
         for (i, (&dn, &pn)) in direct
@@ -173,7 +177,7 @@ fn xml_direct_tape_swar_and_leaf_element_edge_cases_match_cst() {
     ];
     for &xml in invalid {
         assert!(
-            parse_xml_to_tape(xml).is_err(),
+            parse_xml_tape(xml, &stury::formats::xml::XmlReadOptions::default()).is_err(),
             "expected error for {:?}",
             String::from_utf8_lossy(xml)
         );
@@ -244,12 +248,16 @@ fn xml_w3c_conformance_suite() {
                     skipped_utf16 += 1;
                 } else if has_entity_decl {
                     // Internal `<!ENTITY>` declarations are intentionally rejected (XXE/billion-laughs boundary).
-                    if parse_xml_to_tape(&raw).is_err() {
+                    if parse_xml_tape(&raw, &stury::formats::xml::XmlReadOptions::default())
+                        .is_err()
+                    {
                         entity_rejected += 1;
                     } else {
                         entity_accepted.push(rel.to_owned());
                     }
-                } else if parse_xml_to_tape(&raw).is_ok() {
+                } else if parse_xml_tape(&raw, &stury::formats::xml::XmlReadOptions::default())
+                    .is_ok()
+                {
                     valid_ok += 1;
                 } else {
                     valid_fail.push(rel.to_owned());
@@ -259,12 +267,16 @@ fn xml_w3c_conformance_suite() {
                 if has_doctype {
                     // Non-validating tape parser checks DOCTYPE security/structure, not full DTD grammar
                     // (`<!ELEMENT>` / `<!ATTLIST>` / `<!NOTATION>` syntax is validated by `--dtd`).
-                    if parse_xml_to_tape(&raw).is_err() {
+                    if parse_xml_tape(&raw, &stury::formats::xml::XmlReadOptions::default())
+                        .is_err()
+                    {
                         not_wf_dtd_ok += 1;
                     } else {
                         not_wf_dtd_accepted += 1;
                     }
-                } else if parse_xml_to_tape(&raw).is_err() {
+                } else if parse_xml_tape(&raw, &stury::formats::xml::XmlReadOptions::default())
+                    .is_err()
+                {
                     not_wf_ok += 1;
                 } else {
                     not_wf_fail.push(rel.to_owned());
@@ -275,7 +287,7 @@ fn xml_w3c_conformance_suite() {
                     // DTD-typed NMTOKENS attribute namespace constraints require `--dtd` validation.
                     continue;
                 }
-                if parse_xml_to_tape(&raw).is_err() {
+                if parse_xml_tape(&raw, &stury::formats::xml::XmlReadOptions::default()).is_err() {
                     not_ns_ok += 1;
                 } else {
                     not_ns_fail.push(rel.to_owned());

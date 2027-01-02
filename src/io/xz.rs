@@ -872,24 +872,19 @@ impl<R: ByteRead> ByteRead for XzReader<R> {
     }
 }
 
-/// Decompresses a complete XZ (`.xz`) stream (including concatenated streams) into `out`,
-/// enforcing `max_bytes` and [`DEFAULT_XZ_MAX_DICT_BYTES`] (`64 MiB`).
-pub fn decompress_xz(src: &[u8], out: &mut Vec<u8>, max_bytes: usize) -> Result<(), CompressError> {
-    decompress_xz_with_limits(src, out, max_bytes, DEFAULT_XZ_MAX_DICT_BYTES)
-}
-
-/// Decompresses a complete XZ (`.xz`) stream into `out` with explicit `max_bytes` and
-/// `max_dict` limits.
-pub fn decompress_xz_with_limits(
+/// Decompresses a complete XZ (`.xz`) stream (including concatenated streams) into `out` with
+/// explicit `max_bytes` and optional `max_dict` limits (defaulting to
+/// [`DEFAULT_XZ_MAX_DICT_BYTES`], `64 MiB`).
+pub fn decompress_xz(
     src: &[u8],
     out: &mut Vec<u8>,
     max_bytes: usize,
-    max_dict: usize,
+    max_dict: Option<usize>,
 ) -> Result<(), CompressError> {
     drain_reader_to_vec(
         XzReader::new(src)
             .with_max_output_bytes(max_bytes as u64)
-            .with_max_dict_bytes(max_dict),
+            .with_max_dict_bytes(max_dict.unwrap_or(DEFAULT_XZ_MAX_DICT_BYTES)),
         out,
         "invalid XZ stream",
         "unsupported XZ filter chain or check type",
@@ -993,11 +988,11 @@ mod tests {
             (XZ_HELLO_SHA256, b"hello, sha256!"),
             (XZ_HELLO_NONE, b"hello, none!"),
         ] {
-            decompress_xz(src, &mut out, 1024).unwrap();
+            decompress_xz(src, &mut out, 1024, None).unwrap();
             assert_eq!(out, expected);
         }
 
-        decompress_xz(XZ_REPEAT, &mut out, 4096).unwrap();
+        decompress_xz(XZ_REPEAT, &mut out, 4096, None).unwrap();
         let mut exp_rep = b"abcdef0123456789".repeat(64);
         exp_rep.resize(exp_rep.len() + 300, b'Z');
         assert_eq!(out, exp_rep);
@@ -1012,7 +1007,7 @@ mod tests {
         ] {
             multi.extend_from_slice(part);
         }
-        decompress_xz(&multi, &mut out, 4096).unwrap();
+        decompress_xz(&multi, &mut out, 4096, None).unwrap();
         assert_eq!(out, b"hello, xz world!\nhello, sha256!");
         assert_eq!(
             xz_read_all(&mut XzReader::new(multi.as_slice()), 5),
@@ -1024,12 +1019,12 @@ mod tests {
     fn xz_errors_corrupt_check_truncated_and_limits() {
         let mut out = Vec::new();
         assert!(matches!(
-            decompress_xz(b"", &mut out, 1024),
+            decompress_xz(b"", &mut out, 1024, None),
             Err(CompressError::Corrupt(_))
         ));
         for cut in 0..XZ_REPEAT.len() {
             assert!(
-                decompress_xz(&XZ_REPEAT[..cut], &mut out, 4096).is_err(),
+                decompress_xz(&XZ_REPEAT[..cut], &mut out, 4096, None).is_err(),
                 "cut={cut}"
             );
         }
@@ -1038,22 +1033,22 @@ mod tests {
             let mut bad = base.to_vec();
             bad[flip_at] ^= xor_val;
             assert!(matches!(
-                decompress_xz(&bad, &mut out, 1024),
+                decompress_xz(&bad, &mut out, 1024, None),
                 Err(CompressError::Corrupt(_))
             ));
         }
         let mut bad_pad = XZ_EMPTY_CRC64.to_vec();
         bad_pad.extend_from_slice(&[0u8; 2]);
         assert!(matches!(
-            decompress_xz(&bad_pad, &mut out, 1024),
+            decompress_xz(&bad_pad, &mut out, 1024, None),
             Err(CompressError::Corrupt(_))
         ));
         assert_eq!(
-            decompress_xz(XZ_REPEAT, &mut out, 100),
+            decompress_xz(XZ_REPEAT, &mut out, 100, None),
             Err(CompressError::OutOfMemory)
         );
         assert_eq!(
-            decompress_xz_with_limits(XZ_HELLO_CRC64, &mut out, 1024, 64 * 1024),
+            decompress_xz(XZ_HELLO_CRC64, &mut out, 1024, Some(64 * 1024)),
             Err(CompressError::OutOfMemory)
         );
     }
@@ -1331,7 +1326,7 @@ mod tests {
                 return;
             };
             let mut decoded = Vec::new();
-            decompress_xz(&comp, &mut decoded, 1 << 20).unwrap();
+            decompress_xz(&comp, &mut decoded, 1 << 20, None).unwrap();
             assert_eq!(decoded, payload, "mismatch for xz {args:?}");
         }
 
@@ -1339,7 +1334,7 @@ mod tests {
         if let Some(bomb) = run_xz(&["-T1", "-1", "-c"], &zeros) {
             let mut out = Vec::new();
             assert_eq!(
-                decompress_xz(&bomb, &mut out, 4096),
+                decompress_xz(&bomb, &mut out, 4096, None),
                 Err(CompressError::OutOfMemory)
             );
             assert!(out.len() <= 4096);

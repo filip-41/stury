@@ -24,35 +24,18 @@ pub mod tree;
 pub mod trivia;
 
 pub use editor::TextEdit;
-#[allow(unused_imports)]
-pub(crate) use editor::{BatchEditor, CommitStats};
 #[doc(hidden)]
 pub use editor::{TapeProvenance, apply_edits};
 pub use layout::EditError;
-#[allow(unused_imports)]
-pub(crate) use layout::{BlockIndentInfo, DelimitedFlow, IndentedBlock, QuoteStyle};
 #[doc(hidden)]
 pub use layout::{RefusalGroup, ScalarEdit};
-#[allow(unused_imports)]
-pub(crate) use source::SyntheticArena;
 #[doc(hidden)]
 pub use source::{OffsetMap, SpanRef};
 pub use source::{SourceBuf, SourceEncoding};
-#[allow(unused_imports)]
-pub(crate) use tree::{
-    CONTAINER_INDEX_THRESHOLD, ContainerHashIndex, IndexKeyKind, TRIVIA_OVERFLOW_SENTINEL,
-    TriviaOverflow,
-};
 pub use tree::{ChildId, CstTree, NodeId, TokenId};
 #[doc(hidden)]
 pub use tree::{CstBuilder, CstNode, CstToken, TriviaKind, TriviaPiece, node_flags, token_flags};
 pub use trivia::CommentPolicy;
-#[allow(unused_imports)]
-pub(crate) use trivia::{
-    CommentEditor, CommentStyle, LeadingSplit, TrailingSplit, classify_inline_trailing,
-    classify_item_leading, detect_indent, detect_newline_style, detect_newline_style_opt,
-    is_multiline_interior,
-};
 
 pub use crate::model::format::FormatId;
 

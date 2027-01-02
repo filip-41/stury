@@ -24,7 +24,7 @@ use crate::io::compress::DEFAULT_MAX_DECOMPRESSED_BYTES as DEFAULT_MAX_PAGE_BYTE
 pub use prune::{ColumnMeta, RowGroupColumnStats};
 pub use reader::{
     ParquetColumnChunkMeta, ParquetFileMeta, ParquetReadOptions, ParquetRowGroupMeta,
-    ParquetSource, read_parquet_batches, read_parquet_source_batches,
+    ParquetSource, read_parquet_batches,
 };
 #[doc(hidden)]
 pub use reader::{ParquetMorsel, ParquetScanStats, ParquetWorkerState};

@@ -131,9 +131,21 @@ pub(super) struct OrderByItem {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub(super) struct TableFuncArg {
+    pub name: Option<String>,
+    pub value: SqlExpr,
+    pub offset: usize,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub(super) enum TableFactor {
     /// `(name, path, is_str_literal)`.
     Table(String, Vec<String>, bool),
+    TableFunc {
+        name: String,
+        args: Vec<TableFuncArg>,
+        offset: usize,
+    },
     Subquery(Box<Stmt>, bool),
     Values(Vec<Vec<SqlExpr>>),
     GenerateSeries(Vec<SqlExpr>),
@@ -204,6 +216,9 @@ pub(super) enum PatternKind {
 pub(super) enum ExprKind {
     Ident(String, bool),
     CompoundIdent(Vec<(String, bool)>),
+    /// Binder-internal direct column index into the active [`super::bind::Scope`] (emitted by
+    /// `SELECT *` expansion so unaliased joined columns never hit false name ambiguity).
+    BoundColIdx(usize),
     Lit(ScalarValue),
     Interval(crate::ir::FrameInterval),
     Param(String),

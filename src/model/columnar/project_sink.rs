@@ -22,7 +22,7 @@ use super::{
 };
 use crate::model::{
     DemandSink, MAX_SCALAR_LEN, NodeKind, NodeRole, ParseErrorKind, SinkAction, SourceError,
-    SourceErrorKind, node_flags, unescape_json_string,
+    SourceErrorKind, node_flags, unescape_json_string_append,
 };
 
 use super::builders::F64_EXACT_INT_LIMIT;
@@ -265,27 +265,15 @@ fn emit_trie_node(
 }
 
 impl ProjectionPlan {
-    /// Compiles dotted paths into a DFS-preorder projection trie with a deterministic edge hash.
+    /// Compiles dotted paths into a DFS-preorder projection trie with an optional hash `seed`
+    /// (`None` derives a deterministic seed from path count).
     pub fn compile(
         paths: &[(&[&str], ColSpec)],
         dups: Duplicates,
         drift_mode: NumericDriftMode,
+        seed: Option<u64>,
     ) -> Result<Self, SourceError> {
-        Self::compile_with_seed(
-            paths,
-            dups,
-            drift_mode,
-            mix64(DEFAULT_HASH_SEED ^ (paths.len() as u64)),
-        )
-    }
-
-    /// Compiles dotted paths into a DFS-preorder projection trie with an explicit hash `seed`.
-    pub fn compile_with_seed(
-        paths: &[(&[&str], ColSpec)],
-        dups: Duplicates,
-        drift_mode: NumericDriftMode,
-        seed: u64,
-    ) -> Result<Self, SourceError> {
+        let seed = seed.unwrap_or_else(|| mix64(DEFAULT_HASH_SEED ^ (paths.len() as u64)));
         if !matches!(dups, Duplicates::First | Duplicates::Last) {
             return Err(invalid_plan(
                 "ColumnarProjectSink requires Duplicates::First or Duplicates::Last",
@@ -597,7 +585,7 @@ impl ColumnarProjectState {
             .zip(needs_buf)
             .map(|(raw_buf, need)| {
                 if need {
-                    BufferBacking::from_vec_with_budget(core::mem::take(raw_buf), budget)
+                    BufferBacking::from_vec(core::mem::take(raw_buf), budget)
                         .map(Some)
                         .ok_or(ParseErrorKind::OutOfMemory)
                 } else {
@@ -874,7 +862,8 @@ impl<'a, 'src, 'rec> ColumnarProjectSink<'a, 'src, 'rec> {
         if (flags & node_flags::NEEDS_DECODE) == 0 {
             Some(raw)
         } else {
-            unescape_json_string(raw, scratch)
+            scratch.clear();
+            unescape_json_string_append(raw, scratch)
                 .ok()
                 .map(|()| scratch.as_slice())
         }
@@ -921,7 +910,8 @@ impl<'a, 'src, 'rec> ColumnarProjectSink<'a, 'src, 'rec> {
     #[cold]
     #[inline(never)]
     fn decode_escaped_string_scalar(&mut self, slot: usize, raw: &[u8]) -> DecodedScalar {
-        if unescape_json_string(raw, &mut self.state.unesc_scratch).is_ok() {
+        self.state.unesc_scratch.clear();
+        if unescape_json_string_append(raw, &mut self.state.unesc_scratch).is_ok() {
             let r = self.row_idx;
             let sv = StringView::try_new_inline(&self.state.unesc_scratch).unwrap_or_else(|| {
                 let dec = core::mem::take(&mut self.state.unesc_scratch);
@@ -1123,7 +1113,8 @@ impl<'a, 'src, 'rec> ColumnarProjectSink<'a, 'src, 'rec> {
     #[inline(never)]
     fn handle_key_escaped(&mut self, regs: ProjectRegs, raw: &[u8]) -> (ProjectRegs, SinkAction) {
         let mut tmp = core::mem::take(&mut self.state.unesc_scratch);
-        let res = if unescape_json_string(raw, &mut tmp).is_ok() {
+        tmp.clear();
+        let res = if unescape_json_string_append(raw, &mut tmp).is_ok() {
             self.handle_key_bytes(regs, &tmp)
         } else {
             (regs, SinkAction::SkipSubtree)
@@ -1825,7 +1816,7 @@ mod tests {
 
     #[test]
     fn typed_scalar_decimal_temporal_dispatch_and_type_preservation() {
-        let plan = ProjectionPlan::compile_with_seed(
+        let plan = ProjectionPlan::compile(
             &[
                 (
                     &["dec"],
@@ -1852,7 +1843,7 @@ mod tests {
             ],
             Duplicates::Last,
             NumericDriftMode::Sql3vl,
-            7,
+            Some(7),
         )
         .unwrap();
 
@@ -1944,11 +1935,11 @@ mod tests {
 
     #[test]
     fn dynamic_container_failures_mark_row_as_outlier() {
-        let plan = ProjectionPlan::compile_with_seed(
+        let plan = ProjectionPlan::compile(
             &[(&["v"], ColSpec::Dynamic)],
             Duplicates::Last,
             NumericDriftMode::Sql3vl,
-            13,
+            Some(13),
         )
         .unwrap();
         let mut state = ColumnarProjectState::new(&plan);
@@ -2036,24 +2027,16 @@ mod tests {
     #[test]
     fn relaxed_early_stop_emits_stop_only_when_opted_in_with_duplicates_first() {
         let paths = [(&["a"][..], ColSpec::Int64), (&["b"][..], ColSpec::Int64)];
-        let strict_first = ProjectionPlan::compile_with_seed(
-            &paths,
-            Duplicates::First,
-            NumericDriftMode::Sql3vl,
-            1,
-        )
-        .unwrap();
+        let strict_first =
+            ProjectionPlan::compile(&paths, Duplicates::First, NumericDriftMode::Sql3vl, Some(1))
+                .unwrap();
         assert!(!strict_first.relaxed_early_stop());
         let relaxed_first = strict_first.clone().with_relaxed_early_stop(true);
         assert!(relaxed_first.relaxed_early_stop());
-        let relaxed_last = ProjectionPlan::compile_with_seed(
-            &paths,
-            Duplicates::Last,
-            NumericDriftMode::Sql3vl,
-            1,
-        )
-        .unwrap()
-        .with_relaxed_early_stop(true);
+        let relaxed_last =
+            ProjectionPlan::compile(&paths, Duplicates::Last, NumericDriftMode::Sql3vl, Some(1))
+                .unwrap()
+                .with_relaxed_early_stop(true);
 
         let drive = |plan: &ProjectionPlan| -> SinkAction {
             let mut state = ColumnarProjectState::new(plan);
@@ -2094,13 +2077,9 @@ mod tests {
             ),
             (&["s"][..], ColSpec::Utf8),
         ];
-        let plan = ProjectionPlan::compile_with_seed(
-            &paths,
-            Duplicates::Last,
-            NumericDriftMode::Sql3vl,
-            1,
-        )
-        .unwrap();
+        let plan =
+            ProjectionPlan::compile(&paths, Duplicates::Last, NumericDriftMode::Sql3vl, Some(1))
+                .unwrap();
         let mut state = ColumnarProjectState::new(&plan);
         let mut batch = empty_batch(&plan, 2);
         let src = b"{\"s\":\"long_borrowed_string_one\"}\n{\"s\":\"long_borrowed_string_two\"}\n";

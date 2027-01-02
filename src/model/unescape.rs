@@ -154,10 +154,3 @@ pub fn unescape_json_string_append(raw: &[u8], out: &mut Vec<u8>) -> Result<(), 
     }
     Ok(())
 }
-
-/// Clears `out` and decodes an RFC 8259 string span (excluding surrounding quotes) into it.
-#[inline]
-pub fn unescape_json_string(raw: &[u8], out: &mut Vec<u8>) -> Result<(), ParseErrorKind> {
-    out.clear();
-    unescape_json_string_append(raw, out)
-}

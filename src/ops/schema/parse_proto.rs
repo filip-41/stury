@@ -17,7 +17,7 @@ use alloc::vec::Vec;
 use crate::formats::protobuf::ProtobufError;
 use crate::formats::protobuf::proto::{
     ProtoDefaultValue, ProtoField, ProtoFieldLabel, ProtoFieldType, ProtoResolver, ProtoScalarType,
-    ProtoSchema, parse_proto_with_resolver,
+    ProtoSchema, parse_proto,
 };
 
 use super::ir::{
@@ -37,11 +37,7 @@ impl ProtoResolver for SchemaProtoResolver<'_> {
     fn resolve(&mut self, import_path: &str) -> Result<Option<String>, ProtobufError> {
         let bytes = self.resolver.resolve(import_path).or_else(|| {
             let base = self.base_uri?;
-            let joined = if base.ends_with('/') {
-                format!("{base}{import_path}")
-            } else {
-                format!("{base}/{import_path}")
-            };
+            let joined = crate::model::format_validate::resolve_uri(base, import_path);
             self.resolver.resolve(&joined)
         });
         let Some(raw) = bytes else {
@@ -485,7 +481,7 @@ fn default_to_literal(def: &ProtoDefaultValue) -> Option<SchemaLiteral> {
 }
 
 /// Parses and compiles a `.proto` (proto2/proto3) schema into a compiled [`SchemaDoc`].
-pub fn parse_proto_schema(
+pub(crate) fn parse_proto_schema(
     src: &[u8],
     opts: &SchemaLoadOptions,
     resolver: &dyn SchemaResolver,
@@ -499,7 +495,7 @@ pub fn parse_proto_schema(
         resolver,
         base_uri: opts.base_uri.as_deref(),
     };
-    let proto = parse_proto_with_resolver(text, &mut proto_resolver).map_err(map_proto_err)?;
+    let proto = parse_proto(text, Some(("<root>", &mut proto_resolver))).map_err(map_proto_err)?;
     let root_idx = select_root_message(&proto, opts.root_name.as_deref())?;
     let mut lowerer = ProtoLowerer::new(&proto, opts);
     let root = lowerer.lower_message(root_idx, 0)?;
@@ -513,10 +509,6 @@ mod tests {
     use super::super::test_util as tu;
     use super::*;
     use crate::ops::schema::{EmptyResolver, MapResolver};
-
-    fn valid(doc: &SchemaDoc, json: &[u8]) -> bool {
-        tu::check_json(doc, json).valid
-    }
 
     #[test]
     fn proto3_scalars_enum_repeated_map_and_nested() {
@@ -535,11 +527,11 @@ mod tests {
         };
         let doc = parse_proto_schema(proto.as_bytes(), &opts, &EmptyResolver).unwrap();
         assert_eq!(doc.dialect, SchemaDialect::Proto);
-        assert!(valid(
+        assert!(tu::valid(
             &doc,
             br#"{"id":42,"name":"Ada","active":true,"score":9.5,"avatar":"YWJj","role":"ADMIN","tags":["a","b"],"counters":{"k":100},"address":{"city":"London","zip":12345}}"#
         ));
-        assert!(valid(&doc, br#"{}"#));
+        assert!(tu::valid(&doc, br#"{}"#));
         for bad in [
             br#"{"id":3000000000}"#.as_slice(),
             br#"{"address":{"zip":-1}}"#,
@@ -547,7 +539,7 @@ mod tests {
             br#"{"avatar":"not!base64!!!"}"#,
             br#"{"counters":{"k":"oops"}}"#,
         ] {
-            assert!(!valid(&doc, bad));
+            assert!(!tu::valid(&doc, bad));
         }
     }
 
@@ -556,8 +548,13 @@ mod tests {
         let doc = tu::proto_doc(
             r#"syntax = "proto2"; message Order { required int64 id = 1; optional string note = 2 [default = "none"]; optional uint32 qty = 3 [default = 1]; }"#,
         );
-        assert!(valid(&doc, br#"{"id":1}"#) && valid(&doc, br#"{"id":1,"note":"hi","qty":5}"#));
-        assert!(!valid(&doc, br#"{"note":"missing id"}"#) && !valid(&doc, br#"{"id":1,"qty":-2}"#));
+        assert!(
+            tu::valid(&doc, br#"{"id":1}"#) && tu::valid(&doc, br#"{"id":1,"note":"hi","qty":5}"#)
+        );
+        assert!(
+            !tu::valid(&doc, br#"{"note":"missing id"}"#)
+                && !tu::valid(&doc, br#"{"id":1,"qty":-2}"#)
+        );
     }
 
     #[test]
@@ -570,9 +567,9 @@ mod tests {
             br#"{"id":"p1","card_last4":"4242"}"#,
             br#"{"id":"p1","bank_iban":"DE89"}"#,
         ] {
-            assert!(valid(&doc, ok));
+            assert!(tu::valid(&doc, ok));
         }
-        assert!(!valid(
+        assert!(!tu::valid(
             &doc,
             br#"{"id":"p1","card_last4":"4242","bank_iban":"DE89"}"#
         ));
@@ -587,11 +584,11 @@ mod tests {
         );
         let main_proto = b"syntax = \"proto3\"; package tree; import \"common.proto\"; message Node { int32 value = 1; Node left = 2; Node right = 3; common.Meta meta = 4; }";
         let doc = parse_proto_schema(main_proto, &SchemaLoadOptions::default(), &resolver).unwrap();
-        assert!(valid(
+        assert!(tu::valid(
             &doc,
             br#"{"value":1,"left":{"value":2,"right":{"value":3}},"meta":{"trace_id":"abc"}}"#
         ));
-        assert!(!valid(
+        assert!(!tu::valid(
             &doc,
             br#"{"value":1,"left":{"value":"not_an_int"}}"#
         ));
@@ -615,7 +612,7 @@ mod tests {
         let doc = tu::proto_doc(
             r#"syntax = "proto3"; message Maps { map<bool, string> flags = 1; map<int32, string> signed_m = 2; map<uint64, string> unsigned_m = 3; map<string, int32> free_m = 4; }"#,
         );
-        assert!(valid(
+        assert!(tu::valid(
             &doc,
             br#"{"flags":{"true":"yes","false":"no"},"signed_m":{"-5":"a","0":"b","42":"c"},"unsigned_m":{"0":"a","99":"b"},"free_m":{"any-key!":1}}"#
         ));
@@ -627,7 +624,7 @@ mod tests {
             br#"{"unsigned_m":{"-1":"a"}}"#,
             br#"{"unsigned_m":{"abc":"a"}}"#,
         ] {
-            assert!(!valid(&doc, bad));
+            assert!(!tu::valid(&doc, bad));
         }
     }
 }

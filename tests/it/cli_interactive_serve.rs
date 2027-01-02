@@ -1,33 +1,25 @@
 //! End-to-end CLI integration tests for completions, REPL, `--follow`, `serve`, and MCP:
 //! - Shell completions (`bash`, `zsh`, `fish`, `powershell`, `elvish`) & tiered `--help`
-//! - Interactive cancellable REPL (`stury repl` / `stury --repl`)
+//! - Interactive cancellable REPL (`stury repl`)
 //! - Budget-bound incremental `--follow` (NDJSON, partial lines, truncation, multi-file, `--max-memory`)
 //! - Persistent daemon `stury serve` (`--stdio` + Unix `--socket` with `0600` perms & cleanup)
-//! - Model Context Protocol `stury --mcp` / `stury mcp` (newline & Content-Length JSON-RPC 2.0)
+//! - Model Context Protocol `stury mcp` (newline JSON-RPC 2.0)
 
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
-use std::process::{Child, Command, Stdio};
+#[cfg(unix)]
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
+use crate::common::cli::send_signal;
 use crate::common::cli::{
     LspClient, cli_err, cli_err_code, cli_expect, cli_expect_raw, cli_ok, cli_ok_contains,
     cli_ok_raw, code_of, json_field as field, json_path, parse_json_scalar as parse_json,
-    stderr_str, stdout_str, stury_bin as bin,
+    spawn_follow, stderr_str, stdout_str,
 };
 use crate::common::mocks::TempDir;
 use stury::model::columnar::ScalarValue;
-
-fn spawn_follow(args: &[&str]) -> Child {
-    Command::new(bin())
-        .args(args)
-        .env_remove("STURY_CONFIG")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap_or_else(|e| panic!("spawn stury {args:?}: {e}"))
-}
 
 fn mcp_tool_text(resp: &ScalarValue) -> String {
     let ScalarValue::List(c) = field(field(resp, "result"), "content") else {
@@ -61,7 +53,7 @@ fn completions_all_shells_and_errors() {
         ("bash", "_stury_completions()"),
         ("zsh", "#compdef stury"),
         ("fish", "complete -c stury"),
-        ("powershell", "Register-ArgumentCompleter"),
+        ("pwsh", "Register-ArgumentCompleter"),
         ("elvish", "edit:completion:arg-completer[stury]"),
     ] {
         let s = cli_ok(&["completions", shell], None);
@@ -81,11 +73,11 @@ fn completions_all_shells_and_errors() {
             assert!(s.contains(expected), "shell={shell} missing '{expected}'");
         }
         if shell != "fish" {
-            for flag in ["--follow", "--mcp", "--stdio"] {
+            for flag in ["--follow", "--stdio"] {
                 assert!(s.contains(flag), "shell={shell} missing '{flag}'");
             }
         } else {
-            for flag in ["-l follow", "-l mcp", "-l stdio"] {
+            for flag in ["-l follow", "-l stdio"] {
                 assert!(s.contains(flag), "shell=fish missing '{flag}'");
             }
         }
@@ -134,7 +126,7 @@ fn completions_all_shells_and_errors() {
         "unsafe UTF-8 byte index in elvish:\n{elv}"
     );
     cli_ok_contains(
-        &["completions", "powershell"],
+        &["completions", "pwsh"],
         None,
         &[
             "'schema' =",
@@ -192,7 +184,7 @@ fn tiered_help_concise_and_topics() {
         (&["help", "follow"][..], "--follow-max-events"),
         (&["help", "serve"][..], "--socket"),
         (&["help", "mcp"][..], "tools/call"),
-        (&["help", "completions"][..], "powershell"),
+        (&["help", "completions"][..], "pwsh"),
         (&["help", "db", "index"][..], "--weights"),
         (&["db", "index", "--help"][..], "EXAMPLES:"),
         (&["help", "schema", "infer"][..], "--two-pass"),
@@ -208,7 +200,7 @@ fn tiered_help_concise_and_topics() {
 }
 
 // ============================================================================
-// 2. Interactive Cancellable REPL (`stury repl` / `stury --repl`)
+// 2. Interactive Cancellable REPL (`stury repl`)
 // ============================================================================
 
 #[test]
@@ -275,9 +267,9 @@ fn repl_piped_session_languages_formats_schema_and_error_recovery() {
         "expected recovered error on stderr:\n{se}"
     );
 
-    // Also verify `stury --repl FILE` alias (default jq) and empty/null context `stury repl`.
+    // Also verify `stury repl FILE` (default jq) and empty/null context `stury repl`.
     assert_eq!(
-        cli_ok(&["--repl", f2.to_str().unwrap()], Some(b".msg\n:quit\n")).trim(),
+        cli_ok(&["repl", f2.to_str().unwrap()], Some(b".msg\n:quit\n")).trim(),
         "\"hi\""
     );
 
@@ -420,33 +412,33 @@ fn follow_enforces_max_memory_on_unterminated_line() {
 #[test]
 fn serve_stdio_all_ops_cache_and_errors() {
     let reqs = concat!(
-        r#"{"id":1,"op":"ping"}"#,
+        r#"{"jsonrpc":"2.0","id":1,"method":"ping","params":{}}"#,
         "\n",
-        r#"{"id":2,"op":"query","lang":"jq","filter":".a + 1","data":{"a":41}}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":"query","params":{"lang":"jq","filter":".a + 1","data":{"a":41}}}"#,
         "\n",
-        r#"{"id":3,"op":"query","lang":"jq","filter":".a + 1","data":{"a":9}}"#,
+        r#"{"jsonrpc":"2.0","id":3,"method":"query","params":{"lang":"jq","filter":".a + 1","data":{"a":9}}}"#,
         "\n",
-        r#"{"id":4,"op":"stats"}"#,
+        r#"{"jsonrpc":"2.0","id":4,"method":"stats","params":{}}"#,
         "\n",
-        r#"{"id":5,"op":"validate","data":"{\"ok\":true}","format":"json"}"#,
+        r#"{"jsonrpc":"2.0","id":5,"method":"validate","params":{"data":"{\"ok\":true}","format":"json"}}"#,
         "\n",
-        r#"{"id":6,"op":"validate","data":"{bad","format":"json"}"#,
+        r#"{"jsonrpc":"2.0","id":6,"method":"validate","params":{"data":"{bad","format":"json"}}"#,
         "\n",
-        r#"{"id":7,"op":"convert","from":"json","to":"yaml","data":{"k":"v"}}"#,
+        r#"{"jsonrpc":"2.0","id":7,"method":"convert","params":{"from":"json","to":"yaml","data":{"k":"v"}}}"#,
         "\n",
-        r#"{"id":8,"op":"diff","old":{"a":1,"b":2},"new":{"a":1,"b":3}}"#,
+        r#"{"jsonrpc":"2.0","id":8,"method":"diff","params":{"old":{"a":1,"b":2},"new":{"a":1,"b":3}}}"#,
         "\n",
-        r#"{"id":9,"op":"edit","data":"{\"a\":1}","format":"json","patch":[{"op":"replace","path":"/a","value":99}]}"#,
+        r#"{"jsonrpc":"2.0","id":9,"method":"edit","params":{"data":"{\"a\":1}","format":"json","patch":[{"op":"replace","path":"/a","value":99}]}}"#,
         "\n",
-        r#"{"id":10,"op":"inspect","data":{"x":1,"y":2}}"#,
+        r#"{"jsonrpc":"2.0","id":10,"method":"inspect","params":{"data":{"x":1,"y":2}}}"#,
         "\n",
-        r#"{"id":11,"op":"schema.check","schema":{"type":"object","required":["id"],"properties":{"id":{"type":"integer"}}},"data":{"id":7}}"#,
+        r#"{"jsonrpc":"2.0","id":11,"method":"schema.check","params":{"schema":{"type":"object","required":["id"],"properties":{"id":{"type":"integer"}}},"data":{"id":7}}}"#,
         "\n",
-        r#"{"id":12,"op":"schema.check","schema":{"type":"object","required":["id"],"properties":{"id":{"type":"integer"}}},"data":{"id":"nope"}}"#,
+        r#"{"jsonrpc":"2.0","id":12,"method":"schema.check","params":{"schema":{"type":"object","required":["id"],"properties":{"id":{"type":"integer"}}},"data":{"id":"nope"}}}"#,
         "\n",
-        r#"{"id":13,"op":"schema.infer","data":{"name":"ada","age":36}}"#,
+        r#"{"jsonrpc":"2.0","id":13,"method":"schema.infer","params":{"data":{"name":"ada","age":36}}}"#,
         "\n",
-        r#"{"id":14,"op":"no_such_op"}"#,
+        r#"{"jsonrpc":"2.0","id":14,"method":"no_such_op","params":{}}"#,
         "\n",
         "{not json\n",
     );
@@ -456,74 +448,89 @@ fn serve_stdio_all_ops_cache_and_errors() {
     assert_eq!(lines.len(), 15, "stdout:\n{}", out.as_str());
 
     // 1. ping
-    assert_eq!(field(&lines[0], "ok"), &ScalarValue::Bool(true));
-    assert!(matches!(field(&lines[0], "version"), ScalarValue::Utf8(_)));
+    let r0 = field(&lines[0], "result");
+    assert!(matches!(field(r0, "version"), ScalarValue::Utf8(_)));
 
     // 2 & 3. query + LRU cache hit
-    assert_eq!(field(&lines[1], "cached"), &ScalarValue::Bool(false));
+    let r1 = field(&lines[1], "result");
+    let r2 = field(&lines[2], "result");
+    assert_eq!(field(r1, "cached"), &ScalarValue::Bool(false));
     assert_eq!(
-        field(&lines[1], "results"),
+        field(r1, "results"),
         &ScalarValue::List(vec![ScalarValue::Int64(42)])
     );
-    assert_eq!(field(&lines[2], "cached"), &ScalarValue::Bool(true));
+    assert_eq!(field(r2, "cached"), &ScalarValue::Bool(true));
     assert_eq!(
-        field(&lines[2], "results"),
+        field(r2, "results"),
         &ScalarValue::List(vec![ScalarValue::Int64(10)])
     );
 
     // 4. stats shows cache hit
-    let cache = field(&lines[3], "cache");
+    let cache = field(field(&lines[3], "result"), "cache");
     assert_eq!(field(cache, "hits"), &ScalarValue::Int64(1));
 
     // 5 & 6. validate
-    assert_eq!(field(&lines[4], "valid"), &ScalarValue::Bool(true));
-    assert_eq!(field(&lines[5], "valid"), &ScalarValue::Bool(false));
+    assert_eq!(
+        field(field(&lines[4], "result"), "valid"),
+        &ScalarValue::Bool(true)
+    );
+    assert_eq!(
+        field(field(&lines[5], "result"), "valid"),
+        &ScalarValue::Bool(false)
+    );
 
     // 7. convert json -> yaml
-    let ScalarValue::Utf8(yaml) = field(&lines[6], "output") else {
+    let ScalarValue::Utf8(yaml) = field(field(&lines[6], "result"), "output") else {
         panic!("expected string output");
     };
     assert!(yaml.contains("k: v"), "{yaml}");
 
     // 8. diff
-    assert_eq!(field(&lines[7], "equal"), &ScalarValue::Bool(false));
+    assert_eq!(
+        field(field(&lines[7], "result"), "equal"),
+        &ScalarValue::Bool(false)
+    );
 
     // 9. edit
-    assert_eq!(field(&lines[8], "changed"), &ScalarValue::Bool(true));
-    let ScalarValue::Utf8(edited) = field(&lines[8], "output") else {
+    let r8 = field(&lines[8], "result");
+    assert_eq!(field(r8, "changed"), &ScalarValue::Bool(true));
+    let ScalarValue::Utf8(edited) = field(r8, "output") else {
         panic!("expected string output");
     };
     assert!(edited.contains("99"), "{edited}");
 
     // 10. inspect
     assert_eq!(
-        field(&lines[9], "root_kind"),
+        field(field(&lines[9], "result"), "root_kind"),
         &ScalarValue::Utf8("object".into())
     );
 
     // 11 & 12. schema.check (second hits schema cache!)
-    assert_eq!(field(&lines[10], "valid"), &ScalarValue::Bool(true));
-    assert_eq!(field(&lines[10], "cached"), &ScalarValue::Bool(false));
-    assert_eq!(field(&lines[11], "valid"), &ScalarValue::Bool(false));
-    assert_eq!(field(&lines[11], "cached"), &ScalarValue::Bool(true));
+    let r10 = field(&lines[10], "result");
+    let r11 = field(&lines[11], "result");
+    assert_eq!(field(r10, "valid"), &ScalarValue::Bool(true));
+    assert_eq!(field(r10, "cached"), &ScalarValue::Bool(false));
+    assert_eq!(field(r11, "valid"), &ScalarValue::Bool(false));
+    assert_eq!(field(r11, "cached"), &ScalarValue::Bool(true));
 
     // 13. schema.infer
-    assert_eq!(field(&lines[12], "ok"), &ScalarValue::Bool(true));
+    let _ = field(field(&lines[12], "result"), "schema");
 
-    // 14 & 15. unknown op & malformed JSON
-    assert_eq!(field(&lines[13], "ok"), &ScalarValue::Bool(false));
+    // 14 & 15. unknown op (-32601) & malformed JSON (-32700)
     assert_eq!(
         field(field(&lines[13], "error"), "code"),
-        &ScalarValue::Utf8("UNKNOWN_OP".into())
+        &ScalarValue::Int64(-32601)
     );
-    assert_eq!(field(&lines[14], "ok"), &ScalarValue::Bool(false));
     assert_eq!(
         field(field(&lines[14], "error"), "code"),
-        &ScalarValue::Utf8("PARSE_ERROR".into())
+        &ScalarValue::Int64(-32700)
     );
 
     // Oversized request cap check
-    let big = format!(r#"{{"id":1,"op":"ping","pad":"{}"}}"#, "x".repeat(512));
+    let big = format!(
+        r#"{{"jsonrpc":"2.0","id":1,"method":"ping","params":{{"pad":"{}"}}}}"#,
+        "x".repeat(512)
+    );
     let cap_j = parse_json(
         cli_ok(
             &["serve", "--stdio", "--max-request-bytes", "128"],
@@ -533,7 +540,7 @@ fn serve_stdio_all_ops_cache_and_errors() {
     );
     assert_eq!(
         field(field(&cap_j, "error"), "code"),
-        &ScalarValue::Utf8("REQUEST_TOO_LARGE".into())
+        &ScalarValue::Int64(-32600)
     );
 }
 
@@ -560,7 +567,7 @@ fn serve_unix_socket_permissions_rpc_and_cleanup() {
     let mut stream = UnixStream::connect(&sock).expect("connect unix socket");
     writeln!(
         stream,
-        r#"{{"id":1,"op":"query","lang":"sq","filter":"input.x * 2","data":{{"x":21}}}}"#
+        r#"{{"jsonrpc":"2.0","id":1,"method":"query","params":{{"lang":"sq","filter":"input.x * 2","data":{{"x":21}}}}}}"#
     )
     .unwrap();
     stream.flush().unwrap();
@@ -568,17 +575,15 @@ fn serve_unix_socket_permissions_rpc_and_cleanup() {
     let mut line = String::new();
     reader.read_line(&mut line).expect("read socket reply");
     let resp = parse_json(line.trim());
-    assert_eq!(field(&resp, "ok"), &ScalarValue::Bool(true));
     assert_eq!(
-        field(&resp, "results"),
+        field(field(&resp, "result"), "results"),
         &ScalarValue::List(vec![ScalarValue::Int64(42)])
     );
     drop(reader);
     drop(stream);
 
     // Send SIGINT and verify clean exit + socket file removal.
-    let pid = child.id().to_string();
-    let _ = Command::new("kill").args(["-INT", &pid]).status();
+    let _ = send_signal(child.id(), "INT");
     let status = child.wait().expect("wait serve");
     assert_eq!(status.code(), Some(0));
     assert!(
@@ -588,7 +593,7 @@ fn serve_unix_socket_permissions_rpc_and_cleanup() {
 }
 
 // ============================================================================
-// 5. Model Context Protocol (`stury --mcp` / `stury mcp`)
+// 5. Model Context Protocol (`stury mcp`)
 // ============================================================================
 
 #[test]
@@ -617,7 +622,7 @@ fn mcp_handshake_tools_and_jsonrpc_error_codes() {
         "{broken_json\n",
     );
 
-    let out = cli_ok(&["--mcp"], Some(msgs.as_bytes()));
+    let out = cli_ok(&["mcp"], Some(msgs.as_bytes()));
     // 11 messages sent, 1 notification -> exactly 10 responses.
     let resps: Vec<ScalarValue> = out.lines().map(parse_json).collect();
     assert_eq!(resps.len(), 10, "stdout:\n{}", out.as_str());
@@ -688,13 +693,6 @@ fn mcp_handshake_tools_and_jsonrpc_error_codes() {
         field(field(&resps[9], "error"), "code"),
         &ScalarValue::Int64(-32700)
     );
-
-    // Also verify Content-Length framing on `stury mcp`.
-    let body = r#"{"jsonrpc":"2.0","id":99,"method":"ping"}"#;
-    let framed = format!("Content-Length: {}\r\n\r\n{body}", body.len());
-    let cl_s = cli_ok(&["mcp"], Some(framed.as_bytes()));
-    assert!(cl_s.starts_with("Content-Length: "), "{cl_s}");
-    assert!(cl_s.contains("\"id\":99"), "{cl_s}");
 }
 
 // ============================================================================
@@ -702,38 +700,35 @@ fn mcp_handshake_tools_and_jsonrpc_error_codes() {
 // ============================================================================
 
 #[test]
-fn serve_json_string_scalar_and_raw_field_and_budgets() {
+fn serve_json_string_scalar_and_budgets() {
     let reqs = concat!(
-        r#"{"id":1,"op":"query","lang":"jq","filter":".","data":"[INFO] hello"}"#,
+        r#"{"jsonrpc":"2.0","id":1,"method":"query","params":{"lang":"jq","filter":".","data":"[INFO] hello"}}"#,
         "\n",
-        r#"{"id":2,"op":"query","lang":"jq","filter":".","format":"json","data":"hello"}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":"query","params":{"lang":"jq","filter":".","format":"json","data":"hello"}}"#,
         "\n",
-        r#"{"id":3,"op":"query","lang":"jq","filter":".a","raw":"{\"a\":7}"}"#,
+        r#"{"jsonrpc":"2.0","id":3,"method":"query","params":{"lang":"jq","filter":".a","data":{"a":7}}}"#,
         "\n",
     );
     let out = cli_ok(&["serve", "--stdio"], Some(reqs.as_bytes()));
     let lines: Vec<ScalarValue> = out.lines().map(parse_json).collect();
     assert_eq!(lines.len(), 3, "stdout:\n{}", out.as_str());
-    assert_eq!(field(&lines[0], "ok"), &ScalarValue::Bool(true));
     assert_eq!(
-        field(&lines[0], "results"),
+        field(field(&lines[0], "result"), "results"),
         &ScalarValue::List(vec![ScalarValue::Utf8("[INFO] hello".into())])
     );
-    assert_eq!(field(&lines[1], "ok"), &ScalarValue::Bool(true));
     assert_eq!(
-        field(&lines[1], "results"),
+        field(field(&lines[1], "result"), "results"),
         &ScalarValue::List(vec![ScalarValue::Utf8("hello".into())])
     );
-    assert_eq!(field(&lines[2], "ok"), &ScalarValue::Bool(true));
     assert_eq!(
-        field(&lines[2], "results"),
+        field(field(&lines[2], "result"), "results"),
         &ScalarValue::List(vec![ScalarValue::Int64(7)])
     );
 
     // `--max-depth` enforced on request JSON parse and `--max-memory < 64 KiB` works cleanly.
     let deep = format!(
-        r#"{{"id":1,"op":"query","filter":".","data":{}"#,
-        "[[[[[[[[1]]]]]]]]}"
+        r#"{{"jsonrpc":"2.0","id":1,"method":"query","params":{{"filter":".","data":{}"#,
+        "[[[[[[[[1]]]]]]]]}}"
     );
     let r = parse_json(
         cli_ok(
@@ -749,26 +744,12 @@ fn serve_json_string_scalar_and_raw_field_and_budgets() {
         )
         .trim(),
     );
-    assert_eq!(field(&r, "ok"), &ScalarValue::Bool(false));
+    assert!(matches!(field(&r, "error"), ScalarValue::Struct(_)));
 }
 
 #[test]
-fn mcp_header_order_jsonrpc_validation_and_version_negotiation() {
-    // 1. Content-Type before Content-Length must NOT emit a spurious -32700 error.
-    let body = r#"{"jsonrpc":"2.0","id":7,"method":"ping"}"#;
-    let reordered = format!(
-        "Content-Type: application/vscode-jsonrpc; charset=utf-8\r\nContent-Length: {}\r\n\r\n{body}",
-        body.len()
-    );
-    let s = cli_ok(&["mcp"], Some(reordered.as_bytes()));
-    assert!(s.starts_with("Content-Length: "), "{s}");
-    assert!(
-        !s.contains("-32700"),
-        "spurious parse error on reordered headers:\n{s}"
-    );
-    assert!(s.contains("\"id\":7"), "{s}");
-
-    // 2. Missing/wrong jsonrpc, invalid id types, and bogus protocolVersion negotiation.
+fn mcp_jsonrpc_validation_and_version_negotiation() {
+    // Missing/wrong jsonrpc, invalid id types, and bogus protocolVersion negotiation.
     let msgs = concat!(
         r#"{"id":1,"method":"ping"}"#,
         "\n",
@@ -781,7 +762,7 @@ fn mcp_header_order_jsonrpc_validation_and_version_negotiation() {
         r#"{"jsonrpc":"2.0","id":5,"method":"initialize","params":{"protocolVersion":"bogus-9999"}}"#,
         "\n",
     );
-    let out2 = cli_ok(&["--mcp"], Some(msgs.as_bytes()));
+    let out2 = cli_ok(&["mcp"], Some(msgs.as_bytes()));
     let resps: Vec<ScalarValue> = out2.lines().map(parse_json).collect();
     assert_eq!(resps.len(), 5, "stdout:\n{}", out2.as_str());
     for (idx, r) in resps[0..4].iter().enumerate() {
@@ -832,20 +813,23 @@ fn serve_unix_socket_refuses_live_hijack_and_long_path() {
 
     // First daemon must still be alive and serving on the original socket!
     let mut stream = UnixStream::connect(&sock).expect("first daemon should still accept");
-    writeln!(stream, r#"{{"id":1,"op":"ping"}}"#).unwrap();
+    writeln!(
+        stream,
+        r#"{{"jsonrpc":"2.0","id":1,"method":"ping","params":{{}}}}"#
+    )
+    .unwrap();
     stream.flush().unwrap();
     let mut reader = BufReader::new(stream.try_clone().unwrap());
     let mut line = String::new();
     reader.read_line(&mut line).expect("read ping reply");
-    assert_eq!(
-        field(&parse_json(line.trim()), "ok"),
-        &ScalarValue::Bool(true)
-    );
+    assert!(matches!(
+        field(field(&parse_json(line.trim()), "result"), "version"),
+        ScalarValue::Utf8(_)
+    ));
     drop(reader);
     drop(stream);
 
-    let pid = first.id().to_string();
-    let _ = Command::new("kill").args(["-INT", &pid]).status();
+    let _ = send_signal(first.id(), "INT");
     let _ = first.wait();
 
     // Overlong sun_path must fail upfront with a clear usage error.
@@ -996,8 +980,7 @@ fn follow_sigint_exits_130() {
     reader.read_line(&mut ready).expect("read ready line");
     assert!(ready.contains("ready"), "unexpected ready line: {ready:?}");
 
-    let pid = child.id().to_string();
-    let _ = Command::new("kill").args(["-INT", &pid]).status();
+    let _ = send_signal(child.id(), "INT");
     let status = child.wait().expect("wait follow sigint");
     assert_eq!(
         status.code(),
@@ -1049,8 +1032,8 @@ fn mcp_edit_patch_merge_impact_and_jailed_file_paths() {
         r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"stury_edit","arguments":{"path":"deploy.yaml","filter":".service.image = \"api:v2\"","dry_run":true,"verify":true}}}"#.to_owned(),
         // 2. stury_edit in_place writes atomically preserving comments.
         r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"stury_edit","arguments":{"path":"deploy.yaml","filter":".service.image = \"api:v2\"","in_place":true,"verify":true}}}"#.to_owned(),
-        // 3. stury_patch via merge_patch on workspace-jailed path.
-        r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"stury_patch","arguments":{"path":"deploy.yaml","merge_patch":{"service":{"replicas":4}},"in_place":true}}}"#.to_owned(),
+        // 3. stury_edit via merge_patch on workspace-jailed path.
+        r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"stury_edit","arguments":{"path":"deploy.yaml","merge_patch":{"service":{"replicas":4}},"in_place":true}}}"#.to_owned(),
         // 4. stury_merge clean 3-way merge via workspace paths.
         r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"stury_merge","arguments":{"base_path":"base.yaml","ours_path":"ours.yaml","theirs_path":"theirs.yaml"}}}"#.to_owned(),
         // 5. stury_schema_impact breaking change returns verified witness + exact rule label.
@@ -1081,12 +1064,7 @@ fn mcp_edit_patch_merge_impact_and_jailed_file_paths() {
             _ => None,
         })
         .collect();
-    for expected in [
-        "stury_edit",
-        "stury_patch",
-        "stury_merge",
-        "stury_schema_impact",
-    ] {
+    for expected in ["stury_edit", "stury_merge", "stury_schema_impact"] {
         assert!(names.contains(&expected), "missing MCP tool {expected}");
     }
 
@@ -1234,10 +1212,10 @@ fn agent_ergonomics_help_diagnostics_ndjson_yaml_patch_and_mcp() {
     );
     assert!(nd_lines[0].contains("\"Oslo\"") && nd_lines[1].contains("\"Bergen\""));
 
-    // 4. `stury patch` on YAML aliases: refuses with `--edit-anchors` hint by default, succeeds with `--edit-anchors`.
+    // 4. `stury edit` with JSON Patch on YAML aliases: refuses with `--edit-anchors` hint by default, succeeds with `--edit-anchors`.
     let (_, patch_stderr) = cli_err(
         &[
-            "patch",
+            "edit",
             r#"[{"op":"replace","path":"/services/worker/timeout_s","value":90}]"#,
             &yaml_s,
         ],
@@ -1250,7 +1228,7 @@ fn agent_ergonomics_help_diagnostics_ndjson_yaml_patch_and_mcp() {
 
     cli_ok_contains(
         &[
-            "patch",
+            "edit",
             "--edit-anchors",
             r#"[{"op":"replace","path":"/services/worker/timeout_s","value":90}]"#,
             &yaml_s,
@@ -1259,14 +1237,14 @@ fn agent_ergonomics_help_diagnostics_ndjson_yaml_patch_and_mcp() {
         &["timeout_s: 90", "timeout_s: 30 # shared", "billing: *def"],
     );
 
-    // 5. MCP: tabular CSV SQL/inspect, namespaced XPath (`xpath_ns`), YAML alias `stury_patch`,
+    // 5. MCP: tabular CSV SQL/inspect, namespaced XPath (`xpath_ns`), YAML alias `stury_edit` with patch,
     //    and inline-vs-path schema hint.
     let root = tmp.0.to_str().unwrap();
     let msgs = [
         r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"stury_query","arguments":{"path":"cities.csv","lang":"sql","filter":"SELECT country, SUM(pop) AS total FROM _ GROUP BY country"}}}"#,
         r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"stury_inspect","arguments":{"path":"cities.csv"}}}"#,
         r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"stury_query","arguments":{"path":"sla.xml","lang":"xpath","xpath_ns":{"sla":"https://ops.example/v1"},"filter":"//sla:p/@name"}}}"#,
-        r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"stury_patch","arguments":{"path":"svc.yaml","patch":[{"op":"replace","path":"/services/worker/timeout_s","value":90}],"edit_anchors":true,"dry_run":true}}}"#,
+        r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"stury_edit","arguments":{"path":"svc.yaml","patch":[{"op":"replace","path":"/services/worker/timeout_s","value":90}],"edit_anchors":true,"dry_run":true}}}"#,
         r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"stury_schema_check","arguments":{"path":"svc.yaml","schema":"schemas/missing.schema.json"}}}"#,
     ]
     .join("\n")

@@ -1,14 +1,11 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use stury::formats::json::{
-    Framing, ParseOptions, StreamOptions, parse_with_tier, validate_stream_with_tier,
-};
+use stury::formats::json::{Framing, ParseOptions, StreamOptions, parse, validate_stream};
 use stury::host::{InlineExecutor, NeverCancel};
 use stury::kern::{IsaTier, detect_tier};
 use stury::model::{
-    DemandSink, NodeKind, NodeRole, ParseErrorKind, SinkAction, unescape_json_string,
-    unescape_json_string_append,
+    DemandSink, NodeKind, NodeRole, ParseErrorKind, SinkAction, unescape_json_string_append,
 };
 use stury_fuzz::shared_pool;
 
@@ -222,6 +219,7 @@ fuzz_target!(|data: &[u8]| {
         max_depth,
         allow_bom: (b1 & 1) != 0,
         allow_trailing: false,
+        ..ParseOptions::default()
     };
     let active = detect_tier();
 
@@ -239,19 +237,23 @@ fuzz_target!(|data: &[u8]| {
         ..StreamOptions::default()
     };
 
-    let ref_st = validate_stream_with_tier(
+    let ref_st = validate_stream(
         src,
         framing,
-        ref_opts,
-        IsaTier::Portable,
+        stury::formats::json::StreamOptions {
+            parse: (ref_opts).parse.with_tier(IsaTier::Portable),
+            ..(ref_opts)
+        },
         &InlineExecutor,
         &NeverCancel,
     );
-    let simd_st = validate_stream_with_tier(
+    let simd_st = validate_stream(
         src,
         framing,
-        test_opts,
-        active,
+        stury::formats::json::StreamOptions {
+            parse: (test_opts).parse.with_tier(active),
+            ..(test_opts)
+        },
         &InlineExecutor,
         &NeverCancel,
     );
@@ -261,8 +263,16 @@ fuzz_target!(|data: &[u8]| {
     );
 
     if framing != Framing::Concatenated && src.len() >= 16 {
-        let mt_st =
-            validate_stream_with_tier(src, framing, test_opts, active, shared_pool(), &NeverCancel);
+        let mt_st = validate_stream(
+            src,
+            framing,
+            stury::formats::json::StreamOptions {
+                parse: (test_opts).parse.with_tier(active),
+                ..(test_opts)
+            },
+            shared_pool(),
+            &NeverCancel,
+        );
         assert_eq!(
             mt_st, ref_st,
             "MT stream mismatch framing={framing:?} cs={chunk_size}"
@@ -288,16 +298,16 @@ fuzz_target!(|data: &[u8]| {
         seen: 0,
         events: Vec::new(),
     };
-    let r_port = parse_with_tier(src, &mut s_port, IsaTier::Portable, parse_opts);
-    let r_simd = parse_with_tier(src, &mut s_simd, active, parse_opts);
+    let r_port = parse(src, &mut s_port, (parse_opts).with_tier(IsaTier::Portable));
+    let r_simd = parse(src, &mut s_simd, (parse_opts).with_tier(active));
     assert_eq!(r_simd, r_port, "skip/stop result mismatch");
     assert_eq!(s_simd.events, s_port.events, "skip/stop events mismatch");
 
-    // 3. Differential oracle for `unescape_json_string` and `unescape_json_string_append`
+    // 3. Differential oracle for `unescape_json_string_append` (fresh and non-empty buffers)
     //    across ALL byte slices (valid UTF-8 and arbitrary non-UTF-8) vs byte-by-byte reference.
     let expected = ref_unescape_json_string(src);
     let mut decoded = Vec::new();
-    let got_fresh = unescape_json_string(src, &mut decoded);
+    let got_fresh = unescape_json_string_append(src, &mut decoded);
     let mut appended = b"PREFIX:".to_vec();
     let got_append = unescape_json_string_append(src, &mut appended);
 

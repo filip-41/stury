@@ -38,6 +38,20 @@ pub const DEFAULT_BUDGET_BYTES: usize = 4096;
 /// Default maximum rows scanned when summarizing tabular sources.
 pub const DEFAULT_MAX_SAMPLE_ROWS: usize = 2048;
 
+/// Returns the largest UTF-8 character boundary index `<= max_bytes.min(s.len())`.
+///
+/// MSRV 1.89 helper (mirrors `str::floor_char_boundary` stabilized in Rust 1.91).
+#[doc(hidden)]
+#[inline]
+#[must_use]
+pub fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {
+    let mut end = s.len().min(max_bytes);
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    end
+}
+
 /// Path notation emitted for copyable node paths.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[non_exhaustive]
@@ -52,13 +66,13 @@ pub enum PathStyle {
 }
 
 impl PathStyle {
-    /// Parses a path style name (`jq`, `sq`, `pointer`/`json-pointer`).
+    /// Parses a canonical path style name (`jq`, `sq`, `json-pointer`).
     #[must_use]
     pub fn from_name(name: &str) -> Option<Self> {
-        match name.to_ascii_lowercase().as_str() {
+        match name.trim().to_ascii_lowercase().as_str() {
             "jq" => Some(Self::Jq),
             "sq" => Some(Self::Sq),
-            "pointer" | "json-pointer" | "jsonpointer" | "rfc6901" => Some(Self::JsonPointer),
+            "json-pointer" => Some(Self::JsonPointer),
             _ => None,
         }
     }
@@ -92,7 +106,7 @@ pub struct OutlineOptions {
     pub max_preview_bytes: usize,
     /// Copyable path notation (default: [`PathStyle::Jq`]).
     pub path_style: PathStyle,
-    /// Emit structured JSON instead of concise text in [`OutlineReport::render`].
+    /// Emit structured JSON instead of concise text in [`OutlineReport::render_with_meta`].
     pub json: bool,
 }
 
@@ -265,12 +279,6 @@ impl OutlineReport {
             render::render_text_with_meta(self, opts.effective_budget_bytes())
         }
     }
-
-    /// Renders according to `opts.json` and `opts.effective_budget_bytes()`.
-    #[must_use]
-    pub fn render(&self, opts: &OutlineOptions) -> String {
-        self.render_with_meta(opts).0
-    }
 }
 
 /// Errors produced while outlining an input document or table.
@@ -327,7 +335,7 @@ pub fn truncate_to_utf8_budget(s: &str, budget: usize) -> String {
 
 /// Truncates `s` to at most `max_bytes` UTF-8 bytes on a valid char boundary, appending `...`
 /// when truncated (if `max_bytes > 3`).
-pub(crate) fn truncate_utf8_preview(s: &str, max_bytes: usize) -> String {
+fn truncate_utf8_preview(s: &str, max_bytes: usize) -> String {
     if s.len() <= max_bytes {
         return String::from(s);
     }
@@ -542,23 +550,6 @@ fn try_outline_table_fast(
     outline_table_read_at_inner(ra, format, read_opts, opts, true)
 }
 
-#[cfg(any(feature = "query-core", feature = "__columnar"))]
-const fn is_tabular_outline_format(format: FormatId) -> bool {
-    matches!(
-        format,
-        FormatId::Csv
-            | FormatId::Tsv
-            | FormatId::Parquet
-            | FormatId::Orc
-            | FormatId::ArrowIpc
-            | FormatId::Avro
-            | FormatId::Sty
-            | FormatId::Sqlite
-            | FormatId::Xlsx
-            | FormatId::Ods
-    )
-}
-
 /// Computes an outline directly from raw bytes in the given `format`.
 ///
 /// Columnar-only formats (`Parquet`, `ArrowIpc`, `Sty`, `Csv`, `Tsv`, `Xlsx`, `Ods`) are summarized
@@ -577,14 +568,14 @@ pub fn outline_bytes(
     }
     #[cfg(feature = "query-core")]
     if flags.contains(CapFlags::READ_TABLE)
-        && is_tabular_outline_format(format)
+        && format.is_columnar_table_format()
         && let Some(res) = try_outline_table_fast(bytes, format, read_opts, opts)
     {
         return res;
     }
 
     #[cfg(all(feature = "__columnar", not(feature = "query-core")))]
-    if flags.contains(CapFlags::READ_TABLE) && is_tabular_outline_format(format) {
+    if flags.contains(CapFlags::READ_TABLE) && format.is_columnar_table_format() {
         let tbl = crate::formats::dispatch::read_table_batches(
             bytes,
             format,
@@ -730,7 +721,11 @@ mod tests {
             let _ = write!(wide, "\"field_{i:03}\":\"value_{i}_padding_text\"");
         }
         wide.push('}');
-        let tape = json::build(wide.as_bytes()).expect("valid json");
+        let tape = json::build(
+            wide.as_bytes(),
+            crate::formats::json::ParseOptions::default(),
+        )
+        .expect("valid json");
 
         for budget in [128usize, 200, 512, 4096] {
             let opts = OutlineOptions {
@@ -749,7 +744,8 @@ mod tests {
                 "json len {} > budget {budget}:\n{js}",
                 js.len()
             );
-            json::validate(js.as_bytes()).expect("outline JSON output must be valid JSON");
+            json::validate(js.as_bytes(), crate::formats::json::ParseOptions::default())
+                .expect("outline JSON output must be valid JSON");
         }
     }
 
@@ -757,7 +753,7 @@ mod tests {
     #[test]
     fn copyable_paths_all_styles_and_special_keys() {
         let src = br#"{"a.b":[1,{"c/d~e":42}],"with space":"x","0lead":true,"q\"k":2,"b[0]":3}"#;
-        let tape = json::build(src).unwrap();
+        let tape = json::build(src, crate::formats::json::ParseOptions::default()).unwrap();
         let cases: &[(PathStyle, &[&str])] = &[
             (
                 PathStyle::Jq,
@@ -794,7 +790,11 @@ mod tests {
     #[cfg(feature = "fmt-json")]
     #[test]
     fn utf8_and_tiny_budgets_never_overflow() {
-        let tape = json::build("{\"🚀ключ\":\"привет мир 日本語 😀\"}".as_bytes()).unwrap();
+        let tape = json::build(
+            "{\"🚀ключ\":\"привет мир 日本語 😀\"}".as_bytes(),
+            crate::formats::json::ParseOptions::default(),
+        )
+        .unwrap();
         for budget in [1usize, 2, 10, 50, 200] {
             let opts = OutlineOptions {
                 budget_bytes: budget,
@@ -804,7 +804,8 @@ mod tests {
             let (txt, js) = (rep.render_text(&opts), rep.render_json(&opts));
             assert!(txt.len() <= budget && js.len() <= budget);
             if budget >= 2 {
-                json::validate(js.as_bytes()).expect("valid json for budget >= 2");
+                json::validate(js.as_bytes(), crate::formats::json::ParseOptions::default())
+                    .expect("valid json for budget >= 2");
             }
         }
     }
@@ -812,7 +813,11 @@ mod tests {
     #[cfg(feature = "fmt-json")]
     #[test]
     fn scalar_only_array_truncation_marks_truncated() {
-        let tape = json::build(br#"[1,2,3,4,5,6]"#).unwrap();
+        let tape = json::build(
+            br#"[1,2,3,4,5,6]"#,
+            crate::formats::json::ParseOptions::default(),
+        )
+        .unwrap();
         let rep = outline_tape(
             "json",
             &tape,
@@ -893,7 +898,8 @@ mod tests {
             txt.contains("name") && txt.contains("null=") && txt.len() <= 512,
             "{txt}"
         );
-        json::validate(js.as_bytes()).expect("valid csv outline json");
+        json::validate(js.as_bytes(), crate::formats::json::ParseOptions::default())
+            .expect("valid csv outline json");
         assert!(js.len() <= 512, "{js}");
     }
 
@@ -902,7 +908,12 @@ mod tests {
     fn markdown_multi_root_single_root_and_empty_document_outlines() {
         use crate::formats::markdown::parse_markdown;
         let md_rep = |src: &[u8], opts: &OutlineOptions| {
-            let (tape, _) = parse_markdown(src).unwrap();
+            let (tape, _) = parse_markdown(
+                src,
+                &crate::formats::markdown::MarkdownOptions::default(),
+                &crate::host::NeverCancel,
+            )
+            .unwrap();
             outline_tape("markdown", &tape, opts)
         };
         let def = OutlineOptions::default();
@@ -960,7 +971,8 @@ mod tests {
         assert!(txt.len() <= 200 && txt.contains("document"), "{txt:?}");
         assert!(js.len() <= 200, "{js:?}");
         #[cfg(feature = "fmt-json")]
-        json::validate(js.as_bytes()).expect("valid tight multi-root outline json");
+        json::validate(js.as_bytes(), crate::formats::json::ParseOptions::default())
+            .expect("valid tight multi-root outline json");
     }
 
     #[cfg(feature = "fmt-csv")]

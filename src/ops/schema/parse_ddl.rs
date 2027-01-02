@@ -3,7 +3,7 @@
 
 #![forbid(unsafe_code)]
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
@@ -91,7 +91,7 @@ impl TableDef {
 
     fn key_constraints(&self) -> Vec<(bool, Vec<String>)> {
         let mut out: Vec<(bool, Vec<String>)> = Vec::new();
-        let mut seen_sets: Vec<Vec<String>> = Vec::new();
+        let mut seen_sets: BTreeSet<Vec<String>> = BTreeSet::new();
         let mut push_unique = |is_pk: bool, cols: Vec<String>| {
             if cols.is_empty() {
                 return;
@@ -99,8 +99,7 @@ impl TableDef {
             let mut key: Vec<String> = cols.iter().map(|s| s.to_ascii_lowercase()).collect();
             key.sort();
             key.dedup();
-            if !seen_sets.contains(&key) {
-                seen_sets.push(key);
+            if seen_sets.insert(key) {
                 out.push((is_pk, cols));
             }
         };
@@ -570,10 +569,7 @@ fn parse_numeric_type(
 }
 
 /// Parses SQL DDL with explicit [`SchemaLoadOptions`] (recursion depth, node caps, and optional `root_name`).
-pub fn parse_ddl_schema_with_options(
-    sql: &str,
-    opts: &SchemaLoadOptions,
-) -> Result<SchemaDoc, SchemaError> {
+pub fn parse_ddl_schema(sql: &str, opts: &SchemaLoadOptions) -> Result<SchemaDoc, SchemaError> {
     let tables = parse_ddl_tables_with_options(sql, opts)?;
     if tables.is_empty() {
         return Err(ddl_syn(0, "no CREATE TABLE statement found in SQL DDL"));
@@ -693,7 +689,7 @@ fn lower_table_to_schema(
             let nl = doc.push_type(SchemaType::NULL)?;
             doc.push_list_node(NodeKind::AnyOf, SchemaType::ANY_JSON, &[nl, core_id])?
         };
-        let esc_col = col.name.replace('~', "~0").replace('/', "~1");
+        let esc_col = super::ir::escape_json_pointer_seg(&col.name);
         let col_ptr = doc.intern(&format!("/properties/{esc_col}"));
         for raw_idx in col_start_idx..doc.nodes.len() {
             doc.node_pointers
@@ -1143,13 +1139,7 @@ fn try_lower_check(
 mod tests {
     use super::super::test_util as tu;
     use super::*;
-    use crate::ops::schema::{Constraint, EmptyResolver, ExecTier, load_ddl_schema, load_schema};
-
-    fn prop_id(doc: &SchemaDoc, obj: &ObjectSpec, k: &str) -> SchemaNodeId {
-        obj.find_prop(doc.symbols.lookup(k).unwrap())
-            .unwrap()
-            .schema
-    }
+    use crate::ops::schema::{Constraint, EmptyResolver, ExecTier, load_schema};
 
     #[test]
     fn sql_ddl_create_alter_numeric_and_checks() {
@@ -1186,7 +1176,7 @@ mod tests {
             !obj.required
                 .contains(&doc.symbols.lookup("status").unwrap())
         );
-        let amount_id = prop_id(&doc, obj, "amount");
+        let amount_id = tu::prop_id(&doc, obj, "amount");
         assert_eq!(doc.node_tier(amount_id), ExecTier::Tier1Stream);
         let Constraint::Numeric(ns) = doc.constraint(amount_id) else {
             panic!("expected Numeric");
@@ -1221,7 +1211,7 @@ mod tests {
             ),
         ] {
             assert!(matches!(
-                load_ddl_schema(&sql),
+                parse_ddl_schema(&sql, &SchemaLoadOptions::default()),
                 Err(SchemaError::LimitExceeded { .. })
             ));
         }
@@ -1235,7 +1225,7 @@ mod tests {
         let Constraint::Object(obj) = doc.constraint(doc.root) else {
             panic!("expected Object");
         };
-        let node_for = |k: &str| doc.node(prop_id(&doc, obj, k)).unwrap();
+        let node_for = |k: &str| doc.node(tu::prop_id(&doc, obj, k)).unwrap();
         assert!(
             !node_for("a").types.contains(SchemaType::NULL)
                 && !node_for("b").types.contains(SchemaType::NULL)
@@ -1255,7 +1245,10 @@ mod tests {
             "CREATE TABLE t (x NUMERIC(0));",
             "CREATE TABLE t (x INT",
         ] {
-            assert!(load_ddl_schema(bad).is_err(), "expected error for `{bad}`");
+            assert!(
+                parse_ddl_schema(bad, &SchemaLoadOptions::default()).is_err(),
+                "expected error for `{bad}`"
+            );
         }
     }
 
@@ -1281,7 +1274,7 @@ mod tests {
             assert!(doc.symbols.lookup(absent).is_none());
         }
         assert_ne!(
-            doc.node(prop_id(&doc, obj, "col\"1")).unwrap().flags & node_flags::UNIQUE_COLUMN,
+            doc.node(tu::prop_id(&doc, obj, "col\"1")).unwrap().flags & node_flags::UNIQUE_COLUMN,
             0
         );
     }
@@ -1330,7 +1323,7 @@ mod tests {
             panic!("expected Object");
         };
         assert_eq!(
-            doc.node(prop_id(&doc, obj, "b")).unwrap().flags & node_flags::PRIMARY_KEY,
+            doc.node(tu::prop_id(&doc, obj, "b")).unwrap().flags & node_flags::PRIMARY_KEY,
             0
         );
     }

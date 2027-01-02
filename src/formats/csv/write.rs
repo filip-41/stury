@@ -306,6 +306,31 @@ impl CsvBatchWriter {
             }
         }
     }
+
+    fn write_batch_cols(
+        &mut self,
+        cols: &[(Option<&ValidityBitmap>, CsvCol<'_>)],
+        batch: &VectorBatch<'_>,
+        out: &mut dyn ByteWrite,
+    ) -> Result<(), WriteError> {
+        let sel = batch.sel.as_deref();
+        for row in 0..batch.len() {
+            let phys = sel.map_or(row, |s| s[row] as usize);
+            for (ci, (val_bm, col)) in cols.iter().enumerate() {
+                if ci > 0 {
+                    self.buf.push(self.delimiter);
+                }
+                if val_bm.is_none_or(|bm| bm.is_valid(phys)) {
+                    self.write_cell(col, phys);
+                }
+            }
+            self.buf.push(b'\n');
+            if self.buf.len() >= FLUSH_THRESHOLD {
+                self.flush_buf(out)?;
+            }
+        }
+        self.flush_buf(out)
+    }
 }
 
 impl FormatBatchWriter for CsvBatchWriter {
@@ -339,28 +364,40 @@ impl FormatBatchWriter for CsvBatchWriter {
         batch: &VectorBatch<'_>,
         out: &mut dyn ByteWrite,
     ) -> Result<(), WriteError> {
+        const STACK_COLS: usize = 32;
+        if batch.columns.len() <= STACK_COLS {
+            let mut stack: [Option<(Option<&ValidityBitmap>, CsvCol<'_>)>; STACK_COLS] =
+                [const { None }; STACK_COLS];
+            let ncols = batch.columns.len();
+            for (slot, c) in stack[..ncols].iter_mut().zip(&batch.columns) {
+                *slot = Some((c.validity(), self.prepare_col(c)));
+            }
+            let sel = batch.sel.as_deref();
+            for row in 0..batch.len() {
+                let phys = sel.map_or(row, |s| s[row] as usize);
+                for (ci, entry) in stack[..ncols].iter().enumerate() {
+                    if ci > 0 {
+                        self.buf.push(self.delimiter);
+                    }
+                    if let Some((val_bm, col)) = entry.as_ref()
+                        && val_bm.is_none_or(|bm| bm.is_valid(phys))
+                    {
+                        self.write_cell(col, phys);
+                    }
+                }
+                self.buf.push(b'\n');
+                if self.buf.len() >= FLUSH_THRESHOLD {
+                    self.flush_buf(out)?;
+                }
+            }
+            return self.flush_buf(out);
+        }
         let cols: Vec<(Option<&ValidityBitmap>, CsvCol<'_>)> = batch
             .columns
             .iter()
             .map(|c| (c.validity(), self.prepare_col(c)))
             .collect();
-        let sel = batch.sel.as_deref();
-        for row in 0..batch.len() {
-            let phys = sel.map_or(row, |s| s[row] as usize);
-            for (ci, (val_bm, col)) in cols.iter().enumerate() {
-                if ci > 0 {
-                    self.buf.push(self.delimiter);
-                }
-                if val_bm.is_none_or(|bm| bm.is_valid(phys)) {
-                    self.write_cell(col, phys);
-                }
-            }
-            self.buf.push(b'\n');
-            if self.buf.len() >= FLUSH_THRESHOLD {
-                self.flush_buf(out)?;
-            }
-        }
-        self.flush_buf(out)
+        self.write_batch_cols(&cols, batch, out)
     }
 
     fn finish(&mut self, out: &mut dyn ByteWrite) -> Result<WriteReport, WriteError> {
@@ -401,7 +438,7 @@ mod tests {
         let (mut meta, mut val) = (Vec::new(), Vec::new());
         assert!(enc.finish_into(&mut meta, &mut val));
         let mut vbufs = BufferBackingList::new();
-        let _ = vbufs.push(BufferBacking::from_vec(val.clone()));
+        let _ = vbufs.push(BufferBacking::from_vec(val.clone(), None).unwrap());
         let vc = VariantColumn::from_parts(
             meta,
             vec![
@@ -418,7 +455,7 @@ mod tests {
         let mut sbuf = Vec::from(s0.as_slice());
         sbuf.extend_from_slice(s1);
         let mut sbufs = BufferBackingList::new();
-        let _ = sbufs.push(BufferBacking::from_vec(sbuf));
+        let _ = sbufs.push(BufferBacking::from_vec(sbuf, None).unwrap());
         let dict_vals = Arc::new(ColumnVector::new(
             LogicalType::Utf8,
             ColumnData::StringView {

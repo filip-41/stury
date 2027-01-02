@@ -14,8 +14,7 @@
       "max_nodes": { "type": "integer", "minimum": 1 }, "delimiter": { "type": "string" },
       "comment": { "type": "string" }, "quote": { "type": "string" },
       "no_header": { "type": "boolean" }, "ragged": { "type": "boolean" }, "all_strings": { "type": "boolean" },
-      "facts_policy": { "enum": ["preserve", "drop", "strict", "warn"] },
-      "sq_shadowing_keywords": { "enum": ["warn", "disabled", "enforce", "strict-enforce"] }
+      "facts_policy": { "enum": ["preserve", "drop", "strict", "warn"] }
     }},
     "files": { "type": "object", "additionalProperties": false, "properties": {
       "include": { "type": "array", "items": { "type": "string" } },

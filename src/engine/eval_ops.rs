@@ -47,7 +47,7 @@ pub(crate) fn format_decimal128_str(value: i128, scale: i8) -> alloc::string::St
         return alloc::string::String::from("0");
     }
     let mut out = alloc::string::String::new();
-    crate::model::write::format_decimal128(value, scale, &mut out);
+    crate::model::write::write_decimal128_bytes(value, scale, &mut out);
     out
 }
 
@@ -446,6 +446,15 @@ const fn view_type_rank(v: ValueView<'_>) -> u8 {
 /// `NULL == NULL` semantics for deduplication, set operations, and grouping.
 #[derive(Debug, Clone)]
 pub(crate) struct OrdScalar(pub(crate) ScalarValue);
+impl OrdScalar {
+    #[inline]
+    pub(crate) fn eq_ref(a: &ScalarValue, b: &ScalarValue) -> bool {
+        if a.is_null_or_absent() && b.is_null_or_absent() {
+            return true;
+        }
+        cmp_scalars(a, b, &SortKey::asc(0), CmpMode::Sql3vl) == Ordering::Equal
+    }
+}
 impl PartialEq for OrdScalar {
     fn eq(&self, other: &Self) -> bool {
         self.cmp(other) == Ordering::Equal

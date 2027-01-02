@@ -13,29 +13,19 @@ use crate::model::value_view::ValueView;
 use super::{view_bytes, view_i64, view_req_bytes, view_req_str};
 use crate::engine::filter::EvalErrorCode;
 
-const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
-const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
-
 pub(crate) fn bytes_to_hex(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        out.push(HEX_LOWER[(b >> 4) as usize] as char);
-        out.push(HEX_LOWER[(b & 0x0f) as usize] as char);
-    }
+    crate::model::write::encode_hex_lower_sink(bytes, &mut out);
     out
 }
 
 #[inline]
 const fn hex_nib(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
+    let d = crate::model::hex_nibble(b);
+    if d < 16 { Some(d) } else { None }
 }
 
-pub(crate) fn hex_decode_bytes(b: &[u8]) -> Result<Vec<u8>, &'static str> {
+fn hex_decode_bytes(b: &[u8]) -> Result<Vec<u8>, &'static str> {
     if !b.len().is_multiple_of(2) {
         return Err("hex_decode requires even-length hex string");
     }
@@ -50,35 +40,11 @@ pub(crate) fn hex_decode_bytes(b: &[u8]) -> Result<Vec<u8>, &'static str> {
 }
 
 pub(crate) fn url_encode_bytes(b: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(b.len());
-    for &ch in b {
-        if ch.is_ascii_alphanumeric() || matches!(ch, b'-' | b'_' | b'.' | b'~') {
-            out.push(ch);
-        } else {
-            out.extend_from_slice(&[
-                b'%',
-                HEX_UPPER[(ch >> 4) as usize],
-                HEX_UPPER[(ch & 0x0f) as usize],
-            ]);
-        }
-    }
-    out
+    crate::model::format_validate::percent_encode_bytes(b, b"~")
 }
 
 pub(crate) fn url_decode_bytes(b: &[u8]) -> Option<Vec<u8>> {
-    let (mut dec, mut i) = (Vec::with_capacity(b.len()), 0);
-    while i < b.len() {
-        if b[i] == b'%' {
-            if i + 2 >= b.len() {
-                return None;
-            }
-            dec.push((hex_nib(b[i + 1])? << 4) | hex_nib(b[i + 2])?);
-            i += 3;
-        } else {
-            dec.push(b[i]);
-            i += 1;
-        }
-    }
+    let dec = crate::model::format_validate::percent_decode_bytes(b, true, false).ok()?;
     core::str::from_utf8(&dec).ok()?;
     Some(dec)
 }
@@ -191,7 +157,7 @@ fn words_to_bytes<const N: usize, const B: usize>(
 /// Computes the 64-bit FNV-1a hash of `data`.
 #[inline]
 #[must_use]
-pub(crate) const fn fnv1a64_bytes(data: &[u8]) -> u64 {
+const fn fnv1a64_bytes(data: &[u8]) -> u64 {
     let (mut h, mut i) = (0xcbf2_9ce4_8422_2325_u64, 0);
     while i < data.len() {
         h = (h ^ data[i] as u64).wrapping_mul(0x0000_0100_0000_01b3);
@@ -202,7 +168,7 @@ pub(crate) const fn fnv1a64_bytes(data: &[u8]) -> u64 {
 
 /// Computes the RFC 1321 MD5 digest of `data` in pure `no_std`.
 #[must_use]
-pub(crate) fn md5_bytes(data: &[u8]) -> [u8; 16] {
+fn md5_bytes(data: &[u8]) -> [u8; 16] {
     const S: [[u32; 4]; 4] = [
         [7, 12, 17, 22],
         [5, 9, 14, 20],
@@ -619,15 +585,9 @@ pub(crate) use crate::io::checksum::crc32_ieee;
 /// Formats 16 raw UUID bytes as a canonical lowercase hyphenated RFC 9562 UUID string.
 #[must_use]
 pub(crate) fn format_uuid_bytes(bytes: [u8; 16]) -> String {
-    let mut out = String::with_capacity(36);
-    for (i, &byte) in bytes.iter().enumerate() {
-        if matches!(i, 4 | 6 | 8 | 10) {
-            out.push('-');
-        }
-        out.push(HEX_LOWER[(byte >> 4) as usize] as char);
-        out.push(HEX_LOWER[(byte & 0x0f) as usize] as char);
-    }
-    out
+    let mut buf = [0u8; 36];
+    crate::model::wire::format_uuid_rfc4122(&bytes, &mut buf);
+    String::from(core::str::from_utf8(&buf).unwrap_or(""))
 }
 
 /// Formats an RFC 9562 UUIDv7 string from a 48-bit Unix epoch millisecond timestamp and 10 random

@@ -14,9 +14,7 @@ use crate::model::format::Duplicates;
 
 #[doc(hidden)]
 pub use parse::decode_ini_value;
-pub use parse::{
-    parse_ini_cst, parse_ini_cst_with_options, project_ini_tape, project_ini_tape_with_options,
-};
+pub use parse::{parse_ini_cst, project_ini_tape};
 pub(crate) use parse::{
     parse_ini_cst_with_options_offset, parse_ini_tape_with_options_offset,
     validate_ini_with_options_offset,
@@ -50,7 +48,7 @@ define_kv_format_adapter!(
         duplicates: Duplicates::Last,
         max_nodes: 0
     },
-    parse_ini_cst_with_options,
-    project_ini_tape_with_options,
+    parse_ini_cst,
+    project_ini_tape,
     root_value_node
 );

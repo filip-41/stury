@@ -1,6 +1,6 @@
 # `stury-c`
 
-Versioned C99/C11/C++11 ABI (`STURY_ABI_VERSION == 1`) and zero-copy Apache Arrow C Data/Stream bindings for [`stury`](https://github.com/filip-41/stury).
+C99/C11/C++11 ABI and zero-copy Apache Arrow C Data/Stream bindings for [`stury`](https://github.com/filip-41/stury).
 
 - Header: [`include/stury.h`](include/stury.h)
 - Windows export list: [`stury.def`](stury.def)

@@ -46,9 +46,9 @@ pub(crate) use path::{md_target_node, resolve_md_path};
 // ---------------------------------------------------------------------------
 
 pub(super) const SK_MD_DOC: SK = SK::XML_DOCUMENT;
-pub(crate) const SK_FRONTMATTER: SK = SK(300);
+pub(super) const SK_FRONTMATTER: SK = SK(300);
 pub(super) const SK_FM_BODY: SK = SK(301);
-pub(crate) const SK_SECTION: SK = SK(302);
+pub(super) const SK_SECTION: SK = SK(302);
 pub(super) const SK_HEADING: SK = SK(303);
 pub(super) const SK_HEADING_TEXT: SK = SK(304);
 pub(super) const SK_SECTION_BODY: SK = SK(305);
@@ -169,7 +169,7 @@ pub(super) fn fm_delims(lang: &str) -> (&'static [u8], &'static [u8]) {
 }
 
 #[inline]
-pub(crate) fn detect_eol(bytes: &[u8]) -> &'static [u8] {
+pub(super) fn detect_eol(bytes: &[u8]) -> &'static [u8] {
     if bytes.windows(2).any(|w| w == b"\r\n") {
         b"\r\n"
     } else {
@@ -244,7 +244,7 @@ pub(crate) fn frontmatter_format(lang: &str) -> Option<crate::model::format::For
 }
 
 /// Checks that `body` does not contain a line that would prematurely terminate the frontmatter block.
-pub(crate) fn validate_frontmatter_body(lang: &str, body: &[u8]) -> Result<(), EditError> {
+pub(super) fn validate_frontmatter_body(lang: &str, body: &[u8]) -> Result<(), EditError> {
     let Ok(s) = core::str::from_utf8(body) else {
         return Err(EditError::Limit(CstLimitError::InvalidUtf8));
     };
@@ -253,14 +253,8 @@ pub(crate) fn validate_frontmatter_body(lang: &str, body: &[u8]) -> Result<(), E
         "json" => (";;;", "---"),
         _ => ("---", "..."),
     };
-    for line in s.split('\n') {
-        let trimmed = line
-            .strip_suffix('\r')
-            .unwrap_or(line)
-            .trim_end_matches([' ', '\t']);
-        if trimmed == close_a || trimmed == close_b {
-            return Err(EditError::UnspellableValue);
-        }
+    if super::frontmatter::fm_body_has_delim(s, close_a, close_b) {
+        return Err(EditError::UnspellableValue);
     }
     Ok(())
 }
@@ -860,7 +854,12 @@ mod tests {
             out_lnk,
             r"[a\[b\]c\\\]d\\](https://example.com)".to_owned() + "\n"
         );
-        let (reparsed, _) = super::super::parse_markdown(out_lnk.as_bytes()).unwrap();
+        let (reparsed, _) = super::super::parse_markdown(
+            out_lnk.as_bytes(),
+            &crate::formats::markdown::MarkdownOptions::default(),
+            &crate::host::NeverCancel,
+        )
+        .unwrap();
         let saw_a = reparsed
             .nodes()
             .iter()

@@ -16,7 +16,7 @@ use crate::model::{NodeKind as NK, SPAN_OFFSET_MASK, node_flags, offset_to_line_
 use super::super::jq::{EvalLimits, type_name_of};
 use super::super::jq_exec::JqRuntimeHooks;
 use super::super::store::{MAX_JSON_DEPTH, VmStore};
-use super::super::value::{ValueHandle as VH, ValueTag as VT};
+use super::super::value::{ArenaSlotKind as ASK, ValueHandle as VH, ValueTag as VT};
 use super::{
     SqHostHook, as_f64, as_i64, check_sq_mem, find_entry, make_obj, raw_f64, raw_i64,
     tree_array_child_idxs, unwrap_anno, unwrap_val, vh_display_into_limited, vh_display_limited,
@@ -152,12 +152,41 @@ pub(super) fn vh_prune(
     }
 
     let is_empty_container = |cv: VH, st: &mut VmStore<'_>| -> bool {
-        drop_empty
-            && match type_name_of(unwrap_val(cv, st), st) {
-                "array" => vh_to_arr(cv, st).is_ok_and(|a| a.is_empty()),
-                "object" => vh_to_obj(cv, st).is_ok_and(|o| o.is_empty()),
-                _ => false,
+        if !drop_empty {
+            return false;
+        }
+        let u = unwrap_val(cv, st);
+        match u.tag() {
+            VT::ArenaArr => matches!(
+                u.arena_slot().and_then(|s| st.arena.slot(s)).map(|s| &s.kind),
+                Some(ASK::Array(v)) if v.is_empty()
+            ),
+            VT::ArenaObj => matches!(
+                u.arena_slot().and_then(|s| st.arena.slot(s)).map(|s| &s.kind),
+                Some(ASK::Object(o)) if o.entries.is_empty()
+            ),
+            VT::TreeNode => u.as_tree_node().is_some_and(|(tid, nidx)| {
+                st.tape_view(tid).is_some_and(|tv| {
+                    matches!(
+                        tv.nodes.get(nidx as usize).and_then(|n| n.kind()),
+                        Some(NK::Array | NK::Object)
+                    ) && tv.container_len(nidx).unwrap_or(1) == 0
+                })
+            }),
+            VT::VariantRef => {
+                use crate::model::columnar::{VariantRef, decode_variant_framed};
+                u.as_span()
+                    .and_then(|(b, o, l)| st.get_span(b, o, l))
+                    .and_then(decode_variant_framed)
+                    .and_then(|(m, v)| VariantRef::decode(m, v))
+                    .is_some_and(|vr| match vr {
+                        VariantRef::Array(a) => a.is_empty(),
+                        VariantRef::Object(o) => o.is_empty(),
+                        _ => false,
+                    })
             }
+            _ => false,
+        }
     };
 
     let mut stack: Vec<Frame> = Vec::new();

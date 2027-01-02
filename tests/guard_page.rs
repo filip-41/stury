@@ -18,8 +18,7 @@ use core::slice;
 
 use common::find_first_key_with_tier;
 use stury::formats::json::{
-    Framing, ParseOptions, PrefilterMode, StreamOptions, build_with_tier, parse_with_tier,
-    validate_stream_with_tier, validate_with_tier,
+    Framing, ParseOptions, PrefilterMode, StreamOptions, build, parse, validate, validate_stream,
 };
 use stury::host::{InlineExecutor, NeverCancel};
 use stury::kern::IsaTier;
@@ -148,10 +147,10 @@ fn guard_page_json_all_lengths_and_shapes() {
         }
         buf.push(b'"');
         region.run_right_and_left(&buf, |s| {
-            let t_port = build_with_tier(s, IsaTier::Portable, def).unwrap();
+            let t_port = build(s, def.with_tier(IsaTier::Portable)).unwrap();
             for &tier in &tiers {
-                assert!(validate_with_tier(s, tier, def).is_ok(), "{tier:?}");
-                let t = build_with_tier(s, tier, def).unwrap();
+                assert!(validate(s, def.with_tier(tier)).is_ok(), "{tier:?}");
+                let t = build(s, def.with_tier(tier)).unwrap();
                 assert_eq!(t.nodes(), t_port.nodes(), "{tier:?}");
             }
         });
@@ -187,11 +186,11 @@ fn guard_page_json_all_lengths_and_shapes() {
 
     for &case in cases {
         region.run_right_and_left(case, |s| {
-            let v_port = validate_with_tier(s, IsaTier::Portable, def).is_ok();
-            let b_port = build_with_tier(s, IsaTier::Portable, def).ok();
+            let v_port = validate(s, def.with_tier(IsaTier::Portable)).is_ok();
+            let b_port = build(s, def.with_tier(IsaTier::Portable)).ok();
             for &tier in &tiers {
-                assert_eq!(validate_with_tier(s, tier, def).is_ok(), v_port, "{tier:?}");
-                let b = build_with_tier(s, tier, def).ok();
+                assert_eq!(validate(s, def.with_tier(tier)).is_ok(), v_port, "{tier:?}");
+                let b = build(s, def.with_tier(tier)).ok();
                 assert_eq!(b.is_some(), b_port.is_some(), "{tier:?}");
                 if let (Some(t1), Some(t2)) = (b, &b_port) {
                     assert_eq!(t1.nodes(), t2.nodes(), "{tier:?}");
@@ -208,9 +207,9 @@ fn guard_page_json_all_lengths_and_shapes() {
         buf.resize(pad, b' ');
         buf.extend_from_slice(core);
         region.run_right_and_left(&buf, |s| {
-            let t_port = build_with_tier(s, IsaTier::Portable, def).unwrap();
+            let t_port = build(s, def.with_tier(IsaTier::Portable)).unwrap();
             for &tier in &tiers {
-                let t = build_with_tier(s, tier, def).unwrap();
+                let t = build(s, def.with_tier(tier)).unwrap();
                 assert_eq!(t.nodes(), t_port.nodes(), "{tier:?}");
                 assert!(
                     find_first_key_with_tier(s, b"first", tier, def)
@@ -256,7 +255,7 @@ fn guard_page_json_all_lengths_and_shapes() {
     region.run_right_and_left(skip_doc, |s| {
         for &tier in &tiers {
             let mut sk = GuardSkipSink { seen_val: false };
-            parse_with_tier(s, &mut sk, tier, def).unwrap();
+            parse(s, &mut sk, def.with_tier(tier)).unwrap();
         }
     });
 
@@ -269,7 +268,7 @@ fn guard_page_json_all_lengths_and_shapes() {
             );
             region.run_right_and_left(pretty.as_bytes(), |s| {
                 for &tier in &tiers {
-                    assert!(validate_with_tier(s, tier, def).is_ok(), "{tier:?}");
+                    assert!(validate(s, def.with_tier(tier)).is_ok(), "{tier:?}");
                 }
             });
         }
@@ -298,11 +297,13 @@ fn guard_page_json_all_lengths_and_shapes() {
     ] {
         region.run_right_and_left(data, |s| {
             for &tier in &tiers {
-                let st = validate_stream_with_tier(
+                let st = validate_stream(
                     s,
                     framing,
-                    StreamOptions::default(),
-                    tier,
+                    StreamOptions {
+                        parse: def.with_tier(tier),
+                        ..StreamOptions::default()
+                    },
                     &exec,
                     &NeverCancel,
                 )
@@ -313,16 +314,16 @@ fn guard_page_json_all_lengths_and_shapes() {
     }
     region.run_right_and_left(&nd_stream, |s| {
         for &tier in &tiers {
-            let st = validate_stream_with_tier(
+            let st = validate_stream(
                 s,
                 Framing::Ndjson,
                 StreamOptions {
+                    parse: def.with_tier(tier),
                     prefilter: PrefilterMode::RelaxedSkip {
                         needles: &[b"alice_11"],
                     },
                     ..StreamOptions::default()
                 },
-                tier,
                 &exec,
                 &NeverCancel,
             )
@@ -416,7 +417,8 @@ fn guard_page_csv_simd_block_boundaries() {
         buf.extend_from_slice(b"\"\n");
         region.run_right_and_left(&buf, |s| {
             let (_, batches) =
-                read_csv_batches(s, opts.clone(), None, Vec::new(), &exec, &NeverCancel).unwrap();
+                read_csv_batches(s, None, opts.clone(), None, Vec::new(), &exec, &NeverCancel)
+                    .unwrap();
             let rows: usize = batches.iter().map(|b| b.len()).sum();
             assert_eq!(rows, 1, "csv pad={pad}");
         });
@@ -434,7 +436,7 @@ fn guard_page_csv_simd_block_boundaries() {
     ];
     for &case in csv_cases {
         region.run_right_and_left(case, |s| {
-            let _ = read_csv_batches(s, opts.clone(), None, Vec::new(), &exec, &NeverCancel);
+            let _ = read_csv_batches(s, None, opts.clone(), None, Vec::new(), &exec, &NeverCancel);
         });
     }
 }

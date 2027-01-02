@@ -214,9 +214,8 @@ pub(crate) fn write_nav_result(
             base: opts.clone(),
             ..Default::default()
         };
-        let (rep, matches_written) = stury::formats::markdown::write_markdown_matches_counted(
-            tape, handles, None, &md_opts, out,
-        )?;
+        let (rep, matches_written) =
+            stury::formats::markdown::write_markdown_matches(tape, handles, None, &md_opts, out)?;
         out.maybe_flush()?;
         let emitted = rep.bytes_written > 0 && matches_written > 0;
         return Ok((
@@ -1073,7 +1072,12 @@ mod tests {
 
     #[test]
     fn write_nav_result_markdown_truthiness_and_match_count() {
-        let (tape, _) = parse_markdown(b"# Title\n\nPara 1.\n\nPara 2.\n").unwrap();
+        let (tape, _) = parse_markdown(
+            b"# Title\n\nPara 1.\n\nPara 2.\n",
+            &stury::formats::markdown::MarkdownOptions::default(),
+            &stury::host::NeverCancel,
+        )
+        .unwrap();
         let make_sink = || SqValueSink::Tree {
             writer: Box::new(
                 stury::formats::markdown::MarkdownWriter::new(Default::default()).unwrap(),

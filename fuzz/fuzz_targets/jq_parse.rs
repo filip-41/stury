@@ -7,7 +7,7 @@ use stury::engine::vm::{
     JqRunConfig, JqRuntimeHooks, ValueHandle, VmStore, eval_jq_program, handle_to_scalar,
 };
 use stury::host::{InlineExecutor, NeverCancel, NoopClock};
-use stury::lang::jq::{JqCompileOptions, compile_jq_with_options};
+use stury::lang::jq::{JqCompileOptions, compile_jq};
 use stury::lang::sql::TableSchema;
 use stury::model::columnar::{LogicalType, ScalarValue};
 use stury::ops::query::{
@@ -138,7 +138,7 @@ fuzz_target!(|data: &[u8]| {
             enable_hybrid_split: false,
             ..JqCompileOptions::default()
         };
-        if let Ok(compiled_hybrid) = compile_jq_with_options(filter, &hybrid_opts) {
+        if let Ok(compiled_hybrid) = compile_jq(filter, &hybrid_opts) {
             let mut store = VmStore::new(json_bytes);
             let input = QueryEngine::parse_json_strict_to_handle(json_bytes, &mut store)
                 .unwrap_or(ValueHandle::NULL);
@@ -157,7 +157,7 @@ fuzz_target!(|data: &[u8]| {
             // mixed-type table containing NULLs and Variant values (both `query_jq_table` and
             // `query_jq_table_into_json` on 2-thread `ThreadPoolExecutor`).
             if compiled_hybrid.hybrid.is_some()
-                && let Ok(compiled_pure) = compile_jq_with_options(filter, &pure_opts)
+                && let Ok(compiled_pure) = compile_jq(filter, &pure_opts)
             {
                 let schema = TableSchema::from_pairs([
                     ("a", LogicalType::Int64),

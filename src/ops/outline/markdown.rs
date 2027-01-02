@@ -316,6 +316,22 @@ pub fn outline_markdown_index(
     let mut parent_failed: Vec<bool> = vec![false; total_headings + 1];
     let mut heap: BinaryHeap<HeapItem> = BinaryHeap::new();
 
+    let push_candidate = |pslot: usize,
+                          pos: usize,
+                          meta: &[HeadingMeta],
+                          selected_children: &[BTreeSet<usize>],
+                          heap: &mut BinaryHeap<HeapItem>| {
+        let kids = &children[pslot];
+        let hi = kids[pos];
+        let cost = marginal_cost_est(hi, index, pos, kids.len(), &selected_children[pslot]);
+        heap.push(HeapItem {
+            score: meta[hi].utility / cost,
+            h_idx: hi,
+            parent_slot: pslot,
+            pos_in_parent: pos,
+        });
+    };
+
     let push_parent_children = |pslot: usize,
                                 children: &[Vec<usize>],
                                 meta: &[HeadingMeta],
@@ -340,14 +356,7 @@ pub fn outline_markdown_index(
         }
         if eligible.len() <= WIDE_SIBLING_THRESHOLD {
             for pos in eligible {
-                let hi = kids[pos];
-                let cost = marginal_cost_est(hi, index, pos, kids.len(), &selected_children[pslot]);
-                heap.push(HeapItem {
-                    score: meta[hi].utility / cost,
-                    h_idx: hi,
-                    parent_slot: pslot,
-                    pos_in_parent: pos,
-                });
+                push_candidate(pslot, pos, meta, selected_children, heap);
             }
         } else {
             // Head(6) U Tail(2) U Top-24 by (code_count + 2*table_count, subtree_bytes).
@@ -380,14 +389,7 @@ pub fn outline_markdown_index(
                 keep.insert(pos);
             }
             for &pos in &keep {
-                let hi = kids[pos];
-                let cost = marginal_cost_est(hi, index, pos, kids.len(), &selected_children[pslot]);
-                heap.push(HeapItem {
-                    score: meta[hi].utility / cost,
-                    h_idx: hi,
-                    parent_slot: pslot,
-                    pos_in_parent: pos,
-                });
+                push_candidate(pslot, pos, meta, selected_children, heap);
             }
             // Store deferred indices in ascending priority (best at end for O(1) pop).
             let mut rem: Vec<usize> = ranked
@@ -402,16 +404,22 @@ pub fn outline_markdown_index(
 
     let fold_len = |pslot: usize, start: usize, end: usize, include_size: bool| -> usize {
         let kids = &children[pslot];
+        let count = end - start;
+        let first_hi = kids[start];
+        let last_hi = kids[end - 1];
         let total_b = prefix_bytes[pslot][end].saturating_sub(prefix_bytes[pslot][start]);
+        let first_lbl = short_fold_label(&index.headings[first_hi].title);
+        let last_lbl = (count > 1).then(|| short_fold_label(&index.headings[last_hi].title));
         let mut lw = LenWriter(0);
         write_fold_text(
             &mut lw,
-            kids,
-            start,
-            end,
+            count,
+            index.headings[first_hi].level,
+            meta[first_hi].line_start,
+            meta[last_hi].line_end,
+            first_lbl,
+            last_lbl,
             total_b,
-            index,
-            &meta,
             token_mode,
             include_size,
         );
@@ -585,20 +593,13 @@ pub fn outline_markdown_index(
                 if !parent_failed[item.parent_slot]
                     && let Some(next_pos) = deferred_children[item.parent_slot].pop()
                 {
-                    let next_hi = children[item.parent_slot][next_pos];
-                    let cost = marginal_cost_est(
-                        next_hi,
-                        index,
+                    push_candidate(
+                        item.parent_slot,
                         next_pos,
-                        children[item.parent_slot].len(),
-                        &selected_children[item.parent_slot],
+                        &meta,
+                        &selected_children,
+                        &mut heap,
                     );
-                    heap.push(HeapItem {
-                        score: meta[next_hi].utility / cost,
-                        h_idx: next_hi,
-                        parent_slot: item.parent_slot,
-                        pos_in_parent: next_pos,
-                    });
                 }
             } else {
                 parent_failed[item.parent_slot] = true;
@@ -613,20 +614,7 @@ pub fn outline_markdown_index(
                         return false;
                     }
                     if let Some(next_pos) = deferred_children[pslot].pop() {
-                        let next_hi = children[pslot][next_pos];
-                        let cost = marginal_cost_est(
-                            next_hi,
-                            index,
-                            next_pos,
-                            children[pslot].len(),
-                            &selected_children[pslot],
-                        );
-                        heap.push(HeapItem {
-                            score: meta[next_hi].utility / cost,
-                            h_idx: next_hi,
-                            parent_slot: pslot,
-                            pos_in_parent: next_pos,
-                        });
+                        push_candidate(pslot, next_pos, &meta, &selected_children, &mut heap);
                         pushed_any = true;
                         !deferred_children[pslot].is_empty()
                     } else {
@@ -930,23 +918,21 @@ fn emit_children(
             let l_end = meta[last_hi].line_end;
             let total_bytes = prefix_bytes[pslot][i].saturating_sub(prefix_bytes[pslot][start]);
             let first_lbl = short_fold_label(&index.headings[first_hi].title);
-            let range_lbl = if count == 1 {
-                String::from(first_lbl)
-            } else {
-                format!(
-                    "{first_lbl}..{}",
-                    short_fold_label(&index.headings[last_hi].title)
-                )
+            let last_lbl = (count > 1).then(|| short_fold_label(&index.headings[last_hi].title));
+            let range_lbl = match last_lbl {
+                Some(ll) => format!("{first_lbl}..{ll}"),
+                None => String::from(first_lbl),
             };
             let mut text = String::new();
             write_fold_text(
                 &mut text,
-                kids,
-                start,
-                i,
+                count,
+                level,
+                l_start,
+                l_end,
+                first_lbl,
+                last_lbl,
                 total_bytes,
-                index,
-                meta,
                 token_mode,
                 include_fold_size,
             );
@@ -968,32 +954,25 @@ fn emit_children(
 #[allow(clippy::too_many_arguments)]
 fn write_fold_text<W: fmt::Write>(
     w: &mut W,
-    kids: &[usize],
-    start: usize,
-    end: usize,
+    count: usize,
+    level: u8,
+    l_start: u64,
+    l_end: u64,
+    first_lbl: &str,
+    last_lbl: Option<&str>,
     total_bytes: u64,
-    index: &MarkdownIndex,
-    meta: &[HeadingMeta],
     token_mode: bool,
     include_fold_size: bool,
 ) {
-    let count = end - start;
-    let first_hi = kids[start];
-    let last_hi = kids[end - 1];
-    let level = index.headings[first_hi].level;
-    let l_start = meta[first_hi].line_start;
-    let l_end = meta[last_hi].line_end;
-    let first_lbl = short_fold_label(&index.headings[first_hi].title);
-    if count == 1 {
-        let _ = write!(w, "⋯ +1 H{level} [");
-        write_single_line(w, first_lbl);
-        let _ = write!(w, "] [L{l_start}-L{l_end}]");
-    } else {
-        let last_lbl = short_fold_label(&index.headings[last_hi].title);
+    if let Some(ll) = last_lbl {
         let _ = write!(w, "⋯ +{count} H{level} [");
         write_single_line(w, first_lbl);
         let _ = w.write_str("..");
-        write_single_line(w, last_lbl);
+        write_single_line(w, ll);
+        let _ = write!(w, "] [L{l_start}-L{l_end}]");
+    } else {
+        let _ = write!(w, "⋯ +1 H{level} [");
+        write_single_line(w, first_lbl);
         let _ = write!(w, "] [L{l_start}-L{l_end}]");
     }
     if include_fold_size {
@@ -1145,11 +1124,7 @@ fn compute_utility(level: u8, m: &HeadingMeta, sib_pos: usize, sib_count: usize)
 #[inline]
 fn short_fold_label(title: &str) -> &str {
     let t = title.trim();
-    let mut end = t.len().min(18);
-    while end > 0 && !t.is_char_boundary(end) {
-        end -= 1;
-    }
-    let slice = &t[..end];
+    let slice = &t[..super::floor_char_boundary(t, 18)];
     if let Some(sp) = slice.find(' ')
         && sp >= 3
     {
@@ -1263,10 +1238,7 @@ fn write_fm_value_summary<W: fmt::Write>(w: &mut W, val: &FmValue) {
                 let _ = w.write_str(text);
             } else {
                 let _ = w.write_char('"');
-                let mut end = text.len().min(20);
-                while end > 0 && !text.is_char_boundary(end) {
-                    end -= 1;
-                }
+                let end = super::floor_char_boundary(text, 20);
                 write_single_line(w, &text[..end]);
                 if end < text.len() {
                     let _ = w.write_str("..");

@@ -292,23 +292,19 @@ pub struct BatchSliceSource<'a> {
 }
 
 impl<'a> BatchSliceSource<'a> {
-    /// Creates a source over `batches` with an explicit `schema`.
+    /// Creates a source over `batches`, using an explicit `schema` or inferring it from the first batch.
     #[must_use]
-    pub fn new(schema: Vec<LogicalType>, batches: &'a [VectorBatch<'a>]) -> Self {
+    pub fn new(batches: &'a [VectorBatch<'a>], schema: Option<Vec<LogicalType>>) -> Self {
+        let schema = schema.unwrap_or_else(|| {
+            batches.first().map_or_else(Vec::new, |b| {
+                b.columns.iter().map(|c| c.logical_type.clone()).collect()
+            })
+        });
         Self {
             batches,
             schema,
             next_idx: AtomicUsize::new(0),
         }
-    }
-
-    /// Creates a source over `batches`, inferring the schema from the first batch.
-    #[must_use]
-    pub fn from_batches(batches: &'a [VectorBatch<'a>]) -> Self {
-        let schema = batches.first().map_or_else(Vec::new, |b| {
-            b.columns.iter().map(|c| c.logical_type.clone()).collect()
-        });
-        Self::new(schema, batches)
     }
 }
 
@@ -428,7 +424,7 @@ macro_rules! define_cached_morsel_adapter {
         impl $adapter {
             /// Wraps `inner` and caches its projected logical schema.
             #[must_use]
-            pub fn new(inner: $inner) -> Self {
+            $vis fn new(inner: $inner) -> Self {
                 let schema = inner.logical_schema();
                 Self { inner, schema }
             }
@@ -437,7 +433,7 @@ macro_rules! define_cached_morsel_adapter {
             #[allow(dead_code)]
             #[inline]
             #[must_use]
-            pub const fn inner(&self) -> &$inner {
+            $vis const fn inner(&self) -> &$inner {
                 &self.inner
             }
         }

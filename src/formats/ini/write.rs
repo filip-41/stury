@@ -14,8 +14,8 @@ use crate::model::cst::tree::token_flags as TF;
 use crate::model::facts::{FactMask, FactStyle};
 use crate::model::format::FormatId;
 use crate::model::write::{
-    collect_kv_entries, emit_comments_with, for_each_obj_pair, present_facts, write_f64_json_bytes,
-    write_quoted_escaped_str_sink,
+    check_facts_policy, collect_kv_entries, emit_comments_with, for_each_obj_pair, present_facts,
+    write_f64_json_bytes, write_quoted_escaped_str_sink,
 };
 
 pub(crate) fn is_valid_ini_name(name: &str, is_section: bool) -> bool {
@@ -92,6 +92,11 @@ define_config_writer!(
             return Err(WriteError::UnsupportedValue("INI root must be an object"));
         }
         let dropped = present_facts(tape, facts) - FactMask::STYLE.union(FactMask::COMMENT);
+        check_facts_policy(
+            w.opts.facts_policy,
+            dropped,
+            "INI cannot preserve unsupported facts",
+        )?;
         type IniEntry = (String, usize, usize, Vec<u8>);
         let (ascii, sort) = (w.opts.ascii, w.opts.sort_keys);
         let (mut sc, mut scalars, mut secs) = (

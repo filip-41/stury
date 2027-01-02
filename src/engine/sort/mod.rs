@@ -91,12 +91,7 @@ pub(crate) fn col_row_is_null(col: &ColumnVector<'_>, row: usize) -> bool {
 }
 
 #[inline]
-pub(crate) fn cmp_col_non_null(col: &ColumnVector<'_>, r_a: usize, r_b: usize) -> Ordering {
-    cmp_col_non_null_across(col, r_a, col, r_b, CmpMode::Sql3vl)
-}
-
-#[inline]
-pub(crate) fn cmp_col_non_null_with_mode(
+pub(crate) fn cmp_col_non_null(
     col: &ColumnVector<'_>,
     r_a: usize,
     r_b: usize,

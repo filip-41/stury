@@ -7,9 +7,9 @@ use std::process::Command;
 use crate::common::mocks::NoopDemandSink;
 use crate::common::{find_first_key, find_first_key_with_tier};
 use stury::formats::json::{
-    ParseOptions, build, build_parallel, build_parallel_with_tier_and_chunk, build_with_options,
-    build_with_tier, parse_with_tier, validate_parallel, validate_parallel_with_tier_and_chunk,
-    validate_parallel_with_tier_chunk_and_wave, validate_with_options, validate_with_tier,
+    ParseOptions, build, build_parallel, build_parallel_with_tier_and_chunk, parse, validate,
+    validate_parallel, validate_parallel_with_tier_and_chunk,
+    validate_parallel_with_tier_chunk_and_wave,
 };
 use stury::host::{InlineExecutor, NeverCancel, ThreadPoolExecutor};
 use stury::kern::IsaTier;
@@ -35,20 +35,20 @@ fn stury_root() -> PathBuf {
 
 fn assert_tiers_agree(name: &str, src: &[u8]) -> bool {
     let def = ParseOptions::default();
-    let v_port = validate_with_tier(src, IsaTier::Portable, def);
-    let b_port = build_with_tier(src, IsaTier::Portable, def);
+    let v_port = validate(src, (def).with_tier(IsaTier::Portable));
+    let b_port = build(src, (def).with_tier(IsaTier::Portable));
     assert_eq!(
         v_port.is_ok(),
         b_port.is_ok(),
         "{name}: portable validate vs build mismatch"
     );
     for tier in supported_tiers() {
-        let v = validate_with_tier(src, tier, def);
+        let v = validate(src, (def).with_tier(tier));
         assert_eq!(
             v, v_port,
             "{name}: validate mismatch on {tier:?}: got={v:?}, portable={v_port:?}"
         );
-        let b = build_with_tier(src, tier, def);
+        let b = build(src, (def).with_tier(tier));
         assert_eq!(
             b.as_ref().err(),
             b_port.as_ref().err(),
@@ -84,7 +84,7 @@ fn depth_limit_boundary() {
     bad_doc.resize((DEFAULT_MAX_DEPTH + 1) * 2, b']');
     for tier in supported_tiers() {
         assert_eq!(
-            validate_with_tier(&bad_doc, tier, ParseOptions::default())
+            validate(&bad_doc, (ParseOptions::default()).with_tier(tier))
                 .unwrap_err()
                 .kind,
             ParseErrorKind::DepthExceeded,
@@ -172,8 +172,8 @@ fn container_child_count_overflow() {
     }
     src.push(b']');
 
-    let t1 = build(&src).unwrap();
-    let t2 = build_with_tier(&src, IsaTier::Portable, ParseOptions::default()).unwrap();
+    let t1 = build(&src, ParseOptions::default()).unwrap();
+    let t2 = build(&src, (ParseOptions::default()).with_tier(IsaTier::Portable)).unwrap();
     assert_eq!(t1.nodes(), t2.nodes());
     assert_eq!(t1.container_len(0), Some(n as u32));
 }
@@ -242,7 +242,11 @@ fn stop_early_judges_only_consumed_bytes() {
 
 #[test]
 fn pure_ascii_flag_respects_unicode_escapes_and_allow_trailing() {
-    let t = build(br#"["\u0041", "\u00E9", "\uD83D\uDE00", "plain"]"#).unwrap();
+    let t = build(
+        br#"["\u0041", "\u00E9", "\uD83D\uDE00", "plain"]"#,
+        ParseOptions::default(),
+    )
+    .unwrap();
     let nodes = t.nodes();
     assert_ne!(nodes[1].flags() & node_flags::PURE_ASCII, 0);
     assert_ne!(nodes[1].flags() & node_flags::NEEDS_DECODE, 0);
@@ -254,7 +258,7 @@ fn pure_ascii_flag_respects_unicode_escapes_and_allow_trailing() {
     assert_eq!(nodes[4].flags() & node_flags::NEEDS_DECODE, 0);
 
     // Same on short (< 16 B) tail path.
-    let short_u = build(br#""\u00E9""#).unwrap();
+    let short_u = build(br#""\u00E9""#, ParseOptions::default()).unwrap();
     assert_eq!(short_u.nodes()[0].flags() & node_flags::PURE_ASCII, 0);
 
     let trailing_opts = ParseOptions {
@@ -272,7 +276,7 @@ fn pure_ascii_flag_respects_unicode_escapes_and_allow_trailing() {
             (br#"{"a":1}123"#, 7),
         ] {
             let mut s = NoopDemandSink::new();
-            let off = parse_with_tier(input, &mut s, tier, trailing_opts).unwrap();
+            let off = parse(input, &mut s, (trailing_opts).with_tier(tier)).unwrap();
             assert_eq!(off, expect_end, "input={input:?}");
             assert!(s.finished);
         }
@@ -285,7 +289,7 @@ fn pure_ascii_flag_respects_unicode_escapes_and_allow_trailing() {
         ] {
             let mut s = NoopDemandSink::new();
             assert!(
-                parse_with_tier(bad, &mut s, tier, trailing_opts).is_err(),
+                parse(bad, &mut s, (trailing_opts).with_tier(tier)).is_err(),
                 "expected err on {bad:?}"
             );
             assert!(s.finished, "finish_regs must run on error for {bad:?}");
@@ -328,7 +332,7 @@ fn json_test_suite_and_stury_differential_oracle() {
         let valid = assert_tiers_agree(&name, &data);
 
         if valid {
-            let tape = build(&data).unwrap();
+            let tape = build(&data, ParseOptions::default()).unwrap();
             let mut scratch = Vec::new();
             for &node in tape.nodes() {
                 if node.kind() == Some(NodeKind::String) {
@@ -368,7 +372,7 @@ fn json_test_suite_and_stury_differential_oracle() {
             }
             if has_stury {
                 let status = Command::new(&stury_bin)
-                    .args(["check", "--from", "json"])
+                    .args(["validate", "--from", "json"])
                     .arg(&path)
                     .output()
                     .expect("run stury oracle");
@@ -411,7 +415,7 @@ fn real_fixtures_simd_matches_portable() {
 
 #[test]
 fn parallel_ndjson_rfc7464_concat_determinism_and_limit() {
-    use stury::formats::json::{Framing, PrefilterMode, StreamOptions, validate_stream_with_tier};
+    use stury::formats::json::{Framing, PrefilterMode, StreamOptions, validate_stream};
     use stury::host::{
         AtomicCancelToken, Executor, InlineExecutor, NeverCancel, ThreadPoolExecutor,
     };
@@ -459,11 +463,17 @@ fn parallel_ndjson_rfc7464_concat_determinism_and_limit() {
                         chunk_size: cs,
                         ..StreamOptions::default()
                     };
-                    let st =
-                        validate_stream_with_tier(data, framing, opts, tier, exec, &NeverCancel)
-                            .unwrap_or_else(|e| {
-                                panic!("{framing:?} {tier:?} cs={cs} failed: {e:?}")
-                            });
+                    let st = validate_stream(
+                        data,
+                        framing,
+                        stury::formats::json::StreamOptions {
+                            parse: (opts).parse.with_tier(tier),
+                            ..(opts)
+                        },
+                        exec,
+                        &NeverCancel,
+                    )
+                    .unwrap_or_else(|e| panic!("{framing:?} {tier:?} cs={cs} failed: {e:?}"));
                     assert_eq!(st.emitted, 200);
                 }
             }
@@ -487,14 +497,21 @@ fn parallel_ndjson_rfc7464_concat_determinism_and_limit() {
     for &cs in &[1usize, 13, 64, 256, 4096] {
         for &exec in &execs {
             // Without limit: MUST deterministically report the FIRST error (`i == 40`), never `i == 90`.
-            let err = validate_stream_with_tier(
+            let err = validate_stream(
                 &err_ndjson,
                 Framing::Ndjson,
-                StreamOptions {
-                    chunk_size: cs,
-                    ..StreamOptions::default()
+                stury::formats::json::StreamOptions {
+                    parse: (StreamOptions {
+                        chunk_size: cs,
+                        ..StreamOptions::default()
+                    })
+                    .parse
+                    .with_tier(stury::kern::detect_tier()),
+                    ..(StreamOptions {
+                        chunk_size: cs,
+                        ..StreamOptions::default()
+                    })
                 },
-                stury::kern::detect_tier(),
                 exec,
                 &NeverCancel,
             )
@@ -504,15 +521,23 @@ fn parallel_ndjson_rfc7464_concat_determinism_and_limit() {
 
             // With limit == 40 (exact boundary right before the first error, possibly mid-chunk):
             // MUST succeed with exact count 40 and discard the trailing error at record 40!
-            let st = validate_stream_with_tier(
+            let st = validate_stream(
                 &err_ndjson,
                 Framing::Ndjson,
-                StreamOptions {
-                    chunk_size: cs,
-                    limit: Some(40),
-                    ..StreamOptions::default()
+                stury::formats::json::StreamOptions {
+                    parse: (StreamOptions {
+                        chunk_size: cs,
+                        limit: Some(40),
+                        ..StreamOptions::default()
+                    })
+                    .parse
+                    .with_tier(stury::kern::detect_tier()),
+                    ..(StreamOptions {
+                        chunk_size: cs,
+                        limit: Some(40),
+                        ..StreamOptions::default()
+                    })
                 },
-                stury::kern::detect_tier(),
                 exec,
                 &NeverCancel,
             )
@@ -520,15 +545,23 @@ fn parallel_ndjson_rfc7464_concat_determinism_and_limit() {
             assert_eq!(st.emitted, 40);
 
             // With limit == 41: MUST fail at exact `first_err_off`.
-            let err41 = validate_stream_with_tier(
+            let err41 = validate_stream(
                 &err_ndjson,
                 Framing::Ndjson,
-                StreamOptions {
-                    chunk_size: cs,
-                    limit: Some(41),
-                    ..StreamOptions::default()
+                stury::formats::json::StreamOptions {
+                    parse: (StreamOptions {
+                        chunk_size: cs,
+                        limit: Some(41),
+                        ..StreamOptions::default()
+                    })
+                    .parse
+                    .with_tier(stury::kern::detect_tier()),
+                    ..(StreamOptions {
+                        chunk_size: cs,
+                        limit: Some(41),
+                        ..StreamOptions::default()
+                    })
                 },
-                stury::kern::detect_tier(),
                 exec,
                 &NeverCancel,
             )
@@ -541,17 +574,27 @@ fn parallel_ndjson_rfc7464_concat_determinism_and_limit() {
     //    and NEVER skips a line containing `\` (protecting `\uXXXX` / escaped matches).
     let prefilter_src =
         b"{\"bad\": NOT_JSON_NO_MATCH}\n{\"msg\":\"\\u0065rror\"}\n{\"msg\":\"error\"}\n";
-    let st = validate_stream_with_tier(
+    let st = validate_stream(
         prefilter_src,
         Framing::Ndjson,
-        StreamOptions {
-            chunk_size: 16,
-            prefilter: PrefilterMode::RelaxedSkip {
-                needles: &[b"error"],
-            },
-            ..StreamOptions::default()
+        stury::formats::json::StreamOptions {
+            parse: (StreamOptions {
+                chunk_size: 16,
+                prefilter: PrefilterMode::RelaxedSkip {
+                    needles: &[b"error"],
+                },
+                ..StreamOptions::default()
+            })
+            .parse
+            .with_tier(stury::kern::detect_tier()),
+            ..(StreamOptions {
+                chunk_size: 16,
+                prefilter: PrefilterMode::RelaxedSkip {
+                    needles: &[b"error"],
+                },
+                ..StreamOptions::default()
+            })
         },
-        stury::kern::detect_tier(),
         &pool4,
         &NeverCancel,
     )
@@ -562,14 +605,21 @@ fn parallel_ndjson_rfc7464_concat_determinism_and_limit() {
     // 4. Cancellation stops parallel execution cleanly with `ParseErrorKind::Cancelled`.
     let cancel = AtomicCancelToken::new();
     cancel.cancel();
-    let err = validate_stream_with_tier(
+    let err = validate_stream(
         &ndjson,
         Framing::Ndjson,
-        StreamOptions {
-            chunk_size: 32,
-            ..StreamOptions::default()
+        stury::formats::json::StreamOptions {
+            parse: (StreamOptions {
+                chunk_size: 32,
+                ..StreamOptions::default()
+            })
+            .parse
+            .with_tier(stury::kern::detect_tier()),
+            ..(StreamOptions {
+                chunk_size: 32,
+                ..StreamOptions::default()
+            })
         },
-        stury::kern::detect_tier(),
         &pool4,
         &cancel,
     )
@@ -585,7 +635,7 @@ fn parallel_single_doc_parity_fixtures_jts_and_adversarial() {
     let active_tier = stury::kern::detect_tier();
 
     let assert_exact_parity = |src: &[u8], o: ParseOptions, cs: usize, tier: IsaTier| {
-        let ref_v = validate_with_options(src, o);
+        let ref_v = validate(src, o);
         let par_v = validate_parallel_with_tier_and_chunk(src, o, &pool4, &NeverCancel, tier, cs);
         assert_eq!(par_v, ref_v, "validate mismatch cs={cs} tier={tier:?}");
         if cs <= 4096 {
@@ -606,7 +656,7 @@ fn parallel_single_doc_parity_fixtures_jts_and_adversarial() {
             }
         }
 
-        let ref_b = build_with_options(src, o);
+        let ref_b = build(src, o);
         let par_b = build_parallel_with_tier_and_chunk(src, o, &pool4, &NeverCancel, tier, cs);
         match (ref_b, par_b) {
             (Ok(rt), Ok(pt)) => {
@@ -837,7 +887,11 @@ fn parallel_single_doc_parity_fixtures_jts_and_adversarial() {
                     128,
                 )
                 .is_ok(),
-                stury::formats::json::validate(&data).is_ok(),
+                stury::formats::json::validate(
+                    &data,
+                    stury::formats::json::ParseOptions::default()
+                )
+                .is_ok(),
                 "128B chunk parallel mismatch on {}",
                 p.display()
             );
@@ -846,7 +900,7 @@ fn parallel_single_doc_parity_fixtures_jts_and_adversarial() {
     }
     assert!(count >= 300, "expected full JSONTestSuite, saw {count}");
 
-    // 5. Real fixtures when sibling `stury` repo is present.
+    // 5. Real fixtures when bench/fixtures is present.
     let fixtures_dir = stury_root().join("bench/fixtures");
     if fixtures_dir.is_dir() {
         for rel in [
@@ -865,7 +919,7 @@ fn parallel_single_doc_parity_fixtures_jts_and_adversarial() {
         ] {
             let p = fixtures_dir.join(rel);
             if let Ok(data) = fs::read(&p) {
-                let ref_t = build(&data).unwrap();
+                let ref_t = build(&data, ParseOptions::default()).unwrap();
                 validate_parallel(&data, opts, &pool4, &NeverCancel).unwrap();
                 validate_parallel_with_tier_chunk_and_wave(
                     &data,
@@ -982,7 +1036,7 @@ fn skip_and_stop_every_node_parity() {
                 seen: 0,
                 events: Vec::new(),
             };
-            let ref_res = parse_with_tier(doc, &mut ref_sink, IsaTier::Portable, opts);
+            let ref_res = parse(doc, &mut ref_sink, (opts).with_tier(IsaTier::Portable));
             assert!(
                 ref_res.is_ok(),
                 "portable failed target={target}: {ref_res:?}"
@@ -995,7 +1049,7 @@ fn skip_and_stop_every_node_parity() {
                     seen: 0,
                     events: Vec::new(),
                 };
-                let res = parse_with_tier(doc, &mut sink, tier, opts);
+                let res = parse(doc, &mut sink, (opts).with_tier(tier));
                 assert_eq!(res, ref_res, "tier={tier:?} target={target}");
                 assert_eq!(
                     sink.events, ref_sink.events,
@@ -1042,14 +1096,26 @@ fn json5_conformance() {
         match ext {
             "json" | "json5" => {
                 valid_total += 1;
-                match stury::validate(&bytes, stury::FormatId::Json5) {
+                match stury::validate(
+                    &bytes,
+                    stury::FormatId::Json5,
+                    &stury::ReadOptions::default(),
+                    &stury::host::InlineExecutor,
+                    &stury::host::NeverCancel,
+                ) {
                     Ok(()) => valid_pass += 1,
                     Err(e) => failures.push(format!("VALID rejected: {rel}: {e}")),
                 }
             }
             "txt" | "js" => {
                 invalid_total += 1;
-                match stury::validate(&bytes, stury::FormatId::Json5) {
+                match stury::validate(
+                    &bytes,
+                    stury::FormatId::Json5,
+                    &stury::ReadOptions::default(),
+                    &stury::host::InlineExecutor,
+                    &stury::host::NeverCancel,
+                ) {
                     Err(_) => invalid_pass += 1,
                     Ok(()) => failures.push(format!("INVALID accepted: {rel}")),
                 }

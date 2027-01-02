@@ -41,6 +41,7 @@ pub fn project_xml_tape(
         ns: NsScopeStack::new(),
         pending_scopes: Vec::new(),
         text_buf: Vec::new(),
+        scratch_attrs: Vec::new(),
     };
     proj.emit_document(tree.root(), root_elem)?;
     let (tape, facts) = finalize_xml_tape(
@@ -71,6 +72,8 @@ struct ElemFrame<'a> {
     pending_cdata: Vec<FactSpan>,
 }
 
+type AttrItem<'a> = (NodeId, &'a [u8], Cow<'a, [u8]>);
+
 struct XmlProjector<'a> {
     tree: &'a CstTree,
     sink: TapeSink<'a>,
@@ -80,6 +83,7 @@ struct XmlProjector<'a> {
     ns: NsScopeStack,
     pending_scopes: Vec<(u32, u32, Vec<NsBinding>)>,
     text_buf: Vec<u8>,
+    scratch_attrs: Vec<AttrItem<'a>>,
 }
 
 impl<'a> XmlProjector<'a> {
@@ -392,7 +396,8 @@ impl<'a> XmlProjector<'a> {
             .and_then(|t| self.tree.token(t))
             .map_or(0, |t| u64::from(t.span.offset()));
 
-        let mut attr_items = Vec::new();
+        let mut attr_items = core::mem::take(&mut self.scratch_attrs);
+        attr_items.clear();
         for &c in self.tree.children_of(tag_nid) {
             if let Some(anid) = c.as_node().filter(|&n| self.tree.is_kind(n, SK::XML_ATTR)) {
                 let an = attr_name_bytes(self.tree, anid).ok_or(EE::InvalidTarget)?;
@@ -404,11 +409,21 @@ impl<'a> XmlProjector<'a> {
         if attr_items.is_empty() {
             self.ns.push_and_validate_tag_parsed(tag_name, &[])?;
         } else {
-            let refs: Vec<(&[u8], &[u8])> = attr_items
-                .iter()
-                .map(|(_, n, v)| (*n, v.as_ref()))
-                .collect();
-            self.ns.push_and_validate_tag_parsed(tag_name, &refs)?;
+            let mut stack_refs: [(&[u8], &[u8]); 8] = [(b"", b""); 8];
+            let mut heap_refs;
+            let refs: &[(&[u8], &[u8])] = if attr_items.len() <= stack_refs.len() {
+                for (slot, (_, n, v)) in stack_refs.iter_mut().zip(&attr_items) {
+                    *slot = (*n, v.as_ref());
+                }
+                &stack_refs[..attr_items.len()]
+            } else {
+                heap_refs = Vec::with_capacity(attr_items.len());
+                for (_, n, v) in &attr_items {
+                    heap_refs.push((*n, v.as_ref()));
+                }
+                &heap_refs
+            };
+            self.ns.push_and_validate_tag_parsed(tag_name, refs)?;
             for (_, an, decoded) in &attr_items {
                 if an.starts_with(b"xmlns")
                     && let Some(decl_pfx) = NamespaceTable::xmlns_prefix(an)
@@ -480,6 +495,8 @@ impl<'a> XmlProjector<'a> {
             self.sink
                 .set_node_meta(self.regs, v_idx, attr_ns_id, attr_h16);
         }
+        attr_items.clear();
+        self.scratch_attrs = attr_items;
 
         Ok(ElemFrame {
             elem_nid,

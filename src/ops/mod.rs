@@ -26,7 +26,6 @@ pub mod synth;
 /// Writes UTF-8 `s` as a double-quoted RFC 8259 JSON string into any [`crate::model::write::AsciiSink`]
 /// (`String` or `Vec<u8>`).
 #[inline]
-#[allow(dead_code)]
 pub(crate) fn push_json_str<S: crate::model::write::AsciiSink>(out: &mut S, s: &str) {
     crate::model::write::write_quoted_escaped_str_sink(s.as_bytes(), b'"', false, out);
 }
@@ -158,7 +157,10 @@ pub(crate) fn read_all_bounded(
         return Ok(sl.to_vec());
     }
     let len = usize::try_from(total).map_err(|_| ReadAllError::OutOfMemory)?;
-    let mut buf = alloc::vec![0u8; len];
+    let mut buf = alloc::vec::Vec::new();
+    buf.try_reserve_exact(len)
+        .map_err(|_| ReadAllError::OutOfMemory)?;
+    buf.resize(len, 0);
     if len > 0 {
         ra.read_exact_at(0, &mut buf).map_err(ReadAllError::Io)?;
     }
@@ -170,7 +172,8 @@ pub(crate) fn read_all_bounded(
 /// `sql` selects uppercase SQL `DESCRIBE`/`typeof` labels; `verbose_struct` appends `" fields"`
 /// inside `struct(...)` for `ops::inspect`.
 #[cfg(feature = "__columnar")]
-pub(crate) fn format_logical_type(
+#[doc(hidden)]
+pub fn format_logical_type(
     ty: &crate::model::columnar::LogicalType,
     sql: bool,
     verbose_struct: bool,

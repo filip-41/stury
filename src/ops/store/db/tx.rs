@@ -5,13 +5,16 @@ use super::open::apply_catalog_edit;
 use super::*;
 
 const CONFLICT_RING_LEN: usize = 256;
-type ConflictSlot = (
-    CommitSeq,
-    Sbbf256,
-    Vec<Vec<u8>>,
-    Vec<TableId>,
-    (Vec<String>, Vec<String>),
-);
+const MAX_CONFLICT_KEYS_PER_SLOT: usize = 4096;
+
+struct ConflictSlot {
+    seq: CommitSeq,
+    filter: Sbbf256,
+    keys: Vec<Vec<u8>>,
+    overflow: bool,
+    ddl_tables: Vec<TableId>,
+    created_names: (Vec<String>, Vec<String>),
+}
 
 #[derive(Default)]
 pub(super) struct ConflictRing {
@@ -22,15 +25,34 @@ impl ConflictRing {
     fn record(
         &mut self,
         seq: CommitSeq,
-        keys: Vec<Vec<u8>>,
+        mut keys: Vec<Vec<u8>>,
         ddl_tables: Vec<TableId>,
         created_names: (Vec<String>, Vec<String>),
     ) {
-        let mut filter = Sbbf256::with_ndv(keys.len().max(1));
-        for k in &keys {
-            filter.insert_hash(xxh64_seed0(k));
-        }
-        let e = (seq, filter, keys, ddl_tables, created_names);
+        keys.sort_unstable();
+        keys.dedup();
+        let overflow = keys.len() > MAX_CONFLICT_KEYS_PER_SLOT;
+        let filter = if overflow {
+            keys.clear();
+            Sbbf256::with_ndv(1, crate::model::columnar::SbbfMode::default())
+        } else {
+            let mut f = Sbbf256::with_ndv(
+                keys.len().max(1),
+                crate::model::columnar::SbbfMode::default(),
+            );
+            for k in &keys {
+                f.insert_hash(xxh64(k, 0));
+            }
+            f
+        };
+        let e = ConflictSlot {
+            seq,
+            filter,
+            keys,
+            overflow,
+            ddl_tables,
+            created_names,
+        };
         if self.slots.len() < CONFLICT_RING_LEN {
             self.slots.push(e);
         } else {
@@ -38,22 +60,35 @@ impl ConflictRing {
             self.head = (self.head + 1) % CONFLICT_RING_LEN;
         }
     }
+    /// Returns `Some(true)` on definite conflict, `Some(false)` when no conflict exists, or `None`
+    /// when a slot exceeded `MAX_CONFLICT_KEYS_PER_SLOT` and the caller must check B+Tree state.
     fn has_conflict(
         &self,
         snap: CommitSeq,
         keys: &BTreeSet<Vec<u8>>,
         tables: &BTreeSet<TableId>,
         created: (&BTreeSet<String>, &BTreeSet<String>),
-    ) -> bool {
-        self.slots.iter().any(|(seq, f, ks, dt, (ctn, cin))| {
-            *seq > snap
-                && (dt.iter().any(|t| tables.contains(t))
-                    || ctn.iter().any(|n| created.0.contains(n))
-                    || cin.iter().any(|n| created.1.contains(n))
-                    || keys
-                        .iter()
-                        .any(|k| f.contains_hash(xxh64_seed0(k)) && ks.iter().any(|ek| ek == k)))
-        })
+    ) -> Option<bool> {
+        let mut saw_overflow = false;
+        for slot in &self.slots {
+            if slot.seq <= snap {
+                continue;
+            }
+            if slot.ddl_tables.iter().any(|t| tables.contains(t))
+                || slot.created_names.0.iter().any(|n| created.0.contains(n))
+                || slot.created_names.1.iter().any(|n| created.1.contains(n))
+            {
+                return Some(true);
+            }
+            if slot.overflow {
+                saw_overflow = true;
+            } else if keys.iter().any(|k| {
+                slot.filter.contains_hash(xxh64(k, 0)) && slot.keys.binary_search(k).is_ok()
+            }) {
+                return Some(true);
+            }
+        }
+        if saw_overflow { None } else { Some(false) }
     }
 }
 
@@ -69,11 +104,13 @@ impl WriterState {
         if cur_pub <= snap {
             return Ok(false);
         }
-        if cur_pub - snap <= CONFLICT_RING_LEN as u64 {
-            return Ok(self
+        if cur_pub - snap <= CONFLICT_RING_LEN as u64
+            && let Some(hit) = self
                 .rt
                 .conflict_ring
-                .has_conflict(snap, keys, tables, created));
+                .has_conflict(snap, keys, tables, created)
+        {
+            return Ok(hit);
         }
         let changed = |born: CommitSeq, drop: Option<CommitSeq>| {
             born > snap || drop.is_some_and(|d| d > snap)
@@ -104,11 +141,11 @@ impl WriterState {
         let cache = self.btree.page_cache();
         for k in keys {
             if lookup_mvcc_layers(&self.rt.mem_layers, k, cur_pub)?.is_some_and(|(s, _)| s > snap)
-                || (self.roots.pages[1] != 0
-                    && seek_mvcc_cached(
+                || (self.roots.pages[PageDomain::Pk.root_index()] != 0
+                    && seek_mvcc_pk_cached(
                         cache.as_ref(),
-                        PageDomain::Pk,
-                        self.roots.root(1),
+                        None,
+                        self.roots.root(PageDomain::Pk.root_index()),
                         k,
                         cur_pub,
                     )?
@@ -368,7 +405,7 @@ impl TxOverlay {
             idx.rows.retain(|k, _| !k.starts_with(&pfx));
         });
         self.old_base.retain(|k, _| !k.starts_with(&pfx));
-        if !is_new {
+        if !env.eager && !is_new {
             self.write_touched_tables.insert(tid);
         }
         self.ddl_tables.insert(String::from(name), None);
@@ -411,7 +448,7 @@ impl TxOverlay {
             backfill_sec_index(&def, cur, Some(&mut tmp))?;
             self.sec.extend(tmp);
         }
-        if !is_new {
+        if !env.eager && !is_new {
             self.write_touched_tables.insert(tdef.table_id);
         }
         self.created_index_names.insert(String::from(name));
@@ -426,29 +463,78 @@ impl TxOverlay {
             .ok_or_else(|| TxError::Db(DbError::NotFound(String::from(name))))?;
         let pfx = def.index_id.to_be_bytes();
         self.sec.retain(|k, _| !k.starts_with(&pfx));
-        if !is_new {
+        if !env.eager && !is_new {
             self.write_touched_tables.insert(def.table_id);
         }
         self.push_ddl(OverlayOp::DropIndex(String::from(name)));
         Ok(())
     }
-    fn track_write(&mut self, tid: TableId, is_new: bool, uk: &[u8]) {
-        if !is_new {
+    #[inline]
+    fn track_write(&mut self, env: TxEnv<'_>, tid: TableId, is_new: bool, uk: &[u8]) {
+        if !env.eager && !is_new {
             self.write_touched_tables.insert(tid);
             self.write_conflict_keys.insert(uk.to_vec());
         }
     }
-    fn uniq_indexes_for(&self, env: TxEnv<'_>, table: &str) -> (Vec<IndexDef>, BTreeSet<IndexId>) {
+    fn uniq_indexes_for(
+        &self,
+        env: TxEnv<'_>,
+        tid: TableId,
+        table: &str,
+    ) -> (Vec<IndexDef>, BTreeSet<IndexId>) {
+        if !self.has_any_indexes(env) {
+            return (Vec::new(), BTreeSet::new());
+        }
         let (mut idxs, mut new_iids) = (Vec::new(), BTreeSet::new());
-        for (t, i, ni) in self.live_indexes(env) {
-            if t == table && i.kind == IndexKind::Unique {
-                if ni {
-                    new_iids.insert(i.index_id);
+        if !self.ddl_tables.contains_key(table) {
+            for i in vis(&env.view.indexes, env.seq) {
+                if i.table_id == tid && i.kind == IndexKind::Unique {
+                    idxs.push(i.clone());
                 }
-                idxs.push(i);
+            }
+        }
+        for op in &self.ddl_index_ops {
+            match op {
+                OverlayOp::CreateTable(d) if d.name == table => {
+                    idxs.clear();
+                    new_iids.clear();
+                }
+                OverlayOp::DropTable(n) if n == table => {
+                    idxs.clear();
+                    new_iids.clear();
+                }
+                OverlayOp::CreateIndex(t, d) if t == table && d.kind == IndexKind::Unique => {
+                    new_iids.insert(d.index_id);
+                    idxs.push(d.clone());
+                }
+                OverlayOp::DropIndex(n) => {
+                    if let Some(pos) = idxs.iter().position(|i| i.name == *n) {
+                        new_iids.remove(&idxs[pos].index_id);
+                        idxs.remove(pos);
+                    }
+                }
+                _ => {}
             }
         }
         (idxs, new_iids)
+    }
+    fn finish_row_op(
+        &mut self,
+        env: TxEnv<'_>,
+        (tid, is_new): (TableId, bool),
+        table: &str,
+        uk: Vec<u8>,
+        row: Vec<ScalarValue>,
+        is_put: bool,
+    ) {
+        self.track_write(env, tid, is_new, &uk);
+        let tname = self.intern_table_name(table);
+        let op = if is_put {
+            OverlayOp::Put(tname, uk, row)
+        } else {
+            OverlayOp::Delete(tname, uk, row)
+        };
+        self.ops.push(op);
     }
     fn update_unique_sec_with(
         &mut self,
@@ -506,26 +592,31 @@ impl TxOverlay {
         let mut uk = Vec::new();
         encode_pk_key_from_row(def.table_id, &def.pk_cols, &row, &mut uk)?;
         self.update_unique_sec_with(env, def, is_new, uniq, &uk, Some(&row))?;
-        self.track_write(def.table_id, is_new, &uk);
-        let tname = self.intern_table_name(&def.name);
-        self.ops.push(OverlayOp::Put(tname, uk, row));
+        self.finish_row_op(env, (def.table_id, is_new), &def.name, uk, row, true);
         Ok(())
     }
     fn put(&mut self, env: TxEnv<'_>, table: &str, row: Vec<ScalarValue>) -> Result<(), TxError> {
-        if !self.has_any_indexes(env) {
-            let (def, is_new) = self.resolve_table_ref_req(env, table)?;
-            validate_row_against_cols(&row, &def.columns)?;
-            let tid = def.table_id;
-            let mut uk = Vec::new();
-            encode_pk_key_from_row(tid, &def.pk_cols, &row, &mut uk)?;
-            self.track_write(tid, is_new, &uk);
-            let tname = self.intern_table_name(table);
-            self.ops.push(OverlayOp::Put(tname, uk, row));
-            return Ok(());
-        }
         let (def, is_new) = self.resolve_table_ref_req(env, table)?;
-        let (def, (idxs, new_iids)) = (def.clone(), self.uniq_indexes_for(env, &def.name));
-        self.put_with(env, &def, is_new, (&idxs, &new_iids), row)
+        validate_row_against_cols(&row, &def.columns)?;
+        let tid = def.table_id;
+        let mut uk = Vec::new();
+        encode_pk_key_from_row(tid, &def.pk_cols, &row, &mut uk)?;
+        if self.has_any_indexes(env) {
+            let (idxs, new_iids) = self.uniq_indexes_for(env, tid, table);
+            if !idxs.is_empty() {
+                let def = self.resolve_table_ref_req(env, table)?.0.clone();
+                self.update_unique_sec_with(
+                    env,
+                    &def,
+                    is_new,
+                    (&idxs, &new_iids),
+                    &uk,
+                    Some(&row),
+                )?;
+            }
+        }
+        self.finish_row_op(env, (tid, is_new), table, uk, row, true);
+        Ok(())
     }
     fn put_batch(
         &mut self,
@@ -534,14 +625,8 @@ impl TxOverlay {
         batch: &VectorBatch<'_>,
     ) -> Result<usize, TxError> {
         let (def, is_new) = self.resolve_table_ref_req(env, table)?;
-        let (def, (idxs, new_iids)) = (
-            def.clone(),
-            if self.has_any_indexes(env) {
-                self.uniq_indexes_for(env, &def.name)
-            } else {
-                (Vec::new(), BTreeSet::new())
-            },
-        );
+        let (def, (idxs, new_iids)) =
+            (def.clone(), self.uniq_indexes_for(env, def.table_id, table));
         let uniq = (idxs.as_slice(), &new_iids);
         let mut put_at = |r| self.put_with(env, &def, is_new, uniq, row_from_batch(batch, r));
         if let Some(sel) = &batch.sel {
@@ -571,15 +656,14 @@ impl TxOverlay {
     fn delete(&mut self, env: TxEnv<'_>, table: &str, pk: &[ScalarValue]) -> Result<(), TxError> {
         let (def, is_new, uk) = self.resolve_pk(env, table, pk)?;
         let tid = def.table_id;
-        let uniq = self
-            .has_any_indexes(env)
-            .then(|| (def.clone(), self.uniq_indexes_for(env, &def.name)));
-        if let Some((def, (idxs, new_iids))) = uniq {
-            self.update_unique_sec_with(env, &def, is_new, (&idxs, &new_iids), &uk, None)?;
+        if self.has_any_indexes(env) {
+            let (idxs, new_iids) = self.uniq_indexes_for(env, tid, table);
+            if !idxs.is_empty() {
+                let def = self.resolve_table_ref_req(env, table)?.0.clone();
+                self.update_unique_sec_with(env, &def, is_new, (&idxs, &new_iids), &uk, None)?;
+            }
         }
-        self.track_write(tid, is_new, &uk);
-        let tname = self.intern_table_name(table);
-        self.ops.push(OverlayOp::Delete(tname, uk, pk.to_vec()));
+        self.finish_row_op(env, (tid, is_new), table, uk, pk.to_vec(), false);
         Ok(())
     }
     fn get(
@@ -750,8 +834,6 @@ macro_rules! impl_tx_overlay_methods {
         }
         /// Aborts this transaction, discarding all uncommitted writes.
         pub fn abort(self) {}
-        /// Alias for [`Self::abort`].
-        pub fn rollback(self) {}
     };
 }
 
@@ -789,11 +871,6 @@ impl OptimisticTx {
     /// Returns the MVCC commit sequence pinned when this transaction began.
     #[must_use]
     pub const fn read_seq(&self) -> CommitSeq {
-        self.read_seq
-    }
-    /// Alias for [`Self::read_seq`].
-    #[must_use]
-    pub const fn snapshot_seq(&self) -> CommitSeq {
         self.read_seq
     }
     impl_tx_overlay_methods!(false);
@@ -1251,6 +1328,166 @@ impl DbEngine {
         Ok(new_seq)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn stage_ddl_op(
+        &self,
+        ws: &WriterState,
+        idx_cache: &IdxPageCache,
+        cur_pub: CommitSeq,
+        commit_seq: CommitSeq,
+        has_any_search_or_sec: bool,
+        op: OverlayOp,
+        st_cat: &mut CatalogState,
+        st_rows: &mut BTreeMap<Vec<u8>, Option<Vec<ScalarValue>>>,
+        st_sec: &mut BTreeMap<Vec<u8>, Vec<u8>>,
+        active_sec_cache: &mut BTreeMap<TableId, Vec<IndexDef>>,
+        active_search_cache: &mut BTreeMap<TableId, Vec<IndexDef>>,
+        created_search: &mut Vec<IndexDef>,
+        ddl_t: &mut Vec<TableId>,
+        cnames: &mut Vec<String>,
+        cidx_names: &mut Vec<String>,
+        edits: &mut Vec<VersionEdit>,
+        wal_enc: &mut WalBatchEncoder,
+        last_tid: &mut Option<(Arc<str>, TableId)>,
+    ) -> Result<(), TxError> {
+        match op {
+            OverlayOp::CreateTable(mut def) => {
+                ensure!(
+                    !st_cat.table_names.contains_key(&def.name),
+                    TxError::Db(DbError::AlreadyExists(def.name))
+                );
+                def.table_id = st_cat.next_table_id.max(1);
+                def.validate()?;
+                ddl_t.push(def.table_id);
+                cnames.push(def.name.clone());
+                wal_enc.create_table(&def)?;
+                let e = VersionEdit::CreateTable(def);
+                st_cat.apply_edit(e.clone())?;
+                edits.push(e);
+                *last_tid = None;
+            }
+            OverlayOp::DropTable(name) => {
+                let Some(&tid) = st_cat.table_names.get(&name) else {
+                    return Err(TxError::Db(DbError::NotFound(name)));
+                };
+                if has_any_search_or_sec {
+                    st_rows.retain(|k, _| !k.starts_with(&tid.to_be_bytes()));
+                }
+                active_sec_cache.remove(&tid);
+                active_search_cache.remove(&tid);
+                ddl_t.push(tid);
+                let e = VersionEdit::DropTable(tid, commit_seq);
+                st_cat.apply_edit(e.clone())?;
+                edits.push(e);
+                wal_enc.drop_table(tid)?;
+                *last_tid = None;
+            }
+            OverlayOp::CreateIndex(table_name, mut def) => {
+                let Some(&tid) = st_cat.table_names.get(&table_name) else {
+                    return Err(TxError::Db(DbError::NotFound(table_name)));
+                };
+                ensure!(
+                    !st_cat.index_names.contains_key(&def.name),
+                    TxError::Db(DbError::AlreadyExists(def.name))
+                );
+                def.table_id = tid;
+                def.index_id = st_cat.next_index_id.max(1);
+                let tdef = st_cat.tables.get(&tid).unwrap().clone();
+                def.validate(&tdef)?;
+                if matches!(def.kind, IndexKind::Unique | IndexKind::Secondary) {
+                    let base = if ws.catalog.tables.contains_key(&tid) {
+                        ws.ctx(self.vfs.as_ref(), idx_cache).collect_rows(
+                            ws.rt.mem_layers.iter().map(Arc::as_ref),
+                            &tdef,
+                            cur_pub,
+                            None,
+                            &NeverCancel,
+                        )?
+                    } else {
+                        Vec::new()
+                    };
+                    let cur = overlay_table_rows(
+                        tid,
+                        base,
+                        st_rows.iter().map(|(k, v)| (k, v.as_deref())),
+                    );
+                    backfill_sec_index(&def, cur, Some(st_sec))?;
+                }
+                if def.kind == IndexKind::Search {
+                    created_search.push(def.clone());
+                }
+                active_sec_cache.remove(&tid);
+                active_search_cache.remove(&tid);
+                ddl_t.push(tid);
+                cidx_names.push(def.name.clone());
+                wal_enc.create_index(&def)?;
+                let e = VersionEdit::CreateIndex(def);
+                st_cat.apply_edit(e.clone())?;
+                edits.push(e);
+            }
+            OverlayOp::DropIndex(name) => {
+                let Some(&iid) = st_cat.index_names.get(&name) else {
+                    return Err(TxError::Db(DbError::NotFound(name)));
+                };
+                let tid = st_cat.indexes.get(&iid).unwrap().table_id;
+                active_sec_cache.remove(&tid);
+                active_search_cache.remove(&tid);
+                retire_sidx_for_index(&ws.catalog, iid, commit_seq, edits);
+                ddl_t.push(tid);
+                st_cat.apply_edit(VersionEdit::DropIndex(iid))?;
+                edits.push(VersionEdit::DropIndex(iid));
+                wal_enc.drop_index(tid, iid)?;
+            }
+            OverlayOp::Put(..) | OverlayOp::Delete(..) => unreachable!(),
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn stage_search_deltas(
+        &self,
+        ws: &WriterState,
+        idx_cache: &IdxPageCache,
+        cat: &CatalogState,
+        created_search: &[IndexDef],
+        st_rows: &BTreeMap<Vec<u8>, Option<Vec<ScalarValue>>>,
+        active_search_cache: &mut BTreeMap<TableId, Vec<IndexDef>>,
+    ) -> Result<Option<BTreeMap<IndexId, Arc<MemSearchDelta>>>, DbError> {
+        let has_search = !ws.rt.mem_search.is_empty()
+            || !created_search.is_empty()
+            || cat.indexes.values().any(|i| i.kind == IndexKind::Search);
+        if !has_search {
+            return Ok(None);
+        }
+        let mut deltas = ws.rt.mem_search.clone();
+        deltas.retain(|id, _| cat.indexes.contains_key(id));
+        let rctx = ws.ctx(self.vfs.as_ref(), idx_cache);
+        for sd in created_search {
+            if cat.indexes.contains_key(&sd.index_id)
+                && let Some(td) = cat.tables.get(&sd.table_id)
+            {
+                populate_mem_search_from_layers(
+                    &mut deltas,
+                    sd,
+                    td,
+                    ws.rt.mem_layers.iter().map(Arc::as_ref),
+                    &rctx,
+                )?;
+            }
+        }
+        for (uk, row_opt) in st_rows {
+            if let Some(tid) = key_prefix_u32(uk) {
+                let sidxs = active_search_cache
+                    .entry(tid)
+                    .or_insert_with(|| active_indexes(&cat.indexes, tid, true));
+                if !sidxs.is_empty() {
+                    upsert_mem_search(&mut deltas, sidxs, uk, row_opt.as_deref());
+                }
+            }
+        }
+        Ok(Some(deltas))
+    }
+
     fn commit_locked(
         &self,
         ws: &mut WriterState,
@@ -1270,8 +1507,21 @@ impl DbEngine {
         let tx_id = self.next_tx_id.fetch_add(1, Ordering::AcqRel);
         let prev_vlog = ws.rt.active_vlog.as_ref().map(|v| (v.file_id(), v.len()));
         let mut created_vlogs = Vec::new();
+        let has_ddl = overlay.ops.iter().any(|op| {
+            matches!(
+                op,
+                OverlayOp::CreateTable(_)
+                    | OverlayOp::DropTable(_)
+                    | OverlayOp::CreateIndex(..)
+                    | OverlayOp::DropIndex(_)
+            )
+        });
+        let has_create_index = overlay
+            .ops
+            .iter()
+            .any(|op| matches!(op, OverlayOp::CreateIndex(..)));
         let (mut st_cat, mut st_rows, mut st_sec) = (
-            ws.catalog.clone(),
+            has_ddl.then(|| ws.catalog.clone()),
             BTreeMap::<Vec<u8>, Option<Vec<ScalarValue>>>::new(),
             BTreeMap::<Vec<u8>, Vec<u8>>::new(),
         );
@@ -1297,190 +1547,157 @@ impl DbEngine {
         let mut old_base = overlay.old_base;
         let idx_cache = ws.btree.page_cache();
         let mut active_sec_cache = BTreeMap::<TableId, Vec<IndexDef>>::new();
+        let mut active_search_cache = BTreeMap::<TableId, Vec<IndexDef>>::new();
         let mut created_search = Vec::new();
         let mut staged_mem_search = None::<BTreeMap<IndexId, Arc<MemSearchDelta>>>;
-        let need_st_rows = !ws.catalog.indexes.is_empty()
-            || !ws.rt.mem_search.is_empty()
-            || overlay
-                .ops
-                .iter()
-                .any(|op| matches!(op, OverlayOp::CreateIndex(..)));
+        let may_need_st_rows =
+            has_create_index || !ws.catalog.indexes.is_empty() || !ws.rt.mem_search.is_empty();
         let track_vdead = !ws.catalog.vlogs.is_empty();
         let mut touched_vkeys = BTreeSet::<Vec<u8>>::new();
         let mut last_tid: Option<(Arc<str>, TableId)> = None;
+        let mut row_scratch = Vec::<u8>::new();
 
         let stage_res: Result<(), TxError> = (|| {
             for op in overlay.ops {
                 let is_put = matches!(op, OverlayOp::Put(..));
                 match op {
-                    OverlayOp::CreateTable(mut def) => {
-                        ensure!(
-                            !st_cat.table_names.contains_key(&def.name),
-                            TxError::Db(DbError::AlreadyExists(def.name))
-                        );
-                        def.table_id = st_cat.next_table_id.max(1);
-                        def.validate()?;
-                        ddl_t.push(def.table_id);
-                        cnames.push(def.name.clone());
-                        wal_enc.create_table(&def)?;
-                        let e = VersionEdit::CreateTable(def);
-                        st_cat.apply_edit(e.clone())?;
-                        edits.push(e);
-                        last_tid = None;
-                    }
-                    OverlayOp::DropTable(name) => {
-                        let Some(&tid) = st_cat.table_names.get(&name) else {
-                            return Err(TxError::Db(DbError::NotFound(name)));
-                        };
-                        if need_st_rows {
-                            st_rows.retain(|k, _| !k.starts_with(&tid.to_be_bytes()));
-                        }
-                        active_sec_cache.remove(&tid);
-                        ddl_t.push(tid);
-                        let e = VersionEdit::DropTable(tid, commit_seq);
-                        st_cat.apply_edit(e.clone())?;
-                        edits.push(e);
-                        wal_enc.drop_table(tid)?;
-                        last_tid = None;
-                    }
-                    OverlayOp::CreateIndex(table_name, mut def) => {
-                        let Some(&tid) = st_cat.table_names.get(&table_name) else {
-                            return Err(TxError::Db(DbError::NotFound(table_name)));
-                        };
-                        ensure!(
-                            !st_cat.index_names.contains_key(&def.name),
-                            TxError::Db(DbError::AlreadyExists(def.name))
-                        );
-                        def.table_id = tid;
-                        def.index_id = st_cat.next_index_id.max(1);
-                        let tdef = st_cat.tables.get(&tid).unwrap().clone();
-                        def.validate(&tdef)?;
-                        if matches!(def.kind, IndexKind::Unique | IndexKind::Secondary) {
-                            let base = if ws.catalog.tables.contains_key(&tid) {
-                                ws.ctx(self.vfs.as_ref(), idx_cache.as_ref()).collect_rows(
-                                    ws.rt.mem_layers.iter().map(Arc::as_ref),
-                                    &tdef,
-                                    cur_pub,
-                                    None,
-                                    &NeverCancel,
-                                )?
-                            } else {
-                                Vec::new()
-                            };
-                            let cur = overlay_table_rows(
-                                tid,
-                                base,
-                                st_rows.iter().map(|(k, v)| (k, v.as_deref())),
-                            );
-                            backfill_sec_index(&def, cur, Some(&mut st_sec))?;
-                        }
-                        if def.kind == IndexKind::Search {
-                            created_search.push(def.clone());
-                        }
-                        active_sec_cache.remove(&tid);
-                        ddl_t.push(tid);
-                        cidx_names.push(def.name.clone());
-                        wal_enc.create_index(&def)?;
-                        let e = VersionEdit::CreateIndex(def);
-                        st_cat.apply_edit(e.clone())?;
-                        edits.push(e);
-                    }
-                    OverlayOp::DropIndex(name) => {
-                        let Some(&iid) = st_cat.index_names.get(&name) else {
-                            return Err(TxError::Db(DbError::NotFound(name)));
-                        };
-                        let tid = st_cat.indexes.get(&iid).unwrap().table_id;
-                        active_sec_cache.remove(&tid);
-                        retire_sidx_for_index(&ws.catalog, iid, commit_seq, &mut edits);
-                        ddl_t.push(tid);
-                        st_cat.apply_edit(VersionEdit::DropIndex(iid))?;
-                        edits.push(VersionEdit::DropIndex(iid));
-                        wal_enc.drop_index(tid, iid)?;
+                    OverlayOp::CreateTable(_)
+                    | OverlayOp::DropTable(_)
+                    | OverlayOp::CreateIndex(..)
+                    | OverlayOp::DropIndex(_) => {
+                        self.stage_ddl_op(
+                            ws,
+                            idx_cache.as_ref(),
+                            cur_pub,
+                            commit_seq,
+                            may_need_st_rows,
+                            op,
+                            st_cat.as_mut().unwrap(),
+                            &mut st_rows,
+                            &mut st_sec,
+                            &mut active_sec_cache,
+                            &mut active_search_cache,
+                            &mut created_search,
+                            &mut ddl_t,
+                            &mut cnames,
+                            &mut cidx_names,
+                            &mut edits,
+                            &mut wal_enc,
+                            &mut last_tid,
+                        )?;
                     }
                     OverlayOp::Put(table_name, mut user_key, row)
                     | OverlayOp::Delete(table_name, mut user_key, row) => {
-                        let tid = if let Some((ref cn, ctid)) = last_tid
-                            && cn.as_ref() == table_name.as_ref()
-                        {
-                            ctid
-                        } else {
-                            let Some(&t) = st_cat.table_names.get(table_name.as_ref()) else {
-                                return Err(TxError::Db(DbError::NotFound(String::from(
-                                    table_name.as_ref(),
-                                ))));
-                            };
-                            last_tid = Some((Arc::clone(&table_name), t));
-                            t
-                        };
-                        user_key[0..4].copy_from_slice(&tid.to_be_bytes());
-                        let mut known_absent_base = false;
-                        let first_touch = if need_st_rows {
-                            let rctx = ws.ctx(self.vfs.as_ref(), idx_cache.as_ref());
-                            let active_idxs = active_sec_cache
-                                .entry(tid)
-                                .or_insert_with(|| active_indexes(&st_cat.indexes, tid, false));
-                            let ft = !st_rows.contains_key(&user_key);
-                            if !active_idxs.is_empty() {
-                                let tdef = st_cat.tables.get(&tid).unwrap();
-                                let old_row = if let Some(o) = st_rows.get(&user_key) {
-                                    o.clone()
-                                } else if is_exclusive
-                                    && let Some(cached) = old_base.remove(&user_key)
-                                {
-                                    known_absent_base = cached.is_none();
-                                    cached
-                                } else if ws.catalog.tables.contains_key(&tid) {
-                                    let r = rctx.get_row(
-                                        &ws.rt.mem_layers,
-                                        &tdef.columns,
-                                        &user_key,
-                                        cur_pub,
-                                        None,
-                                    )?;
-                                    known_absent_base = r.is_none();
-                                    r
-                                } else {
-                                    known_absent_base = true;
-                                    None
+                        let (tid, known_absent_base, first_touch) = {
+                            let cat = st_cat.as_ref().unwrap_or(&ws.catalog);
+                            let tid = if let Some((ref cn, ctid)) = last_tid
+                                && cn.as_ref() == table_name.as_ref()
+                            {
+                                ctid
+                            } else {
+                                let Some(&t) = cat.table_names.get(table_name.as_ref()) else {
+                                    return Err(TxError::Db(DbError::NotFound(String::from(
+                                        table_name.as_ref(),
+                                    ))));
                                 };
-                                apply_sec_row_delta(
-                                    active_idxs,
-                                    &user_key,
-                                    old_row.as_deref(),
-                                    is_put.then_some(row.as_slice()),
-                                    &mut st_sec,
-                                    |idx, k, cur_sec| {
-                                        if is_exclusive {
-                                            return Ok(());
-                                        }
-                                        check_unique_owner(idx, k, &user_key, cur_sec, || {
-                                            if ws.catalog.indexes.contains_key(&idx.index_id) {
-                                                rctx.resolve_sec_unique(
-                                                    &ws.rt.mem_sec_layers,
+                                last_tid = Some((Arc::clone(&table_name), t));
+                                t
+                            };
+                            user_key[0..4].copy_from_slice(&tid.to_be_bytes());
+                            let mut known_absent_base = false;
+                            let first_touch = if may_need_st_rows {
+                                let active_idxs = active_sec_cache
+                                    .entry(tid)
+                                    .or_insert_with(|| active_indexes(&cat.indexes, tid, false));
+                                let active_sidxs = active_search_cache
+                                    .entry(tid)
+                                    .or_insert_with(|| active_indexes(&cat.indexes, tid, true));
+                                if has_create_index
+                                    || !active_idxs.is_empty()
+                                    || !active_sidxs.is_empty()
+                                {
+                                    let rctx = ws.ctx(self.vfs.as_ref(), idx_cache.as_ref());
+                                    let ft = !st_rows.contains_key(&user_key);
+                                    if !active_idxs.is_empty() {
+                                        let tdef = cat.tables.get(&tid).unwrap();
+                                        let old_row = if let Some(o) = st_rows.get(&user_key) {
+                                            o.clone()
+                                        } else if is_exclusive
+                                            && let Some(cached) = old_base.remove(&user_key)
+                                        {
+                                            known_absent_base = cached.is_none();
+                                            cached
+                                        } else if ws.catalog.tables.contains_key(&tid) {
+                                            let r = rctx.get_row(
+                                                &ws.rt.mem_layers,
+                                                &tdef.columns,
+                                                &user_key,
+                                                cur_pub,
+                                                None,
+                                            )?;
+                                            known_absent_base = r.is_none();
+                                            r
+                                        } else {
+                                            known_absent_base = true;
+                                            None
+                                        };
+                                        apply_sec_row_delta(
+                                            active_idxs,
+                                            &user_key,
+                                            old_row.as_deref(),
+                                            is_put.then_some(row.as_slice()),
+                                            &mut st_sec,
+                                            |idx, k, cur_sec| {
+                                                if is_exclusive {
+                                                    return Ok(());
+                                                }
+                                                check_unique_owner(
+                                                    idx,
                                                     k,
-                                                    cur_pub,
+                                                    &user_key,
+                                                    cur_sec,
+                                                    || {
+                                                        if ws
+                                                            .catalog
+                                                            .indexes
+                                                            .contains_key(&idx.index_id)
+                                                        {
+                                                            rctx.resolve_sec_unique(
+                                                                &ws.rt.mem_sec_layers,
+                                                                k,
+                                                                cur_pub,
+                                                            )
+                                                        } else {
+                                                            Ok(None)
+                                                        }
+                                                    },
                                                 )
-                                            } else {
-                                                Ok(None)
-                                            }
-                                        })
-                                    },
-                                )?;
-                            }
-                            st_rows.insert(user_key.clone(), is_put.then_some(row.clone()));
-                            ft
-                        } else if track_vdead {
-                            touched_vkeys.insert(user_key.clone())
-                        } else {
-                            false
+                                            },
+                                        )?;
+                                    }
+                                    st_rows.insert(user_key.clone(), is_put.then_some(row.clone()));
+                                    ft
+                                } else if track_vdead {
+                                    !st_rows.contains_key(&user_key)
+                                        && touched_vkeys.insert(user_key.clone())
+                                } else {
+                                    false
+                                }
+                            } else if track_vdead {
+                                touched_vkeys.insert(user_key.clone())
+                            } else {
+                                false
+                            };
+                            (tid, known_absent_base, first_touch)
                         };
 
-                        let rbytes = is_put
-                            .then(|| {
-                                let mut rb = Vec::new();
-                                encode_row_payload(&row, &mut rb).map(|()| rb)
-                            })
-                            .transpose()?;
+                        let rlen = if is_put {
+                            row_scratch.clear();
+                            encode_row_payload(&row, &mut row_scratch)?;
+                            row_scratch.len()
+                        } else {
+                            0
+                        };
                         if track_vdead && first_touch && !known_absent_base {
                             let rctx = ws.ctx(self.vfs.as_ref(), idx_cache.as_ref());
                             let m = lookup_mvcc_layers(&ws.rt.mem_layers, &user_key, cur_pub)?;
@@ -1488,29 +1705,27 @@ impl DbEngine {
                                 vdead.push((p.vlog_file_id, u64::from(p.stored_val_len) + 32));
                             }
                         }
-                        written_bytes = written_bytes
-                            .saturating_add(user_key.len() + rbytes.as_ref().map_or(0, Vec::len));
+                        written_bytes = written_bytes.saturating_add(user_key.len() + rlen);
                         let mk = mvcc_key(&user_key, commit_seq)?;
-                        let entry = match rbytes {
-                            Some(rb) if rb.len() >= self.opts.vlog_threshold_bytes => {
-                                self.ensure_active_vlog(ws, &mut edits, &mut created_vlogs)?;
-                                let vw = ws.rt.active_vlog.as_mut().unwrap();
-                                let ptr = self.guard_write(
-                                    vw.append_frame(commit_seq, &user_key, &rb, true),
-                                )?;
-                                wrote_vlog = true;
-                                vlog_tids.insert(tid);
-                                wal_enc.put_vlog_ptr(tid, &user_key, ptr)?;
-                                MemEntry::PutVLog(ptr)
-                            }
-                            Some(rb) => {
-                                wal_enc.put_inline(tid, &user_key, &rb)?;
-                                MemEntry::PutInline(rb)
-                            }
-                            None => {
-                                wal_enc.delete_key(tid, &user_key)?;
-                                MemEntry::Delete
-                            }
+                        let entry = if is_put && rlen >= self.opts.vlog_threshold_bytes {
+                            self.ensure_active_vlog(ws, &mut edits, &mut created_vlogs)?;
+                            let vw = ws.rt.active_vlog.as_mut().unwrap();
+                            let ptr = self.guard_write(vw.append_frame(
+                                commit_seq,
+                                &user_key,
+                                &row_scratch,
+                                true,
+                            ))?;
+                            wrote_vlog = true;
+                            vlog_tids.insert(tid);
+                            wal_enc.put_vlog_ptr(tid, &user_key, ptr)?;
+                            MemEntry::PutVLog(ptr)
+                        } else if is_put {
+                            wal_enc.put_inline(tid, &user_key, &row_scratch)?;
+                            MemEntry::PutInline(row_scratch.to_vec())
+                        } else {
+                            wal_enc.delete_key(tid, &user_key)?;
+                            MemEntry::Delete
                         };
                         wkeys.push(user_key);
                         let (mk_len, new_est) = (mk.len(), entry.est_bytes());
@@ -1537,36 +1752,14 @@ impl DbEngine {
                     }
                 }
             }
-            let has_search = !ws.rt.mem_search.is_empty()
-                || !created_search.is_empty()
-                || st_cat.indexes.values().any(|i| i.kind == IndexKind::Search);
-            if has_search {
-                let mut deltas = ws.rt.mem_search.clone();
-                deltas.retain(|id, _| st_cat.indexes.contains_key(id));
-                let rctx = ws.ctx(self.vfs.as_ref(), idx_cache.as_ref());
-                for sd in &created_search {
-                    if st_cat.indexes.contains_key(&sd.index_id)
-                        && let Some(td) = st_cat.tables.get(&sd.table_id)
-                    {
-                        populate_mem_search_from_layers(
-                            &mut deltas,
-                            sd,
-                            td,
-                            ws.rt.mem_layers.iter().map(Arc::as_ref),
-                            &rctx,
-                        )?;
-                    }
-                }
-                for (uk, row_opt) in &st_rows {
-                    if let Some(tid) = key_prefix_u32(uk) {
-                        let sidxs = active_indexes(&st_cat.indexes, tid, true);
-                        if !sidxs.is_empty() {
-                            upsert_mem_search(&mut deltas, &sidxs, uk, row_opt.as_deref());
-                        }
-                    }
-                }
-                staged_mem_search = Some(deltas);
-            }
+            staged_mem_search = self.stage_search_deltas(
+                ws,
+                idx_cache.as_ref(),
+                st_cat.as_ref().unwrap_or(&ws.catalog),
+                &created_search,
+                &st_rows,
+                &mut active_search_cache,
+            )?;
             Ok(())
         })();
         if let Err(e) = stage_res {

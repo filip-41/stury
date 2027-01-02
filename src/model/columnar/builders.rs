@@ -339,7 +339,7 @@ impl StringViewPacker {
         Ok(())
     }
 
-    #[inline(never)]
+    #[inline]
     fn push_long_encoded(
         &mut self,
         needed: usize,
@@ -426,7 +426,7 @@ impl StringViewPacker {
 }
 
 /// Fixed-width primitive column builder with fallible reservation, [`BudgetLease`], and elidable validity.
-#[allow(dead_code)]
+#[cfg(any(feature = "fmt-sheet", feature = "fmt-avro", feature = "fmt-markdown"))]
 pub(crate) struct PrimColBuilder<T: Default> {
     vals: Vec<T>,
     val: ValidityBitmap,
@@ -434,7 +434,7 @@ pub(crate) struct PrimColBuilder<T: Default> {
     lease: BudgetLease,
 }
 
-#[allow(dead_code)]
+#[cfg(any(feature = "fmt-sheet", feature = "fmt-avro", feature = "fmt-markdown"))]
 impl<T: Default> PrimColBuilder<T> {
     #[inline]
     pub(crate) fn new(

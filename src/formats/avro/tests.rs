@@ -431,7 +431,7 @@ fn multi_batch_streaming_over_2048_rows_and_projection() {
     let mut sr = AvroStreamReader::try_new(ocf.as_slice(), AvroReadOptions::default()).unwrap();
     let mut got = 0usize;
     let mut batches = 0usize;
-    while let Some(b) = sr.next_batch().unwrap() {
+    while let Some(b) = sr.next_batch(&crate::host::NeverCancel).unwrap() {
         assert_eq!(b.columns[0].logical_type, LogicalType::Int64);
         assert_eq!(b.columns[1].logical_type, LogicalType::Utf8);
         for r in 0..b.len() {

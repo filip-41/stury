@@ -1,6 +1,7 @@
 //! Five-phase CSV/TSV schema and dialect sniffer.
 
-use alloc::collections::BTreeSet;
+use alloc::borrow::Cow;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
@@ -36,14 +37,14 @@ fn find_row0_end_parity(bytes: &[u8], in_quote: &mut bool, quote: u8) -> Option<
 }
 
 #[derive(Debug, Clone)]
-struct SampleField {
-    bytes: Vec<u8>,
+struct SampleField<'a> {
+    bytes: Cow<'a, [u8]>,
     offset: usize,
 }
 
 #[derive(Debug, Clone)]
-struct SampleRow {
-    fields: Vec<SampleField>,
+struct SampleRow<'a> {
+    fields: Vec<SampleField<'a>>,
     next_offset: usize,
 }
 
@@ -124,13 +125,18 @@ impl InferredType {
     }
 }
 
-fn infer_column_types(rows: &[SampleRow], ncols: usize) -> Vec<InferredType> {
-    let mut types = vec![InferredType::Empty; ncols];
+fn refine_column_types(rows: &[SampleRow<'_>], types: &mut [InferredType]) {
+    let ncols = types.len();
     for row in rows {
         for (c, field) in row.fields.iter().enumerate().take(ncols) {
             types[c] = types[c].refine(&field.bytes);
         }
     }
+}
+
+fn infer_column_types(rows: &[SampleRow<'_>], ncols: usize) -> Vec<InferredType> {
+    let mut types = vec![InferredType::Empty; ncols];
+    refine_column_types(rows, &mut types);
     types
 }
 
@@ -221,8 +227,8 @@ fn detect_delimiter(sample: &[u8], is_full_file: bool, quote: u8, comment: Optio
 }
 
 #[allow(clippy::too_many_arguments)]
-fn extract_sample_rows(
-    src: &[u8],
+fn extract_sample_rows<'a>(
+    src: &'a [u8],
     start: usize,
     base_offset: usize,
     delim: u8,
@@ -231,7 +237,7 @@ fn extract_sample_rows(
     reject_errors: bool,
     is_eof: bool,
     max_rows: usize,
-) -> Result<Vec<SampleRow>, CsvError> {
+) -> Result<Vec<SampleRow<'a>>, CsvError> {
     let mut sample_limit = src.len().min(start.saturating_add(SNIFF_SAMPLE_BYTES));
     let (mut rows, mut pos) = (Vec::new(), start);
 
@@ -254,10 +260,10 @@ fn extract_sample_rows(
                 return Err(CsvError::Io(IoError::InvalidInput));
             }
             let field_start = i;
-            let mut buf = Vec::new();
-            let mut was_quoted = false;
-            if i < row_limit && src[i] == quote {
-                was_quoted = true;
+            let mut owned_buf: Option<Vec<u8>> = None;
+            let was_quoted = i < row_limit && src[i] == quote;
+            if was_quoted {
+                let mut buf = Vec::new();
                 i += 1;
                 let mut closed = false;
                 while i < row_limit {
@@ -279,6 +285,7 @@ fn extract_sample_rows(
                     unclosed_quote_at = Some(field_start);
                     break;
                 }
+                owned_buf = Some(buf);
             }
             let seg_start = i;
             while i < row_limit && src[i] != delim && src[i] != b'\n' {
@@ -299,10 +306,18 @@ fn extract_sample_rows(
                     });
                 }
             }
-            buf.extend_from_slice(&src[seg_start..seg_end]);
+            let bytes = match owned_buf {
+                Some(mut buf) => {
+                    if seg_end > seg_start {
+                        buf.extend_from_slice(&src[seg_start..seg_end]);
+                    }
+                    Cow::Owned(buf)
+                }
+                None => Cow::Borrowed(&src[seg_start..seg_end]),
+            };
 
             fields.push(SampleField {
-                bytes: buf,
+                bytes,
                 offset: base_offset.saturating_add(field_start),
             });
             if i < row_limit && src[i] == delim {
@@ -366,7 +381,7 @@ fn looks_like_header_name(bytes: &[u8]) -> bool {
             .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b' ' | b'.' | b'/'))
 }
 
-fn infer_has_header(rows: &[SampleRow]) -> bool {
+fn infer_has_header(rows: &[SampleRow<'_>]) -> bool {
     let Some((row0, data_rows)) = rows.split_first() else {
         return false;
     };
@@ -387,7 +402,7 @@ fn infer_has_header(rows: &[SampleRow]) -> bool {
     let mut seen = BTreeSet::new();
     row0.fields
         .iter()
-        .all(|f| looks_like_header_name(&f.bytes) && seen.insert(f.bytes.as_slice()))
+        .all(|f| looks_like_header_name(&f.bytes) && seen.insert(f.bytes.as_ref()))
 }
 
 /// Refines `types` using complete, arity-verified rows sampled from a secondary offset window
@@ -428,11 +443,7 @@ fn refine_types_from_window(
     if rows.is_empty() || !rows.iter().all(|r| r.fields.len() == ncols) {
         return;
     }
-    for row in &rows {
-        for (c, field) in row.fields.iter().enumerate().take(ncols) {
-            types[c] = types[c].refine(&field.bytes);
-        }
-    }
+    refine_column_types(&rows, types);
 }
 
 fn validate_opts_dialect(opts: &CsvOptions) -> Result<(), CsvError> {
@@ -561,7 +572,6 @@ fn sniff_csv_inner(
     is_eof: bool,
     extra_reader: Option<(&dyn ReadAt, u64, u64)>,
 ) -> Result<CsvSchema, CsvError> {
-    validate_opts_dialect(opts)?;
     let fallback_delim = if opts.quote == b',' { b'\t' } else { b',' };
     let empty_schema = |delimiter| CsvSchema {
         columns: Vec::new(),
@@ -677,9 +687,7 @@ fn sniff_csv_inner(
         }
     }
 
-    let mut seen_names: alloc::collections::BTreeSet<String> = alloc::collections::BTreeSet::new();
-    let mut next_suffix: alloc::collections::BTreeMap<String, usize> =
-        alloc::collections::BTreeMap::new();
+    let mut next_suffix: BTreeMap<String, usize> = BTreeMap::new();
     let columns = types
         .into_iter()
         .enumerate()
@@ -698,17 +706,20 @@ fn sniff_csv_inner(
             } else {
                 format!("column{idx}")
             };
-            let name = if seen_names.insert(base.clone()) {
-                base
-            } else {
-                let entry = next_suffix.entry(base.clone()).or_insert(1);
-                loop {
-                    let cand = format!("{base}_{}", *entry);
-                    *entry += 1;
-                    if seen_names.insert(cand.clone()) {
-                        break cand;
+            let name = if let Some(mut n) = next_suffix.get(&base).copied() {
+                let cand = loop {
+                    let c = format!("{base}_{n}");
+                    n += 1;
+                    if !next_suffix.contains_key(&c) {
+                        break c;
                     }
-                }
+                };
+                *next_suffix.get_mut(&base).unwrap() = n;
+                next_suffix.insert(cand.clone(), 1);
+                cand
+            } else {
+                next_suffix.insert(base.clone(), 1);
+                base
             };
             Ok(CsvColumn {
                 name,

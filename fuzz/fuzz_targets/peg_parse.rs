@@ -53,7 +53,7 @@ fuzz_target!(|data: &[u8]| {
 
     match mode % 4 {
         0 => {
-            if let Ok(prog) = peg::compile(pat_str) {
+            if let Ok(prog) = peg::compile(pat_str, &peg::PegCompileOptions::default()) {
                 let mut prog_nomemo = prog.clone();
                 prog_nomemo.memo_count = 0;
 
@@ -64,8 +64,13 @@ fuzz_target!(|data: &[u8]| {
                     let mut sc_nomemo = PegScratch::new();
 
                     let m_memo = eng_memo.matches(input_bytes, &mut sc_memo);
-                    let res_memo =
-                        eng_memo.parse_to_tape(input_bytes, false, &FUZZ_PEG_LIMITS, &mut sc_memo);
+                    let res_memo = eng_memo.parse_to_tape(
+                        input_bytes,
+                        None,
+                        false,
+                        &FUZZ_PEG_LIMITS,
+                        &mut sc_memo,
+                    );
                     match &res_memo {
                         Ok(pt) => {
                             assert!(
@@ -86,6 +91,7 @@ fuzz_target!(|data: &[u8]| {
                     // Memo=true vs Memo=false parity when both complete within step budget.
                     let res_nomemo = eng_nomemo.parse_to_tape(
                         input_bytes,
+                        None,
                         false,
                         &FUZZ_PEG_LIMITS,
                         &mut sc_nomemo,

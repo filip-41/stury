@@ -3,27 +3,19 @@
 
 use std::fs::OpenOptions;
 use std::io::Write;
-use std::process::{Child, Command, Stdio};
+#[cfg(unix)]
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use stury::model::columnar::ScalarValue;
 
 use crate::common::cli::{
-    cli_exit_cases, cli_ok, code_of, json_field, parse_json_scalar, stderr_str, stdout_str,
-    stury_bin as bin,
+    cli_exit_cases, cli_ok, code_of, json_field, parse_json_scalar, spawn_follow, stderr_str,
+    stdout_str,
 };
+#[cfg(unix)]
+use crate::common::cli::{send_signal, stury_bin as bin};
 use crate::common::mocks::TempDir;
-
-fn spawn_follow(args: &[&str]) -> Child {
-    Command::new(bin())
-        .args(args)
-        .env_remove("STURY_CONFIG")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap_or_else(|e| panic!("spawn stury {args:?}: {e}"))
-}
 
 #[test]
 fn every_piped_stdin_eof_flush_and_meta() {
@@ -211,12 +203,7 @@ fn sigterm_flushes_follow_window_and_exits_143() {
         f.flush().unwrap();
     }
     std::thread::sleep(Duration::from_millis(80));
-    let pid = child.id().to_string();
-    let kill_status = Command::new("kill")
-        .args(["-TERM", &pid])
-        .status()
-        .expect("send SIGTERM");
-    assert!(kill_status.success());
+    assert!(send_signal(child.id(), "TERM"), "send SIGTERM");
 
     let mut rest = String::new();
     std::io::Read::read_to_string(&mut stdout, &mut rest).unwrap();
@@ -246,12 +233,7 @@ fn repl_exits_143_on_sigterm() {
     stdout.read_line(&mut line).unwrap();
     assert_eq!(line.trim(), "1");
 
-    let pid = child.id().to_string();
-    let kill_status = Command::new("kill")
-        .args(["-TERM", &pid])
-        .status()
-        .expect("send SIGTERM");
-    assert!(kill_status.success());
+    assert!(send_signal(child.id(), "TERM"), "send SIGTERM");
     let status = child.wait().unwrap();
     assert_eq!(status.code(), Some(143));
 }

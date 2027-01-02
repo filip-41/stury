@@ -126,7 +126,7 @@ pub fn duckdb_bin() -> Option<PathBuf> {
     None
 }
 
-pub fn run_duckdb_csv(sql: &str, null_value: Option<&str>) -> String {
+fn run_duckdb_csv(sql: &str, null_value: Option<&str>) -> String {
     let bin = duckdb_bin().expect("duckdb binary must be present");
     let mut cmd = Command::new(bin);
     cmd.arg("-csv").arg("-noheader");
@@ -154,20 +154,31 @@ pub fn run_duckdb_null(sql: &str, null_value: &str) -> String {
 // Reference Odin `stury` Binary Oracle (`STURY_ODIN_BIN`)
 // ---------------------------------------------------------------------------
 
-pub fn run_ref_stury(args: &[&str], input: &[u8]) -> Option<Vec<u8>> {
+fn spawn_ref_stury(args: &[&str], input: &[u8]) -> Option<std::io::Result<std::process::Output>> {
     let bin = std::env::var_os("STURY_ODIN_BIN")?;
     if !Path::new(&bin).exists() {
         return None;
     }
-    let mut child = Command::new(&bin)
+    let mut child = match Command::new(&bin)
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("spawn reference stury");
-    child.stdin.as_mut().unwrap().write_all(input).unwrap();
-    let out = child.wait_with_output().unwrap();
+    {
+        Ok(c) => c,
+        Err(e) => return Some(Err(e)),
+    };
+    if let Some(mut stdin) = child.stdin.take()
+        && let Err(e) = stdin.write_all(input)
+    {
+        return Some(Err(e));
+    }
+    Some(child.wait_with_output())
+}
+
+pub fn run_ref_stury(args: &[&str], input: &[u8]) -> Option<Vec<u8>> {
+    let out = spawn_ref_stury(args, input)?.expect("spawn/run reference stury");
     assert!(
         out.status.success(),
         "reference stury {args:?} failed: {}",
@@ -177,21 +188,7 @@ pub fn run_ref_stury(args: &[&str], input: &[u8]) -> Option<Vec<u8>> {
 }
 
 pub fn run_ref_stury_json(fmt: &str, input: &str) -> Option<String> {
-    let bin = std::env::var_os("STURY_ODIN_BIN")?;
-    if !Path::new(&bin).exists() {
-        return None;
-    }
-    let mut child = Command::new(&bin)
-        .args(["--from", fmt, "-c"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .ok()?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(input.as_bytes()).ok()?;
-    }
-    let out = child.wait_with_output().ok()?;
+    let out = spawn_ref_stury(&["--from", fmt, "-c"], input.as_bytes())?.ok()?;
     if !out.status.success() {
         return None;
     }
@@ -213,12 +210,6 @@ fn slice_read_exact_at(data: &[u8], offset: u64, buf: &mut [u8]) -> Result<(), I
 /// Non-slice `ReadAt` wrapper (`as_slice() == None`) forcing chunked/streaming reads.
 pub struct NonSliceReadAt(pub Vec<u8>);
 
-impl NonSliceReadAt {
-    pub fn from_slice(data: &[u8]) -> Self {
-        Self(data.to_vec())
-    }
-}
-
 impl ReadAt for NonSliceReadAt {
     fn len(&self) -> u64 {
         self.0.len() as u64
@@ -231,12 +222,6 @@ impl ReadAt for NonSliceReadAt {
 
 /// Slice-backed `ReadAt` wrapper (`as_slice() == Some(...)`).
 pub struct SliceReadAt(pub Arc<[u8]>);
-
-impl SliceReadAt {
-    pub fn from_slice(data: &[u8]) -> Self {
-        Self(Arc::from(data))
-    }
-}
 
 impl ReadAt for SliceReadAt {
     fn len(&self) -> u64 {

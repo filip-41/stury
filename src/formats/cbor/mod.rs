@@ -16,15 +16,11 @@ use crate::model::binary_codec::impl_binary_error;
 use crate::model::facts::TreeFacts;
 use crate::model::{ParseError, TreeTape};
 
-pub use decode::{
-    parse, parse_stream, parse_stream_each, parse_stream_each_with_options,
-    parse_stream_with_options, parse_with_options, validate, validate_stream,
-    validate_stream_with_options, validate_with_options,
-};
+pub use decode::{parse, parse_stream, parse_stream_each, validate, validate_stream};
 #[doc(hidden)]
 pub use transcode::CborEncodeSink;
 pub use transcode::{cbor_to_ndjson_parallel, cbor_to_ndjson_stream};
-pub use write::{CborWriteOptions, CborWriter, to_bytes, to_bytes_with_options};
+pub use write::{CborWriteOptions, CborWriter, to_bytes};
 
 /// Default maximum container nesting depth for CBOR decoding.
 const DEFAULT_MAX_DEPTH: usize = 256;
@@ -230,12 +226,6 @@ pub fn encode_cbor_float_deterministic(val: f64, out: &mut Vec<u8>) {
     }
 }
 
-/// Parses a strict RFC 3339 / RFC 8949 §3.4.1 date-time string into `(ticks, unit_code, tz_id)`.
-#[inline]
-pub(crate) fn parse_rfc3339_timestamp64(b: &[u8]) -> Option<(i64, u32, u16)> {
-    crate::model::datetime::parse_rfc3339_timestamp64(b)
-}
-
 /// Formats an unsigned big-endian byte slice (optionally negated as `-1 - mag` for CBOR Tag 3).
 pub(crate) fn format_be_bignum_decimal(mag: &[u8], neg: bool, out: &mut Vec<u8>) {
     let s = strip_leading_zeros(mag);
@@ -267,7 +257,13 @@ pub(crate) fn format_be_bignum_decimal(mag: &[u8], neg: bool, out: &mut Vec<u8>)
     if let Some((&first, rest)) = limbs.split_first() {
         crate::model::write::write_u64_bytes(u64::from(first), out);
         for &l in rest {
-            out.extend_from_slice(alloc::format!("{l:09}").as_bytes());
+            let mut dbuf = [b'0'; 9];
+            let mut v = l;
+            for p in (0..9).rev() {
+                dbuf[p] = b'0' + (v % 10) as u8;
+                v /= 10;
+            }
+            out.extend_from_slice(&dbuf);
         }
     }
 }

@@ -665,26 +665,30 @@ fn highlight_md_inline(s: &str, out: &mut String) {
 
 fn highlight_markdown(text: &str, out: &mut String) {
     let mut fence: Option<(u8, usize)> = None;
-    let mut fm_delim: Option<&'static str> = None;
+    let mut fm: Option<(&'static str, usize)> = None;
+    let mut pos = 0usize;
     for (idx, seg) in text.split_inclusive('\n').enumerate() {
+        let line_start = pos;
+        pos += seg.len();
         let (line, nl) = seg.strip_suffix('\n').map_or((seg, ""), |l| (l, "\n"));
         let body = line.trim_end_matches('\r');
         if idx == 0 && matches!(body, "---" | "+++") {
-            fm_delim = Some(if body == "---" { "---" } else { "+++" });
+            fm = Some((if body == "---" { "---" } else { "+++" }, pos));
             let _ = write!(out, "\x1b[2m{line}\x1b[0m{nl}");
             continue;
         }
-        if let Some(delim) = fm_delim {
+        if let Some((delim, fm_start)) = fm {
             if body == delim || (delim == "---" && body == "...") {
-                let _ = write!(out, "\x1b[2m{line}\x1b[0m{nl}");
-                fm_delim = None;
-            } else {
                 let fmt = if delim == "---" {
                     FormatId::Yaml
                 } else {
                     FormatId::Toml
                 };
-                highlight_kv_lines(seg, fmt, out);
+                if fm_start < line_start {
+                    highlight_kv_lines(&text[fm_start..line_start], fmt, out);
+                }
+                let _ = write!(out, "\x1b[2m{line}\x1b[0m{nl}");
+                fm = None;
             }
             continue;
         }
@@ -743,6 +747,16 @@ fn highlight_markdown(text: &str, out: &mut String) {
             }
         }
         out.push_str(nl);
+    }
+    if let Some((delim, fm_start)) = fm
+        && fm_start < text.len()
+    {
+        let fmt = if delim == "---" {
+            FormatId::Yaml
+        } else {
+            FormatId::Toml
+        };
+        highlight_kv_lines(&text[fm_start..], fmt, out);
     }
 }
 
@@ -836,5 +850,32 @@ mod tests {
         assert!(hmd.contains("\x1b[1;34m# Heading\x1b[0m"));
         assert!(hmd.contains("\x1b[32m`code`\x1b[0m"));
         assert!(hmd.contains("\x1b[32mlet x = 1;\x1b[0m"));
+    }
+
+    #[test]
+    fn highlight_markdown_preserves_multiline_frontmatter_state() {
+        let md_yaml = "---\ndesc: |-\n  key: value\n  # not a comment\ntitle: ok\n---\nbody\n";
+        let hi_yaml =
+            String::from_utf8(highlight_bytes(FormatId::Markdown, md_yaml.as_bytes()).unwrap())
+                .unwrap();
+        assert_eq!(strip_ansi(&hi_yaml), md_yaml);
+        assert!(
+            hi_yaml.contains("\x1b[32m  key: value\x1b[0m"),
+            "{hi_yaml:?}"
+        );
+        assert!(
+            hi_yaml.contains("\x1b[32m  # not a comment\x1b[0m"),
+            "{hi_yaml:?}"
+        );
+
+        let md_toml = "+++\nbio = \"\"\"\nk = 1 # inside\n\"\"\"\nname = \"a\"\n+++\nbody\n";
+        let hi_toml =
+            String::from_utf8(highlight_bytes(FormatId::Markdown, md_toml.as_bytes()).unwrap())
+                .unwrap();
+        assert_eq!(strip_ansi(&hi_toml), md_toml);
+        assert!(
+            hi_toml.contains("\x1b[32mk = 1 # inside\x1b[0m"),
+            "{hi_toml:?}"
+        );
     }
 }

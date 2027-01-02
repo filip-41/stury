@@ -106,6 +106,29 @@ impl Default for XmlWriteOptions {
     }
 }
 
+impl From<WriteOptions> for XmlWriteOptions {
+    #[inline]
+    fn from(base: WriteOptions) -> Self {
+        Self {
+            base,
+            ..Self::default()
+        }
+    }
+}
+
+impl XmlWriteOptions {
+    /// Builds batch-writer options using `"rows"` as the default root element tag.
+    #[inline]
+    #[must_use]
+    pub fn for_batch(base: WriteOptions) -> Self {
+        Self {
+            base,
+            root_tag: String::from("rows"),
+            ..Self::default()
+        }
+    }
+}
+
 fn validate_xml_opts(opts: &XmlWriteOptions) -> Result<(), WriteError> {
     validate_indent(&opts.base)?;
     if !is_valid_ncname(&opts.root_tag) || !is_valid_ncname(&opts.row_tag) {
@@ -324,69 +347,22 @@ impl<'a, 'b> XmlSink<'a, 'b> {
     fn push_doctype(&mut self, raw: &[u8]) -> Result<(), WriteError> {
         let _ = Self::check_xml_str(raw, "XML DOCTYPE is not valid UTF-8")?;
         let bad = || WriteError::UnsupportedValue("invalid XML DOCTYPE");
-        let (has_hdr, body) = match raw.strip_prefix(b"<!DOCTYPE") {
-            Some(r) => (
-                true,
-                r.strip_suffix(b">")
-                    .filter(|s| s.first().is_some_and(u8::is_ascii_whitespace))
-                    .ok_or_else(bad)?,
-            ),
-            None => (false, raw),
-        };
-        let trimmed = body.trim_ascii();
-        let name_end = trimmed
-            .iter()
-            .position(|b| b.is_ascii_whitespace() || *b == b'[')
-            .unwrap_or(trimmed.len());
-        if name_end == 0 || check_xml_name(&trimmed[..name_end], true).is_err() {
-            return Err(bad());
-        }
-        let (rest, mut i, mut quote, mut in_sub, mut after_sub) =
-            (&trimmed[name_end..], 0usize, 0u8, false, false);
-        while i < rest.len() {
-            let b = rest[i];
-            if quote != 0 {
-                quote = if b == quote { 0 } else { quote };
-                i += 1;
-            } else if after_sub {
-                if !b.is_ascii_whitespace() {
-                    return Err(bad());
-                }
-                i += 1;
-            } else if in_sub {
-                if b.is_ascii_whitespace() {
-                    i += 1;
-                } else if b == b']' {
-                    (in_sub, after_sub, i) = (false, true, i + 1);
-                } else if rest[i..].starts_with(b"<!--") {
-                    i = super::cst::parse::scan_comment_end(rest, i).map_err(|_| bad())?;
-                } else if rest[i..].starts_with(b"<?") {
-                    i = super::cst::parse::scan_pi_span(rest, i)
-                        .map_err(|_| bad())?
-                        .1;
-                } else if super::cst::parse::is_safe_doctype_markup_decl(&rest[i..]) {
-                    i = super::cst::parse::scan_safe_doctype_markup_decl(rest, i)
-                        .map_err(|_| bad())?;
-                } else {
-                    return Err(bad());
-                }
-            } else {
-                match b {
-                    b'"' | b'\'' => quote = b,
-                    b'[' => in_sub = true,
-                    b'<' | b'>' | b']' => return Err(bad()),
-                    _ => {}
-                }
-                i += 1;
+        if raw.starts_with(b"<!DOCTYPE") {
+            let end = super::cst::parse::scan_doctype_decl(raw, 0).map_err(|_| bad())?;
+            if end != raw.len() {
+                return Err(bad());
             }
-        }
-        if quote != 0 || in_sub {
-            return Err(bad());
-        }
-        if has_hdr {
             self.push_bytes(raw)
         } else {
-            self.push_tag(b"<!DOCTYPE ", raw, b">")
+            let mut wrapped = Vec::with_capacity(11 + raw.len());
+            wrapped.extend_from_slice(b"<!DOCTYPE ");
+            wrapped.extend_from_slice(raw);
+            wrapped.push(b'>');
+            let end = super::cst::parse::scan_doctype_decl(&wrapped, 0).map_err(|_| bad())?;
+            if end != wrapped.len() {
+                return Err(bad());
+            }
+            self.push_bytes(&wrapped)
         }
     }
 
@@ -578,30 +554,16 @@ impl<'a, 'b, 'c, 'd> XmlTapeEmitter<'a, 'b, 'c, 'd> {
         let end = doc_idx
             .saturating_add(nodes[doc_idx].n() as usize)
             .min(nodes.len());
-        let single_root = if wrap_multi_root {
-            matches!(
-                self.tape.doc_element_roots(doc_idx),
-                DocElemRoots::Single(_)
-            )
-        } else {
-            let (mut scan, mut elem_count) = (doc_idx + 1, 0usize);
-            while scan < end {
-                if nodes[scan].kind() == Some(NodeKind::Element) {
-                    elem_count += 1;
-                }
-                scan = if is_pi_at(nodes, scan, end) {
-                    scan + 2
-                } else {
-                    self.tape.next_sibling(scan)
-                };
-            }
-            if elem_count != 1 {
-                return Err(WriteError::UnsupportedValue(
-                    "XML document must have exactly one root element",
-                ));
-            }
-            true
-        };
+        let is_single = matches!(
+            self.tape.doc_element_roots(doc_idx),
+            DocElemRoots::Single(_)
+        );
+        if !wrap_multi_root && !is_single {
+            return Err(WriteError::UnsupportedValue(
+                "XML document must have exactly one root element",
+            ));
+        }
+        let single_root = is_single;
         if single_root {
             let (mut cur, mut emitted) = (doc_idx + 1, false);
             while cur < end {
@@ -806,8 +768,12 @@ impl<'a, 'b, 'c, 'd> XmlTapeEmitter<'a, 'b, 'c, 'd> {
             let k = self.tape.raw_bytes(kn).unwrap_or(&[]);
             self.emit_named_data(k, vi, depth, false)
         } else {
-            let k = decode_tape_str(self.tape, kn, &mut self.scratch).to_vec();
-            self.emit_named_data(&k, vi, depth, false)
+            let mut k = core::mem::take(&mut self.scratch2);
+            k.clear();
+            let _ = self.tape.decode_string(kn, &mut k);
+            let res = self.emit_named_data(&k, vi, depth, false);
+            self.scratch2 = k;
+            res
         }
     }
 
@@ -934,16 +900,8 @@ pub struct XmlWriter {
 }
 
 impl XmlWriter {
-    /// Creates a new [`XmlWriter`] from shared [`WriteOptions`].
-    pub fn new(opts: WriteOptions) -> Result<Self, WriteError> {
-        Self::with_options(XmlWriteOptions {
-            base: opts,
-            ..Default::default()
-        })
-    }
-
-    /// Creates a new [`XmlWriter`] with full [`XmlWriteOptions`].
-    pub fn with_options(opts: XmlWriteOptions) -> Result<Self, WriteError> {
+    /// Creates a new [`XmlWriter`] with [`XmlWriteOptions`].
+    pub fn new(opts: XmlWriteOptions) -> Result<Self, WriteError> {
         validate_xml_opts(&opts)?;
         Ok(Self {
             opts,
@@ -1032,17 +990,8 @@ pub struct XmlBatchWriter {
 
 #[cfg(feature = "__columnar")]
 impl XmlBatchWriter {
-    /// Creates a new [`XmlBatchWriter`] from shared [`WriteOptions`].
-    pub fn new(opts: WriteOptions) -> Result<Self, WriteError> {
-        Self::with_options(XmlWriteOptions {
-            base: opts,
-            root_tag: String::from("rows"),
-            ..XmlWriteOptions::default()
-        })
-    }
-
-    /// Creates a new [`XmlBatchWriter`] with full [`XmlWriteOptions`].
-    pub fn with_options(opts: XmlWriteOptions) -> Result<Self, WriteError> {
+    /// Creates a new [`XmlBatchWriter`] with [`XmlWriteOptions`].
+    pub fn new(opts: XmlWriteOptions) -> Result<Self, WriteError> {
         validate_xml_opts(&opts)?;
         Ok(Self {
             opts,
@@ -1199,7 +1148,7 @@ mod tests {
             wrap_multi_root: true,
             ..XmlWriteOptions::default()
         };
-        let mut writer = XmlWriter::with_options(opts).unwrap();
+        let mut writer = XmlWriter::new(opts).unwrap();
         let mut out = Vec::new();
         writer.write_tree(&tape, None, &mut out).unwrap();
         let xml = core::str::from_utf8(&out).unwrap();

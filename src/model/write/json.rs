@@ -29,16 +29,14 @@ use super::{
     BinaryFormat, BufferedWriteSink, C_ARR, C_FALSE, C_FIELD, C_NULL, C_NUM, C_OBJ, C_STR, C_TRUE,
     ColorPalette, WriteError, WriteOptions, WriteReport, decode_tape_str_bytes,
     encode_base64_std_sink, encode_hex_lower_sink, impl_buf_sink_deref, validate_indent,
-    write_date32_bytes, write_decimal128_bytes, write_f64_display_bytes, write_f64_json_bytes,
-    write_i64_bytes, write_i128_bytes, write_json_escaped_str, write_tape_temporal,
-    write_u64_bytes,
+    write_date32_bytes, write_decimal128_bytes, write_escaped_str_body_sink,
+    write_f64_display_bytes, write_f64_json_bytes, write_i64_bytes, write_i128_bytes,
+    write_quoted_escaped_str_sink, write_tape_temporal, write_u64_bytes,
 };
 
 const JSON_FLUSH_THRESHOLD: usize = 16 * 1024;
-#[allow(dead_code)]
 const MAX_JSON_WRITE_DEPTH: usize = 10_000;
 
-#[allow(dead_code)]
 pub(crate) struct JsonSink<'a> {
     inner: BufferedWriteSink<'a>,
     color: Option<&'a ColorPalette>,
@@ -64,6 +62,16 @@ impl<'a> JsonSink<'a> {
         if !spaced && buf.capacity() < JSON_FLUSH_THRESHOLD {
             buf.reserve(JSON_FLUSH_THRESHOLD - buf.capacity());
         }
+        Self::with_buffers_raw(out, opts, color, spaced, buf)
+    }
+
+    fn with_buffers_raw(
+        out: &'a mut dyn ByteWrite,
+        opts: &WriteOptions,
+        color: Option<&'a ColorPalette>,
+        spaced: bool,
+        buf: Vec<u8>,
+    ) -> Self {
         let mut inner = BufferedWriteSink::with_buf(out, opts, buf, JSON_FLUSH_THRESHOLD);
         inner.compact = opts.compact || spaced;
         Self {
@@ -94,7 +102,7 @@ impl<'a> JsonSink<'a> {
         Self::with_buffers(out, opts, color, spaced, Vec::new())
     }
     pub(crate) fn compact_to(out: &'a mut dyn ByteWrite, spaced: bool) -> Self {
-        Self::new(
+        Self::with_buffers_raw(
             out,
             &WriteOptions {
                 compact: true,
@@ -102,6 +110,7 @@ impl<'a> JsonSink<'a> {
             },
             None,
             spaced,
+            Vec::new(),
         )
     }
     pub(crate) fn compact_direct(out: &'a mut dyn ByteWrite) -> Self {
@@ -172,8 +181,41 @@ impl<'a> JsonSink<'a> {
     }
     #[inline]
     pub(crate) fn push_json_str(&mut self, s: &[u8], slot: usize) -> Result<(), WriteError> {
+        const CHUNK: usize = 4096;
         let ascii = self.ascii;
-        self.emit_in_color(slot, |buf| write_json_escaped_str(s, ascii, buf))
+        if s.len() <= CHUNK {
+            return self.emit_in_color(slot, |buf| {
+                write_quoted_escaped_str_sink(s, b'"', ascii, buf)
+            });
+        }
+        if let Some(pal) = self.color {
+            self.inner.buf.extend_from_slice(b"\x1b[");
+            self.inner.buf.extend_from_slice(pal.0[slot].as_bytes());
+            self.inner.buf.push(b'm');
+        }
+        self.inner.buf.push(b'"');
+        let mut pos = 0usize;
+        while pos < s.len() {
+            let mut end = (pos + CHUNK).min(s.len());
+            if end < s.len() {
+                let mut back = 0usize;
+                while back < 3 && end > pos && (s[end] & 0xC0) == 0x80 {
+                    end -= 1;
+                    back += 1;
+                }
+                if end == pos {
+                    end = (pos + CHUNK).min(s.len());
+                }
+            }
+            write_escaped_str_body_sink(&s[pos..end], b'"', ascii, &mut self.inner.buf);
+            pos = end;
+            self.inner.flush_if_full()?;
+        }
+        self.inner.buf.push(b'"');
+        if self.color.is_some() {
+            self.inner.buf.extend_from_slice(b"\x1b[0m");
+        }
+        self.inner.flush_if_full()
     }
     #[inline]
     pub(crate) fn push_i64(&mut self, v: i64) -> Result<(), WriteError> {
@@ -235,11 +277,32 @@ impl<'a> JsonSink<'a> {
     }
     #[inline]
     pub(crate) fn push_binary(&mut self, raw: &[u8]) -> Result<(), WriteError> {
+        const CHUNK: usize = 3072; // Multiple of 3 so intermediate base64 chunks emit zero padding.
         let fmt = self.binary_format;
-        self.emit_quoted_str(|buf| match fmt {
-            BinaryFormat::Base64 => encode_base64_std_sink(raw, buf),
-            BinaryFormat::Hex => encode_hex_lower_sink(raw, buf),
-        })
+        if raw.len() <= CHUNK {
+            return self.emit_quoted_str(|buf| match fmt {
+                BinaryFormat::Base64 => encode_base64_std_sink(raw, buf),
+                BinaryFormat::Hex => encode_hex_lower_sink(raw, buf),
+            });
+        }
+        if let Some(pal) = self.color {
+            self.inner.buf.extend_from_slice(b"\x1b[");
+            self.inner.buf.extend_from_slice(pal.0[C_STR].as_bytes());
+            self.inner.buf.push(b'm');
+        }
+        self.inner.buf.push(b'"');
+        for chunk in raw.chunks(CHUNK) {
+            match fmt {
+                BinaryFormat::Base64 => encode_base64_std_sink(chunk, &mut self.inner.buf),
+                BinaryFormat::Hex => encode_hex_lower_sink(chunk, &mut self.inner.buf),
+            }
+            self.inner.flush_if_full()?;
+        }
+        self.inner.buf.push(b'"');
+        if self.color.is_some() {
+            self.inner.buf.extend_from_slice(b"\x1b[0m");
+        }
+        self.inner.flush_if_full()
     }
     #[inline]
     pub(crate) fn push_f64_display(&mut self, f: f64) -> Result<(), WriteError> {
@@ -1530,6 +1593,18 @@ pub(crate) fn write_scalar_json(
     sink: &mut JsonSink<'_>,
 ) -> Result<(), WriteError> {
     write_json_val(JsonVal::Scalar(val), depth, sink)
+}
+
+/// Writes a [`ScalarValue`] as compact RFC 8259 JSON into `out` via a streaming `JsonSink`.
+#[cfg(feature = "__columnar")]
+#[doc(hidden)]
+pub fn write_scalar_json_into(
+    val: &ScalarValue,
+    out: &mut dyn ByteWrite,
+) -> Result<(), WriteError> {
+    let mut sink = JsonSink::compact_to(out, false);
+    write_scalar_json(val, 0, &mut sink)?;
+    sink.flush_buf()
 }
 
 /// Formats a [`ScalarValue`] as compact RFC 8259 JSON into `out`.

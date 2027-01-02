@@ -265,8 +265,7 @@ impl ScopedAegraph {
                     .collect();
                 if let Some(vals) = const_vals
                     && bi.is_deterministic()
-                    && !(matches!(bi, BuiltinId::Coalesce | BuiltinId::IfNull)
-                        && self.dialect != EvalDialect::Sql3vl)
+                    && !(bi == BuiltinId::Coalesce && self.dialect != EvalDialect::Sql3vl)
                     && let Some(v) = fold_const_builtin(bi, &vals, self.dialect)
                 {
                     self.rewrites += 1;

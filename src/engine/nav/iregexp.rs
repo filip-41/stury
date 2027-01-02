@@ -80,7 +80,7 @@ impl IRegexp {
         #[cfg(feature = "query-peg")]
         {
             let body = validate_and_translate_iregexp(pattern).ok()?;
-            let re = CompiledRegex::compile(
+            let re = CompiledRegex::compile_match_only(
                 &body,
                 &RegexOptions {
                     unicode: true,

@@ -658,8 +658,8 @@ fn read_buffer_list(
     for _ in 0..num_bufs {
         let blen = r.read_u32()? as usize;
         ensure_valid!((blen as u64) <= r.remaining() && blen <= MAX_SPILL_ALLOC_BYTES);
-        let backing = BufferBacking::from_vec_with_budget(r.read_vec(blen)?, budget)
-            .ok_or(EngineError::OutOfMemory)?;
+        let backing =
+            BufferBacking::from_vec(r.read_vec(blen)?, budget).ok_or(EngineError::OutOfMemory)?;
         let _ = out.push(backing);
     }
     Ok(out)
@@ -1359,7 +1359,7 @@ mod tests {
                     StringView::try_from_slice(&v_obj, 0, 0).unwrap(),
                     VariantColumn::null_view(),
                 ],
-                BufferBackingList::One(BufferBacking::from_vec(v_obj)),
+                BufferBackingList::One(BufferBacking::from_vec(v_obj, None).unwrap()),
             ))),
         );
         let c_u64 = col_u64(vec![1, u64::MAX, 42]);
@@ -1513,7 +1513,9 @@ mod tests {
         batch.outlier_mask = Some(mask);
         batch.outlier_rows = Some(OutlierRows {
             entries: vec![(1, StringView::new_outline(raw_outlier, 0, 0))],
-            buffers: BufferBackingList::One(BufferBacking::from_vec(raw_outlier.to_vec())),
+            buffers: BufferBackingList::One(
+                BufferBacking::from_vec(raw_outlier.to_vec(), None).unwrap(),
+            ),
         });
 
         let mut writer = SpillBatchWriter::new(spill.create_file().unwrap());

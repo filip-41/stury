@@ -86,7 +86,8 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
         // 1a. Validate (strict RFC 8259)
         let mut entries = Vec::new();
         entries.push(measure_lib("stury", Some(stury_ver), len, cfg, || {
-            json::validate(&data).expect("stury validate");
+            json::validate(&data, stury::formats::json::ParseOptions::default())
+                .expect("stury validate");
             ProbeOutcome::count(len)
         }));
         entries.push(measure_lib("yyjson", Some("0.13.0"), len, cfg, || {
@@ -127,7 +128,8 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
         // 1b. DOM / Tape build (exact top-level element count parity)
         let mut entries = Vec::new();
         entries.push(measure_lib("stury", Some(stury_ver), len, cfg, || {
-            let tape = json::build(&data).expect("stury build");
+            let tape = json::build(&data, stury::formats::json::ParseOptions::default())
+                .expect("stury build");
             let top = tape.container_len(0).unwrap_or(0) as u64;
             ProbeOutcome::count(top)
         }));
@@ -179,12 +181,19 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
     {
         let entries = vec![
             measure_lib("stury", Some(stury_ver), logs_len, cfg, || {
-                let doc: LogDoc = stury::from_json_slice(&logs_data).expect("SturyDecode");
+                let doc: LogDoc = stury::from_json_slice(
+                    &logs_data,
+                    stury::formats::json::ParseOptions::default(),
+                )
+                .expect("SturyDecode");
                 ProbeOutcome::checksum(digest_log_doc(&doc))
             }),
             measure_lib("stury-serde-bridge", Some(stury_ver), logs_len, cfg, || {
-                let doc: LogDoc =
-                    stury::serde_bridge::from_json_slice(&logs_data).expect("stury serde_bridge");
+                let doc: LogDoc = stury::serde_bridge::from_json_slice(
+                    &logs_data,
+                    stury::formats::json::ParseOptions::default(),
+                )
+                .expect("stury serde_bridge");
                 ProbeOutcome::checksum(digest_log_doc(&doc))
             }),
             measure_lib("sonic-rs", Some("0.5"), logs_len, cfg, || {
@@ -270,7 +279,7 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
                     NdjsonTableSource::from_read_at(Arc::clone(&ndjson_ra)).expect("ndjson source");
                 let res = QueryEngine::new()
                     .with_primary(Arc::new(src))
-                    .query_sql_serial("SELECT SUM(bytes) FROM input WHERE status = 503")
+                    .query_sql_serial("SELECT SUM(bytes) FROM _ WHERE status = 503")
                     .expect("ndjson sql");
                 ProbeOutcome::count(scalar_to_u64(res.rows().first().and_then(|r| r.first())))
             }),
@@ -307,11 +316,22 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
 
     // 5. RFC 8785 JCS canonicalization on logs.json (8,000 records)
     {
-        let sample = jcs::canonicalize_json(&logs_data).map_err(|e| format!("jcs sample: {e}"))?;
-        jcs::validate_jcs(&sample).map_err(|e| format!("jcs validate sample: {e}"))?;
+        let sample = jcs::canonicalize_json(
+            &logs_data,
+            stury::formats::json::ParseOptions::default(),
+            stury::formats::json::jcs::JcsOptions::default(),
+        )
+        .map_err(|e| format!("jcs sample: {e}"))?;
+        jcs::validate_jcs(&sample, stury::formats::json::ParseOptions::default())
+            .map_err(|e| format!("jcs validate sample: {e}"))?;
         let expected_len = sample.len() as u64;
         let entries = vec![measure_lib("stury", Some(stury_ver), logs_len, cfg, || {
-            let out = jcs::canonicalize_json(&logs_data).expect("stury jcs");
+            let out = jcs::canonicalize_json(
+                &logs_data,
+                stury::formats::json::ParseOptions::default(),
+                stury::formats::json::jcs::JcsOptions::default(),
+            )
+            .expect("stury jcs");
             debug_assert_eq!(out.len() as u64, expected_len);
             ProbeOutcome::count(out.len() as u64).with_bytes(out.len() as u64)
         })];
@@ -329,7 +349,7 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
     // 6. Incremental Partial JSON streaming (64 B chunks) over logs.json
     {
         let entries = vec![measure_lib("stury", Some(stury_ver), logs_len, cfg, || {
-            let mut parser = PartialJsonParser::new();
+            let mut parser = PartialJsonParser::default();
             for chunk in logs_data.chunks(64) {
                 parser.feed(chunk).expect("partial feed");
             }
@@ -400,7 +420,8 @@ mod tests {
     #[test]
     fn json_peers_agree_on_valid_and_reject_malformed() {
         let valid_obj = br#"{"a": 1, "b": [true, false, null, "hi\u0021"], "c": {"k": -3.5}}"#;
-        let stury_tape = json::build(valid_obj).expect("stury valid");
+        let stury_tape = json::build(valid_obj, stury::formats::json::ParseOptions::default())
+            .expect("stury valid");
         let stury_len = stury_tape.container_len(0).unwrap_or(0) as u64;
         assert_eq!(stury_len, 3);
         assert_eq!(yyjson_peer::read_root_len(valid_obj), Some(3));
@@ -428,7 +449,7 @@ mod tests {
         ];
         for bad in malformed_syntax {
             assert!(
-                json::validate(bad).is_err(),
+                json::validate(bad, stury::formats::json::ParseOptions::default()).is_err(),
                 "stury should reject {:?}",
                 bad
             );
@@ -459,7 +480,7 @@ mod tests {
         // all reject invalid UTF-8 bytes inside strings. (Note: `sonic_rs::LazyValue` panics
         // on invalid UTF-8 in debug builds, and `serde_json::IgnoredAny` skips UTF-8 checks.)
         let bad_utf8 = b"{\"a\": \"\xff\"}";
-        assert!(json::validate(bad_utf8).is_err());
+        assert!(json::validate(bad_utf8, stury::formats::json::ParseOptions::default()).is_err());
         assert!(yyjson_peer::read_root_len(bad_utf8).is_none());
         let mut b = bad_utf8.to_vec();
         assert!(simd_json::to_tape(&mut b).is_err());
@@ -469,13 +490,24 @@ mod tests {
     #[test]
     fn jcs_and_partial_json_roundtrip() {
         let src = br#"{"z": 1.0, "a": [true, "hi\u0021"], "m": -0.0}"#;
-        let canon = jcs::canonicalize_json(src).expect("jcs");
+        let canon = jcs::canonicalize_json(
+            src,
+            stury::formats::json::ParseOptions::default(),
+            stury::formats::json::jcs::JcsOptions::default(),
+        )
+        .expect("jcs");
         assert_eq!(canon, br#"{"a":[true,"hi!"],"m":0,"z":1}"#);
-        jcs::validate_jcs(&canon).expect("validate_jcs");
-        let canon2 = jcs::canonicalize_json(&canon).expect("jcs idempotent");
+        jcs::validate_jcs(&canon, stury::formats::json::ParseOptions::default())
+            .expect("validate_jcs");
+        let canon2 = jcs::canonicalize_json(
+            &canon,
+            stury::formats::json::ParseOptions::default(),
+            stury::formats::json::jcs::JcsOptions::default(),
+        )
+        .expect("jcs idempotent");
         assert_eq!(canon, canon2);
 
-        let mut p = PartialJsonParser::new();
+        let mut p = PartialJsonParser::default();
         for ch in src.chunks(5) {
             p.feed(ch).expect("feed");
         }

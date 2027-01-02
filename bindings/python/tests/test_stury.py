@@ -65,7 +65,7 @@ def test_zero_pyarrow_runtime_dependency() -> None:
     code = (
         "import sys, stury; "
         "assert 'pyarrow' not in sys.modules; "
-        "s = stury.query_arrow(b'a,b\\n1,2\\n', 'SELECT a, b FROM input', format='csv'); "
+        "s = stury.query_arrow(b'a,b\\n1,2\\n', 'SELECT a, b FROM _', format='csv'); "
         "tbl = s.read_all(); "
         "assert tbl.to_pydict() == {'a': [1], 'b': [2]}; "
         "assert 'pyarrow' not in sys.modules"
@@ -74,8 +74,8 @@ def test_zero_pyarrow_runtime_dependency() -> None:
 
 
 def test_version_and_sniff() -> None:
-    assert isinstance(stury.version(), str)
-    assert stury.__version__ == stury.version()
+    assert isinstance(stury.__version__, str)
+    assert len(stury.__version__) > 0
 
     s_json = stury.sniff(b'{"a": 1, "b": [2, 3]}')
     assert s_json.format == "json"
@@ -139,7 +139,7 @@ def test_query_all_languages() -> None:
     csv = b"team,pts\na,10\nb,25\na,15\n"
     res_sql = stury.query(
         csv,
-        "SELECT team, SUM(pts) AS total FROM input GROUP BY team ORDER BY team",
+        "SELECT team, SUM(pts) AS total FROM _ GROUP BY team ORDER BY team",
         lang="sql",
         format="csv",
     )
@@ -215,7 +215,7 @@ def test_schema_compile_check_and_infer() -> None:
             },
         }
     )
-    schema = stury.compile_schema(schema_src, format="json")
+    schema = stury.compile_schema(schema_src, format="json-schema")
 
     ok = schema.check(b'{"id": 7, "name": "ada"}')
     assert ok
@@ -266,11 +266,11 @@ def test_database_mvcc_busy_and_sql_arrow(tmp_path: Path) -> None:
             rows = r.scan("users")
             assert len(rows) == 3
 
-        # Non-blocking try_write raises SturyBusyError when another WriteTx is active
+        # Non-blocking write(blocking=False) raises SturyBusyError when another WriteTx is active
         w1 = db.write()
         try:
             with pytest.raises(stury.SturyBusyError):
-                db.try_write()
+                db.write(blocking=False)
             w1.delete("users", 3)
             w1.commit()
         finally:
@@ -304,7 +304,7 @@ def test_database_mvcc_busy_and_sql_arrow(tmp_path: Path) -> None:
         ddb_rows = duckdb.from_arrow(db.query_arrow("SELECT SUM(score) AS s FROM users")).fetchall()
         assert ddb_rows == [(180.5,)]
 
-        assert db.query("SELECT id, name FROM users ORDER BY id") == [
+        assert db.query_arrow("SELECT id, name FROM users ORDER BY id").read_all().to_pylist() == [
             {"id": 1, "name": "alice"},
             {"id": 2, "name": "bob"},
         ]
@@ -343,11 +343,11 @@ def test_database_params_indexes_search_and_optimistic(tmp_path: Path) -> None:
             w.create_index("docs", "idx_tmp", ["title"], kind="secondary")
             w.drop_index("idx_tmp")
 
-        # Parameterized SQL on Database (query and query_arrow)
-        assert db.query(
+        # Parameterized SQL on Database (query_arrow)
+        assert db.query_arrow(
             "SELECT id, dept FROM docs WHERE dept = $d AND id >= $min_id ORDER BY id",
             params={"d": "eng", "min_id": 2},
-        ) == [{"id": 2, "dept": "eng"}]
+        ).read_all().to_pylist() == [{"id": 2, "dept": "eng"}]
         pa_param = pa.table(
             db.query_arrow(
                 "SELECT id FROM docs WHERE dept = $d ORDER BY id",
@@ -383,21 +383,21 @@ def test_database_params_indexes_search_and_optimistic(tmp_path: Path) -> None:
             assert sorted(r["id"] for r in eng_rows) == [1, 2]
             assert len(rtx.search("docs", "idx_fts", "arrow", limit=10)) == 2
 
-            # Commit a new row while rtx is open; rtx.query MUST remain pinned to seq_before
+            # Commit a new row while rtx is open; rtx.query_arrow MUST remain pinned to seq_before
             with db.write() as w2:
                 w2.put("docs", {"id": 5, "dept": "eng", "title": "Later", "body": "after snapshot"})
             assert rtx.read_seq == seq_before
-            assert rtx.query(
+            assert rtx.query_arrow(
                 "SELECT id FROM docs WHERE dept = $d ORDER BY id",
                 params={"d": "eng"},
-            ) == [{"id": 1}, {"id": 2}]
+            ).read_all().to_pylist() == [{"id": 1}, {"id": 2}]
             assert pa.table(
                 rtx.query_arrow("SELECT id FROM docs WHERE id = $id", params={"id": 5})
             ).num_rows == 0
-            assert db.query(
+            assert db.query_arrow(
                 "SELECT id FROM docs WHERE dept = $d ORDER BY id",
                 params={"d": "eng"},
-            ) == [{"id": 1}, {"id": 2}, {"id": 5}]
+            ).read_all().to_pylist() == [{"id": 1}, {"id": 2}, {"id": 5}]
         finally:
             rtx.close()
 
@@ -471,7 +471,7 @@ def test_database_params_indexes_search_and_optimistic(tmp_path: Path) -> None:
 
 def test_arrow_stream_interop_pyarrow_polars_duckdb() -> None:
     csv = b"k,v,label\n1,10.5,alpha\n2,20.25,beta\n3,30.0,gamma\n"
-    sql = "SELECT k, v, label FROM input WHERE k >= 2 ORDER BY k"
+    sql = "SELECT k, v, label FROM _ WHERE k >= 2 ORDER BY k"
 
     # 1. PyArrow zero-copy consumption
     pa_tbl = pa.table(stury.query_arrow(csv, sql, lang="sql", format="csv"))
@@ -501,8 +501,8 @@ def test_arrow_stream_interop_pyarrow_polars_duckdb() -> None:
     ddb_res = duckdb.from_arrow(stury.query_arrow(csv, sql, lang="sql", format="csv")).fetchall()
     assert ddb_res == [(2, 20.25, "beta"), (3, 30.0, "gamma")]
 
-    # 4. query(..., as_arrow=True) + iteration + RecordBatch PyCapsule export
-    stream = stury.query(csv, sql, lang="sql", format="csv", as_arrow=True)
+    # 4. query_arrow(...) iteration + RecordBatch PyCapsule export
+    stream = stury.query_arrow(csv, sql, lang="sql", format="csv")
     batches = list(stream)
     assert len(batches) >= 1
     rb = batches[0]
@@ -518,7 +518,7 @@ def test_arrow_stream_interop_pyarrow_polars_duckdb() -> None:
     gc.collect()
 
     s3 = stury.query_arrow(csv, sql, lang="sql", format="csv")
-    s3.cancel()
+    s3.close()
     assert s3.is_cancelled is True
     assert list(s3) == []
 
@@ -614,7 +614,7 @@ def test_from_arrow_polars_duckdb_and_pandas_roundtrip() -> None:
     )
     st_tbl = stury.from_arrow(pl_in)
     pl_agg = pl.DataFrame(
-        st_tbl.query_arrow("SELECT dept, SUM(salary) AS total FROM input GROUP BY dept ORDER BY dept")
+        stury.query_arrow(st_tbl, "SELECT dept, SUM(salary) AS total FROM _ GROUP BY dept ORDER BY dept")
     )
     assert pl_agg.to_dict(as_series=False) == {"dept": ["eng", "sales"], "total": [350, 250]}
 
@@ -654,14 +654,14 @@ def test_multithreaded_concurrent_queries_and_db_reads(tmp_path: Path) -> None:
             w.put("items", {"id": i, "val": i * 3})
 
     csv_payload = b"id,v\n" + b"".join(f"{i},{i * 2}\n".encode() for i in range(100))
-    schema = stury.compile_schema('{"type":"object","required":["id"]}', format="json")
+    schema = stury.compile_schema('{"type":"object","required":["id"]}', format="json-schema")
 
     def worker(tid: int) -> tuple[int, int, bool]:
         # Concurrent SQL over CSV -> PyArrow
         tbl = pa.table(
             stury.query_arrow(
                 csv_payload,
-                f"SELECT SUM(v) AS s FROM input WHERE id >= {tid}",
+                f"SELECT SUM(v) AS s FROM _ WHERE id >= {tid}",
                 lang="sql",
                 format="csv",
             )
@@ -703,11 +703,11 @@ def test_renamed_capsule_gc_clean() -> None:
     set_name.restype = ctypes.c_int
 
     csv = b"a,b\n1,2\n3,4\n"
-    tbl = stury.query_arrow(csv, "SELECT a, b FROM input", lang="sql", format="csv").read_all()
+    tbl = stury.query_arrow(csv, "SELECT a, b FROM _", lang="sql", format="csv").read_all()
     rb = tbl.to_batches()[0]
 
     schema_cap, array_cap = rb.__arrow_c_array__()
-    stream_cap = stury.query_arrow(csv, "SELECT a FROM input", lang="sql", format="csv").__arrow_c_stream__()
+    stream_cap = stury.query_arrow(csv, "SELECT a FROM _", lang="sql", format="csv").__arrow_c_stream__()
 
     assert set_name(schema_cap, b"used_arrow_schema") == 0
     assert set_name(array_cap, b"used_arrow_array") == 0
@@ -723,7 +723,7 @@ def test_renamed_capsule_gc_clean() -> None:
 def test_stream_context_manager_preserves_exported_capsule() -> None:
     """Exiting `with query_arrow(...) as s:` after `__arrow_c_stream__()` must not cancel the capsule."""
     csv = b"id,v\n" + b"".join(f"{i},{i * 10}\n".encode() for i in range(50))
-    with stury.query_arrow(csv, "SELECT id, v FROM input ORDER BY id", lang="sql", format="csv") as s:
+    with stury.query_arrow(csv, "SELECT id, v FROM _ ORDER BY id", lang="sql", format="csv") as s:
         cap = s.__arrow_c_stream__()
 
     class _CapWrapper:
@@ -740,7 +740,7 @@ def test_stream_context_manager_partial_iter_then_export_capsule() -> None:
     """Calling `__arrow_c_stream__()` after partial `next(s)` inside `with` must not cancel on exit."""
     n_rows = 5000
     csv = b"id,v\n" + b"".join(f"{i},{i * 10}\n".encode() for i in range(n_rows))
-    with stury.query_arrow(csv, "SELECT id, v FROM input ORDER BY id", lang="sql", format="csv") as s:
+    with stury.query_arrow(csv, "SELECT id, v FROM _ ORDER BY id", lang="sql", format="csv") as s:
         first_batch = next(s)
         assert 0 < first_batch.num_rows < n_rows
         cap = s.__arrow_c_stream__()
@@ -767,7 +767,7 @@ def test_exception_modules_and_exit_keyword_args(tmp_path: Path) -> None:
     ):
         assert exc_cls.__module__ == "stury"
 
-    s = stury.query_arrow(b"a\n1\n", "SELECT a FROM input", lang="sql", format="csv")
+    s = stury.query_arrow(b"a\n1\n", "SELECT a FROM _", lang="sql", format="csv")
     assert s.__exit__(exc_type=None, exc_val=None, exc_tb=None) is False
 
     ed = stury.open_edit(b'{"a": 1}', format="json")
@@ -905,10 +905,6 @@ def test_edit_numeric_key_negative_index_and_api_guards() -> None:
         out = json.loads(sess.commit())
     assert out == {"0": [1, 2, 3, 4], "1": {"a": 1, "b": 2}}
 
-    # Conflicting query flags raise ValueError
-    with pytest.raises(ValueError):
-        stury.query(b'{"a": 1}', ".a", lang="jq", as_arrow=True, as_json=True)
-
     # UTF-8 BOM-prefixed JSON Schema auto-detects as JSON Schema (not SqlDdl)
     bom_schema = b'\xef\xbb\xbf{"type": "object", "required": ["x"]}'
     compiled = stury.compile_schema(bom_schema)
@@ -921,7 +917,7 @@ def test_edit_numeric_key_negative_index_and_api_guards() -> None:
 
 def test_from_arrow_concurrent_shared_capsule_and_multibatch_array() -> None:
     csv = b"a,b\n1,10\n2,20\n"
-    cap = stury.query_arrow(csv, "SELECT a, b FROM input", lang="sql", format="csv").__arrow_c_stream__()
+    cap = stury.query_arrow(csv, "SELECT a, b FROM _", lang="sql", format="csv").__arrow_c_stream__()
 
     class _SharedCap:
         def __arrow_c_stream__(self, requested_schema=None):
@@ -1002,7 +998,7 @@ def test_arrow_dictionary_stream_zero_and_one_batch() -> None:
         assert pa.types.is_dictionary(pa_empty.schema.field("d").type)
 
         empty_reader_b = pa.RecordBatchReader.from_batches(dict_schema, [])
-        sql_empty = stury.sql(empty_reader_b, "SELECT d FROM _").read_all()
+        sql_empty = stury.query_arrow(empty_reader_b, "SELECT d FROM _").read_all()
         assert sql_empty.to_pydict() == {"d": []}
         pa_sql_empty = pa.table(sql_empty)
         assert pa_sql_empty.num_rows == 0
@@ -1019,12 +1015,12 @@ def test_arrow_dictionary_stream_zero_and_one_batch() -> None:
     assert pa.table(st_tbl)["d"].to_pylist() == ["a", "b", "a", None]
 
     reader_filter = pa.RecordBatchReader.from_batches(rb.schema, [rb])
-    filtered = stury.sql(reader_filter, "SELECT d FROM _ WHERE d = 'a'").read_all()
+    filtered = stury.query_arrow(reader_filter, "SELECT d FROM _ WHERE d = 'a'").read_all()
     assert filtered.to_pydict() == {"d": ["a", "a"]}
     assert pa.table(filtered)["d"].to_pylist() == ["a", "a"]
 
     reader_agg = pa.RecordBatchReader.from_batches(rb.schema, [rb])
-    grouped = stury.sql(
+    grouped = stury.query_arrow(
         reader_agg,
         "SELECT d, COUNT(*) AS n FROM _ WHERE d IS NOT NULL GROUP BY d ORDER BY d",
     ).read_all()

@@ -50,86 +50,59 @@ impl fmt::Debug for TrackedBuf {
 }
 
 impl TrackedBuf {
-    /// Wraps `data` in an untracked [`TrackedBuf`] (`reserved == 0`).
+    /// Wraps `data` in a [`TrackedBuf`] with optional `(reserved_bytes, acct)` budget accounting
+    /// released to `acct` on drop. Shrinks large excess vector capacity when tracked.
     #[inline]
     #[must_use]
-    pub const fn new(data: Vec<u8>) -> Self {
+    pub fn new(mut data: Vec<u8>, budget: Option<(usize, Arc<dyn BudgetAccount>)>) -> Self {
+        let (reserved, acct) = match budget {
+            Some((r, a)) => {
+                if data.capacity() > data.len().saturating_add(data.len() / 4) {
+                    data.shrink_to_fit();
+                }
+                (r, Some(a))
+            }
+            None => (0, None),
+        };
         Self {
             data: TrackedData::Owned(data),
-            reserved: 0,
-            acct: None,
+            reserved,
+            acct,
         }
     }
 
-    /// Wraps a shared `Arc<[u8]>` slice in an untracked [`TrackedBuf`] for zero-copy slicing.
+    /// Wraps a shared `Arc<[u8]>` slice in a [`TrackedBuf`] with optional `(reserved_bytes, acct)`
+    /// budget accounting released to `acct` on final [`Arc`] drop (zero-copy).
     #[inline]
     #[must_use]
-    pub const fn from_shared(data: Arc<[u8]>) -> Self {
-        Self {
-            data: TrackedData::Shared(data),
-            reserved: 0,
-            acct: None,
-        }
-    }
-
-    /// Wraps a shared `Arc<[u8]>` slice together with an exact `reserved` byte count released to
-    /// `acct` on final [`Arc`] drop (zero-copy with exact budget accounting).
-    #[inline]
-    #[must_use]
-    pub const fn from_shared_with_budget(
-        data: Arc<[u8]>,
-        reserved: usize,
-        acct: Arc<dyn BudgetAccount>,
-    ) -> Self {
+    pub fn from_shared(data: Arc<[u8]>, budget: Option<(usize, Arc<dyn BudgetAccount>)>) -> Self {
+        let (reserved, acct) = match budget {
+            Some((r, a)) => (r, Some(a)),
+            None => (0, None),
+        };
         Self {
             data: TrackedData::Shared(data),
             reserved,
-            acct: Some(acct),
+            acct,
         }
     }
 
-    /// Wraps a foreign byte-buffer owner (e.g. an Arrow C-Data FFI release guard) in an
-    /// untracked [`TrackedBuf`] without copying its bytes.
+    /// Wraps a foreign byte-buffer owner (e.g. an Arrow C-Data FFI release guard) in a
+    /// [`TrackedBuf`] with optional `(reserved_bytes, acct)` budget accounting (zero-copy).
     #[inline]
     #[must_use]
-    pub fn from_foreign(owner: Arc<dyn AsRef<[u8]> + Send + Sync>) -> Self {
-        Self {
-            data: TrackedData::Foreign(owner),
-            reserved: 0,
-            acct: None,
-        }
-    }
-
-    /// Wraps a foreign byte-buffer owner together with an exact `reserved` byte count released to
-    /// `acct` on final [`Arc`] drop.
-    #[inline]
-    #[must_use]
-    pub fn from_foreign_with_budget(
+    pub fn from_foreign(
         owner: Arc<dyn AsRef<[u8]> + Send + Sync>,
-        reserved: usize,
-        acct: Arc<dyn BudgetAccount>,
+        budget: Option<(usize, Arc<dyn BudgetAccount>)>,
     ) -> Self {
+        let (reserved, acct) = match budget {
+            Some((r, a)) => (r, Some(a)),
+            None => (0, None),
+        };
         Self {
             data: TrackedData::Foreign(owner),
             reserved,
-            acct: Some(acct),
-        }
-    }
-
-    /// Wraps `data` together with an exact `reserved` byte count to be released to `acct` on drop.
-    ///
-    /// Shrinks excess vector capacity only when `data.capacity() > data.len() + data.len() / 4`
-    /// so small over-allocations avoid unnecessary reallocation copies.
-    #[inline]
-    #[must_use]
-    pub fn with_budget(mut data: Vec<u8>, reserved: usize, acct: Arc<dyn BudgetAccount>) -> Self {
-        if data.capacity() > data.len().saturating_add(data.len() / 4) {
-            data.shrink_to_fit();
-        }
-        Self {
-            data: TrackedData::Owned(data),
-            reserved,
-            acct: Some(acct),
+            acct,
         }
     }
 
@@ -179,15 +152,24 @@ const _: () = {
 };
 
 impl<'src> BufferBacking<'src> {
-    /// Creates an owned backing buffer from a `Vec<u8>`.
+    /// Creates an owned backing buffer from `data`, reserving its byte length against `budget`
+    /// when provided and non-empty. Returns `None` if `budget` denies the reservation.
     #[inline]
     #[must_use]
-    pub fn from_vec(data: Vec<u8>) -> Self {
+    pub fn from_vec(data: Vec<u8>, budget: Option<&Arc<dyn BudgetAccount>>) -> Option<Self> {
         let len = data.len();
-        Self::Owned {
-            buf: Arc::new(TrackedBuf::new(data)),
-            offset: 0,
-            len,
+        if let Some(acct) = budget
+            && len > 0
+        {
+            if !acct.try_reserve(len) {
+                return None;
+            }
+            Some(Self::from_tracked(Arc::new(TrackedBuf::new(
+                data,
+                Some((len, Arc::clone(acct))),
+            ))))
+        } else {
+            Some(Self::from_tracked(Arc::new(TrackedBuf::new(data, None))))
         }
     }
 
@@ -220,12 +202,13 @@ impl<'src> BufferBacking<'src> {
             if !acct.try_reserve(len) {
                 return None;
             }
-            Some(Self::from_tracked(Arc::new(
-                TrackedBuf::from_foreign_with_budget(owner, len, Arc::clone(acct)),
-            )))
-        } else {
             Some(Self::from_tracked(Arc::new(TrackedBuf::from_foreign(
                 owner,
+                Some((len, Arc::clone(acct))),
+            ))))
+        } else {
+            Some(Self::from_tracked(Arc::new(TrackedBuf::from_foreign(
+                owner, None,
             ))))
         }
     }
@@ -285,38 +268,13 @@ impl<'src> BufferBacking<'src> {
         }
     }
 
-    /// Creates an owned backing buffer from `data`, reserving its byte length against `budget`
-    /// when provided and non-empty. Returns `None` if `budget` denies the reservation.
-    #[inline]
-    #[must_use]
-    pub fn from_vec_with_budget(
-        data: Vec<u8>,
-        budget: Option<&Arc<dyn BudgetAccount>>,
-    ) -> Option<Self> {
-        let len = data.len();
-        if let Some(acct) = budget
-            && len > 0
-        {
-            if !acct.try_reserve(len) {
-                return None;
-            }
-            Some(Self::from_tracked(Arc::new(TrackedBuf::with_budget(
-                data,
-                len,
-                Arc::clone(acct),
-            ))))
-        } else {
-            Some(Self::from_vec(data))
-        }
-    }
-
     /// Converts a borrowed backing buffer into an owned `'static` buffer, reserving its byte length
     /// against `budget` when provided; already-owned buffers transfer with zero copies and keep
     /// their existing tracking.
     ///
     /// Returns `None` if `budget` denies the reservation.
     #[must_use]
-    pub fn into_owned_with_budget(
+    pub fn into_owned(
         self,
         budget: Option<&Arc<dyn BudgetAccount>>,
     ) -> Option<BufferBacking<'static>> {
@@ -334,25 +292,19 @@ impl<'src> BufferBacking<'src> {
                         return None;
                     }
                     data.extend_from_slice(s);
-                    Some(BufferBacking::from_tracked(Arc::new(
-                        TrackedBuf::with_budget(data, s.len(), Arc::clone(acct)),
-                    )))
+                    Some(BufferBacking::from_tracked(Arc::new(TrackedBuf::new(
+                        data,
+                        Some((s.len(), Arc::clone(acct))),
+                    ))))
                 } else {
                     let mut data = Vec::new();
                     data.try_reserve_exact(s.len()).ok()?;
                     data.extend_from_slice(s);
-                    Some(BufferBacking::from_vec(data))
+                    BufferBacking::from_vec(data, None)
                 }
             }
             Self::Owned { buf, offset, len } => Some(BufferBacking::Owned { buf, offset, len }),
         }
-    }
-
-    /// Converts a borrowed backing buffer into an owned `'static` buffer; already-owned buffers
-    /// transfer with zero copies.
-    #[must_use]
-    pub fn into_owned(self) -> BufferBacking<'static> {
-        self.into_owned_with_budget(None).unwrap()
     }
 }
 
@@ -458,26 +410,19 @@ impl<'src> BufferBackingList<'src> {
 
     /// Converts all borrowed buffers into owned `'static` buffers, reserving against `budget`.
     #[must_use]
-    pub fn into_owned_with_budget(
+    pub fn into_owned(
         self,
         budget: Option<&Arc<dyn BudgetAccount>>,
     ) -> Option<BufferBackingList<'static>> {
         match self {
             Self::Empty => Some(BufferBackingList::Empty),
-            Self::One(b) => Some(BufferBackingList::One(b.into_owned_with_budget(budget)?)),
+            Self::One(b) => Some(BufferBackingList::One(b.into_owned(budget)?)),
             Self::Many(v) => Some(BufferBackingList::Many(
                 v.into_iter()
-                    .map(|b| b.into_owned_with_budget(budget))
+                    .map(|b| b.into_owned(budget))
                     .collect::<Option<Vec<_>>>()?,
             )),
         }
-    }
-
-    /// Converts all borrowed buffers into owned `'static` buffers.
-    #[must_use]
-    pub fn into_owned(self) -> BufferBackingList<'static> {
-        self.into_owned_with_budget(None)
-            .expect("unbounded into_owned cannot fail")
     }
 
     #[inline]
@@ -538,10 +483,9 @@ mod tests {
     #[test]
     fn tracked_buf_releases_exact_reserved_once_on_final_arc_drop() {
         let acct = TestBudget::unlimited();
-        let tracked = Arc::new(TrackedBuf::with_budget(
+        let tracked = Arc::new(TrackedBuf::new(
             alloc::vec![1u8, 2, 3, 4, 5, 6],
-            4096,
-            acct.as_account(),
+            Some((4096, acct.as_account())),
         ));
         assert_eq!(tracked.len(), 6);
         assert_eq!(tracked.reserved_bytes(), 4096);
@@ -570,7 +514,7 @@ mod tests {
         let borrowed = BufferBacking::Borrowed(src);
         let sub = borrowed.slice(2..7);
         assert_eq!(sub.as_slice(), b"cdefg");
-        let owned = sub.into_owned();
+        let owned = sub.into_owned(None).unwrap();
         assert_eq!(owned.as_slice(), b"cdefg");
     }
 
@@ -608,7 +552,7 @@ mod tests {
         let sub = backing.slice(8..17);
         assert_eq!(sub.as_slice(), b"zero_copy");
         assert_eq!(sub.as_slice().as_ptr(), raw_ptr.wrapping_add(8));
-        let owned = sub.into_owned();
+        let owned = sub.into_owned(None).unwrap();
         assert_eq!(owned.as_slice().as_ptr(), raw_ptr.wrapping_add(8));
 
         drop(backing);
@@ -640,8 +584,8 @@ mod tests {
         assert!(list.pop().is_none());
 
         // Single buffer (`One`) -> pop -> `Empty` and releases budget.
-        let b0 = BufferBacking::from_vec_with_budget(alloc::vec![1u8; 16], Some(&dyn_acct))
-            .expect("reserve 16");
+        let b0 =
+            BufferBacking::from_vec(alloc::vec![1u8; 16], Some(&dyn_acct)).expect("reserve 16");
         assert_eq!(list.push(b0), 0);
         assert_eq!(list.len(), 1);
         let popped0 = list.pop().expect("pop One");
@@ -652,10 +596,10 @@ mod tests {
         assert_eq!(acct.released_bytes(), 16);
 
         // Multiple buffers (`Many`) -> pop back to 1 -> pop to 0 -> re-push cleanly.
-        let b1 = BufferBacking::from_vec_with_budget(alloc::vec![2u8; 24], Some(&dyn_acct))
-            .expect("reserve 24");
-        let b2 = BufferBacking::from_vec_with_budget(alloc::vec![3u8; 40], Some(&dyn_acct))
-            .expect("reserve 40");
+        let b1 =
+            BufferBacking::from_vec(alloc::vec![2u8; 24], Some(&dyn_acct)).expect("reserve 24");
+        let b2 =
+            BufferBacking::from_vec(alloc::vec![3u8; 40], Some(&dyn_acct)).expect("reserve 40");
         assert_eq!(list.push(b1), 0);
         assert_eq!(list.push(b2), 1);
         assert_eq!(list.len(), 2);
@@ -666,7 +610,7 @@ mod tests {
         drop(popped2);
         assert_eq!(acct.released_bytes(), 56);
 
-        let b3 = BufferBacking::from_vec(alloc::vec![4u8; 8]);
+        let b3 = BufferBacking::from_vec(alloc::vec![4u8; 8], None).unwrap();
         assert_eq!(list.push(b3), 1);
         assert_eq!(list.len(), 2);
         assert_eq!(list.pop().unwrap().len(), 8);
@@ -683,14 +627,14 @@ mod tests {
         let big = [0xABu8; 64];
         assert!(
             BufferBacking::Borrowed(&big)
-                .into_owned_with_budget(Some(&acct))
+                .into_owned(Some(&acct))
                 .is_none()
         );
         assert_eq!(budget.used(), 0);
 
         let small = [0xCDu8; 16];
         let owned = BufferBacking::Borrowed(&small)
-            .into_owned_with_budget(Some(&acct))
+            .into_owned(Some(&acct))
             .expect("exact fit succeeds");
         assert_eq!(owned.as_slice(), &small);
         assert_eq!(budget.used(), 16);

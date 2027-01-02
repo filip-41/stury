@@ -6,29 +6,26 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 use crate::common::assert_contains_all;
-use crate::common::cst::{idx, item, k, member, vstr};
+use crate::common::cst::{
+    idx, item, k, member, render_str, src_buf, tape_to_json as render_tape_json, vstr,
+};
 
 use stury::formats::dotenv::{
     DotenvCstAdapter, DotenvOptions, DotenvWriter, decode_dotenv_value, expand_dotenv_vars,
-    parse_dotenv_cst, parse_dotenv_cst_with_options, project_dotenv_tape,
-    project_dotenv_tape_with_options, validate as validate_dotenv,
+    parse_dotenv_cst, project_dotenv_tape,
 };
 use stury::formats::ini::{
-    IniCstAdapter, IniOptions, IniWriter, decode_ini_value, parse_ini_cst,
-    parse_ini_cst_with_options, project_ini_tape, project_ini_tape_with_options,
-    validate as validate_ini,
+    IniCstAdapter, IniOptions, IniWriter, decode_ini_value, parse_ini_cst, project_ini_tape,
 };
 use stury::formats::lua::{
     LuaCstAdapter, LuaNumber, LuaOptions, LuaWriter, decode_lua_string, parse_lua_cst,
-    parse_lua_cst_with_options, parse_lua_number, project_lua_tape, project_lua_tape_with_options,
-    validate as validate_lua,
+    parse_lua_number, project_lua_tape,
 };
-use stury::formats::make_tree_writer;
 use stury::formats::properties::{
     PropertiesCstAdapter, PropertiesOptions, PropertiesWriter, decode_properties_text,
-    parse_properties_cst, parse_properties_cst_with_options, project_properties_tape,
-    project_properties_tape_with_options, validate as validate_properties,
+    parse_properties_cst, project_properties_tape,
 };
+use stury::model::cst::driver::CstEditDriver;
 use stury::model::cst::{
     ChildId, CommentPolicy, CstTree, FormatId, NodeId, SourceBuf, token_flags,
 };
@@ -41,25 +38,24 @@ use stury::ops::edit::{FactEdit, FactSelector, Position, ValueSpec};
 #[cfg(feature = "__columnar")]
 use stury::model::columnar::ScalarValue;
 
-fn src_buf(src: impl AsRef<[u8]>) -> SourceBuf {
-    SourceBuf::from_utf8(src.as_ref().to_vec()).unwrap()
+fn validate_ini(src: &[u8]) -> Result<(), stury::ops::edit::EditError> {
+    stury::formats::ini::validate_with_options(src, IniOptions::default())
+}
+
+fn validate_dotenv(src: &[u8]) -> Result<(), stury::ops::edit::EditError> {
+    stury::formats::dotenv::validate_with_options(src, DotenvOptions::default())
+}
+
+fn validate_properties(src: &[u8]) -> Result<(), stury::ops::edit::EditError> {
+    stury::formats::properties::validate_with_options(src, PropertiesOptions::default())
+}
+
+fn validate_lua(src: &[u8]) -> Result<(), stury::ops::edit::EditError> {
+    stury::formats::lua::validate_with_options(src, LuaOptions::default())
 }
 
 fn cid(id: NodeId) -> ChildId {
     ChildId::node(id).unwrap()
-}
-
-fn render_str(tree: &CstTree) -> String {
-    String::from_utf8(tree.render()).expect("utf8")
-}
-
-fn render_tape_json(tape: &TreeTape<'_>) -> String {
-    let mut w =
-        make_tree_writer(FormatId::Json, crate::common::compact_write_opts()).expect("json writer");
-    let mut out = Vec::new();
-    w.write_tree(tape, None, &mut out).expect("write json");
-    w.finish(&mut out).expect("finish json");
-    String::from_utf8(out).expect("utf8").trim_end().to_string()
 }
 
 fn write_with<W: FormatWriter>(mut w: W, tape: &TreeTape<'_>, facts: Option<&TreeFacts>) -> String {
@@ -97,23 +93,11 @@ fn parse_kv_json<O: Copy, E: core::fmt::Debug, P>(
 }
 
 fn parse_ini_json(src: &str, opts: IniOptions) -> String {
-    parse_kv_json(
-        "INI",
-        src,
-        opts,
-        parse_ini_cst_with_options,
-        project_ini_tape_with_options,
-    )
+    parse_kv_json("INI", src, opts, parse_ini_cst, project_ini_tape)
 }
 
 fn parse_dotenv_json(src: &str, opts: DotenvOptions) -> String {
-    parse_kv_json(
-        "Dotenv",
-        src,
-        opts,
-        parse_dotenv_cst_with_options,
-        project_dotenv_tape_with_options,
-    )
+    parse_kv_json("Dotenv", src, opts, parse_dotenv_cst, project_dotenv_tape)
 }
 
 fn parse_props_json(src: &str, opts: PropertiesOptions) -> String {
@@ -121,19 +105,13 @@ fn parse_props_json(src: &str, opts: PropertiesOptions) -> String {
         "Properties",
         src,
         opts,
-        parse_properties_cst_with_options,
-        project_properties_tape_with_options,
+        parse_properties_cst,
+        project_properties_tape,
     )
 }
 
 fn parse_lua_json(src: &str, opts: LuaOptions) -> String {
-    parse_kv_json(
-        "Lua",
-        src,
-        opts,
-        parse_lua_cst_with_options,
-        project_lua_tape_with_options,
-    )
+    parse_kv_json("Lua", src, opts, parse_lua_cst, project_lua_tape)
 }
 
 // ---------------------------------------------------------------------------
@@ -204,8 +182,8 @@ fn ini_duplicate_policies_and_collisions() {
         ),
         r#"{"a":1,"s":{"x":10}}"#
     );
-    let all_tree = parse_ini_cst(src_buf(dup)).unwrap();
-    let (all_tape, _, _) = project_ini_tape_with_options(
+    let all_tree = parse_ini_cst(src_buf(dup), stury::formats::ini::IniOptions::default()).unwrap();
+    let (all_tape, _, _) = project_ini_tape(
         &all_tree,
         IniOptions {
             duplicates: Duplicates::All,
@@ -223,9 +201,9 @@ fn ini_duplicate_policies_and_collisions() {
         "global key colliding with section must fail"
     );
     assert!(validate_ini(b"[a]\nk = 2\n").is_ok());
-    let tree = parse_ini_cst(src_buf(dup)).unwrap();
+    let tree = parse_ini_cst(src_buf(dup), stury::formats::ini::IniOptions::default()).unwrap();
     assert!(
-        project_ini_tape_with_options(
+        project_ini_tape(
             &tree,
             IniOptions {
                 duplicates: Duplicates::Refuse,
@@ -239,8 +217,9 @@ fn ini_duplicate_policies_and_collisions() {
 #[test]
 fn ini_writer_roundtrip_and_scalar() {
     let src = "b = \"true\"\na = 1\n[z]\nc = 'hi'\n[m]\nk = \"a;b\"\nu = \"café\"\n";
-    let tree = parse_ini_cst(src_buf(src)).unwrap();
-    let (tape, facts, _) = project_ini_tape(&tree).unwrap();
+    let tree = parse_ini_cst(src_buf(src), stury::formats::ini::IniOptions::default()).unwrap();
+    let (tape, facts, _) =
+        project_ini_tape(&tree, stury::formats::ini::IniOptions::default()).unwrap();
 
     let out = write_with(
         IniWriter::new({
@@ -254,8 +233,9 @@ fn ini_writer_roundtrip_and_scalar() {
         facts.as_ref(),
     );
     assert_contains_all(&out, &["a = 1\nb = \"true\"\n", "u = \"caf\\u00e9\"\n"]);
-    let rt_tree = parse_ini_cst(src_buf(&out)).unwrap();
-    let (rt_tape, _, _) = project_ini_tape(&rt_tree).unwrap();
+    let rt_tree = parse_ini_cst(src_buf(&out), stury::formats::ini::IniOptions::default()).unwrap();
+    let (rt_tape, _, _) =
+        project_ini_tape(&rt_tree, stury::formats::ini::IniOptions::default()).unwrap();
     assert_eq!(
         render_tape_json(&rt_tape),
         r#"{"a":1,"b":"true","m":{"k":"a;b","u":"café"},"z":{"c":"hi"}}"#
@@ -386,7 +366,7 @@ fn ini_malformed_and_dos() {
     }
     let big = "a = 1\nb = 2\nc = 3\n";
     assert!(
-        parse_ini_cst_with_options(
+        parse_ini_cst(
             src_buf(big),
             IniOptions {
                 duplicates: Duplicates::Last,
@@ -468,8 +448,12 @@ fn dotenv_expansion_and_duplicate_policies() {
         ),
         r#"{"A":"1"}"#
     );
-    let all_tree = parse_dotenv_cst(src_buf(dup)).unwrap();
-    let (all_tape, _, _) = project_dotenv_tape_with_options(
+    let all_tree = parse_dotenv_cst(
+        src_buf(dup),
+        stury::formats::dotenv::DotenvOptions::default(),
+    )
+    .unwrap();
+    let (all_tape, _, _) = project_dotenv_tape(
         &all_tree,
         DotenvOptions {
             duplicates: Duplicates::All,
@@ -479,9 +463,13 @@ fn dotenv_expansion_and_duplicate_policies() {
     )
     .unwrap();
     assert_eq!(all_tape.container_len(0), Some(2));
-    let tree = parse_dotenv_cst(src_buf(dup)).unwrap();
+    let tree = parse_dotenv_cst(
+        src_buf(dup),
+        stury::formats::dotenv::DotenvOptions::default(),
+    )
+    .unwrap();
     assert!(
-        project_dotenv_tape_with_options(
+        project_dotenv_tape(
             &tree,
             DotenvOptions {
                 duplicates: Duplicates::Refuse,
@@ -498,7 +486,8 @@ fn dotenv_writer_roundtrip_and_lossless_edits() {
     let src = "# header\r\nexport B='two'\r\nA=\"one # hash\"\r\nC=bare # trail\r\n";
     let adapter = DotenvCstAdapter::default();
     let mut tree = adapter.parse(src_buf(src)).unwrap();
-    let (tape, facts, _) = project_dotenv_tape(&tree).unwrap();
+    let (tape, facts, _) =
+        project_dotenv_tape(&tree, stury::formats::dotenv::DotenvOptions::default()).unwrap();
 
     let out = write_with(
         DotenvWriter::new({
@@ -562,7 +551,7 @@ fn dotenv_malformed_and_dos() {
         );
     }
     assert!(
-        parse_dotenv_cst_with_options(
+        parse_dotenv_cst(
             src_buf(b"A=1\nB=2\nC=3\n"),
             DotenvOptions {
                 duplicates: Duplicates::Last,
@@ -616,8 +605,12 @@ fn properties_duplicates_writer_and_lossless_edits() {
         ),
         r#"{"k":"1"}"#
     );
-    let dtree = parse_properties_cst(src_buf(dup)).unwrap();
-    let (all_tape, _, _) = project_properties_tape_with_options(
+    let dtree = parse_properties_cst(
+        src_buf(dup),
+        stury::formats::properties::PropertiesOptions::default(),
+    )
+    .unwrap();
+    let (all_tape, _, _) = project_properties_tape(
         &dtree,
         PropertiesOptions {
             duplicates: Duplicates::All,
@@ -627,7 +620,7 @@ fn properties_duplicates_writer_and_lossless_edits() {
     .unwrap();
     assert_eq!(all_tape.container_len(0), Some(2));
     assert!(
-        project_properties_tape_with_options(
+        project_properties_tape(
             &dtree,
             PropertiesOptions {
                 duplicates: Duplicates::Refuse,
@@ -640,7 +633,11 @@ fn properties_duplicates_writer_and_lossless_edits() {
     let src = "! header\r\n#key\\:1 : val1\r\nonlykey\r\nb\\=2 :  lead\r\n";
     let adapter = PropertiesCstAdapter::default();
     let mut tree = adapter.parse(src_buf(src)).unwrap();
-    let (tape, facts, _) = project_properties_tape(&tree).unwrap();
+    let (tape, facts, _) = project_properties_tape(
+        &tree,
+        stury::formats::properties::PropertiesOptions::default(),
+    )
+    .unwrap();
 
     let out = write_with(
         PropertiesWriter::new({
@@ -722,7 +719,7 @@ fn properties_malformed_and_dos() {
         );
     }
     assert!(
-        parse_properties_cst_with_options(
+        parse_properties_cst(
             src_buf(b"a=1\nb=2\nc=3\n"),
             PropertiesOptions {
                 duplicates: Duplicates::Last,
@@ -772,8 +769,10 @@ fn lua_parse_forms_tables_strings_numbers_and_comments() {
     // 7. Non-finite floats: 0/0, 1/0, -1/0, math.huge, -math.huge
     let nf_src =
         "return { nan = 0/0, pinf = 1/0, ninf = -1/0, huge = math.huge, nhuge = -math.huge }";
-    let nf_tree = parse_lua_cst(src_buf(nf_src)).unwrap();
-    let (nf_tape, _, _) = project_lua_tape(&nf_tree).unwrap();
+    let nf_tree =
+        parse_lua_cst(src_buf(nf_src), stury::formats::lua::LuaOptions::default()).unwrap();
+    let (nf_tape, _, _) =
+        project_lua_tape(&nf_tree, stury::formats::lua::LuaOptions::default()).unwrap();
     let mut vals = Vec::new();
     for n in nf_tape.nodes() {
         if n.kind() == Some(NodeKind::Float) {
@@ -818,8 +817,8 @@ fn lua_duplicates_writer_and_lossless_edits() {
         ),
         r#"{"a":1}"#
     );
-    let dtree = parse_lua_cst(src_buf(dup)).unwrap();
-    let (all_tape, _, _) = project_lua_tape_with_options(
+    let dtree = parse_lua_cst(src_buf(dup), stury::formats::lua::LuaOptions::default()).unwrap();
+    let (all_tape, _, _) = project_lua_tape(
         &dtree,
         LuaOptions {
             duplicates: Duplicates::All,
@@ -829,7 +828,7 @@ fn lua_duplicates_writer_and_lossless_edits() {
     .unwrap();
     assert_eq!(all_tape.container_len(0), Some(2));
     assert!(
-        project_lua_tape_with_options(
+        project_lua_tape(
             &dtree,
             LuaOptions {
                 duplicates: Duplicates::Refuse,
@@ -841,8 +840,9 @@ fn lua_duplicates_writer_and_lossless_edits() {
 
     // Writer round-trip (pretty, compact, tab, sort_keys, ascii, non-finite floats)
     let src = "return { b = [[multi\nline]], a = { 1, 2 }, [\"c-1\"] = \"café\", inf = math.huge, ninf = -1/0, nan = 0/0 }\n";
-    let tree = parse_lua_cst(src_buf(src)).unwrap();
-    let (tape, facts, _) = project_lua_tape(&tree).unwrap();
+    let tree = parse_lua_cst(src_buf(src), stury::formats::lua::LuaOptions::default()).unwrap();
+    let (tape, facts, _) =
+        project_lua_tape(&tree, stury::formats::lua::LuaOptions::default()).unwrap();
     let pretty = write_with(
         LuaWriter::new({
             let mut __o = WriteOptions::default();
@@ -946,7 +946,7 @@ fn lua_malformed_and_dos() {
         deep.push('}');
     }
     assert!(
-        parse_lua_cst_with_options(
+        parse_lua_cst(
             src_buf(&deep),
             LuaOptions {
                 max_depth: 64,
@@ -958,7 +958,7 @@ fn lua_malformed_and_dos() {
 
     // max_nodes budget
     assert!(
-        parse_lua_cst_with_options(
+        parse_lua_cst(
             src_buf(b"return { 1, 2, 3, 4, 5 }"),
             LuaOptions {
                 max_nodes: 3,
@@ -1245,9 +1245,13 @@ fn dotenv_expansion_enforces_global_limits_and_single_pass_escapes() {
     for _ in 0..24 {
         bomb.push_str("A=$A$A\n");
     }
-    let btree = parse_dotenv_cst(src_buf(&bomb)).unwrap();
+    let btree = parse_dotenv_cst(
+        src_buf(&bomb),
+        stury::formats::dotenv::DotenvOptions::default(),
+    )
+    .unwrap();
     assert_eq!(
-        project_dotenv_tape_with_options(&btree, exp_opts).unwrap_err(),
+        project_dotenv_tape(&btree, exp_opts).unwrap_err(),
         EditError::Limit(CstLimitError::NodeLimitExceeded)
     );
 
@@ -1261,9 +1265,13 @@ fn dotenv_expansion_enforces_global_limits_and_single_pass_escapes() {
         deep.push('}');
     }
     deep.push_str("\"\n");
-    let dtree = parse_dotenv_cst(src_buf(&deep)).unwrap();
+    let dtree = parse_dotenv_cst(
+        src_buf(&deep),
+        stury::formats::dotenv::DotenvOptions::default(),
+    )
+    .unwrap();
     assert_eq!(
-        project_dotenv_tape_with_options(&dtree, exp_opts).unwrap_err(),
+        project_dotenv_tape(&dtree, exp_opts).unwrap_err(),
         EditError::Limit(CstLimitError::NodeLimitExceeded)
     );
 }
@@ -1325,8 +1333,9 @@ fn ini_empty_section_insert_root_scope_and_reopened_sections() {
             cid(root),
             Position::After(cid(rsec)),
             CommentPolicy::PreserveDetached,
-        ),
-        Err(EditError::LayoutConflict)
+        )
+        .err(),
+        Some(EditError::LayoutConflict)
     );
     assert_eq!(ini.rename(&mut r, cid(g), "sec"), Err(EditError::BadName));
     assert_eq!(ini.rename(&mut r, cid(rsec), "g"), Err(EditError::BadName));
@@ -1334,7 +1343,8 @@ fn ini_empty_section_insert_root_scope_and_reopened_sections() {
     // Reopened `[sec]`: preserves comments on both headers, accurate close span, full rename & delete.
     let reopened = "; first\n[s]\na = 1\n[other]\nx = 9\n; second\n[s]\nb = 2\n";
     let mut rt = ini.parse(src_buf(reopened)).unwrap();
-    let (tape, facts, _) = project_ini_tape(&rt).unwrap();
+    let (tape, facts, _) =
+        project_ini_tape(&rt, stury::formats::ini::IniOptions::default()).unwrap();
     let comments: Vec<_> = facts
         .as_ref()
         .unwrap()
@@ -1550,7 +1560,8 @@ fn lua_semicolon_delimiters_move_node_preamble_comments_and_scaling() {
     let top_t = lua
         .parse(src_buf(b"-- top\na = 1\nb = 2 -- tail\n"))
         .unwrap();
-    let (_, top_f, _) = project_lua_tape(&top_t).unwrap();
+    let (_, top_f, _) =
+        project_lua_tape(&top_t, stury::formats::lua::LuaOptions::default()).unwrap();
     let top_c = top_f
         .as_ref()
         .unwrap()
@@ -1565,7 +1576,8 @@ fn lua_semicolon_delimiters_move_node_preamble_comments_and_scaling() {
             b"return {\n  -- head\n  [\"k\"] = 1, -- inline\n}\n",
         ))
         .unwrap();
-    let (brk_tape, brk_f, _) = project_lua_tape(&brk_t).unwrap();
+    let (brk_tape, brk_f, _) =
+        project_lua_tape(&brk_t, stury::formats::lua::LuaOptions::default()).unwrap();
     let brk_c = brk_f
         .as_ref()
         .unwrap()
@@ -1615,14 +1627,16 @@ fn lua_semicolon_delimiters_move_node_preamble_comments_and_scaling() {
     let eq_pad = "=".repeat(401);
     let valid_lit = format!("return [{eq_pad}[\n{adv}]{eq_pad}]");
     let at = lua.parse(src_buf(&valid_lit)).unwrap();
-    let (atape, afacts, _) = project_lua_tape(&at).unwrap();
+    let (atape, afacts, _) =
+        project_lua_tape(&at, stury::formats::lua::LuaOptions::default()).unwrap();
     let rendered = write_with(
         LuaWriter::new(WriteOptions::default()).unwrap(),
         &atape,
         afacts.as_ref(),
     );
     let rt2 = lua.parse(src_buf(&rendered)).unwrap();
-    let (rtape2, _, _) = project_lua_tape(&rt2).unwrap();
+    let (rtape2, _, _) =
+        project_lua_tape(&rt2, stury::formats::lua::LuaOptions::default()).unwrap();
     assert_eq!(render_tape_json(&rtape2), render_tape_json(&atape));
 }
 
@@ -1640,9 +1654,9 @@ fn lua_preamble_byte_budget_and_lexical_scoping() {
          local d = {{c,c,c,c,c,c,c,c,c,c}}\n\
          return d\n"
     );
-    let tree = parse_lua_cst(src_buf(&bomb)).unwrap();
+    let tree = parse_lua_cst(src_buf(&bomb), stury::formats::lua::LuaOptions::default()).unwrap();
     assert_eq!(
-        project_lua_tape(&tree).unwrap_err(),
+        project_lua_tape(&tree, stury::formats::lua::LuaOptions::default()).unwrap_err(),
         EditError::Limit(CstLimitError::NodeLimitExceeded)
     );
 
@@ -2097,9 +2111,13 @@ fn config_escape_expansion_ini_index_and_lua_security_and_leading_comments() {
         unclosed
     );
     let unclosed_tail = format!("A={}}}\n", "${".repeat(10_000));
-    let dt = parse_dotenv_cst(src_buf(&unclosed_tail)).unwrap();
+    let dt = parse_dotenv_cst(
+        src_buf(&unclosed_tail),
+        stury::formats::dotenv::DotenvOptions::default(),
+    )
+    .unwrap();
     assert_eq!(
-        project_dotenv_tape_with_options(
+        project_dotenv_tape(
             &dt,
             DotenvOptions {
                 expand: true,
@@ -2115,8 +2133,12 @@ fn config_escape_expansion_ini_index_and_lua_security_and_leading_comments() {
     for i in 0..2_000 {
         big_ini.push_str(&format!("[s{i}]\nk = {i}\n"));
     }
-    let it = parse_ini_cst(SourceBuf::from_utf8(big_ini.clone().into_bytes()).unwrap()).unwrap();
-    let (itape, _, _) = project_ini_tape(&it).unwrap();
+    let it = parse_ini_cst(
+        SourceBuf::from_utf8(big_ini.clone().into_bytes()).unwrap(),
+        stury::formats::ini::IniOptions::default(),
+    )
+    .unwrap();
+    let (itape, _, _) = project_ini_tape(&it, stury::formats::ini::IniOptions::default()).unwrap();
     let written = write_with(
         IniWriter::new(WriteOptions::default()).unwrap(),
         &itape,
@@ -2125,8 +2147,15 @@ fn config_escape_expansion_ini_index_and_lua_security_and_leading_comments() {
     assert!(written.contains("[s1999]"));
 
     let collide_ini = format!("{big_ini}[g0]\nx = 1\n");
-    let cit = parse_ini_cst(src_buf(&collide_ini)).unwrap();
-    assert_eq!(project_ini_tape(&cit).unwrap_err(), EditError::SyntaxError);
+    let cit = parse_ini_cst(
+        src_buf(&collide_ini),
+        stury::formats::ini::IniOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        project_ini_tape(&cit, stury::formats::ini::IniOptions::default()).unwrap_err(),
+        EditError::SyntaxError
+    );
 
     // 4. Lua preamble lookup scales linearly, duplicate-key DAG is budgeted, and max_depth applies
     //    uniformly across aliased tables, recursive build_val, and hex-float exponents.
@@ -2149,15 +2178,23 @@ fn config_escape_expansion_ini_index_and_lua_security_and_leading_comments() {
          local e = {{d,d,d,d,d,d,d,d,d,d}}\n\
          return e\n"
     );
-    let dtree = parse_lua_cst(src_buf(&dup_dag)).unwrap();
+    let dtree = parse_lua_cst(
+        src_buf(&dup_dag),
+        stury::formats::lua::LuaOptions::default(),
+    )
+    .unwrap();
     assert_eq!(
-        project_lua_tape(&dtree).unwrap_err(),
+        project_lua_tape(&dtree, stury::formats::lua::LuaOptions::default()).unwrap_err(),
         EditError::Limit(CstLimitError::NodeLimitExceeded)
     );
 
-    let alias_deep = parse_lua_cst(src_buf(b"local a = {{{1}}}; return {{{a}}}")).unwrap();
+    let alias_deep = parse_lua_cst(
+        src_buf(b"local a = {{{1}}}; return {{{a}}}"),
+        stury::formats::lua::LuaOptions::default(),
+    )
+    .unwrap();
     assert_eq!(
-        project_lua_tape_with_options(
+        project_lua_tape(
             &alias_deep,
             LuaOptions {
                 max_depth: 4,
@@ -2188,8 +2225,13 @@ fn config_escape_expansion_ini_index_and_lua_security_and_leading_comments() {
 
     // 5. Leading comments before `return { ... }` are preserved in TreeFacts so FactsPolicy::Refuse sees them.
     let commented_lua = b"-- top-of-file comment\nreturn { a = 1 }\n";
-    let ctree = parse_lua_cst(src_buf(commented_lua)).unwrap();
-    let (_, cfacts, _) = project_lua_tape(&ctree).unwrap();
+    let ctree = parse_lua_cst(
+        src_buf(commented_lua),
+        stury::formats::lua::LuaOptions::default(),
+    )
+    .unwrap();
+    let (_, cfacts, _) =
+        project_lua_tape(&ctree, stury::formats::lua::LuaOptions::default()).unwrap();
     assert!(
         cfacts.is_some_and(|f| f
             .facts_for(0)
@@ -2197,11 +2239,19 @@ fn config_escape_expansion_ini_index_and_lua_security_and_leading_comments() {
             .any(|e| matches!(e.kind, FactKind::Comment(_)))),
         "leading comment before `return` must be recorded in TreeFacts"
     );
-    let refused = stury::convert(commented_lua, FormatId::Lua, FormatId::Json, &{
-        let mut __o = WriteOptions::default();
-        __o.facts_policy = FactsPolicy::Refuse;
-        __o
-    });
+    let refused = stury::convert(
+        commented_lua,
+        FormatId::Lua,
+        FormatId::Json,
+        None,
+        &{
+            let mut __o = WriteOptions::default();
+            __o.facts_policy = FactsPolicy::Refuse;
+            __o
+        },
+        &stury::host::InlineExecutor,
+        &stury::host::NeverCancel,
+    );
     assert!(
         refused.is_err(),
         "Lua->JSON under FactsPolicy::Refuse must reject dropped leading comment"
@@ -2216,7 +2266,7 @@ fn hcl_template_expr_uses_dedicated_fact_mask_and_refuses_lossy_writes() {
     use stury::model::write::{FactsPolicy, FormatWriter};
 
     let hcl_src = b"expr = var.foo + 1\ntpl = \"hello ${var.name}\"\n";
-    let tree = parse_hcl_cst(src_buf(hcl_src)).unwrap();
+    let tree = parse_hcl_cst(src_buf(hcl_src), stury::formats::hcl::HclLimits::default()).unwrap();
     let (tape, facts, _) = project_hcl_tape(&tree).unwrap();
     let facts = facts.expect("HCL facts present");
     assert!(facts.mask().contains(FactMask::TEMPLATE_EXPR));
@@ -2252,27 +2302,60 @@ fn hcl_template_expr_uses_dedicated_fact_mask_and_refuses_lossy_writes() {
     };
     for dst in [FormatId::Toml, FormatId::Ini, FormatId::Lua] {
         assert!(
-            stury::convert(hcl_src, FormatId::Hcl, dst, &refuse).is_err(),
+            stury::convert(
+                hcl_src,
+                FormatId::Hcl,
+                dst,
+                None,
+                &refuse,
+                &stury::host::InlineExecutor,
+                &stury::host::NeverCancel,
+            )
+            .is_err(),
             "expected FactsPolicy::Refuse error converting HCL template/expr to {dst}"
         );
     }
     #[cfg(feature = "fmt-yaml")]
     assert!(
-        stury::convert(hcl_src, FormatId::Hcl, FormatId::Yaml, &refuse).is_err(),
+        stury::convert(
+            hcl_src,
+            FormatId::Hcl,
+            FormatId::Yaml,
+            None,
+            &refuse,
+            &stury::host::InlineExecutor,
+            &stury::host::NeverCancel,
+        )
+        .is_err(),
         "expected FactsPolicy::Refuse error converting HCL template/expr to YAML"
     );
 }
 
 #[test]
 fn toml_writer_quotes_foreign_plain_datetime_strings_and_emits_value_inline_comments() {
-    use stury::formats::toml::{TomlSpec, parse_toml_cst_with_spec, project_toml_tape, write_toml};
+    use stury::formats::toml::{TomlWriter, parse_toml_cst, project_toml_tape};
+    use stury::model::write::FormatWriter;
+    let write_toml = |tape: &stury::model::TreeTape<'_>,
+                      facts: Option<&stury::model::facts::TreeFacts>,
+                      opts: WriteOptions,
+                      out: &mut Vec<u8>| {
+        let mut w = TomlWriter::new(opts)?;
+        let r1 = w.write_tree(tape, facts, out)?;
+        let r2 = w.finish(out)?;
+        Ok::<_, stury::model::write::WriteError>(stury::model::write::WriteReport {
+            bytes_written: r1.bytes_written + r2.bytes_written,
+            dropped_facts: r1.dropped_facts | r2.dropped_facts,
+        })
+    };
     use stury::model::NodeKind;
     use stury::model::facts::{FactKind, FactMask, FactStyle};
 
     // 1. Plain strings from INI/Dotenv matching TOML datetime syntax must stay quoted strings.
     let ini_src = b"d = 2024-01-15\nt = 12:30:00\nts = 2024-01-15T12:30:00Z\n";
-    let ini_tree = parse_ini_cst(src_buf(ini_src)).unwrap();
-    let (ini_tape, ini_facts, _) = project_ini_tape(&ini_tree).unwrap();
+    let ini_tree =
+        parse_ini_cst(src_buf(ini_src), stury::formats::ini::IniOptions::default()).unwrap();
+    let (ini_tape, ini_facts, _) =
+        project_ini_tape(&ini_tree, stury::formats::ini::IniOptions::default()).unwrap();
     let mut toml_out = Vec::new();
     write_toml(
         &ini_tape,
@@ -2288,7 +2371,11 @@ fn toml_writer_quotes_foreign_plain_datetime_strings_and_emits_value_inline_comm
         toml_s.contains("ts = \"2024-01-15T12:30:00Z\""),
         "got:\n{toml_s}"
     );
-    let rt_tree = parse_toml_cst_with_spec(src_buf(&toml_s), TomlSpec::V1_1).unwrap();
+    let rt_tree = parse_toml_cst(
+        src_buf(&toml_s),
+        &stury::formats::toml::TomlParseOptions::default(),
+    )
+    .unwrap();
     let (rt_tape, _, _) = project_toml_tape(&rt_tree).unwrap();
     assert!(
         rt_tape
@@ -2299,7 +2386,11 @@ fn toml_writer_quotes_foreign_plain_datetime_strings_and_emits_value_inline_comm
     );
 
     // 2. Explicit FactStyle::Temporal on a valid TOML local-time string emits unquoted.
-    let raw_tape = stury::formats::json::build(br#"{"lt":"07:32:00"}"#).unwrap();
+    let raw_tape = stury::formats::json::build(
+        br#"{"lt":"07:32:00"}"#,
+        stury::formats::json::ParseOptions::default(),
+    )
+    .unwrap();
     let mut tf = stury::model::facts::TreeFacts::new();
     tf.push(2, FactKind::Style(FactStyle::Temporal));
     let mut temporal_out = Vec::new();
@@ -2315,7 +2406,11 @@ fn toml_writer_quotes_foreign_plain_datetime_strings_and_emits_value_inline_comm
     // 3. Value-node inline comments in TOML are emitted cleanly without dropping COMMENT.
     let commented_toml =
         b"# head\na = 1 # inline note\narr = [\n  # item note\n  2\n] # arr note\n";
-    let ct = parse_toml_cst_with_spec(src_buf(commented_toml), TomlSpec::V1_1).unwrap();
+    let ct = parse_toml_cst(
+        src_buf(commented_toml),
+        &stury::formats::toml::TomlParseOptions::default(),
+    )
+    .unwrap();
     let (ctape, cfacts, _) = project_toml_tape(&ct).unwrap();
     let mut cout = Vec::new();
     let crep = write_toml(&ctape, cfacts.as_ref(), WriteOptions::default(), &mut cout).unwrap();
@@ -2325,7 +2420,13 @@ fn toml_writer_quotes_foreign_plain_datetime_strings_and_emits_value_inline_comm
         &cs,
         &["# head", "a = 1 # inline note", "# item note", "# arr note"],
     );
-    assert!(stury::formats::toml::validate(cs.as_bytes()).is_ok());
+    assert!(
+        stury::formats::toml::validate(
+            cs.as_bytes(),
+            &stury::formats::toml::TomlParseOptions::default()
+        )
+        .is_ok()
+    );
 }
 
 #[test]
@@ -2335,8 +2436,10 @@ fn ini_dotenv_properties_and_lua_writers_emit_tree_facts_comments() {
 
     // 1. INI comments (root/section/key/inline) round-trip cleanly.
     let ini_src = b"# top\na = 1 # inline a\n# sec note\n[srv]\n# host note\nhost = localhost # inline host\n";
-    let itree = parse_ini_cst(src_buf(ini_src)).unwrap();
-    let (itape, ifacts, _) = project_ini_tape(&itree).unwrap();
+    let itree =
+        parse_ini_cst(src_buf(ini_src), stury::formats::ini::IniOptions::default()).unwrap();
+    let (itape, ifacts, _) =
+        project_ini_tape(&itree, stury::formats::ini::IniOptions::default()).unwrap();
     let mut iout = Vec::new();
     let irep = IniWriter::new(WriteOptions::default())
         .unwrap()
@@ -2353,14 +2456,20 @@ fn ini_dotenv_properties_and_lua_writers_emit_tree_facts_comments() {
     ] {
         assert!(is.contains(frag), "INI missing {frag:?} in:\n{is}");
     }
-    let irt = parse_ini_cst(src_buf(&is)).unwrap();
-    let (irt_tape, _, _) = project_ini_tape(&irt).unwrap();
+    let irt = parse_ini_cst(src_buf(&is), stury::formats::ini::IniOptions::default()).unwrap();
+    let (irt_tape, _, _) =
+        project_ini_tape(&irt, stury::formats::ini::IniOptions::default()).unwrap();
     assert_eq!(render_tape_json(&irt_tape), render_tape_json(&itape));
 
     // 2. Dotenv comments (head + inline) round-trip cleanly.
     let env_src = b"# env head\nFOO=bar # env inline\n";
-    let etree = parse_dotenv_cst(src_buf(env_src)).unwrap();
-    let (etape, efacts, _) = project_dotenv_tape(&etree).unwrap();
+    let etree = parse_dotenv_cst(
+        src_buf(env_src),
+        stury::formats::dotenv::DotenvOptions::default(),
+    )
+    .unwrap();
+    let (etape, efacts, _) =
+        project_dotenv_tape(&etree, stury::formats::dotenv::DotenvOptions::default()).unwrap();
     let mut eout = Vec::new();
     let erep = DotenvWriter::new(WriteOptions::default())
         .unwrap()
@@ -2369,14 +2478,27 @@ fn ini_dotenv_properties_and_lua_writers_emit_tree_facts_comments() {
     assert!(!erep.dropped_facts.contains(FactMask::COMMENT));
     let es = String::from_utf8(eout).unwrap();
     assert_contains_all(&es, &["# env head", "FOO=bar # env inline"]);
-    let ert = parse_dotenv_cst(src_buf(&es)).unwrap();
-    let (ert_tape, _, _) = project_dotenv_tape(&ert).unwrap();
+    let ert = parse_dotenv_cst(
+        src_buf(&es),
+        stury::formats::dotenv::DotenvOptions::default(),
+    )
+    .unwrap();
+    let (ert_tape, _, _) =
+        project_dotenv_tape(&ert, stury::formats::dotenv::DotenvOptions::default()).unwrap();
     assert_eq!(render_tape_json(&ert_tape), render_tape_json(&etape));
 
     // 3. Properties comments round-trip cleanly (full-line, never corrupting values).
     let prop_src = b"! prop header\n# key comment\nk = val\n";
-    let ptree = parse_properties_cst(src_buf(prop_src)).unwrap();
-    let (ptape, pfacts, _) = project_properties_tape(&ptree).unwrap();
+    let ptree = parse_properties_cst(
+        src_buf(prop_src),
+        stury::formats::properties::PropertiesOptions::default(),
+    )
+    .unwrap();
+    let (ptape, pfacts, _) = project_properties_tape(
+        &ptree,
+        stury::formats::properties::PropertiesOptions::default(),
+    )
+    .unwrap();
     let mut pout = Vec::new();
     let prep = PropertiesWriter::new(WriteOptions::default())
         .unwrap()
@@ -2385,14 +2507,24 @@ fn ini_dotenv_properties_and_lua_writers_emit_tree_facts_comments() {
     assert!(!prep.dropped_facts.contains(FactMask::COMMENT));
     let ps = String::from_utf8(pout).unwrap();
     assert_contains_all(&ps, &["! prop header", "# key comment"]);
-    let prt = parse_properties_cst(src_buf(&ps)).unwrap();
-    let (prt_tape, _, _) = project_properties_tape(&prt).unwrap();
+    let prt = parse_properties_cst(
+        src_buf(&ps),
+        stury::formats::properties::PropertiesOptions::default(),
+    )
+    .unwrap();
+    let (prt_tape, _, _) = project_properties_tape(
+        &prt,
+        stury::formats::properties::PropertiesOptions::default(),
+    )
+    .unwrap();
     assert_eq!(render_tape_json(&prt_tape), render_tape_json(&ptape));
 
     // 4. Lua comments round-trip cleanly in BOTH pretty and compact mode.
     let lua_src = b"-- file lead\nreturn {\n  -- entry note\n  a = 1, -- inline a\n}\n";
-    let ltree = parse_lua_cst(src_buf(lua_src)).unwrap();
-    let (ltape, lfacts, _) = project_lua_tape(&ltree).unwrap();
+    let ltree =
+        parse_lua_cst(src_buf(lua_src), stury::formats::lua::LuaOptions::default()).unwrap();
+    let (ltape, lfacts, _) =
+        project_lua_tape(&ltree, stury::formats::lua::LuaOptions::default()).unwrap();
     for compact in [false, true] {
         let mut lout = Vec::new();
         let lrep = LuaWriter::new({
@@ -2410,8 +2542,9 @@ fn ini_dotenv_properties_and_lua_writers_emit_tree_facts_comments() {
             validate_lua(ls.as_bytes()).is_ok(),
             "invalid lua compact={compact}:\n{ls}"
         );
-        let lrt = parse_lua_cst(src_buf(&ls)).unwrap();
-        let (lrt_tape, _, _) = project_lua_tape(&lrt).unwrap();
+        let lrt = parse_lua_cst(src_buf(&ls), stury::formats::lua::LuaOptions::default()).unwrap();
+        let (lrt_tape, _, _) =
+            project_lua_tape(&lrt, stury::formats::lua::LuaOptions::default()).unwrap();
         assert_eq!(render_tape_json(&lrt_tape), render_tape_json(&ltape));
     }
 }

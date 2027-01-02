@@ -26,11 +26,10 @@ fn _stury(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<convert::ThreadPool>()?;
 
     // Core functions
-    m.add_function(wrap_pyfunction!(ops::version, m)?)?;
+    m.add("__version__", stury::VERSION)?;
     m.add_function(wrap_pyfunction!(ops::sniff, m)?)?;
     m.add_function(wrap_pyfunction!(ops::validate, m)?)?;
     m.add_function(wrap_pyfunction!(ops::convert, m)?)?;
-    m.add_function(wrap_pyfunction!(ops::format, m)?)?;
     m.add_function(wrap_pyfunction!(ops::diff, m)?)?;
     m.add_function(wrap_pyfunction!(ops::patch, m)?)?;
     m.add_function(wrap_pyfunction!(ops::merge, m)?)?;
@@ -40,8 +39,6 @@ fn _stury(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(ops::decompress, m)?)?;
     m.add_function(wrap_pyfunction!(ops::query, m)?)?;
     m.add_function(wrap_pyfunction!(ops::query_arrow, m)?)?;
-    m.add_function(wrap_pyfunction!(ops::sql, m)?)?;
-    m.add_function(wrap_pyfunction!(ops::write, m)?)?;
     m.add_class::<ops::SniffResult>()?;
     m.add_class::<ops::MergeResultPy>()?;
     m.add_class::<ops::PartialJsonParser>()?;

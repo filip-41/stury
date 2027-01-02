@@ -13,19 +13,16 @@ pub(crate) mod write;
 pub use clf::is_clf_line;
 pub use parse::{
     LogfmtSummary, for_each_logfmt_tape, inspect_logfmt, parse_logfmt_tape, stream_logfmt_zero_dom,
-    validate_logfmt, validate_logfmt_with_options,
+    validate_logfmt,
 };
 #[allow(unused_imports)]
-pub(crate) use parse::{for_each_logfmt_tape_with_bom, is_strict_json_number, is_valid_logfmt_key};
-#[doc(hidden)]
-pub use parse::{stream_logfmt_zero_dom_with_bom, validate_logfmt_with_bom};
+pub(crate) use parse::{is_strict_json_number, is_valid_logfmt_key};
 #[cfg(feature = "__columnar")]
 #[allow(unused_imports)]
 pub(crate) use table::supports_raw_byte_predicate;
 #[cfg(feature = "__columnar")]
 pub use table::{
     LogfmtProjectedCursor, LogfmtProjectedReader, LogfmtTableResult, read_logfmt_table_batches,
-    read_logfmt_table_batches_parallel, read_logfmt_table_batches_parallel_with_budget,
     sniff_logfmt_schema,
 };
 #[cfg(feature = "__columnar")]
@@ -65,6 +62,9 @@ pub struct LogfmtOptions {
     pub max_depth: usize,
     /// Optional maximum tape node count per record (`0` = unbounded).
     pub max_nodes: usize,
+    /// Strip a leading UTF-8 BOM (`EF BB BF`) at offset `0` (default `true`; set `false` for
+    /// non-initial stream chunks).
+    pub strip_bom: bool,
 }
 
 impl Default for LogfmtOptions {
@@ -76,6 +76,7 @@ impl Default for LogfmtOptions {
             typed_scalars: true,
             max_depth: crate::model::DEFAULT_MAX_DEPTH,
             max_nodes: 0,
+            strip_bom: true,
         }
     }
 }

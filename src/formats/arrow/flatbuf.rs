@@ -29,6 +29,12 @@ fn fits(off: usize, len: usize, max: usize) -> bool {
     off.checked_add(len).is_some_and(|e| e <= max)
 }
 
+struct FbVec<'buf> {
+    count: usize,
+    start: usize,
+    bytes: &'buf [u8],
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct FbTable<'buf> {
     buf: &'buf [u8],
@@ -60,7 +66,7 @@ impl<'buf> FbVerifier<'buf> {
         }
     }
 
-    pub(crate) fn charge_str(&mut self, len: usize) -> Result<(), ArrowError> {
+    fn charge_str(&mut self, len: usize) -> Result<(), ArrowError> {
         let add = len.saturating_add(core::mem::size_of::<String>());
         self.str_bytes = self.str_bytes.saturating_add(add);
         ensure(self.str_bytes <= self.max_str_bytes, "FB str budget")
@@ -177,12 +183,12 @@ impl<'buf> FbTable<'buf> {
         self.uoffset(vt)?.map(|t| v.table_at(t)).transpose()
     }
 
-    pub(crate) fn get_struct_bytes(
+    fn struct_bytes_at(
         &self,
         vt: usize,
         elem: usize,
         align: usize,
-    ) -> Result<Option<(usize, &'buf [u8])>, ArrowError> {
+    ) -> Result<Option<FbVec<'buf>>, ArrowError> {
         let Some(vp) = self.uoffset(vt)? else {
             return Ok(None);
         };
@@ -194,7 +200,22 @@ impl<'buf> FbTable<'buf> {
             .and_then(|n| start.checked_add(n))
             .filter(|&e| e <= self.buf.len())
             .ok_or(bad("vec OOB"))?;
-        Ok(Some((count, &self.buf[start..end])))
+        Ok(Some(FbVec {
+            count,
+            start,
+            bytes: &self.buf[start..end],
+        }))
+    }
+
+    pub(crate) fn get_struct_bytes(
+        &self,
+        vt: usize,
+        elem: usize,
+        align: usize,
+    ) -> Result<Option<(usize, &'buf [u8])>, ArrowError> {
+        Ok(self
+            .struct_bytes_at(vt, elem, align)?
+            .map(|v| (v.count, v.bytes)))
     }
 
     pub(crate) fn get_vector_tables(
@@ -202,10 +223,10 @@ impl<'buf> FbTable<'buf> {
         v: &mut FbVerifier<'buf>,
         vt: usize,
     ) -> Result<Vec<FbTable<'buf>>, ArrowError> {
-        let Some((count, bytes)) = self.get_struct_bytes(vt, 4, 4)? else {
+        let Some(vec) = self.struct_bytes_at(vt, 4, 4)? else {
             return Ok(Vec::new());
         };
-        let base = self.uoffset(vt)?.unwrap() + 4;
+        let (count, base, bytes) = (vec.count, vec.start, vec.bytes);
         let mut out = Vec::with_capacity(count.min(1024));
         for (i, c) in bytes.as_chunks::<4>().0.iter().enumerate() {
             let p = (base + i * 4)

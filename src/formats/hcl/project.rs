@@ -120,7 +120,7 @@ impl SlotArena {
             let Some(nid) = c.as_node() else { continue };
             match tree.kind_of(nid) {
                 Some(SK_ATTR) => {
-                    let kt = attr_name_token(tree, nid).ok_or(EditError::SyntaxError)?;
+                    let kt = first_token_child(tree, nid).ok_or(EditError::SyntaxError)?;
                     let name = core::str::from_utf8(tree.token_bytes(kt))
                         .map_err(|_| EditError::SyntaxError)?;
                     if self.maps[mi].find(name).is_some() {
@@ -154,25 +154,38 @@ pub fn project_hcl_tape(
     proj.p.finish(tree.source().as_bytes().len() as u64)
 }
 
-macro_rules! fns { ($($i:item)*) => { $($i)* }; }
-fns! {
-    impl BodySlot {
-        fn owner(&self) -> NodeId {
-            match *self { Self::Attr(n) | Self::Block(n) | Self::LabelMap(n, ..) | Self::BlockArr(n, _) => n }
+impl BodySlot {
+    fn owner(&self) -> NodeId {
+        match *self {
+            Self::Attr(n) | Self::Block(n) | Self::LabelMap(n, ..) | Self::BlockArr(n, _) => n,
         }
     }
-    pub(crate) fn attr_name_token(t: &CstTree, n: NodeId) -> Option<TokenId> { t.children_of(n).first()?.as_token() }
-    pub(crate) fn attr_value_node(t: &CstTree, n: NodeId) -> Option<NodeId> { t.children_of(n).iter().find_map(|c| c.as_node()) }
-    pub(crate) fn member_key_token(t: &CstTree, n: NodeId) -> Option<TokenId> { t.children_of(n).first()?.as_token() }
-    pub(crate) fn member_value_node(t: &CstTree, n: NodeId) -> Option<NodeId> { t.children_of(n).iter().find_map(|c| c.as_node()) }
-    pub(crate) fn decode_hcl_key_cow<'a>(tree: &'a CstTree, tid: TokenId) -> Result<Cow<'a, str>, EditError> {
-        let raw = tree.token_bytes(tid);
-        if tree.is_tok_kind(tid, TK::STRING) { decode_hcl_string(raw) }
-        else { Ok(Cow::Borrowed(core::str::from_utf8(raw).map_err(|_| EditError::SyntaxError)?)) }
+}
+
+pub(crate) fn first_token_child(t: &CstTree, n: NodeId) -> Option<TokenId> {
+    t.children_of(n).first()?.as_token()
+}
+
+pub(crate) fn first_node_child(t: &CstTree, n: NodeId) -> Option<NodeId> {
+    t.children_of(n).iter().find_map(|c| c.as_node())
+}
+
+pub(crate) fn decode_hcl_key_cow<'a>(
+    tree: &'a CstTree,
+    tid: TokenId,
+) -> Result<Cow<'a, str>, EditError> {
+    let raw = tree.token_bytes(tid);
+    if tree.is_tok_kind(tid, TK::STRING) {
+        decode_hcl_string(raw)
+    } else {
+        Ok(Cow::Borrowed(
+            core::str::from_utf8(raw).map_err(|_| EditError::SyntaxError)?,
+        ))
     }
-    fn decode_hcl_key(tree: &CstTree, tid: TokenId) -> Result<String, EditError> {
-        decode_hcl_key_cow(tree, tid).map(Cow::into_owned)
-    }
+}
+
+fn decode_hcl_key(tree: &CstTree, tid: TokenId) -> Result<String, EditError> {
+    decode_hcl_key_cow(tree, tid).map(Cow::into_owned)
 }
 
 /// Extracts `(block_type, labels)` from an `SK_BLOCK` node.
@@ -322,7 +335,7 @@ impl<'t> Projector<'t> {
                     .children_of(vn)
                     .iter()
                     .filter_map(|c| {
-                        member_value_node(
+                        first_node_child(
                             self.p.tree,
                             c.as_node()
                                 .filter(|&n| self.p.tree.kind_of(n) == Some(SK::ITEM))?,
@@ -366,7 +379,7 @@ impl<'t> Projector<'t> {
                         self.emit_key(&key, owner, is_attr)?;
                         match self.arena.maps[m].entries[ei].1 {
                             BodySlot::Attr(an) => {
-                                let vn = attr_value_node(self.p.tree, an)
+                                let vn = first_node_child(self.p.tree, an)
                                     .ok_or(EditError::SyntaxError)?;
                                 if let Some(lt) = self.p.tree.last_token(an) {
                                     let vi = self.p.prov.len() as u32;
@@ -414,14 +427,14 @@ impl<'t> Projector<'t> {
                         let mem = ms[*next];
                         *next += 1;
                         let kt =
-                            member_key_token(self.p.tree, mem).ok_or(EditError::SyntaxError)?;
+                            first_token_child(self.p.tree, mem).ok_or(EditError::SyntaxError)?;
                         let ks = decode_hcl_key(self.p.tree, kt)?;
                         if !seen.insert(ks.clone()) {
                             return Err(EditError::SyntaxError);
                         }
                         self.emit_key(&ks, mem, true)?;
                         let vn =
-                            member_value_node(self.p.tree, mem).ok_or(EditError::SyntaxError)?;
+                            first_node_child(self.p.tree, mem).ok_or(EditError::SyntaxError)?;
                         self.emit_value(vn, &mut st)?;
                     } else {
                         st.pop();

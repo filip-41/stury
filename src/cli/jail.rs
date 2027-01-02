@@ -58,6 +58,21 @@ pub(crate) enum JailError {
     Io(String),
 }
 
+impl JailError {
+    /// Returns `true` for caller/policy violations mapped to usage errors rather than runtime I/O.
+    #[inline]
+    pub(crate) const fn is_usage(&self) -> bool {
+        matches!(
+            self,
+            Self::InvalidPath(_)
+                | Self::EscapesRoot(_)
+                | Self::SensitivePath(_)
+                | Self::SymlinkViolation(_)
+                | Self::NotRegular(_)
+        )
+    }
+}
+
 impl fmt::Display for JailError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -154,9 +169,37 @@ impl JailedWorkspace {
         &self.canon_root
     }
 
+    /// Replaces workspace root paths (including canonicalized alias and Windows verbatim form)
+    /// inside diagnostic messages with `<workspace>`.
+    pub(crate) fn sanitize_msg(&self, mut msg: String) -> String {
+        let replace_one = |m: &mut String, root: &Path| {
+            let s = root.to_string_lossy();
+            if !s.is_empty() && m.contains(s.as_ref()) {
+                *m = m.replace(s.as_ref(), "<workspace>");
+            }
+            let clean = strip_win_verbatim_path(root);
+            let cs = clean.to_string_lossy();
+            if !cs.is_empty() && cs != s && m.contains(cs.as_ref()) {
+                *m = m.replace(cs.as_ref(), "<workspace>");
+            }
+        };
+        if let Some(ref raw) = self.raw_root {
+            replace_one(&mut msg, raw);
+        }
+        replace_one(&mut msg, &self.canon_root);
+        let canon_s = self.canon_root.to_string_lossy();
+        if !canon_s.is_empty() {
+            let verbatim = format!(r"\\?\{canon_s}");
+            if msg.contains(&verbatim) {
+                msg = msg.replace(&verbatim, "<workspace>");
+            }
+        }
+        msg
+    }
+
     /// Rejects empty, NUL-containing, or Windows verbatim/device-prefixed inputs, joins relative
     /// paths against `base_dir` (defaulting to `canon_root`), and enforces lexical containment.
-    pub(crate) fn resolve_lexical_from(
+    fn resolve_lexical_from(
         &self,
         base_dir: &Path,
         raw: &str,
@@ -456,14 +499,39 @@ impl JailedWorkspace {
         Ok(())
     }
 
-    /// Opens an already-resolved canonical regular file inside `canon_root` with TOCTOU
-    /// symlink/inode verification, returning the open handle and verified metadata.
+    /// Opens an already-resolved canonical regular file inside `canon_root` under
+    /// [`JailPolicy::STRICT`] with TOCTOU symlink/inode verification, returning the open handle
+    /// and verified metadata.
     pub(crate) fn open_resolved_regular(
         &self,
         canon: &Path,
         label: &str,
     ) -> Result<(fs::File, fs::Metadata), JailError> {
+        self.open_resolved_regular_with_policy(canon, label, JailPolicy::STRICT)
+    }
+
+    /// Opens an already-resolved canonical regular file inside `canon_root` under `policy` with
+    /// pre- and post-open TOCTOU symlink/inode verification.
+    fn open_resolved_regular_with_policy(
+        &self,
+        canon: &Path,
+        label: &str,
+        policy: JailPolicy,
+    ) -> Result<(fs::File, fs::Metadata), JailError> {
         self.check_normal_rel(canon, label)?;
+        self.check_components_no_escape(canon, label, policy)?;
+        let re_canon = match canonicalize_no_verbatim(canon) {
+            Ok(c) => c,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(JailError::NotFound(format!("path '{label}' not found")));
+            }
+            Err(e) => return Err(JailError::Io(format!("cannot resolve '{label}': {e}"))),
+        };
+        if re_canon != canon {
+            return Err(JailError::SymlinkViolation(format!(
+                "path '{label}' changed canonical target before open"
+            )));
+        }
         let pre_meta = match fs::symlink_metadata(canon) {
             Ok(m) => m,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -491,33 +559,74 @@ impl JailedWorkspace {
         let post_meta = f
             .metadata()
             .map_err(|e| JailError::Io(format!("cannot stat '{label}': {e}")))?;
+        if !post_meta.is_file() {
+            return Err(JailError::NotRegular(format!(
+                "path '{label}' is not a regular file"
+            )));
+        }
+        let post_lmeta = match fs::symlink_metadata(canon) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(JailError::SymlinkViolation(format!(
+                    "path '{label}' disappeared during open"
+                )));
+            }
+            Err(e) => return Err(JailError::Io(format!("cannot stat '{label}': {e}"))),
+        };
+        if post_lmeta.file_type().is_symlink() {
+            return Err(JailError::SymlinkViolation(format!(
+                "path '{label}' changed to a symlink during open"
+            )));
+        }
+        if !post_lmeta.is_file() {
+            return Err(JailError::NotRegular(format!(
+                "path '{label}' is no longer a regular file after open"
+            )));
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
-            if !post_meta.is_file()
-                || post_meta.dev() != pre_meta.dev()
+            if post_meta.dev() != pre_meta.dev()
                 || post_meta.ino() != pre_meta.ino()
+                || post_lmeta.dev() != post_meta.dev()
+                || post_lmeta.ino() != post_meta.ino()
             {
                 return Err(JailError::SymlinkViolation(format!(
                     "path '{label}' changed during open (possible symlink swap)"
                 )));
             }
         }
+        #[cfg(not(unix))]
+        {
+            let post_canon = canonicalize_no_verbatim(canon)
+                .map_err(|e| JailError::Io(format!("cannot verify '{label}' after open: {e}")))?;
+            if post_canon != canon {
+                return Err(JailError::SymlinkViolation(format!(
+                    "path '{label}' changed canonical target during open"
+                )));
+            }
+        }
+        if let Some(parent) = canon.parent() {
+            let post_parent = canonicalize_no_verbatim(parent)
+                .map_err(|e| JailError::Io(format!("cannot verify parent for '{label}': {e}")))?;
+            if post_parent != parent || post_parent.strip_prefix(&self.canon_root).is_err() {
+                return Err(JailError::SymlinkViolation(format!(
+                    "parent directory of '{label}' changed during open"
+                )));
+            }
+        }
         Ok((f, post_meta))
     }
 
-    /// Reads an already-resolved canonical regular file bounded by `max_bytes` without re-resolving.
-    ///
-    /// Precondition: callers enforcing [`JailPolicy::block_sensitive`] must validate `canon` via
-    /// `resolve_existing*` or [`Self::check_sensitive_rel`] first; this method does not re-check
-    /// sensitive path components.
-    pub(crate) fn read_resolved_capped(
+    /// Reads an already-resolved canonical regular file bounded by `max_bytes` under `policy`.
+    pub(crate) fn read_resolved_capped_with_policy(
         &self,
         canon: &Path,
         label: &str,
         max_bytes: u64,
+        policy: JailPolicy,
     ) -> Result<Vec<u8>, JailError> {
-        let (f, post_meta) = self.open_resolved_regular(canon, label)?;
+        let (f, post_meta) = self.open_resolved_regular_with_policy(canon, label, policy)?;
         read_open_file_capped_with_meta(f, &post_meta, max_bytes).map_err(|e| match e {
             RegularReadErr::Io(op, e) if e.kind() == std::io::ErrorKind::NotFound => {
                 JailError::NotFound(format!("path '{label}' not found ({op})"))
@@ -532,6 +641,17 @@ impl JailedWorkspace {
         })
     }
 
+    /// Reads an already-resolved canonical regular file bounded by `max_bytes` under
+    /// [`JailPolicy::STRICT`] (enforcing containment, no symlinks, and blocked sensitive dirs).
+    pub(crate) fn read_resolved_capped(
+        &self,
+        canon: &Path,
+        label: &str,
+        max_bytes: u64,
+    ) -> Result<Vec<u8>, JailError> {
+        self.read_resolved_capped_with_policy(canon, label, max_bytes, JailPolicy::STRICT)
+    }
+
     /// Resolves `raw` from the workspace root and reads a regular file bounded by `max_bytes`.
     pub(crate) fn read_file_capped(
         &self,
@@ -540,7 +660,7 @@ impl JailedWorkspace {
         policy: JailPolicy,
     ) -> Result<(PathBuf, Vec<u8>), JailError> {
         let canon = self.resolve_existing(raw, policy)?;
-        let bytes = self.read_resolved_capped(&canon, raw, max_bytes)?;
+        let bytes = self.read_resolved_capped_with_policy(&canon, raw, max_bytes, policy)?;
         Ok((canon, bytes))
     }
 }

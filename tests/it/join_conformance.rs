@@ -20,7 +20,7 @@ use stury::engine::{
 use stury::formats::csv::{CsvOptions, CsvSchema, CsvSource, sniff_csv};
 use stury::formats::parquet::{ParquetReadOptions, ParquetSource};
 use stury::host::{
-    InlineExecutor, MemSpillIo, MonotonicClock, NeverCancel, OwnedReadAt, ReadAt, SpillIo,
+    InlineExecutor, MemSpillIo, NeverCancel, OwnedReadAt, ReadAt, SpillIo, SystemClock,
     ThreadPoolExecutor,
 };
 use stury::ir::{
@@ -521,7 +521,7 @@ fn dynamic_filter_parquet_and_csv_pushdown_and_pipeline_dag_parity() {
     ];
 
     let exec = ThreadPoolExecutor::new(4);
-    let clock = MonotonicClock::new();
+    let clock = SystemClock::new();
 
     for (build_keys, expected_tier) in build_cases {
         let dyn_slot = Arc::new(DynamicFilterSlot::new());
@@ -533,7 +533,7 @@ fn dynamic_filter_parquet_and_csv_pushdown_and_pipeline_dag_parity() {
         );
         let build_schema = vec![LogicalType::Int64, LogicalType::Int64];
         let build_batches = [build_batch];
-        let build_src = BatchSliceSource::new(build_schema.clone(), &build_batches);
+        let build_src = BatchSliceSource::new(&build_batches, Some(build_schema.clone()));
 
         let join_spec = JoinSpec::new(JoinKind::Inner, vec![0], vec![0]).with_dynamic_filter(
             DynamicFilterPushdown {
@@ -558,7 +558,7 @@ fn dynamic_filter_parquet_and_csv_pushdown_and_pipeline_dag_parity() {
             ..Default::default()
         };
         let pq_src = stury::formats::parquet::ParquetMorselSource::new(
-            ParquetSource::with_options(Arc::clone(&reader), pq_opts).unwrap(),
+            ParquetSource::new(Arc::clone(&reader), None, pq_opts).unwrap(),
         );
 
         let build_sink = Arc::new(
@@ -642,7 +642,7 @@ fn dynamic_filter_parquet_and_csv_pushdown_and_pipeline_dag_parity() {
     let left_batches = [left_b];
     let (matched_out, _) = probe_g
         .execute(
-            &BatchSliceSource::new(r_schema.clone(), &left_batches),
+            &BatchSliceSource::new(&left_batches, Some(r_schema.clone())),
             &exec,
             &NeverCancel,
             &clock,
@@ -734,10 +734,10 @@ fn sketches_ungrouped_grouped_parallel_and_external_spill_parity() {
     let (ug_out, _) = PipelineGraph::new()
         .with_sink(Sink::HashAggregate(ug_spec))
         .execute(
-            &BatchSliceSource::new(schema.clone(), &ug_batches),
+            &BatchSliceSource::new(&ug_batches, Some(schema.clone())),
             &exec,
             &NeverCancel,
-            &MonotonicClock::new(),
+            &SystemClock::new(),
         )
         .unwrap();
     let ug_row = &collect_rows(&ug_out)[0];
@@ -873,10 +873,10 @@ fn rollup_cube_grouping_sets_and_grouping_bitmasks() {
     let (cube_out, _) = PipelineGraph::new()
         .with_sink(Sink::HashAggregate(cube_spec))
         .execute(
-            &BatchSliceSource::new(schema.clone(), &cube_batches),
+            &BatchSliceSource::new(&cube_batches, Some(schema.clone())),
             &ThreadPoolExecutor::new(2),
             &NeverCancel,
-            &MonotonicClock::new(),
+            &SystemClock::new(),
         )
         .unwrap();
     let crows = collect_rows_sorted(&cube_out);
@@ -983,6 +983,7 @@ fn window_groups_exclude_ignore_nulls_and_interval_range() {
         std::slice::from_ref(&batch),
         &groups_spec,
         CmpMode::Sql3vl,
+        None,
         &InlineExecutor,
         &NeverCancel,
     )
@@ -1027,6 +1028,7 @@ fn window_groups_exclude_ignore_nulls_and_interval_range() {
             std::slice::from_ref(&batch),
             &ex_spec,
             CmpMode::Sql3vl,
+            None,
             &InlineExecutor,
             &NeverCancel,
         )
@@ -1069,6 +1071,7 @@ fn window_groups_exclude_ignore_nulls_and_interval_range() {
         &[date_batch],
         &date_spec,
         CmpMode::Sql3vl,
+        None,
         &InlineExecutor,
         &NeverCancel,
     )
@@ -1106,6 +1109,7 @@ fn window_groups_exclude_ignore_nulls_and_interval_range() {
         &[ts_batch],
         &ts_spec,
         CmpMode::Sql3vl,
+        None,
         &InlineExecutor,
         &NeverCancel,
     )
@@ -1338,7 +1342,7 @@ fn semi_join_exact_dynamic_filter_cross_type_and_nan_bounds() {
 #[test]
 fn build_sink_gates_dynamic_filter_pushdown_by_join_kind() {
     let exec = InlineExecutor;
-    let clock = MonotonicClock::new();
+    let clock = SystemClock::new();
     let build_schema = vec![LogicalType::Int64, LogicalType::Int64];
     let build_batches = [make_i64_pair_batch(&[(Some(1), 10), (Some(2), 20)])];
 
@@ -1355,7 +1359,7 @@ fn build_sink_gates_dynamic_filter_pushdown_by_join_kind() {
         (JoinKind::LeftDelim, true, false),
     ] {
         let slot = Arc::new(DynamicFilterSlot::new());
-        let src = BatchSliceSource::new(build_schema.clone(), &build_batches);
+        let src = BatchSliceSource::new(&build_batches, Some(build_schema.clone()));
         let spec = JoinSpec::new(kind, vec![0], vec![0])
             .with_null_eq(vec![null_eq])
             .with_dynamic_filter(DynamicFilterPushdown {
@@ -1572,7 +1576,7 @@ fn skew_horizontal_delim_joins_and_parallel_left_delim_probe() {
 
     // Parallel HashJoinProbeOp with LeftDelim must deduplicate globally across workers.
     let exec = ThreadPoolExecutor::new(4);
-    let clock = MonotonicClock::new();
+    let clock = SystemClock::new();
     let spec_ld = JoinSpec::new(JoinKind::LeftDelim, vec![0], vec![0]);
     let art = Arc::new(
         JoinBuildArtifact::build_from_batches(
@@ -1588,7 +1592,7 @@ fn skew_horizontal_delim_joins_and_parallel_left_delim_probe() {
     let probe_batches: Vec<OwnedBatch> = (0..16)
         .map(|i| make_i64_pair_batch(&[(Some(1), i), (Some(2), i + 100)]))
         .collect();
-    let probe_src = BatchSliceSource::new(schema.to_vec(), &probe_batches);
+    let probe_src = BatchSliceSource::new(&probe_batches, Some(schema.to_vec()));
     let art_for_op = Arc::clone(&art);
     let graph = PipelineGraph::new().with_operator_factory(Arc::new(move || {
         Box::new(HashJoinProbeOp::new(Arc::clone(&art_for_op)))
@@ -1634,6 +1638,7 @@ fn window_calendar_month_timestamp_range_clamping_and_saturation() {
         &[batch],
         &spec,
         CmpMode::Sql3vl,
+        None,
         &InlineExecutor,
         &NeverCancel,
     )
@@ -1671,6 +1676,7 @@ fn window_calendar_month_timestamp_range_clamping_and_saturation() {
         &[extreme_batch],
         &extreme_spec,
         CmpMode::Sql3vl,
+        None,
         &InlineExecutor,
         &NeverCancel,
     )
@@ -2165,7 +2171,7 @@ fn variant_join_typed_perfect_array_exact_in_list_and_utf8() {
 #[test]
 fn inline_unchained_sparse_i64_f64_joins_and_pipeline_df_pushdown() {
     let exec = ThreadPoolExecutor::new(4);
-    let clock = MonotonicClock::new();
+    let clock = SystemClock::new();
     let pool = BudgetPool::new(64 * 1024 * 1024, None);
 
     // Sparse keys spanning > PERFECT_ARRAY_MAX_SPAN so `UnchainedTable` inline `(i64, f64)` path
@@ -2256,7 +2262,7 @@ fn inline_unchained_sparse_i64_f64_joins_and_pipeline_df_pushdown() {
 
     // PipelineGraph with HashJoinBuildSink + DynamicFilterSlot + HashJoinProbeOp matches exact inner rows.
     let slot = Arc::new(DynamicFilterSlot::new());
-    let build_src = BatchSliceSource::new(schema.clone(), &build_batches);
+    let build_src = BatchSliceSource::new(&build_batches, Some(schema.clone()));
     let build_sink =
         Arc::new(HashJoinBuildSink::new(inner_spec).with_dynamic_filter_slot(Arc::clone(&slot)));
     let mut bg = PipelineGraph::empty(EngineConfig::default());
@@ -2275,7 +2281,7 @@ fn inline_unchained_sparse_i64_f64_joins_and_pipeline_df_pushdown() {
         art.dynamic_filter().unwrap().tier(),
         DynamicFilterTier::Tier2Sbbf256
     );
-    let probe_src = BatchSliceSource::new(schema, &probe_batches);
+    let probe_src = BatchSliceSource::new(&probe_batches, Some(schema));
     let art_op = Arc::clone(&art);
     let pg = PipelineGraph::new().with_operator_factory(Arc::new(move || {
         Box::new(HashJoinProbeOp::new(Arc::clone(&art_op)))
@@ -2289,7 +2295,7 @@ fn parallel_hash_join_probe_op_with_limit_sink_preserves_batch_seq_and_order() {
     let schema = vec![LogicalType::Int64, LogicalType::Int64];
     let pool = BudgetPool::new(usize::MAX, None);
     let exec = ThreadPoolExecutor::new(4);
-    let clock = MonotonicClock::new();
+    let clock = SystemClock::new();
 
     // Build side matches keys 1..=63 (key 0 is intentionally unmatched so batch_seq = 0 emits 0
     // rows while batch_seq = 1..64 each emit 5 rows, directly exercising LimitSink cutoff_seq).
@@ -2333,7 +2339,7 @@ fn parallel_hash_join_probe_op_with_limit_sink_preserves_batch_seq_and_order() {
         .collect();
 
     for _ in 0..8 {
-        let probe_src = BatchSliceSource::new(schema.clone(), &probe_batches);
+        let probe_src = BatchSliceSource::new(&probe_batches, Some(schema.clone()));
         let art_op = Arc::clone(&art);
         let pg = PipelineGraph::new()
             .with_operator_factory(Arc::new(move || {
@@ -2375,7 +2381,7 @@ fn parallel_hash_join_probe_op_with_limit_sink_preserves_batch_seq_and_order() {
         })
         .collect();
 
-    let dup_src = BatchSliceSource::new(schema.clone(), &dup_probes);
+    let dup_src = BatchSliceSource::new(&dup_probes, Some(schema.clone()));
     let dup_op = Arc::clone(&dup_art);
     let (all_out, _) = PipelineGraph::new()
         .with_operator_factory(Arc::new(move || {
@@ -2396,7 +2402,7 @@ fn parallel_hash_join_probe_op_with_limit_sink_preserves_batch_seq_and_order() {
         );
     }
 
-    let dup_lim_src = BatchSliceSource::new(schema, &dup_probes);
+    let dup_lim_src = BatchSliceSource::new(&dup_probes, Some(schema));
     let dup_op2 = Arc::clone(&dup_art);
     let (lim_out, _) = PipelineGraph::new()
         .with_operator_factory(Arc::new(move || {

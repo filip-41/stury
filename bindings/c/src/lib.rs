@@ -1,4 +1,4 @@
-//! Versioned C99/C11 ABI and Zero-Copy Apache Arrow C Data/Stream bindings for `stury`.
+//! C99/C11 ABI and Zero-Copy Apache Arrow C Data/Stream bindings for `stury`.
 //!
 //! All `unsafe` code is strictly isolated inside this crate with documented `// SAFETY:`
 //! invariants and every `extern "C"` entrypoint is wrapped in [`ffi_guard!`] so no Rust panic
@@ -22,9 +22,6 @@ use std::ffi::{CStr, c_char};
 use stury::FormatId;
 
 use crate::bytes::{req_bytes, req_str};
-
-/// Versioned ABI number returned by [`stury_abi_version`].
-pub const STURY_ABI_VERSION: u32 = 1;
 
 /// C ABI format identifier (`stury_format_t`).
 pub type SturyFormat = u32;
@@ -152,12 +149,6 @@ pub extern "C" fn stury_version() -> *const c_char {
     ffi_guard!(ret: VERSION_CSTR.as_ptr(), { VERSION_CSTR.as_ptr() })
 }
 
-/// Returns the versioned C ABI number (`STURY_ABI_VERSION`, currently `1`).
-#[unsafe(no_mangle)]
-pub extern "C" fn stury_abi_version() -> u32 {
-    ffi_guard!(ret: STURY_ABI_VERSION, { STURY_ABI_VERSION })
-}
-
 /// Non-destructively sniffs `data[..len]` and returns the detected [`SturyFormat`] (or
 /// `STURY_FORMAT_UNKNOWN` if unrecognized or `data == NULL`).
 ///
@@ -176,7 +167,7 @@ pub unsafe extern "C" fn stury_sniff(data: *const u8, len: usize) -> SturyFormat
     })
 }
 
-/// Resolves a format name or alias (e.g. `"json"`, `"parquet"`, `"ndjson"`, `"arrow"`) into a
+/// Resolves a canonical format name (e.g. `"json"`, `"parquet"`, `"ndjson"`, `"arrow"`) into a
 /// [`SturyFormat`] (or `STURY_FORMAT_UNKNOWN` if unrecognized).
 ///
 /// # Safety

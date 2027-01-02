@@ -1,4 +1,4 @@
-//! `stury pipeline <SPEC_OR_NAME> [--config PATH] [--dry-run] [--explain]` CLI subcommand.
+//! `stury pipeline <SPEC_OR_NAME> [--config PATH] [--explain]` CLI subcommand.
 //!
 //! Resolves declarative pipeline specs from standalone TOML/YAML/JSON files or `[pipeline.<name>]`
 //! sections inside `stury.toml`, attaches file/glob sources, anonymization keys/rules, compiled
@@ -121,11 +121,7 @@ fn parse_pipeline_schema_dialect(
 ) -> Result<SchemaDialect, E> {
     if let Some(raw) = explicit {
         let low = raw.trim().to_ascii_lowercase();
-        if let Some(d) = SchemaDialect::from_name(&low).or_else(|| {
-            low.starts_with("draft-")
-                .then(|| SchemaDialect::from_name(&format!("json-{low}")))
-                .flatten()
-        }) {
+        if let Some(d) = SchemaDialect::from_name(&low) {
             return Ok(d);
         }
         return Err(E::usage(format!(
@@ -227,11 +223,6 @@ pub(crate) fn run_pipeline(o: &CliOptions, cfg: Option<&ProjectConfig>) -> Res {
         spec.sink.format = Some(fmt);
     }
 
-    if o.merge_dry_run {
-        let mut out = io::stdout().lock();
-        let _ = write!(out, "{}", spec.format_explain());
-        return Ok(RunExit::Code(EXIT_OK));
-    }
     if o.explain && !o.explain_analyze {
         let mut se = io::stderr().lock();
         let _ = write!(se, "{}", spec.format_explain());
@@ -247,7 +238,7 @@ pub(crate) fn run_pipeline(o: &CliOptions, cfg: Option<&ProjectConfig>) -> Res {
         &base_dir,
         &spec.source.path,
         spec.source.format,
-        spec.source.effective_table(),
+        spec.source.table.as_deref(),
         spec.source.md_view.as_deref(),
         o,
     )?;
@@ -299,12 +290,13 @@ pub(crate) fn run_pipeline(o: &CliOptions, cfg: Option<&ProjectConfig>) -> Res {
                         .map_err(|e| E::usage(format!("stury: {}: {e}", spath.display())))?;
                     let dialect =
                         parse_pipeline_schema_dialect(&spath, &bytes, c.dialect.as_deref(), o)?;
-                    #[allow(clippy::field_reassign_with_default)]
-                    let opts = {
-                        let mut opts = SchemaLoadOptions::default();
-                        opts.dialect = Some(dialect);
-                        opts
-                    };
+                    let pin = c.dialect.as_deref().map(str::trim).is_some_and(|raw| {
+                        dialect.is_json() && !raw.eq_ignore_ascii_case("json-schema")
+                    }) || (c.dialect.is_none()
+                        && o.schema_draft.is_some()
+                        && dialect.is_json());
+                    let mut opts = SchemaLoadOptions::default();
+                    opts.dialect = pin.then_some(dialect);
                     let doc = load_schema_bytes(&bytes, dialect, &opts, &EmptyResolver)
                         .map_err(|e| E::usage(format!("stury: schema {}: {e}", spath.display())))?;
                     resources.schemas.insert(idx, Arc::new(doc));

@@ -631,18 +631,77 @@ impl<'a> Parser<'a> {
                 _ => None,
             } {
                 p.pos += 1;
-                (TableFactor::Table(name, Vec::new(), is_str_lit), false)
+                (TableFactor::Table(name, Vec::new(), is_str_lit), true)
+            } else if matches!(&p.cur().kind, Tok::Ident(_)) && p.peek(1).kind == Tok::LParen {
+                let (name, _) = p.parse_ident()?;
+                let mut seen_named = false;
+                let args = p.parse_paren_list(|q| {
+                    let arg_off = q.offset();
+                    let next = q.peek(1);
+                    let is_eq = next.kind == Tok::BinOp(super::super::lex::LexBinOp::Eq)
+                        && next.end - next.offset == 1;
+                    let is_named = match &q.cur().kind {
+                        Tok::Ident(s) => {
+                            next.kind == Tok::FatArrow
+                                || (is_eq
+                                    && !s.eq_ignore_ascii_case("true")
+                                    && !s.eq_ignore_ascii_case("false")
+                                    && !s.eq_ignore_ascii_case("null"))
+                        }
+                        Tok::QuotedIdent(_) => next.kind == Tok::FatArrow || is_eq,
+                        _ => false,
+                    };
+                    if is_named {
+                        seen_named = true;
+                        let (arg_name, _) = q.parse_ident()?;
+                        q.bump(); // consume `=>` or single-char `=`
+                        let value = q.parse_expr(0)?;
+                        Ok(TableFuncArg {
+                            name: Some(arg_name),
+                            value,
+                            offset: arg_off,
+                        })
+                    } else {
+                        let value = q.parse_expr(0)?;
+                        if seen_named {
+                            return Err(SqlError::new(
+                                arg_off,
+                                crate::lang::CompileErrorKind::Syntax,
+                                "positional argument cannot follow a named argument in table function call",
+                            ));
+                        }
+                        Ok(TableFuncArg {
+                            name: None,
+                            value,
+                            offset: arg_off,
+                        })
+                    }
+                })?;
+                (
+                    TableFactor::TableFunc {
+                        name,
+                        args,
+                        offset,
+                    },
+                    true,
+                )
             } else {
                 let (name, _) = p.parse_ident()?;
                 let mut path = Vec::new();
                 while p.eat(Tok::Dot) {
                     path.push(p.parse_ident()?.0);
                 }
-                (TableFactor::Table(name, path, false), false)
+                if !path.is_empty() && p.cur().kind == Tok::LParen {
+                    let full = format!("{name}.{}", path.join("."));
+                    return Err(p.err_here(format!(
+                        "qualified table functions ('{full}(...)') are not supported"
+                    )));
+                }
+                (TableFactor::Table(name, path, false), true)
             };
             let is_postfix_piv =
-                (p.is_kw("pivot") || p.is_kw("unpivot")) && p.peek(1).kind == Tok::LParen;
-            let (alias, col_aliases) = if is_postfix_piv {
+                |p: &Self| (p.is_kw("pivot") || p.is_kw("unpivot")) && p.peek(1).kind == Tok::LParen;
+            let (alias, col_aliases) = if is_postfix_piv(p) {
                 (None, Vec::new())
             } else if allows_cols {
                 p.parse_optional_table_alias()?
@@ -656,9 +715,11 @@ impl<'a> Parser<'a> {
                 offset,
             };
             // SQL-standard / Snowflake / DuckDB postfix table-modifier `tbl PIVOT (...)` / `UNPIVOT (...)`.
-            while (p.is_kw("pivot") || p.is_kw("unpivot")) && p.peek(1).kind == Tok::LParen {
+            let mut chain_steps = 0usize;
+            while is_postfix_piv(p) {
                 let mod_off = p.offset();
-                if p.eat_kw("pivot") {
+                p.step_chain(&mut chain_steps, mod_off)?;
+                let kind = if p.eat_kw("pivot") {
                     let (aggs, on_expr, in_values) = p.in_parens(|q| {
                         let aggs = q.parse_comma_list(|r| {
                             let e = r.parse_expr(0)?;
@@ -675,20 +736,14 @@ impl<'a> Parser<'a> {
                         let in_values = q.parse_paren_list(Self::parse_literal_value)?;
                         Ok((aggs, on_expr, in_values))
                     })?;
-                    let post_alias = p.parse_optional_alias()?;
-                    cur = TableRef::Factor {
-                        kind: TableFactor::Pivot(Box::new(PivotStmt {
-                            input: cur,
-                            on_expr,
-                            in_values,
-                            aggs,
-                            group_by: Vec::new(),
-                            offset: mod_off,
-                        })),
-                        alias: post_alias,
-                        col_aliases: Vec::new(),
+                    TableFactor::Pivot(Box::new(PivotStmt {
+                        input: cur,
+                        on_expr,
+                        in_values,
+                        aggs,
+                        group_by: Vec::new(),
                         offset: mod_off,
-                    };
+                    }))
                 } else {
                     p.pos += 1; // consume `unpivot`
                     let (value_col, name_col, on_cols) = p.in_parens(|q| {
@@ -699,21 +754,26 @@ impl<'a> Parser<'a> {
                         let cols = q.parse_paren_list(|r| Ok(r.parse_ident()?.0))?;
                         Ok((val_col, nm_col, cols))
                     })?;
-                    let post_alias = p.parse_optional_alias()?;
-                    cur = TableRef::Factor {
-                        kind: TableFactor::Unpivot(Box::new(UnpivotStmt {
-                            input: cur,
-                            on_cols,
-                            name_col,
-                            value_col,
-                            include_nulls: false,
-                            offset: mod_off,
-                        })),
-                        alias: post_alias,
-                        col_aliases: Vec::new(),
+                    TableFactor::Unpivot(Box::new(UnpivotStmt {
+                        input: cur,
+                        on_cols,
+                        name_col,
+                        value_col,
+                        include_nulls: false,
                         offset: mod_off,
-                    };
-                }
+                    }))
+                };
+                let post_alias = if is_postfix_piv(p) {
+                    None
+                } else {
+                    p.parse_optional_alias()?
+                };
+                cur = TableRef::Factor {
+                    kind,
+                    alias: post_alias,
+                    col_aliases: Vec::new(),
+                    offset: mod_off,
+                };
             }
             Ok(cur)
         })

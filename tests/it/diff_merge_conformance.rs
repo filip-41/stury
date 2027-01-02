@@ -9,14 +9,37 @@ use stury::model::columnar::{
     ValidityBitmap, VectorBatch, merge_and_promote,
 };
 use stury::ops::diff::{
-    ColumnarDiffOptions, ConflictKind, ConflictStrategy, DiffError, DiffOp, DiffOptions, DiffValue,
-    MergeError, MergeOptions, MergeResult, PatchError, PatchOptions, apply_patch_cst,
-    apply_patch_scalar, apply_patch_to_session, apply_patch_to_session_with_options,
-    apply_patch_value, apply_patch_value_with_options, diff_batches, diff_batches_with_options,
-    diff_scalars, diff_tapes, diff_to_json_patch, diff_values, merge_cst, merge_values,
-    parse_json_patch,
+    ColumnarDiffOptions, ColumnarDiffResult, ConflictKind, ConflictStrategy, DiffError, DiffOp,
+    DiffOptions, DiffValue, MergeError, MergeOptions, MergeResult, PatchError, PatchOptions,
+    apply_patch_cst, apply_patch_scalar,
+    apply_patch_to_session as apply_patch_to_session_with_options,
+    apply_patch_value as apply_patch_value_with_options, diff_batches as diff_batches_with_options,
+    diff_tapes, diff_to_json_patch, diff_values, merge_cst, merge_values, parse_json_patch,
 };
 use stury::ops::edit::{EditOptions, EditSession, FormatId};
+
+fn apply_patch_value(base: &DiffValue, ops: &[DiffOp]) -> Result<DiffValue, PatchError> {
+    apply_patch_value_with_options(base, ops, &PatchOptions::default())
+}
+fn apply_patch_to_session(session: &mut EditSession, ops: &[DiffOp]) -> Result<(), PatchError> {
+    apply_patch_to_session_with_options(session, ops, &PatchOptions::default())
+}
+fn diff_batches(
+    left: &[OwnedBatch],
+    right: &[OwnedBatch],
+    key_cols: &[usize],
+) -> Result<ColumnarDiffResult, DiffError> {
+    diff_batches_with_options(left, right, key_cols, &ColumnarDiffOptions::default())
+}
+fn diff_scalars(
+    a: &ScalarValue,
+    b: &ScalarValue,
+    opts: &DiffOptions<'_>,
+) -> Result<Vec<DiffOp>, DiffError> {
+    let lhs = DiffValue::try_from_scalar(a, opts.max_depth)?;
+    let rhs = DiffValue::try_from_scalar(b, opts.max_depth)?;
+    diff_values(&lhs, &rhs, opts)
+}
 
 // ============================================================================
 // Deterministic PRNG & random tree generator for round-trip property tests
@@ -377,7 +400,8 @@ fn diff_cross_format_json_and_yaml_tapes() {
     let yaml_bytes =
         b"# service config\nservice: api\nport: 9090\ntags:\n  - v1\n  - staging\nretries: 3\n";
 
-    let json_tape = json::build(json_bytes).expect("build json tape");
+    let json_tape = json::build(json_bytes, stury::formats::json::ParseOptions::default())
+        .expect("build json tape");
     let yaml_sess = EditSession::parse(yaml_bytes, FormatId::Yaml).expect("parse yaml cst");
     let (yaml_tape, _, _) = yaml_sess.project_tape().expect("project yaml tape");
 
@@ -1501,8 +1525,12 @@ fn duplicate_object_keys_follow_last_wins_equivalence_and_diff() {
     assert_eq!(b.content_hash(7), c.content_hash(7));
 
     // Removing a duplicated key must prune all earlier shadowed entries.
-    let dup_tape = json::build(br#"{"k":1,"k":2}"#).unwrap();
-    let empty_tape = json::build(br#"{}"#).unwrap();
+    let dup_tape = json::build(
+        br#"{"k":1,"k":2}"#,
+        stury::formats::json::ParseOptions::default(),
+    )
+    .unwrap();
+    let empty_tape = json::build(br#"{}"#, stury::formats::json::ParseOptions::default()).unwrap();
     let ops = diff_tapes(&dup_tape, &empty_tape, &DiffOptions::default()).unwrap();
     let patched = apply_patch_value(&DiffValue::from_tape(&dup_tape, 0), &ops).unwrap();
     assert!(patched.semantically_eq(&DiffValue::Object(vec![])));
@@ -1795,8 +1823,16 @@ fn columnar_diff_rejects_left_dups_when_right_empty_and_matches_cross_type_and_v
 #[test]
 fn diff_merge_patch_edge_cases_depth_overflow_yaml_typed_keys_and_lossless_decimals() {
     // 1. diff_tapes enforces max_depth instead of silently truncating to Null.
-    let deep_a = json::build(br#"{"a":{"b":{"c":1}}}"#).unwrap();
-    let deep_b = json::build(br#"{"a":{"b":{"c":2}}}"#).unwrap();
+    let deep_a = json::build(
+        br#"{"a":{"b":{"c":1}}}"#,
+        stury::formats::json::ParseOptions::default(),
+    )
+    .unwrap();
+    let deep_b = json::build(
+        br#"{"a":{"b":{"c":2}}}"#,
+        stury::formats::json::ParseOptions::default(),
+    )
+    .unwrap();
     assert_eq!(
         diff_tapes(
             &deep_a,
@@ -1863,7 +1899,8 @@ fn diff_merge_patch_edge_cases_depth_overflow_yaml_typed_keys_and_lossless_decim
     assert!(ktext.contains("20") && ktext.contains("\"b\""));
 
     // 5. diff_tapes(non_empty, empty) produces an applicable root Replace patch.
-    let non_empty = json::build(br#"{"a":1}"#).unwrap();
+    let non_empty =
+        json::build(br#"{"a":1}"#, stury::formats::json::ParseOptions::default()).unwrap();
     let empty_sess = EditSession::parse(b"", FormatId::Yaml).unwrap();
     let (empty_tape, _, _) = empty_sess.project_tape().unwrap();
     let ops = diff_tapes(&non_empty, &empty_tape, &DiffOptions::default()).unwrap();
@@ -2193,8 +2230,16 @@ fn diff_tapes_matches_diff_values_across_formats_and_options() {
     }
     big_a.push_str(r#""box_a":{"moved":[10,20,30]},"box_b":{},"arr":[1,2,3,4,5]}"#);
     big_b.push_str(r#""box_a":{},"box_b":{"moved":[10,20,30]},"arr":[4,1,2,99,5,3]}"#);
-    let ta = json::build(big_a.as_bytes()).unwrap();
-    let tb = json::build(big_b.as_bytes()).unwrap();
+    let ta = json::build(
+        big_a.as_bytes(),
+        stury::formats::json::ParseOptions::default(),
+    )
+    .unwrap();
+    let tb = json::build(
+        big_b.as_bytes(),
+        stury::formats::json::ParseOptions::default(),
+    )
+    .unwrap();
     for detect_moves in [true, false] {
         for include_old_values in [true, false] {
             let opts = DiffOptions {
@@ -2220,8 +2265,16 @@ fn diff_tapes_matches_diff_values_across_formats_and_options() {
     }
 
     // 2. Duplicate object keys (small <=16 and large >16, last-wins).
-    let dup_a = json::build(br#"{"a":1,"b":2,"a":3,"c":4}"#).unwrap();
-    let dup_b = json::build(br#"{"b":2,"a":3,"c":5,"c":4}"#).unwrap();
+    let dup_a = json::build(
+        br#"{"a":1,"b":2,"a":3,"c":4}"#,
+        stury::formats::json::ParseOptions::default(),
+    )
+    .unwrap();
+    let dup_b = json::build(
+        br#"{"b":2,"a":3,"c":5,"c":4}"#,
+        stury::formats::json::ParseOptions::default(),
+    )
+    .unwrap();
     let dup_ops = assert_tape_value_parity(&dup_a, &dup_b, &DiffOptions::default(), "dup_small_eq");
     assert!(dup_ops.is_empty());
 
@@ -2234,8 +2287,16 @@ fn diff_tapes_matches_diff_values_across_formats_and_options() {
     ldup_a.push_str(r#""k0":100,"k5":200,"drop":1}"#);
     ldup_b.push_str(r#""k0":100,"k5":201,"add":2}"#);
     assert_tape_value_parity(
-        &json::build(ldup_a.as_bytes()).unwrap(),
-        &json::build(ldup_b.as_bytes()).unwrap(),
+        &json::build(
+            ldup_a.as_bytes(),
+            stury::formats::json::ParseOptions::default(),
+        )
+        .unwrap(),
+        &json::build(
+            ldup_b.as_bytes(),
+            stury::formats::json::ParseOptions::default(),
+        )
+        .unwrap(),
         &DiffOptions::default(),
         "dup_large",
     );
@@ -2243,10 +2304,12 @@ fn diff_tapes_matches_diff_values_across_formats_and_options() {
     // 3. Keyed arrays (reorders, edits, inserts, deletes, moves on/off).
     let ka = json::build(
         br#"{"rows":[{"id":1,"v":"a"},{"id":2,"v":"b"},{"id":3,"v":"c"},{"id":4,"v":"d"}]}"#,
+        stury::formats::json::ParseOptions::default(),
     )
     .unwrap();
     let kb = json::build(
         br#"{"rows":[{"id":3,"v":"c"},{"id":1,"v":"a2"},{"id":5,"v":"e"},{"id":2,"v":"b"}]}"#,
+        stury::formats::json::ParseOptions::default(),
     )
     .unwrap();
     for detect_moves in [true, false] {
@@ -2273,9 +2336,7 @@ fn diff_tapes_matches_diff_values_across_formats_and_options() {
     let (yb, _, _) = ys_b.project_tape().unwrap();
     let yops = assert_tape_value_parity(&ya, &yb, &DiffOptions::default(), "yaml_special_nums");
     assert_eq!(yops.len(), 1);
-    let j_cross = json::build(
-        br#"{"zero":0.0,"one":1e0,"hundred":100.0,"imin":-9223372036854775808,"umax":18446744073709551615,"changed":"new"}"#,
-    )
+    let j_cross = json::build(br#"{"zero":0.0,"one":1e0,"hundred":100.0,"imin":-9223372036854775808,"umax":18446744073709551615,"changed":"new"}"#, stury::formats::json::ParseOptions::default())
     .unwrap();
     assert_tape_value_parity(&ya, &j_cross, &DiffOptions::default(), "yaml_to_json");
 
@@ -2304,8 +2365,16 @@ fn diff_tapes_matches_diff_values_across_formats_and_options() {
         },
         "max_ops",
     );
-    let deep = json::build(br#"[[[[1]]]]"#).unwrap();
-    let deep2 = json::build(br#"[[[[2]]]]"#).unwrap();
+    let deep = json::build(
+        br#"[[[[1]]]]"#,
+        stury::formats::json::ParseOptions::default(),
+    )
+    .unwrap();
+    let deep2 = json::build(
+        br#"[[[[2]]]]"#,
+        stury::formats::json::ParseOptions::default(),
+    )
+    .unwrap();
     let d_opts = DiffOptions {
         max_depth: 2,
         ..DiffOptions::default()
@@ -2328,7 +2397,9 @@ fn merge_cst_adds_keys_sections_and_blocks_across_config_formats() {
     for needle in ["# cfg", "# keep", "a = 10", "c = 3", "k = 2", "z = 9"] {
         assert!(toml_s.contains(needle), "missing {needle}: {toml_s}");
     }
-    stury::validate(toml_s.as_bytes(), FormatId::Toml).expect("merged TOML valid");
+    let ro = stury::ReadOptions::default();
+    let (ex, nc) = (&stury::host::InlineExecutor, &stury::host::NeverCancel);
+    stury::validate(toml_s.as_bytes(), FormatId::Toml, &ro, ex, nc).expect("merged TOML valid");
 
     // HCL: add root attribute and add attribute inside labeled block.
     let hcl_s = merge_cst_clean(
@@ -2340,7 +2411,7 @@ fn merge_cst_adds_keys_sections_and_blocks_across_config_formats() {
     for needle in ["# hcl", "a = 2", "b = 3", "port"] {
         assert!(hcl_s.contains(needle), "missing {needle}: {hcl_s}");
     }
-    stury::validate(hcl_s.as_bytes(), FormatId::Hcl).expect("merged HCL valid");
+    stury::validate(hcl_s.as_bytes(), FormatId::Hcl, &ro, ex, nc).expect("merged HCL valid");
 
     // INI, Dotenv, Properties, Lua: adding new keys merges cleanly.
     for (fmt, base, ours, theirs, expected_sub) in [
@@ -2375,7 +2446,7 @@ fn merge_cst_adds_keys_sections_and_blocks_across_config_formats() {
     ] {
         let txt = merge_cst_clean(base, ours, theirs, fmt);
         assert!(txt.contains(expected_sub), "{fmt}: {txt}");
-        stury::validate(txt.as_bytes(), fmt).unwrap();
+        stury::validate(txt.as_bytes(), fmt, &ro, ex, nc).unwrap();
     }
 }
 
@@ -2437,7 +2508,9 @@ fn edit_session_cross_spec_verify_accepts_xml_to_yaml_and_config_targets() {
             ..EditOptions::default()
         })
         .expect("Xml -> Yaml verify");
-    stury::validate(&yaml.bytes, FormatId::Yaml).expect("valid YAML output");
+    let ro = stury::ReadOptions::default();
+    let (ex, nc) = (&stury::host::InlineExecutor, &stury::host::NeverCancel);
+    stury::validate(&yaml.bytes, FormatId::Yaml, &ro, ex, nc).expect("valid YAML output");
     let yaml_s = core::str::from_utf8(&yaml.bytes).unwrap();
     assert!(yaml_s.contains("a:") && yaml_s.contains("hi"), "{yaml_s}");
 
@@ -2449,7 +2522,7 @@ fn edit_session_cross_spec_verify_accepts_xml_to_yaml_and_config_targets() {
             ..EditOptions::default()
         })
         .expect("Toml -> Json verify");
-    stury::validate(&json.bytes, FormatId::Json).expect("valid JSON output");
+    stury::validate(&json.bytes, FormatId::Json, &ro, ex, nc).expect("valid JSON output");
 
     let mut json_sess = EditSession::parse(br#"{"a": 1, "b": "hi"}"#, FormatId::Json).unwrap();
     let yaml2 = json_sess
@@ -2459,7 +2532,7 @@ fn edit_session_cross_spec_verify_accepts_xml_to_yaml_and_config_targets() {
             ..EditOptions::default()
         })
         .expect("Json -> Yaml verify");
-    stury::validate(&yaml2.bytes, FormatId::Yaml).expect("valid YAML output");
+    stury::validate(&yaml2.bytes, FormatId::Yaml, &ro, ex, nc).expect("valid YAML output");
 }
 
 #[test]
@@ -2610,9 +2683,7 @@ fn merge_diff3_markers_render_native_yaml_and_toml() {
 #[test]
 fn deep_diff_patch_merge_and_clone_survive_1mib_stack() {
     use stury::model::columnar::ScalarValue;
-    use stury::ops::diff::{
-        PatchOptions, apply_patch_value_with_options, diff_scalars, diff_tapes, diff_values,
-    };
+    use stury::ops::diff::{PatchOptions, diff_tapes, diff_values};
 
     fn build_nested_obj(depth: usize, leaf: DiffValue) -> DiffValue {
         let mut cur = leaf;
@@ -2730,8 +2801,8 @@ fn deep_diff_patch_merge_and_clone_survive_1mib_stack() {
                 max_depth: depth + 16,
                 ..Default::default()
             };
-            let ta = stury::formats::json::build_with_options(&ja, po).unwrap();
-            let tb = stury::formats::json::build_with_options(&jb, po).unwrap();
+            let ta = stury::formats::json::build(&ja, po).unwrap();
+            let tb = stury::formats::json::build(&jb, po).unwrap();
             let tops = diff_tapes(&ta, &tb, &dopts).unwrap();
             assert_eq!(tops.len(), 1);
 
@@ -2752,7 +2823,6 @@ fn deep_diff_patch_merge_and_clone_survive_1mib_stack() {
 #[test]
 fn diff_scalars_enforces_max_depth_and_deep_merge_cst_survives_1mib_stack() {
     use stury::model::columnar::ScalarValue;
-    use stury::ops::diff::diff_scalars;
 
     // 1. `diff_scalars` must return DepthExceeded rather than truncating differing deep leaves.
     let s1 = ScalarValue::List(vec![ScalarValue::List(vec![ScalarValue::Int64(1)])]);

@@ -381,28 +381,89 @@ pub fn resolve_uri(base: &str, reference: &str) -> String {
     out
 }
 
+/// Error returned by [`percent_decode_bytes`] when strict validation or NUL rejection fails.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PercentDecodeError {
+    /// Input contained a literal NUL (`0x00`) byte.
+    RawNul,
+    /// Input contained an encoded NUL (`%00`) sequence.
+    EncodedNul,
+    /// Input contained a malformed or truncated `%` escape sequence.
+    InvalidEscape,
+}
+
+/// Percent-encodes any byte outside `[A-Za-z0-9._-]` and `extra_safe` using uppercase `%XX`
+/// escapes.
+#[must_use]
+pub fn percent_encode_bytes(bytes: &[u8], extra_safe: &[u8]) -> Vec<u8> {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = Vec::with_capacity(bytes.len());
+    for &b in bytes {
+        if b.is_ascii_alphanumeric()
+            || matches!(b, b'-' | b'_' | b'.')
+            || (b.is_ascii() && extra_safe.contains(&b))
+        {
+            out.push(b);
+        } else {
+            out.extend_from_slice(&[b'%', HEX[(b >> 4) as usize], HEX[(b & 0x0F) as usize]]);
+        }
+    }
+    out
+}
+
+/// Percent-encodes `s` keeping `[A-Za-z0-9._-]` and `extra_safe` unescaped.
+#[must_use]
+pub fn percent_encode(s: &str, extra_safe: &[u8]) -> String {
+    let encoded = percent_encode_bytes(s.as_bytes(), extra_safe);
+    // SAFETY: `percent_encode_bytes` emits only ASCII unreserved bytes, `extra_safe`, and `%XX`.
+    // Use checked UTF-8 conversion to remain `#![forbid(unsafe_code)]`.
+    String::from_utf8(encoded).expect("percent_encode output is valid UTF-8")
+}
+
+/// Percent-decodes `%XX` byte escapes in `bytes`.
+///
+/// When `strict` is `true`, malformed or truncated `%` escapes return
+/// [`PercentDecodeError::InvalidEscape`]. When `reject_nul` is `true`, literal `0x00` and `%00`
+/// return [`PercentDecodeError::RawNul`] or [`PercentDecodeError::EncodedNul`].
+pub fn percent_decode_bytes(
+    bytes: &[u8],
+    strict: bool,
+    reject_nul: bool,
+) -> Result<Vec<u8>, PercentDecodeError> {
+    let (mut out, mut i) = (Vec::with_capacity(bytes.len()), 0usize);
+    while i < bytes.len() {
+        let b = bytes[i];
+        if reject_nul && b == 0 {
+            return Err(PercentDecodeError::RawNul);
+        }
+        if b == b'%' {
+            if let Some(&[_, h0, h1]) = bytes.get(i..i + 3) {
+                let (hi, lo) = (super::hex_nibble(h0), super::hex_nibble(h1));
+                if (hi | lo) & 0xF0 == 0 {
+                    let dec = (hi << 4) | lo;
+                    if reject_nul && dec == 0 {
+                        return Err(PercentDecodeError::EncodedNul);
+                    }
+                    out.push(dec);
+                    i += 3;
+                    continue;
+                }
+            }
+            if strict {
+                return Err(PercentDecodeError::InvalidEscape);
+            }
+        }
+        out.push(b);
+        i += 1;
+    }
+    Ok(out)
+}
+
 /// Percent-decodes valid `%XX` byte escapes in `s` (UTF-8 lossy on arbitrary byte sequences).
 #[must_use]
 pub fn percent_decode(s: &str) -> String {
-    let (bytes, mut out, mut i) = (s.as_bytes(), Vec::with_capacity(s.len()), 0usize);
-    let hex = |b: u8| match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    };
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2]))
-        {
-            out.push((hi << 4) | lo);
-            i += 3;
-            continue;
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
+    let out = percent_decode_bytes(s.as_bytes(), false, false)
+        .expect("non-strict percent_decode_bytes cannot fail");
     String::from_utf8_lossy(&out).into_owned()
 }
 
@@ -425,6 +486,7 @@ mod tests {
             "https://example.com/a/d.json#x"
         );
         assert_eq!(percent_decode("a%2Fb%7E0"), "a/b~0");
+        assert_eq!(percent_encode("aé", &[0xC3]), "a%C3%A9");
         assert!(valid_format_name("https://stury.dev/docs", "uri"));
         assert!(!valid_format_name("bad", "unknown-fmt"));
         for &name in KNOWN_FORMAT_NAMES {

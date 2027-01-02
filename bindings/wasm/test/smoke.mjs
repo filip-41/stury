@@ -24,7 +24,11 @@ async function verifyCore(label, mod) {
   mod.validate('{"a":1}', "json");
   assert.equal(mod.query(".items | map(. * 2)", '{"items":[1,2,3]}'), "[2,4,6]");
   assert.equal(
-    mod.format('{"b":1,"a":2}', "json", { compact: true, sortKeys: true }).trim(),
+    mod.query("SELECT id FROM _ WHERE id = 2", "id\n1\n2\n", { lang: "sql", from: "csv" }),
+    '{"id":2}',
+  );
+  assert.equal(
+    mod.convert('{"b":1,"a":2}', "json", { indent: 0, sortKeys: true }).trim(),
     '{"a":2,"b":1}',
   );
 
@@ -43,12 +47,15 @@ async function verifyCore(label, mod) {
   const patch = mod.diff('{"a":1}', '{"a":2}');
   assert.ok(Array.isArray(patch) && patch.length === 1);
 
-  const merged = mod.merge('{"a":1,"b":2}', '{"a":10,"b":2}', '{"a":1,"b":20}', { format: "json" });
+  const merged = mod.merge('{"a":1,"b":2}', '{"a":10,"b":2}', '{"a":1,"b":20}', {
+    format: "json",
+    strategy: "fail",
+  });
   assert.equal(merged.has_conflicts, false);
   assert.match(merged.merged, /10/);
   assert.match(merged.merged, /20/);
 
-  const outline = mod.outline('{"user":{"id":1}}', { budgetBytes: 512 });
+  const outline = mod.outline('{"user":{"id":1}}', { budgetBytes: 512, pathStyle: "json-pointer" });
   assert.ok(outline && typeof outline === "object");
 
   const inferred = mod.schema.infer('{"id":1,"name":"ada"}');
@@ -62,7 +69,7 @@ async function verifyCore(label, mod) {
   }
   assert.throws(() => cq.eval('{"x":1}'), (err) => err instanceof mod.SturyError);
 
-  const cs = mod.compileSchema('{"type":"object","required":["x"]}');
+  const cs = mod.compileSchema('{"type":"object","required":["x"]}', "json-schema");
   try {
     assert.equal(cs.validate('{"x":1}').valid, true);
     assert.equal(cs.validate("{}").valid, false);

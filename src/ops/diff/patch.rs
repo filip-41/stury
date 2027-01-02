@@ -12,8 +12,8 @@ use crate::model::cst::layout::{DelimitedFlow, EditError};
 use crate::model::cst::source::SourceBuf;
 use crate::model::cst::tree::{ChildId, NodeId};
 use crate::ops::diff::{
-    DEFAULT_MAX_DEPTH, DiffOp, DiffValue, PatchError, decode_pointer, encode_pointer,
-    from_tape_depth, join_pointer, parse_json_value, parse_rfc6901_index, to_value_spec_depth,
+    DEFAULT_MAX_DEPTH, DiffOp, DiffValue, PatchError, decode_pointer, from_tape_depth,
+    join_pointer, parse_array_index, parse_json_value, to_value_spec_depth,
 };
 use crate::ops::edit::{
     CommitResult, EditOptions, EditSession, EditStep, EditTarget, FormatId, driver_for_format,
@@ -41,13 +41,8 @@ impl Default for PatchOptions {
     }
 }
 
-/// Applies `ops` atomically (all-or-nothing) to `base`, returning the patched [`DiffValue`].
-pub fn apply_patch_value(base: &DiffValue, ops: &[DiffOp]) -> Result<DiffValue, PatchError> {
-    apply_patch_value_with_options(base, ops, &PatchOptions::default())
-}
-
-/// Applies `ops` atomically to `base` with explicit [`PatchOptions`] resource bounds.
-pub fn apply_patch_value_with_options(
+/// Applies `ops` atomically (all-or-nothing) to `base` with explicit [`PatchOptions`] resource bounds.
+pub fn apply_patch_value(
     base: &DiffValue,
     ops: &[DiffOp],
     opts: &PatchOptions,
@@ -68,16 +63,15 @@ pub fn apply_patch_scalar(
     if ops.is_empty() {
         return Ok(base.clone());
     }
-    Ok(apply_patch_value(&DiffValue::from_scalar(base), ops)?.to_scalar())
+    Ok(
+        apply_patch_value(&DiffValue::from_scalar(base), ops, &PatchOptions::default())?
+            .to_scalar(),
+    )
 }
 
-/// Applies `ops` atomically onto a live lossless CST [`EditSession`], rolling back on any error.
-pub fn apply_patch_to_session(session: &mut EditSession, ops: &[DiffOp]) -> Result<(), PatchError> {
-    apply_patch_to_session_with_options(session, ops, &PatchOptions::default())
-}
-
-/// Applies `ops` atomically onto `session` with explicit [`PatchOptions`] resource bounds.
-pub fn apply_patch_to_session_with_options(
+/// Applies `ops` atomically onto a live lossless CST [`EditSession`] with explicit [`PatchOptions`]
+/// resource bounds, rolling back on any error.
+pub fn apply_patch_to_session(
     session: &mut EditSession,
     ops: &[DiffOp],
     opts: &PatchOptions,
@@ -136,7 +130,7 @@ pub fn apply_patch_cst(
     }
     session.set_comment_policy(opts.comment_policy);
     session.set_edit_anchors(opts.edit_anchors);
-    apply_patch_to_session(&mut session, ops)?;
+    apply_patch_to_session(&mut session, ops, &PatchOptions::default())?;
     Ok(session.commit(opts)?)
 }
 
@@ -155,6 +149,7 @@ fn apply_patch_yaml_multi_doc(
     opts: EditOptions,
 ) -> Result<CommitResult, PatchError> {
     use crate::formats::yaml::cst::{join_document_slices_encoded, split_document_slices};
+    use crate::ops::diff::encode_pointer;
 
     let encoding = initial.tree().source().encoding();
     let (mut slices, trailing) = split_document_slices(initial.tree());
@@ -174,7 +169,7 @@ fn apply_patch_yaml_multi_doc(
         if first == "-" {
             return Ok((None, true, encode_segs(&segs[1..])));
         }
-        let idx = parse_rfc6901_index(first).ok_or_else(|| PatchError::InvalidTarget {
+        let idx = parse_array_index(first).ok_or_else(|| PatchError::InvalidTarget {
             path: ptr.into(),
             reason: "multi-document YAML patch paths must start with a document index (e.g. /0/..., /1/..., or /-)",
         })?;
@@ -195,7 +190,7 @@ fn apply_patch_yaml_multi_doc(
         let mut s = EditSession::parse_encoded(slice, None, FormatId::Yaml)?;
         s.set_comment_policy(opts.comment_policy);
         s.set_edit_anchors(opts.edit_anchors);
-        apply_patch_to_session_with_options(&mut s, &[sub_op], &popts)?;
+        apply_patch_to_session(&mut s, &[sub_op], &popts)?;
         let c = s.commit(opts)?;
         *slice = c.bytes;
         *dropped |= c.dropped;
@@ -203,38 +198,54 @@ fn apply_patch_yaml_multi_doc(
         Ok(())
     };
 
+    let insert_or_patch_doc = |slices: &mut Vec<Vec<u8>>,
+                               idx_opt: Option<usize>,
+                               is_dash: bool,
+                               rest: String,
+                               path: &str,
+                               value: DiffValue,
+                               dropped: &mut crate::model::facts::FactMask,
+                               unshared: &mut Vec<crate::ops::edit::UnshareEvent>|
+     -> Result<(), PatchError> {
+        if rest.is_empty() {
+            let rendered = render_yaml_doc_value(&value, opts)?;
+            if is_dash {
+                slices.push(rendered);
+            } else if let Some(idx) = idx_opt {
+                if idx > slices.len() {
+                    return Err(PatchError::IndexOutOfBounds {
+                        path: String::from(path),
+                    });
+                }
+                slices.insert(idx, rendered);
+            } else {
+                return Err(PatchError::InvalidTarget {
+                    path: String::from(path),
+                    reason: "cannot replace entire multi-document YAML stream via empty pointer",
+                });
+            }
+        } else {
+            let idx = idx_opt.ok_or_else(|| not_found(path))?;
+            let slice = slices.get_mut(idx).ok_or_else(|| not_found(path))?;
+            apply_sub_op(slice, DiffOp::Add { path: rest, value }, dropped, unshared)?;
+        }
+        Ok(())
+    };
+
     for op in ops {
         match op {
             DiffOp::Add { path, value } => {
                 let (idx_opt, is_dash, rest) = split_doc_ptr(path)?;
-                if rest.is_empty() {
-                    let rendered = render_yaml_doc_value(value, opts)?;
-                    if is_dash {
-                        slices.push(rendered);
-                    } else if let Some(idx) = idx_opt {
-                        if idx > slices.len() {
-                            return Err(PatchError::IndexOutOfBounds { path: path.clone() });
-                        }
-                        slices.insert(idx, rendered);
-                    } else {
-                        return Err(PatchError::InvalidTarget {
-                            path: path.clone(),
-                            reason: "cannot replace entire multi-document YAML stream via empty pointer",
-                        });
-                    }
-                } else {
-                    let idx = idx_opt.ok_or_else(|| not_found(path))?;
-                    let slice = slices.get_mut(idx).ok_or_else(|| not_found(path))?;
-                    apply_sub_op(
-                        slice,
-                        DiffOp::Add {
-                            path: rest,
-                            value: value.clone(),
-                        },
-                        &mut dropped,
-                        &mut unshared,
-                    )?;
-                }
+                insert_or_patch_doc(
+                    &mut slices,
+                    idx_opt,
+                    is_dash,
+                    rest,
+                    path,
+                    value.clone(),
+                    &mut dropped,
+                    &mut unshared,
+                )?;
             }
             DiffOp::Remove { path } => {
                 let (idx_opt, _, rest) = split_doc_ptr(path)?;
@@ -289,7 +300,7 @@ fn apply_patch_yaml_multi_doc(
                     }
                 } else {
                     let mut s = EditSession::parse_encoded(slice, None, FormatId::Yaml)?;
-                    apply_patch_to_session_with_options(
+                    apply_patch_to_session(
                         &mut s,
                         &[DiffOp::Test {
                             path: rest,
@@ -318,24 +329,7 @@ fn apply_patch_yaml_multi_doc(
                         doc_val
                     } else {
                         let f_segs = decode_pointer(&f_rest)?;
-                        let mut cur = &doc_val;
-                        for seg in &f_segs {
-                            cur = match cur {
-                                DiffValue::Object(es) => es
-                                    .iter()
-                                    .rev()
-                                    .find(|(k, _)| k == seg)
-                                    .map(|(_, v)| v)
-                                    .ok_or_else(|| not_found(from))?,
-                                DiffValue::Array(items) => {
-                                    let i =
-                                        parse_rfc6901_index(seg).ok_or_else(|| not_found(from))?;
-                                    items.get(i).ok_or_else(|| not_found(from))?
-                                }
-                                _ => return Err(not_found(from)),
-                            };
-                        }
-                        cur.clone()
+                        doc_val.get_path(&f_segs, from)?.clone()
                     }
                 };
                 if matches!(op, DiffOp::Move { .. }) {
@@ -351,31 +345,16 @@ fn apply_patch_yaml_multi_doc(
                     }
                 }
                 let (t_idx_opt, is_dash, t_rest) = split_doc_ptr(path)?;
-                if t_rest.is_empty() {
-                    let rendered = render_yaml_doc_value(&val, opts)?;
-                    if is_dash {
-                        slices.push(rendered);
-                    } else if let Some(idx) = t_idx_opt {
-                        if idx > slices.len() {
-                            return Err(PatchError::IndexOutOfBounds { path: path.clone() });
-                        }
-                        slices.insert(idx, rendered);
-                    } else {
-                        return Err(not_found(path));
-                    }
-                } else {
-                    let idx = t_idx_opt.ok_or_else(|| not_found(path))?;
-                    let slice = slices.get_mut(idx).ok_or_else(|| not_found(path))?;
-                    apply_sub_op(
-                        slice,
-                        DiffOp::Add {
-                            path: t_rest,
-                            value: val,
-                        },
-                        &mut dropped,
-                        &mut unshared,
-                    )?;
-                }
+                insert_or_patch_doc(
+                    &mut slices,
+                    t_idx_opt,
+                    is_dash,
+                    t_rest,
+                    path,
+                    val,
+                    &mut dropped,
+                    &mut unshared,
+                )?;
             }
         }
     }
@@ -406,7 +385,7 @@ fn invalid_target(path: &str, reason: &'static str) -> PatchError {
 }
 #[inline]
 fn parse_arr_idx(seg: &str, path: &str) -> Result<usize, PatchError> {
-    parse_rfc6901_index(seg).ok_or_else(|| oob(path))
+    parse_array_index(seg).ok_or_else(|| oob(path))
 }
 #[inline]
 fn parse_insert_idx(seg: &str, len: usize, path: &str) -> Result<usize, PatchError> {
@@ -635,7 +614,7 @@ fn resolve_cst_steps_mode<'a>(
     let driver = driver_for_format(session.format())?;
     let special = (driver.patch_caps() & patch_caps::SPECIAL_SEG) != 0;
     let is_ambig =
-        |s: &str| parse_rfc6901_index(s).is_some() || s == "-" || (special && s.starts_with('@'));
+        |s: &str| parse_array_index(s).is_some() || s == "-" || (special && s.starts_with('@'));
     if !segs.iter().any(|s| is_ambig(s)) {
         let steps: Vec<_> = segs.iter().map(|s| EditStep::Key(s.as_str())).collect();
         let nid = resolve_node(session, &steps, full_path, mutating)?;
@@ -1308,8 +1287,8 @@ fn try_cst_move(
     } else {
         let bump = usize::from(
             src_parent == dst_parent
-                && parse_rfc6901_index(src_last)
-                    .is_some_and(|f| parse_rfc6901_index(dst_last).is_some_and(|i| i > f)),
+                && parse_array_index(src_last)
+                    .is_some_and(|f| parse_array_index(dst_last).is_some_and(|i| i > f)),
         );
         Some(Position::At(parse_arr_idx(dst_last, path)? + bump))
     };
@@ -1388,7 +1367,7 @@ mod tests {
             from: String::from("/k0"),
             path: String::from("/copied"),
         });
-        apply_patch_to_session(&mut sess, &ops).unwrap();
+        apply_patch_to_session(&mut sess, &ops, &PatchOptions::default()).unwrap();
         let out = sess.commit(EditOptions::default()).unwrap().bytes;
         assert!(core::str::from_utf8(&out).unwrap().contains("\"copied\":0"));
 
@@ -1401,7 +1380,8 @@ mod tests {
                     path: String::from("/a"),
                     old_value: None,
                     value: DiffValue::Float(f64::NAN),
-                }]
+                }],
+                &PatchOptions::default(),
             )
             .is_err()
         );
@@ -1427,6 +1407,7 @@ mod tests {
                 old_value: None,
                 value: new_obj,
             }],
+            &PatchOptions::default(),
         )
         .unwrap();
         let out = sess.commit(EditOptions::default()).unwrap().bytes;
@@ -1463,6 +1444,7 @@ mod tests {
                 old_value: None,
                 value: new_items,
             }],
+            &PatchOptions::default(),
         )
         .unwrap();
         let out = sess.commit(EditOptions::default()).unwrap().bytes;

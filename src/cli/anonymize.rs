@@ -11,7 +11,7 @@ use std::io::{self as stdio, Write};
 
 use stury::host::ByteWrite;
 use stury::model::format::{CapFlags, FormatId};
-use stury::model::write::{WriteError, write_json_escaped_str};
+use stury::model::write::{WriteError, write_quoted_escaped_str_sink};
 use stury::ops::anonymize::{
     AnonMode, AnonRule, AnonymizeError, AnonymizeOptions, AnonymizeReport, Anonymizer,
     DetectionFinding, derive_seed_key, format_rule_path, parse_key_spec, parse_rules_toml,
@@ -30,11 +30,6 @@ const MAX_KEY_FILE_BYTES: usize = 4_096;
 
 /// Executes `stury anonymize`.
 pub(crate) fn run_anonymize(o: &CliOptions) -> Res {
-    if o.anon_emit_map {
-        return Err(CliError::usage(
-            "stury: --emit-map is refused: reversible mapping vaults are not supported by stury anonymize",
-        ));
-    }
     if o.files.len() > 1 {
         return Err(CliError::usage(
             "stury: anonymize accepts at most one input file",
@@ -55,9 +50,14 @@ pub(crate) fn run_anonymize(o: &CliOptions) -> Res {
                 json.push(b',');
             }
             json.extend_from_slice(b"{\"path\":");
-            write_json_escaped_str(f.path.as_bytes(), false, &mut json);
+            write_quoted_escaped_str_sink(f.path.as_bytes(), b'"', false, &mut json);
             json.extend_from_slice(b",\"class\":");
-            write_json_escaped_str(f.suggested_class.name().as_bytes(), false, &mut json);
+            write_quoted_escaped_str_sink(
+                f.suggested_class.name().as_bytes(),
+                b'"',
+                false,
+                &mut json,
+            );
             let _ = write!(
                 json,
                 ",\"inspected\":{},\"matched\":{},\"name_hint\":{}}}",
@@ -98,11 +98,8 @@ pub(crate) fn run_anonymize(o: &CliOptions) -> Res {
 
     let (out_bytes, report) = match o.to {
         Some(OutputFormat::Format(FormatId::Ndjson)) => match fmt {
-            FormatId::Rfc7464 => anon
-                .anonymize_rfc7464_as(&input_bytes, dups_refuse, false)
-                .map_err(map_anon_err)?,
-            FormatId::Ndjson => anon
-                .anonymize_ndjson(&input_bytes, dups_refuse)
+            FormatId::Rfc7464 | FormatId::Ndjson => anon
+                .anonymize_line_stream(&input_bytes, dups_refuse, fmt == FormatId::Rfc7464, false)
                 .map_err(map_anon_err)?,
             _ => {
                 return Err(CliError::usage(format!(
@@ -112,11 +109,8 @@ pub(crate) fn run_anonymize(o: &CliOptions) -> Res {
             }
         },
         Some(OutputFormat::Format(FormatId::Rfc7464)) => match fmt {
-            FormatId::Rfc7464 => anon
-                .anonymize_rfc7464(&input_bytes, dups_refuse)
-                .map_err(map_anon_err)?,
-            FormatId::Ndjson => anon
-                .anonymize_ndjson_as(&input_bytes, dups_refuse, true)
+            FormatId::Rfc7464 | FormatId::Ndjson => anon
+                .anonymize_line_stream(&input_bytes, dups_refuse, fmt == FormatId::Rfc7464, true)
                 .map_err(map_anon_err)?,
             _ => {
                 return Err(CliError::usage(format!(
@@ -143,12 +137,11 @@ pub(crate) fn run_anonymize(o: &CliOptions) -> Res {
                 "stury: anonymize does not support raw or table output format",
             ));
         }
-        _ if fmt == FormatId::Rfc7464 => anon
-            .anonymize_rfc7464(&input_bytes, dups_refuse)
-            .map_err(map_anon_err)?,
-        _ if fmt == FormatId::Ndjson => anon
-            .anonymize_ndjson(&input_bytes, dups_refuse)
-            .map_err(map_anon_err)?,
+        _ if matches!(fmt, FormatId::Rfc7464 | FormatId::Ndjson) => {
+            let is_seq = fmt == FormatId::Rfc7464;
+            anon.anonymize_line_stream(&input_bytes, dups_refuse, is_seq, is_seq)
+                .map_err(map_anon_err)?
+        }
         _ if matches!(fmt, FormatId::Csv | FormatId::Tsv) => {
             anonymize_delimited(&mut anon, &input_bytes, fmt, dups_refuse)?
         }
@@ -350,6 +343,7 @@ fn anonymize_delimited(
     };
     let (schema, batches) = stury::formats::csv::read_csv_batches(
         input,
+        None,
         opts.clone(),
         None,
         Vec::new(),
@@ -366,6 +360,7 @@ fn anonymize_delimited(
         hdr_opts.has_header = Some(false);
         if let Ok((_, hbatches)) = stury::formats::csv::read_csv_batches(
             &input[..schema.data_start],
+            None,
             hdr_opts,
             None,
             Vec::new(),

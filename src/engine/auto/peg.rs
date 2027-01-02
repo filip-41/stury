@@ -850,58 +850,42 @@ impl PegEngine {
         )
         .is_ok()
     }
-    /// Runs the entry rule on `input`, returning [`PegMatch`] or [`PegError::NoMatch`] with Phase-2 diagnostics.
+    /// Runs `rule` (or the entry rule when `None`) on `input`, returning [`PegMatch`] or
+    /// [`PegError::NoMatch`] with Phase-2 diagnostics.
     pub fn parse(
         &self,
         input: &[u8],
+        rule: Option<&str>,
         partial: bool,
         lim: &PegLimits,
         sc: &mut PegScratch,
     ) -> Result<PegMatch, PegError> {
-        self.run_rule(input, self.program.entry_rule, partial, true, true, lim, sc)
-    }
-    /// Runs a specific rule (by name) on `input`.
-    pub fn parse_with_rule(
-        &self,
-        input: &[u8],
-        rule: &str,
-        partial: bool,
-        lim: &PegLimits,
-        sc: &mut PegScratch,
-    ) -> Result<PegMatch, PegError> {
-        let rid = self.program.find_rule(rule).ok_or(PegError::InvalidRule)?;
+        let rid = match rule {
+            Some(name) => self.program.find_rule(name).ok_or(PegError::InvalidRule)?,
+            None => self.program.entry_rule,
+        };
         self.run_rule(input, rid, partial, true, true, lim, sc)
     }
-    /// Executes the grammar on `input` and flushes captures into a zero-copy [`TreeTape`] with `loc()` spans.
+    /// Executes `rule` (or the entry rule when `None`) on `input` and flushes captures into a
+    /// zero-copy [`TreeTape`] with `loc()` spans.
     pub fn parse_to_tape<'src>(
         &self,
         input: &'src [u8],
+        rule: Option<&str>,
         partial: bool,
         lim: &PegLimits,
         sc: &mut PegScratch,
     ) -> Result<PegTapeResult<'src>, PegError> {
-        if let Some(ref plan) = self.linear_plan
+        let rid = match rule {
+            Some(name) => self.program.find_rule(name).ok_or(PegError::InvalidRule)?,
+            None => self.program.entry_rule,
+        };
+        if rid == self.program.entry_rule
+            && let Some(ref plan) = self.linear_plan
             && plan.fits(lim.resolved())
             && let Some(res) = self.exec_linear_to_tape(plan, input, partial, sc)
         {
             return Ok(res);
-        }
-        let m = self.parse(input, partial, lim, sc)?;
-        self.caps_to_tape(input, m.end_pos, &sc.caps, &sc.cap_ends)
-    }
-    /// Executes a specific grammar rule (by name) on `input` and flushes captures into a
-    /// zero-copy [`TreeTape`] with `loc()` spans.
-    pub fn parse_to_tape_with_rule<'src>(
-        &self,
-        input: &'src [u8],
-        rule: &str,
-        partial: bool,
-        lim: &PegLimits,
-        sc: &mut PegScratch,
-    ) -> Result<PegTapeResult<'src>, PegError> {
-        let rid = self.program.find_rule(rule).ok_or(PegError::InvalidRule)?;
-        if rid == self.program.entry_rule {
-            return self.parse_to_tape(input, partial, lim, sc);
         }
         let m = self.run_rule(input, rid, partial, true, true, lim, sc)?;
         self.caps_to_tape(input, m.end_pos, &sc.caps, &sc.cap_ends)
@@ -1963,7 +1947,7 @@ fn append_slice_col<'out>(
                     .ok()
                     .and_then(|off| StringView::try_new_outline(sl, bi, off))
                     .unwrap_or_else(|| {
-                        let obi = buffers.push(BufferBacking::from_vec(sl.to_vec()));
+                        let obi = buffers.push(BufferBacking::from_vec(sl.to_vec(), None).unwrap());
                         StringView::new_outline(sl, obi, 0)
                     })
             });
@@ -1994,7 +1978,7 @@ fn append_const_col<'src>(col: &mut ColumnVector<'src>, row: usize, cv: &ConstVa
         (ColumnData::StringView { views, buffers }, ConstVal::Str(s)) => {
             let b = s.as_bytes();
             views.push(StringView::try_new_inline(b).unwrap_or_else(|| {
-                let bi = buffers.push(BufferBacking::from_vec(b.to_vec()));
+                let bi = buffers.push(BufferBacking::from_vec(b.to_vec(), None).unwrap());
                 StringView::new_outline(b, bi, 0)
             }));
         }
@@ -2715,7 +2699,13 @@ mod tests {
         input.push(b'x');
         input.resize(depth * 2 + 1, b')');
         let res = eng
-            .parse_to_tape(&input, false, &PegLimits::default(), &mut PegScratch::new())
+            .parse_to_tape(
+                &input,
+                None,
+                false,
+                &PegLimits::default(),
+                &mut PegScratch::new(),
+            )
             .unwrap();
         assert_eq!(
             (res.end_pos, res.tape.nodes()[0].kind()),
@@ -2823,8 +2813,8 @@ mod tests {
         let (mut sc, lim) = (PegScratch::new(), PegLimits::default());
         let check_parity =
             |e: &PegEngine, sc: &mut PegScratch, input: &[u8], expect_empty_arena: bool| {
-                let fast = e.parse_to_tape(input, false, &lim, sc).unwrap();
-                let m = e.parse(input, false, &lim, sc).unwrap();
+                let fast = e.parse_to_tape(input, None, false, &lim, sc).unwrap();
+                let m = e.parse(input, None, false, &lim, sc).unwrap();
                 let slow = e
                     .caps_to_tape(input, m.end_pos, &sc.caps, &sc.cap_ends)
                     .unwrap();
@@ -2840,6 +2830,7 @@ mod tests {
         assert!(
             eng.parse_to_tape(
                 b"42 status=99999999999999999999 latency_ms=1",
+                None,
                 false,
                 &lim,
                 &mut sc

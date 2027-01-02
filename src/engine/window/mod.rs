@@ -140,7 +140,7 @@ pub(super) fn partition_rows_equal(
     cols.iter().all(|&c| {
         let col = &batch.columns[c];
         let (na, nb) = (col_row_is_null(col, r_a), col_row_is_null(col, r_b));
-        na == nb && (na || cmp_col_non_null(col, r_a, r_b) == Ordering::Equal)
+        na == nb && (na || cmp_col_non_null(col, r_a, r_b, CmpMode::Sql3vl) == Ordering::Equal)
     })
 }
 
@@ -192,6 +192,7 @@ pub(in crate::engine::window) fn build_partition_batches_auto(
     order: Option<&[u32]>,
     spec: &WindowSpec,
     cmp_mode: CmpMode,
+    hash_seed: u64,
     mut pool: Option<&mut ChunkVecPool>,
 ) -> Result<Vec<OwnedBatch>, EngineError> {
     let n = order.map_or(combined.len(), <[u32]>::len);
@@ -212,6 +213,7 @@ pub(in crate::engine::window) fn build_partition_batches_auto(
                     (start, end),
                     span,
                     cmp_mode,
+                    hash_seed,
                     &spec.funcs,
                     pool.as_deref_mut(),
                 )?);
@@ -219,7 +221,16 @@ pub(in crate::engine::window) fn build_partition_batches_auto(
             }
             batches
         } else {
-            eval_bounded_block_split(combined, order, (0, n), span, cmp_mode, &spec.funcs, pool)?
+            eval_bounded_block_split(
+                combined,
+                order,
+                (0, n),
+                span,
+                cmp_mode,
+                hash_seed,
+                &spec.funcs,
+                pool,
+            )?
         }
     } else {
         let owned_order: Vec<u32>;
@@ -255,6 +266,7 @@ pub(in crate::engine::window) fn build_partition_batches_auto(
             bounds: &bounds,
             kind: spec.frame.kind,
             exclude: spec.frame.exclude,
+            hash_seed,
         };
         split_dense_owned_batch(build_partition_batch(combined, pf, cmp_mode, &spec.funcs)?)?
     };
@@ -472,21 +484,26 @@ fn prepare_window_schema(
     Ok(Some((in_schema, out_schema)))
 }
 
-/// Evaluates a [`WindowSpec`] over `batches` under `cmp_mode`, returning input columns followed
-/// by each window function's result column.
-pub fn eval_window(
-    batches: &[VectorBatch<'_>],
-    spec: &WindowSpec,
-    cmp_mode: CmpMode,
-    exec: &dyn Executor,
-    cancel: &dyn CancelToken,
-) -> Result<Vec<OwnedBatch>, EngineError> {
-    eval_window_with_budget(batches, spec, cmp_mode, None, exec, cancel)
+#[inline]
+fn default_window_seed(salt: usize) -> u64 {
+    #[cfg(feature = "std")]
+    {
+        let _ = salt;
+        crate::host::os_seed()
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        let mut x = (salt as u64) ^ 0x517c_c1b7_2722_0a95;
+        x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        x ^ (x >> 31)
+    }
 }
 
-/// Evaluates a [`WindowSpec`] over `batches` under `cmp_mode` while enforcing an optional
-/// [`BudgetPool`] ceiling and spilling via its attached [`crate::host::SpillIo`] when configured.
-pub(crate) fn eval_window_with_budget(
+/// Evaluates a [`WindowSpec`] over `batches` under `cmp_mode`, returning input columns followed
+/// by each window function's result column, while enforcing an optional [`BudgetPool`] ceiling
+/// and spilling via its attached [`crate::host::SpillIo`] when configured.
+pub fn eval_window(
     batches: &[VectorBatch<'_>],
     spec: &WindowSpec,
     cmp_mode: CmpMode,
@@ -497,21 +514,31 @@ pub(crate) fn eval_window_with_budget(
     let Some((in_schema, _)) = prepare_window_schema(batches, spec, cancel)? else {
         return Ok(Vec::new());
     };
+    let hash_seed = default_window_seed(batches.as_ptr() as usize ^ batches.len());
     let bounded = budget.filter(|b| b.limit() != usize::MAX || b.spill_io().is_some());
     if spec.partition_by.is_empty() {
         if let Some(pool) = bounded {
             let owned: Vec<OwnedBatch> = batches
                 .iter()
                 .filter(|b| !b.is_empty())
-                .map(|b| b.clone().into_owned())
+                .map(|b| b.clone().into_owned(None).unwrap())
                 .collect();
-            return eval_window_owned(owned, Vec::new(), spec, cmp_mode, Some(pool), exec, cancel);
+            return eval_window_owned(
+                owned,
+                Vec::new(),
+                spec,
+                cmp_mode,
+                hash_seed,
+                Some(pool),
+                exec,
+                cancel,
+            );
         }
         let combined = concat_to_owned_batch_parallel(batches, &in_schema, exec)?;
         if combined.is_empty() {
             return Ok(Vec::new());
         }
-        return eval_single_partition_dispatch(&combined, spec, cmp_mode, exec, cancel);
+        return eval_single_partition_dispatch(&combined, spec, cmp_mode, hash_seed, exec, cancel);
     }
     let flat_schema: Vec<LogicalType> = in_schema.iter().map(unwrap_dict_type).collect();
     let fallback;
@@ -525,7 +552,7 @@ pub(crate) fn eval_window_with_budget(
     let mut collector = WindowPartitionCollector::new(
         &flat_schema,
         &spec.partition_by,
-        0x517c_c1b7_2722_0a95,
+        hash_seed,
         pool.register_default_reservation(),
     );
     for b in batches {
@@ -551,11 +578,13 @@ pub(crate) fn eval_window_with_budget(
 /// Evaluates a single-partition [`WindowSpec`] consuming owned input `batches` by value so they
 /// are dropped immediately after concatenation and before window output arrays are allocated,
 /// enforcing `budget` when provided.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn eval_window_owned(
     batches: Vec<OwnedBatch>,
     input_reservations: Vec<MemoryReservation>,
     spec: &WindowSpec,
     cmp_mode: CmpMode,
+    hash_seed: u64,
     budget: Option<&BudgetPool>,
     exec: &dyn Executor,
     cancel: &dyn CancelToken,
@@ -636,13 +665,14 @@ pub(crate) fn eval_window_owned(
     if combined.is_empty() {
         return Ok(Vec::new());
     }
-    eval_single_partition_dispatch(&combined, spec, cmp_mode, exec, cancel)
+    eval_single_partition_dispatch(&combined, spec, cmp_mode, hash_seed, exec, cancel)
 }
 
 pub(super) fn eval_single_partition_dispatch(
     combined: &OwnedBatch,
     spec: &WindowSpec,
     cmp_mode: CmpMode,
+    hash_seed: u64,
     exec: &dyn Executor,
     cancel: &dyn CancelToken,
 ) -> Result<Vec<OwnedBatch>, EngineError> {
@@ -655,9 +685,9 @@ pub(super) fn eval_single_partition_dispatch(
         .transpose()?;
     let ord = owned_order.as_deref();
     if use_par {
-        eval_single_partition_parallel(combined, ord, spec, cmp_mode, exec, cancel)
+        eval_single_partition_parallel(combined, ord, spec, cmp_mode, hash_seed, exec, cancel)
     } else {
-        build_partition_batches_auto(combined, ord, spec, cmp_mode, None)
+        build_partition_batches_auto(combined, ord, spec, cmp_mode, hash_seed, None)
     }
 }
 

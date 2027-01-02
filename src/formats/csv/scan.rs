@@ -41,7 +41,7 @@ pub(super) struct ChunkRange {
 
 pub(super) const CHUNK_UNREAD: u8 = 0;
 pub(super) const CHUNK_PARITY_ZERO: u8 = 1;
-pub(super) const CHUNK_PARITY_EVEN_QUOTED: u8 = 2;
+const CHUNK_PARITY_EVEN_QUOTED: u8 = 2;
 pub(super) const CHUNK_PARITY_ODD: u8 = 3;
 
 pub(super) const ENTRY_UNKNOWN: u8 = 0;
@@ -61,7 +61,7 @@ pub(super) const fn entry_to_state(in_quote: bool) -> u8 {
 /// bandwidth to prove quote-free chunks without popcount, falling back to SIMD parity counting
 /// from the first quote byte when any quote exists.
 #[inline]
-pub(super) fn scan_slice_quote_state(slice: &[u8], quote: u8, tier: ClampedTier) -> u8 {
+fn scan_slice_quote_state(slice: &[u8], quote: u8, tier: ClampedTier) -> u8 {
     let Some(first_q) = memchr::memchr(quote, slice) else {
         return CHUNK_PARITY_ZERO;
     };

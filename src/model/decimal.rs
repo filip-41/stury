@@ -4,7 +4,7 @@
 #![deny(missing_docs)]
 
 /// Exact integer powers of 10 from `10^0` through `10^38` (the ceiling of `i128::MAX`).
-pub const POW10_I128: [i128; 39] = {
+pub(crate) const POW10_I128: [i128; 39] = {
     let mut table = [1i128; 39];
     let mut i = 1;
     while i < 39 {
@@ -23,7 +23,7 @@ pub(crate) static POW10_F64_EXACT: [f64; 23] = [
 /// Returns `10^exp` if `exp <= 38`, or `None` if it overflows signed `i128`.
 #[inline]
 #[must_use]
-pub const fn pow10_i128(exp: u32) -> Option<i128> {
+pub(crate) const fn pow10_i128(exp: u32) -> Option<i128> {
     if exp < POW10_I128.len() as u32 {
         Some(POW10_I128[exp as usize])
     } else {
@@ -46,7 +46,7 @@ pub(crate) const fn fits_decimal_precision(val: i128, prec: u8) -> bool {
 /// `Some(0)`.
 #[inline]
 #[must_use]
-pub fn rescale_decimal128_checked(val: i128, src_scale: i8, dst_scale: i8) -> Option<i128> {
+pub(crate) fn rescale_decimal128_checked(val: i128, src_scale: i8, dst_scale: i8) -> Option<i128> {
     let diff = i32::from(dst_scale) - i32::from(src_scale);
     if diff == 0 || val == 0 {
         Some(val)
@@ -61,7 +61,11 @@ pub fn rescale_decimal128_checked(val: i128, src_scale: i8, dst_scale: i8) -> Op
 /// scale. Returns `None` on signed `i128` overflow.
 #[inline]
 #[must_use]
-pub fn rescale_decimal128_round_half_away(val: i128, src_scale: i8, dst_scale: i8) -> Option<i128> {
+pub(crate) fn rescale_decimal128_round_half_away(
+    val: i128,
+    src_scale: i8,
+    dst_scale: i8,
+) -> Option<i128> {
     let diff = i32::from(dst_scale) - i32::from(src_scale);
     if diff == 0 || val == 0 {
         Some(val)
@@ -83,7 +87,7 @@ pub fn rescale_decimal128_round_half_away(val: i128, src_scale: i8, dst_scale: i
 /// upscale overflow and truncating toward zero on downscale.
 #[inline]
 #[must_use]
-pub fn rescale_decimal128_sat(val: i128, src_scale: i8, dst_scale: i8) -> i128 {
+pub(crate) fn rescale_decimal128_sat(val: i128, src_scale: i8, dst_scale: i8) -> i128 {
     let sat = if val < 0 { i128::MIN } else { i128::MAX };
     rescale_decimal128_checked(val, src_scale, dst_scale).unwrap_or(sat)
 }
@@ -91,7 +95,7 @@ pub fn rescale_decimal128_sat(val: i128, src_scale: i8, dst_scale: i8) -> i128 {
 /// Converts a scaled 128-bit decimal (`unscaled * 10^-scale`) to `f64`.
 #[inline]
 #[must_use]
-pub fn decimal_to_f64(unscaled: i128, scale: i8) -> f64 {
+pub(crate) fn decimal_to_f64(unscaled: i128, scale: i8) -> f64 {
     decimal_to_f64_wide(unscaled, i32::from(scale))
 }
 
@@ -102,7 +106,7 @@ pub fn decimal_to_f64(unscaled: i128, scale: i8) -> f64 {
 /// `10^scale` overflow/underflow to `NaN`/`0.0`.
 #[inline]
 #[must_use]
-pub fn decimal_to_f64_wide(unscaled: i128, scale: i32) -> f64 {
+pub(crate) fn decimal_to_f64_wide(unscaled: i128, scale: i32) -> f64 {
     if unscaled == 0 {
         return 0.0;
     }
@@ -125,7 +129,7 @@ pub fn decimal_to_f64_wide(unscaled: i128, scale: i32) -> f64 {
 /// fast path and chunking exponents by `<= 300` on the slow path.
 #[inline]
 #[must_use]
-pub fn scale_f64_pow10(v: f64, exp: i32) -> f64 {
+pub(crate) fn scale_f64_pow10(v: f64, exp: i32) -> f64 {
     if v == 0.0 || exp == 0 || !v.is_finite() {
         return v;
     }

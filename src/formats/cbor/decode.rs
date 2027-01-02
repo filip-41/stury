@@ -13,7 +13,7 @@ use crate::model::{DemandSink, NodeKind, NodeRole, TreeTape, ValidateSink, node_
 
 use super::{
     CborDocument, CborError, CborOptions, f16_to_f64_bits, format_be_bignum_decimal,
-    parse_rfc3339_timestamp64, strip_leading_zeros,
+    strip_leading_zeros,
 };
 
 const MAX_TAG_EMBED_DEPTH: u8 = 16;
@@ -47,37 +47,24 @@ define_binary_decode_drivers!(
 pub(crate) fn read_head(src: &[u8], pos: usize) -> Result<(u8, u8, u64, usize), CborError> {
     let &ib = src.get(pos).ok_or(CborError::UnexpectedEof(pos as u64))?;
     let (mt, ai) = (ib >> 5, ib & 0x1F);
-    let nb = match ai {
-        0..=23 => return Ok((mt, ai, u64::from(ai), 1)),
-        24..=27 => 1usize << (ai - 24),
-        31 => return Ok((mt, ai, 0, 1)),
-        _ => return Err(CborError::InvalidHeader(pos as u64)),
-    };
-    let s = src
-        .get(pos + 1..pos + 1 + nb)
-        .ok_or(CborError::UnexpectedEof(pos as u64))?;
-    Ok((mt, ai, decode_be_u64(s), 1 + nb))
+    let (arg, hlen) = read_arg(src, pos, ai).ok_or(if matches!(ai, 24..=27) {
+        CborError::UnexpectedEof(pos as u64)
+    } else {
+        CborError::InvalidHeader(pos as u64)
+    })?;
+    Ok((mt, ai, arg, hlen))
 }
 
 #[inline(always)]
 fn read_arg(src: &[u8], pos: usize, ai: u8) -> Option<(u64, usize)> {
     let nb = match ai {
         0..=23 => return Some((u64::from(ai), 1)),
-        24 => 1,
-        25 => 2,
-        26 => 4,
-        27 => 8,
+        24..=27 => 1usize << (ai - 24),
         31 => return Some((0, 1)),
         _ => return None,
     };
     let s = src.get(pos + 1..pos + 1 + nb)?;
-    let arg = match ai {
-        24 => u64::from(s[0]),
-        25 => u64::from(u16::from_be_bytes([s[0], s[1]])),
-        26 => u64::from(u32::from_be_bytes([s[0], s[1], s[2], s[3]])),
-        _ => u64::from_be_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]),
-    };
-    Some((arg, 1 + nb))
+    Some((decode_be_u64(s), 1 + nb))
 }
 
 #[derive(Default)]
@@ -132,7 +119,8 @@ fn decode_tagged<'src, S: DemandSink, const TRACK_FACTS: bool>(
             Some(0) => {
                 let (end, sp) = read_tagged_str(dec, pos, 3, "tag 0 requires text")?;
                 let b = span_slice(dec.src, &dec.scratch, sp);
-                let (t, u, tz) = parse_rfc3339_timestamp64(b).ok_or(bad_tag(pos, "RFC 3339"))?;
+                let (t, u, tz) = crate::model::datetime::parse_rfc3339_timestamp64(b)
+                    .ok_or(bad_tag(pos, "RFC 3339"))?;
                 dec.emit_typed(
                     t as u64,
                     u32::from(tz) | (u << 16),
@@ -655,9 +643,10 @@ mod tests {
             0x55, 0x0e, 0x84, 0x00, 0xe2, 0x9b, 0x41, 0xd4, 0xa7, 0x16, 0x44, 0x66, 0x55, 0x44,
             0x00, 0x00,
         ]);
-        validate(&raw).unwrap();
-        validate_stream(&raw).unwrap();
-        let doc = parse(&raw).unwrap();
+        let def = CborOptions::default();
+        validate(&raw, def).unwrap();
+        validate_stream(&raw, def).unwrap();
+        let doc = parse(&raw, def).unwrap();
         let root = doc.tape.nodes()[0];
         assert_eq!(root.kind(), Some(NodeKind::String));
         assert_eq!(
@@ -675,32 +664,43 @@ mod tests {
         let mut short = vec![0xD8, 37, 0x4F];
         short.extend_from_slice(&[0u8; 15]);
         assert!(matches!(
-            validate(&short),
+            validate(&short, def),
             Err(CborError::InvalidTagContent(_, _))
         ));
         assert!(matches!(
-            parse(&short),
+            parse(&short, def),
             Err(CborError::InvalidTagContent(_, _))
         ));
 
         let text = [0xD8, 37, 0x61, b'a'];
         assert!(matches!(
-            validate(&text),
+            validate(&text, def),
             Err(CborError::InvalidTagContent(_, _))
         ));
 
         // Multi-doc stream validation
         let mut seq = raw.clone();
         seq.extend_from_slice(&raw);
-        assert!(matches!(validate(&seq), Err(CborError::TrailingBytes(_))));
-        validate_stream(&seq).unwrap();
-        validate_stream(&[]).unwrap();
+        assert!(matches!(
+            validate(&seq, def),
+            Err(CborError::TrailingBytes(_))
+        ));
+        validate_stream(&seq, def).unwrap();
+        validate_stream(&[], def).unwrap();
 
         // Tag 37 round-trip via CborWriter must emit Tag 37 + bstr(16) (valid CBOR), NOT tstr(36).
-        let rt = super::super::to_bytes(&doc.tape, Some(&doc.facts), true).unwrap();
+        let rt = super::super::to_bytes(
+            &doc.tape,
+            Some(&doc.facts),
+            super::super::CborWriteOptions {
+                deterministic: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
         assert_eq!(rt, raw, "Tag 37 UUID round-trip must preserve bstr(16)");
-        validate(&rt).unwrap();
-        let doc2 = parse(&rt).unwrap();
+        validate(&rt, def).unwrap();
+        let doc2 = parse(&rt, def).unwrap();
         assert_eq!(
             doc2.tape.raw_bytes(doc2.tape.nodes()[0]),
             Some(b"550e8400-e29b-41d4-a716-446655440000".as_slice())
@@ -713,17 +713,17 @@ mod tests {
             ..Default::default()
         };
         assert!(matches!(
-            validate_with_options(&arr_5, cap5),
+            validate(&arr_5, cap5),
             Err(CborError::LimitExceeded(_))
         ));
         assert!(matches!(
-            parse_with_options(&arr_5, cap5),
+            parse(&arr_5, cap5),
             Err(CborError::LimitExceeded(_))
         ));
         let cap6 = CborOptions {
             max_nodes: 6,
             ..Default::default()
         };
-        validate_with_options(&arr_5, cap6).unwrap();
+        validate(&arr_5, cap6).unwrap();
     }
 }

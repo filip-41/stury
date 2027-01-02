@@ -16,7 +16,7 @@ use core::marker::PhantomData;
 use crate::host::ByteWrite;
 use crate::model::tape_sink::{TapeRegs, TapeSink};
 use crate::model::write::{
-    FormatWriter, WriteError, WriteReport, write_i128_bytes, write_json_escaped_str,
+    FormatWriter, WriteError, WriteReport, write_i128_bytes, write_quoted_escaped_str_sink,
     write_tape_json_compact_at, write_tape_to_writer, write_u64_bytes,
 };
 use crate::model::{
@@ -38,9 +38,6 @@ pub struct ValidationIssue {
     /// Optional zero-based byte offset in the input document.
     pub offset: Option<usize>,
 }
-
-/// List of collected [`ValidationIssue`]s (re-exported for `no_std`-compatible derive expansion).
-pub type IssueList = Vec<ValidationIssue>;
 
 /// RFC 9457 `application/problem+json` report collecting every validation or decode error.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -114,7 +111,7 @@ impl ProblemReport {
         let mut o = Vec::with_capacity(128 + self.issues.len() * 64);
         let ps = |o: &mut Vec<u8>, k: &[u8], v: &str| {
             o.extend_from_slice(k);
-            write_json_escaped_str(v.as_bytes(), false, o);
+            write_quoted_escaped_str_sink(v.as_bytes(), b'"', false, o);
         };
         ps(&mut o, br#"{"type":"about:blank","title":"#, &self.title);
         o.extend_from_slice(br#","status":"#);
@@ -139,13 +136,6 @@ impl ProblemReport {
         o.extend_from_slice(b"]}");
         String::from_utf8(o).unwrap_or_default()
     }
-}
-
-/// Appends an RFC 6901 JSON Pointer token (`~` -> `~0`, `/` -> `~1`) onto `prefix`.
-#[doc(hidden)]
-#[must_use]
-pub fn join_pointer(prefix: &str, seg: &str) -> String {
-    crate::model::pointer::join(prefix, seg)
 }
 
 /// Concatenates a parent JSON Pointer prefix with a relative issue pointer (used by `stury-derive`).
@@ -188,10 +178,11 @@ macro_rules! impl_model_support {
         impl From<ParseError> for ProblemReport { #[inline] fn from(e: ParseError) -> Self { Self::decode_error(e) } }
         impl fmt::Display for ProblemReport { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "{} ({}): {}", self.title, self.status, self.detail) } }
         impl core::error::Error for ProblemReport {}
-        impl Default for DumpOptions<'static> { #[inline] fn default() -> Self { Self::new() } }
-        impl DumpOptions<'static> {
-            /// Creates default [`DumpOptions`] (`redaction_mask = "[REDACTED]"`).
-            #[inline] #[must_use] pub const fn new() -> Self { Self { exclude_none: false, exclude_defaults: false, redact_paths: &[], redaction_mask: "[REDACTED]" } }
+        impl Default for DumpOptions<'static> {
+            #[inline]
+            fn default() -> Self {
+                Self { exclude_none: false, exclude_defaults: false, redact_paths: &[], redaction_mask: "[REDACTED]" }
+            }
         }
         $(impl AsModelStr for $t { #[inline] fn as_model_str(&self) -> Option<&str> { let $s = self; $e } })*
         $(impl AsModelNum for $nt { #[inline] fn as_model_f64(&self) -> Option<f64> { Some(*self as f64) } })*
@@ -420,11 +411,6 @@ fn decode_str_node<'de>(tp: &'de TreeTape<'de>, idx: usize) -> Option<Cow<'de, s
 pub trait TapeDecode: Sized {
     /// Decodes `Self` from node `idx` inside `tape`.
     fn decode_tape(tape: &TreeTape<'_>, idx: usize) -> Result<Self, ParseError>;
-    /// Decodes `Self` from the root (index `0`) of `tape`.
-    #[inline]
-    fn from_tape(tape: &TreeTape<'_>) -> Result<Self, ParseError> {
-        Self::decode_tape(tape, 0)
-    }
 }
 
 /// Format-agnostic encoding into a [`TapeBuilder`] / [`TreeTape`] for any [`FormatWriter`].
@@ -773,7 +759,8 @@ fn walk_tape(
                     if !kn.is_container()
                         && let Ok(k) = core::str::from_utf8(tp.decode_key_bytes(kn, &mut kbuf))
                     {
-                        let cp = cfg.map_or_else(String::new, |_| join_pointer(ptr, k));
+                        let cp =
+                            cfg.map_or_else(String::new, |_| crate::model::pointer::join(ptr, k));
                         let skip = cfg.is_some_and(|(o, xr, xe)| {
                             !(o.redact_paths.contains(&cp.as_str()) || xr.contains(&cp.as_str()))
                                 && ((o.exclude_none && is_null_node(tp, vi))
@@ -799,7 +786,9 @@ fn walk_tape(
                 if let Some(entry) = entries.pop() {
                     match entry {
                         XmlEntry::Text(text) => {
-                            let cp = cfg.map_or_else(String::new, |_| join_pointer(ptr, "#text"));
+                            let cp = cfg.map_or_else(String::new, |_| {
+                                crate::model::pointer::join(ptr, "#text")
+                            });
                             dst.key("#text");
                             if let Some((o, xr, _)) = cfg
                                 && (o.redact_paths.contains(&cp.as_str())
@@ -811,12 +800,14 @@ fn walk_tape(
                             }
                         }
                         XmlEntry::Single(k, vi) => {
-                            let cp = cfg.map_or_else(String::new, |_| join_pointer(ptr, &k));
+                            let cp = cfg
+                                .map_or_else(String::new, |_| crate::model::pointer::join(ptr, &k));
                             dst.key(&k);
                             visit_node(tp, vi, cp, cfg, dst, &mut stack);
                         }
                         XmlEntry::Multi(k, indices) => {
-                            let cp = cfg.map_or_else(String::new, |_| join_pointer(ptr, &k));
+                            let cp = cfg
+                                .map_or_else(String::new, |_| crate::model::pointer::join(ptr, &k));
                             dst.key(&k);
                             dst.begin_array();
                             stack.push(WalkFrame::IdxList {
@@ -873,12 +864,6 @@ pub fn tape_node_to_compact_json(tape: &TreeTape<'_>, idx: usize) -> String {
     write_tape_json_compact_at(tape, idx, &mut o);
     String::from_utf8(o).unwrap_or_default()
 }
-/// Serializes any [`TreeTape`] to compact RFC 8259 JSON without requiring `fmt-json`.
-#[doc(hidden)]
-#[must_use]
-pub fn tape_to_compact_json(tape: &TreeTape<'_>) -> String {
-    tape_node_to_compact_json(tape, 0)
-}
 
 /// Validated, redactable typed model trait (typically derived via `#[derive(SturyModel)]`).
 pub trait SturyModel: Sized {
@@ -899,7 +884,7 @@ pub trait SturyModel: Sized {
     where
         Self: TapeDecode,
     {
-        let value = Self::from_tape(tape).map_err(ProblemReport::decode_error)?;
+        let value = Self::decode_tape(tape, 0).map_err(ProblemReport::decode_error)?;
         value.validate_model()?;
         Ok(value)
     }
@@ -922,8 +907,10 @@ pub trait SturyModel: Sized {
     where
         Self: TapeEncode,
     {
-        self.to_dump_tape(opts)
-            .map_or_else(|_| String::from("null"), |t| tape_to_compact_json(&t))
+        self.to_dump_tape(opts).map_or_else(
+            |_| String::from("null"),
+            |t| tape_node_to_compact_json(&t, 0),
+        )
     }
     /// Writes `self` (after filtering & redaction) to any [`FormatWriter`].
     fn dump_to_writer<W: FormatWriter + ?Sized>(
@@ -1043,8 +1030,13 @@ mod tests {
         }
         impl SturyModel for SecretRecord {
             fn validate_into(&self, p: &str, out: &mut Vec<ValidationIssue>) {
-                validate_min_len(&self.name, 2, &join_pointer(p, "name"), out);
-                validate_minimum(self.count as f64, 0.0, &join_pointer(p, "count"), out);
+                validate_min_len(&self.name, 2, &crate::model::pointer::join(p, "name"), out);
+                validate_minimum(
+                    self.count as f64,
+                    0.0,
+                    &crate::model::pointer::join(p, "count"),
+                    out,
+                );
             }
             fn redacted_paths() -> &'static [&'static str] {
                 &["/password"]
@@ -1073,7 +1065,8 @@ mod tests {
         assert!(dumped.contains(r#""token":"[REDACTED]""#));
 
         let tape = rec.to_tape().unwrap();
-        let red = tape_to_compact_json(&filter_and_redact_tape(&tape, &opts, &[], &[]).unwrap());
+        let red =
+            tape_node_to_compact_json(&filter_and_redact_tape(&tape, &opts, &[], &[]).unwrap(), 0);
         assert!(red.contains(r#""token":"[REDACTED]""#));
         let map: BTreeMap<String, String> = {
             let mut b = TapeBuilder::new();
@@ -1081,7 +1074,7 @@ mod tests {
             b.key("k");
             b.str("v");
             b.end_object();
-            BTreeMap::from_tape(&b.finish().unwrap()).unwrap()
+            BTreeMap::decode_tape(&b.finish().unwrap(), 0).unwrap()
         };
         assert_eq!(map.get("k").map(String::as_str), Some("v"));
     }
@@ -1103,8 +1096,8 @@ mod tests {
             (*r, _) = s.on_close(*r, 0, NodeKind::Document);
         });
         assert!(is_null_node(&empty_doc, 0) && is_default_tape_node(&empty_doc, 0));
-        assert_eq!(Option::<String>::from_tape(&empty_doc).unwrap(), None);
-        assert_eq!(<()>::from_tape(&empty_doc).unwrap(), ());
+        assert_eq!(Option::<String>::decode_tape(&empty_doc, 0).unwrap(), None);
+        assert_eq!(<()>::decode_tape(&empty_doc, 0).unwrap(), ());
 
         let obj_tape = build_tape(|s, r| {
             let pa = node_flags::PURE_ASCII;
@@ -1119,15 +1112,18 @@ mod tests {
         for opts in [
             DumpOptions {
                 exclude_none: true,
-                ..DumpOptions::new()
+                ..Default::default()
             },
             DumpOptions {
                 exclude_defaults: true,
-                ..DumpOptions::new()
+                ..Default::default()
             },
         ] {
             assert_eq!(
-                tape_to_compact_json(&filter_and_redact_tape(&obj_tape, &opts, &[], &[]).unwrap()),
+                tape_node_to_compact_json(
+                    &filter_and_redact_tape(&obj_tape, &opts, &[], &[]).unwrap(),
+                    0
+                ),
                 r#"{"keep":"ok"}"#
             );
         }
@@ -1145,7 +1141,7 @@ mod tests {
                 (*r, _) = s.on_close(*r, 0, NodeKind::Array);
             }
         });
-        let json = tape_to_compact_json(&deep_tape);
+        let json = tape_node_to_compact_json(&deep_tape, 0);
         assert!(json.starts_with("[[[[") && json.ends_with("]]]]") && json.contains("[7]"));
         assert_eq!(json.len(), depth * 2 + 1);
 
@@ -1164,7 +1160,7 @@ mod tests {
             (*r, _) = s.on_close(*r, 0, NodeKind::Element);
         });
         assert_eq!(
-            tape_to_compact_json(&xml_tape),
+            tape_node_to_compact_json(&xml_tape, 0),
             r##"{"@a":"1","#text":"hi","b":["x","y"]}"##
         );
 
@@ -1183,11 +1179,11 @@ mod tests {
             (*r, _) = s.on_close(*r, 0, NodeKind::Array);
         });
         let want = r#"["1970-01-01","1970-01-01T00:00:00Z",123.45]"#;
-        assert_eq!(tape_to_compact_json(&typed_tape), want);
+        assert_eq!(tape_node_to_compact_json(&typed_tape, 0), want);
         let mut copied = TapeBuilder::new();
         copy_tape_into(&typed_tape, &mut copied);
         let copied_tape = copied.finish().unwrap();
-        assert_eq!(tape_to_compact_json(&copied_tape), want);
+        assert_eq!(tape_node_to_compact_json(&copied_tape, 0), want);
         assert!(
             tape_eq(&typed_tape, 1, &copied_tape, 1) && !tape_eq(&typed_tape, 1, &copied_tape, 3)
         );

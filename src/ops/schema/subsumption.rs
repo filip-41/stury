@@ -26,7 +26,7 @@ use regex_automata::util::start;
 use super::ir::{
     ArraySpec, BinaryEncoding, Constraint, Decimal128, NodeKind, NormalizedPattern, NumSpec,
     ObjectSpec, POW10_U128, RegexCapability, SchemaDoc, SchemaLiteral, SchemaNodeId, SchemaType,
-    StrSpec, StringFormat, WhiteSpaceMode, build_dense_dfa, escape_json_pointer_seg,
+    StrSpec, StringFormat, SymbolId, WhiteSpaceMode, build_dense_dfa, escape_json_pointer_seg,
     format_literal_json, merge_num_bounds, min_opt, push_escaped_regex_literal, quote_json_str,
 };
 use super::validate::{
@@ -536,6 +536,7 @@ struct Engine<'a> {
     assumptions: BTreeSet<(SchemaNodeId, SchemaNodeId)>,
     memo: BTreeMap<(SchemaNodeId, SchemaNodeId), V>,
     fuel: usize,
+    scratch: core::cell::RefCell<ValidateScratch>,
 }
 
 impl<'a> Engine<'a> {
@@ -547,6 +548,7 @@ impl<'a> Engine<'a> {
             assumptions: BTreeSet::new(),
             memo: BTreeMap::new(),
             fuel: opts.max_fuel,
+            scratch: core::cell::RefCell::new(ValidateScratch::new()),
         }
     }
     fn expand(&self, doc: &Doc, id: Id) -> Result<Vec<DnfTerm>, U> {
@@ -670,12 +672,12 @@ impl<'a> Engine<'a> {
                         bs
                     }
                     _ => vec![(
-                        lit_bit(&lit),
-                        format_literal_json(&lit, BinaryEncoding::Raw, false),
+                        lit_bit(lit),
+                        format_literal_json(lit, BinaryEncoding::Raw, false),
                     )],
                 };
                 for (bit, wit) in bits {
-                    match self.term_accepts_lit_bit(self.s1, lhs, &lit, bit) {
+                    match self.term_accepts_lit_bit(self.s1, lhs, lit, bit) {
                         Some(false) => continue,
                         None => {
                             if worst.is_yes() {
@@ -687,7 +689,7 @@ impl<'a> Engine<'a> {
                     }
                     let (mut cov, mut unk) = (false, None);
                     for rt in rhs {
-                        match self.term_accepts_lit_bit(self.s2, rt, &lit, bit) {
+                        match self.term_accepts_lit_bit(self.s2, rt, lit, bit) {
                             Some(true) => {
                                 cov = true;
                                 break;
@@ -791,7 +793,7 @@ impl<'a> Engine<'a> {
             let fin = extract_finite_literals(rt).map(|ls| {
                 ls.into_iter()
                     .filter_map(|l| match l {
-                        SchemaLiteral::Number(d) => Some(d),
+                        SchemaLiteral::Number(d) => Some(*d),
                         _ => None,
                     })
                     .collect::<Vec<_>>()
@@ -1105,13 +1107,20 @@ impl<'a> Engine<'a> {
             )
         };
         let mut worst = V::Yes;
-        for key in o1
-            .props
-            .keys()
-            .chain(o2.props.keys())
-            .map(String::as_str)
-            .collect::<BTreeSet<_>>()
-        {
+        let (mut i1, mut i2) = (o1.props.keys().peekable(), o2.props.keys().peekable());
+        while let Some(key) = match (i1.peek(), i2.peek()) {
+            (Some(&a), Some(&b)) => match a.cmp(b) {
+                Ordering::Less => i1.next().map(String::as_str),
+                Ordering::Greater => i2.next().map(String::as_str),
+                Ordering::Equal => {
+                    let _ = i2.next();
+                    i1.next().map(String::as_str)
+                }
+            },
+            (Some(_), None) => i1.next().map(String::as_str),
+            (None, Some(_)) => i2.next().map(String::as_str),
+            (None, None) => None,
+        } {
             let (s1n, s2n) = (o1.key_schema(key), o2.key_schema(key));
             if s2n.is_empty() || any_false(self.s1, &s1n) {
                 continue;
@@ -1460,33 +1469,21 @@ impl<'a> Engine<'a> {
                 dom.contains_checked(*d)
             }
             SchemaLiteral::String(s) => {
-                let mut sc = ValidateScratch::new();
-                for sp in &t.strs {
-                    let norm = normalize_whitespace_cow(s, sp.whitespace);
-                    let clen = norm.chars().count();
-                    if clen < sp.min_len_chars as usize
-                        || sp.max_len_chars.is_some_and(|m| clen > m as usize)
-                    {
-                        return Some(false);
-                    }
-                    if let Some(rid) = sp.regex_id
-                        && regex_matches_str(
-                            &doc.regex_specs[rid as usize],
-                            s,
-                            sp.whitespace,
-                            &mut sc,
-                        ) != Some(true)
-                    {
-                        return Some(false);
-                    }
-                    if sp.assert_format
-                        && let Some(f) = sp.format.and_then(StringFormat::from_u16)
-                        && !validate_format(f, norm.as_ref(), false)
-                    {
-                        return Some(false);
-                    }
-                }
-                Some(true)
+                let mut sc = self.scratch.borrow_mut();
+                let ok = t.strs.iter().all(|sp| {
+                    str_matches_facets(
+                        s,
+                        sp.whitespace,
+                        sp.min_len_chars,
+                        sp.max_len_chars,
+                        sp.regex_id.map(|rid| &doc.regex_specs[rid as usize]),
+                        sp.assert_format
+                            .then(|| sp.format.and_then(StringFormat::from_u16))
+                            .flatten(),
+                        &mut sc,
+                    )
+                });
+                Some(ok)
             }
             _ => None,
         }
@@ -1499,7 +1496,7 @@ impl<'a> Engine<'a> {
             return ls
                 .into_iter()
                 .find(|l| self.term_accepts_lit(self.s1, t, l) == Some(true))
-                .map(|l| format_literal_json(&l, BinaryEncoding::Raw, false));
+                .map(|l| format_literal_json(l, BinaryEncoding::Raw, false));
         }
         if t.types.contains(SchemaType::NULL) {
             return Some(String::from("null"));
@@ -1631,20 +1628,46 @@ impl<'a> Engine<'a> {
         Some(format!("[{}]", items.join(",")))
     }
 }
-fn extract_finite_literals(t: &DnfTerm) -> Option<Vec<SchemaLiteral>> {
+fn str_matches_facets(
+    s: &str,
+    whitespace: WhiteSpaceMode,
+    min_len_chars: u32,
+    max_len_chars: Option<u32>,
+    regex: Option<&NormalizedPattern>,
+    format: Option<StringFormat>,
+    sc: &mut ValidateScratch,
+) -> bool {
+    let norm = normalize_whitespace_cow(s, whitespace);
+    let clen = norm.chars().count();
+    if clen < min_len_chars as usize || max_len_chars.is_some_and(|m| clen > m as usize) {
+        return false;
+    }
+    if let Some(pat) = regex
+        && regex_matches_str(pat, s, whitespace, sc) != Some(true)
+    {
+        return false;
+    }
+    if let Some(f) = format
+        && !validate_format(f, norm.as_ref(), false)
+    {
+        return false;
+    }
+    true
+}
+fn extract_finite_literals(t: &DnfTerm) -> Option<Vec<&SchemaLiteral>> {
     if t.consts.is_empty() && t.enums.is_empty() {
         return None;
     }
-    let mut set: Option<Vec<SchemaLiteral>> = None;
+    let mut set: Option<Vec<&SchemaLiteral>> = None;
     for c in &t.consts {
         set = Some(match set {
-            None => vec![c.clone()],
-            Some(p) => p.into_iter().filter(|x| x == c).collect(),
+            None => vec![c],
+            Some(p) => p.into_iter().filter(|&x| x == c).collect(),
         });
     }
     for en in &t.enums {
         set = Some(match set {
-            None => en.clone(),
+            None => en.iter().collect(),
             Some(p) => p.into_iter().filter(|x| en.contains(x)).collect(),
         });
     }
@@ -2090,10 +2113,16 @@ impl<'a> MergedStr<'a> {
         }
         if !self.formats.is_empty() {
             if let Some(s) = sample_for_format(self.formats[0]) {
-                let (clen, mut sc) = (s.chars().count(), ValidateScratch::new());
-                if clen >= self.min_len as usize
-                    && self.max_len.is_none_or(|m| clen <= m as usize)
-                    && self.formats.iter().all(|&f| validate_format(f, s, false))
+                let mut sc = ValidateScratch::new();
+                if str_matches_facets(
+                    s,
+                    WhiteSpaceMode::Preserve,
+                    self.min_len,
+                    self.max_len,
+                    None,
+                    None,
+                    &mut sc,
+                ) && self.formats.iter().all(|&f| validate_format(f, s, false))
                     && self.patterns.iter().all(|p| {
                         regex_matches_str(p, s, WhiteSpaceMode::Preserve, &mut sc) == Some(true)
                     })
@@ -2170,6 +2199,7 @@ fn product_bfs_witness(
             .collect()
     } else {
         let mut seen = BTreeSet::new();
+        let mut sig = Vec::with_capacity(all.len());
         (b'a'..=b'z')
             .chain(b'0'..=b'9')
             .chain(b'A'..=b'Z')
@@ -2177,11 +2207,14 @@ fn product_bfs_witness(
             .chain(0..0x20)
             .chain(0x7F..=0xFF)
             .filter(|&b| {
-                seen.insert(
-                    all.iter()
-                        .map(|d| d.byte_classes().get(b))
-                        .collect::<Vec<_>>(),
-                )
+                sig.clear();
+                sig.extend(all.iter().map(|d| d.byte_classes().get(b)));
+                if seen.contains(&sig) {
+                    false
+                } else {
+                    seen.insert(sig.clone());
+                    true
+                }
             })
             .collect()
     };
@@ -2216,9 +2249,10 @@ fn product_bfs_witness(
         VecDeque::from([(init, 0usize)]),
     );
     let mut saw_non_utf8 = false;
+    let mut nxt = Vec::with_capacity(all.len());
     while let Some((cur, ci)) = q.pop_front() {
         'byte: for &b in &reps {
-            let mut nxt = Vec::with_capacity(all.len());
+            nxt.clear();
             for (i, d) in all.iter().enumerate() {
                 let ns = d.next_state(sid(cur[i]), b);
                 if i < lhs.len() && d.is_dead_state(ns) {
@@ -2238,12 +2272,14 @@ fn product_bfs_witness(
                     Err(_) => saw_non_utf8 = true,
                 }
             }
-            if vis.insert(nxt.clone()) {
-                if vis.len() > max_states {
+            if !vis.contains(&nxt) {
+                if vis.len() >= max_states {
                     return Err(U::DfaProductLimitExceeded);
                 }
+                let owned = nxt.clone();
+                vis.insert(owned.clone());
                 par.push((ci, b));
-                q.push_back((nxt, par.len() - 1));
+                q.push_back((owned, par.len() - 1));
             }
         }
     }
@@ -2300,31 +2336,22 @@ fn check_xsd_auto_subset(
     {
         return Err(V::Unknown(U::DfaProductLimitExceeded));
     }
-    let mut alpha = Vec::<(String, String)>::new();
+    let mut alpha_set = BTreeSet::<(&str, &str)>::new();
     for (doc, auto) in [(s1, a1), (s2, a2)] {
         for tr in &auto.transitions {
             match &tr.matcher {
                 GlushkovMatch::Element { qname, .. } => {
-                    if let Some((ns, l)) = doc.qname(*qname)
-                        && !alpha.iter().any(|(a, b)| a == ns && b == l)
-                    {
-                        alpha.push((String::from(ns), String::from(l)));
+                    if let Some((ns, l)) = doc.qname(*qname) {
+                        alpha_set.insert((ns, l));
                     }
                 }
                 GlushkovMatch::Wildcard(_) => return Err(unsup()),
             }
         }
     }
-    let step = |doc, a, p, c: &[u32], act, (ns, l): &(String, String)| {
-        let (mut nc, mut na) = (c.to_vec(), act);
-        xsd_auto_step(doc, a, p, &mut nc, &mut na, ns, l, true).map(|(np, m)| {
-            let en = match m {
-                GlushkovMatch::Element { elem_node, .. } => Some(*elem_node),
-                GlushkovMatch::Wildcard(_) => None,
-            };
-            (np, nc, na, en)
-        })
-    };
+    let alpha: Vec<(&str, &str)> = alpha_set.into_iter().collect();
+    let mut sc1 = Vec::with_capacity(usize::from(a1.num_counters));
+    let mut sc2 = Vec::with_capacity(usize::from(a2.num_counters));
     let init = (
         0u16,
         vec![0u32; usize::from(a1.num_counters)],
@@ -2344,21 +2371,44 @@ fn check_xsd_auto_subset(
         {
             return Err(unsup());
         }
-        for sym in &alpha {
-            let Some((np1, nc1, nact1, en1)) = step(s1, a1, p1, &c1, act1, sym) else {
+        for &(ns, l) in &alpha {
+            sc1.clear();
+            sc1.extend_from_slice(&c1);
+            let mut nact1 = act1;
+            let Some((np1, m1)) = xsd_auto_step(s1, a1, p1, &mut sc1, &mut nact1, ns, l, true)
+            else {
                 continue;
             };
-            let s2_nxt = s2o
-                .as_ref()
-                .and_then(|(p2, c2, act2)| step(s2, a2, *p2, c2, *act2, sym));
-            if let (Some(e1), Some((_, _, _, Some(e2)))) = (en1, &s2_nxt) {
+            let en1 = match m1 {
+                GlushkovMatch::Element { elem_node, .. } => Some(*elem_node),
+                GlushkovMatch::Wildcard(_) => None,
+            };
+            let s2_nxt = s2o.as_ref().and_then(|(p2, c2, act2)| {
+                sc2.clear();
+                sc2.extend_from_slice(c2);
+                let mut nact2 = *act2;
+                xsd_auto_step(s2, a2, *p2, &mut sc2, &mut nact2, ns, l, true).map(|(np2, m2)| {
+                    let en2 = match m2 {
+                        GlushkovMatch::Element { elem_node, .. } => Some(*elem_node),
+                        GlushkovMatch::Wildcard(_) => None,
+                    };
+                    (np2, nact2, en2)
+                })
+            });
+            if let (Some(e1), Some((_, _, Some(e2)))) = (en1, &s2_nxt) {
                 pairs.insert((e1, *e2));
             }
-            let nxt = (np1, nc1, nact1, s2_nxt.map(|(p2, c2, a2, _)| (p2, c2, a2)));
-            if vis.insert(nxt.clone()) {
-                if vis.len() > opts.max_dfa_product_states {
+            let nxt = (
+                np1,
+                sc1.clone(),
+                nact1,
+                s2_nxt.map(|(p2, a2, _)| (p2, sc2.clone(), a2)),
+            );
+            if !vis.contains(&nxt) {
+                if vis.len() >= opts.max_dfa_product_states {
                     return Err(V::Unknown(U::DfaProductLimitExceeded));
                 }
+                vis.insert(nxt.clone());
                 q.push_back(nxt);
             }
         }
@@ -2399,11 +2449,12 @@ impl MergedObj {
 }
 fn merge_objects(doc: &SchemaDoc, indices: &[u32]) -> Option<MergedObj> {
     let mut o = MergedObj::default();
-    let mut all_keys = BTreeSet::new();
+    let mut all_keys = BTreeMap::<String, SymbolId>::new();
     for &idx in indices {
         let sp: &ObjectSpec = doc.obj_specs.get(idx as usize)?;
         for p in &sp.props {
-            all_keys.insert(String::from(doc.sym(p.name)?));
+            let name = doc.sym(p.name)?;
+            all_keys.entry(String::from(name)).or_insert(p.name);
         }
         for &r in &sp.required {
             o.required.insert(String::from(doc.sym(r)?));
@@ -2424,16 +2475,11 @@ fn merge_objects(doc: &SchemaDoc, indices: &[u32]) -> Option<MergedObj> {
         o.min_props = o.min_props.max(sp.min_props);
         o.max_props = min_opt(o.max_props, sp.max_props);
     }
-    for key in all_keys {
-        let sym = doc.symbols.lookup(&key);
+    for (key, sym) in all_keys {
         let mut schemas = Vec::new();
         for &idx in indices {
             let sp = &doc.obj_specs[idx as usize];
-            if let Some(s) = sym
-                .and_then(|s| sp.find_prop(s))
-                .map(|p| p.schema)
-                .or(sp.additional_props)
-            {
+            if let Some(s) = sp.find_prop(sym).map(|p| p.schema).or(sp.additional_props) {
                 schemas.push(s);
             }
         }

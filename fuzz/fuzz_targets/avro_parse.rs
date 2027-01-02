@@ -32,7 +32,7 @@ fuzz_target!(|data: &[u8]| {
     // 1. Streaming reader over raw bytes.
     if let Ok(mut sr) = AvroStreamReader::try_new(bytes, opts.clone()) {
         let _ = sr.logical_schema();
-        while let Ok(Some(_)) = sr.next_batch_with_cancel(&NeverCancel) {}
+        while let Ok(Some(_)) = sr.next_batch(&NeverCancel) {}
     }
 
     // 2. Random-access reader (both slice-backed and non-slice ReadAt).
@@ -41,7 +41,7 @@ fuzz_target!(|data: &[u8]| {
         let mut proj_opts = opts.clone();
         proj_opts.projection =
             select_projection_bits(meta.schema.columns().len(), proj_bits, false);
-        let _ = AvroFileSource::new(Arc::clone(&reader), proj_opts.clone());
+        let _ = AvroFileSource::new(Arc::clone(&reader), None, proj_opts.clone());
         let _ = read_avro_file(Arc::clone(&reader), proj_opts, &NeverCancel);
     }
 

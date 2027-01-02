@@ -17,13 +17,14 @@
 //! # Examples
 //!
 //! ```
-//! use stury::formats::json::jcs::{canonicalize_json, validate_jcs};
+//! use stury::formats::json::ParseOptions;
+//! use stury::formats::json::jcs::{JcsOptions, canonicalize_json, validate_jcs};
 //!
 //! let raw = br#"{ "b": 1.0, "a": "\u0041\/", "c": -0.0 }"#;
-//! let canonical = canonicalize_json(raw).unwrap();
+//! let canonical = canonicalize_json(raw, ParseOptions::default(), JcsOptions::default()).unwrap();
 //! assert_eq!(canonical, br#"{"a":"A/","b":1,"c":0}"#);
-//! validate_jcs(&canonical).unwrap();
-//! assert!(validate_jcs(raw).is_err());
+//! validate_jcs(&canonical, ParseOptions::default()).unwrap();
+//! assert!(validate_jcs(raw, ParseOptions::default()).is_err());
 //! ```
 
 #![forbid(unsafe_code)]
@@ -35,7 +36,7 @@ use alloc::vec::Vec;
 use core::cmp::Ordering;
 use core::fmt;
 
-use crate::formats::json::{ParseOptions, build_with_options};
+use crate::formats::json::{ParseOptions, build};
 use crate::host::ByteWrite;
 use crate::model::facts::{FactMask, TreeFacts};
 use crate::model::format::FormatId;
@@ -437,7 +438,7 @@ fn step_jcs_object<K: AsRef<str>, V: Copy>(
     Some(next)
 }
 
-/// Iterative container frame for [`write_jcs_tape_with_options`].
+/// Iterative container frame for [`write_jcs_tape`].
 enum TapeFrame {
     Array {
         cur: usize,
@@ -542,18 +543,10 @@ fn write_tape_scalar(
     Ok(true)
 }
 
-/// Serializes a [`TreeTape`] into `out` in RFC 8785 JCS canonical form using default options
-/// ([`DuplicateKeyPolicy::LastWins`]).
-///
-/// Uses a strictly iterative traversal safe for arbitrarily deep nesting (100,000+ levels).
-pub fn write_jcs_tape(tape: &TreeTape<'_>, out: &mut Vec<u8>) -> Result<(), WriteError> {
-    write_jcs_tape_with_options(tape, JcsOptions::default(), out)
-}
-
 /// Serializes a [`TreeTape`] into `out` in RFC 8785 JCS canonical form using `opts`.
 ///
 /// Uses a strictly iterative traversal safe for arbitrarily deep nesting (100,000+ levels).
-pub fn write_jcs_tape_with_options(
+pub fn write_jcs_tape(
     tape: &TreeTape<'_>,
     opts: JcsOptions,
     out: &mut Vec<u8>,
@@ -667,22 +660,16 @@ pub fn write_jcs_tape_with_options(
     }
 }
 
-/// Canonicalizes an RFC 8259 JSON document into RFC 8785 JCS canonical UTF-8 bytes using default
-/// options (`ParseOptions::default()`, [`DuplicateKeyPolicy::LastWins`]).
-pub fn canonicalize_json(input: &[u8]) -> Result<Vec<u8>, JcsError> {
-    canonicalize_json_with_options(input, ParseOptions::default(), JcsOptions::default())
-}
-
-/// Canonicalizes an RFC 8259 JSON document into RFC 8785 JCS canonical UTF-8 bytes using explicit
+/// Canonicalizes an RFC 8259 JSON document into RFC 8785 JCS canonical UTF-8 bytes using
 /// `parse_opts` and `jcs_opts`.
-pub fn canonicalize_json_with_options(
+pub fn canonicalize_json(
     input: &[u8],
     parse_opts: ParseOptions,
     jcs_opts: JcsOptions,
 ) -> Result<Vec<u8>, JcsError> {
-    let tape = build_with_options(input, parse_opts)?;
+    let tape = build(input, parse_opts)?;
     let mut out = Vec::with_capacity(input.len());
-    write_jcs_tape_with_options(&tape, jcs_opts, &mut out)?;
+    write_jcs_tape(&tape, jcs_opts, &mut out)?;
     Ok(out)
 }
 
@@ -694,32 +681,14 @@ fn describe_byte(b: u8) -> String {
     }
 }
 
-/// Validates that `input` is valid RFC 8259 JSON (without a UTF-8 BOM) AND byte-for-byte
-/// identical to its RFC 8785 JCS canonical representation.
-///
-/// On non-canonical input, returns [`JcsError::NotCanonical`] pointing at the exact zero-based
-/// byte offset of the first divergence along with a human-readable diagnostic message.
-pub fn validate_jcs(input: &[u8]) -> Result<(), JcsError> {
-    validate_jcs_with_options(
-        input,
-        ParseOptions {
-            allow_bom: false,
-            ..ParseOptions::default()
-        },
-    )
-}
-
 /// Validates that `input` is valid RFC 8259 JSON under `parse_opts` (with BOM always rejected) AND
 /// byte-for-byte identical to its RFC 8785 JCS canonical representation.
-pub fn validate_jcs_with_options(
-    input: &[u8],
-    mut parse_opts: ParseOptions,
-) -> Result<(), JcsError> {
+pub fn validate_jcs(input: &[u8], mut parse_opts: ParseOptions) -> Result<(), JcsError> {
     // RFC 8785 §3.1 / RFC 8259 §8.1: JCS documents must not start with a UTF-8 BOM.
     parse_opts.allow_bom = false;
-    let tape = build_with_options(input, parse_opts)?;
+    let tape = build(input, parse_opts)?;
     let mut canonical = Vec::with_capacity(input.len());
-    write_jcs_tape_with_options(&tape, JcsOptions::default(), &mut canonical)?;
+    write_jcs_tape(&tape, JcsOptions::default(), &mut canonical)?;
 
     if input == canonical.as_slice() {
         return Ok(());
@@ -794,7 +763,7 @@ impl FormatWriter for JcsWriter {
     ) -> Result<WriteReport, WriteError> {
         let dropped = present_facts_fast(tape, facts) - FormatId::Json.caps().native_facts;
         self.buf.clear();
-        write_jcs_tape_with_options(tape, self.opts, &mut self.buf)?;
+        write_jcs_tape(tape, self.opts, &mut self.buf)?;
         out.write_all(&self.buf)?;
         let written = self.buf.len() as u64;
         self.bytes_written += written;
@@ -851,7 +820,12 @@ mod tests {
     use alloc::vec;
 
     fn canon_str(input: &str) -> String {
-        let bytes = canonicalize_json(input.as_bytes()).expect("canonicalize_json");
+        let bytes = canonicalize_json(
+            input.as_bytes(),
+            crate::formats::json::ParseOptions::default(),
+            crate::formats::json::jcs::JcsOptions::default(),
+        )
+        .expect("canonicalize_json");
         String::from_utf8(bytes).expect("valid UTF-8")
     }
 
@@ -901,7 +875,11 @@ mod tests {
         ];
         for &(input, want) in cases {
             assert_eq!(canon_str(input), want, "input={input}");
-            validate_jcs(want.as_bytes()).unwrap_or_else(|e| panic!("validate {want}: {e}"));
+            validate_jcs(
+                want.as_bytes(),
+                crate::formats::json::ParseOptions::default(),
+            )
+            .unwrap_or_else(|e| panic!("validate {want}: {e}"));
         }
 
         // RFC 8785 Appendix B exact IEEE-754 bit-pattern table.
@@ -944,15 +922,23 @@ mod tests {
             assert!(matches!(fmt_f64(bad), Err(WriteError::UnsupportedValue(_))));
         }
         assert!(matches!(
-            canonicalize_json(b"1e309"),
+            canonicalize_json(
+                b"1e309",
+                crate::formats::json::ParseOptions::default(),
+                crate::formats::json::jcs::JcsOptions::default()
+            ),
             Err(JcsError::Write(WriteError::UnsupportedValue(_)))
         ));
         assert!(matches!(
-            canonicalize_json(b"-1e400"),
+            canonicalize_json(
+                b"-1e400",
+                crate::formats::json::ParseOptions::default(),
+                crate::formats::json::jcs::JcsOptions::default()
+            ),
             Err(JcsError::Write(WriteError::UnsupportedValue(_)))
         ));
         assert!(matches!(
-            validate_jcs(b"1e309"),
+            validate_jcs(b"1e309", crate::formats::json::ParseOptions::default()),
             Err(JcsError::Write(WriteError::UnsupportedValue(_)))
         ));
     }
@@ -990,7 +976,11 @@ mod tests {
         ] {
             let got = canon_str(input);
             assert_eq!(got, expected);
-            validate_jcs(got.as_bytes()).unwrap();
+            validate_jcs(
+                got.as_bytes(),
+                crate::formats::json::ParseOptions::default(),
+            )
+            .unwrap();
         }
     }
 
@@ -1007,7 +997,11 @@ mod tests {
             " /\\\"\\\\\x7f€😀\""
         );
         assert_eq!(escaped, want);
-        validate_jcs(escaped.as_bytes()).unwrap();
+        validate_jcs(
+            escaped.as_bytes(),
+            crate::formats::json::ParseOptions::default(),
+        )
+        .unwrap();
 
         for (input, expected) in [
             (
@@ -1020,7 +1014,11 @@ mod tests {
             ),
         ] {
             assert_eq!(canon_str(input), expected);
-            validate_jcs(expected.as_bytes()).unwrap();
+            validate_jcs(
+                expected.as_bytes(),
+                crate::formats::json::ParseOptions::default(),
+            )
+            .unwrap();
         }
     }
 
@@ -1038,7 +1036,7 @@ mod tests {
             ),
             (DuplicateKeyPolicy::Reject, None),
         ] {
-            let res = canonicalize_json_with_options(
+            let res = canonicalize_json(
                 src,
                 ParseOptions::default(),
                 JcsOptions {
@@ -1075,7 +1073,8 @@ mod tests {
             "{\"\u{1F600}\":1,\"\u{E000}\":2}".as_bytes(),
             b"\"\x7f\"",
         ] {
-            validate_jcs(ok).unwrap_or_else(|e| panic!("expected canonical for {ok:?}: {e}"));
+            validate_jcs(ok, crate::formats::json::ParseOptions::default())
+                .unwrap_or_else(|e| panic!("expected canonical for {ok:?}: {e}"));
         }
 
         // Non-canonical inputs rejected with exact first diverging byte offset.
@@ -1110,7 +1109,8 @@ mod tests {
             (br#"{"a":1,"a":1}"#, 6),
         ];
         for &(input, want_offset) in bad_cases {
-            let err = validate_jcs(input).expect_err("must reject non-canonical JCS");
+            let err = validate_jcs(input, crate::formats::json::ParseOptions::default())
+                .expect_err("must reject non-canonical JCS");
             match err {
                 JcsError::NotCanonical {
                     offset,
@@ -1124,10 +1124,15 @@ mod tests {
         }
 
         // UTF-8 BOM and invalid RFC 8259 JSON rejected as parse errors.
-        let bom_err = validate_jcs(b"\xEF\xBB\xBF{}").unwrap_err();
+        let bom_err = validate_jcs(
+            b"\xEF\xBB\xBF{}",
+            crate::formats::json::ParseOptions::default(),
+        )
+        .unwrap_err();
         assert!(matches!(bom_err, JcsError::Parse(e) if e.offset == 0));
 
-        let bad_json = validate_jcs(b"{\"a\":}").unwrap_err();
+        let bad_json =
+            validate_jcs(b"{\"a\":}", crate::formats::json::ParseOptions::default()).unwrap_err();
         assert!(matches!(
             bad_json,
             JcsError::Parse(e) if e.kind == ParseErrorKind::UnexpectedByte
@@ -1166,17 +1171,16 @@ mod tests {
                 make_nested(depth, br#"{"a":"#, b"1", br#","z":0}"#),
             ),
         ] {
-            let got =
-                canonicalize_json_with_options(&input, opts(depth), JcsOptions::default()).unwrap();
+            let got = canonicalize_json(&input, opts(depth), JcsOptions::default()).unwrap();
             assert_eq!(got, want);
-            validate_jcs_with_options(&got, opts(depth)).unwrap();
+            validate_jcs(&got, opts(depth)).unwrap();
         }
         #[cfg(not(miri))]
         {
             let deep = 100_000usize;
             let arr = make_nested(deep, b"[", b"0", b"]");
             assert_eq!(
-                canonicalize_json_with_options(&arr, opts(deep), JcsOptions::default()).unwrap(),
+                canonicalize_json(&arr, opts(deep), JcsOptions::default()).unwrap(),
                 arr
             );
         }
@@ -1235,7 +1239,11 @@ mod tests {
         );
         let mut err_out = Vec::new();
         assert!(matches!(
-            write_jcs_tape(&nan_tape, &mut err_out),
+            write_jcs_tape(
+                &nan_tape,
+                crate::formats::json::jcs::JcsOptions::default(),
+                &mut err_out
+            ),
             Err(WriteError::UnsupportedValue(_))
         ));
     }

@@ -31,9 +31,8 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use crate::ir::{JqProgram, PlanArena};
+use crate::lang::sql::TableSchema;
 use crate::lang::{DEFAULT_MAX_QUERY_DEPTH, ModuleLoader};
-
-pub use lower_plan::SqTableSchema;
 
 /// Classification of a `sq` compilation error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -51,7 +50,7 @@ pub enum SqErrorKind {
     Embed,
 }
 
-/// Compilation diagnostic returned by [`compile_sq`] and [`compile_sq_with_options`].
+/// Compilation diagnostic returned by [`compile_sq`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SqError {
     /// Zero-based byte offset in the source file.
@@ -122,20 +121,6 @@ pub struct SqWarning {
     pub message: String,
 }
 
-/// Policy governing local bindings that shadow prelude builtins or contextual keywords.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum ShadowingPolicy {
-    /// Warn on builtin shadows and match-arm pattern shadows; silent on contextual keywords.
-    #[default]
-    Warn,
-    /// Suppress all shadowing warnings.
-    Disabled,
-    /// Compile-time error on builtin shadows; silent on contextual keywords.
-    Enforce,
-    /// Compile-time error on both builtin and contextual keyword shadows.
-    StrictEnforce,
-}
-
 /// Top-level implicit wrapping mode (`stury --sq`, `stury edit --sq`, `stury check --sq`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SqWrapMode {
@@ -160,7 +145,7 @@ pub enum SqProgramMode {
     Check,
 }
 
-/// Options controlling [`compile_sq_with_options`].
+/// Options controlling [`compile_sq`].
 #[derive(Clone, Default)]
 pub struct SqCompileOptions<'a> {
     /// Logical source filename used in diagnostics (`"<inline>"` if empty).
@@ -171,13 +156,11 @@ pub struct SqCompileOptions<'a> {
     pub loader: Option<&'a dyn ModuleLoader>,
     /// Maximum expression/pattern nesting depth (0 uses [`DEFAULT_MAX_QUERY_DEPTH`]).
     pub max_depth: usize,
-    /// Builtin / contextual-keyword shadowing policy.
-    pub shadowing_policy: ShadowingPolicy,
     /// Implicit top-level wrapper mode (`Query`, `Edit`, or `Check`).
     pub wrap_mode: SqWrapMode,
     /// Optional relational table schemas keyed by source name (`"input"`, `"inputs"`, source names)
     /// enabling direct [`PlanArena`] vectorized lowering.
-    pub table_schemas: BTreeMap<String, SqTableSchema>,
+    pub table_schemas: BTreeMap<String, TableSchema>,
 }
 
 /// Output of compiling a `sq` program.
@@ -229,16 +212,8 @@ impl CompiledSq {
     }
 }
 
-/// Compiles a `sq` source string using default [`SqCompileOptions`].
-pub fn compile_sq(src: &str) -> Result<CompiledSq, SqError> {
-    compile_sq_with_options(src, &SqCompileOptions::default())
-}
-
 /// Compiles a `sq` source string with explicit [`SqCompileOptions`].
-pub fn compile_sq_with_options(
-    src: &str,
-    opts: &SqCompileOptions<'_>,
-) -> Result<CompiledSq, SqError> {
+pub fn compile_sq(src: &str, opts: &SqCompileOptions<'_>) -> Result<CompiledSq, SqError> {
     let file = if opts.file_name.is_empty() {
         "<inline>"
     } else {
@@ -252,7 +227,10 @@ pub fn compile_sq_with_options(
     let eff_opts = SqCompileOptions {
         file_name: file,
         max_depth,
-        ..opts.clone()
+        search_paths: opts.search_paths,
+        loader: opts.loader,
+        wrap_mode: opts.wrap_mode,
+        table_schemas: BTreeMap::new(),
     };
 
     let parsed = parse::parse_program(src, file, max_depth, eff_opts.wrap_mode)?;
@@ -265,7 +243,7 @@ pub fn compile_sq_with_options(
     };
 
     let (plan, is_scalar_yield, plan_decline_reason) = if mode == SqProgramMode::Query {
-        match lower_plan::try_lower_to_plan(&checked.program, &eff_opts.table_schemas) {
+        match lower_plan::try_lower_to_plan(&checked.program, &opts.table_schemas) {
             Ok((p, scalar)) => (Some(p), scalar, None),
             Err(why) => (None, false, Some(why)),
         }
@@ -410,7 +388,7 @@ mod tests {
                 "did you mean 'sha256'?",
             ),
         ] {
-            let e = compile_sq(q).unwrap_err();
+            let e = compile_sq(q, &SqCompileOptions::default()).unwrap_err();
             assert!(e.message.contains(want), "{q}: got {}", e.message);
         }
     }
@@ -418,7 +396,7 @@ mod tests {
     #[test]
     fn sq_embed_target_offset_points_into_target_expr() {
         let src = "let x = 1; ~jq(   + ){.}";
-        let err = compile_sq(src).unwrap_err();
+        let err = compile_sq(src, &SqCompileOptions::default()).unwrap_err();
         assert!(
             err.offset >= 15,
             "expected offset inside target expr, got {} ({err})",
@@ -430,8 +408,12 @@ mod tests {
     #[test]
     fn sq_static_root_sets_extracted_directly_from_ast() {
         use crate::model::cst::driver::ValueSpec as VS;
-        let c = compile_sq(r#"update { set input.a = 1; set input.b = "hi"; set input.c = -7 }"#)
-            .unwrap();
+        let def = SqCompileOptions::default();
+        let c = compile_sq(
+            r#"update { set input.a = 1; set input.b = "hi"; set input.c = -7 }"#,
+            &def,
+        )
+        .unwrap();
         assert_eq!(
             c.static_root_sets(),
             Some(
@@ -443,9 +425,9 @@ mod tests {
                 .as_slice()
             )
         );
-        let nested = compile_sq("update { set input.a.b = 1 }").unwrap();
+        let nested = compile_sq("update { set input.a.b = 1 }", &def).unwrap();
         assert!(nested.static_root_sets().is_none());
-        let opt = compile_sq("update { set? input.a = 1 }").unwrap();
+        let opt = compile_sq("update { set? input.a = 1 }", &def).unwrap();
         assert!(opt.static_root_sets().is_none());
     }
 
@@ -456,7 +438,7 @@ mod tests {
                 .map(|&(name, cols)| {
                     (
                         String::from(name),
-                        SqTableSchema::from_pairs(cols.iter().map(|&(k, ref t)| (k, t.clone()))),
+                        TableSchema::from_pairs(cols.iter().map(|&(k, ref t)| (k, t.clone()))),
                     )
                 })
                 .collect(),
@@ -469,7 +451,7 @@ mod tests {
     }
 
     fn plan_of(q: &str, opts: &SqCompileOptions<'_>) -> PlanArena {
-        compile_sq_with_options(q, opts)
+        compile_sq(q, opts)
             .unwrap()
             .plan
             .unwrap_or_else(|| panic!("expected columnar plan for: {q}"))
@@ -585,7 +567,7 @@ mod tests {
             (r#"for r in inputs { yield replace(r.s, "a", "b") }"#, true),
         ] {
             assert_eq!(
-                compile_sq_with_options(q, &opts).unwrap().plan.is_some(),
+                compile_sq(q, &opts).unwrap().plan.is_some(),
                 want_plan,
                 "{q}"
             );
@@ -606,7 +588,8 @@ mod tests {
         )));
 
         // 3. `lower_struct_pat` JSON-escapes strings and lowers `Array`/`Or` instead of `Any`.
-        let c_pat = compile_sq(r#"matches(input, ~p{ ["a\"b\nc", 1] or [2] })"#).unwrap();
+        let def = SqCompileOptions::default();
+        let c_pat = compile_sq(r#"matches(input, ~p{ ["a\"b\nc", 1] or [2] })"#, &def).unwrap();
         let spats = &c_pat
             .bytecode
             .as_ref()
@@ -628,7 +611,7 @@ mod tests {
             (deep_not.as_str(), SqErrorKind::Depth),
             ("~jq(){.}", SqErrorKind::Syntax),
         ] {
-            assert_eq!(compile_sq(q).unwrap_err().kind, kind, "{q}");
+            assert_eq!(compile_sq(q, &def).unwrap_err().kind, kind, "{q}");
         }
         for q in [
             r#"matches(input, ~r/[^]/]+/)"#,
@@ -636,7 +619,7 @@ mod tests {
             "let xs = [1, 2][*]\nfor y in [10] { let xs = 42; yield xs + y }",
             "match input { [9, ...r] or [1, ...r] -> r, _ -> [] }",
         ] {
-            assert!(compile_sq(q).is_ok(), "{q}");
+            assert!(compile_sq(q, &def).is_ok(), "{q}");
         }
 
         // 5. Module-local import aliases + scoped `std_aliases` + destructuring `let` + forward `def` `returns_seq`.
@@ -647,20 +630,20 @@ mod tests {
             ),
             (
                 "a.sq",
-                "import \"b\" as sub\nimport \"std/stats\" as m\ndef compute(x) = sub.twice(m.mean([x, x]))",
+                "import \"b\" as sub\nimport \"std/stats\" as m\ndef compute(x) = sub.twice(m.avg([x, x]))",
             ),
         ]);
         let mopts = SqCompileOptions {
             loader: Some(&loader),
             ..Default::default()
         };
-        compile_sq_with_options(
+        compile_sq(
             "import \"a\" as a\ndef wrap() = gen()\ndef gen() = for x in [1, 2] { yield x }\n[a.compute(9), ...wrap()]",
             &mopts,
         )
         .unwrap();
         assert!(
-            compile_sq_with_options("import \"a\" as a\nm.mean([1, 2])", &mopts).is_err(),
+            compile_sq("import \"a\" as a\nm.avg([1, 2])", &mopts).is_err(),
             "module-local std alias must not leak to importer"
         );
         // Windows backslash host search paths normalize while import-specifier backslashes remain rejected.
@@ -671,12 +654,13 @@ mod tests {
             loader: Some(&win_loader),
             ..Default::default()
         };
-        compile_sq_with_options("import \"math\" as m;\nm.dbl(input.v)", &win_opts).unwrap();
-        assert!(compile_sq_with_options(r#"import "sub\math" as m; m.dbl(1)"#, &win_opts).is_err());
+        compile_sq("import \"math\" as m;\nm.dbl(input.v)", &win_opts).unwrap();
+        assert!(compile_sq(r#"import "sub\math" as m; m.dbl(1)"#, &win_opts).is_err());
 
         // 6. Windows in `let`/`where`/`order by` + `limit`: `__sq_eval_window` runs BEFORE sort/slice.
         let c_win = compile_sq(
             "for x in input { let rn = row_number() over (order by x.v); where rn <= 3; order by rank() over (order by x.v desc); limit 2; yield { v: x.v, r: row_number() over (order by x.v) } }",
+            &def,
         )
         .unwrap();
         let code = &c_win.bytecode.as_ref().unwrap().code;
@@ -708,7 +692,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            compile_sq_with_options("import \"m0\" as root\nroot.f()", &dopts)
+            compile_sq("import \"m0\" as root\nroot.f()", &dopts)
                 .unwrap_err()
                 .kind,
             SqErrorKind::Depth

@@ -11,29 +11,28 @@ pub(crate) mod parallel;
 #[cfg(all(feature = "std", not(target_family = "wasm")))]
 mod pool;
 
-#[cfg(feature = "std")]
-#[allow(unused_imports)]
-pub(crate) use io::OsStoreFile;
 #[cfg(all(feature = "std", not(target_family = "wasm")))]
 pub use io::TempSpillIo;
+#[cfg(feature = "dbsty")]
+pub(crate) use io::acquire_store_lock_with_timeout;
+#[allow(unused_imports)]
+pub(crate) use io::is_windows_reserved_name;
 pub use io::{
     ByteRead, ByteWrite, Clock, IoError, NoopClock, OwnedReadAt, ReadAt, ReadAtByteRead, Rng,
     SliceReadAt, SplitMix64, StoreFile, StoreLock, StoreVfs, WriteAt, WriteAtByteWrite,
 };
 #[cfg(feature = "std")]
-pub use io::{FileReadAt, MonotonicClock, OsStoreVfs, StdRead, StdWrite, SystemClock, os_seed};
+pub use io::{FileReadAt, OsStoreVfs, StdRead, StdWrite, SystemClock, os_seed};
 #[doc(hidden)]
 pub use io::{MemSpillIo, SpillFile, SpillIo};
-#[allow(unused_imports)]
-pub(crate) use io::{acquire_store_lock_with_timeout, is_windows_reserved_name};
 #[cfg(all(feature = "std", not(target_family = "wasm")))]
 pub use pool::ThreadPoolExecutor;
 
-#[allow(dead_code)]
+#[cfg_attr(not(any(feature = "std", feature = "dbsty")), allow(dead_code))]
 #[repr(align(128))]
 pub(crate) struct CachePadded<T>(pub(crate) T);
 
-#[allow(dead_code)]
+#[cfg_attr(not(any(feature = "std", feature = "dbsty")), allow(dead_code))]
 impl<T> CachePadded<T> {
     #[inline]
     pub(crate) const fn new(val: T) -> Self {
@@ -228,12 +227,10 @@ impl SyncGate {
 
 /// Portable write-once lock-free-read cell (`std::sync::OnceLock` under `std`,
 /// Acquire/Release 3-state atomic cell under `no_std`).
-#[cfg(feature = "std")]
-#[allow(dead_code)]
+#[cfg(all(feature = "dbsty", feature = "std"))]
 pub(crate) struct SyncOnceLock<T>(std::sync::OnceLock<T>);
 
-#[cfg(feature = "std")]
-#[allow(dead_code)]
+#[cfg(all(feature = "dbsty", feature = "std"))]
 impl<T> SyncOnceLock<T> {
     #[inline]
     pub(crate) const fn new() -> Self {
@@ -251,22 +248,20 @@ impl<T> SyncOnceLock<T> {
     }
 }
 
-#[cfg(not(feature = "std"))]
-#[allow(dead_code)]
+#[cfg(all(feature = "dbsty", not(feature = "std")))]
 pub(crate) struct SyncOnceLock<T> {
     state: core::sync::atomic::AtomicU8,
     data: core::cell::UnsafeCell<core::mem::MaybeUninit<T>>,
 }
 
 // SAFETY: `SyncOnceLock<T>` publishes initialized `T` via Release store and exposes `&T` via Acquire load.
-#[cfg(not(feature = "std"))]
+#[cfg(all(feature = "dbsty", not(feature = "std")))]
 unsafe impl<T: Send + Sync> Sync for SyncOnceLock<T> {}
 // SAFETY: Owning `SyncOnceLock<T>` transfers sole ownership of any initialized `T`.
-#[cfg(not(feature = "std"))]
+#[cfg(all(feature = "dbsty", not(feature = "std")))]
 unsafe impl<T: Send> Send for SyncOnceLock<T> {}
 
-#[cfg(not(feature = "std"))]
-#[allow(dead_code)]
+#[cfg(all(feature = "dbsty", not(feature = "std")))]
 impl<T> SyncOnceLock<T> {
     const EMPTY: u8 = 0;
     const INIT: u8 = 1;
@@ -312,7 +307,7 @@ impl<T> SyncOnceLock<T> {
     }
 }
 
-#[cfg(not(feature = "std"))]
+#[cfg(all(feature = "dbsty", not(feature = "std")))]
 impl<T> Drop for SyncOnceLock<T> {
     fn drop(&mut self) {
         if *self.state.get_mut() == Self::READY {

@@ -1242,7 +1242,7 @@ pub(crate) const MAX_BOUND_PREFIX: usize = 64;
 /// Returns the largest UTF-8 character boundary `<= max_len.min(s.len())`.
 #[inline]
 #[must_use]
-pub(crate) fn utf8_prefix_end(s: &str, max_len: usize) -> usize {
+fn utf8_prefix_end(s: &str, max_len: usize) -> usize {
     let mut e = max_len.min(s.len());
     while e > 0 && !s.is_char_boundary(e) {
         e -= 1;

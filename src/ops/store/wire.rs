@@ -27,7 +27,7 @@ pub(crate) const SUPERBLOCK_MAGIC: [u8; 8] = *b"DBSTYSB1";
 const SUPERBLOCK_FORMAT_VERSION: u32 = 1;
 pub(crate) const SUPERBLOCK_SLOT_LEN: usize = 4096;
 pub(crate) const SUPERBLOCK_FILE_LEN: usize = 8192;
-const SUPERBLOCK_RESERVED_LEN: usize = 3900;
+const SUPERBLOCK_RESERVED_LEN: usize = 3916;
 pub(crate) const SUPERBLOCK_FLAG_CLEAN_SHUTDOWN: u8 = 1 << 0;
 pub(crate) const SUPERBLOCK_FLAG_STRICT_DURABILITY: u8 = 1 << 1;
 const SUPERBLOCK_KNOWN_FLAGS: u8 =
@@ -236,8 +236,8 @@ pub(crate) struct SuperblockSlot {
     pub min_live_wal_id: SegmentId,
     pub index_file_id: SegmentId,
     pub index_allocated_pages: u64,
-    pub root_pages: [PageId; 5],
-    pub root_crcs: [u32; 5],
+    pub root_pages: [PageId; 4],
+    pub root_crcs: [u32; 4],
     pub logical_clock_watermark: u64,
     pub live_rows: u64,
 }
@@ -251,36 +251,43 @@ impl SuperblockSlot {
 
     #[must_use]
     pub(crate) fn encode(&self) -> [u8; SUPERBLOCK_SLOT_LEN] {
-        let mut v = Vec::with_capacity(SUPERBLOCK_SLOT_LEN);
-        v.extend_from_slice(&SUPERBLOCK_MAGIC);
-        push_le!(v, SUPERBLOCK_FORMAT_VERSION);
-        v.extend_from_slice(&[
+        let mut buf = [0u8; SUPERBLOCK_SLOT_LEN];
+        let mut pos = 0usize;
+        let mut put = |bytes: &[u8]| {
+            buf[pos..pos + bytes.len()].copy_from_slice(bytes);
+            pos += bytes.len();
+        };
+        put(&SUPERBLOCK_MAGIC);
+        put(&SUPERBLOCK_FORMAT_VERSION.to_le_bytes());
+        put(&[
             self.slot_index,
             self.state_flags,
             self.page_size_exp,
             self.wal_block_exp,
         ]);
-        push_le!(v, self.generation);
-        v.extend_from_slice(&self.db_uuid);
-        push_le!(
-            v,
-            self.checkpoint_commit_seq,
-            self.next_tx_id,
-            self.next_file_id,
-            self.active_manifest_id,
-            self.active_manifest_valid_len,
-            self.active_manifest_crc32c_masked,
-            0u32,
-            self.min_live_wal_id,
-            self.index_file_id,
-            self.index_allocated_pages
-        );
-        self.root_pages.iter().for_each(|&p| push_le!(v, p));
-        self.root_crcs.iter().for_each(|&c| push_le!(v, c));
-        push_le!(v, 0u32, self.logical_clock_watermark, self.live_rows);
-        v.resize(0xFFC, 0);
-        push_le!(v, compute_masked_crc(&v));
-        v.as_chunks::<SUPERBLOCK_SLOT_LEN>().0[0]
+        put(&self.generation.to_le_bytes());
+        put(&self.db_uuid);
+        put(&self.checkpoint_commit_seq.to_le_bytes());
+        put(&self.next_tx_id.to_le_bytes());
+        put(&self.next_file_id.to_le_bytes());
+        put(&self.active_manifest_id.to_le_bytes());
+        put(&self.active_manifest_valid_len.to_le_bytes());
+        put(&self.active_manifest_crc32c_masked.to_le_bytes());
+        put(&0u32.to_le_bytes());
+        put(&self.min_live_wal_id.to_le_bytes());
+        put(&self.index_file_id.to_le_bytes());
+        put(&self.index_allocated_pages.to_le_bytes());
+        for &p in &self.root_pages {
+            put(&p.to_le_bytes());
+        }
+        for &c in &self.root_crcs {
+            put(&c.to_le_bytes());
+        }
+        put(&self.logical_clock_watermark.to_le_bytes());
+        put(&self.live_rows.to_le_bytes());
+        let crc = compute_masked_crc(&buf[..0xFFC]);
+        buf[0xFFC..0x1000].copy_from_slice(&crc.to_le_bytes());
+        buf
     }
 
     pub(crate) fn decode(buf: &[u8], expected_slot: u8) -> Result<Self, DbError> {
@@ -321,15 +328,14 @@ impl SuperblockSlot {
         );
         let index_file_id = c.u64("i")?;
         let index_allocated_pages = c.u64("a")?;
-        let mut root_pages = [0u64; 5];
+        let mut root_pages = [0u64; 4];
         for s in &mut root_pages {
             *s = c.u64("rp")?;
         }
-        let mut root_crcs = [0u32; 5];
+        let mut root_crcs = [0u32; 4];
         for s in &mut root_crcs {
             *s = c.u32("rc")?;
         }
-        c.check_zeros(4, "p1")?;
         let (logical_clock_watermark, live_rows) = (c.u64("clk")?, c.u64("lr")?);
         c.check_zeros(SUPERBLOCK_RESERVED_LEN, "rz")?;
         Ok(Self {
@@ -1355,8 +1361,8 @@ mod tests {
             min_live_wal_id: 3,
             index_file_id: 2,
             index_allocated_pages: 64,
-            root_pages: [1, 2, 0, 3, 4],
-            root_crcs: [10, 20, 0, 30, 40],
+            root_pages: [1, 2, 3, 4],
+            root_crcs: [10, 20, 30, 40],
             logical_clock_watermark: 999,
             live_rows: 1024,
         };
@@ -1366,7 +1372,7 @@ mod tests {
             SuperblockSlot::decode(&sraw, 0),
             Err(DbError::CorruptSuperblock(_))
         ));
-        sraw[0x0C0 + 5] = 0xAA;
+        sraw[0x0B0 + 5] = 0xAA;
         let crc = compute_masked_crc(&sraw[..0xFFC]).to_le_bytes();
         sraw[0xFFC..0x1000].copy_from_slice(&crc);
         assert!(matches!(

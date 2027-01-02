@@ -19,7 +19,7 @@ use super::{
 use crate::kern::IsaTier;
 use crate::model::write::{
     write_f32_json_bytes, write_f64_json_bytes, write_i64_bytes, write_i128_bytes,
-    write_json_escaped_str, write_u64_bytes,
+    write_quoted_escaped_str_sink, write_u64_bytes,
 };
 use crate::model::{DEFAULT_MAX_DEPTH, NodeKind, ParseError, ParseErrorKind, node_flags};
 
@@ -82,16 +82,10 @@ pub struct JsonCursor<'a> {
 }
 
 impl<'a> JsonCursor<'a> {
-    /// Creates a new [`JsonCursor`] over `src` using default [`ParseOptions`].
-    #[inline]
-    #[must_use]
-    pub fn new(src: &'a [u8]) -> Self {
-        Self::with_options(src, ParseOptions::default())
-    }
     /// Creates a new [`JsonCursor`] over `src` honoring `opts` (`allow_bom`, `max_depth`).
     #[inline]
     #[must_use]
-    pub fn with_options(src: &'a [u8], opts: ParseOptions) -> Self {
+    pub fn new(src: &'a [u8], opts: ParseOptions) -> Self {
         let pos = usize::from(opts.allow_bom && src.starts_with(&[0xEF, 0xBB, 0xBF])) * 3;
         let max_depth = if opts.max_depth == DEFAULT_MAX_DEPTH {
             DEFAULT_RECURSIVE_MAX_DEPTH
@@ -797,7 +791,7 @@ impl JsonEncoder {
         /// Writes an IEEE-754 `f64` (`null` if non-finite).
         fn write_f64(v: f64) => |s| write_f64_json_bytes(v, &mut s.buf);
         /// Writes a double-quoted RFC 8259 JSON string using SIMD escaping.
-        fn write_str(st: &str) => |s| write_json_escaped_str(st.as_bytes(), false, &mut s.buf);
+        fn write_str(st: &str) => |s| write_quoted_escaped_str_sink(st.as_bytes(), b'"', false, &mut s.buf);
         /// Appends pre-encoded RFC 8259 JSON bytes verbatim (used by `stury-derive`).
         #[doc(hidden)] fn write_raw(raw: &[u8]) => |s| s.buf.extend_from_slice(raw);
         /// Writes `[`.
@@ -878,16 +872,11 @@ pub trait SturyEncode {
 }
 
 /// Decodes `T` directly from UTF-8 JSON bytes with strict RFC 8259 validation and zero DOM.
-#[inline]
-pub fn from_json_slice<'de, T: SturyDecode<'de>>(bytes: &'de [u8]) -> Result<T, ParseError> {
-    from_json_slice_with_options(bytes, ParseOptions::default())
-}
-/// Decodes `T` directly from UTF-8 JSON bytes with custom [`ParseOptions`].
-pub fn from_json_slice_with_options<'de, T: SturyDecode<'de>>(
+pub fn from_json_slice<'de, T: SturyDecode<'de>>(
     bytes: &'de [u8],
     opts: ParseOptions,
 ) -> Result<T, ParseError> {
-    let mut cur = JsonCursor::with_options(bytes, opts);
+    let mut cur = JsonCursor::new(bytes, opts);
     if cur.is_eof() {
         return Err(cur.err(ParseErrorKind::Empty));
     }

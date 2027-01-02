@@ -11,7 +11,7 @@ use stury::model::columnar::{
 use stury::ops::anonymize::{AnonMode, AnonymizeOptions, Anonymizer, parse_rules_toml};
 use stury::ops::outline::{OutlineOptions, outline_bytes};
 use stury::ops::query::{BatchTableSource, QueryEngine};
-use stury::ops::schema::{EmptyResolver, SchemaLoadOptions, load_json_schema};
+use stury::ops::schema::{EmptyResolver, SchemaDialect, SchemaLoadOptions, load_schema};
 use stury::ops::synth::{SynthLimits, SynthOptions, SynthSource, generate_ndjson};
 
 const MAX_FUZZ_INPUT: usize = 16_384;
@@ -157,8 +157,9 @@ fuzz_target!(|data: &[u8]| {
             // Anonymize rule parser + Synth from untrusted JSON Schema with tight limits.
             if let Ok(text) = core::str::from_utf8(payload) {
                 let _ = parse_rules_toml(text);
-                if let Ok(doc) = load_json_schema(
+                if let Ok(doc) = load_schema(
                     text.as_bytes(),
+                    SchemaDialect::JsonDraft202012,
                     &SchemaLoadOptions::default(),
                     &EmptyResolver,
                 ) {

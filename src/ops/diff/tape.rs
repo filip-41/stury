@@ -52,8 +52,7 @@ impl<'a> Tv<'a> {
     }
     #[inline(always)]
     fn fast_str(self, n: Node) -> Option<&'a [u8]> {
-        let m = node_flags::NEEDS_DECODE | node_flags::PURE_ASCII;
-        (n.kind() == Some(NodeKind::String) && (n.flags() & m) == node_flags::PURE_ASCII)
+        (n.kind() == Some(NodeKind::String) && (n.flags() & node_flags::NEEDS_DECODE) == 0)
             .then(|| self.raw(n))
     }
     #[inline]

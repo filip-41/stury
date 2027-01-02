@@ -181,6 +181,7 @@ pub struct VariantSubtreeEncoder {
     remap: Vec<u32>,
     pub(super) val_slab: Vec<u8>,
     node_spans: Vec<(bool, u32, u32)>,
+    order: Vec<(u32, usize)>,
     dedup_slots: Vec<(u32, u32)>,
     dedup_gen: u32,
     keep_first_dup: bool,
@@ -215,6 +216,7 @@ impl VariantSubtreeEncoder {
             remap: Vec::new(),
             val_slab: Vec::new(),
             node_spans: Vec::new(),
+            order: Vec::new(),
             dedup_slots: Vec::new(),
             dedup_gen: 0,
             keep_first_dup: false,
@@ -232,6 +234,7 @@ impl VariantSubtreeEncoder {
         self.children.clear();
         self.entry_stack.clear();
         self.frames.clear();
+        self.order.clear();
         self.keep_first_dup = keep_first_dup;
         self.has_dups = false;
         self.failed = false;
@@ -433,7 +436,6 @@ impl VariantSubtreeEncoder {
             }
             mark
         });
-        let mut order: Vec<(u32, usize)> = Vec::new();
         for (idx, node) in self.nodes.iter().enumerate() {
             if live.as_ref().is_some_and(|m| !m[idx]) {
                 self.node_spans.push((true, 0, 0));
@@ -444,7 +446,7 @@ impl VariantSubtreeEncoder {
                 SubtreeNode::Array { start, len } | SubtreeNode::Object { start, len } => {
                     let is_obj = matches!(node, SubtreeNode::Object { .. });
                     let slice = &self.children[start as usize..start as usize + len as usize];
-                    order.clear();
+                    self.order.clear();
                     let (mut total, mut max_id) = (0usize, 0usize);
                     for &(tid, cidx) in slice {
                         let sid = if is_obj { self.remap[tid as usize] } else { 0 };
@@ -455,17 +457,17 @@ impl VariantSubtreeEncoder {
                             return false;
                         };
                         total = next;
-                        order.push((sid, cidx as usize));
+                        self.order.push((sid, cidx as usize));
                     }
                     if u32::try_from(total).is_err() {
                         return false;
                     }
                     if is_obj {
-                        order.sort_unstable_by_key(|&(sid, _)| sid);
+                        self.order.sort_unstable_by_key(|&(sid, _)| sid);
                     }
                     let (off_sz, id_sz) = (uint_byte_size(total), uint_byte_size(max_id));
                     let out_off = self.val_slab.len();
-                    let large = u8::from(order.len() > 255);
+                    let large = u8::from(self.order.len() > 255);
                     self.val_slab.push(if is_obj {
                         make_header(
                             BASIC_OBJECT,
@@ -474,19 +476,19 @@ impl VariantSubtreeEncoder {
                     } else {
                         make_header(BASIC_ARRAY, (off_sz - 1) | (large << 2))
                     });
-                    variant_enc::write_container_len(&mut self.val_slab, order.len());
+                    variant_enc::write_container_len(&mut self.val_slab, self.order.len());
                     if is_obj {
-                        for &(sid, _) in &order {
+                        for &(sid, _) in &self.order {
                             write_le_uint(&mut self.val_slab, sid, id_sz);
                         }
                     }
                     let mut acc = 0u32;
                     write_le_uint(&mut self.val_slab, 0, off_sz);
-                    for &(_, cidx) in &order {
+                    for &(_, cidx) in &self.order {
                         acc += self.node_spans[cidx].2;
                         write_le_uint(&mut self.val_slab, acc, off_sz);
                     }
-                    for &(_, cidx) in &order {
+                    for &(_, cidx) in &self.order {
                         let (is_s, co, cl) = self.node_spans[cidx];
                         let range = co as usize..co as usize + cl as usize;
                         if is_s {
@@ -824,15 +826,21 @@ pub mod variant_enc {
         match val {
             ScalarValue::Timestamp64 { ticks, .. } => encode_i64(out, *ticks),
             ScalarValue::List(items) => {
-                let encoded: Vec<Vec<u8>> = items
-                    .iter()
-                    .map(|it| {
-                        let mut buf = Vec::new();
-                        encode_scalar(&mut buf, it);
-                        buf
+                let mut slab = Vec::new();
+                let mut ends = Vec::with_capacity(items.len());
+                for it in items {
+                    encode_scalar(&mut slab, it);
+                    ends.push(slab.len());
+                }
+                let mut start = 0usize;
+                let refs: Vec<&[u8]> = ends
+                    .into_iter()
+                    .map(|end| {
+                        let s = &slab[start..end];
+                        start = end;
+                        s
                     })
                     .collect();
-                let refs: Vec<&[u8]> = encoded.iter().map(Vec::as_slice).collect();
                 encode_array(out, &refs);
             }
             _ => encode_null(out),
