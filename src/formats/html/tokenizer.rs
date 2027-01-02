@@ -914,7 +914,7 @@ impl<'a> Tokenizer<'a> {
     }
 }
 
-#[cfg(all(test, feature = "std"))]
+#[cfg(all(test, feature = "std", not(target_family = "wasm"), not(miri)))]
 mod html5lib_tokenizer_tests {
     extern crate std;
 
